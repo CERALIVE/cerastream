@@ -34,7 +34,9 @@ mod layout_admission;
 mod live;
 mod readiness;
 pub(in crate::engine) use compensation::{ChangeFailure, Restoration};
-pub(super) use layout_admission::NativeOwner;
+#[cfg(test)]
+pub(super) use layout_admission::STEP_HELD;
+pub(super) use layout_admission::{op, JobCustody, NativeOwner};
 #[cfg(test)]
 pub(super) use live::INSTALLED_HELD;
 #[cfg(test)]

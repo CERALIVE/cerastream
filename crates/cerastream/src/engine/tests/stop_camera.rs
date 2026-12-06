@@ -1,0 +1,1120 @@
+//! Camera recovery against a matched Stop and a held camera (Todos 53, 56,
+//! 63, 64, 67, 86 and B-P12), through real GStreamer elements on the host and
+//! the real IPC server.
+//!
+//! Order comes only from held seams and observed events; `BOUND` only limits
+//! a wait. A native open of a file-backed camera is counted by the kernel
+//! (`IN_OPEN`) as it happens.
+
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+
+use cerastream_core::graph::{ElementSpec, GraphSpec, Resolution};
+use cerastream_core::sources::{CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink};
+use cerastream_ipc::error::{CaptureCause, ProcessErrorCode};
+use cerastream_ipc::messages::CompositionConfig;
+use gst::glib;
+use gst::subclass::prelude::*;
+use gstreamer as gst;
+use rustix::fs::inotify;
+
+use super::*;
+use crate::engine::capture::{realize_capture_leg_into, CaptureLegBuild, CaptureLegTarget};
+use crate::engine::capture_rebind::bus_error::{
+    capture_leg_element_name, name_capture_leg_elements, CaptureErrorRouter,
+};
+use crate::engine::capture_rebind::{CaptureRebindCtx, REJOIN_SPEC};
+use crate::engine::capture_resilience::OwnedCaptureLegBuild;
+use crate::engine::composition::geometry::pad_rectangle;
+use crate::engine::composition::{CompositionSession, STEP_HELD};
+use crate::engine::pipeline::bus_loop;
+use crate::engine::start_attempt::LegacyStream;
+use crate::engine::stop_ledger::StopRecord;
+use crate::engine::{Leg, StreamingLevelTap};
+
+const BOUND: Duration = Duration::from_secs(10);
+
+/// What the graph saw: a pad request or an added element, with whether the
+/// Stop was already accepted when it happened.
+type Seen = Arc<parking_lot::Mutex<Vec<(String, bool)>>>;
+
+/// A committed legacy stream composing two cameras on a real `compositor`:
+/// the primary live on `sink_0`; the secondary live on `sink_1`, or degraded
+/// and back in discovery, its rejoin realizing `rejoin`.
+struct Cameras {
+    engine: Arc<Engine>,
+    server: Server,
+    stream: Value,
+    record: Arc<StopRecord>,
+    pipeline: gst::Pipeline,
+    compositor: gst::Element,
+    primary: DiscoveredDevice,
+    secondary: DiscoveredDevice,
+    params: StartParams,
+}
+
+/// The runner parked before its next pass, so a matched session stays
+/// installed until the test lets it go.
+struct Parked {
+    _entered: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+}
+
+impl Cameras {
+    fn new(live_secondary: bool, rejoin: GraphSpec) -> Self {
+        Self::composed(live_secondary, rejoin, json!({"layout":"pip-top-right"}))
+    }
+
+    fn composed(live_secondary: bool, rejoin: GraphSpec, layout: Value) -> Self {
+        gst::init().unwrap();
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
+        let server = Server::new(engine.clone());
+        let primary = DiscoveredDevice::video("primary", "/dev/video0");
+        let secondary = DiscoveredDevice::video("secondary", "/dev/video1");
+        discover(&engine, &[&primary, &secondary]);
+        let mut config = layout;
+        config["secondary_input_id"] = json!(secondary.id);
+        let current: CompositionConfig = serde_json::from_value(config).unwrap();
+        let mut params = race_start_params();
+        params.pipeline = "auto".into();
+        params.input_id = Some(primary.id.clone());
+        params.composition = Some(current.clone());
+        let frame = crate::engine::session::resolve_overrides(&params)
+            .unwrap()
+            .resolution
+            .map_or((640, 480), Resolution::dims);
+        let compositor = gst::ElementFactory::make("compositor").build().unwrap();
+        let mut session = Session::fake(Arc::new(BuildTransport { fail: false }));
+        session.mode = crate::engine::SessionMode::Composition;
+        session.switch = None;
+        session.pipeline.add(&compositor).unwrap();
+        for (device, pad) in [(&primary, 0), (&secondary, 1)] {
+            let target = CaptureLegTarget::Compositor {
+                element: compositor.clone(),
+                pad_index: pad,
+                alpha: if pad == 1 { current.alpha } else { None },
+                rectangle: pad_rectangle(&current, pad, frame),
+            };
+            session.capture_targets.insert(device.id.clone(), target);
+        }
+        let mut live = vec![(&primary, 0)];
+        if live_secondary {
+            live.push((&secondary, 1));
+        } else {
+            session.degraded_inputs.push(secondary.id.clone());
+        }
+        for (device, index) in live {
+            let target = session.capture_targets[&device.id].clone();
+            let leg = realize_capture_leg_into(
+                &session.pipeline,
+                &target,
+                &named(&device.id, source()),
+                index,
+            )
+            .unwrap();
+            session.legs.push(Leg {
+                id: device.id.clone(),
+                sink_pad: leg.sink_pad,
+                elements: leg.elements,
+                is_capture: true,
+                held_device: None,
+                source_mode: None,
+            });
+        }
+        session.composition = Some(CompositionSession::fake(
+            compositor.clone(),
+            primary.id.clone(),
+            current,
+            Arc::default(),
+        ));
+        let mut ctx = CaptureRebindCtx::fake_degraded_selected(&secondary.id);
+        ctx.degraded_selected = None;
+        ctx.capture_causes.clear();
+        let resolved =
+            crate::engine::session::resolve_session_encode(engine.platform, &params).unwrap();
+        ctx.builds.insert(
+            secondary.id.clone(),
+            OwnedCaptureLegBuild::from_build(&CaptureLegBuild {
+                out_caps: "video/x-raw",
+                intent: resolved.intent,
+                selected: Some(&secondary.id),
+                overrides: &resolved.overrides,
+                plan: engine.plan,
+                video: resolved.video,
+                input_mode: None,
+            }),
+        );
+        session.rebind = Some(ctx);
+        let pipeline = session.pipeline.clone();
+        REJOIN_SPEC
+            .lock()
+            .push((pipeline.clone(), named(&secondary.id, rejoin)));
+        let mut owner = LegacyStream::new().unwrap();
+        owner.mark_committed();
+        let stream = json!(owner.id);
+        let record = Arc::clone(&owner.record);
+        {
+            let mut inner = engine.inner.lock();
+            inner.state = StreamState::Streaming;
+            inner.legacy_stream = Some(owner);
+            inner.session = Some(session);
+            inner.current_params = Some(params.clone());
+            engine.publish_lifecycle(&inner, Event::status(StreamState::Streaming, false, None));
+        }
+        Self {
+            engine,
+            server,
+            stream,
+            record,
+            pipeline,
+            compositor,
+            primary,
+            secondary,
+            params,
+        }
+    }
+
+    fn has_leg(&self, id: &str) -> bool {
+        self.engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|session| session.legs.iter().any(|leg| leg.id == id))
+    }
+
+    fn degraded(&self, id: &str) -> bool {
+        self.engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(|session| {
+                session
+                    .degraded_inputs
+                    .iter()
+                    .any(|degraded| degraded == id)
+            })
+    }
+
+    fn source_of(&self, id: &str) -> gst::Element {
+        self.engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .legs
+            .iter()
+            .find(|leg| leg.id == id)
+            .unwrap()
+            .elements[0]
+            .clone()
+    }
+
+    /// Hold `step` on this graph at its entry (`false`) or once admitted (`true`).
+    fn hold(
+        &self,
+        step: &'static str,
+        admitted: bool,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = oneshot::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        STEP_HELD.lock().push((
+            self.pipeline.clone(),
+            step,
+            admitted,
+            (entered_tx, resume_rx),
+        ));
+        (entered, resume)
+    }
+
+    fn still_held(&self, step: &'static str, admitted: bool) -> bool {
+        STEP_HELD
+            .lock()
+            .iter()
+            .any(|(at, name, phase, _)| at == &self.pipeline && *name == step && *phase == admitted)
+    }
+
+    fn tick(&self) -> std::thread::JoinHandle<()> {
+        let engine = Arc::clone(&self.engine);
+        std::thread::spawn(move || engine.capture_rebind_tick())
+    }
+
+    fn vanish(&self) {
+        let now = std::time::Instant::now();
+        let mut registry = self.engine.device_registry_guard();
+        registry.observe_removed(&self.secondary.id, now);
+        registry.flush(now);
+    }
+
+    /// Pad requests on the compositor and elements added to the live graph,
+    /// recorded when they happen, each with whether the Stop was accepted then.
+    fn watch(&self) -> Seen {
+        let seen = Seen::default();
+        let (pads, record) = (Arc::clone(&seen), Arc::clone(&self.record));
+        self.compositor.connect_pad_added(move |_, pad| {
+            pads.lock()
+                .push((format!("pad {}", pad.name()), record.accepted()));
+        });
+        let (elements, record) = (Arc::clone(&seen), Arc::clone(&self.record));
+        self.pipeline
+            .connect_deep_element_added(move |_, _, element| {
+                elements
+                    .lock()
+                    .push((format!("element {}", element.name()), record.accepted()));
+            });
+        seen
+    }
+
+    fn park_runner(&self) -> Parked {
+        let (entered_tx, entered) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *self.engine.runner.seams.pass_start.lock() = Some((entered_tx, resume_rx));
+        Parked {
+            _entered: entered,
+            resume,
+        }
+    }
+
+    /// An operator Stop on this stream over the Unix socket, once its
+    /// acceptance published its cause. Its reply comes later.
+    async fn matched_stop(&self, observer: &mut Peer) -> Peer {
+        let mut stop = Peer::connect(&self.server).await;
+        stop.send("stop", json!({"attempt_id":self.stream,"cause":"operator"}))
+            .await;
+        timeout(
+            BOUND,
+            until(observer, |frame| frame["stop_cause"] == "operator"),
+        )
+        .await
+        .expect("the operator Stop was never accepted");
+        stop
+    }
+
+    async fn retire(&self, observer: &mut Peer, parked: Parked) {
+        parked.resume.send(()).unwrap();
+        until_reaping(&self.engine, observer, |frame| frame["vacant"] == true).await;
+    }
+
+    /// A real `Error` from the secondary's source through this graph's real
+    /// bus loop. An egress error after it is the barrier: the loop routes in
+    /// order, so the transport error it publishes proves the first was routed.
+    async fn bus_error(&self) -> Vec<Event> {
+        let source = self.source_of(&self.secondary.id);
+        let barrier = gst::ElementFactory::make("identity")
+            .name("mux")
+            .build()
+            .unwrap();
+        let mut events = self.engine.bus.get().unwrap().subscribe();
+        let gst_bus = self.pipeline.bus().unwrap();
+        for src in [&source, &barrier] {
+            gst_bus
+                .post(
+                    gst::message::Error::builder(gst::ResourceError::Failed, "camera failed")
+                        .src(src)
+                        .build(),
+                )
+                .unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let router = CaptureErrorRouter::new(Arc::clone(&self.engine.inner), gst_bus.clone());
+        let looping = {
+            let (stop, bus) = (Arc::clone(&stop), self.engine.bus.get().cloned());
+            std::thread::spawn(move || {
+                bus_loop(gst_bus, bus, StreamingLevelTap::default(), router, stop);
+            })
+        };
+        let mut published = Vec::new();
+        timeout(BOUND, async {
+            loop {
+                let event = events.recv().await.unwrap().params.clone();
+                let barrier = matches!(
+                    event,
+                    Event::Error {
+                        code: ProcessErrorCode::SrtConnectionLost,
+                        ..
+                    }
+                );
+                published.push(event);
+                if barrier {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the bus loop never routed its barrier");
+        stop.store(true, Ordering::Release);
+        joined(looping);
+        published
+    }
+}
+
+impl Drop for Cameras {
+    fn drop(&mut self) {
+        REJOIN_SPEC.lock().retain(|(at, _)| at != &self.pipeline);
+        STEP_HELD.lock().retain(|(at, ..)| at != &self.pipeline);
+    }
+}
+
+fn discover(engine: &Engine, devices: &[&DiscoveredDevice]) {
+    let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = std::time::Instant::now();
+    for device in devices {
+        registry.observe_added((*device).clone(), now);
+    }
+    registry.flush(now);
+    *engine.device_registry_guard() = registry;
+}
+
+fn source() -> GraphSpec {
+    let mut spec = GraphSpec::new();
+    spec.push(ElementSpec::new("videotestsrc"));
+    spec
+}
+
+fn named(id: &str, mut spec: GraphSpec) -> GraphSpec {
+    name_capture_leg_elements(&mut spec, id);
+    spec
+}
+
+/// Leave an element opened on camera `id` with the release owner, its close
+/// unconfirmed, exactly as a timed-out close leaves it.
+fn hold_camera(engine: &Engine, id: &str) -> gst::Element {
+    let element = gst::ElementFactory::make("identity")
+        .name(capture_leg_element_name(id, 0))
+        .build()
+        .unwrap();
+    element.set_state(gst::State::Ready).unwrap();
+    engine.kept_capture.retain_unconfirmed_close(&element);
+    element
+}
+
+async fn reached(entered: oneshot::Receiver<()>, what: &str) {
+    timeout(BOUND, entered)
+        .await
+        .unwrap_or_else(|_| panic!("{what} was never reached"))
+        .unwrap();
+}
+
+fn joined(thread: std::thread::JoinHandle<()>) {
+    tokio::task::block_in_place(|| thread.join()).expect("the thread joins");
+}
+
+/// Raw I420 frames in a file: a camera whose every native open the kernel
+/// reports (`IN_OPEN`) when it happens.
+struct Frames {
+    path: PathBuf,
+    opens: OwnedFd,
+}
+
+impl Frames {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "cerastream-camera-{tag}-{}.i420",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![0_u8; 64 * 48 * 3 / 2 * 4]).unwrap();
+        let opens =
+            inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&opens, &path, inotify::WatchFlags::OPEN).unwrap();
+        Self { path, opens }
+    }
+
+    fn spec(&self) -> GraphSpec {
+        let mut spec = GraphSpec::new();
+        let file =
+            spec.push(ElementSpec::new("filesrc").prop("location", self.path.to_str().unwrap()));
+        let parse = spec.push(
+            ElementSpec::new("rawvideoparse")
+                .prop("width", "64")
+                .prop("height", "48")
+                .prop("format", "i420")
+                .prop("framerate", "30/1"),
+        );
+        spec.link(file, parse);
+        spec
+    }
+
+    /// The opens since the last call, as the kernel queued them.
+    fn opens(&self) -> usize {
+        let mut buf = [MaybeUninit::uninit(); 1024];
+        let mut events = inotify::Reader::new(&self.opens, &mut buf);
+        let mut count = 0;
+        loop {
+            match events.next() {
+                Ok(_) => count += 1,
+                Err(rustix::io::Errno::AGAIN) => return count,
+                Err(error) => panic!("inotify read: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Todo 56, with Todo 64's observation: a matched operator Stop during the
+/// rejoin's admitted probe lets that probe finish and release its camera, and
+/// no later native step starts: no pad is requested, no source is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_rejoin_starts_no_native_step_after_a_matched_stop() {
+    let cameras = Cameras::new(false, source());
+    let seen = cameras.watch();
+    let parked = cameras.park_runner();
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the rejoin's admitted probe").await;
+    let (mut observer, _) = observe(&cameras.server).await;
+    let _stop = cameras.matched_stop(&mut observer).await;
+    probe.send(()).unwrap();
+    joined(tick);
+    let seen = seen.lock().clone();
+    assert!(
+        seen.is_empty(),
+        "a native step started after the matched Stop: {seen:?}"
+    );
+    assert!(!cameras.has_leg(&cameras.secondary.id));
+    assert!(
+        !cameras
+            .engine
+            .kept_capture
+            .holds(std::slice::from_ref(&cameras.secondary.id)),
+        "the admitted probe never released its camera"
+    );
+    cameras.retire(&mut observer, parked).await;
+}
+
+/// Todo 56, the decide-then-act window: a rejoin past its early Stop read
+/// that reaches its attach after an operator Stop matched is refused at that
+/// step's admission: no pad is requested, no source is added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_rejoin_step_reached_after_a_matched_stop_is_refused() {
+    let cameras = Cameras::new(false, source());
+    let seen = cameras.watch();
+    let parked = cameras.park_runner();
+    let (at_attach, attach) = cameras.hold("rejoin-attach", false);
+    let tick = cameras.tick();
+    reached(at_attach, "the rejoin's attach entry").await;
+    let (mut observer, _) = observe(&cameras.server).await;
+    let _stop = cameras.matched_stop(&mut observer).await;
+    attach.send(()).unwrap();
+    joined(tick);
+    let seen = seen.lock().clone();
+    assert!(
+        seen.is_empty(),
+        "a native step started after the matched Stop: {seen:?}"
+    );
+    assert!(!cameras.has_leg(&cameras.secondary.id));
+    cameras.retire(&mut observer, parked).await;
+}
+
+/// Todo 56's control: with no Stop, the same admitted probe is followed by
+/// the attach and the commit, before any Stop exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_rejoin_without_a_stop_attaches_after_its_probe() {
+    let cameras = Cameras::new(false, source());
+    let seen = cameras.watch();
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the rejoin's admitted probe").await;
+    probe.send(()).unwrap();
+    joined(tick);
+    assert!(
+        cameras.has_leg(&cameras.secondary.id),
+        "the rejoin was not committed"
+    );
+    let seen = seen.lock().clone();
+    assert!(
+        seen.iter().any(|(event, _)| event == "pad sink_1")
+            && seen.iter().all(|(_, accepted)| !accepted),
+        "{seen:?}"
+    );
+}
+
+/// Todo 63: once an operator Stop matched, the supervision tick plans no
+/// loss on the still-installed graph; the vanished camera stays in it for
+/// the retirement to close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_loss_after_a_matched_stop_is_left_to_retirement() {
+    let cameras = Cameras::new(true, source());
+    let parked = cameras.park_runner();
+    let (mut observer, _) = observe(&cameras.server).await;
+    let _stop = cameras.matched_stop(&mut observer).await;
+    cameras.vanish();
+    joined(cameras.tick());
+    let id = &cameras.secondary.id;
+    assert!(
+        cameras.has_leg(id) && !cameras.degraded(id),
+        "the tick closed a camera after the matched Stop"
+    );
+    assert!(cameras.source_of(id).parent().is_some());
+    cameras.retire(&mut observer, parked).await;
+}
+
+/// Todo 63's control: with no Stop, the same vanish degrades the camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_loss_without_a_stop_degrades_the_camera() {
+    let cameras = Cameras::new(true, source());
+    cameras.vanish();
+    joined(cameras.tick());
+    let id = &cameras.secondary.id;
+    assert!(!cameras.has_leg(id) && cameras.degraded(id));
+}
+
+/// Todo 67: a real bus error on the still-installed graph after an operator
+/// Stop matched closes nothing and publishes no capture notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_bus_loss_after_a_matched_stop_closes_nothing() {
+    let cameras = Cameras::new(true, source());
+    let parked = cameras.park_runner();
+    let (mut observer, _) = observe(&cameras.server).await;
+    let _stop = cameras.matched_stop(&mut observer).await;
+    let published = cameras.bus_error().await;
+    let id = &cameras.secondary.id;
+    assert!(
+        cameras.has_leg(id) && !cameras.degraded(id),
+        "a bus error closed a camera after the matched Stop: {published:?}"
+    );
+    assert_eq!(published.len(), 1, "{published:?}");
+    cameras.retire(&mut observer, parked).await;
+}
+
+/// Todo 67's control: with no Stop, the same bus error degrades the camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_bus_loss_without_a_stop_degrades_the_camera() {
+    let cameras = Cameras::new(true, source());
+    let published = cameras.bus_error().await;
+    let id = &cameras.secondary.id;
+    assert!(
+        !cameras.has_leg(id) && cameras.degraded(id),
+        "{published:?}"
+    );
+}
+
+/// Todo 67: only the live graph's own bus acts on the live session's cameras.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_bus_loss_from_another_graph_closes_nothing() {
+    let cameras = Cameras::new(true, source());
+    let source = cameras.source_of(&cameras.secondary.id);
+    let other = gst::Pipeline::new().bus().unwrap();
+    let routed = CaptureErrorRouter::new(Arc::clone(&cameras.engine.inner), other)
+        .route(Some(source.upcast_ref()), "camera failed");
+    assert!(
+        routed.is_none() && cameras.has_leg(&cameras.secondary.id),
+        "another graph's error acted on the live camera: {routed:?}"
+    );
+}
+
+/// Todo 53, rediscovery: a camera whose earlier close the release owner has
+/// not confirmed is not opened by its rejoin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_camera_is_not_reopened_by_its_rejoin() {
+    let frames = Frames::new("rejoin-held");
+    let cameras = Cameras::new(false, frames.spec());
+    let held = hold_camera(&cameras.engine, &cameras.secondary.id);
+    joined(cameras.tick());
+    assert_eq!(
+        frames.opens(),
+        0,
+        "the rejoin opened a camera still held by an unconfirmed release"
+    );
+    assert!(!cameras.has_leg(&cameras.secondary.id));
+    held.set_state(gst::State::Null).unwrap();
+}
+
+/// Todo 53's control: an unrelated held camera leaves the rejoin admitted;
+/// the returning camera is opened and committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrelated_held_camera_leaves_the_rejoin_admitted() {
+    let frames = Frames::new("rejoin-unrelated");
+    let cameras = Cameras::new(false, frames.spec());
+    let held = hold_camera(&cameras.engine, "/dev/video9");
+    joined(cameras.tick());
+    assert!(frames.opens() > 0, "the returning camera was never opened");
+    assert!(cameras.has_leg(&cameras.secondary.id));
+    held.set_state(gst::State::Null).unwrap();
+}
+
+/// Todo 53, layout Apply: a live secondary swap to a camera the release owner
+/// still holds opens nothing and leaves the old camera in place; the same
+/// swap to an unheld camera opens and applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swap_never_opens_a_held_camera() {
+    for held in [true, false] {
+        let frames = Frames::new(if held { "swap-held" } else { "swap-free" });
+        let cameras = Cameras::new(true, source());
+        let replacement = DiscoveredDevice::video("replacement", "/dev/video2");
+        discover(
+            &cameras.engine,
+            &[&cameras.primary, &cameras.secondary, &replacement],
+        );
+        *cameras.engine.layout_test_spec.lock() = Some(named(&replacement.id, frames.spec()));
+        let holding = held.then(|| hold_camera(&cameras.engine, &replacement.id));
+        let mut apply = Peer::connect(&cameras.server).await;
+        let reply = apply
+            .call(
+                "change-config",
+                json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                    "composition":{"secondary_input_id":replacement.id,"layout":"pip-top-right"}}),
+            )
+            .await;
+        let applied = reply["result"]["phase"] == "applied";
+        let opens = frames.opens();
+        if held {
+            assert!(
+                !applied && opens == 0,
+                "a swap opened a camera still held ({opens} opens): {reply}"
+            );
+            assert!(cameras.has_leg(&cameras.secondary.id));
+        } else {
+            assert!(applied && opens > 0, "{reply}");
+            assert!(cameras.has_leg(&replacement.id));
+        }
+        if let Some(element) = holding {
+            element.set_state(gst::State::Null).unwrap();
+        }
+    }
+}
+
+/// Todo 53, inventory: `list-devices` reads no camera the release owner still
+/// holds, and keeps its row; an unheld camera with range caps is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_never_opens_a_held_camera() {
+    gst::init().unwrap();
+    let frames = Frames::new("inventory");
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let receiver = DiscoveredDevice::video("receiver", frames.path.to_str().unwrap())
+        .with_caps_entries(vec![CapsEntry {
+            media_type: "video/x-raw".into(),
+            width: Some(0),
+            height: Some(0),
+            framerates: Vec::new(),
+        }]);
+    discover(&engine, &[&receiver]);
+    let held = hold_camera(&engine, &receiver.id);
+    let listed = engine.list_devices_result();
+    assert_eq!(frames.opens(), 0, "list-devices opened a camera still held");
+    assert_eq!(listed.devices.len(), 1, "the held camera's row was dropped");
+    held.set_state(gst::State::Null).unwrap();
+    engine.list_devices_result();
+    assert!(
+        frames.opens() > 0,
+        "an unheld camera with range caps was never read"
+    );
+}
+
+/// Todo 86: a rejoin admitted to its probe opens nothing once its discovery
+/// row is gone; the probe's native entry refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_whose_row_left_discovery_opens_nothing() {
+    let frames = Frames::new("row-gone");
+    let cameras = Cameras::new(false, frames.spec());
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the rejoin's admitted probe").await;
+    cameras.vanish();
+    probe.send(()).unwrap();
+    joined(tick);
+    assert_eq!(
+        frames.opens(),
+        0,
+        "the probe opened a camera whose discovery row was gone"
+    );
+    assert!(!cameras.has_leg(&cameras.secondary.id));
+}
+
+/// Todo 86, the wait stage: a returning camera discovery has seen but not
+/// committed never reaches the rejoin's first native admission; once its row
+/// commits, it is opened and rejoined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_returning_camera_pending_in_discovery_is_never_opened() {
+    let frames = Frames::new("pending");
+    let cameras = Cameras::new(false, frames.spec());
+    let debounce = Duration::from_secs(3600);
+    let start = std::time::Instant::now();
+    {
+        let mut registry = DeviceRegistry::with_debounce(debounce, Arc::new(NullSink));
+        registry.observe_added(cameras.primary.clone(), start);
+        registry.flush(start + debounce);
+        registry.observe_added(cameras.secondary.clone(), start + debounce);
+        *cameras.engine.device_registry_guard() = registry;
+    }
+    let _entry = cameras.hold("rejoin-prepare", false);
+    joined(cameras.tick());
+    assert!(
+        cameras.still_held("rejoin-prepare", false) && frames.opens() == 0,
+        "a camera pending in discovery reached a native step"
+    );
+    STEP_HELD.lock().retain(|(at, ..)| at != &cameras.pipeline);
+    cameras
+        .engine
+        .device_registry_guard()
+        .flush(start + 2 * debounce);
+    joined(cameras.tick());
+    assert!(frames.opens() > 0 && cameras.has_leg(&cameras.secondary.id));
+}
+
+/// B-P12: a rejoin overtaken by an installed layout change is not committed
+/// with the rectangle it planned with; the next tick attaches it again with
+/// the current one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_overtaken_by_a_layout_change_attaches_with_the_current_rectangle() {
+    let cameras = Cameras::composed(
+        false,
+        source(),
+        json!({"layout":"custom","rect":{"x":0.05,"y":0.05,"width":0.4,"height":0.4}}),
+    );
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the rejoin's admitted probe").await;
+    let next: CompositionConfig = serde_json::from_value(json!({
+        "secondary_input_id":cameras.secondary.id,
+        "layout":"custom","rect":{"x":0.5,"y":0.5,"width":0.45,"height":0.45}
+    }))
+    .unwrap();
+    let mut params = cameras.params.clone();
+    params.composition = Some(next.clone());
+    let changed = tokio::task::block_in_place(|| {
+        cameras
+            .engine
+            .run_live_composition_change("layout", params.clone(), params, next)
+    });
+    assert_eq!(
+        serde_json::to_value(&changed).unwrap()["phase"],
+        "applied",
+        "{changed:?}"
+    );
+    let installed = cameras
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .capture_targets[&cameras.secondary.id]
+        .rectangle()
+        .unwrap();
+    probe.send(()).unwrap();
+    joined(tick);
+    joined(cameras.tick());
+    let pad = cameras
+        .compositor
+        .static_pad("sink_1")
+        .expect("the rejoined camera's pad");
+    let written = installed
+        .properties()
+        .map(|(property, _)| (property, pad.property::<i32>(property)));
+    assert_eq!(
+        written,
+        installed.properties(),
+        "the rejoined camera kept the rectangle it planned with"
+    );
+}
+
+/// Todo 53, passthrough probing during a full Apply: the build's GOP probe
+/// never opens a camera the release owner still holds; the build is refused
+/// with that camera busy. Unheld, the same camera is probed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gop_probe_never_opens_a_held_camera() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let camera =
+        DiscoveredDevice::video("camera", "/dev/video0").with_caps_entries(vec![CapsEntry {
+            media_type: "video/x-h264".into(),
+            width: Some(1920),
+            height: Some(1080),
+            framerates: vec!["30/1".into()],
+        }]);
+    discover(&engine, &[&camera]);
+    let mut params = race_start_params();
+    params.pipeline = "libuvch264".into();
+    params.input_id = Some(camera.id.clone());
+    params.bitrate.balancer = BalancerAlgorithm::Fixed;
+    params.video_passthrough = Some(VideoPassthrough::Force);
+    let mut value = serde_json::to_value(&params).unwrap();
+    value["codec"] = json!("h264");
+    let params: StartParams = serde_json::from_value(value).unwrap();
+    let mut resolved =
+        crate::engine::session::resolve_session_encode(engine.platform, &params).unwrap();
+    resolved.overrides.bitrate_overlay = Some(false);
+    let held = hold_camera(&engine, &camera.id);
+    let refused = engine.resolve_passthrough_decision(&params, &resolved);
+    assert!(
+        matches!(
+            &refused,
+            Err(EngineError::CaptureUnavailable { capture_causes, .. })
+                if capture_causes.iter().any(|entry| entry.cause == CaptureCause::DeviceBusy)
+        ),
+        "the GOP probe was not refused for a held camera: {refused:?}"
+    );
+    held.set_state(gst::State::Null).unwrap();
+    let probed = engine.resolve_passthrough_decision(&params, &resolved);
+    assert!(
+        !matches!(probed, Err(EngineError::CaptureUnavailable { .. })),
+        "{probed:?}"
+    );
+}
+
+/// A direct transcode Apply from a test-pattern stream onto two cameras, the
+/// first signal-less: what the production session build chose, and the reply.
+async fn transcode_apply(input: Option<&str>) -> (Option<String>, Value) {
+    gst::init().unwrap();
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+        if id == "hdmi" {
+            return Ok(None);
+        }
+        crate::engine::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+            .map(Some)
+    }));
+    discover(
+        &engine,
+        &[
+            &DiscoveredDevice::video("HDMI", "hdmi"),
+            &DiscoveredDevice::video("USB Capture", "usb"),
+        ],
+    );
+    let mut candidate = race_start_params();
+    candidate.pipeline = "auto".into();
+    candidate.input_id = input.map(str::to_string);
+    let chose = Arc::new(parking_lot::Mutex::new(None));
+    let (built, owner) = (Arc::clone(&chose), Arc::downgrade(&engine));
+    let wanted = candidate.clone();
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("the engine");
+        let mut session = engine.build_session(&wanted)?;
+        *built.lock() = Some(session.active.clone());
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+        let liveness = Arc::new(FrameLiveness::new(0, 0));
+        liveness.record(0);
+        liveness.record(1);
+        Ok(Session::fake_with_gate(
+            Arc::new(BuildTransport { fail: false }),
+            Arc::new(AtomicU64::new(2)),
+            liveness,
+        ))
+    }));
+    let server = Server::new(engine.clone());
+    let mut owner = LegacyStream::new().unwrap();
+    owner.mark_committed();
+    let stream = json!(owner.id);
+    {
+        let mut inner = engine.inner.lock();
+        inner.state = StreamState::Streaming;
+        inner.legacy_stream = Some(owner);
+        inner.session = Some(Session::fake(Arc::new(BuildTransport { fail: false })));
+        inner.current_params = Some(race_start_params());
+        engine.publish_lifecycle(&inner, Event::status(StreamState::Streaming, false, None));
+    }
+    let mut change = json!({"stream_id":stream,"attempt_id":"apply","pipeline":"auto"});
+    if let Some(input) = input {
+        change["input_id"] = json!(input);
+    }
+    let mut apply = Peer::connect(&server).await;
+    let reply = apply.call("change-config", change).await;
+    assert_eq!(
+        engine.inner.lock().current_params.as_ref(),
+        Some(&candidate),
+        "the Apply built other parameters than the candidate's: {reply}"
+    );
+    let chose = chose.lock().clone();
+    (chose, reply)
+}
+
+/// Todo 88: a direct transcode Apply with no required capture keeps ordinary
+/// selection: the first camera is signal-less, the production build chooses
+/// the second, and the Apply commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_implicit_transcode_apply_falls_over_to_the_playable_camera() {
+    let (chose, reply) = transcode_apply(None).await;
+    assert_eq!(
+        (chose.as_deref(), &reply["result"]["phase"]),
+        (Some("usb"), &json!("applied")),
+        "{reply}"
+    );
+}
+
+/// Todo 88's control: a required (explicit) signal-less camera is never
+/// silently replaced by the playable one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_signal_less_camera_is_never_replaced_by_an_apply() {
+    let (chose, reply) = transcode_apply(Some("hdmi")).await;
+    assert!(
+        chose.is_some() && chose.as_deref() != Some("usb"),
+        "{chose:?} {reply}"
+    );
+}
+
+mod held_null {
+    use super::*;
+
+    type Hold = (oneshot::Sender<()>, mpsc::Receiver<()>);
+
+    #[derive(Default)]
+    pub struct HeldNull {
+        pub(super) hold: parking_lot::Mutex<Option<Hold>>,
+        pub(super) closed: parking_lot::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for HeldNull {
+        const NAME: &'static str = "CerastreamStopCameraHeldNull";
+        type Type = super::HeldNull;
+        type ParentType = gst::Element;
+    }
+    impl ObjectImpl for HeldNull {}
+    impl GstObjectImpl for HeldNull {}
+    impl ElementImpl for HeldNull {
+        fn change_state(
+            &self,
+            step: gst::StateChange,
+        ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            let hold = (step == gst::StateChange::ReadyToNull)
+                .then(|| self.hold.lock().take())
+                .flatten();
+            if let Some((entered, resume)) = hold {
+                let _ = entered.send(());
+                let _ = resume.recv_timeout(BOUND);
+            }
+            let changed = self.parent_change_state(step);
+            if step == gst::StateChange::ReadyToNull {
+                if let Some(closed) = self.closed.lock().as_ref() {
+                    closed();
+                }
+            }
+            changed
+        }
+    }
+}
+
+glib::wrapper! {
+    /// A camera stand-in whose close the test can hold, and which reports its
+    /// close when it lands.
+    pub struct HeldNull(ObjectSubclass<held_null::HeldNull>)
+        @extends gst::Element, gst::Object;
+}
+
+/// Todo 53, the Stop clause: the old secondary's first child's close is held
+/// inside the live swap when an operator Stop arrives. The swap closes the
+/// later child and installs before the Stop matches; once it matches, no
+/// child closes under the Apply, and the held child's close, finished by the
+/// release owner, decides the Stop: never `released` while it is in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_child_close_keeps_the_matched_stop_from_reading_released() {
+    let frames = Frames::new("swap-held-child");
+    let cameras = Cameras::new(false, source());
+    cameras.engine.set_change_deadlines(ChangeDeadlines {
+        teardown_ms: 300,
+        ..ChangeDeadlines::PRODUCTION
+    });
+    let replacement = DiscoveredDevice::video("replacement", "/dev/video2");
+    discover(
+        &cameras.engine,
+        &[&cameras.primary, &cameras.secondary, &replacement],
+    );
+    *cameras.engine.layout_test_spec.lock() = Some(named(&replacement.id, frames.spec()));
+    let closes = Seen::default();
+    let children: Vec<HeldNull> = (0..2)
+        .map(|index| {
+            let child: HeldNull = glib::Object::builder()
+                .property(
+                    "name",
+                    capture_leg_element_name(&cameras.secondary.id, index),
+                )
+                .build();
+            let (log, record, name) = (
+                Arc::clone(&closes),
+                Arc::clone(&cameras.record),
+                child.name(),
+            );
+            *child.imp().closed.lock() = Some(Box::new(move || {
+                log.lock().push((name.to_string(), record.accepted()));
+            }));
+            cameras.pipeline.add(&child).unwrap();
+            child.set_state(gst::State::Ready).unwrap();
+            child
+        })
+        .collect();
+    let (closing, release) = {
+        let (entered, at) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        *children[0].imp().hold.lock() = Some((entered, wait));
+        (at, release)
+    };
+    {
+        let mut inner = cameras.engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.degraded_inputs.clear();
+        session.legs.push(Leg {
+            id: cameras.secondary.id.clone(),
+            sink_pad: cameras.compositor.request_pad_simple("sink_1").unwrap(),
+            elements: children
+                .iter()
+                .map(|child| child.clone().upcast())
+                .collect(),
+            is_capture: true,
+            held_device: None,
+            source_mode: None,
+        });
+    }
+    let (mut observer, _) = observe(&cameras.server).await;
+    let mut apply = Peer::connect(&cameras.server).await;
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                "composition":{"secondary_input_id":replacement.id,"layout":"pip-top-right"}}),
+        )
+        .await;
+    timeout(BOUND, closing)
+        .await
+        .expect("the old camera's first close was never reached")
+        .unwrap();
+    let mut stop = Peer::connect(&cameras.server).await;
+    stop.send(
+        "stop",
+        json!({"attempt_id":cameras.stream,"cause":"operator"}),
+    )
+    .await;
+    let applied = apply.next_with_timeout(BOUND).await;
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    timeout(
+        BOUND,
+        until(&mut observer, |frame| frame["stop_cause"] == "operator"),
+    )
+    .await
+    .expect("the operator Stop was never accepted");
+    let reply = stop.next_with_timeout(BOUND).await;
+    let at_reply = closes.lock().clone();
+    release.send(()).unwrap();
+    let ended = until_reaping(&cameras.engine, &mut observer, |frame| {
+        frame["last_end"]["stream_id"] == cameras.stream
+    })
+    .await;
+    let closed = closes.lock().clone();
+    let (held, later) = (
+        capture_leg_element_name(&cameras.secondary.id, 0),
+        capture_leg_element_name(&cameras.secondary.id, 1),
+    );
+    assert_eq!(
+        at_reply,
+        vec![(later.clone(), false)],
+        "a child closed after the Stop matched, or the held one closed early"
+    );
+    assert_eq!(
+        reply["result"]["outcome"], "retiring",
+        "the Stop reported an end while a held camera's close was in flight: {reply}"
+    );
+    assert_eq!(
+        (closed, &ended["last_end"]["outcome"]),
+        (vec![(later, false), (held, true)], &json!("released")),
+        "{ended}"
+    );
+    assert!(frames.opens() > 0, "the replacement was never opened");
+}

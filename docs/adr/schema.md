@@ -269,6 +269,17 @@ retains the full object on `CerastreamRpcError.data` and exposes
 `captureCauses()`; a pre-0.12.0 binding keeps `data.code` and strips the unknown
 array.
 
+A camera whose earlier close the engine has not yet confirmed is not opened
+again. A Start or full Apply whose passthrough GOP probe would open it fails
+with this `capture-source-unavailable` error and cause `device_busy`. A live
+secondary swap to it is refused the same way before anything on the graph
+changes, so the change reads `reverted`. A capture rejoin does not open it, and
+`list-devices` reports its row with the caps it enumerated, without the
+live-signal and capture-element narrowing that would open it. Two reads are not
+fenced yet and can each read the device node once: a `device` hotplug event for
+such a camera, and `list-devices` while a failed Start's own probe close is
+still pending.
+
 The additive (0.4.0) `codec` / `resolution` / `framerate` fields carry the
 operator's egress-encode picks; all three are absent on a legacy caller (the
 engine keeps its own default — H.265 on hardware profiles, H.264 generic).
@@ -921,6 +932,9 @@ secondary id releases and realizes that one capture leg through the existing
 bounded rebind seam. It still emits `applying` then one terminal phase; `applied`
 means the property write/rebind completed, while `reverted` leaves the primary
 program running and the old secondary eligible for the normal rejoin loop.
+A camera that rejoins while a live change is still in flight, or after one
+moved its rectangle, is attached again on a later recovery pass with the
+current rectangle.
 `reverted` requires that nothing on the graph changed, or that every link and
 layout property the change touched was proven put back. A refused relink or
 layout write-back ends the change `rollback_failed` with the reason the graph
@@ -1026,7 +1040,11 @@ Stop replied `retiring`, before it reads `stopping` and `idle`. Such a recovery
 runs within the declared transaction budget of 65 000 ms; that budget bounds the
 transaction's phases, not native release, nor the time from the Stop to the
 final `idle`. An admitted native call can finish; camera shutdown can still
-block in its driver and ordinary camera replug is unchanged. An operator Stop
+block in its driver and ordinary camera replug is unchanged. Once an operator
+Stop is accepted for the stream, camera recovery on it starts no further native
+step (one already admitted finishes), and a camera lost from its graph, or a
+capture or compositor error on that graph's bus, is left to the stream's
+retirement and publishes no degrade. An operator Stop
 also closes new video-piece and microphone-retry admission even on a settled
 graph. A video piece
 already handed to the transport can finish all its native sends. A legacy

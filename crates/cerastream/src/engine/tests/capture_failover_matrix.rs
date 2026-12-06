@@ -150,7 +150,7 @@ impl Matrix {
                 .expect("leg source")
                 .clone()
         };
-        let router = CaptureErrorRouter::new(Arc::clone(&self.engine.inner));
+        let router = CaptureErrorRouter::live(Arc::clone(&self.engine.inner));
         if let Some(event) = router.route(Some(source.upcast_ref()), "capture failed") {
             self.engine.publish(event);
         }
@@ -1395,7 +1395,7 @@ async fn passthrough_loss_and_return(mode: VideoPassthrough) {
         .pipeline
         .by_name("passthrough:camera:one:0")
         .unwrap();
-    let router = CaptureErrorRouter::new(Arc::clone(&matrix.engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&matrix.engine.inner));
     assert!(router
         .route(Some(source.upcast_ref()), "camera disconnected")
         .is_none());

@@ -1,3 +1,4 @@
+use cerastream_ipc::error::CaptureCause;
 use gstreamer::prelude::*;
 
 use crate::engine::capture::{prepare_capture_leg, CaptureLegSpecError, PreparedCaptureLeg};
@@ -6,10 +7,10 @@ use crate::engine::composition::{
     SECONDARY_PAD_INDEX,
 };
 
+use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, capture_video_devices, prepare_switch, probe_capture_leg_spec, record_attached,
-    CaptureLegTarget, Engine, EngineError, Event, LegReadiness, RebindJob, Session,
-    REBIND_PROBE_TIMEOUT,
+    bus_error, capture_video_devices, probe_capture_leg_spec, CaptureLegTarget, Engine,
+    EngineError, Event, LegReadiness, RebindJob, Session, REBIND_PROBE_TIMEOUT,
 };
 
 /// A probed replacement not yet enrolled in the live pipeline.
@@ -28,50 +29,48 @@ impl Engine {
             .into_iter()
             .find(|device| device.id == input_id)
             .ok_or_else(|| secondary_unavailable(input_id))?;
-        let job =
-            {
-                let inner = self.inner.lock();
-                if inner.operator_stop_matched() {
-                    return Err(EngineError::StartCancelled);
-                }
-                let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
-                let composition = session.composition.as_ref().ok_or_else(|| {
-                    EngineError::ParamsInvalid("composition is not active".into())
-                })?;
-                if composition.secondary_input_id == input_id {
-                    return Ok(None);
-                }
-                let route_id = composition.secondary_input_id.clone();
-                let build = session
-                    .rebind
-                    .as_ref()
-                    .and_then(|context| context.snapshot_build(&route_id))
-                    .ok_or_else(|| {
-                        EngineError::Internal("composition secondary has no rebind route".into())
-                    })?
-                    .with_selected(input_id.to_string());
-                let target = CaptureLegTarget::Compositor {
-                    element: composition.element.clone(),
-                    pad_index: SECONDARY_PAD_INDEX,
-                    alpha,
-                    rectangle: session.capture_targets.get(&route_id).and_then(
-                        |target| match target {
-                            CaptureLegTarget::Compositor { rectangle, .. } => *rectangle,
-                            CaptureLegTarget::Switch(_) => None,
-                        },
-                    ),
-                };
-                RebindJob {
-                    session_id: session.session_id.clone(),
-                    device,
-                    pipeline: session.pipeline.clone(),
-                    target,
-                    build,
-                    source_mode: None,
-                    route_id,
-                    index: SECONDARY_PAD_INDEX as usize,
-                }
+        let job = {
+            let inner = self.inner.lock();
+            if inner.operator_stop_matched() {
+                return Err(EngineError::StartCancelled);
+            }
+            let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
+            let composition = session
+                .composition
+                .as_ref()
+                .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".into()))?;
+            if composition.secondary_input_id == input_id {
+                return Ok(None);
+            }
+            let route_id = composition.secondary_input_id.clone();
+            let build = session
+                .rebind
+                .as_ref()
+                .and_then(|context| context.snapshot_build(&route_id))
+                .ok_or_else(|| {
+                    EngineError::Internal("composition secondary has no rebind route".into())
+                })?
+                .with_selected(input_id.to_string());
+            let target = CaptureLegTarget::Compositor {
+                element: composition.element.clone(),
+                pad_index: SECONDARY_PAD_INDEX,
+                alpha,
+                rectangle: session
+                    .capture_targets
+                    .get(&route_id)
+                    .and_then(CaptureLegTarget::rectangle),
             };
+            RebindJob {
+                session_id: session.session_id.clone(),
+                device,
+                pipeline: session.pipeline.clone(),
+                target,
+                build,
+                source_mode: None,
+                route_id,
+                index: SECONDARY_PAD_INDEX as usize,
+            }
+        };
 
         #[cfg(test)]
         {
@@ -97,6 +96,13 @@ impl Engine {
         };
         if self.inner.lock().operator_stop_matched() {
             return Err(EngineError::StartCancelled);
+        }
+        // A camera whose earlier close is still unconfirmed is not opened again.
+        if self.camera_held(&job.device) {
+            return Err(secondary_capture_unavailable(
+                &job.device.id,
+                CaptureCause::DeviceBusy,
+            ));
         }
         let leg =
             match probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, Some(&self.kept_capture))? {

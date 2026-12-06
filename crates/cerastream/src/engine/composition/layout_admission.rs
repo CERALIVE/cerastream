@@ -44,6 +44,14 @@ impl NativeOwner {
 /// The native operations a [`StepPermit`] admits, one type each.
 pub(in crate::engine) mod op {
     pub(in crate::engine) struct Layout;
+    /// A camera's capture spec, which may read its device (HDMI timings).
+    pub(in crate::engine) struct Prepare;
+    /// A camera's preflight probe to PLAYING.
+    pub(in crate::engine) struct Probe;
+    /// A camera leg's elements and pad entering the live graph.
+    pub(in crate::engine) struct Attach;
+    /// One camera element's start in the live graph.
+    pub(in crate::engine) struct Activate;
 }
 
 /// Custody of one layout job on one exact graph. It exists only once this

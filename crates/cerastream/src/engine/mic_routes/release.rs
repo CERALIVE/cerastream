@@ -288,6 +288,37 @@ impl CaptureRelease {
         }
     }
 
+    /// Whether an element this owner has not confirmed closed was opened on one
+    /// of `ids`, read from the capture-leg names it or its children carry.
+    pub(in crate::engine) fn holds(&self, ids: &[String]) -> bool {
+        let pending: Vec<gst::Element> = self
+            .pending
+            .lock()
+            .iter()
+            .filter(|job| {
+                job.worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.join.is_finished())
+                    || job
+                        .element
+                        .as_ref()
+                        .is_some_and(|element| !at_null(element))
+            })
+            .filter_map(|job| job.element.clone())
+            .collect();
+        let retained: Vec<gst::Element> = self
+            .elements
+            .lock()
+            .iter()
+            .filter(|element| !at_null(element))
+            .cloned()
+            .collect();
+        pending
+            .iter()
+            .chain(&retained)
+            .any(|element| opened_on(element, ids))
+    }
+
     pub(in crate::engine) fn can_open(&self) -> bool {
         let mut jobs = self.pending.lock();
         if jobs.iter().any(|job| {
@@ -385,6 +416,22 @@ fn at_null(element: &gst::Element) -> bool {
                         && pending == gst::State::VoidPending
                 })
             })
+        })
+}
+
+/// Whether `element`, or a child of it, carries a capture-leg name for one of `ids`.
+fn opened_on(element: &gst::Element, ids: &[String]) -> bool {
+    let named = |element: &gst::Element| {
+        crate::engine::capture_rebind::bus_error::capture_leg_id_from_element_name(
+            element.name().as_str(),
+        )
+        .is_some_and(|id| ids.iter().any(|held| held == id))
+    };
+    named(element)
+        || element.downcast_ref::<gst::Bin>().is_some_and(|bin| {
+            bin.iterate_recurse()
+                .into_iter()
+                .any(|child| child.is_ok_and(|child| named(&child)))
         })
 }
 

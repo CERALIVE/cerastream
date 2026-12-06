@@ -744,7 +744,7 @@ impl Engine {
             // The bus thread's only reach into engine state, and it degrades a leg
             // under the SAME lock the run-loop ticks take — so a bus-error degrade
             // and a hotplug degrade can never double-process one leg.
-            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner));
+            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner), gst_bus.clone());
             let stop = Arc::clone(&session.bus_stop);
             session.bus_thread = Some(thread::spawn(move || {
                 bus_loop(gst_bus, bus, levels, capture_errors, stop);

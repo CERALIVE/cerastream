@@ -128,7 +128,7 @@ fn a_passthrough_source_error_is_attributed_to_its_input() {
 fn a_passthrough_source_loss_suspends_to_standby_transcode() {
     let engine = engine_with(passthrough(), VideoPassthrough::Force);
     let source = named_source();
-    let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
     assert!(router
         .route(Some(source.upcast_ref()), "camera failed")
         .is_none());
@@ -251,7 +251,7 @@ fn unattributable_passthrough_errors_still_surface() {
         .name("audio-unrelated")
         .build()
         .expect("identity");
-    let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
     match router.route(Some(foreign.upcast_ref()), "unrelated error") {
         Some(Event::Error {
             code: ProcessErrorCode::CaptureVideoError,
@@ -272,7 +272,7 @@ fn an_auto_selected_passthrough_source_resumes_the_same_input() {
         .expect("test clock");
     let engine = engine_with(passthrough(), VideoPassthrough::Auto);
     engine.inner.lock().intent.on_operator_start(original);
-    let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
     assert!(router
         .route(Some(named_source().upcast_ref()), "lost")
         .is_none());
@@ -372,7 +372,7 @@ async fn auto_transcode_on_resume_is_a_failed_internal_attempt_not_a_success() {
         .start(params(VideoPassthrough::Auto))
         .await
         .expect("initial passthrough");
-    let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
     assert!(router
         .route(Some(named_source().upcast_ref()), "lost")
         .is_none());

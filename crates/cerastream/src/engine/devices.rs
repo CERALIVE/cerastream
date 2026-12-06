@@ -48,6 +48,35 @@ pub(crate) fn map_devices(devices: &[DiscoveredDevice]) -> Vec<CaptureDevice> {
     map_devices_with(devices, probe_dv_timings, probe_deliverable_modes)
 }
 
+/// [`map_devices`] that opens no device in `held`: those rows keep what both
+/// probes answer for a device they cannot open, the advertised modes.
+pub(crate) fn map_devices_except(
+    devices: &[DiscoveredDevice],
+    held: &[String],
+) -> Vec<CaptureDevice> {
+    let open = |id: &str| !held.iter().any(|held| held == id);
+    map_devices_with(
+        devices,
+        |path| {
+            let held_path = devices
+                .iter()
+                .any(|device| device.path.as_deref() == Some(path) && !open(&device.id));
+            if held_path {
+                DvProbe::Unsupported
+            } else {
+                probe_dv_timings(path)
+            }
+        },
+        |device| {
+            if open(&device.id) {
+                probe_deliverable_modes(device)
+            } else {
+                DeliverableModes::Unknown
+            }
+        },
+    )
+}
+
 /// [`map_devices`] with both capability probes injected, so the whole wire
 /// projection can be driven against a known signal (or a known absence of one)
 /// and a known capture-element verdict with no capture hardware — and no

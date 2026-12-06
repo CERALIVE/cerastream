@@ -47,6 +47,14 @@ the same gates without the tag-push-only CeraUI refresh notification.
   otherwise it ends `rollback_failed` and the stream ends. A change whose own
   work unwinds after `applying` ends `rollback_failed` with the new reason
   `internal_error`.
+- A camera whose earlier close the engine has not confirmed is not opened again
+  by a capture rejoin, a live secondary swap, a passthrough GOP probe or
+  `list-devices`; the swap and the probe refuse with `capture-source-unavailable`
+  and cause `device_busy`. Once an operator Stop is accepted, camera recovery
+  starts no further native step on that stream, and a camera lost or a capture
+  error there publishes no degrade. A camera that rejoins during a live layout
+  change is attached with the current rectangle. Camera work still yields only
+  to an operator Stop.
 - The engine holds event lines on a connection until an owed Stop reply has
   started, closes a connection that makes no write progress for 5 s while a Stop
   reply is owed (the Stop still completes), and closes an authority subscription

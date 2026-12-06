@@ -18,6 +18,8 @@ mod authority_reader;
 mod recovery_unlock;
 #[path = "authority_snapshot_encode.rs"]
 mod snapshot_encode;
+#[path = "stop_camera.rs"]
+mod stop_camera;
 #[path = "stop_cut_in.rs"]
 mod stop_cut_in;
 #[path = "stop_cut_in_review.rs"]

@@ -1433,7 +1433,7 @@ fn route_bus_error(
     let stop = Arc::new(AtomicBool::new(false));
     let handle = {
         let event_bus = engine.bus.get().cloned();
-        let router = CaptureErrorRouter::new(Arc::clone(&engine.inner));
+        let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             bus_loop(
