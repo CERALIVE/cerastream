@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{AuthorityView, StopCause, StopOutcome, StreamEnd};
-use cerastream_ipc::messages::{StreamState, TargetedStopOutcome};
+use cerastream_ipc::events::{AuthorityView, StopCause, StopOutcome};
+use cerastream_ipc::messages::StreamState;
 use cerastream_ipc::start_attempt::{
     CancelStart, PrepareStartResult, StartAttemptId, StartConnection,
 };
 use tokio::time::Instant;
 
+use super::stop_ledger::StopRecord;
 use super::{Engine, Inner};
 
 const ATTEMPT_TTL_MS: u64 = 30_000;
@@ -91,93 +92,60 @@ fn new_id() -> Result<StartAttemptId, EngineError> {
         .map_err(|error| EngineError::Internal(error.to_string()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Settlement {
-    Active,
-    Retiring,
-    Released,
-    Quarantined,
-}
-
 pub(super) struct AttemptOwner {
     pub(super) id: StartAttemptId,
     connection: StartConnection,
     pub(super) cancelled: AtomicBool,
     pub(super) committed: AtomicBool,
-    pub(super) settlement: parking_lot::Mutex<Settlement>,
-    /// A targeted Stop already matched this identity; a duplicate is inert.
-    pub(super) stop_requested: AtomicBool,
+    pub(super) record: Arc<StopRecord>,
     mark: parking_lot::Mutex<StreamMark>,
 }
 
-/// What an ended stream reports: why it ended and how long it was live.
+/// How long an ended stream was live.
 #[derive(Default)]
 struct StreamMark {
-    cause: Option<StopCause>,
     committed_at: Option<std::time::Instant>,
 }
 
 impl StreamMark {
-    fn record_cause(&mut self, cause: StopCause) {
-        self.cause.get_or_insert(cause);
-    }
-
     fn mark_committed(&mut self) {
         self.committed_at
             .get_or_insert_with(std::time::Instant::now);
     }
 
-    /// The end, with its effective cause frozen: a later Stop cannot rewrite it.
-    fn end(&mut self, stream_id: StartAttemptId, outcome: StopOutcome) -> StreamEnd {
-        StreamEnd {
-            stream_id,
-            outcome,
-            cause: *self.cause.get_or_insert(StopCause::Engine),
-            live_ms: self.committed_at.map_or(0, |at| {
-                u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
-            }),
-        }
+    fn committed(&self) -> bool {
+        self.committed_at.is_some()
+    }
+
+    fn live_ms(&self) -> u64 {
+        self.committed_at.map_or(0, |at| {
+            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
     }
 }
 
 impl AttemptOwner {
     pub(super) fn new(id: StartAttemptId, connection: StartConnection) -> Arc<Self> {
         Arc::new(Self {
+            record: StopRecord::new(id.clone(), true),
             id,
             connection,
             cancelled: AtomicBool::new(false),
             committed: AtomicBool::new(false),
-            settlement: parking_lot::Mutex::new(Settlement::Active),
-            stop_requested: AtomicBool::new(false),
             mark: parking_lot::Mutex::new(StreamMark::default()),
         })
     }
 
-    /// The first recorded cause wins.
-    pub(super) fn record_cause(&self, cause: StopCause) {
-        self.mark.lock().record_cause(cause);
-    }
-
     pub(super) fn cause(&self) -> Option<StopCause> {
-        self.mark.lock().cause
+        self.record.cause()
     }
 
     pub(super) fn mark_committed(&self) {
         self.mark.lock().mark_committed();
     }
 
-    pub(super) fn end(&self, outcome: StopOutcome) -> StreamEnd {
-        self.mark.lock().end(self.id.clone(), outcome)
-    }
-
-    /// What a Stop for this owner can report without waiting.
-    pub(super) fn stop_outcome(&self) -> TargetedStopOutcome {
-        let settlement = *self.settlement.lock();
-        match settlement {
-            Settlement::Released => TargetedStopOutcome::Released,
-            Settlement::Quarantined => TargetedStopOutcome::Quarantined,
-            Settlement::Active | Settlement::Retiring => TargetedStopOutcome::Retiring,
-        }
+    pub(super) fn live_ms(&self) -> u64 {
+        self.mark.lock().live_ms()
     }
 
     /// Claim cancellation under `inner`, the same lock used to commit Start.
@@ -188,13 +156,12 @@ impl AttemptOwner {
     }
 
     pub(super) fn release_result(&self) -> Result<(), EngineError> {
-        let settlement = *self.settlement.lock();
-        match settlement {
-            Settlement::Released => Ok(()),
-            Settlement::Quarantined => Err(EngineError::Internal(
+        match self.record.published() {
+            Some(StopOutcome::Released) => Ok(()),
+            Some(StopOutcome::Quarantined) => Err(EngineError::Internal(
                 "Start attempt release is quarantined".into(),
             )),
-            Settlement::Active | Settlement::Retiring => Err(EngineError::Internal(
+            None => Err(EngineError::Internal(
                 "Start attempt release is still retiring".into(),
             )),
         }
@@ -204,33 +171,30 @@ impl AttemptOwner {
 /// The engine identity of an unscoped (legacy) Start, created at its claim.
 pub(super) struct LegacyStream {
     pub(super) id: StartAttemptId,
-    pub(super) stop_requested: bool,
+    pub(super) record: Arc<StopRecord>,
     mark: StreamMark,
 }
 
 impl LegacyStream {
     pub(super) fn new() -> Result<Self, EngineError> {
+        let id = new_id()?;
         Ok(Self {
-            id: new_id()?,
-            stop_requested: false,
+            record: StopRecord::new(id.clone(), false),
+            id,
             mark: StreamMark::default(),
         })
     }
 
-    pub(super) fn record_cause(&mut self, cause: StopCause) {
-        self.mark.record_cause(cause);
-    }
-
     pub(super) fn cause(&self) -> Option<StopCause> {
-        self.mark.cause
+        self.record.cause()
     }
 
     pub(super) fn mark_committed(&mut self) {
         self.mark.mark_committed();
     }
 
-    pub(super) fn end(&mut self, outcome: StopOutcome) -> StreamEnd {
-        self.mark.end(self.id.clone(), outcome)
+    pub(super) fn live_ms(&self) -> u64 {
+        self.mark.live_ms()
     }
 }
 
@@ -239,27 +203,57 @@ impl Inner {
         self.attempt_owner.as_ref().map(|owner| owner.id.clone())
     }
 
-    /// Called on terminal exit, never on a graph swap within the same stream.
-    pub(super) fn finish_attempt(&mut self) {
-        if let Some(owner) = self.attempt_owner.take() {
-            if let Some(retiring) = self.retiring.as_mut() {
-                retiring.track_attempt(owner);
-            } else {
-                *owner.settlement.lock() = Settlement::Released;
-                self.last_end = Some(owner.end(StopOutcome::Released));
-            }
+    /// The current identity's record: its owner or its legacy stream.
+    /// Whether the current identity is still in its own launch (not committed).
+    pub(super) fn launching(&self) -> bool {
+        match (&self.attempt_owner, &self.legacy_stream) {
+            (Some(owner), _) => !owner.mark.lock().committed(),
+            (None, Some(legacy)) => !legacy.mark.committed(),
+            (None, None) => false,
         }
-        self.finish_legacy();
     }
 
-    /// End the legacy identity: a retained slot keeps it until release.
-    pub(super) fn finish_legacy(&mut self) {
-        if let Some(mut legacy) = self.legacy_stream.take() {
-            if let Some(retiring) = self.retiring.as_mut() {
-                retiring.track_legacy(legacy);
-            } else {
-                self.last_end = Some(legacy.end(StopOutcome::Released));
-            }
+    pub(super) fn current_record(&self) -> Option<&Arc<StopRecord>> {
+        self.attempt_owner
+            .as_ref()
+            .map(|owner| &owner.record)
+            .or_else(|| self.legacy_stream.as_ref().map(|legacy| &legacy.record))
+    }
+
+    /// The current identity, or the one its retained slot still holds.
+    pub(super) fn held_record(&self) -> Option<&Arc<StopRecord>> {
+        self.current_record().or_else(|| {
+            self.retiring
+                .as_ref()
+                .and_then(super::retirement::SessionRetirement::retained_record)
+        })
+    }
+
+    /// The current identity, if an accepted Stop is still owed its end.
+    pub(super) fn accepted_current(&self) -> Option<Arc<StopRecord>> {
+        self.current_record()
+            .filter(|record| record.stop_owed())
+            .cloned()
+    }
+
+    pub(super) fn stop_owed(&self) -> bool {
+        self.held_record().is_some_and(|record| record.stop_owed())
+    }
+
+    /// The current identity, still held by `inner`, for an end with no slot.
+    pub(super) fn current_identity(&self) -> Option<(Arc<StopRecord>, u64)> {
+        if let Some(owner) = self.attempt_owner.as_ref() {
+            return Some((Arc::clone(&owner.record), owner.live_ms()));
+        }
+        self.legacy_stream
+            .as_ref()
+            .map(|legacy| (Arc::clone(&legacy.record), legacy.mark.live_ms()))
+    }
+
+    /// The current identity leaves `inner` in the step that stores its end.
+    pub(super) fn take_current_identity(&mut self) {
+        if self.attempt_owner.take().is_none() {
+            self.legacy_stream = None;
         }
     }
 
@@ -301,26 +295,43 @@ impl Inner {
     }
 
     pub(super) fn authority(&self) -> AuthorityView {
-        let (stream_id, stop_cause) = self.current_stream().unzip();
+        // While an unwound end resumes, frames keep the view its publication commits.
+        self.authority_after(self.stop_ledger.pending_releases_slot())
+    }
+
+    /// The authority view, as it stands once the retirement slot is dropped when
+    /// `slot_released`: an end is published with the projection it creates.
+    pub(super) fn authority_after(&self, slot_released: bool) -> AuthorityView {
+        let (stream_id, stop_cause) = if slot_released {
+            self.current_record()
+                .map(|record| (record.id.clone(), record.cause()))
+        } else {
+            self.current_stream()
+        }
+        .unzip();
         AuthorityView {
             capture_transition_active: stream_id
                 .as_ref()
                 .is_some_and(|id| self.capture_transition_for(id)),
             stream_id,
-            vacant: self.vacant(),
+            vacant: self.vacant() || (slot_released && self.vacant_after_slot()),
             stop_cause: stop_cause.flatten(),
             last_end: self.last_end.clone(),
         }
     }
 
+    fn vacant_after_slot(&self) -> bool {
+        self.state == StreamState::Idle
+            && self.session.is_none()
+            && self.attempt_owner.is_none()
+            && self.legacy_stream.is_none()
+            && !self.change_in_flight
+    }
+
     /// An untargeted Stop records `client` on whatever stream it stops.
     pub(super) fn record_untargeted_stop(&mut self) {
-        if let Some(owner) = self.attempt_owner.as_ref() {
-            owner.record_cause(StopCause::Client);
-        } else if let Some(legacy) = self.legacy_stream.as_mut() {
-            legacy.record_cause(StopCause::Client);
-        } else if let Some(retiring) = self.retiring.as_mut() {
-            retiring.record_cause(StopCause::Client);
+        if let Some(record) = self.held_record().cloned() {
+            self.stop_ledger.record_untargeted(&record);
         }
     }
 }

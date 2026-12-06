@@ -93,6 +93,12 @@ pub const REASON_TEARDOWN_TIMEOUT: &str = "teardown_timeout";
 /// NO `config-change` event published at all.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChangeConfigParams {
+    /// The authority stream this delta is for, not a setting to change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<crate::start_attempt::StartAttemptId>,
+    /// Caller correlation, echoed in every result and event for this delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<ChangeAttemptId>,
     /// New pipeline id / profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<String>,
@@ -148,6 +154,33 @@ pub struct ChangeConfigParams {
     /// Absent keeps the live failover policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_rate_policy: Option<FailoverRatePolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ChangeAttemptId(String);
+
+impl TryFrom<String> for ChangeAttemptId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !(1..=64).contains(&value.len())
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "change attempt_id must contain 1–64 ASCII letters, digits, hyphens or underscores",
+            );
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<ChangeAttemptId> for String {
+    fn from(id: ChangeAttemptId) -> Self {
+        id.0
+    }
 }
 
 fn nullable_delta<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>

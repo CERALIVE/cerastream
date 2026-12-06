@@ -420,6 +420,41 @@ async fn audio_mix_a_queued_noop_rebind_is_refused_once_stop_retires_the_mix() {
     assert!(refused_with(&error, "audio-mix-inactive"), "{error:?}");
 }
 
+/// GPT medium 2 (R2 and the live audio re-bind): the mix fence is a camera path.
+/// A client Stop accepted on the stream closes no session media at acceptance,
+/// as at base, so a re-bind to another card queued on the mix still opens
+/// through its fence until the stream's retirement retires it; only an operator
+/// Stop retires it at once. (A re-bind to the card a leg already reads never
+/// opens, so it cannot see the fence.)
+#[tokio::test]
+async fn audio_mix_a_client_stop_leaves_a_queued_rebind_to_the_retirement() {
+    use crate::engine::change_policy::ChangeDeadlines;
+    use cerastream_ipc::events::StopCause;
+
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    let legacy = crate::engine::start_attempt::LegacyStream::new().unwrap();
+    let id = legacy.id.clone();
+    live.h.engine.inner.lock().legacy_stream = Some(legacy);
+    live.h.engine.set_change_deadlines(ChangeDeadlines {
+        teardown_ms: 0,
+        ..ChangeDeadlines::PRODUCTION
+    });
+    let turn = live.h.mix.hold_turn().await;
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()), "the request waits its turn");
+    // The harness engine has no runner: acceptance is all that happens.
+    live.h
+        .engine
+        .stop_targeted(id, StopCause::Client, None)
+        .await
+        .unwrap();
+    drop(turn);
+    request
+        .await
+        .expect("a client Stop's acceptance retired the audio mix");
+}
+
 #[tokio::test]
 async fn audio_mix_stop_during_the_drain_refuses_the_rebind() {
     // Two seconds of delay: the drain is bound by that and the queues, over five seconds.

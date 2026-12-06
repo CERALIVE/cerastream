@@ -127,10 +127,7 @@ impl Session {
     /// matters. This keeps the shipped egress-liveness gate; unlike supervision,
     /// it does not treat a progressing reconnect as accepted media.
     fn is_producing(&self) -> bool {
-        self.pipeline.current_state() == gst::State::Playing
-            && self
-                .liveness
-                .advancing_at(self.origin.elapsed().as_millis() as u64)
+        producing(&self.pipeline, &self.liveness, self.origin)
     }
 
     /// The gate sample this session currently presents (Todo 9): whether it is
@@ -145,4 +142,15 @@ impl Session {
                 || self.reconnect_request.load(Ordering::Relaxed),
         }
     }
+}
+
+/// `pipeline_playing`'s one rule, shared by the session's own report and the
+/// authority reader's sample, which holds the graph only weakly.
+pub(super) fn producing(
+    pipeline: &gst::Pipeline,
+    liveness: &cerastream_core::liveness::FrameLiveness,
+    origin: std::time::Instant,
+) -> bool {
+    pipeline.current_state() == gst::State::Playing
+        && liveness.advancing_at(origin.elapsed().as_millis() as u64)
 }

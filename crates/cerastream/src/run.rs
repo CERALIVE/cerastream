@@ -53,6 +53,13 @@ fn preview_listen_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// The control server as `run` serves it: a peer that reads nothing while a
+/// Stop's reply is owed is closed after the engine's stall limit.
+fn control_server(engine: Arc<Engine>, handshake: HandshakeConfig) -> IpcServer {
+    IpcServer::new(engine as Arc<dyn EngineControl>, handshake)
+        .with_output_stall_limit(Engine::STOP_REPLY_STALL_LIMIT)
+}
+
 /// Run the engine + control plane until `SIGTERM`. Generic over [`Notifier`] so the
 /// e2e test can drive the real binary against a fake `$NOTIFY_SOCKET`.
 pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
@@ -129,8 +136,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
                 Some(history) => history.resolve().await,
                 None => None,
             };
-            let server = IpcServer::new(
-                engine.clone() as Arc<dyn EngineControl>,
+            let server = control_server(
+                engine.clone(),
                 HandshakeConfig {
                     previous_stream,
                     ..HandshakeConfig::default()
@@ -373,11 +380,30 @@ fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) {
 
 #[cfg(test)]
 mod tests {
-    use super::preview_listen_addr;
+    use std::sync::Arc;
+
+    use cerastream_core::config::Config;
+    use cerastream_hal::HardwareKind;
+    use cerastream_ipc::HandshakeConfig;
+
+    use super::{control_server, preview_listen_addr};
+    use crate::engine::Engine;
 
     #[test]
     fn preview_listener_is_loopback_only() {
         assert_eq!(preview_listen_addr(9997).ip().to_string(), "127.0.0.1");
         assert_eq!(preview_listen_addr(9997).port(), 9997);
+    }
+
+    /// W4: the server `run` serves closes a peer that stalls an owed Stop reply.
+    #[tokio::test]
+    async fn the_control_server_carries_the_stop_reply_stall_limit() {
+        gstreamer::init().unwrap();
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+        let server = control_server(engine, HandshakeConfig::default());
+        assert_eq!(
+            server.output_stall_limit(),
+            Some(Engine::STOP_REPLY_STALL_LIMIT)
+        );
     }
 }

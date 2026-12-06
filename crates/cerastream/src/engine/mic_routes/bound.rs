@@ -79,10 +79,14 @@ impl BoundAudio {
         self.local.as_ref().map(|_| &self.release)
     }
 
-    pub(in crate::engine) fn for_graph(&self, until: std::time::Instant) -> Arc<Self> {
+    pub(in crate::engine) fn for_graph(
+        &self,
+        until: std::time::Instant,
+        cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             local: self.local.clone(),
-            release: Arc::new(CaptureRelease::building(until)),
+            release: Arc::new(CaptureRelease::building(until, cancel)),
         })
     }
 
@@ -136,6 +140,7 @@ impl BoundAudio {
             spec
         };
         let factory: Arc<AudioSourceFactory> = Arc::new(move |_| {
+            release.admit()?;
             let deadline = Instant::from_std(release.deadline(BUDGET));
             if Instant::now() >= deadline
                 || !release.can_open()

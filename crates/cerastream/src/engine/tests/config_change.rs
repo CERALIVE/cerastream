@@ -135,7 +135,7 @@ fn production_deadlines_dominate_their_mechanisms() {
     );
     let after_gop = std::time::Instant::now();
     let end = after_gop + d.build().saturating_sub(GOP_PROBE_MAX);
-    let audio = CaptureRelease::building(end);
+    let audio = CaptureRelease::building(end, None);
     // Four mixed inputs can each run preflight, reopen READY independently,
     // move the bridge to PLAYING, wait for first delivery, and need NULL.
     let offered =

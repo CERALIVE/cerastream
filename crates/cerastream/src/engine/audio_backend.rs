@@ -184,12 +184,20 @@ impl super::Engine {
         self.audio_monitor.lock().start_initial(backend)
     }
 
-    pub(crate) fn prepare_audio_backend(
+    pub(super) async fn prepare_audio_backend(
         &self,
         audio: Option<&AudioConfig>,
+        bound: Option<AudioBackend>,
     ) -> Result<AudioBackend, EngineError> {
-        let backend = effective_audio_backend(self.cfg.lock().audio.backend, audio);
-        self.apply_audio_backend(backend)?;
+        let backend =
+            bound.unwrap_or_else(|| effective_audio_backend(self.cfg.lock().audio.backend, audio));
+        let monitor = Arc::clone(&self.audio_monitor);
+        let meter = Arc::clone(&self.audio_meter);
+        // Keep matching control requests while the old monitor stops and the
+        // replacement lists devices. The launch still owns the lifecycle turn.
+        tokio::task::spawn_blocking(move || apply_audio_backend(&monitor, &meter, backend))
+            .await
+            .map_err(|error| EngineError::Internal(format!("audio monitor worker: {error}")))??;
         Ok(backend)
     }
 

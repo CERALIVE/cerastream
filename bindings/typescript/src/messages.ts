@@ -42,12 +42,22 @@ export const startResultSchema = z.object({
 export type StartResult = z.infer<typeof startResultSchema>;
 
 // ---- 2. stop ----
+const changeAttemptIdSchema = z
+	.string()
+	.min(1)
+	.max(64)
+	.regex(/^[A-Za-z0-9_-]+$/);
+
 export const stopParamsSchema = z
 	.object({
 		reason: z.string().optional(),
 		// lifecycle-authority (additive): stop only this engine identity, and why.
 		attempt_id: startAttemptIdSchema.optional(),
 		cause: stopCauseSchema.optional(),
+		discard_change: changeAttemptIdSchema.optional(),
+	})
+	.refine((params) => params.discard_change === undefined || params.attempt_id !== undefined, {
+		message: 'discard_change requires a targeted stop',
 	})
 	.optional();
 export type StopParams = z.infer<typeof stopParamsSchema>;
@@ -452,6 +462,8 @@ export type GetCapabilitiesResult = z.infer<typeof getCapabilitiesResultSchema>;
 // source change renegotiates caps instead of going through `switch-input`.
 export const changeConfigParamsSchema = z
 	.object({
+		stream_id: startAttemptIdSchema.optional(),
+		attempt_id: changeAttemptIdSchema.optional(),
 		pipeline: z.string().optional(),
 		resolution: z.string().optional(), // "WxH" pixels, e.g. "3840x2160"
 		framerate: z.number().optional(),
@@ -467,9 +479,10 @@ export const changeConfigParamsSchema = z
 		composition: compositionConfigSchema.nullable().optional(),
 		failover_rate_policy: failoverRatePolicyInputSchema.optional(),
 	})
-	.refine((delta) => Object.keys(delta).length > 0, {
-		message: 'change-config delta must carry at least one field',
-	});
+	.refine(
+		({ stream_id, attempt_id, ...delta }) => Object.values(delta).some((v) => v !== undefined),
+		{ message: 'change-config delta must carry at least one field' },
+	);
 export type ChangeConfigParams = z.infer<typeof changeConfigParamsSchema>;
 
 // `Ok` for every phase the transaction actually reached — INCLUDING

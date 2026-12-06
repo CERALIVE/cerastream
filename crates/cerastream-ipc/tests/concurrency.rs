@@ -262,7 +262,7 @@ async fn authority_only_frames_cannot_evict_a_stalled_older_subscriber_edge() {
             .unwrap()
             .is_empty());
         // The ring is now exactly full of base events, the oldest a lifecycle edge.
-        bus.publish_lifecycle(Event::status(StreamState::Starting, false, None));
+        bus.publish_lifecycle(Event::status(StreamState::Starting, false, None), None);
         for _ in 1..DEFAULT_BUS_CAPACITY {
             bus.publish(error_event("fill".into()));
         }
@@ -273,7 +273,7 @@ async fn authority_only_frames_cannot_evict_a_stalled_older_subscriber_edge() {
             stop_cause: None,
             last_end: None,
         };
-        assert!(bus.publish_authority(changed).is_some());
+        assert!(bus.publish_authority(changed, None).is_some());
 
         assert_eq!(client.recv().await.unwrap()["params"]["type"], "error");
         let edge = client.recv().await.unwrap();

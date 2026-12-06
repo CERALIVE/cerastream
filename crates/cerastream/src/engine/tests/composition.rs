@@ -386,7 +386,8 @@ fn change_config_layout_path_keeps_the_live_pipeline_instance() {
     }
     let merged = start_params(next.clone());
 
-    let result = engine.run_live_composition_change("cc-live", merged, next.clone());
+    let result =
+        engine.run_live_composition_change("cc-live", merged.clone(), merged, next.clone());
 
     assert_eq!(result.phase, ConfigChangePhase::Applied);
     let inner = engine.inner.lock();

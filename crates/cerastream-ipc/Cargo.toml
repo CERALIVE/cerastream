@@ -35,7 +35,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.52", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[example]]

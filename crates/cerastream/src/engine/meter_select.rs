@@ -42,6 +42,20 @@ impl MeterTarget {
     }
 }
 
+/// [`idle_candidates`] over the registry's current devices.
+#[cfg(test)]
+pub(super) fn select_idle_candidates(
+    registry: &DeviceRegistry,
+    backend: AudioBackend,
+) -> Vec<MeterTarget> {
+    idle_candidates(&idle_devices(registry), backend)
+}
+
+/// The registry's devices, copied so selection can run after its lock is released.
+pub(super) fn idle_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
+    registry.list().into_iter().cloned().collect()
+}
+
 /// The idle meter's ALSA candidates in enumeration order: every audio device
 /// carrying an `alsa_card_id`, resolved to `hw:CARD=<id>` with its stable identity.
 ///
@@ -49,12 +63,11 @@ impl MeterTarget {
 /// card can actually deliver samples — a powered-off wireless receiver enumerates and
 /// opens exactly like a live mic — so [`super::audio_meter::AudioMeter::reconcile`] walks this list and
 /// demotes any candidate that owns the handle without producing audio.
-pub(super) fn select_idle_candidates(
-    registry: &DeviceRegistry,
+pub(super) fn idle_candidates(
+    devices: &[DiscoveredDevice],
     backend: AudioBackend,
 ) -> Vec<MeterTarget> {
-    let devices: Vec<DiscoveredDevice> = registry.list().into_iter().cloned().collect();
-    let identities = resolve_identities(&devices);
+    let identities = resolve_identities(devices);
     devices
         .iter()
         .zip(identities.iter())

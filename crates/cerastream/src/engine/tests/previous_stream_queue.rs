@@ -54,7 +54,10 @@ fn e4_empty_history_stays_absent_and_overflow_reports_off_the_publisher_in_fifo_
             }),
             ..AuthorityView::default()
         };
-        bus.publish_lifecycle(Event::status(StreamState::Idle, false, None).with_authority(&view));
+        bus.publish_lifecycle(
+            Event::status(StreamState::Idle, false, None).with_authority(&view),
+            None,
+        );
         match &published.try_recv().unwrap().params {
             Event::Status {
                 last_end: Some(end),

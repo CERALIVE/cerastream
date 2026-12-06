@@ -5,6 +5,7 @@ use std::sync::Arc;
 use cerastream_core::config::AudioBackend;
 use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::error::EngineError;
+use cerastream_transport::ReconnectCancel;
 
 use super::super::mic_routes::CaptureRelease;
 use super::audio_device_unavailable;
@@ -15,6 +16,37 @@ pub(crate) struct ResolvedAudioDevice {
     backend: AudioBackend,
     selection: String,
     target: AudioTarget,
+    pub(super) safety: AudioSafety,
+}
+
+/// Shared by probes, capture branches and live mixer rebinds of a graph.
+#[derive(Debug, Clone, Default)]
+pub(in crate::engine) struct AudioSafety {
+    pub(in crate::engine) cancel: Option<Arc<ReconnectCancel>>,
+    pub(in crate::engine) kept: Option<Arc<CaptureRelease>>,
+}
+
+impl AudioSafety {
+    pub(in crate::engine) fn admit(&self) -> Result<(), EngineError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.check().is_err())
+        {
+            return Err(EngineError::StartCancelled);
+        }
+        Ok(())
+    }
+
+    pub(in crate::engine) fn close(&self, element: &gstreamer::Element) -> bool {
+        if super::super::mic_routes::request_null(element) {
+            return true;
+        }
+        if let Some(kept) = &self.kept {
+            kept.retain_unconfirmed_close(element);
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +65,7 @@ impl ResolvedAudioDevice {
             backend,
             selection: selection.to_string(),
             target: AudioTarget::Roster(target.to_string()),
+            safety: AudioSafety::default(),
         }
     }
 
@@ -51,7 +84,13 @@ impl ResolvedAudioDevice {
                 node_name,
                 release,
             },
+            safety: AudioSafety::default(),
         }
+    }
+
+    pub(in crate::engine) fn with_safety(mut self, safety: AudioSafety) -> Self {
+        self.safety = safety;
+        self
     }
 
     pub(super) fn backend(&self) -> AudioBackend {

@@ -191,14 +191,21 @@ pub(super) fn run_probe_child(
     let build_end = owner.and_then(CaptureRelease::build_deadline);
     let local_end = Instant::now() + PROBE_DEADLINE;
     let end = build_end.map_or(local_end, |end| end.min(local_end));
+    let cancel = owner.and_then(CaptureRelease::cancel);
     let probe = move || {
-        if Instant::now() >= end {
-            return EncoderProbeVerdict::Inconclusive;
+        if cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.check().is_err())
+        {
+            return Err(EngineError::StartCancelled);
         }
-        match spawn() {
+        if Instant::now() >= end {
+            return Ok(EncoderProbeVerdict::Inconclusive);
+        }
+        Ok(match spawn() {
             Ok(child) => await_verdict(child, end),
             Err(_) => EncoderProbeVerdict::Inconclusive,
-        }
+        })
     };
     if let Some((owner, build_end)) = owner.zip(build_end) {
         // Reaping can outlive the caller. The same slot as capture owns the
@@ -211,9 +218,9 @@ pub(super) fn run_probe_child(
             return Err(super::change_policy::build_timeout());
         }
         return verdict
-            .ok_or_else(|| EngineError::Internal("guarded encoder probe did not settle".into()));
+            .ok_or_else(|| EngineError::Internal("guarded encoder probe did not settle".into()))?;
     }
-    Ok(probe())
+    probe()
 }
 
 fn await_verdict(mut child: std::process::Child, deadline: Instant) -> EncoderProbeVerdict {
@@ -282,7 +289,7 @@ mod tests {
         gst::Element::link_many([&video, &delay, sink.upcast_ref()]).unwrap();
         let start = Instant::now();
         let end = start + Duration::from_millis(1_400);
-        let owner = CaptureRelease::building(end);
+        let owner = CaptureRelease::building(end, None);
 
         let gop = super::super::probe::observe_gop(&pipeline, sink, start, Some(&owner)).unwrap();
         // One frame followed by EOS has no measurable keyframe cadence, so Auto

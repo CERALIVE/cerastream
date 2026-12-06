@@ -17,6 +17,8 @@ Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENT
 ## ROLE
 The sole CeraLive streaming engine: typed capture graphs, encode, bonded egress,
 control IPC, local preview and audio meter. Hardware receipts remain tuple-specific.
+Any targeted Stop cuts into Start, Apply, layout; capture rebuilds: operator
+Stop only. Limits: [the IPC schema](docs/adr/schema.md).
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types

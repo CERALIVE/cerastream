@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{AudioMeterHost, MeterSidecar, MeterSidecarPipeline, StartFailure};
-use cerastream_core::sources::DeviceRegistry;
+use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice};
 use cerastream_ipc::events::Event;
 
 use self::barrier::{Barrier, Program};
@@ -31,7 +31,21 @@ use self::demotion::Live;
 use self::mode::MeterMode;
 use self::quarantine::{CaptureRoute, Quarantine, ReleaseHealth};
 use super::meter_bridge::{drain_events, observation_to_event};
-use super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
+use super::meter_select::{idle_candidates, idle_devices, MeterTarget, MeterTargetKind};
+
+/// The registry's devices, copied under its lock; a tick selects only the backends it
+/// needs, after the lock is released.
+pub(super) struct MeterCandidates(Vec<DiscoveredDevice>);
+
+impl MeterCandidates {
+    pub(super) fn read(registry: &DeviceRegistry) -> Self {
+        Self(idle_devices(registry))
+    }
+
+    fn of(&self, backend: AudioBackend) -> Vec<MeterTarget> {
+        idle_candidates(&self.0, backend)
+    }
+}
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
 /// trait so selection and lifecycle policy are exercised against fake devices —
@@ -139,6 +153,11 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// Per-target consecutive-release-failure streaks and the backoff they
     /// trip; see [`quarantine`].
     release_health: ReleaseHealth,
+    /// The end marker a program's Stop published while no idle host or roster reported:
+    /// nothing else retains it, so hydration reproduces it from here. Cleared only when
+    /// something newer is published, the roster changes, or a program that took the
+    /// lease reaches PLAYING.
+    ended: Option<Event>,
 }
 
 impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
@@ -173,6 +192,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             quarantine: Vec::new(),
             release_health: ReleaseHealth::new(),
             targets: targets::Targets::new(),
+            ended: None,
         }
     }
 
@@ -282,11 +302,26 @@ impl<F: SidecarFactory> AudioMeter<F> {
             .is_none_or(|program| program.mode.takes_the_lease())
     }
 
+    #[cfg(test)]
     pub(crate) fn tick(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
+        let events = self.tick_with(&MeterCandidates::read(registry), now);
+        self.tick_report(events, now)
+    }
+
+    /// [`Self::tick`]'s device work, over candidates already read from the registry so
+    /// it runs without the registry lock. The program is reported by
+    /// [`Self::tick_report`], after the Stop fence.
+    pub(super) fn tick_with(&mut self, registry: &MeterCandidates, now: Instant) -> Vec<Event> {
         self.poll_quarantine();
         self.expire_barrier(now);
         self.drain_retiring_targets(now);
-        let mut candidates = select_idle_candidates(registry, self.backend);
+        let selected = registry.of(self.backend);
+        // Targets resolve in enumeration order; only the single preference is reordered.
+        let (mut candidates, targeted) = if self.targets.is_active() {
+            (selected.clone(), Some(selected))
+        } else {
+            (selected, None)
+        };
         self.preferred_first(&mut candidates);
         self.resolve_streaming_identity(&candidates);
         if !self.targets.is_active() {
@@ -308,12 +343,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             live.note_owner_window(now);
             events = drain_events(&mut live.host);
         }
-        events.extend(self.tick_targets(registry, now));
-        // The captures above still advance their leases and delivery health,
-        // but only the playing program may report while it owns the topic.
-        if let Some(report) = self.program_report_mut() {
-            return report.stall(now);
-        }
+        events.extend(self.tick_targets(registry, targeted, now));
         events
     }
 
@@ -394,6 +424,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         if started {
             self.confirm_barrier(now);
+            // A new lifecycle: the previous Stop's marker is not this program's state.
+            self.ended = None;
         } else {
             self.targets.forget_published();
         }
@@ -409,14 +441,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
         if !self.program_takes_the_lease() {
             return Vec::new();
         }
+        let owned = matches!(self.barrier(), Some(Barrier::Playing(_)));
         let prior = self.barrier_teardown(now);
-        let idle = if self.uses_exclusive_lease() {
-            self.with_host(|host| host.on_stream_stopping(now))
-        } else if prior.is_some() {
-            self.with_host(AudioMeterHost::resume_idle_reporting)
-        } else {
-            Vec::new()
-        };
+        let idle = self.hand_back(owned, |host| host.on_stream_stopping(now));
         self.report_program_end(prior, idle)
     }
 
@@ -425,6 +452,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// routing without touching the sidecar.
     pub(crate) fn stream_released(&mut self, now: Instant) -> Vec<Event> {
         let metered = self.program_takes_the_lease();
+        let owned = matches!(self.barrier(), Some(Barrier::Playing(_)));
         let prior = self.program.take().and_then(Program::into_last_report);
         if !metered {
             return Vec::new();
@@ -437,18 +465,30 @@ impl<F: SidecarFactory> AudioMeter<F> {
             }
             return self.report_program_end(prior, Vec::new());
         }
-        let idle = if self.uses_exclusive_lease() {
-            self.with_host(|host| host.on_stream_released(now))
-        } else if prior.is_some() {
-            self.with_host(AudioMeterHost::resume_idle_reporting)
-        } else {
-            Vec::new()
-        };
+        let idle = self.hand_back(owned, |host| host.on_stream_released(now));
         self.report_program_end(prior, idle)
     }
 
-    /// The current hydration snapshot for a late `audio-level` subscriber, or
-    /// `None` when no meter is configured (the server then sends no hydration).
+    /// The idle host's report as a program hands the meter back. While the program
+    /// `owned` the topic, reported or not, `tick_report` kept the shared idle host's
+    /// observations private: they are replaced, never restored.
+    fn hand_back(
+        &mut self,
+        owned: bool,
+        lease: impl FnOnce(&mut AudioMeterHost<F::Sidecar>),
+    ) -> Vec<Event> {
+        if self.uses_exclusive_lease() {
+            self.with_host(lease)
+        } else if owned {
+            self.with_host(AudioMeterHost::resume_idle_reporting)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The meter's current state: the playing program's report, the targets' aggregate or
+    /// the live host's state, `None` when there is none. Subscribers are hydrated from
+    /// [`Self::hydration`], which adds the retained end marker.
     pub(crate) fn snapshot(&self) -> Option<Event> {
         if let Some(Barrier::Playing(report)) = self.barrier() {
             return report.last.clone();
@@ -459,6 +499,23 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.live
             .as_ref()
             .map(|live| observation_to_event(&live.host.snapshot(), live.host.identity()))
+    }
+
+    /// What a subscriber is told on joining: the snapshot, or else the end marker a Stop
+    /// published while nothing else reported, so it never keeps an ended level.
+    pub(crate) fn hydration(&self) -> Option<Event> {
+        self.snapshot().or_else(|| self.ended.clone())
+    }
+
+    /// The bridge published `events`: anything but the retained end marker is newer.
+    /// An empty batch changes nothing.
+    pub(in crate::engine) fn note_published(&mut self, events: &[Event]) {
+        if events
+            .iter()
+            .any(|event| self.ended.as_ref() != Some(event))
+        {
+            self.ended = None;
+        }
     }
 
     /// (Re)build the live host when the selected device changes, but only while the

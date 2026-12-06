@@ -1,0 +1,136 @@
+//! Failed launches: verified custody of a failed graph, and one finish decision
+//! per launch kind.
+
+use super::*;
+
+impl Engine {
+    /// A failed launch's graph goes to verified custody. Whether the identity
+    /// ends is decided in the section that installs it.
+    pub(super) fn retire_failed_start(&self, session: Session, launch: Launch) {
+        self.audio_meter_stream_stopping();
+        let mut inner = self.inner.lock();
+        self.retire_failed_start_locked(&mut inner, session, launch, true);
+    }
+
+    /// With `inner` held; `restore` is false when the caller restored audio already.
+    pub(super) fn retire_failed_start_locked(
+        &self,
+        inner: &mut Inner,
+        session: Session,
+        launch: Launch,
+        restore: bool,
+    ) {
+        self.install_retirement(inner, session, restore && launch.owns_identity());
+        self.end_failed_launch(inner, launch);
+    }
+
+    /// A launch failure with a built graph: verified custody for a rebuild, a
+    /// scoped launch or a verified capture. An initial legacy launch unwinds as
+    /// before, and `fail_launch` decides its custody before anything is handed back.
+    pub(super) async fn fail_built(
+        &self,
+        err: EngineError,
+        mut session: Session,
+        unwind: bool,
+        launch: Launch,
+    ) -> EngineError {
+        let unverified = {
+            let inner = self.inner.lock();
+            launch.owns_identity() && inner.attempt_owner.is_none() && session.mic_release.is_none()
+        };
+        if !unverified {
+            self.retire_failed_start(session, launch);
+            return err;
+        }
+        if unwind {
+            super::unwind_legacy_start(&self.inner, &mut session).await;
+        }
+        self.fail_launch(err, Some(session), launch)
+    }
+
+    /// A failed launch's exit with no custody yet: `built` is an initial legacy
+    /// graph that unwound on its own, or none. A Stop accepted until the section
+    /// that ends the identity gets verified custody of `built`, and the idle
+    /// preview rearms only after that section, never ahead of the custody.
+    pub(super) fn fail_launch(
+        &self,
+        err: EngineError,
+        mut built: Option<Session>,
+        launch: Launch,
+    ) -> EngineError {
+        let mut inner = self.inner.lock();
+        let stopped = inner.stop_cuts_in(launch.cut_in());
+        if let Some(session) = built.take_if(|_| stopped) {
+            drop(inner);
+            // An accepted Stop stays accepted: verified custody, then reply.
+            self.retire_failed_start(session, launch);
+            return err;
+        }
+        if stopped {
+            self.leave_to_stop(&mut inner);
+            return EngineError::StartCancelled;
+        }
+        inner.assembling = None;
+        inner.rebuild_cancel = None;
+        self.project(&mut inner, StreamState::Idle, Step::Path(launch.cut_in()));
+        if !launch.owns_identity() {
+            // Terminal retirement or the replacement launch owns handback.
+            return err;
+        }
+        drop(inner);
+        // Return the audio-meter sidecar to the device on every post-handoff
+        // failure (a no-op/fenced when the handoff never advanced past idle).
+        self.audio_meter_confirm_stream(false);
+        #[cfg(test)]
+        self.runner.seams.failed_start_between();
+        let mut inner = self.restore_until_stable("after failed start");
+        // A Stop accepted since the first section gets the same custody; its
+        // handback rearms the idle preview once the release is proved.
+        if let Some(session) = built.take_if(|_| inner.stop_cuts_in(launch.cut_in())) {
+            self.retire_failed_start_locked(&mut inner, session, launch, true);
+            return err;
+        }
+        // The end derives its state in this section. A Stop accepted since the
+        // first section moves the identity into the slot that proves its release
+        // (`end_current`); that slot's handback rearms the idle preview.
+        let state = self.project(&mut inner, StreamState::Idle, Step::Ending);
+        let edge = Self::state_edge(&inner, state);
+        self.end_current(&mut inner, Some(edge));
+        let handed_back = inner.retiring.is_some();
+        drop(inner);
+        // Re-arm the idle preview (leave_session rebuilds it if a consumer is still
+        // connected), mirroring the stop teardown. Nothing verified that the failed
+        // graph released its devices, so this waits until no Stop can claim it.
+        if !handed_back {
+            self.preview_leg.leave_session();
+        }
+        err
+    }
+
+    /// A failed launch's graph is in its slot. A rebuild's identity stays with the
+    /// change that owns it, projected for that change's path; a fresh launch's
+    /// identity moves into the slot, projected Stopping, never Idle, while an
+    /// accepted Stop awaits its release.
+    fn end_failed_launch(&self, inner: &mut Inner, launch: Launch) {
+        // The launch is over: its token must not be cancelled by a later Stop.
+        inner.rebuild_cancel = None;
+        if !launch.owns_identity() {
+            self.project(inner, StreamState::Idle, Step::Path(launch.cut_in()));
+            return;
+        }
+        let state = self.project(inner, StreamState::Idle, Step::Ending);
+        let edge = (state == StreamState::Idle).then(|| Self::state_edge(inner, state));
+        self.end_current(inner, edge);
+    }
+
+    pub(super) fn retire_failed_capture(
+        &self,
+        release: Arc<crate::engine::mic_routes::CaptureRelease>,
+        launch: Launch,
+    ) {
+        self.audio_meter_stream_stopping();
+        let mut inner = self.inner.lock();
+        self.install_capture_retirement(&mut inner, release, launch.owns_identity());
+        self.end_failed_launch(&mut inner, launch);
+    }
+}

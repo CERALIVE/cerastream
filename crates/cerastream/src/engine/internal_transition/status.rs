@@ -71,8 +71,8 @@ pub(super) fn internal_transition_failed_error(reason: &str) -> Event {
 
 pub(super) fn publish_terminal_idle(engine: &Engine) {
     let mut inner = engine.inner.lock();
-    inner.state = StreamState::Idle;
     inner.current_params = None;
     inner.intent.projection_diverged = false;
-    engine.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
+    // An accepted Stop's identity, now in its slot, stays Stopping until released.
+    engine.publish_terminal(&mut inner);
 }

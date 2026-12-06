@@ -25,7 +25,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
+use cerastream_ipc::messages::{
+    AppliedBitrate, BitrateControl, SetBitrateParams, SetBitrateResult,
+};
 
+use super::encode::{encoder_bitrate_kbps, floor_bitrate_kbps, set_encoder_bitrate};
 use super::pipeline::kbps_to_bps_i32;
 use super::Session;
 
@@ -170,6 +175,71 @@ impl Session {
         if let Some(saved) = self.standby_saved_bounds.take() {
             self.bounds.set(saved);
         }
+    }
+}
+
+impl super::Engine {
+    /// `set-bitrate` on the live encoder, moved from the facade with no behavior change.
+    pub(super) fn set_bitrate_impl(
+        &self,
+        params: &SetBitrateParams,
+    ) -> Result<SetBitrateResult, EngineError> {
+        let mut inner = self.inner.lock();
+        let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
+        // Passthrough has no encoder to drive: return the typed non-applied result
+        // (`applied` echoes the request, but `bitrate_control: source-fixed` +
+        // `reason: passthrough` report it was NOT applied) rather than dereference a
+        // `None` encoder or silently pretend adaptation happened.
+        if session.encoder.is_none() {
+            return Ok(SetBitrateResult {
+                applied: AppliedBitrate {
+                    max_bitrate: params.max_bitrate,
+                },
+                bitrate_control: Some(BitrateControl::SourceFixed),
+                reason: Some("passthrough".to_string()),
+            });
+        }
+        let live = session.bounds.get();
+        if params.max_bitrate < live.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
+            return Err(EngineError::BitrateOutOfRange {
+                min: live.min_kbps,
+                max: MAX_BITRATE_CEILING_KBPS,
+                got: params.max_bitrate,
+            });
+        }
+        let encoder = session
+            .encoder
+            .clone()
+            .expect("transcode session has an encoder");
+        // Cap the running encode down to the new ceiling, then floor it so a stale
+        // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
+        // through the encoder's HAL-resolved property name and unit.
+        let current_kbps =
+            encoder_bitrate_kbps(&encoder, session.bitrate_property, session.bitrate_unit);
+        let target_kbps = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);
+        set_encoder_bitrate(
+            &encoder,
+            session.bitrate_property,
+            session.bitrate_unit,
+            target_kbps,
+        )?;
+        session
+            .bounds
+            .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
+        drop(inner);
+
+        self.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: params.max_bitrate,
+            max_bitrate: params.max_bitrate,
+        });
+        Ok(SetBitrateResult {
+            applied: AppliedBitrate {
+                max_bitrate: params.max_bitrate,
+            },
+            bitrate_control: Some(BitrateControl::Encoder),
+            reason: None,
+        })
     }
 }
 

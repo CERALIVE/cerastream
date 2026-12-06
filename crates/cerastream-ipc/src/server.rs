@@ -6,34 +6,28 @@
 //! is an independent task driven by a single `select!` loop that multiplexes
 //! inbound requests and outbound events over the one write half — so writes never
 //! interleave and a vanished or wedged client tears down only its own task, never
-//! stalling another (ADR-0002 §6).
+//! stalling another (ADR-0002 §6). A line once started is finished before the next
+//! begins while reading and dispatch go on; a parsed `stop` holds back new event
+//! lines so its reply follows the line already going out.
 
-use std::collections::VecDeque;
-use std::future::Future;
+mod call;
+mod connection;
+mod events;
+mod outbox;
+mod requests;
+mod subscription;
+
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures::StreamExt;
-use tokio::io::AsyncWriteExt;
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::broadcast;
-use tokio_util::codec::LinesCodecError;
-use tracing::{debug, error, info, warn};
+use tokio::net::UnixListener;
+use tracing::{error, info, warn};
 
-use crate::bus::{EventAudience, EventBus};
-use crate::codec::{line_reader, parse_request, ParsedLine};
-use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV, MAX_LINE_BYTES};
-use crate::dispatch::{handle_connected_method, Dispatch, DispatchError, HandshakeConfig};
+use crate::bus::EventBus;
+use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV};
+use crate::dispatch::HandshakeConfig;
 use crate::engine::EngineControl;
-use crate::error::{RpcErrorCode, PARSE_ERROR_NUMERIC, PROTOCOL_PARSE_ERROR};
-use crate::events::EventEnvelope;
-use crate::messages::EventTopic;
-use crate::protocol::{ErrorResponse, Request, RequestId, Response};
-use crate::start_attempt::StartConnection;
-
-const SCOPED_READ_AHEAD_LINES: usize = 64;
 
 /// Resolve the control-plane socket path, honoring the `CERASTREAM_IPC_DIR`
 /// override (defaults to `/run/cerastream/control.sock` — ADR-0002 §3).
@@ -109,6 +103,7 @@ pub struct IpcServer {
     engine: Arc<dyn EngineControl>,
     bus: EventBus,
     handshake: Arc<HandshakeConfig>,
+    output_stall_limit: Option<Duration>,
 }
 
 impl IpcServer {
@@ -116,11 +111,27 @@ impl IpcServer {
     #[must_use]
     pub fn new(engine: Arc<dyn EngineControl>, handshake: HandshakeConfig) -> Self {
         let _ = crate::instance_id();
+        Arc::clone(&engine).serving();
         Self {
             engine,
             bus: EventBus::new(),
             handshake: Arc::new(handshake),
+            output_stall_limit: None,
         }
+    }
+
+    /// Close a connection whose peer reads nothing for `limit` while a Stop's reply
+    /// is owed to it. That is a connection failure; the Stop's own outcome stands.
+    #[must_use]
+    pub fn with_output_stall_limit(mut self, limit: Duration) -> Self {
+        self.output_stall_limit = Some(limit);
+        self
+    }
+
+    /// The stall limit set by [`Self::with_output_stall_limit`], if any.
+    #[must_use]
+    pub fn output_stall_limit(&self) -> Option<Duration> {
+        self.output_stall_limit
     }
 
     /// Build a server with the default handshake (`cerastream-ipc/1` + this crate's
@@ -148,448 +159,6 @@ impl IpcServer {
             });
         }
     }
-
-    async fn handle_connection(self, stream: UnixStream) {
-        let (read_half, mut write) = stream.into_split();
-        let mut framed = line_reader(read_half);
-
-        let mut handshaked = false;
-        let connection = StartConnection::next();
-        // Drop the guard before the socket halves, so EOF at the peer also
-        // orders cleanup of this connection's scoped work.
-        let _connection_close = ConnectionClose {
-            engine: self.engine.as_ref(),
-            connection,
-        };
-        let mut negotiated = None;
-        let mut subscription = Subscription::default();
-        let mut inflight: Option<InFlight<'_>> = None;
-        let mut read_ahead = VecDeque::<String>::new();
-        let mut queued_bytes = 0;
-
-        debug!("connection opened");
-
-        loop {
-            let watch_close = inflight.as_ref().is_some_and(|call| call.scoped_start);
-            tokio::select! {
-                // Dispatch remains serial. Only scoped Start reads ahead: a
-                // queued Start must see EOF before its reservation can be used.
-                line = async {
-                    if !watch_close {
-                        if let Some(raw) = read_ahead.pop_front() {
-                            queued_bytes -= raw.len() + 1;
-                            return Some(Ok(raw));
-                        }
-                    }
-                    framed.next().await
-                }, if inflight.is_none() || watch_close => {
-                    match line {
-                        None => {
-                            info!("connection closed by peer");
-                            break;
-                        }
-                        Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
-                            warn!("line exceeded the 1 MiB cap; closing connection (fatal framing error)");
-                            break;
-                        }
-                        Some(Err(e)) => {
-                            info!(error = %e, "read error; closing connection");
-                            break;
-                        }
-                        Some(Ok(raw)) => {
-                            if watch_close {
-                                queued_bytes += raw.len() + 1;
-                                if queued_bytes > MAX_LINE_BYTES + 1 || read_ahead.len() == SCOPED_READ_AHEAD_LINES {
-                                    warn!("too much pipelined input during scoped Start; closing connection");
-                                    break;
-                                }
-                                read_ahead.push_back(raw);
-                                continue;
-                            }
-                            match self.begin_request(&raw, &mut write, handshaked, negotiated).await {
-                                Err(()) => {
-                                    info!("write failed (peer gone); closing connection");
-                                    break;
-                                }
-                                Ok(started) => inflight = started,
-                            }
-                        }
-                    }
-                }
-                (id, capabilities_call, outcome) = drive_inflight(&mut inflight) => {
-                    if capabilities_call {
-                        negotiated = advertises_scoped_start(&outcome).then_some(connection);
-                    }
-                    if self
-                        .finish_request(id, outcome, &mut write, &mut handshaked, &mut subscription)
-                        .await
-                        .is_err()
-                    {
-                        info!("write failed (peer gone); closing connection");
-                        break;
-                    }
-                }
-                event = next_event(&mut subscription.receiver) => {
-                    match event {
-                        Some(Ok(envelope)) => {
-                            if subscription.accepts(&envelope)
-                                && !self.bus.is_fenced(&envelope)
-                                && subscription.write_event(&mut write, &envelope).await.is_err()
-                            {
-                                info!("write failed pushing event (peer gone); closing connection");
-                                break;
-                            }
-                        }
-                        Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                            warn!(skipped, "subscriber lagged; some events dropped (will resync)");
-                            if subscription.resync(&self, &mut write).await.is_err() {
-                                info!("write failed resyncing a lagged subscriber; closing connection");
-                                break;
-                            }
-                        }
-                        Some(Err(broadcast::error::RecvError::Closed)) => {
-                            subscription.receiver = None;
-                        }
-                        None => unreachable!("next_event only yields while subscribed"),
-                    }
-                }
-            }
-        }
-
-        debug!("connection task finished");
-    }
-
-    /// Parse one inbound line and START its dispatch, without awaiting it.
-    ///
-    /// A malformed line is answered here and completes nothing (`Ok(None)`); a
-    /// real request yields the pending call for the loop's own `select!` arm.
-    /// `Err(())` means the write failed and the connection is finished.
-    async fn begin_request(
-        &self,
-        raw: &str,
-        write: &mut OwnedWriteHalf,
-        handshaked: bool,
-        negotiated: Option<StartConnection>,
-    ) -> Result<Option<InFlight<'_>>, ()> {
-        match parse_request(raw) {
-            ParsedLine::Malformed(detail) => {
-                debug!(%detail, "malformed line; replying with a recoverable parse error");
-                let resp = ErrorResponse::protocol(
-                    None,
-                    PARSE_ERROR_NUMERIC,
-                    PROTOCOL_PARSE_ERROR,
-                    "Parse error",
-                );
-                write_line(write, &resp).await.map_err(|_| ())?;
-                Ok(None)
-            }
-            ParsedLine::Request(req) => {
-                let id = req.id.clone();
-                let capabilities_call = req.method == "get-capabilities";
-                let scoped_start = negotiated.is_some()
-                    && matches!(req.method.as_str(), "start" | "start-verified")
-                    && req
-                        .params
-                        .as_ref()
-                        .is_some_and(|params| params.get("attempt_id").is_some());
-                let fut = Box::pin(drive_request(
-                    Arc::clone(&self.engine),
-                    Arc::clone(&self.handshake),
-                    handshaked,
-                    negotiated,
-                    *req,
-                ));
-                Ok(Some(InFlight {
-                    id,
-                    capabilities_call,
-                    scoped_start,
-                    fut,
-                }))
-            }
-        }
-    }
-
-    /// Apply a completed dispatch: mutate the connection's handshake/subscription
-    /// state and write the response. Runs on the loop, so writes stay serialized.
-    async fn finish_request(
-        &self,
-        id: RequestId,
-        outcome: Result<Dispatch, DispatchError>,
-        write: &mut OwnedWriteHalf,
-        handshaked: &mut bool,
-        subscription: &mut Subscription,
-    ) -> std::io::Result<()> {
-        match outcome {
-            Ok(Dispatch::Reply(value)) => write_line(write, &Response::new(id, value)).await,
-            Ok(Dispatch::Handshake(value)) => {
-                *handshaked = true;
-                debug!("handshake complete");
-                write_line(write, &Response::new(id, value)).await
-            }
-            Ok(Dispatch::Subscribe {
-                result,
-                topics: subscribed,
-                status_snapshot,
-                authority,
-            }) => {
-                let requested_mode = subscribed
-                    .contains(&EventTopic::Status)
-                    .then_some((status_snapshot, authority));
-                if let (Some(current), Some(requested)) = (subscription.status_mode, requested_mode)
-                {
-                    if current != requested {
-                        // An older client's conflict keeps today's exact reply.
-                        let message = if current.1 || requested.1 {
-                            "Changing status snapshot or authority mode requires a new connection"
-                        } else {
-                            "Changing status snapshot mode requires a new connection"
-                        };
-                        let error = ErrorResponse::application(
-                            Some(id),
-                            RpcErrorCode::ParamsInvalid,
-                            message,
-                            None,
-                        );
-                        return write_line(write, &error).await;
-                    }
-                }
-                let (receiver, snapshot) = if authority {
-                    // Join first so nothing after the engine's snapshot cut can
-                    // be missed. The watermark filters any already queued status.
-                    let receiver = self.bus.subscribe_authority();
-                    (receiver, self.engine.authority_snapshot(&self.bus))
-                } else if status_snapshot {
-                    self.bus.subscribe_with_status()
-                } else {
-                    (self.bus.subscribe(), None)
-                };
-                *subscription = Subscription {
-                    receiver: Some(receiver),
-                    status_mode: requested_mode.or(subscription.status_mode),
-                    status_snapshot: snapshot.is_some(),
-                    authority: authority && snapshot.is_some(),
-                    resync_floor: snapshot.as_ref().map_or(0, |frame| frame.authority_seq),
-                    topics: subscribed,
-                };
-                debug!(
-                    count = subscription.topics.len(),
-                    "client subscribed to event topics"
-                );
-                write_line(write, &Response::new(id, result)).await?;
-                if let Some(snapshot) = snapshot {
-                    write_line(write, &subscription.numbered(snapshot)).await?;
-                }
-                // Hydrate a late audio-level subscriber with one snapshot so
-                // it renders the correct meter state immediately, even if it
-                // connected mid-handoff (ADR-0007 §8). Sent to THIS client
-                // only (not the shared bus), after the subscribe reply.
-                if subscription.topics.contains(&EventTopic::AudioLevel) {
-                    if let Some(snapshot) = self.engine.audio_meter_snapshot().await {
-                        let env = EventEnvelope::new(snapshot);
-                        write_line(write, &env).await?;
-                    }
-                }
-                Ok(())
-            }
-            Err(dispatch_err) => write_line(write, &dispatch_err.into_response(Some(id))).await,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Subscription {
-    receiver: Option<broadcast::Receiver<Arc<EventEnvelope>>>,
-    topics: Vec<EventTopic>,
-    // The first status subscription fixes the mode (snapshot, authority) even if
-    // topics change later, so one socket never mixes sequence spaces.
-    status_mode: Option<(bool, bool)>,
-    status_snapshot: bool,
-    /// Receives lifecycle status frames only, and a fresh snapshot after a lag.
-    authority: bool,
-    /// After a lag resync, status frames older than the snapshot are skipped.
-    resync_floor: u64,
-}
-
-impl Subscription {
-    fn accepts(&self, event: &EventEnvelope) -> bool {
-        let topic = event.params.topic();
-        if !self.topics.contains(&topic) {
-            return false;
-        }
-        if topic != EventTopic::Status {
-            return true;
-        }
-        if self.authority {
-            return event.lifecycle && event.authority_seq >= self.resync_floor;
-        }
-        event.audience != EventAudience::Authority
-            && (!self.status_snapshot || event.audience == EventAudience::Everyone)
-    }
-
-    /// After a lag, an authority subscriber never misses a lifecycle fact: it
-    /// gets the current lifecycle, then only newer frames. Others just resume.
-    async fn resync(
-        &mut self,
-        server: &IpcServer,
-        write: &mut OwnedWriteHalf,
-    ) -> std::io::Result<()> {
-        if !self.authority {
-            return Ok(());
-        }
-        let Some(snapshot) = server.engine.authority_snapshot(&server.bus) else {
-            return Ok(());
-        };
-        self.resync_floor = snapshot.authority_seq;
-        write_line(write, &self.numbered(snapshot)).await
-    }
-
-    /// A snapshot in this subscription's numbering: an authority subscriber's
-    /// watermark is its own order of lifecycle facts.
-    fn numbered(&self, mut snapshot: EventEnvelope) -> EventEnvelope {
-        if self.authority {
-            snapshot.stamp_authority_capture_transition();
-            snapshot.params.set_seq(snapshot.authority_seq);
-        }
-        snapshot
-    }
-
-    async fn write_event(
-        &self,
-        write: &mut OwnedWriteHalf,
-        event: &EventEnvelope,
-    ) -> std::io::Result<()> {
-        if self.status_snapshot && event.params.topic() == EventTopic::Status {
-            let mut opted_in = event.clone();
-            let seq = if self.authority {
-                opted_in.stamp_authority_capture_transition();
-                event.authority_seq
-            } else {
-                event.params.seq()
-            };
-            opted_in.params.set_seq(seq.saturating_add(1));
-            return write_line(write, &opted_in).await;
-        }
-        write_line(write, event).await
-    }
-}
-
-struct ConnectionClose<'a> {
-    engine: &'a dyn EngineControl,
-    connection: StartConnection,
-}
-
-impl Drop for ConnectionClose<'_> {
-    fn drop(&mut self) {
-        self.engine.start_connection_closed(self.connection);
-    }
-}
-
-/// The one dispatch a connection may have running, held so the connection's
-/// `select!` can poll it as a peer of the event arm rather than awaiting it inside
-/// the inbound arm.
-struct InFlight<'a> {
-    id: RequestId,
-    capabilities_call: bool,
-    scoped_start: bool,
-    fut: Pin<Box<dyn Future<Output = Result<Dispatch, DispatchError>> + Send + 'a>>,
-}
-
-/// Drive the in-flight dispatch to completion; pends forever when there is none.
-///
-/// Cancellation-safe by construction, which is what makes it usable in a
-/// `select!` beside the event arm: the boxed future lives in `inflight`, not in
-/// this future, so losing a race merely stops polling it — no progress is lost
-/// and no dispatch is ever started twice.
-async fn drive_inflight<'a>(
-    inflight: &mut Option<InFlight<'a>>,
-) -> (RequestId, bool, Result<Dispatch, DispatchError>) {
-    let outcome = match inflight.as_mut() {
-        Some(entry) => entry.fut.as_mut().await,
-        None => std::future::pending().await,
-    };
-    let request = inflight
-        .take()
-        .expect("an outcome implies the dispatch was present");
-    (request.id, request.capabilities_call, outcome)
-}
-
-async fn drive_request(
-    engine: Arc<dyn EngineControl>,
-    handshake: Arc<HandshakeConfig>,
-    handshaked: bool,
-    negotiated: Option<StartConnection>,
-    req: Request,
-) -> Result<Dispatch, DispatchError> {
-    let permit = if handshaked
-        && matches!(
-            req.method.as_str(),
-            "start" | "start-verified" | "stop" | "cancel-start" | "change-config"
-        ) {
-        engine
-            .lifecycle_permit()
-            .map_err(crate::dispatch::engine_fail)?
-    } else {
-        None
-    };
-    let owned = permit.is_some();
-    let dispatch = async move {
-        let _permit = permit;
-        handle_connected_method(
-            engine.as_ref(),
-            &handshake,
-            handshaked,
-            negotiated,
-            &req.method,
-            req.params,
-        )
-        .await
-    };
-    if owned {
-        return tokio::spawn(dispatch).await.map_err(|error| {
-            crate::dispatch::engine_fail(crate::error::EngineError::Internal(format!(
-                "lifecycle task failed: {error}"
-            )))
-        })?;
-    }
-    dispatch.await
-}
-
-fn advertises_scoped_start(outcome: &Result<Dispatch, DispatchError>) -> bool {
-    let Ok(Dispatch::Reply(value)) = outcome else {
-        return false;
-    };
-    value["features"].as_array().is_some_and(|features| {
-        features
-            .iter()
-            .any(|feature| feature == crate::constants::ATTEMPT_SCOPED_START_FEATURE)
-    })
-}
-
-/// Await the next event while subscribed; pends forever when not subscribed so the
-/// `select!` event arm is simply never ready until a `subscribe-events` lands.
-async fn next_event(
-    sub: &mut Option<broadcast::Receiver<Arc<EventEnvelope>>>,
-) -> Option<Result<Arc<EventEnvelope>, broadcast::error::RecvError>> {
-    match sub {
-        Some(rx) => Some(rx.recv().await),
-        None => std::future::pending().await,
-    }
-}
-
-async fn write_line<T: serde::Serialize>(
-    write: &mut OwnedWriteHalf,
-    value: &T,
-) -> std::io::Result<()> {
-    let line = match serde_json::to_string(value) {
-        Ok(s) => s,
-        Err(e) => {
-            error!(error = %e, "failed to serialize an outgoing message");
-            return Err(std::io::Error::other(e));
-        }
-    };
-    write.write_all(line.as_bytes()).await?;
-    write.write_all(b"\n").await?;
-    write.flush().await
 }
 
 #[cfg(test)]

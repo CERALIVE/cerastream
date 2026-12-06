@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{AudioMeterHost, MeterObservation, MeterOwner, MeterSidecar};
-use cerastream_core::sources::{AlsaPcmSpec, DeviceRegistry};
+use cerastream_core::sources::AlsaPcmSpec;
 use cerastream_ipc::constants::AUDIO_SILENCE_INPUT_ID;
 use cerastream_ipc::events::{
     AudioInputLevel, AudioInputMeterState, Event, MeterInputState, MeterOwner as WireOwner,
@@ -25,11 +25,11 @@ use cerastream_ipc::events::{
 use cerastream_ipc::messages::MeterTarget as WireTarget;
 
 use super::super::audio_backend::backend_from_wire;
-use super::super::meter_select::{select_idle_candidates, MeterTarget, MeterTargetKind};
+use super::super::meter_select::{MeterTarget, MeterTargetKind};
 use super::demotion::{Live, SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
 use super::program_report::EMIT_INTERVAL;
 use super::quarantine::CaptureRoute;
-use super::{AudioMeter, SidecarFactory};
+use super::{AudioMeter, MeterCandidates, SidecarFactory};
 
 /// The peak under which a delivering input reads `quiet`: the -60 dBFS floor the
 /// operator's meter draws as an empty bar.
@@ -315,6 +315,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let changed = self.targets.list != targets;
         self.targets.list = targets.to_vec();
         self.regroup_targets();
+        if changed {
+            self.ended = None;
+        }
         changed
     }
 
@@ -367,12 +370,20 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.retire_sidecar(sidecar, live.route, now);
     }
 
-    pub(super) fn tick_targets(&mut self, registry: &DeviceRegistry, now: Instant) -> Vec<Event> {
-        if !self.targets.is_active() {
+    /// `selected` is the configured backend's candidates, `None` with no targets.
+    pub(super) fn tick_targets(
+        &mut self,
+        registry: &MeterCandidates,
+        selected: Option<Vec<MeterTarget>>,
+        now: Instant,
+    ) -> Vec<Event> {
+        let Some(selected) = selected else {
             return Vec::new();
-        }
-        let alsa = select_idle_candidates(registry, AudioBackend::Alsa);
-        let pipewire = select_idle_candidates(registry, AudioBackend::Pipewire);
+        };
+        let (alsa, pipewire) = match self.backend {
+            AudioBackend::Alsa => (selected, registry.of(AudioBackend::Pipewire)),
+            AudioBackend::Pipewire => (registry.of(AudioBackend::Alsa), selected),
+        };
         let registry_lists_cards = self.backend == AudioBackend::Alsa;
         // Retire displaced owners before any new admission, independent of roster order.
         let mut openings = Vec::new();
@@ -528,5 +539,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 }
 
+#[cfg(test)]
+#[path = "targets/tests/busy_meter.rs"]
+mod busy_meter;
 #[cfg(test)]
 mod tests;

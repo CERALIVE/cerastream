@@ -357,6 +357,14 @@ impl SrtTransport {
 }
 
 impl Transport for SrtTransport {
+    fn start_cancellable(
+        &self,
+        cfg: &TransportConfig,
+        cancel: &ReconnectCancel,
+    ) -> Result<(), TransportError> {
+        self.reconnect(cfg, cancel)
+    }
+
     fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError> {
         // FEC reduces the per-packet payload to leave room for its extra header;
         // the chunk size must match what `connect` hands SRTO_PAYLOADSIZE. With

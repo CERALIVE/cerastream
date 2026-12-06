@@ -91,6 +91,7 @@ impl Engine {
     /// jobs, drain accepted work, then tear down in the ADR-0005 order.
     pub async fn shutdown(&self) {
         self.lifecycle_jobs.seal_and_drain().await;
+        self.close_runner().await;
         {
             let mut inner = self.inner.lock();
             inner.intent.clear_transaction();
@@ -99,7 +100,16 @@ impl Engine {
             inner.cancel_capture_transition();
         }
         let _lifecycle = self.lifecycle.lock().await;
-        if self.inner.lock().attempt_owner.is_some() {
+        let retire = {
+            let inner = self.inner.lock();
+            // A legacy stream with an accepted Stop ends with its cause, retired.
+            inner.attempt_owner.is_some()
+                || inner
+                    .legacy_stream
+                    .as_ref()
+                    .is_some_and(|legacy| legacy.record.accepted())
+        };
+        if retire {
             self.retire_current_stream(true);
         }
         let idle_reload = self
@@ -120,7 +130,7 @@ impl Engine {
         }
         let session = {
             let mut inner = self.inner.lock();
-            inner.state = StreamState::Stopping;
+            inner.write_state(StreamState::Stopping);
             inner.current_params = None;
             inner.session.take()
         };
@@ -129,6 +139,6 @@ impl Engine {
             teardown_off_worker(session).await;
         }
         self.preview_leg.leave_session();
-        self.inner.lock().state = StreamState::Idle;
+        self.inner.lock().write_state(StreamState::Idle);
     }
 }

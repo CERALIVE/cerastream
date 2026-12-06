@@ -244,11 +244,21 @@ struct Rebind {
 
 impl Rebind {
     fn run(self, turn: Turn) -> Answer {
+        let job = {
+            let inner = self.inner.lock();
+            if owns_graph(&inner, &self.mix) && !inner.operator_stop_matched() {
+                self.mix.safety.kept.as_ref().map(|kept| kept.hold_job())
+            } else {
+                None
+            }
+        };
         let (outcome, unread) = self.apply();
         let pipeline = self.pipeline.clone();
+        let safety = self.mix.safety.clone();
         let close = move || {
+            let _job = job;
             for capture in unread {
-                graph::release(&pipeline, capture);
+                graph::release(&pipeline, capture, &safety);
             }
         };
         let turn = if outcome.is_err() && owns_graph(&self.inner.lock(), &self.mix) {
@@ -279,7 +289,7 @@ impl Rebind {
 
     /// The outcome, and the captures no leg reads any more.
     fn apply(&self) -> (Result<(), EngineError>, Vec<Capture>) {
-        if !owns_graph(&self.inner.lock(), &self.mix) {
+        if self.mix.fence.retired() || !owns_graph(&self.inner.lock(), &self.mix) {
             return (Err(invalid("audio-mix-inactive")), Vec::new());
         }
         #[cfg(test)]
@@ -549,12 +559,13 @@ impl ProgramAudioMix {
             origin: StartOrigin::Operator,
             factory: &self.factory,
             bound: self.bound.as_deref(),
+            safety: &self.safety,
         };
         open.capture(key, serial, registry, false)
             .and_then(|capture| {
                 #[cfg(test)]
                 self.reach("starting-capture");
-                graph::start(pipeline, capture)
+                graph::start(pipeline, capture, &self.safety)
             })
             .map_err(|error| match error {
                 EngineError::Internal(_) if key != AUDIO_SILENCE_INPUT_ID => {

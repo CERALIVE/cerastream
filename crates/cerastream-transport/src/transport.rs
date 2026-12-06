@@ -271,6 +271,24 @@ pub trait Transport: Send + Sync {
     /// Connect / open the egress. Failure is reported, never panicked.
     fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError>;
 
+    /// Dial for a rebuild. A backend without an interruptible handshake still
+    /// closes a late success before handing control back to the caller.
+    fn start_cancellable(
+        &self,
+        cfg: &TransportConfig,
+        cancel: &ReconnectCancel,
+    ) -> Result<(), TransportError> {
+        cancel.check()?;
+        let result = self.start(cfg);
+        if let Err(error) = cancel.check() {
+            if result.is_ok() {
+                self.stop();
+            }
+            return Err(error);
+        }
+        result
+    }
+
     /// Replace a failed connection on the egress worker. Implementations that
     /// cannot interrupt `start` must finish the call and close any late success.
     fn reconnect(
@@ -280,15 +298,7 @@ pub trait Transport: Send + Sync {
     ) -> Result<(), TransportError> {
         cancel.check()?;
         self.stop();
-        cancel.check()?;
-        let result = self.start(cfg);
-        if let Err(cancelled) = cancel.check() {
-            if result.is_ok() {
-                self.stop();
-            }
-            return Err(cancelled);
-        }
-        result
+        self.start_cancellable(cfg, cancel)
     }
 
     /// Hand one encoded payload to the transport. The impl owns its OWN framing

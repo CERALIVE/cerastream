@@ -82,6 +82,8 @@ type ArmedRestart = (AudioBackend, mpsc::Sender<()>, mpsc::Receiver<()>);
 #[derive(Default)]
 struct GatedMonitor {
     armed: parking_lot::Mutex<std::collections::VecDeque<ArmedRestart>>,
+    /// Restarts that reached their gate, counted inside the native call.
+    entered: AtomicUsize,
 }
 
 impl AudioMonitorFactory for GatedMonitor {
@@ -96,6 +98,7 @@ impl AudioMonitorFactory for GatedMonitor {
             next.then(|| armed.pop_front()).flatten()
         };
         if let Some((_, entered, resume)) = gate {
+            self.entered.fetch_add(1, Ordering::SeqCst);
             entered.send(()).expect("native restore observer");
             tokio::task::block_in_place(|| resume.recv_timeout(Duration::from_secs(10)))
                 .expect("resume native restore");
@@ -108,6 +111,14 @@ type NativeGate = (mpsc::Receiver<()>, mpsc::Sender<()>);
 
 /// Install the gated monitor, then hold one native restart per armed backend.
 fn gate_native_restores(engine: &Engine, backends: [AudioBackend; 3]) -> Vec<NativeGate> {
+    gated_monitor(engine, backends).1
+}
+
+/// [`gate_native_restores`], keeping the monitor to count native entries.
+fn gated_monitor(
+    engine: &Engine,
+    backends: [AudioBackend; 3],
+) -> (Arc<GatedMonitor>, Vec<NativeGate>) {
     let monitor = Arc::new(GatedMonitor::default());
     engine.install_test_audio_monitor(monitor.clone()).unwrap();
     let mut gates = Vec::new();
@@ -120,7 +131,7 @@ fn gate_native_restores(engine: &Engine, backends: [AudioBackend; 3]) -> Vec<Nat
             .push_back((backend, entered_tx, resume_rx));
         gates.push((entered_rx, resume_tx));
     }
-    gates
+    (monitor, gates)
 }
 
 fn wait_native(gate: &NativeGate) {
@@ -788,6 +799,369 @@ async fn g14_a_legacy_stop_rechecks_the_backend_until_it_is_stable() {
     .await;
     assert_eq!(late["live"], "not_live", "{late}");
     assert_eq!(engine.cfg.lock().audio.backend, initial);
+}
+
+/// A legacy stream whose own backend differs from the saved one, stopped by its
+/// operator: restore 1 is held inside its native call, a reload has moved the
+/// saved backend (so the pass that takes restore 1's result schedules restore
+/// 2), and no pass runs.
+struct HeldRestore {
+    engine: Arc<Engine>,
+    _server: Server,
+    monitor: Arc<GatedMonitor>,
+    gates: Vec<NativeGate>,
+    initial: AudioBackend,
+    id: Value,
+    operator: Peer,
+    peer: Peer,
+}
+
+async fn hold_restore_one() -> HeldRestore {
+    let (engine, _, server) = setup();
+    let initial = engine.cfg.lock().audio.backend;
+    let (monitor, gates) = gated_monitor(&engine, [initial, other(initial), initial]);
+    let mut operator = Peer::connect(&server).await;
+    let started = operator
+        .call("start", moved_backend_start(other(initial)))
+        .await;
+    assert_eq!(started["result"]["state"], "streaming", "{started}");
+    let id = view(&server).await["stream_id"].clone();
+    operator
+        .send("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    wait_native(&gates[0]);
+    let mut peer = Peer::connect(&server).await;
+    let write = reload(
+        &mut peer,
+        flagged(&id, json!({"audio": {"backend": wire(other(initial))}})),
+    )
+    .await;
+    assert_eq!(write["live"], "next_only", "{write}");
+    timeout(Duration::from_secs(5), engine.runner.quiet())
+        .await
+        .expect("no pass runs while restore 1 is held");
+    HeldRestore {
+        engine,
+        _server: server,
+        monitor,
+        gates,
+        initial,
+        id,
+        operator,
+        peer,
+    }
+}
+
+/// Which comes first: restore 2's own `record` (sent as `label`) or its native
+/// gate entry. Returns that order, the gate's watcher, and restore 2's resume.
+fn race_restore_two(
+    gates: &mut Vec<NativeGate>,
+    record: &parking_lot::Mutex<Option<mpsc::Sender<()>>>,
+    label: &'static str,
+) -> (
+    mpsc::Receiver<&'static str>,
+    std::thread::JoinHandle<Result<(), mpsc::RecvTimeoutError>>,
+    mpsc::Sender<()>,
+) {
+    let (first_tx, first) = mpsc::channel();
+    let (recorded_tx, recorded) = mpsc::channel();
+    *record.lock() = Some(recorded_tx);
+    let forward = first_tx.clone();
+    std::thread::spawn(move || {
+        if recorded.recv_timeout(Duration::from_secs(10)).is_ok() {
+            let _ = forward.send(label);
+        }
+    });
+    let (entered, resume) = gates.remove(1);
+    let gate = std::thread::spawn(move || {
+        let entry = entered.recv_timeout(Duration::from_secs(10));
+        if entry.is_ok() {
+            let _ = first_tx.send("gate");
+        }
+        entry
+    });
+    (first, gate, resume)
+}
+
+/// Once restore 2 entered its gate: restore 3 is owed (the saved backend moves
+/// back), restore 2 and 3 run, and the Stop is released at the initial backend.
+async fn finish_restores(mut held: HeldRestore, resume: mpsc::Sender<()>) {
+    let write = reload(
+        &mut held.peer,
+        flagged(&held.id, json!({"audio": {"backend": wire(held.initial)}})),
+    )
+    .await;
+    assert_eq!(write["live"], "next_only", "{write}");
+    resume.send(()).unwrap();
+    wait_native(&held.gates[1]);
+    held.gates[1].1.send(()).unwrap();
+    let stop = held.operator.next().await;
+    assert_eq!(stop["result"]["outcome"], "released", "{stop}");
+    assert_eq!(held.engine.monitor_backend(), Some(held.initial));
+}
+
+/// Opus finding 2 (round 6): the pass that takes restore 1's result schedules
+/// restore 2, and a kick lands while that pass still runs. Restore 2 waits for
+/// the runner to go quiet: it records the wait before any native gate entry,
+/// never enters its gate while the owed re-run is parked at its start (counted
+/// inside the native call), and runs with `inner` free after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g14_a_restore_a_pass_scheduled_waits_for_the_pass_and_its_re_run() {
+    let bound = Duration::from_secs(5);
+    let mut held = hold_restore_one().await;
+    let engine = Arc::clone(&held.engine);
+    let seams = &engine.runner.seams;
+    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.restore_waits, "waits");
+    let (step0_tx, step0) = mpsc::channel();
+    let (step0_go, step0_held) = mpsc::channel();
+    *seams.after_step0.lock() = Some((step0_tx, step0_held));
+    held.gates[0].1.send(()).unwrap();
+    tokio::task::block_in_place(|| step0.recv_timeout(bound))
+        .expect("the pass that took restore 1's result");
+    let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
+    assert_eq!(
+        event, "waits",
+        "restore 2 entered its native gate while the pass that scheduled it was running"
+    );
+
+    engine.runner.kick();
+    let (start_tx, start) = mpsc::channel();
+    let (start_go, start_held) = mpsc::channel();
+    *seams.pass_start.lock() = Some((start_tx, start_held));
+    step0_go.send(()).unwrap();
+    tokio::task::block_in_place(|| start.recv_timeout(bound)).expect("the owed re-run");
+    assert_eq!(
+        held.monitor.entered.load(Ordering::SeqCst),
+        1,
+        "restore 2 entered its native gate while the owed re-run was parked"
+    );
+    start_go.send(()).unwrap();
+    tokio::task::block_in_place(|| gate.join())
+        .unwrap()
+        .expect("restore 2 ran once the runner was quiet");
+    assert!(
+        engine.inner.try_lock().is_some(),
+        "the native restore runs without `inner`"
+    );
+    finish_restores(held, resume).await;
+}
+
+/// GPT medium (round-7 review), the runner's handoff: pass A leaves the runner
+/// idle and is held right after that handoff; restore 1's completion then starts
+/// pass B, which registers itself and is held at its start; A then exits. B
+/// takes restore 1's result and schedules restore 2. A's exit never clears B's
+/// marker, so restore 2 still waits for B: it records its wait before any native
+/// gate entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g14_a_restore_keeps_its_wait_across_a_runner_handoff() {
+    let bound = Duration::from_secs(5);
+    let mut held = hold_restore_one().await;
+    let engine = Arc::clone(&held.engine);
+    let seams = &engine.runner.seams;
+    let (handoff_tx, handoff) = mpsc::channel();
+    let (handoff_go, handoff_held) = mpsc::channel();
+    *seams.after_handoff.lock() = Some((handoff_tx, handoff_held));
+    engine.runner.kick();
+    tokio::task::block_in_place(|| handoff.recv_timeout(bound))
+        .expect("pass A left the runner idle");
+    let (start_tx, start) = mpsc::channel();
+    let (start_go, start_held) = mpsc::channel();
+    *seams.pass_start.lock() = Some((start_tx, start_held));
+    held.gates[0].1.send(()).unwrap();
+    tokio::task::block_in_place(|| start.recv_timeout(bound))
+        .expect("restore 1's completion started pass B");
+    let (exit_tx, exit) = mpsc::channel();
+    *seams.pass_exit.lock() = Some(exit_tx);
+    handoff_go.send(()).unwrap();
+    tokio::task::block_in_place(|| exit.recv_timeout(bound)).expect("pass A exited");
+    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.restore_waits, "waits");
+    let (step0_tx, step0) = mpsc::channel();
+    let (step0_go, step0_held) = mpsc::channel();
+    *seams.after_step0.lock() = Some((step0_tx, step0_held));
+    start_go.send(()).unwrap();
+    tokio::task::block_in_place(|| step0.recv_timeout(bound))
+        .expect("pass B took restore 1's result");
+    let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
+    assert_eq!(
+        event, "waits",
+        "restore 2 entered its native gate while pass B, which scheduled it, was running"
+    );
+    step0_go.send(()).unwrap();
+    tokio::task::block_in_place(|| gate.join())
+        .unwrap()
+        .expect("restore 2 ran once the runner was quiet");
+    finish_restores(held, resume).await;
+}
+
+/// GPT medium (round-7 review), the completion window: restore 1's result is
+/// visible before its completion kick lands. A pass started by another kick
+/// takes that result and schedules restore 2, and the runner goes idle while the
+/// completion's kick is still owed. Quiet counts that kick: restore 2 is held by
+/// it (recorded) before any native gate entry, and runs once the kick's own
+/// pass has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g14_a_restore_waits_for_a_completion_kick_still_owed() {
+    let bound = Duration::from_secs(5);
+    let mut held = hold_restore_one().await;
+    let engine = Arc::clone(&held.engine);
+    let seams = &engine.runner.seams;
+    let (kick_tx, kicking) = mpsc::channel();
+    let (kick_go, kick_held) = mpsc::channel();
+    *seams.before_completion_kick.lock() = Some((kick_tx, kick_held));
+    held.gates[0].1.send(()).unwrap();
+    tokio::task::block_in_place(|| kicking.recv_timeout(bound))
+        .expect("restore 1 stored its result; its kick is held");
+    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.quiet_held, "held");
+    engine.runner.kick();
+    let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
+    assert_eq!(
+        event, "held",
+        "restore 2 entered its native gate while restore 1's completion kick was still owed"
+    );
+    kick_go.send(()).unwrap();
+    tokio::task::block_in_place(|| gate.join())
+        .unwrap()
+        .expect("restore 2 ran once the owed kick's pass ended");
+    finish_restores(held, resume).await;
+}
+
+/// GPT HIGH (round-7 review), shutdown: a targeted Stop has replied `retiring`
+/// while its retained stream hands back audio. The pass that took restore 1's
+/// result scheduled restore 2 and left the runner idle; a later kick queued pass
+/// B, whose job has not started, and restore 2 waits for it. Restore 1's
+/// completion has landed its kick and dropped its count, so only the close can
+/// wake restore 2 (round 9: no late `settled` wake). Shutdown closes the runner
+/// before B runs: the close wakes restore 2, which runs, so the retained end is
+/// published `released` and shutdown completes. (M8 covers a running pass only.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g14_shutdown_wakes_a_restore_waiting_on_a_pass_that_never_starts() {
+    let bound = Duration::from_secs(5);
+    let mut held = hold_restore_one().await;
+    let engine = Arc::clone(&held.engine);
+    let seams = &engine.runner.seams;
+    let record = engine
+        .inner
+        .lock()
+        .retiring
+        .as_ref()
+        .and_then(|slot| slot.retained_record().cloned())
+        .expect("L's slot holds its identity");
+    let (settled_tx, settled) = mpsc::channel();
+    *seams.completion_settled.lock() = Some(settled_tx);
+    let (quiet_entered, at_quiet) = tokio::sync::oneshot::channel();
+    let (quiet_go, quiet_held) = tokio::sync::oneshot::channel();
+    *seams.before_quiet.lock() = Some((quiet_entered, quiet_held));
+    let (exit_tx, exit) = mpsc::channel();
+    *seams.pass_exit.lock() = Some(exit_tx);
+    held.gates[0].1.send(()).unwrap();
+    timeout(bound, at_quiet)
+        .await
+        .expect("a pass took restore 1's result and scheduled restore 2")
+        .unwrap();
+    tokio::task::block_in_place(|| exit.recv_timeout(bound)).expect("that pass exited");
+    tokio::task::block_in_place(|| settled.recv_timeout(bound))
+        .expect("restore 1's completion landed its kick and dropped its count");
+    let (job_tx, job) = mpsc::channel();
+    let (job_go, job_held) = mpsc::channel();
+    *seams.job_start.lock() = Some((job_tx, job_held));
+    engine.runner.kick();
+    tokio::task::block_in_place(|| job.recv_timeout(bound)).expect("pass B is queued");
+    let (waiting_tx, waiting) = mpsc::channel();
+    *seams.quiet_waiting.lock() = Some(waiting_tx);
+    quiet_go.send(()).unwrap();
+    tokio::task::block_in_place(|| waiting.recv_timeout(bound))
+        .expect("restore 2 waits for the queued pass");
+    let stop = held
+        .operator
+        .next_with_timeout(Duration::from_secs(10))
+        .await;
+    assert_eq!(stop["result"]["outcome"], "retiring", "{stop}");
+    assert_eq!(held.monitor.entered.load(Ordering::SeqCst), 1);
+
+    let shutdown = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.shutdown().await }
+    });
+    tokio::task::block_in_place(|| held.gates[1].0.recv_timeout(bound))
+        .expect("closing the runner never woke restore 2: shutdown is stranded");
+    held.gates[1].1.send(()).unwrap();
+    timeout(bound, shutdown)
+        .await
+        .expect("shutdown completed once restore 2 ran")
+        .unwrap();
+    assert_eq!(
+        record.published(),
+        Some(cerastream_ipc::events::StopOutcome::Released),
+        "shutdown returned without L's end published released"
+    );
+    job_go.send(()).unwrap();
+}
+
+/// GPT medium (round-7 review), one completion seen by both quiet reads:
+/// restore 1's result is stored with its kick held; another kick's pass takes
+/// the result, schedules restore 2 and exits. Restore 2 makes its first quiet
+/// read and is held before its second; meanwhile the held kick lands, queueing
+/// pass B (held at its start), and the owed count drops to zero. The two reads
+/// are one quiet point: restore 2 waits for B, recorded before any native gate
+/// entry. (M82 covers a count still owed when it is read.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g14_a_restore_reads_one_quiet_point_across_a_completion_kick() {
+    let bound = Duration::from_secs(5);
+    let mut held = hold_restore_one().await;
+    let engine = Arc::clone(&held.engine);
+    let seams = &engine.runner.seams;
+    let (kick_tx, kicking) = mpsc::channel();
+    let (kick_go, kick_held) = mpsc::channel();
+    *seams.before_completion_kick.lock() = Some((kick_tx, kick_held));
+    held.gates[0].1.send(()).unwrap();
+    tokio::task::block_in_place(|| kicking.recv_timeout(bound))
+        .expect("restore 1 stored its result; its kick is held");
+    let (quiet_entered, at_quiet) = tokio::sync::oneshot::channel();
+    let (quiet_go, quiet_held) = tokio::sync::oneshot::channel();
+    *seams.before_quiet.lock() = Some((quiet_entered, quiet_held));
+    let (exit_tx, exit) = mpsc::channel();
+    *seams.pass_exit.lock() = Some(exit_tx);
+    engine.runner.kick();
+    timeout(bound, at_quiet)
+        .await
+        .expect("a pass took restore 1's result and scheduled restore 2")
+        .unwrap();
+    tokio::task::block_in_place(|| exit.recv_timeout(bound))
+        .expect("that pass exited: the runner is idle");
+    let (between_entered, between) = tokio::sync::oneshot::channel();
+    let (between_go, between_held) = tokio::sync::oneshot::channel();
+    *seams.between_quiet_reads.lock() = Some((between_entered, between_held));
+    quiet_go.send(()).unwrap();
+    timeout(bound, between)
+        .await
+        .expect("restore 2 made its first quiet read")
+        .unwrap();
+    let (start_tx, start) = mpsc::channel();
+    let (start_go, start_held) = mpsc::channel();
+    *seams.pass_start.lock() = Some((start_tx, start_held));
+    let (settled_tx, settled) = mpsc::channel();
+    *seams.completion_settled.lock() = Some(settled_tx);
+    kick_go.send(()).unwrap();
+    tokio::task::block_in_place(|| start.recv_timeout(bound)).expect("the owed kick queued pass B");
+    tokio::task::block_in_place(|| settled.recv_timeout(bound))
+        .expect("the owed count dropped to zero");
+    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.quiet_waiting, "waits");
+    between_go.send(()).unwrap();
+    let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
+    assert_eq!(
+        event, "waits",
+        "restore 2 started on two reads that straddled its completion's kick"
+    );
+    assert_eq!(
+        held.monitor.entered.load(Ordering::SeqCst),
+        1,
+        "restore 2 entered its native gate while pass B was held"
+    );
+    start_go.send(()).unwrap();
+    tokio::task::block_in_place(|| gate.join())
+        .unwrap()
+        .expect("restore 2 ran once pass B had ended");
+    finish_restores(held, resume).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

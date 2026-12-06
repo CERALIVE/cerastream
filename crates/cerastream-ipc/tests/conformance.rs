@@ -621,6 +621,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             attempt_id: None,
             cause: None,
             reason: Some("user requested".into()),
+            discard_change: None,
         },
     );
     e.method_result(
@@ -984,6 +985,7 @@ fn emit_attempt_methods(e: &mut Emitter) {
             reason: None,
             attempt_id: Some(cancel.attempt_id.clone()),
             cause: Some(StopCause::Operator),
+            discard_change: None,
         },
     );
     use TargetedStopOutcome::{NotStarted, NotTarget, Quarantined, Released, Retiring};

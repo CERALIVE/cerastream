@@ -58,6 +58,9 @@ mod watchdog_reconnect;
 #[path = "watchdog_disk_replay.rs"]
 mod watchdog_disk_replay;
 
+#[path = "stop_egress.rs"]
+mod stop_egress;
+
 // --------------------------------------------------------------------------
 // Test doubles
 // --------------------------------------------------------------------------

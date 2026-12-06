@@ -989,8 +989,62 @@ the capture device hostage and destroy the bound below.
 **DECLARED WORST-CASE TRANSACTION BOUND — 65 000 ms.** Every phase carries a
 deadline, including teardown (previously unbounded), so the whole transaction is
 bounded and a client can size its own timeout from a published number rather than
-guessing. A `stop` issued mid-change shares the lifecycle mutex, so it queues
-BEHIND the transaction and resolves within this same bound.
+guessing. The first targeted `stop` for a stream records its match and
+acceptance under the engine's state lock, and its deadline runs from that
+acceptance. A `stop` without `cause` counts as `client`. These reply without
+waiting for the end: `not_started` (the Stop removed a reservation),
+`not_target` (no match, or an end already published `released`),
+`quarantined` (an end already quarantined), and a repeat that finds its stream
+still held, which samples the current outcome. The first match waits until the
+end is published or its deadline passes, and so does any Stop, first or repeat,
+that finds an end claimed but not yet published (for example after an unwound
+publication), whether or not a slot still holds it. A Stop that carries an effective `discard_change` first waits, up to
+the same deadline, for the preview undo to persist and the idle preview to
+refresh, whatever its outcome. The runner that retires the stream waits for the
+lifecycle mutex separately. An accepted Stop cuts into an in-flight Start,
+Apply or live layout write before it commits. Once the Apply published
+`applying`, its `change-config` reply is `rollback_failed` with reason
+`stopped`, or `teardown_timeout` when its teardown ran out of budget (a client
+Stop used to let it end `applied` or `reverted`). No `config-change` event
+follows `applying` for that attempt: subscribers see the stream's `stopping`
+and then, once released, `idle`, and on an authority subscription its
+`last_end`. Before `applying`, `change-config` fails with
+`cerastream.state.not_streaming`. A Start the Stop cut
+into returns `cerastream.state.start_cancelled`; a real launch failure (build,
+connect, PLAYING or audit) that races the Stop returns its own error, except
+that a failure with no graph built yet, which the Stop beats to its first exit
+section, returns `start_cancelled`. Once a targeted Stop has been accepted,
+`change-config` is refused with `cerastream.state.not_streaming` (before, only
+after an operator Stop). Until camera cut-in ships, a capture recovery's
+rebuild, a secondary camera's preparation in a live composition change, and a
+capture recovery promoted after a client Stop yield only to an operator Stop:
+under a client Stop the stream can still, or again, read `streaming` after that
+Stop replied `retiring`, before it reads `stopping` and `idle`. Such a recovery
+runs within the declared transaction budget of 65 000 ms; that budget bounds the
+transaction's phases, not native release, nor the time from the Stop to the
+final `idle`. An admitted native call can finish; camera shutdown can still
+block in its driver and ordinary camera replug is unchanged. An operator Stop
+also closes new video-piece and microphone-retry admission even on a settled
+graph. A video piece
+already handed to the transport can finish all its native sends. A legacy
+unscoped Stop keeps its existing drain behavior. If native release is still
+pending, it returns `cerastream.state.stop_retiring` with the held stream's
+`attempt_id`; successful Idle is not returned for an unconfirmed release.
+Authority `stop_cause` still names the first recorded cause, even when a
+later accepted Stop interrupts the change.
+
+With `lifecycle-authority`, `change-config` accepts optional `stream_id`
+(the authority stream UUID) and `attempt_id` (1 to 64 ASCII letters, digits,
+hyphens or underscores). These are not settings. A stale `stream_id` is
+`cerastream.state.not_streaming`. The reply and every change event echo the
+supplied attempt id; otherwise the engine produces `cc-N`.
+
+Targeted `stop` can include `discard_change` with the same syntax as a change
+attempt id. It undoes the unaccepted Apply's idle preview geometry for that
+exact stream, even if release already completed. Duplicate or stale delivery
+cannot undo a replacement stream. An admitted Apply overtaken by Stop returns
+`rollback_failed` with `stopped` or `teardown_timeout` and the current engine
+state.
 
 | phase | ms | bounded by | dominates |
 |-------|---:|------------|-----------|
@@ -1187,7 +1241,9 @@ omits the level fields. The lease ownership FSM behind the topic — the acknowl
 sidecar↔streaming handoff, the generation fence, the bounded timeouts, and the
 `audio.mode` matrix — is specified in ADR-0007. The meter is throttled to ≤10 Hz.
 On subscribe, the server hydrates a late subscriber with one snapshot (the last
-known level, or an `unavailable` event when no owner is live).
+known level, or an `unavailable` event when no owner is live). The engine reads
+it without waiting for the meter, so a busy meter sends none then; ADR-0007 §8
+says when a snapshot is skipped and when the state follows.
 
 ---
 
@@ -1355,6 +1411,10 @@ new keys and keeps the event or reply.
   another connection a level or hydration snapshot already picked for delivery
   when the change applied may still arrive. Withheld levels leave a gap in the
   topic's `seq`; re-sending the same list withholds none.
+- A busy meter (a tick, a device open or close, a stream handoff) delays only
+  the reply to the `set-meter-targets` or `reload-config` (with
+  `audio.meter_device`) that waits for it; the change is applied before that
+  reply, and other connections keep being served.
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only
@@ -1483,8 +1543,28 @@ of the four facts (other subscribers never receive those, and their status
 strictly increasing order, starting above its snapshot's watermark; do not
 compare them with another mode's. Its other topics are unchanged. After it lags
 behind the event ring, the server writes it a fresh snapshot and skips older
-status frames. Other subscriptions read today's ring, which never holds an
-authority-only frame, so their delivery under lag is unchanged. A socket's first
+status frames. If the lag cost it an `error` or `config-change` frame it
+subscribed to, the server then closes the connection. The close can follow the
+fresh snapshot and any frames from before the lag still waiting in the ring:
+when the lost frame was the last of its topic, the loss shows only once those
+have been read. The close arrives as end of file, with no error; see
+**Closing** below for what is still sent first. While an attempt-scoped Start
+is pending, the connection closes at once and, like any close, cancels that
+Start if it has not committed. Reconnect, subscribe once in authority mode and
+reconcile from the new snapshot; re-query anything a config change would have
+told you, and treat a call whose reply never arrived as having an unknown
+outcome. Only a frame that was really lost closes the connection: one still
+waiting in the ring when the lag is seen is delivered as usual.
+
+Use one authority subscription per socket. A later `subscribe-events` on that
+socket that passes the parameter checks closes the connection without a reply
+if an `error` or `config-change` frame published since it subscribed is still
+unread. A request the server refuses, for example one that would change the
+status mode, gets its error and leaves the subscription as it was.
+
+Other subscriptions read today's ring, which never holds an authority-only
+frame; their delivery under lag is unchanged: they resume with the next frame
+in the ring, and frames lost to the lag are not replayed. A socket's first
 status subscription fixes both `snapshot` and `authority`; changing either
 needs a new connection.
 
@@ -1504,9 +1584,16 @@ release a parked Stop. Absence is unknown, not a clearance.
 
 On initial subscribe, same-mode resubscribe and lag resync, an authority
 snapshot may carry `active_encode` for the live `stream_id` in that frame.
-The engine samples the resolved graph and its liveness (`pipeline_playing`,
-`frames_emitted`) under the same state lock as the snapshot's stream identity
-and sequence cut. An explicit refresh can have the same `seq` but newer
+The engine serves the snapshot without taking its state lock. The stream
+identity and the settled encode configuration (codec, resolution, framerate,
+decoder, passthrough, route, GOP) are exact as of the snapshot's sequence cut:
+a change that would make them stale withdraws the encode instead.
+`frames_emitted`, `input_codec` and `pipeline_playing` are read when the
+snapshot is served. The other encode fields (`active_input`, `switch_targets`,
+`capture`, the encoder counters, `skip_to_live`) are last-sampled telemetry, as
+of the engine's most recent liveness sample, with no wall-clock bound, and an
+authority subscriber is not sent the update. Do not read them as the current
+source or as readiness. An explicit refresh can have the same `seq` but newer
 encode readings. A snapshot omits encode if no current graph has settled,
 including throughout Apply (and its rollback) or an internal recovery. A
 rebuild's interim Streaming edge also omits encode on the authority socket.
@@ -1529,8 +1616,11 @@ and replies `{state, attempt_id, outcome}`:
 | `quarantined` | Its release failed; the Start fence stays. |
 | `not_target` | Nothing matches; nothing changed. |
 
-A repeated Stop for the same identity replies at once with its current outcome
-and no further effect.
+A repeated Stop for the same identity keeps the first recorded cause. An
+operator repeat after a client Stop still cuts in like an operator Stop: it
+closes session media admission and cuts into capture recovery. While its stream
+is still held a repeat replies at once with its current outcome; the transaction
+bound above lists the Stops that wait.
 
 `reload-config` accepts `live_only: true` with a required `stream_id`. A flagged
 request never installs an idle reload and never waits for the lifecycle lock.
@@ -1545,6 +1635,52 @@ It answers `live`:
 Unflagged `reload-config` is unchanged. A Stop or failed Start that restores the
 saved audio backend rechecks the preference after each restore, so a
 `next_only` write during the restore is restored too.
+
+**Reply order.** Replies go out in the order their requests were read, and a
+line already going out is not cut short except when the connection closes (see
+**Closing**). Once the server parses a `stop`, it starts no new event or resync
+line on that connection until the Stop's reply has started. A subscribe that
+includes `audio-level` is answered with its reply, its snapshot if requested,
+then, if the engine has one, a hydration reading. The server asks the engine for
+that reading only once the lines before it are written; until the reading is
+ready it reads no further request and starts no event line, so a `stop` sent
+meanwhile is read after it.
+
+**Reading pauses at 1 MiB.** The server stops reading requests from a connection
+while 1 MiB or more of replies are waiting for that client. The line going out is
+not counted, and the replies to the last request read before the pause (for a
+subscribe, its reply and snapshot) may take the waiting replies past 1 MiB.
+Nothing is dropped; reading resumes as the client reads. A `stop` sent after
+that point is read only once the client has read some of its replies, so a
+client that pipelines many requests must read replies while it sends.
+
+**Closing.** When the server decides to close a connection (it saw the client
+close its write side, a lag close, a resubscribe close), it stops reading, starts
+no new event line, and keeps sending the line in progress and the replies it
+owes until a deadline 5 seconds after that decision. The deadline is not a hard
+cutoff: while the client keeps reading or a running request finishes, the server
+keeps sending, and it closes at the deadline only when nothing more is ready,
+even if a reply is still owed. The last line can then be cut short, so discard
+an unterminated final line. The end of file can also trail the deadline while
+the engine runs its connection cleanup. The deadline does not start when the
+client closes its side: while a request is running the server reads nothing, so
+it sees the close only once that request's reply is queued. A request still
+running when the connection closes gets no reply. It still runs to its own
+outcome if it is a `stop`, or a `start`, `start-verified`, `cancel-start` or
+`change-config` sent after the handshake: each runs in its own task, the latter
+four holding a lifecycle permit. The server closes at once, without sending what it owes, while an
+attempt-scoped Start is pending (so its connection-scoped cleanup runs), when
+writing to the client fails, on a read or framing error (for example an input
+line over 1 MiB), and when a client pipelines too much input during a scoped
+Start.
+
+**Stall close.** While a Stop's reply is owed and an output line is pending, a
+connection on which the server makes no write progress for the stall limit (the
+engine's teardown budget, at least 1 s; 5 s as shipped) is closed. The Stop still runs to its
+own outcome. This is not a timeout on client inactivity: a client owed only
+other replies or events is never closed for reading slowly. A lost Stop reply
+is not confirmation either way: after reconnecting, read the outcome from a
+fresh snapshot or status.
 
 ### 0.26.0 — current lifecycle snapshot
 

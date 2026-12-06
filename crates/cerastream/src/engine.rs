@@ -41,13 +41,12 @@ use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::events::{DeviceChange, Event, RetimeCounters};
 use cerastream_ipc::messages::{
-    AppliedBitrate, BitrateControl, ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult,
-    ListDevicesParams, ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams,
-    PreviewSessionResult, ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult,
-    SetBitrateParams, SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult,
-    SetMeterTargetsParams, SetMeterTargetsResult, StartParams, StartResult, StopParams, StopResult,
-    StreamState, SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult,
-    VideoPassthrough,
+    ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
+    ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams, PreviewSessionResult,
+    ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SetBitrateParams,
+    SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, SetMeterTargetsParams,
+    SetMeterTargetsResult, StartParams, StartResult, StopParams, StopResult, StreamState,
+    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_ipc::{engine::EngineControl, error::EngineError};
@@ -141,8 +140,10 @@ mod reporting;
 #[path = "engine/tests/retime_watch.rs"]
 mod retime_watch_tests;
 mod retirement;
+mod runner;
 mod start_attempt;
 mod state;
+mod stop_ledger;
 mod teardown;
 mod types;
 pub(crate) use self::preview_leg::SharedPreviewLeg;
@@ -237,8 +238,7 @@ pub const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS: u64 =
 
 // The engine facade's own production use of relocated helpers.
 use self::audio::ProgramAudioBranch;
-use self::bitrate_bounds::{BitrateBounds, LiveBitrateBounds, MAX_BITRATE_CEILING_KBPS};
-use self::encode::{encoder_bitrate_kbps, floor_bitrate_kbps, set_encoder_bitrate};
+use self::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use self::pipeline::wait_switch_gap;
 
 // The moved #[cfg(test)] test modules reach these relocated items through
@@ -259,8 +259,8 @@ pub(crate) use self::devices::{
 #[cfg(test)]
 pub(crate) use self::encode::{
     build_composition_tail_spec, build_encode_tail_spec, clamp_audio_delay_ms,
-    encoder_bitrate_property, encoder_bitrate_unit, leg_output_caps, make, resolved_encode_wire,
-    set_audio_delay_signed, streaming_status, video_codec_label,
+    encoder_bitrate_property, encoder_bitrate_unit, floor_bitrate_kbps, leg_output_caps, make,
+    resolved_encode_wire, set_audio_delay_signed, streaming_status, video_codec_label,
 };
 #[cfg(test)]
 pub(crate) use self::hardware::{
@@ -662,10 +662,16 @@ pub(crate) struct Inner {
     /// The codec slot of the unscoped build being assembled, until it commits or fails.
     assembling: Option<Arc<Mutex<Option<String>>>>,
     retiring: Option<retirement::SessionRetirement>,
+    last_release_deadline: Option<tokio::time::Instant>,
     state: StreamState,
     counter: u64,
     /// Session generation whose encode may be used as settled authority evidence.
     settled_encode_generation: u64,
+    /// The epoch that revokes, and the memo of, the proof a publication carries.
+    proofs: lifecycle::Proofs,
+    /// The in-flight launch's cancel, and the path kind a Stop must cut to cancel it.
+    rebuild_cancel: Option<(Arc<cerastream_transport::ReconnectCancel>, authority::CutIn)>,
+    stop_ledger: stop_ledger::StopLedger,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
     current_params: Option<StartParams>,
@@ -735,6 +741,7 @@ pub struct Engine {
     /// change is acknowledged.
     audio_monitor: audio_backend::SharedAudioMonitorController,
     mic_proof: Option<Arc<mic_routes::ProofState>>,
+    kept_capture: Arc<mic_routes::CaptureRelease>,
     /// Last-published egress-spool telemetry for the rate-limited buffering
     /// `Status` stream (Task 32), owned by [`Engine::buffering_tick`].
     buffering: Mutex<BufferingState>,
@@ -746,6 +753,7 @@ pub struct Engine {
     /// thread and consumed by [`Engine::audio_meter_tick`]. This is what keeps the
     /// meter alive while a stream owns the ALSA device (ADR-0007 §4 `Active`).
     streaming_levels: meter_bridge::StreamingLevelTap,
+    meter_gate: meter_bridge::MeterGate,
     /// Monotonic ms of the last periodic liveness `Status` heartbeat, owned by
     /// [`Engine::liveness_status_tick`]. `0` until the first heartbeat fires.
     liveness_heartbeat_ms: AtomicU64,
@@ -758,7 +766,8 @@ pub struct Engine {
     /// across the `spawn_blocking().await` offloads. The responsive controls
     /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
     /// answerable while a `start`/`stop` is mid-flight.
-    lifecycle: tokio::sync::Mutex<()>,
+    lifecycle: runner::Lifecycle,
+    runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
     #[cfg(test)]
     start_validation_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
@@ -766,13 +775,15 @@ pub struct Engine {
     start_meter_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     start_commit_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
+    stop_match_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     /// Test seam: hold a terminal path once its audio restore settled.
     #[cfg(test)]
     terminal_settled: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     recovery_clear_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
     #[cfg(test)]
-    restore_passes: std::sync::atomic::AtomicUsize,
+    restore_passes: Arc<std::sync::atomic::AtomicUsize>,
     /// Test seam: hold a `live_only` reload before its section, then report it.
     #[cfg(test)]
     live_reload_barrier: Mutex<Option<reload::LiveReloadBarrier>>,
@@ -803,6 +814,10 @@ pub struct Engine {
     #[cfg(test)]
     test_leg_realizer: Mutex<Option<Arc<LegRealizer>>>,
     #[cfg(test)]
+    layout_probe_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
+    #[cfg(test)]
+    layout_test_spec: Mutex<Option<cerastream_core::graph::GraphSpec>>,
+    #[cfg(test)]
     test_change_io: Mutex<Option<Arc<config_change::TestChangeIo>>>,
 }
 
@@ -820,6 +835,7 @@ impl Engine {
         };
         let max_remote = cfg.preview.max_remote_sessions.max(1);
         let bus = Arc::new(OnceLock::new());
+        let runner = Arc::new(runner::Runner::default());
         let device_registry = Arc::new(std::sync::Mutex::new(DeviceRegistry::new(Arc::new(
             DeviceEventPublisher {
                 bus: Arc::clone(&bus),
@@ -837,9 +853,13 @@ impl Engine {
                 last_end: None,
                 assembling: None,
                 retiring: None,
+                last_release_deadline: None,
                 state: StreamState::Idle,
                 counter: 0,
                 settled_encode_generation: 0,
+                proofs: lifecycle::Proofs::default(),
+                rebuild_cancel: None,
+                stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
                 change_counter: 0,
                 change_in_flight: false,
@@ -869,8 +889,10 @@ impl Engine {
                 audio_backend,
             ))),
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
+            meter_gate: meter_bridge::MeterGate::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
-            lifecycle: tokio::sync::Mutex::new(()),
+            lifecycle: runner::Lifecycle::new(Arc::clone(&runner)),
+            runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
             #[cfg(test)]
             start_validation_barrier: Mutex::new(None),
@@ -879,11 +901,13 @@ impl Engine {
             #[cfg(test)]
             start_commit_barrier: Mutex::new(None),
             #[cfg(test)]
+            stop_match_barrier: Mutex::new(None),
+            #[cfg(test)]
             terminal_settled: Mutex::new(None),
             #[cfg(test)]
             recovery_clear_barrier: Mutex::new(None),
             #[cfg(test)]
-            restore_passes: std::sync::atomic::AtomicUsize::new(0),
+            restore_passes: Arc::default(),
             #[cfg(test)]
             live_reload_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -893,11 +917,16 @@ impl Engine {
             #[cfg(test)]
             preview_capability_override: Mutex::new(None),
             known_good: Mutex::new(change_policy::KnownGood::default()),
+            kept_capture: Arc::default(),
             change_deadlines: Mutex::new(change_policy::ChangeDeadlines::PRODUCTION),
             #[cfg(test)]
             test_session_factory: Mutex::new(None),
             #[cfg(test)]
             test_leg_realizer: Mutex::new(None),
+            #[cfg(test)]
+            layout_probe_barrier: Mutex::new(None),
+            #[cfg(test)]
+            layout_test_spec: Mutex::new(None),
             #[cfg(test)]
             test_change_io: Mutex::new(None),
         }
@@ -957,8 +986,12 @@ impl Engine {
 
 #[async_trait]
 impl EngineControl for Engine {
+    fn serving(self: Arc<Self>) {
+        self.runner.install(&self);
+    }
+
     fn authority_snapshot(&self, bus: &EventBus) -> Option<cerastream_ipc::events::EventEnvelope> {
-        self.sample_authority_snapshot(bus)
+        self.read_authority_snapshot(bus)
     }
 
     fn lifecycle_permit(&self) -> Result<Option<Box<dyn Send>>, EngineError> {
@@ -1040,62 +1073,7 @@ impl EngineControl for Engine {
     }
 
     async fn set_bitrate(&self, params: SetBitrateParams) -> Result<SetBitrateResult, EngineError> {
-        let mut inner = self.inner.lock();
-        let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-        // Passthrough has no encoder to drive: return the typed non-applied result
-        // (`applied` echoes the request, but `bitrate_control: source-fixed` +
-        // `reason: passthrough` report it was NOT applied) rather than dereference a
-        // `None` encoder or silently pretend adaptation happened.
-        if session.encoder.is_none() {
-            return Ok(SetBitrateResult {
-                applied: AppliedBitrate {
-                    max_bitrate: params.max_bitrate,
-                },
-                bitrate_control: Some(BitrateControl::SourceFixed),
-                reason: Some("passthrough".to_string()),
-            });
-        }
-        let live = session.bounds.get();
-        if params.max_bitrate < live.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
-            return Err(EngineError::BitrateOutOfRange {
-                min: live.min_kbps,
-                max: MAX_BITRATE_CEILING_KBPS,
-                got: params.max_bitrate,
-            });
-        }
-        let encoder = session
-            .encoder
-            .clone()
-            .expect("transcode session has an encoder");
-        // Cap the running encode down to the new ceiling, then floor it so a stale
-        // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
-        // through the encoder's HAL-resolved property name and unit.
-        let current_kbps =
-            encoder_bitrate_kbps(&encoder, session.bitrate_property, session.bitrate_unit);
-        let target_kbps = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);
-        set_encoder_bitrate(
-            &encoder,
-            session.bitrate_property,
-            session.bitrate_unit,
-            target_kbps,
-        )?;
-        session
-            .bounds
-            .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
-        drop(inner);
-
-        self.publish(Event::Bitrate {
-            seq: 0,
-            current_bitrate: params.max_bitrate,
-            max_bitrate: params.max_bitrate,
-        });
-        Ok(SetBitrateResult {
-            applied: AppliedBitrate {
-                max_bitrate: params.max_bitrate,
-            },
-            bitrate_control: Some(BitrateControl::Encoder),
-            reason: None,
-        })
+        self.set_bitrate_impl(&params)
     }
 
     async fn request_keyframe(&self) -> Result<RequestKeyframeResult, EngineError> {
@@ -1217,7 +1195,7 @@ impl EngineControl for Engine {
         &self,
         params: SetMeterTargetsParams,
     ) -> Result<SetMeterTargetsResult, EngineError> {
-        Ok(self.apply_meter_targets(params))
+        self.apply_meter_targets(params).await
     }
 
     async fn switch_audio(
@@ -1293,7 +1271,7 @@ impl EngineControl for Engine {
     }
 
     async fn audio_meter_snapshot(&self) -> Option<Event> {
-        self.audio_meter.lock().snapshot()
+        self.meter_hydration()
     }
 }
 

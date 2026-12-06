@@ -75,38 +75,50 @@ pub(crate) fn resolve_selected_audio(
 /// carry ADR-0007's same three-second open budget. ALSA retains its bounded
 /// handoff retry; PipeWire probes `pipewiresrc`, which resolves `target-object`
 /// through the daemon registry and never raw-opens the kernel PCM.
-pub(crate) fn probe_audio_open(backend: AudioBackend, device: &str) -> Result<(), EngineError> {
-    probe_audio_open_with_timeout(backend, device, program_audio_preflight_timeout(backend))
-}
-
-pub(crate) fn probe_audio_open_with_timeout(
-    backend: AudioBackend,
-    device: &str,
-    timeout: Duration,
-) -> Result<(), EngineError> {
-    probe_audio_open_with_factory(
-        backend,
-        device,
-        timeout,
-        std::sync::Arc::new(super::realize_audio_source),
-    )
-}
-
+#[cfg(test)]
 pub(crate) fn probe_audio_open_with_factory(
     backend: AudioBackend,
     device: &str,
     timeout: Duration,
     source_factory: std::sync::Arc<AudioSourceFactory>,
 ) -> Result<(), EngineError> {
+    probe_with_safety(
+        backend,
+        device,
+        timeout,
+        source_factory,
+        &super::AudioSafety::default(),
+    )
+}
+
+pub(in crate::engine) fn probe_program_audio(
+    backend: AudioBackend,
+    device: &str,
+    timeout: Option<Duration>,
+    safety: &super::AudioSafety,
+) -> Result<(), EngineError> {
+    probe_with_safety(
+        backend,
+        device,
+        timeout.unwrap_or_else(|| program_audio_preflight_timeout(backend)),
+        std::sync::Arc::new(super::realize_audio_source),
+        safety,
+    )
+}
+
+fn probe_with_safety(
+    backend: AudioBackend,
+    device: &str,
+    timeout: Duration,
+    source_factory: std::sync::Arc<AudioSourceFactory>,
+    safety: &super::AudioSafety,
+) -> Result<(), EngineError> {
+    let probe = || probe_audio_open_once(backend, device, timeout, source_factory.as_ref(), safety);
     match backend {
         AudioBackend::Alsa => {
-            retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
-                probe_audio_open_once(backend, device, timeout, source_factory.as_ref())
-            })
+            retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, probe)
         }
-        AudioBackend::Pipewire => {
-            probe_audio_open_once(backend, device, timeout, source_factory.as_ref())
-        }
+        AudioBackend::Pipewire => probe(),
     }
 }
 
@@ -117,10 +129,13 @@ fn probe_audio_open_once(
     device: &str,
     timeout: Duration,
     source_factory: &AudioSourceFactory,
+    safety: &super::AudioSafety,
 ) -> Result<(), EngineError> {
+    safety.admit()?;
     let pipeline = build_audio_probe_pipeline(backend, device, source_factory)?;
 
     let outcome = (|| {
+        safety.admit()?;
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|_| audio_device_unavailable(backend, device))?;
@@ -132,7 +147,7 @@ fn probe_audio_open_once(
         }
         Err(audio_device_unavailable(backend, device))
     })();
-    let _ = pipeline.set_state(gst::State::Null);
+    safety.close(pipeline.upcast_ref());
     outcome
 }
 
@@ -144,6 +159,7 @@ pub(in crate::engine) fn probe_verified_audio(
     release: &CaptureRelease,
 ) -> Result<(), EngineError> {
     let probe = || {
+        release.admit()?;
         if std::time::Instant::now() >= deadline {
             return Err(super::super::mic_routes::unavailable());
         }
@@ -155,20 +171,28 @@ pub(in crate::engine) fn probe_verified_audio(
         )?;
         release.retain(&pipeline);
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let cancel = release.cancel();
         let playing = release.transition(&pipeline, remaining, move |pipeline| {
+            if cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.check().is_err())
+            {
+                return None;
+            }
             if pipeline.set_state(gst::State::Playing).is_err() {
-                return false;
+                return Some(false);
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let (status, current, _) = pipeline.state(gst::ClockTime::from_nseconds(
                 u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
             ));
-            status.is_ok() && current == gst::State::Playing
+            Some(status.is_ok() && current == gst::State::Playing)
         });
         if !release.close(&pipeline) || std::time::Instant::now() >= deadline {
             return Err(super::super::mic_routes::unavailable());
         }
-        match playing {
+        release.admit()?;
+        match playing.flatten() {
             Some(true) => Ok(()),
             Some(false) => Err(audio_device_unavailable(backend, device)),
             None => Err(super::super::mic_routes::unavailable()),
@@ -396,6 +420,29 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{backend} fake source must pass preflight: {error}"));
         }
+    }
+
+    #[test]
+    fn stopped_alsa_probe_does_not_admit_a_fresh_busy_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        gst::init().unwrap();
+        let cancel = Arc::new(cerastream_transport::ReconnectCancel::default());
+        let safety = super::super::AudioSafety {
+            cancel: Some(Arc::clone(&cancel)),
+            kept: None,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&attempts);
+        let source: Arc<AudioSourceFactory> = Arc::new(move |_| {
+            assert_eq!(count.fetch_add(1, Ordering::Relaxed), 0);
+            // The already-admitted attempt returns busy after Stop took effect.
+            cancel.cancel();
+            Err(audio_device_unavailable(AudioBackend::Alsa, "held"))
+        });
+        let result = probe_with_safety(AudioBackend::Alsa, "held", Duration::ZERO, source, &safety);
+        assert!(matches!(result, Err(EngineError::StartCancelled)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

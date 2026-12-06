@@ -211,6 +211,7 @@ async fn e5_only_the_end_made_by_shutdown_itself_is_suppressed() {
                         attempt_id: Some(target),
                         cause: Some(StopCause::Operator),
                         reason: None,
+                        discard_change: None,
                     }))
                     .await
                     .unwrap();

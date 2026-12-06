@@ -326,6 +326,7 @@ async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs()
         })
         .await
         .expect("A must satisfy the real outcome gate");
+        let confirmed = engine.known_good.lock().confirmed_target().unwrap();
         stop(&mut peer).await;
 
         let (selection, target) = if recycled {
@@ -336,6 +337,10 @@ async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs()
             ("hw:CARD=Mic5", "hw:5,1")
         };
         started(&launch(&mut peer, audio(selection), SECOND).await);
+        // Exercise rollback from an unproven graph to a prior graph of the
+        // same stream. Seeding the confirmed receipt here preserves the exact
+        // native binding assertions without treating an ended stream as proof.
+        engine.known_good.lock().confirm(confirmed);
         miss.store(true, Ordering::Release);
         let reply = peer.call("change-config", json!({"framerate": 30})).await;
         if recycled {

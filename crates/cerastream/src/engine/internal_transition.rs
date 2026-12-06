@@ -116,9 +116,10 @@ impl Inner {
 /// is private to `config_change.rs`, which this todo may only touch for its
 /// "merge base" — not to widen that struct's visibility.
 struct InternalClaim<'a> {
+    cancel: Arc<AtomicBool>,
     inner: Arc<parking_lot::Mutex<super::Inner>>,
     bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
-    lifecycle: Option<tokio::sync::MutexGuard<'a, ()>>,
+    lifecycle: Option<super::runner::LifecycleGuard<'a>>,
     #[cfg(test)]
     clear_barrier: Option<RecoveryClearBarrier>,
 }
@@ -135,6 +136,13 @@ impl Drop for InternalClaim<'_> {
         // A queued lifecycle holder can wake here, but cannot change the
         // owner under inner until this claim's ordered clear is published.
         drop(self.lifecycle.take());
+        if !inner
+            .capture_transition
+            .as_ref()
+            .is_some_and(|claim| Arc::ptr_eq(&claim.cancel, &self.cancel))
+        {
+            return;
+        }
         inner.capture_transition = None;
         inner.change_in_flight = false;
         super::authority::publish_authority(&self.bus, &inner);
@@ -162,6 +170,9 @@ impl Engine {
         kind: TransitionKind,
         projection: StartParams,
     ) {
+        if inner.operator_stop_matched() {
+            return;
+        }
         inner.intent.set_pending(kind, projection, inner.counter);
     }
 
@@ -176,6 +187,7 @@ impl Engine {
     ) -> bool {
         let mut inner = self.inner.lock();
         if inner.transition_scheduled
+            || inner.operator_stop_matched()
             || inner.change_in_flight
             || inner.retiring.is_some()
             || inner.intent.pending.is_none()
@@ -204,12 +216,13 @@ impl Engine {
 async fn await_internal_gate(engine: &Engine, deadlines: ChangeDeadlines) -> bool {
     let deadline = tokio::time::Instant::now() + deadlines.gate();
     loop {
-        let sample = engine
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .map(Session::gate_sample);
+        let sample = {
+            let inner = engine.inner.lock();
+            if inner.operator_stop_matched() {
+                return false;
+            }
+            inner.session.as_ref().map(Session::gate_sample)
+        };
         match sample {
             None => return false,
             Some(sample) if sample.satisfied() => return true,
@@ -276,6 +289,8 @@ async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<
 }
 
 async fn finish_terminal(engine: &Engine, deadline: Option<Instant>) {
+    #[cfg(test)]
+    engine.runner.seams.terminal_handoff().await;
     engine.settle_terminal_audio(deadline).await;
     publish_terminal_idle(engine);
 }
@@ -285,7 +300,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     let (request, cancel, mut claim) = {
         let mut inner = engine.inner.lock();
         inner.transition_scheduled = false;
-        if inner.change_in_flight || inner.retiring.is_some() {
+        if inner.change_in_flight || inner.retiring.is_some() || inner.operator_stop_matched() {
             return;
         }
         let Some(request) = inner.intent.take_pending() else {
@@ -305,12 +320,13 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             stream_id,
             cancel: Arc::clone(&cancel),
         });
-        inner.change_in_flight = true;
+        inner.claim_in_flight();
         engine.publish_authority(&inner);
         (
             request,
-            cancel,
+            Arc::clone(&cancel),
             InternalClaim {
+                cancel,
                 inner: Arc::clone(&engine.inner),
                 bus: Arc::clone(&engine.bus),
                 lifecycle: None,
@@ -343,10 +359,16 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // replaced) session always runs first, whether or not this attempt ends up
     // cancelled or successful.
     let Some(teardown_end) = retire_and_wait(&engine, deadlines).await else {
+        if handover(&engine) {
+            return;
+        }
         finish_terminal(&engine, None).await;
         engine.publish(internal_transition_failed_error("teardown_timeout"));
         return;
     };
+    if handover(&engine) {
+        return;
+    }
 
     // Phase boundary: between the teardown that just ran and the primary start
     // attempt — the checkpoint the fast stop-during-transition path reaches.
@@ -373,6 +395,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
     let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await;
 
+    if handover(&engine) {
+        return;
+    }
     if cancel.load(Ordering::SeqCst) {
         // A bounded wait cannot grant release if retirement still owns it.
         let teardown_end = retire_and_wait(&engine, deadlines).await;
@@ -381,8 +406,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
 
     if primary_ok {
-        let mut inner = engine.inner.lock();
-        inner.settled_encode_generation = inner.counter;
+        let Some(mut inner) = commit_recovery(&engine) else {
+            return;
+        };
+        inner.settle_claimed();
         if request.kind == TransitionKind::Resume {
             inner.intent.suspended_input_id = None;
         }
@@ -407,10 +434,16 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // Retire whatever it may have committed FIRST — a committed session that
     // failed its gate is still a live pipeline holding the capture device.
     let Some(teardown_end) = retire_and_wait(&engine, deadlines).await else {
+        if handover(&engine) {
+            return;
+        }
         finish_terminal(&engine, None).await;
         engine.publish(internal_transition_failed_error("teardown_timeout"));
         return;
     };
+    if handover(&engine) {
+        return;
+    }
     if cancel.load(Ordering::SeqCst) {
         finish_terminal(&engine, Some(teardown_end)).await;
         return;
@@ -427,6 +460,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     let harbor_params = standby_only_projection(&intended);
     let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
 
+    if handover(&engine) {
+        return;
+    }
     if cancel.load(Ordering::SeqCst) {
         let teardown_end = retire_and_wait(&engine, deadlines).await;
         finish_terminal(&engine, teardown_end).await;
@@ -434,8 +470,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
 
     if harbor_ok {
-        let mut inner = engine.inner.lock();
-        inner.settled_encode_generation = inner.counter;
+        let Some(mut inner) = commit_recovery(&engine) else {
+            return;
+        };
+        inner.settle_claimed();
         let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
         inner.intent.suspension = suspension_after_success(
             TransitionKind::SafeHarbor,
@@ -466,10 +504,26 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // The safe harbor also failed its gate. Retire it (a no-op if it never
     // committed) and settle Idle with the typed notice.
     let torn_down = retire_and_wait(&engine, deadlines).await;
+    if handover(&engine) {
+        return;
+    }
     finish_terminal(&engine, torn_down).await;
     engine.publish(internal_transition_failed_error(if torn_down.is_some() {
         "standby safe harbor failed to establish"
     } else {
         "teardown_timeout"
     }));
+}
+
+fn handover(engine: &Engine) -> bool {
+    commit_recovery(engine).is_none()
+}
+
+fn commit_recovery(engine: &Engine) -> Option<parking_lot::MutexGuard<'_, Inner>> {
+    let mut inner = engine.inner.lock();
+    if inner.operator_stop_matched() {
+        engine.leave_to_stop(&mut inner);
+        return None;
+    }
+    Some(inner)
 }

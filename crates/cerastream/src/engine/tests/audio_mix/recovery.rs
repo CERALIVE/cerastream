@@ -120,6 +120,7 @@ fn build(input: &str, origin: StartOrigin, recovery: Recovery) -> (Outcome, usiz
                 backend: AudioBackend::Pipewire,
                 origin,
                 bound: None,
+                safety: &crate::engine::audio::AudioSafety::default(),
             },
             &recover,
             open,

@@ -343,40 +343,92 @@ pub(crate) fn realize_capture_leg_into(
     leg: &GraphSpec,
     index: usize,
 ) -> Result<RealizedCaptureLeg, EngineError> {
+    prepare_capture_leg(leg)?.attach(pipeline, target, index)
+}
+
+pub(super) struct PreparedCaptureLeg {
+    elements: Vec<gst::Element>,
+    links: Vec<(usize, usize)>,
+}
+
+pub(super) fn prepare_capture_leg(leg: &GraphSpec) -> Result<PreparedCaptureLeg, EngineError> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
     for spec in &leg.elements {
         let element = make_from_spec(spec)?;
         apply_properties(&element, spec).map_err(capture_property_error)?;
-        pipeline
-            .add(&element)
-            .map_err(|e| EngineError::Internal(format!("add capture leg element: {e}")))?;
         elements.push(element);
     }
+    let mut links = Vec::with_capacity(leg.links.len());
     for edge in &leg.links {
         if edge.from_pad.is_some() || edge.to_pad.is_some() {
             return Err(EngineError::Internal(
                 "capture leg spec carries a named/dynamic pad link".to_string(),
             ));
         }
-        let from = elements.get(edge.from).ok_or_else(|| {
-            EngineError::Internal(format!("capture leg link from {} out of range", edge.from))
-        })?;
-        let to = elements.get(edge.to).ok_or_else(|| {
-            EngineError::Internal(format!("capture leg link to {} out of range", edge.to))
-        })?;
-        link(from, to)?;
+        if edge.from >= elements.len() || edge.to >= elements.len() {
+            return Err(EngineError::Internal(
+                "capture leg link out of range".into(),
+            ));
+        }
+        links.push((edge.from, edge.to));
     }
-    let tail = elements
-        .last()
-        .ok_or_else(|| EngineError::Internal("empty capture leg spec".to_string()))?;
-    let sink_pad = target.request_pad(index)?;
-    let tail_src = tail
-        .static_pad("src")
-        .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
-    tail_src
-        .link(&sink_pad)
-        .map_err(|e| EngineError::Internal(format!("link capture leg into target: {e}")))?;
-    Ok(RealizedCaptureLeg { sink_pad, elements })
+    Ok(PreparedCaptureLeg { elements, links })
+}
+
+impl PreparedCaptureLeg {
+    pub(super) fn attach(
+        self,
+        pipeline: &gst::Pipeline,
+        target: &CaptureLegTarget,
+        index: usize,
+    ) -> Result<RealizedCaptureLeg, EngineError> {
+        self.attach_with(pipeline, |tail| {
+            let sink = target.request_pad(index)?;
+            if let Err(error) = tail.link(&sink) {
+                target.release_pad(&sink);
+                return Err(EngineError::Internal(format!(
+                    "link capture leg into target: {error}"
+                )));
+            }
+            Ok(sink)
+        })
+    }
+
+    pub(super) fn attach_with(
+        self,
+        pipeline: &gst::Pipeline,
+        link_tail: impl FnOnce(&gst::Pad) -> Result<gst::Pad, EngineError>,
+    ) -> Result<RealizedCaptureLeg, EngineError> {
+        let Self { elements, links } = self;
+        let tail = elements
+            .last()
+            .ok_or_else(|| EngineError::Internal("empty capture leg spec".to_string()))?;
+        let tail_src = tail
+            .static_pad("src")
+            .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
+        let attached = (|| {
+            for element in &elements {
+                pipeline
+                    .add(element)
+                    .map_err(|e| EngineError::Internal(format!("add capture leg element: {e}")))?;
+            }
+            for (from, to) in links {
+                link(&elements[from], &elements[to])?;
+            }
+            link_tail(&tail_src)
+        })();
+        match attached {
+            Ok(sink_pad) => Ok(RealizedCaptureLeg { sink_pad, elements }),
+            Err(error) => {
+                for element in &elements {
+                    if element.parent().is_some() {
+                        let _ = pipeline.remove(element);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Pre-flight whether a capture-leg spec can produce a FRAME, bounded — the video
@@ -728,7 +780,7 @@ mod tests {
         let delay = leg.push(ElementSpec::new("identity").prop("sleep-time", "550000"));
         leg.link(video, delay);
         let start = std::time::Instant::now();
-        let owner = CaptureRelease::building(start + Duration::from_millis(950));
+        let owner = CaptureRelease::building(start + Duration::from_millis(950), None);
         let wait = Duration::from_secs(2);
         assert!(matches!(
             probe_capture_leg_spec(&leg, wait, Some(&owner)),

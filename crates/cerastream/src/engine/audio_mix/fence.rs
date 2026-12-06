@@ -15,7 +15,7 @@ struct State {
 }
 
 #[derive(Default)]
-pub(super) struct Fence {
+pub(in crate::engine) struct Fence {
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -32,7 +32,7 @@ impl Drop for Opening<'_> {
 
 impl Fence {
     /// Nothing opens from here on, and every wait ends.
-    pub(super) fn retire(&self) {
+    pub(in crate::engine) fn retire(&self) {
         self.state.lock().retired = true;
         self.changed.notify_all();
     }

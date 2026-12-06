@@ -237,6 +237,13 @@ impl SharedPreviewLeg {
         let _ = Self::reconcile_idle(&mut state);
     }
 
+    pub(in crate::engine) fn refresh_idle(&self) {
+        let mut state = self.state.lock();
+        if !state.session_active && state.release_idle() {
+            let _ = Self::reconcile_idle(&mut state);
+        }
+    }
+
     /// Bring the idle-mode pipeline into agreement with the desired-active flag and
     /// the applied source: build+play one for `applied_source` when a consumer wants
     /// frames and none runs (or the running one previews a stale source), tear one
