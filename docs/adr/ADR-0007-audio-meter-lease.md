@@ -379,6 +379,16 @@ publishes). Recorded now so Todo 21 has a decision-complete target:
 - **Late-subscriber hydration**: on subscribe, the server sends one snapshot — the
   last known level, or an `unavailable` event if no owner is live — so a client that
   connects mid-gap renders the correct state immediately.
+  Amended (2026-12-06): the engine reads the snapshot without waiting for the meter
+  lock. A subscriber is never hydrated with a state the connected subscribers were
+  not sent, except a newly opened card's `unavailable` before its first report;
+  during a launch, right after a roster change, or after a backend change retires the
+  idle host, it may get none until the meter next publishes a state. When the meter is busy, or a snapshot is still owed to every
+  subscriber, it gets no hydration, and the next meter tick that a Stop does not
+  fence publishes the state to every subscriber. While a Stop's release is
+  quarantined, an owed snapshot is never repaid: subscribers already connected keep
+  the last state they were sent, and a subscriber that joins while a snapshot is
+  owed gets no meter state until the engine restarts.
 - **Throttle**: ≤10 Hz, reusing `LevelThrottle` (`MIN_EMIT_INTERVAL_US = 100_000`).
 
 ### 9. Red-first table tests (this change) [ALSA arm only]
@@ -505,6 +515,13 @@ absent leaves the preference unchanged (a delay-only reload must not clear it),
 explicit `null` returns to the engine's auto-pick ("Auto" in the picker), and a string
 names the card. The §10 limitation note above ("operator-selectable … remains
 unimplemented") is resolved by this amendment.
+
+Amended (2026-12-06): the engine writes the preference under the meter lock, which
+device work and the meter tick can hold for a while, and waits for that lock away
+from the connection's worker: a busy meter delays only that `reload-config` reply,
+never other connections. Meter writes from all connections apply one at a time, in
+the order they reach the meter queue, and each reply follows its write. An idle
+`reload-config` writes the preference after its other fields.
 
 ### 12. Amendment (2026-07-25) — the candidate list must SEE a card before it can order it
 
@@ -712,7 +729,8 @@ running engine advertises `audio-idle-input-meters`.
   picked for delivery once the change applied; a level or hydration snapshot already
   picked can still arrive, and only that connection's own order relates to it. A withheld
   event leaves a gap in the topic's `seq`, as a lagged subscriber already sees. Re-sending
-  the same list fences nothing.
+  the same list fences nothing. While a connection's own `set-meter-targets` reply is
+  owed, a level published after any connection's change waits for it.
 - **States are delivery truth.** `level`, or `quiet` when every channel peaks under
   -60 dBFS (the empty bar of the operator's meter), needs a sample inside the §10
   window (2 s) of the current owner window. An open capture with no sample yet is

@@ -26,6 +26,7 @@ use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
 use super::audio_meter::mode::meter_mode_for;
+use super::authority::CutIn;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::StartOrigin;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
@@ -38,6 +39,12 @@ use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
 use super::{teardown_off_worker, Engine, Inner, Session};
+
+mod failed_launch;
+mod projection;
+mod stream_exit;
+
+pub(super) use projection::{LiveProof, Proofs, Step};
 
 pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
     match error {
@@ -63,11 +70,43 @@ impl Inner {
         self.session.is_some() || self.retiring.is_some() || self.state != StreamState::Idle
     }
 
+    /// S1: a fresh Start needs no graph, fence or identity: a current identity
+    /// always fences it, a retained one fences it through its slot, and a pending
+    /// end is finished first by every admission.
     fn check_vacant(&self) -> Result<(), EngineError> {
-        if self.start_fenced() {
+        if self.start_fenced()
+            || self.current_record().is_some()
+            || self.stop_ledger.pending.is_some()
+        {
             return Err(EngineError::AlreadyStreaming);
         }
         Ok(())
+    }
+}
+
+/// What a launch owns and which Stop cuts into it, fixed when it is claimed and
+/// carried to `launch_graph`. A fresh Start owns the identity it creates and
+/// ends it on failure; a transaction's rebuild (an Apply's or a capture
+/// recovery's) re-uses the transaction's identity, never creates one, and
+/// leaves its end to the transaction (rollback, terminal Idle or the cut-in).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Launch {
+    Fresh,
+    Apply,
+    Recovery,
+}
+
+impl Launch {
+    pub(super) fn owns_identity(self) -> bool {
+        self == Self::Fresh
+    }
+
+    pub(super) fn cut_in(self) -> CutIn {
+        match self {
+            Self::Fresh => CutIn::Launch,
+            Self::Apply => CutIn::Apply,
+            Self::Recovery => CutIn::Camera,
+        }
     }
 }
 
@@ -152,10 +191,9 @@ impl Engine {
             }
         }
         self.validate_start_config(&params, StartOrigin::Operator, None)?;
-        let created = self
-            .lifecycle_jobs
-            .while_open(|| self.claim_start(&params, StartOrigin::Operator))?;
-        self.launch_graph(params, StartOrigin::Operator, None, None, created)
+        self.lifecycle_jobs
+            .while_open(|| self.claim_start(&params, StartOrigin::Operator, Launch::Fresh))?;
+        self.launch_graph(params, StartOrigin::Operator, None, None, Launch::Fresh)
             .await
     }
 
@@ -198,24 +236,29 @@ impl Engine {
             let mut inner = self.inner.lock();
             inner.reservations.check(&id, connection)?;
             inner.reservations.consume(&id);
-            inner.check_vacant()?;
+            self.admit_locked(&mut inner)?;
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
-            inner.operator_stop_id = None;
             *self.known_good.lock() = Default::default();
             inner.last_release_deadline = None;
             self.preview_leg.capture_geometry().forget_undo();
             // A new identity clears the previous stream's end.
             inner.last_end = None;
-            inner.state = StreamState::Starting;
+            self.project(&mut inner, StreamState::Starting, Step::Path(CutIn::Launch));
             self.publish_lifecycle(
                 &inner,
                 Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
             );
             Ok(owner)
         })?;
-        self.launch_graph(params, StartOrigin::Operator, Some(owner), binding, false)
-            .await
+        self.launch_graph(
+            params,
+            StartOrigin::Operator,
+            Some(owner),
+            binding,
+            Launch::Fresh,
+        )
+        .await
     }
 
     /// The `start` body, with the caller ALREADY holding `lifecycle`. Split out so
@@ -229,36 +272,72 @@ impl Engine {
         binding: Option<Arc<BoundAudio>>,
     ) -> Result<StartResult, EngineError> {
         self.validate_start_config(&params, origin, binding.as_deref())?;
-        let created = self.claim_start(&params, origin)?;
-        self.launch_graph(params, origin, None, binding, created)
+        let launch = if origin == StartOrigin::Operator {
+            Launch::Apply
+        } else {
+            Launch::Recovery
+        };
+        self.claim_start(&params, origin, launch)?;
+        self.launch_graph(params, origin, None, binding, launch)
             .await
     }
 
-    /// Returns whether this claim created a legacy identity: an operator Start with
-    /// no owner and no identity yet. A rebuild keeps the identity it already has.
-    fn claim_start(&self, params: &StartParams, origin: StartOrigin) -> Result<bool, EngineError> {
+    /// Every admission (scoped, legacy, rebuild) first finishes an unwound end
+    /// publication, then checks vacancy, in the caller's `inner` section.
+    fn admit_locked(&self, inner: &mut Inner) -> Result<(), EngineError> {
+        self.publish_end(inner);
+        inner.check_vacant()
+    }
+
+    /// A fresh operator Start creates a legacy identity. A transaction's rebuild
+    /// never does: it re-uses the transaction's own identity and is refused once
+    /// that has ended or a Stop cuts into it, so no Stop's stream restarts under
+    /// a new identity and no Starting follows a Stop's Stopping.
+    fn claim_start(
+        &self,
+        params: &StartParams,
+        origin: StartOrigin,
+        launch: Launch,
+    ) -> Result<(), EngineError> {
         let mut inner = self.inner.lock();
-        inner.check_vacant()?;
+        if launch.owns_identity() {
+            self.admit_locked(&mut inner)?;
+        } else {
+            self.publish_end(&mut inner);
+            // A Stop that cuts into the rebuild decides first, whatever the
+            // change's projection reads.
+            if inner.stop_cuts_in(launch.cut_in()) {
+                return Err(EngineError::StartCancelled);
+            }
+            if inner.start_fenced() {
+                return Err(EngineError::AlreadyStreaming);
+            }
+            // An Apply whose identity has ended goes terminal; recovery's
+            // Internal rebuilds never created an identity at base either.
+            if launch == Launch::Apply && inner.current_record().is_none() {
+                return Err(EngineError::StartCancelled);
+            }
+        }
         self.validate_start_encoder(params)?;
-        let created = origin == StartOrigin::Operator
-            && inner.attempt_owner.is_none()
-            && inner.legacy_stream.is_none();
-        if created {
+        if launch.owns_identity() {
             inner.legacy_stream = Some(super::start_attempt::LegacyStream::new()?);
-            inner.operator_stop_id = None;
             *self.known_good.lock() = Default::default();
             inner.last_release_deadline = None;
             self.preview_leg.capture_geometry().forget_undo();
             inner.last_end = None;
         }
-        inner.state = StreamState::Starting;
+        self.project(
+            &mut inner,
+            StreamState::Starting,
+            Step::Path(launch.cut_in()),
+        );
         if origin == StartOrigin::Operator {
             self.publish_lifecycle(
                 &inner,
                 Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
             );
         }
-        Ok(created)
+        Ok(())
     }
 
     fn validate_start_config(
@@ -308,11 +387,13 @@ impl Engine {
         origin: StartOrigin,
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
-        created_legacy: bool,
+        launch: Launch,
     ) -> Result<StartResult, EngineError> {
         let attempt_id = self.inner.lock().attempt_id();
-        let rebuilding = initial.is_none() && !created_legacy;
-        let cancel = Some(self.claim_graph_admission()?);
+        let rebuilding = !launch.owns_identity();
+        #[cfg(test)]
+        self.runner.seams.before_admission().await;
+        let cancel = Some(self.claim_graph_admission(launch.cut_in())?);
         let cancelled = || {
             initial
                 .as_ref()
@@ -320,47 +401,8 @@ impl Engine {
                 || cancel.as_ref().is_some_and(|token| token.check().is_err())
         };
         let algo = params.bitrate.balancer;
-        let fail_idle = |engine: &Self, err: EngineError| {
-            {
-                let mut inner = engine.inner.lock();
-                if inner.operator_stop_matched() {
-                    engine.leave_to_operator_stop(&mut inner);
-                    return EngineError::StartCancelled;
-                }
-                inner.assembling = None;
-                inner.rebuild_cancel = None;
-                inner.state = StreamState::Idle;
-            }
-            if rebuilding {
-                // Terminal retirement or the replacement launch owns handback.
-                return err;
-            }
-            // Re-arm the idle preview (leave_session rebuilds it if a consumer is still
-            // connected) on every start-failure path, mirroring the stop teardown. Here
-            // too nothing verified that a failed graph released its devices.
-            engine.preview_leg.leave_session();
-            // Return the audio-meter sidecar to the device on every post-handoff
-            // failure (a no-op/fenced when the handoff never advanced past idle).
-            engine.audio_meter_confirm_stream(false);
-            let mut inner = if origin == StartOrigin::Operator {
-                engine.restore_until_stable("after failed start")
-            } else {
-                engine.inner.lock()
-            };
-            if initial.is_some() {
-                inner.finish_attempt();
-            }
-            // A launch whose claim created the legacy identity ends it on every error.
-            if created_legacy {
-                inner.finish_legacy();
-            }
-            if origin == StartOrigin::Operator && (attempt_id.is_none() || initial.is_some()) {
-                engine.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
-            }
-            err
-        };
         if cancelled() {
-            return Err(fail_idle(self, EngineError::StartCancelled));
+            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
         }
         // Release the capture device from any idle-preview pipeline BEFORE the
         // program graph opens it (Todo 58 device handoff). A bounded NULL join: if
@@ -368,10 +410,10 @@ impl Engine {
         // closed rather than racing into a probable V4L2 EBUSY (Todo 10 items 2+6).
         // Symmetric with the leave_session on stop/shutdown/failure.
         if let Err(error) = self.preview_leg.enter_session() {
-            return Err(fail_idle(self, preview_lease_error(error)));
+            return Err(self.fail_launch(preview_lease_error(error), None, launch));
         }
         if cancelled() {
-            return Err(fail_idle(self, EngineError::StartCancelled));
+            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
         }
         let bound = binding.as_ref().and_then(|plan| plan.backend());
         let audio_backend = match self
@@ -379,10 +421,10 @@ impl Engine {
             .await
         {
             Ok(backend) => backend,
-            Err(error) => return Err(fail_idle(self, error)),
+            Err(error) => return Err(self.fail_launch(error, None, launch)),
         };
         if cancelled() {
-            return Err(fail_idle(self, EngineError::StartCancelled));
+            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
         }
         #[cfg(test)]
         {
@@ -393,7 +435,7 @@ impl Engine {
             }
         }
         if cancelled() {
-            return Err(fail_idle(self, EngineError::StartCancelled));
+            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
         }
         // Before the program opens its cards, every meter capture that cannot share them
         // is released and barred (ADR-0007 §14); a PipeWire capture keeps running beside a
@@ -401,10 +443,10 @@ impl Engine {
         // `reload-config` may have moved the meter to another since it was fixed above.
         let meter_mode = meter_mode_for(&params);
         if let Err(code) = self.audio_meter_begin_stream(&meter_mode, audio_backend) {
-            return Err(fail_idle(self, EngineError::Internal(code.to_string())));
+            return Err(self.fail_launch(EngineError::Internal(code.to_string()), None, launch));
         }
         if cancelled() {
-            return Err(fail_idle(self, EngineError::StartCancelled));
+            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
         }
         // Start the graph's budget before video preflight, not at its first
         // audio open. Candidate and rollback each reach this same boundary.
@@ -441,21 +483,21 @@ impl Engine {
                 if let Some(release) = release.or_else(|| {
                     (!self.kept_capture.can_open()).then(|| Arc::clone(&self.kept_capture))
                 }) {
-                    self.retire_failed_capture(release, origin, initial.is_some());
+                    self.retire_failed_capture(release, launch);
                     return Err(error);
                 }
-                return Err(fail_idle(self, error));
+                return Err(self.fail_launch(error, None, launch));
             }
         };
         if let Some(token) = &cancel {
             session.egress.reconnect_cancel = Arc::clone(token);
         }
         if release.as_ref().is_some_and(|owner| !owner.finish_build()) {
-            self.retire_failed_start(session, initial.is_some());
+            self.retire_failed_start(session, launch);
             return Err(super::mic_routes::unavailable());
         }
         if cancelled() {
-            self.retire_failed_start(session, initial.is_some());
+            self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
         }
 
@@ -471,14 +513,10 @@ impl Engine {
             )
             .await
         {
-            if rebuilding || attempt_id.is_some() || session.mic_release.is_some() {
-                self.retire_failed_start(session, initial.is_some());
-                return Err(e);
-            }
-            return Err(fail_idle(self, e));
+            return Err(self.fail_built(e, session, false, launch).await);
         }
         if cancelled() {
-            self.retire_failed_start(session, initial.is_some());
+            self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
         }
 
@@ -490,17 +528,14 @@ impl Engine {
         )
         .await
         {
-            if rebuilding || attempt_id.is_some() || session.mic_release.is_some() {
-                self.retire_failed_start(session, initial.is_some());
-                return Err(e);
-            }
-            unwind_legacy_start(&self.inner, &mut session).await;
-            return Err(fail_idle(self, e));
+            return Err(self.fail_built(e, session, true, launch).await);
         }
         if cancelled() {
-            self.retire_failed_start(session, initial.is_some());
+            self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
         }
+        #[cfg(test)]
+        self.runner.seams.after_playing().await;
 
         // The program is now PLAYING. `fallbackswitch` overwrites its active sink
         // pad with its FIRST sink pad on every `Ready -> Paused` transition, so the
@@ -511,25 +546,13 @@ impl Engine {
         // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
         // while status still reports the requested input.
         if let Err(error) = session.reassert_active_pad() {
-            if attempt_id.is_some() || session.mic_release.is_some() {
-                self.retire_failed_start(session, initial.is_some());
-                return Err(error);
-            }
-            unwind_legacy_start(&self.inner, &mut session).await;
-            return Err(fail_idle(self, error));
+            return Err(self.fail_built(error, session, true, launch).await);
         }
 
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
-                if attempt_id.is_some() || session.mic_release.is_some() {
-                    self.retire_failed_start(session, initial.is_some());
-                    return Err(EngineError::ParamsInvalid(error.to_string()));
-                }
-                unwind_legacy_start(&self.inner, &mut session).await;
-                return Err(fail_idle(
-                    self,
-                    EngineError::ParamsInvalid(error.to_string()),
-                ));
+                let error = EngineError::ParamsInvalid(error.to_string());
+                return Err(self.fail_built(error, session, true, launch).await);
             }
         }
 
@@ -578,7 +601,7 @@ impl Engine {
             let mut inner = self.inner.lock();
             if cancelled() {
                 drop(inner);
-                self.retire_failed_start(session, initial.is_some());
+                self.retire_failed_start(session, launch);
                 return Err(EngineError::StartCancelled);
             }
             if initial.is_some() {
@@ -590,7 +613,7 @@ impl Engine {
             }
             session.failover_rate_policy = inner.failover_rate_policy;
             inner.counter += 1;
-            if initial.is_some() || created_legacy {
+            if launch.owns_identity() {
                 inner.settled_encode_generation = inner.counter;
             }
             session_id = format!("cs-{}", inner.counter);
@@ -608,7 +631,11 @@ impl Engine {
             self.spawn_threads(&mut session, algo);
             inner.assembling = None;
             inner.session = Some(session);
-            inner.state = StreamState::Streaming;
+            self.project(
+                &mut inner,
+                StreamState::Streaming,
+                Step::Path(launch.cut_in()),
+            );
             inner.current_params = Some(params.clone());
             if let Some(owner) = initial.as_ref() {
                 owner.committed.store(true, Ordering::Relaxed);
@@ -669,252 +696,6 @@ impl Engine {
         .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
         .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
     }
-    pub(super) async fn stop_untargeted(&self) -> Result<StopResult, EngineError> {
-        let target = {
-            #[cfg(test)]
-            let witness = self.stop_lock_entry_for_test();
-            let mut inner = self.inner.lock();
-            #[cfg(test)]
-            if let Some(witness) = witness {
-                witness.report(self, &inner);
-            }
-            inner.intent.clear_transaction();
-            inner.intent.projection_diverged = false;
-            inner.cancel_capture_transition();
-            let target = inner.current_stream().map(|(id, _)| id);
-            inner.record_untargeted_stop();
-            self.publish_authority(&inner);
-            target
-        };
-        // Serialize against an in-flight start() for this whole call so we never
-        // no-op on the transient Starting/session:None state and orphan the late
-        // start's session (C2). Held until stop returns. A config change holds the
-        // SAME mutex for its whole transaction, so a stop issued mid-change queues
-        // behind it and resolves within the declared worst-case bound.
-        let _lifecycle = self.lifecycle.lock().await;
-        let (owner, active) = {
-            // Name the stream this Stop actually ends: one may have claimed the
-            // engine while it waited. The first recorded cause still wins.
-            let mut inner = self.inner.lock();
-            if target
-                .as_ref()
-                .is_some_and(|id| !inner.is_current_stream(id))
-            {
-                return Ok(StopResult {
-                    state: inner.state,
-                    attempt_id: None,
-                    outcome: None,
-                });
-            }
-            inner.record_untargeted_stop();
-            self.publish_authority(&inner);
-            match inner.attempt_owner.as_ref() {
-                Some(owner) => (Some(Arc::clone(owner)), true),
-                None => (
-                    inner
-                        .retiring
-                        .as_ref()
-                        .and_then(|r| r.attempt_owner())
-                        .cloned(),
-                    false,
-                ),
-            }
-        };
-        if let Some(owner) = owner {
-            if active {
-                self.retire_scoped_stream();
-            }
-            self.settle_scoped_stop(&owner, active).await?;
-            return Ok(StopResult::idle());
-        }
-        self.stop_locked().await
-    }
-
-    fn retire_failed_start(&self, session: Session, finish: bool) {
-        self.audio_meter_stream_stopping();
-        let mut inner = self.inner.lock();
-        inner.state = StreamState::Idle;
-        self.install_retirement(&mut inner, session, finish);
-        if finish {
-            inner.finish_attempt();
-            self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
-        }
-    }
-
-    fn retire_failed_capture(
-        &self,
-        release: Arc<super::mic_routes::CaptureRelease>,
-        origin: StartOrigin,
-        finish: bool,
-    ) {
-        self.audio_meter_stream_stopping();
-        let mut inner = self.inner.lock();
-        inner.state = StreamState::Idle;
-        let terminal = origin == StartOrigin::Operator && !inner.change_in_flight;
-        self.install_capture_retirement(&mut inner, release, terminal);
-        if finish {
-            inner.finish_attempt();
-            self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
-        }
-    }
-
-    /// Called with lifecycle held, after comparing the logical owner for scoped Cancel.
-    pub(super) fn retire_scoped_stream(&self) {
-        self.retire_current_stream(false);
-    }
-
-    /// Only shutdown's own retirement (not an accepted job or retained end)
-    /// may mark the exact no-cause owner for omission from restart history.
-    pub(super) fn retire_current_stream(&self, shutdown: bool) {
-        let had_session = {
-            let mut inner = self.inner.lock();
-            inner.intent.clear_transaction();
-            inner.intent.projection_diverged = false;
-            if inner.session.is_some() {
-                inner.state = StreamState::Stopping;
-                self.publish_lifecycle(
-                    &inner,
-                    Event::status(StreamState::Stopping, false, None)
-                        .with_attempt(inner.attempt_id()),
-                );
-            }
-            inner.session.is_some()
-        };
-        if had_session {
-            self.audio_meter_stream_stopping();
-        }
-        {
-            let mut inner = self.inner.lock();
-            if shutdown {
-                if let Some(owner) = inner
-                    .attempt_owner
-                    .as_ref()
-                    .filter(|owner| owner.cause().is_none())
-                {
-                    if let Some(bus) = self.bus.get() {
-                        bus.suppress_shutdown_end(owner.id.clone());
-                    }
-                }
-            }
-            inner.current_params = None;
-            if let Some(session) = inner.session.take() {
-                self.install_retirement(&mut inner, session, true);
-            } else if inner.operator_stop_matched() {
-                self.leave_to_operator_stop(&mut inner);
-            }
-            let state = if inner.retiring.is_some() {
-                StreamState::Stopping
-            } else {
-                StreamState::Idle
-            };
-            inner.state = state;
-            inner.finish_attempt();
-            if state == StreamState::Idle {
-                self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
-            } else {
-                self.publish_authority(&inner);
-            }
-        }
-        self.known_good.lock().forget_candidate();
-    }
-
-    /// The `stop` body, with the caller ALREADY holding `lifecycle` (see
-    /// [`Self::start_locked`] for why the split exists).
-    pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
-        let (legacy, guarded) = {
-            let inner = self.inner.lock();
-            (
-                inner
-                    .legacy_stream
-                    .as_ref()
-                    .map(|legacy| legacy.id.clone())
-                    .or_else(|| {
-                        inner
-                            .retiring
-                            .as_ref()
-                            .and_then(|slot| slot.retained_legacy_id().cloned())
-                    }),
-                inner
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.mic_release.is_some()),
-            )
-        };
-        if let Some(target) = legacy {
-            self.retire_scoped_stream();
-            return self.settle_legacy_stop(target).await;
-        }
-        if guarded {
-            self.retire_scoped_stream();
-            let deadline = self.change_deadlines.lock().teardown();
-            self.teardown_bounded(deadline).await.map_err(|_| {
-                EngineError::Internal("verified microphone release unconfirmed".into())
-            })?;
-            return Ok(StopResult::idle());
-        }
-        {
-            let mut inner = self.inner.lock();
-            if inner.session.is_none() {
-                inner.finish_legacy();
-                self.publish_authority(&inner);
-                return Ok(StopResult::idle());
-            }
-            inner.state = StreamState::Stopping;
-            self.publish_lifecycle(&inner, Event::status(StreamState::Stopping, false, None));
-        }
-        // Take the session OUT from under the lock before tearing it down:
-        // teardown blocks on thread joins and a GStreamer NULL transition
-        // (hundreds of ms on an SBC, unbounded if an element hangs), so it runs on
-        // a spawn_blocking thread (C4) — the async worker stays free to answer
-        // other RPCs and the watchdog ping keeps acquiring `inner` meanwhile.
-        let session = {
-            let mut inner = self.inner.lock();
-            inner.current_params = None;
-            inner.session.take()
-        };
-        self.known_good.lock().forget_candidate();
-        // ALSA enters Restoring before teardown and reacquires once teardown has run,
-        // whether or not the pipeline reached NULL; PipeWire only clears concurrent
-        // program-tail reporting. The coordinator owns that distinction on both calls.
-        self.audio_meter_stream_stopping();
-        if let Some(session) = session {
-            teardown_off_worker(session).await;
-        }
-        self.audio_meter_stream_released();
-        // Drop the now-dead program preview leg and leave session mode: the teardown
-        // has run, so re-arm the idle preview pipeline if a consumer is still
-        // connected (Todo 58). The desired-active flag survives the transition. It
-        // runs before the restore so no native work follows the final comparison.
-        self.preview_leg.leave_session();
-        let mut inner = self.restore_until_stable("after stop");
-        inner.state = StreamState::Idle;
-        inner.finish_legacy();
-        self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
-        Ok(StopResult::idle())
-    }
-
-    /// Restore the saved audio backend without `inner` (the restore takes the
-    /// monitor, registry and meter locks), then confirm it under `inner`; a preference saved meanwhile (a `next_only` reload) is
-    /// restored too. The caller ends the stream under the returned guard, so a
-    /// later save finds no identity.
-    fn restore_until_stable(&self, context: &str) -> parking_lot::MutexGuard<'_, Inner> {
-        let mut restored = self.cfg.lock().audio.backend;
-        loop {
-            if let Err(error) = self.apply_audio_backend(restored) {
-                cerastream_core::jlog!(Error, "audio backend restore {context}: {error}");
-            }
-            #[cfg(test)]
-            self.restore_pass_for_test();
-            let inner = self.inner.lock();
-            let current = self.cfg.lock().audio.backend;
-            if current == restored {
-                return inner;
-            }
-            drop(inner);
-            restored = current;
-        }
-    }
-
     /// Start the per-session control threads. The BUS watch (error propagation +
     /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
     /// transcode session — a passthrough graph has no encoder to drive, so the loop

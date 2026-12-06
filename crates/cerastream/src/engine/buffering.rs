@@ -323,15 +323,15 @@ impl Engine {
                 .encoder_health_subject()
                 .unwrap_or_default()
                 .to_string();
+            let active = Some(session.active.clone());
+            let profile = session.active_profile.clone();
+            let encode = session.active_encode();
+            let preview = session.preview_encoder_realized();
+            let audio = session.audio_report();
+            // The proof's template follows the encode this heartbeat publishes.
+            inner.refresh_live_proof(&encode);
             self.publish(
-                streaming_status(
-                    Some(session.active.clone()),
-                    session.active_profile.clone(),
-                    session.active_encode(),
-                    session.preview_encoder_realized(),
-                    session.audio_report(),
-                )
-                .with_attempt(attempt_id),
+                streaming_status(active, profile, encode, preview, audio).with_attempt(attempt_id),
             );
             (restart, subject)
         };

@@ -153,7 +153,7 @@ impl Engine {
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
         let (attempt_id, base, claimed, generation) = {
             let mut inner = self.inner.lock();
-            if inner.operator_stop_matched()
+            if inner.stop_cuts_in(super::authority::CutIn::Apply)
                 || delta
                     .stream_id
                     .as_ref()
@@ -172,7 +172,7 @@ impl Engine {
             };
             let base = inner.intent.merge_base(running);
             inner.change_counter += 1;
-            inner.change_in_flight = true;
+            inner.claim_in_flight();
             let attempt = delta
                 .attempt_id
                 .clone()
@@ -232,7 +232,7 @@ impl Engine {
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming
                 || inner.counter != generation
-                || inner.operator_stop_matched()
+                || inner.stop_cuts_in(super::authority::CutIn::Apply)
             {
                 return Err(EngineError::NotStreaming);
             }
@@ -638,7 +638,7 @@ impl Engine {
             tokio::select! {
                 outcome = &mut wait => return outcome.unwrap_or(BarrierOutcome::Timeout),
                 () = tokio::time::sleep(GATE_POLL) => {
-                    if self.inner.lock().operator_stop_matched() {
+                    if self.inner.lock().stop_cuts_in(super::authority::CutIn::Apply) {
                         // This task only polls sysfs and holds no capture.
                         return BarrierOutcome::Timeout;
                     }
@@ -666,7 +666,8 @@ impl Engine {
         {
             let mut inner = self.inner.lock();
             inner.current_params = None;
-            inner.state = StreamState::Idle;
+            let step = inner.holding_step();
+            self.project(&mut inner, StreamState::Idle, step);
             return Ok(deadline);
         }
         if self.inner.lock().session.is_some() {
@@ -711,7 +712,7 @@ impl Engine {
         loop {
             let sample = {
                 let inner = self.inner.lock();
-                if inner.operator_stop_matched() {
+                if inner.stop_cuts_in(super::authority::CutIn::Apply) {
                     return Err("stopped".into());
                 }
                 inner.session.as_ref().map(Session::gate_sample)
@@ -749,8 +750,14 @@ impl Engine {
             }
             inner.session = None;
             inner.current_params = None;
-            inner.state = StreamState::Idle;
+            self.project(
+                &mut inner,
+                StreamState::Idle,
+                super::lifecycle::Step::Ending,
+            );
         }
+        #[cfg(test)]
+        self.runner.seams.terminal_handoff().await;
         self.settle_terminal_audio(deadline).await;
         self.known_good.lock().forget_candidate();
         self.publish(Event::config_change(
@@ -758,13 +765,13 @@ impl Engine {
             ConfigChangePhase::RollbackFailed,
             Some(reason.to_string()),
         ));
-        let inner = self.inner.lock();
-        self.publish_lifecycle(&inner, Event::status(StreamState::Idle, false, None));
-        drop(inner);
+        // The terminal edge is derived and built like every other: a scoped
+        // identity's Stopping keeps its attempt.
+        let state = self.publish_terminal(&mut self.inner.lock());
         ChangeConfigResult {
             attempt_id: attempt_id.to_string(),
             phase: ConfigChangePhase::RollbackFailed,
-            state: StreamState::Idle,
+            state,
             reason: Some(reason.to_string()),
         }
     }
@@ -778,10 +785,10 @@ impl Engine {
         inner: &mut super::Inner,
         attempt: &str,
     ) -> Option<ChangeConfigResult> {
-        if !inner.operator_stop_matched() {
+        if !inner.stop_cuts_in(super::authority::CutIn::Apply) {
             return None;
         }
-        self.leave_to_operator_stop(inner);
+        self.leave_to_stop(inner);
         Some(ChangeConfigResult {
             attempt_id: attempt.into(),
             phase: ConfigChangePhase::RollbackFailed,
@@ -798,7 +805,7 @@ impl Engine {
     /// start latency, for a value only `change-config` ever reads.
     pub fn known_good_tick(&self) {
         // Leave gate samples and candidate promotion on the same lifecycle turn.
-        let Ok(_lifecycle) = self.lifecycle.try_lock() else {
+        let Some(_lifecycle) = self.lifecycle.try_lock_quiet() else {
             return;
         };
         if !self.known_good.lock().has_candidate() {

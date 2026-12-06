@@ -12,6 +12,8 @@ use cerastream_ipc::start_attempt::StartAttemptId;
 
 use super::*;
 
+#[path = "authority_reader.rs"]
+mod authority_reader;
 #[path = "authority_recovery_unlock.rs"]
 mod recovery_unlock;
 #[path = "authority_snapshot_encode.rs"]
@@ -20,6 +22,8 @@ mod snapshot_encode;
 mod stop_cut_in;
 #[path = "stop_cut_in_review.rs"]
 mod stop_cut_in_review;
+#[path = "stop_slice1.rs"]
+mod stop_slice1;
 
 const AUTHORITY: [&str; 2] = ["status", "error"];
 const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";

@@ -47,12 +47,20 @@ impl Engine {
         if let Some(stream) = params.live_target() {
             #[cfg(test)]
             self.live_reload_pause().await;
-            let result = self.reload_live(stream, &params, before_bitrate_commit);
-            #[cfg(test)]
-            if let Ok(result) = &result {
-                self.live_reload_report(result.live);
+            let result = self.reload_live(stream, &params, before_bitrate_commit)?;
+            // After the `inner` section: the meter tick takes the meter before `inner`.
+            if result.live == Some(ReloadLive::Applied) {
+                if let Some(meter_device) = params
+                    .audio
+                    .as_ref()
+                    .and_then(|audio| audio.meter_device.clone())
+                {
+                    self.set_meter_preference(meter_device).await?;
+                }
             }
-            return result;
+            #[cfg(test)]
+            self.live_reload_report(result.live);
+            return Ok(result);
         }
         let mut applied = params.clone();
         // A bitrate-bearing reload is a NO-OP during passthrough (no encoder to
@@ -103,12 +111,6 @@ impl Engine {
                 }
                 applies = Some(ReloadApplies::NextSession);
             }
-            // Idle-safe by design: the meter's selection policy sits above the lease,
-            // so an operator changing the audio source while not streaming is exactly
-            // when this must take effect (`switch-audio` is stream-only).
-            if let Some(meter_device) = audio.meter_device.clone() {
-                self.audio_meter.lock().set_preferred_device(meter_device);
-            }
             if let Some(delay_ms) = audio.delay_ms.as_mut() {
                 let clamped = clamp_audio_delay_ms(*delay_ms);
                 commit_delay(&mut self.inner.lock(), signed_delay(clamped)?)?;
@@ -123,6 +125,17 @@ impl Engine {
         }
         if let Some(policy) = params.failover_rate_policy {
             commit_policy(&mut self.inner.lock(), policy);
+        }
+        // Idle-safe by design: the meter's selection policy sits above the lease,
+        // so an operator changing the audio source while not streaming is exactly
+        // when this must take effect (`switch-audio` is stream-only). Last, so a reload
+        // dropped while it waits for the meter has written everything else.
+        if let Some(meter_device) = params
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.meter_device.clone())
+        {
+            self.set_meter_preference(meter_device).await?;
         }
         let result = ReloadConfigResult {
             live: None,
@@ -139,7 +152,8 @@ impl Engine {
     /// A `live_only` reload: all or nothing against the named stream, in one
     /// `inner` section with no await. It never installs an idle reload, so it never
     /// waits for the lifecycle lock. `at_audio_boundary` runs inside the section,
-    /// between the bitrate and audio writes.
+    /// between the bitrate and audio writes. The caller sets an applied reload's
+    /// meter preference after it.
     fn reload_live(
         &self,
         stream: &StartAttemptId,
@@ -225,14 +239,6 @@ impl Engine {
             commit_policy(&mut inner, policy);
         }
         drop(inner);
-        // The meter lock is never taken under `inner` (the meter tick takes it first).
-        if let Some(meter_device) = params
-            .audio
-            .as_ref()
-            .and_then(|audio| audio.meter_device.clone())
-        {
-            self.audio_meter.lock().set_preferred_device(meter_device);
-        }
         Ok(ReloadConfigResult {
             live: Some(ReloadLive::Applied),
             applied,

@@ -76,7 +76,7 @@ impl Engine {
             },
         )?;
         let mut inner = self.inner.lock();
-        if inner.operator_stop_matched() {
+        if inner.stop_cuts_in(crate::engine::authority::CutIn::Layout) {
             return Err(EngineError::StartCancelled);
         }
         let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;

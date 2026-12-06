@@ -262,6 +262,13 @@ still gets only its own topics, and `result` lists only those. An unchanged snap
 that only another subscription's topics caused is not delivered again; a changed one
 is. Frames of other topics queued in the engine at that moment can be lost.
 
+On an authority client, pass every topic to the first `subscribeEvents`, and call it
+once per connection. A later `subscribeEvents` on the same client sends another
+`subscribe-events`, whether it adds topics or repeats them. If an `error` or
+`config-change` frame published since it subscribed is still unread at that moment,
+the engine closes the connection instead of answering: the call rejects as lost, and
+the client must reconnect, subscribe again and reconcile.
+
 The first status subscription fixes a connection's status mode, even after it closes.
 A status subscription whose `snapshot` or `authority` differs is refused without a
 request, as is `authority` without a status `snapshot`: `CerastreamRpcError`,

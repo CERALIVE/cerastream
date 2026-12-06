@@ -30,10 +30,14 @@ use crate::messages::{
 /// corresponding Tier-1 RPC error (`error.rpc_code`).
 #[async_trait]
 pub trait EngineControl: Send + Sync + 'static {
-    /// Read the ordered authority projection. Engines can attach live evidence
-    /// while holding the same lock that orders their lifecycle publications.
+    /// Called once when a server is built around this engine, on the runtime that
+    /// will serve it. Engines with background supervision start it here.
+    fn serving(self: std::sync::Arc<Self>) {}
+
+    /// Read the ordered authority projection. The default is the bus's cached cut,
+    /// which never waits for the engine and carries no encode.
     fn authority_snapshot(&self, bus: &crate::EventBus) -> Option<crate::events::EventEnvelope> {
-        bus.status_snapshot()
+        bus.cached_snapshot()
     }
 
     /// Keep a graph-changing dispatch admitted until its independent job exits.
@@ -51,7 +55,13 @@ pub trait EngineControl: Send + Sync + 'static {
 
     /// Release unconsumed preparations and signal cancellation of any initial,
     /// uncommitted scoped Start on a closed socket. Committed streams survive.
+    /// Called only for a connection that dispatched `prepare-start`, `start` or
+    /// `start-verified`: no other connection owns state keyed by it.
     fn start_connection_closed(&self, _connection: crate::start_attempt::StartConnection) {}
+
+    /// Every connection's close, whatever it dispatched. It runs on that
+    /// connection's worker as the connection ends, so it must not block.
+    fn connection_closed(&self) {}
 
     async fn start_attempt(
         &self,

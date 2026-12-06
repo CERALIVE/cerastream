@@ -69,6 +69,12 @@ pub(crate) const MAX_TEARDOWNS: u64 = 3;
 /// the single rollback. There is no retry loop.
 pub(crate) const MAX_START_ATTEMPTS: u64 = 2;
 
+impl super::Engine {
+    /// The shipped stall limit for a connection owed a Stop reply.
+    pub(crate) const STOP_REPLY_STALL_LIMIT: Duration =
+        ChangeDeadlines::PRODUCTION.stop_stall_limit();
+}
+
 impl ChangeDeadlines {
     /// The shipped deadlines ⇒ WORST-CASE TRANSACTION BOUND **65 000 ms**, the
     /// number CeraUI's orchestrator sizes on.
@@ -103,6 +109,17 @@ impl ChangeDeadlines {
 
     pub(crate) const fn teardown(self) -> Duration {
         Duration::from_millis(self.teardown_ms)
+    }
+
+    /// How long a connection owed a Stop reply may make no write progress before
+    /// the server closes it (W4): the teardown budget that Stop may take, never
+    /// under 1 s, so a short budget never closes a merely slow reader.
+    pub(crate) const fn stop_stall_limit(self) -> Duration {
+        Duration::from_millis(if self.teardown_ms < 1_000 {
+            1_000
+        } else {
+            self.teardown_ms
+        })
     }
 
     pub(super) const fn build(self) -> Duration {
@@ -265,4 +282,29 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
         merged.failover_rate_policy = delta.failover_rate_policy;
     }
     merged
+}
+
+#[cfg(test)]
+mod stall_limit_tests {
+    use super::*;
+
+    /// W4: a connection owed a Stop reply may stall for that Stop's teardown
+    /// budget, 5 s as shipped, and never for less than 1 s.
+    #[test]
+    fn a_stop_reply_may_stall_for_the_teardown_budget_and_never_under_one_second() {
+        assert_eq!(
+            crate::engine::Engine::STOP_REPLY_STALL_LIMIT,
+            Duration::from_secs(5),
+            "the shipped limit is the 5 s teardown budget"
+        );
+        let short = ChangeDeadlines {
+            teardown_ms: 200,
+            ..ChangeDeadlines::PRODUCTION
+        };
+        assert_eq!(
+            short.stop_stall_limit(),
+            Duration::from_secs(1),
+            "a short teardown budget is floored at 1 s"
+        );
+    }
 }

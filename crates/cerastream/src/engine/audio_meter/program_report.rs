@@ -43,6 +43,20 @@ impl ProgramReport {
 }
 
 impl<F: SidecarFactory> AudioMeter<F> {
+    /// What a tick reports. The playing program owns the topic, so only its stall; the
+    /// captures still advanced their leases and delivery health. Called only after the
+    /// Stop fence, so a fenced tick never writes the program's report or spends its stall.
+    pub(in crate::engine) fn tick_report(
+        &mut self,
+        events: Vec<Event>,
+        now: Instant,
+    ) -> Vec<Event> {
+        match self.program_report_mut() {
+            Some(report) => report.stall(now),
+            None => events,
+        }
+    }
+
     pub(in crate::engine) fn note_program_delivery(&mut self, now: Instant) {
         if let Some(report) = self.program_report_mut() {
             report.watchdog.delivered(now);
@@ -88,7 +102,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// is no idle host to publish the handoff. Replace, rather than repeat,
     /// the outgoing report.
     pub(super) fn report_program_end(
-        &self,
+        &mut self,
         prior: Option<Event>,
         mut idle: Vec<Event>,
     ) -> Vec<Event> {
@@ -99,7 +113,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 } else {
                     MeterUnavailableReason::NoDevice
                 };
-                idle.push(Event::audio_level_unavailable(reason));
+                let end = Event::audio_level_unavailable(reason);
+                if reason == MeterUnavailableReason::NoDevice {
+                    self.ended = Some(end.clone());
+                }
+                idle.push(end);
             }
             if idle.first() == Some(&prior) {
                 idle.remove(0);

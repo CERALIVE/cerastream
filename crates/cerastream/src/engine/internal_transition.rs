@@ -119,7 +119,7 @@ struct InternalClaim<'a> {
     cancel: Arc<AtomicBool>,
     inner: Arc<parking_lot::Mutex<super::Inner>>,
     bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
-    lifecycle: Option<tokio::sync::MutexGuard<'a, ()>>,
+    lifecycle: Option<super::runner::LifecycleGuard<'a>>,
     #[cfg(test)]
     clear_barrier: Option<RecoveryClearBarrier>,
 }
@@ -289,6 +289,8 @@ async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<
 }
 
 async fn finish_terminal(engine: &Engine, deadline: Option<Instant>) {
+    #[cfg(test)]
+    engine.runner.seams.terminal_handoff().await;
     engine.settle_terminal_audio(deadline).await;
     publish_terminal_idle(engine);
 }
@@ -318,7 +320,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             stream_id,
             cancel: Arc::clone(&cancel),
         });
-        inner.change_in_flight = true;
+        inner.claim_in_flight();
         engine.publish_authority(&inner);
         (
             request,
@@ -407,7 +409,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let Some(mut inner) = commit_recovery(&engine) else {
             return;
         };
-        inner.settled_encode_generation = inner.counter;
+        inner.settle_claimed();
         if request.kind == TransitionKind::Resume {
             inner.intent.suspended_input_id = None;
         }
@@ -471,7 +473,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let Some(mut inner) = commit_recovery(&engine) else {
             return;
         };
-        inner.settled_encode_generation = inner.counter;
+        inner.settle_claimed();
         let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
         inner.intent.suspension = suspension_after_success(
             TransitionKind::SafeHarbor,
@@ -520,7 +522,7 @@ fn handover(engine: &Engine) -> bool {
 fn commit_recovery(engine: &Engine) -> Option<parking_lot::MutexGuard<'_, Inner>> {
     let mut inner = engine.inner.lock();
     if inner.operator_stop_matched() {
-        engine.leave_to_operator_stop(&mut inner);
+        engine.leave_to_stop(&mut inner);
         return None;
     }
     Some(inner)

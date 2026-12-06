@@ -11,20 +11,36 @@
 //! bounded ring buffer; a slow receiver gets `RecvError::Lagged` (it can resync)
 //! while every other receiver keeps flowing.
 
+mod lifecycle;
+mod order;
+
+use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
-use crate::events::{AuthorityView, Event, EventEnvelope, StopSettlement};
-use crate::messages::{EventTopic, StreamState};
+use crate::events::{Event, EventEnvelope};
+use crate::messages::EventTopic;
 use crate::start_attempt::StartAttemptId;
 use crate::stream_history::StreamHistoryPublisher;
+
+use lifecycle::Lifecycle;
+pub(crate) use order::{must_deliver, must_deliver_in, Numbering, Ring};
 
 /// Default ring-buffer depth for the broadcast channel. Large enough that a
 /// briefly-slow subscriber resyncs instead of stalling; small enough to bound
 /// memory under a wedged client.
 pub const DEFAULT_BUS_CAPACITY: usize = 1024;
+
+/// The engine's proof that a cut's stream is its settled live owner, published
+/// with the lifecycle projection it belongs to. Opaque here: this crate cannot
+/// name engine graph types. Compared by identity, so republishing the same proof
+/// rebuilds nothing.
+pub type ProofToken = Arc<dyn Any + Send + Sync>;
+
+/// A settled cut and the engine's proof published with it.
+type Cut = (EventEnvelope, Option<ProofToken>);
 
 #[derive(Debug)]
 struct Inner {
@@ -38,16 +54,17 @@ struct Inner {
     authority_seq: AtomicU64,
     /// Per topic, the first `seq` a subscriber may still be given; see [`EventBus::fence`].
     floors: [AtomicU64; EventTopic::ALL.len()],
+    /// Per topic, how many fences have been set.
+    fences: [AtomicU64; EventTopic::ALL.len()],
+    /// The lifecycle projection, and the publication order: lifecycle frames and
+    /// must-deliver frames are numbered and sent under it, and a socket joins its
+    /// ring and marks a lag under it.
     lifecycle: Mutex<Option<Lifecycle>>,
     history: Mutex<Option<StreamHistoryPublisher>>,
-}
-
-#[derive(Debug)]
-struct Lifecycle {
-    state: StreamState,
-    attempt: Option<StartAttemptId>,
-    stop_settlement: Option<StopSettlement>,
-    authority: AuthorityView,
+    /// The settled cut a subscriber is given without waiting for the engine, with
+    /// the proof published with it; a leaf lock, written only under `lifecycle`,
+    /// held only to swap or clone the `Arc`.
+    cached: Mutex<Option<Arc<Cut>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,8 +102,10 @@ impl EventBus {
                 seqs: std::array::from_fn(|_| AtomicU64::new(0)),
                 authority_seq: AtomicU64::new(0),
                 floors: std::array::from_fn(|_| AtomicU64::new(0)),
+                fences: std::array::from_fn(|_| AtomicU64::new(0)),
                 lifecycle: Mutex::new(None),
                 history: Mutex::new(None),
+                cached: Mutex::new(None),
             }),
         }
     }
@@ -96,16 +115,6 @@ impl EventBus {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
         self.inner.sender.subscribe()
-    }
-
-    /// Seed the lifecycle projection before the engine starts serving IPC.
-    pub fn initialize_lifecycle(&self) {
-        *self.lifecycle() = Some(Lifecycle {
-            state: StreamState::Idle,
-            attempt: None,
-            stop_settlement: None,
-            authority: AuthorityView::default(),
-        });
     }
 
     pub fn set_stream_history(&self, publisher: StreamHistoryPublisher) {
@@ -130,123 +139,6 @@ impl EventBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn persist_authority(&self, before: Option<&Lifecycle>, after: &AuthorityView) {
-        if let Some(history) = self.history().as_ref() {
-            let vacant = AuthorityView::default();
-            history.publish(before.map_or(&vacant, |current| &current.authority), after);
-        }
-    }
-
-    /// Publish a lifecycle edge. The engine calls this under its state lock.
-    pub fn publish_lifecycle(&self, event: Event) -> u64 {
-        self.publish_lifecycle_edge(event, false)
-    }
-
-    /// A rebuild can reach Streaming before its outcome gate passes. Keep its
-    /// telemetry on the ordinary ring, but do not offer it as authority evidence.
-    pub fn publish_provisional_lifecycle(&self, event: Event) -> u64 {
-        self.publish_lifecycle_edge(event, true)
-    }
-
-    fn publish_lifecycle_edge(&self, event: Event, provisional: bool) -> u64 {
-        let mut lifecycle = self.lifecycle();
-        if let Event::Status {
-            state,
-            attempt_id,
-            stop_settlement,
-            stream_id,
-            vacant,
-            capture_transition_active,
-            stop_cause,
-            last_end,
-            ..
-        } = &event
-        {
-            let authority = match vacant {
-                Some(vacant) => AuthorityView {
-                    stream_id: stream_id.clone(),
-                    vacant: *vacant,
-                    capture_transition_active: capture_transition_active.unwrap_or_default(),
-                    stop_cause: *stop_cause,
-                    last_end: last_end.clone(),
-                },
-                None => lifecycle
-                    .as_ref()
-                    .map(|current| current.authority.clone())
-                    .unwrap_or_default(),
-            };
-            let next = Lifecycle {
-                state: *state,
-                attempt: attempt_id.clone(),
-                stop_settlement: stop_settlement.clone(),
-                authority,
-            };
-            let seq = self.send(event, EventAudience::Everyone, true, provisional);
-            self.persist_authority(lifecycle.as_ref(), &next.authority);
-            *lifecycle = Some(next);
-            return seq;
-        }
-        self.send(event, EventAudience::Everyone, true, provisional)
-    }
-
-    /// Publish the engine's authority facts when they changed without a lifecycle
-    /// edge. The engine calls this under its state lock; an unchanged view sends
-    /// nothing. Only authority subscribers receive the frame.
-    pub fn publish_authority(&self, view: AuthorityView) -> Option<u64> {
-        let mut lifecycle = self.lifecycle();
-        let current = lifecycle.as_mut()?;
-        if current.authority == view {
-            return None;
-        }
-        let event = Event::status(current.state, current.state == StreamState::Streaming, None)
-            .with_attempt(current.attempt.clone())
-            .with_authority(&view);
-        let seq = self.send(event, EventAudience::Authority, true, false);
-        self.persist_authority(Some(current), &view);
-        current.authority = view;
-        Some(seq)
-    }
-
-    pub(crate) fn subscribe_authority(&self) -> broadcast::Receiver<Arc<EventEnvelope>> {
-        self.inner.authority.subscribe()
-    }
-
-    /// An ordinary status snapshot and the ring after it.
-    pub(crate) fn subscribe_with_status(
-        &self,
-    ) -> (
-        broadcast::Receiver<Arc<EventEnvelope>>,
-        Option<EventEnvelope>,
-    ) {
-        let lifecycle = self.lifecycle();
-        let receiver = self.subscribe();
-        let snapshot = lifecycle.as_ref().map(|current| self.snapshot(current));
-        (receiver, snapshot)
-    }
-
-    /// The current lifecycle as a fresh snapshot, for a subscriber that lost frames.
-    pub fn status_snapshot(&self) -> Option<EventEnvelope> {
-        let lifecycle = self.lifecycle();
-        lifecycle.as_ref().map(|current| self.snapshot(current))
-    }
-
-    fn snapshot(&self, current: &Lifecycle) -> EventEnvelope {
-        let mut snapshot =
-            Event::status(current.state, current.state == StreamState::Streaming, None)
-                .with_attempt(current.attempt.clone())
-                .with_stop_settlement(current.stop_settlement.clone())
-                .with_authority(&current.authority)
-                .as_snapshot();
-        let seq = &self.inner.seqs[topic_index(EventTopic::Status)];
-        // The opted-in view reserves zero without changing legacy numbering.
-        snapshot.set_seq(seq.load(Ordering::Relaxed));
-        let mut envelope = EventEnvelope::new(snapshot);
-        envelope.lifecycle = true;
-        envelope.take_authority_capture_transition();
-        envelope.authority_seq = self.inner.authority_seq.load(Ordering::Relaxed);
-        envelope
-    }
-
     fn lifecycle(&self) -> std::sync::MutexGuard<'_, Option<Lifecycle>> {
         self.inner
             .lifecycle
@@ -258,9 +150,19 @@ impl EventBus {
     /// picked for a subscriber. Call it under the lock that orders the topic's
     /// publications, so everything published before the change it marks is withheld.
     pub fn fence(&self, topic: EventTopic) {
-        let index = topic_index(topic);
-        let next = self.inner.seqs[index].load(Ordering::SeqCst);
-        self.inner.floors[index].store(next, Ordering::SeqCst);
+        self.inner.floors[topic_index(topic)].store(self.next_seq(topic), Ordering::SeqCst);
+        self.inner.fences[topic_index(topic)].fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The `seq` the next event on `topic` will take.
+    fn next_seq(&self, topic: EventTopic) -> u64 {
+        self.inner.seqs[topic_index(topic)].load(Ordering::SeqCst)
+    }
+
+    /// How many fences `topic` has had: a change between two reads means a fence
+    /// was set in between, even one that withheld nothing.
+    pub(crate) fn fences(&self, topic: EventTopic) -> u64 {
+        self.inner.fences[topic_index(topic)].load(Ordering::SeqCst)
     }
 
     /// Whether `event` was published before its topic's latest [`Self::fence`].
@@ -291,51 +193,8 @@ impl EventBus {
             };
             return self.send(event, audience, false, false);
         }
+        let _order = must_deliver(event.topic()).then(|| self.lifecycle());
         self.send(event, EventAudience::Everyone, false, false)
-    }
-
-    fn send(
-        &self,
-        mut event: Event,
-        audience: EventAudience,
-        lifecycle: bool,
-        provisional: bool,
-    ) -> u64 {
-        let counter = &self.inner.seqs[topic_index(event.topic())];
-        // An authority-only frame takes no status `seq`, so every other view
-        // numbers its frames exactly as before; it is ordered by `authority_seq`.
-        let authority_only = audience == EventAudience::Authority;
-        let seq = if authority_only {
-            counter.load(Ordering::Relaxed)
-        } else {
-            counter.fetch_add(1, Ordering::Relaxed)
-        };
-        event.set_seq(seq);
-        let mut envelope = EventEnvelope::new(event);
-        envelope.audience = audience;
-        envelope.lifecycle = lifecycle;
-        if lifecycle {
-            envelope.take_authority_capture_transition();
-            envelope.authority_seq = self.inner.authority_seq.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Event::Status { active_encode, .. } = &mut envelope.params {
-            if let Some(encode) = provisional.then(|| active_encode.take()).flatten() {
-                // Clone the edge without cloning the encode we must withhold.
-                let authority = Arc::new(envelope.clone());
-                if let Event::Status { active_encode, .. } = &mut envelope.params {
-                    *active_encode = Some(encode);
-                }
-                let _ = self.inner.sender.send(Arc::new(envelope));
-                let _ = self.inner.authority.send(authority);
-                return seq;
-            }
-        }
-        let envelope = Arc::new(envelope);
-        if !authority_only {
-            let _ = self.inner.sender.send(Arc::clone(&envelope));
-        }
-        let _ = self.inner.authority.send(envelope);
-        seq
     }
 }
 
@@ -361,6 +220,8 @@ fn topic_index(topic: EventTopic) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
     use crate::messages::StreamState;
 
@@ -437,5 +298,38 @@ mod tests {
         assert_eq!(seq, 0);
         // counter still advanced for the next (possibly-subscribed) event
         assert_eq!(bus.publish(status(false)), 1);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Point {
+        NumberedNotSent,
+        FannedOut,
+        Joining,
+        Read,
+        CutTaken,
+        CutReplaced,
+    }
+
+    type Hook = Box<dyn FnMut(Point, &EventBus)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn hook(hook: impl FnMut(Point, &EventBus) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn unhook() {
+        HOOK.with(|slot| slot.borrow_mut().take());
+    }
+
+    /// Run this thread's hook; a bus call made inside it does not re-enter it.
+    pub(super) fn at(point: Point, bus: &EventBus) {
+        let taken = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = taken {
+            hook(point, bus);
+            HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
     }
 }
