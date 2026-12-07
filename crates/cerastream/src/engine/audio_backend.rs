@@ -201,8 +201,14 @@ impl super::Engine {
         Ok(backend)
     }
 
+    /// Off the caller's worker: the monitor's native reconfigure can wait up to
+    /// `INITIAL_ENUMERATION_BOUND`, and the meter after it.
     pub(crate) fn apply_audio_backend(&self, backend: AudioBackend) -> Result<(), EngineError> {
-        apply_audio_backend(&self.audio_monitor, &self.audio_meter, backend)
+        #[cfg(test)]
+        super::meter_bridge::seam::entering(&self.audio_meter);
+        super::meter_bridge::off_worker(|| {
+            apply_audio_backend(&self.audio_monitor, &self.audio_meter, backend)
+        })
     }
 
     #[cfg(test)]

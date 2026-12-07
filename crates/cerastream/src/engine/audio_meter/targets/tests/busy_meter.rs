@@ -57,12 +57,16 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_workers(2)
+    }
+
+    fn with_workers(workers: usize) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("cs-e3-{}-{n}.sock", std::process::id()));
         // Two blocking threads: one for the meter job that waits, one for other work.
         let server = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .max_blocking_threads(2)
             .enable_all()
             .build()
@@ -113,6 +117,7 @@ impl Drop for Rig {
 enum Lock {
     Inner,
     Meter,
+    Monitor,
 }
 
 /// A lock a plain thread holds until this is dropped.
@@ -133,6 +138,11 @@ fn hold(engine: &Arc<Engine>, lock: Lock) -> Held {
         }
         Lock::Meter => {
             let _meter = engine.audio_meter.lock();
+            taken.send(()).expect("the test waits for the hold");
+            let _ = released.recv();
+        }
+        Lock::Monitor => {
+            let _monitor = engine.audio_monitor.lock();
             taken.send(()).expect("the test waits for the hold");
             let _ = released.recv();
         }
@@ -299,6 +309,10 @@ fn tone(device: &str, release: Release) -> MeterSidecarPipeline {
 }
 
 fn post_reading(sidecar: &MeterSidecarPipeline, rms: f64) {
+    post_level(sidecar.pipeline(), rms);
+}
+
+fn post_level(pipeline: &gst::Pipeline, rms: f64) {
     let mut reading = gst::Structure::new_empty("level");
     for (field, db) in [("rms", rms), ("peak", rms + 3.0)] {
         let array = gst::glib::ValueArray::new([db]).to_value().into_raw();
@@ -306,8 +320,7 @@ fn post_reading(sidecar: &MeterSidecarPipeline, rms: f64) {
         // may move to the bus thread; glib marks every boxed `GValueArray` `!Send`.
         reading.set_value(field, unsafe { gst::glib::SendValue::unsafe_from(array) });
     }
-    sidecar
-        .pipeline()
+    pipeline
         .bus()
         .expect("a sidecar bus")
         .post(gst::message::Element::builder(reading).build())
@@ -686,3 +699,6 @@ mod real_stop;
 
 #[path = "busy_meter/ended.rs"]
 mod ended;
+
+#[path = "busy_meter/offload.rs"]
+mod offload;

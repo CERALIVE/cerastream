@@ -158,6 +158,10 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// something newer is published, the roster changes, or a program that took the
     /// lease reaches PLAYING.
     ended: Option<Event>,
+    /// Test-only: the last `audio-level` event the bridge published, cleared at a roster
+    /// fence; [`Self::check_hydration`] holds hydration to it.
+    #[cfg(test)]
+    pub(in crate::engine) sent: Option<Event>,
 }
 
 impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
@@ -193,6 +197,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
             release_health: ReleaseHealth::new(),
             targets: targets::Targets::new(),
             ended: None,
+            #[cfg(test)]
+            sent: None,
         }
     }
 
@@ -505,6 +511,53 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// published while nothing else reported, so it never keeps an ended level.
     pub(crate) fn hydration(&self) -> Option<Event> {
         self.snapshot().or_else(|| self.ended.clone())
+    }
+
+    /// Test-only: a roster fence invalidates what the roster or the idle host last
+    /// reported, never a playing program's report, which a roster edit does not replace.
+    #[cfg(test)]
+    pub(in crate::engine) fn note_roster_fence(&mut self) {
+        if !matches!(self.barrier(), Some(Barrier::Playing(_))) {
+            self.sent = None;
+        }
+    }
+
+    /// Test-only reader check: hydration serves what the subscribers were last sent, or
+    /// nothing; while that is the retained end marker, it serves something. The one
+    /// exception is ADR-0007 §8's synthesized `unavailable` of a live host that has
+    /// delivered nothing yet (E3 r5 sweep row 15), which is never published.
+    #[cfg(test)]
+    pub(in crate::engine) fn check_hydration(&self, served: Option<&Event>) {
+        let unsequenced = |event: &Event| {
+            let mut value = serde_json::to_value(event).expect("an event serializes");
+            value.as_object_mut().map(|fields| fields.remove("seq"));
+            value
+        };
+        let Some(served) = served else {
+            assert!(
+                self.ended.is_none() || self.ended != self.sent,
+                "the end marker is the last state the subscribers were sent, yet hydration serves nothing"
+            );
+            return;
+        };
+        let sent = self
+            .sent
+            .as_ref()
+            .is_some_and(|sent| unsequenced(sent) == unsequenced(served));
+        let fresh = self.live.as_ref().is_some_and(|live| {
+            let marker = live.host.snapshot();
+            !live.host.has_produced_level()
+                && matches!(
+                    marker,
+                    cerastream_core::preview::MeterObservation::Unavailable { .. }
+                )
+                && observation_to_event(&marker, live.host.identity()) == *served
+        });
+        assert!(
+            sent || fresh,
+            "hydration serves a meter state the subscribers were not last sent: {served:?}; last sent: {:?}",
+            self.sent
+        );
     }
 
     /// The bridge published `events`: anything but the retained end marker is newer.

@@ -8,7 +8,7 @@
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::sources::{
-    resolve_identities, resolve_pipewire_target, AlsaPcmSpec, DeviceKind, DeviceRegistry,
+    resolve_pipewire_target, stable_identity, AlsaPcmSpec, DeviceKind, DeviceRegistry,
     DiscoveredDevice,
 };
 
@@ -51,9 +51,13 @@ pub(super) fn select_idle_candidates(
     idle_candidates(&idle_devices(registry), backend)
 }
 
-/// The registry's devices, copied so selection can run after its lock is released.
+/// The registry's audio devices, copied so selection can run after its lock is released.
 pub(super) fn idle_devices(registry: &DeviceRegistry) -> Vec<DiscoveredDevice> {
-    registry.list().into_iter().cloned().collect()
+    let audio = registry.list().into_iter();
+    audio
+        .filter(|device| device.kind == DeviceKind::Audio)
+        .cloned()
+        .collect()
 }
 
 /// The idle meter's ALSA candidates in enumeration order: every audio device
@@ -67,20 +71,16 @@ pub(super) fn idle_candidates(
     devices: &[DiscoveredDevice],
     backend: AudioBackend,
 ) -> Vec<MeterTarget> {
-    let identities = resolve_identities(devices);
     devices
         .iter()
-        .zip(identities.iter())
-        .filter_map(|(device, identity)| {
-            if device.kind != DeviceKind::Audio {
-                return None;
-            }
+        .filter(|device| device.kind == DeviceKind::Audio)
+        .filter_map(|device| {
             let (selection, capture_target) = idle_selection(device, backend)?;
             Some(MeterTarget {
                 kind: target_kind(&selection),
                 device: selection,
                 capture_target,
-                identity: identity.stable_id.clone(),
+                identity: stable_identity(device),
             })
         })
         .collect()
@@ -153,6 +153,24 @@ mod tests {
         );
         registry.flush(now);
         registry
+    }
+
+    /// The tick's registry snapshot includes audio devices, not video devices.
+    #[test]
+    fn the_tick_copies_only_the_registrys_audio_devices() {
+        let mut registry = registry_with_a_card_and_a_card_less_node();
+        let now = Instant::now();
+        registry.observe_added(DiscoveredDevice::video("USB camera", "/dev/video0"), now);
+        registry.flush(now);
+        assert_eq!(registry.list().len(), 3, "the camera is registered");
+
+        let copied = idle_devices(&registry);
+
+        assert!(
+            copied.iter().all(|device| device.kind == DeviceKind::Audio),
+            "the tick copies only the registry's audio devices: {copied:?}"
+        );
+        assert_eq!(copied.len(), 2);
     }
 
     #[test]

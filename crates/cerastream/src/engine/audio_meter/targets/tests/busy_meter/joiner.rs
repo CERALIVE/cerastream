@@ -18,9 +18,10 @@ pub(super) const HOST_RMS: f64 = -18.0;
 const CARD_ID: &str = "e3-card";
 
 /// The single-preference host metering a registered card through `release`, its
-/// level (`HOST_RMS`) published by one tick at `now`.
-pub(super) fn idle_card(engine: &Engine, release: Release, now: Instant) {
-    card_host(engine, release, Some(HOST_RMS), now);
+/// level (`HOST_RMS`) published by one tick at `now`. Returns the card's pipeline,
+/// whose bus takes the next reading.
+pub(super) fn idle_card(engine: &Engine, release: Release, now: Instant) -> gst::Pipeline {
+    card_host(engine, release, Some(HOST_RMS), now)
 }
 
 /// The same host on a card that opens and delivers nothing: its tick publishes nothing.
@@ -34,7 +35,12 @@ pub(super) fn silent_alsa_card(engine: &Engine, release: Release, now: Instant) 
     install_card(engine, card, release, None, now);
 }
 
-fn card_host(engine: &Engine, release: Release, reading: Option<f64>, now: Instant) {
+fn card_host(
+    engine: &Engine,
+    release: Release,
+    reading: Option<f64>,
+    now: Instant,
+) -> gst::Pipeline {
     let card = DiscoveredDevice::audio("E3 card", CARD_ID)
         .with_alsa_card_id("e3card")
         .with_pipewire_node(PipeWireNodeIdentity {
@@ -43,7 +49,7 @@ fn card_host(engine: &Engine, release: Release, reading: Option<f64>, now: Insta
             alsa_card_id: Some("e3card".to_owned()),
             ..PipeWireNodeIdentity::default()
         });
-    install_card(engine, card, release, reading, now);
+    install_card(engine, card, release, reading, now)
 }
 
 fn install_card(
@@ -52,7 +58,7 @@ fn install_card(
     release: Release,
     reading: Option<f64>,
     now: Instant,
-) {
+) -> gst::Pipeline {
     {
         let mut registry = engine.device_registry_guard();
         registry.observe_added(card, now);
@@ -67,12 +73,14 @@ fn install_card(
     if let Some(rms) = reading {
         post_reading(&sidecar, rms);
     }
+    let pipeline = sidecar.pipeline().clone();
     engine.audio_meter.lock().live = Some(Live {
         host: AudioMeterHost::new(sidecar, None),
         route: CaptureRoute::new(backend, &target),
         owning_since: None,
     });
     tick_at(engine, now);
+    pipeline
 }
 
 pub(super) fn remove_card(engine: &Engine, now: Instant) {

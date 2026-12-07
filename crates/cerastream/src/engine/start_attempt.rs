@@ -203,7 +203,6 @@ impl Inner {
         self.attempt_owner.as_ref().map(|owner| owner.id.clone())
     }
 
-    /// The current identity's record: its owner or its legacy stream.
     /// Whether the current identity is still in its own launch (not committed).
     pub(super) fn launching(&self) -> bool {
         match (&self.attempt_owner, &self.legacy_stream) {
@@ -213,6 +212,7 @@ impl Inner {
         }
     }
 
+    /// The current identity's record: its owner or its legacy stream.
     pub(super) fn current_record(&self) -> Option<&Arc<StopRecord>> {
         self.attempt_owner
             .as_ref()
