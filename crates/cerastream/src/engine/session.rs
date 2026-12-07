@@ -22,7 +22,7 @@ use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_hal::{BitrateUnit, HardwareKind};
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::{BalancerAlgorithm, StartParams, VideoPassthrough};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
@@ -257,9 +257,14 @@ impl Engine {
                 .capture_geometry()
                 .record(&resolved.overrides);
         }
-        if let Some(selection) =
-            self.resolve_composition(params.input_id.as_deref(), params.composition.as_ref())?
-        {
+        #[cfg(test)]
+        super::composition::reach_ready_trial(self);
+        let gate = super::composition::ReadyGate::of(&self.inner.lock());
+        if let Some(selection) = self.resolve_composition(
+            params.input_id.as_deref(),
+            params.composition.as_ref(),
+            |_| gate.admit(&self.inner.lock()),
+        )? {
             if params.video_passthrough == Some(VideoPassthrough::Force) {
                 return Err(EngineError::ParamsInvalid(
                     "video_passthrough=force cannot be combined with composition".to_string(),
@@ -324,7 +329,7 @@ impl Engine {
     /// C). Resolves the active capture device + codec-matched kind, applies the
     /// static gates, then the mode × adaptive × GOP-probe matrix. A `force`
     /// ineligibility is surfaced as a typed `params.invalid` naming the reason.
-    fn resolve_passthrough_decision(
+    pub(super) fn resolve_passthrough_decision(
         &self,
         params: &StartParams,
         resolved: &ResolvedEncode,
@@ -351,6 +356,23 @@ impl Engine {
         let mut probe_failure = None;
         let decision = decide_passthrough(mode, adaptive_active, static_result, || {
             if let Some(kind) = &probe_kind {
+                // The probe opens the camera: never one the release owner still holds.
+                if let Some((device, _)) = active
+                    .as_ref()
+                    .filter(|(device, _)| self.camera_held(device))
+                {
+                    probe_failure = Some(EngineError::CaptureUnavailable {
+                        message: format!(
+                            "capture-source-unavailable: '{}' is still held by an unconfirmed release",
+                            device.id
+                        ),
+                        capture_causes: vec![CaptureCauseEntry {
+                            device: device.id.clone(),
+                            cause: CaptureCause::DeviceBusy,
+                        }],
+                    });
+                    return GopProbe::Unknown { duration_ms: 0 };
+                }
                 match probe_gop(kind, resolved.capture_release()) {
                     Ok(gop) => return gop,
                     Err(error) => probe_failure = Some(error),
@@ -480,6 +502,7 @@ impl Engine {
             mode: SessionMode::Passthrough,
             switch: None,
             composition: None,
+            native: Default::default(),
             encoder: None,
             encoder_health: None,
             retime: None,

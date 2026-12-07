@@ -18,12 +18,18 @@ mod authority_reader;
 mod recovery_unlock;
 #[path = "authority_snapshot_encode.rs"]
 mod snapshot_encode;
+#[path = "stop_camera.rs"]
+mod stop_camera;
 #[path = "stop_cut_in.rs"]
 mod stop_cut_in;
 #[path = "stop_cut_in_review.rs"]
 mod stop_cut_in_review;
 #[path = "stop_slice1.rs"]
 mod stop_slice1;
+#[path = "stop_stageb.rs"]
+mod stop_stageb;
+#[path = "stop_stageb_guard.rs"]
+mod stop_stageb_guard;
 
 const AUTHORITY: [&str; 2] = ["status", "error"];
 const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";

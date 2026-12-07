@@ -87,9 +87,6 @@ pub(in crate::engine) struct Seams {
     pub(in crate::engine) authority_read: Mutex<Option<mpsc::Sender<()>>>,
     /// Park the next authority snapshot read after its first epoch check.
     pub(in crate::engine) after_epoch_check: Mutex<Option<Hold>>,
-    /// Record the next authority publication made with a change in flight: a
-    /// claim's own publication, before the change waits for lifecycle.
-    pub(in crate::engine) claim_published: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 /// Parks through `block_in_place`: a Tokio worker hands its core to another
@@ -109,13 +106,6 @@ impl Seams {
         let entered = self.authority_read.lock().take();
         if let Some(entered) = entered {
             let _ = entered.send(());
-        }
-    }
-
-    pub(in crate::engine) fn claim_published(&self) {
-        let claimed = self.claim_published.lock().take();
-        if let Some(claimed) = claimed {
-            let _ = claimed.send(());
         }
     }
 

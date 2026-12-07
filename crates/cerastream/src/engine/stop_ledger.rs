@@ -143,6 +143,8 @@ pub(super) struct StopLedger {
     next_token: u64,
     /// A claimed end not yet published; it resumes with the same token.
     pub(super) pending: Option<PendingEnd>,
+    /// The in-flight Apply's verdict, decided with its Stops under `inner`.
+    pub(super) change: verdict::ChangeSlot,
 }
 
 impl StopLedger {
@@ -267,3 +269,4 @@ pub(super) enum Holder {
 }
 
 mod ends;
+pub(super) mod verdict;

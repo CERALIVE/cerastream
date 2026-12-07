@@ -280,16 +280,18 @@ export type AudioLevelEvent = z.infer<typeof audioLevelEventSchema>;
  * `config-change` event — one phase of a `change-config` transaction (0.10.0,
  * additive Todo 9). Exactly one `applying` at entry, then exactly ONE terminal
  * phase for the same `attempt_id` (which the RPC result also echoes, so a caller
- * that missed an event can still correlate). A terminal phase is published only
- * after the outcome gate resolved, so `applied` means "PLAYING **and** frames
- * actually advancing", never merely "PLAYING".
+ * that missed an event can still correlate). A Stop that cuts in after `applying`
+ * publishes the `rollback_failed`/`stopped` terminal when it is accepted. An
+ * `applied` or `reverted` terminal is published only after the outcome gate
+ * resolved, so `applied` means "PLAYING **and** frames actually advancing",
+ * never merely "PLAYING".
  */
 export const configChangeEventSchema = z.object({
 	type: z.literal('config-change'),
 	seq,
 	attempt_id: z.string(),
 	phase: configChangePhaseSchema,
-	reason: z.string().optional(), // absent on applying/applied; "teardown_timeout" marks the supervisor escalation
+	reason: z.string().optional(), // absent on applying/applied; "teardown_timeout" marks the supervisor escalation, "stopped" a Stop that cut in, "internal_error" a change whose own work unwound
 });
 /** Payload of a {@link configChangeEventSchema} event. */
 export type ConfigChangeEvent = z.infer<typeof configChangeEventSchema>;
