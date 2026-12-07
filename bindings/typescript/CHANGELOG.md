@@ -56,10 +56,10 @@ the same gates without the tag-push-only CeraUI refresh notification.
   change is attached with the current rectangle and opacity. Each recovery pass
   asks again for a close a camera refused, so a camera whose close lands later
   rejoins without a Stop, and a rejoin to a held camera reads `device_busy`. A
-  Stop never reads `released` while such a close is unconfirmed; one that stays
-  unconfirmed ends the stream `quarantined`. The teardown of a Stop or of a full
-  Apply waits at most 2 s for a camera step already admitted. Camera work still
-  yields only to an operator Stop.
+  Stop never reads `released` while such a close is unconfirmed: a close that
+  returns without reaching NULL ends the stream `quarantined`, and one that never
+  returns leaves the Stop answering `cerastream.state.stop_retiring`. Camera work
+  still yields only to an operator Stop.
 - The engine holds event lines on a connection until an owed Stop reply has
   started, closes a connection that makes no write progress for 5 s while a Stop
   reply is owed (the Stop still completes), and closes an authority subscription

@@ -279,8 +279,9 @@ reads an HDMI receiver. A capture rejoin does not open it and reads `device_busy
 reports its row with the caps it enumerated, without the live-signal and
 capture-element narrowing that would open it. Each recovery pass asks for that
 close again, so a camera whose close lands later rejoins without a Stop. A Stop
-never reads `released` while such a close is unconfirmed; if it still cannot be
-confirmed, the stream ends `quarantined`. Three reads are not fenced yet and
+never reads `released` while such a close is unconfirmed: a close that returns
+without reaching NULL ends the stream `quarantined`, and one that never returns
+leaves the Stop answering `cerastream.state.stop_retiring`. Three reads are not fenced yet and
 can each read the device node once: a `device` hotplug event for such a camera,
 `list-devices` while a failed Start's own probe close is still pending, and on
 RK3588 the HDMI receiver's current timings, read once when a rejoin or a Start
@@ -1050,9 +1051,7 @@ block in its driver and ordinary camera replug is unchanged. Once an operator
 Stop is accepted for the stream, camera recovery on it starts no further native
 step (one already admitted finishes), and a camera lost from its graph, or a
 capture or compositor error on that graph's bus, is left to the stream's
-retirement and publishes no degrade. The teardown of a Stop or of a full Apply
-waits at most 2 s for a camera step already admitted; one that takes longer
-finds its graph retired, and what it opened is closed. An operator Stop
+retirement and publishes no degrade. An operator Stop
 also closes new video-piece and microphone-retry admission even on a settled
 graph. A video piece
 already handed to the transport can finish all its native sends. A legacy

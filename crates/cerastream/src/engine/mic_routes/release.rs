@@ -16,6 +16,8 @@ pub(in crate::engine) struct CaptureRelease {
     elements: Mutex<Vec<Retained>>,
     pending: Mutex<Vec<Pending>>,
     quarantined: AtomicBool,
+    /// One closer at a time: a recovery pass or a handback's `release_all`.
+    closing: Mutex<()>,
     build_until: Mutex<Option<Instant>>,
     jobs: Mutex<usize>,
     jobs_changed: Condvar,
@@ -230,6 +232,10 @@ impl CaptureRelease {
     }
 
     pub(in crate::engine) fn close(&self, element: &impl IsA<gst::Element>) -> bool {
+        self.close_until(element, self.deadline(RELEASE_WAIT))
+    }
+
+    fn close_until(&self, element: &impl IsA<gst::Element>, until: Instant) -> bool {
         let root = element.upcast_ref();
         self.can_open();
         {
@@ -269,7 +275,7 @@ impl CaptureRelease {
         let settled = if at_null(root) {
             Some(true)
         } else {
-            self.run_native(element, self.deadline(RELEASE_WAIT), request_null)
+            self.run_native(element, until, request_null)
         };
         match settled {
             Some(true) => {
@@ -344,9 +350,13 @@ impl CaptureRelease {
 
     /// Close again what an earlier close left unconfirmed once no worker still
     /// runs it, so a refusal that has passed frees its camera without a Stop.
-    /// A handback waits for this pass like any other job.
-    pub(in crate::engine) fn retry_unconfirmed(self: &Arc<Self>) {
-        let _job = self.hold_job();
+    /// A pass skips while a handback releases, and spends one budget in all:
+    /// what it does not reach waits for the next pass.
+    pub(in crate::engine) fn retry_unconfirmed(&self) {
+        let Some(_pass) = self.closing.try_lock() else {
+            return;
+        };
+        let until = self.deadline(RELEASE_WAIT);
         let mut stuck = Vec::new();
         self.pending.lock().retain_mut(|job| {
             let idle = job
@@ -365,11 +375,17 @@ impl CaptureRelease {
             if worker.is_some_and(|worker| worker.join.join().is_err()) {
                 self.quarantined.store(true, Ordering::Release);
             }
-            self.close(&element);
+            if Instant::now() < until {
+                self.close_until(&element, until);
+            } else {
+                self.retain_unconfirmed_close(&element);
+            }
         }
     }
 
     pub(in crate::engine) fn release_all(&self) -> bool {
+        // A recovery pass in flight finishes first, and none starts meanwhile.
+        let _closing = self.closing.lock();
         let workers_released = self.join_native();
         // Closed in place, so `holds` sees each until it is confirmed NULL.
         let elements: Vec<gst::Element> = self

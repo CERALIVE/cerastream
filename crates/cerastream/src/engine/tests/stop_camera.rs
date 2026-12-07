@@ -30,7 +30,6 @@ use crate::engine::capture_rebind::{CaptureRebindCtx, REJOIN_SPEC};
 use crate::engine::capture_resilience::OwnedCaptureLegBuild;
 use crate::engine::composition::geometry::pad_rectangle;
 use crate::engine::composition::{CompositionSession, STEP_HELD};
-use crate::engine::config_change::TestChangeIo;
 use crate::engine::pipeline::bus_loop;
 use crate::engine::start_attempt::LegacyStream;
 use crate::engine::stop_ledger::StopRecord;
@@ -70,8 +69,13 @@ impl Cameras {
     }
 
     fn composed(live_secondary: bool, rejoin: GraphSpec, layout: Value) -> Self {
+        Self::on(HardwareKind::Rk3588, live_secondary, rejoin, layout)
+    }
+
+    /// The same two cameras on platform `kind`.
+    fn on(kind: HardwareKind, live_secondary: bool, rejoin: GraphSpec, layout: Value) -> Self {
         gst::init().unwrap();
-        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
+        let engine = Arc::new(Engine::new(Config::default(), kind));
         let server = Server::new(engine.clone());
         let primary = DiscoveredDevice::video("primary", "/dev/video0");
         let secondary = DiscoveredDevice::video("secondary", "/dev/video1");
@@ -414,6 +418,23 @@ fn hold_close(camera: &HeldNull) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
     let (entered, at) = oneshot::channel();
     let (release, wait) = mpsc::channel();
     *camera.imp().hold.lock() = Some((entered, wait));
+    (at, release)
+}
+
+/// The stand-in's element factory, so a capture spec can name it.
+const HELD_FACTORY: &str = "cerastreamheldnull";
+
+/// Hold the open (NULL to READY) of the stand-in a spec creates as `name`,
+/// inside its native transition, until released.
+fn hold_open(name: String) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        gst::Element::register(None, HELD_FACTORY, gst::Rank::NONE, HeldNull::static_type())
+            .unwrap();
+    });
+    let (entered, at) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    held_null::OPEN_HELD.lock().push((name, (entered, wait)));
     (at, release)
 }
 
@@ -980,7 +1001,11 @@ async fn an_explicit_signal_less_camera_is_never_replaced_by_an_apply() {
 mod held_null {
     use super::*;
 
-    type Hold = (oneshot::Sender<()>, mpsc::Receiver<()>);
+    pub(super) type Hold = (oneshot::Sender<()>, mpsc::Receiver<()>);
+
+    /// Opens (NULL to READY) to hold, by element name: a spec creates the stand-in.
+    pub(super) static OPEN_HELD: parking_lot::Mutex<Vec<(String, Hold)>> =
+        parking_lot::Mutex::new(Vec::new());
 
     #[derive(Default)]
     pub struct HeldNull {
@@ -999,10 +1024,37 @@ mod held_null {
     impl ObjectImpl for HeldNull {}
     impl GstObjectImpl for HeldNull {}
     impl ElementImpl for HeldNull {
+        // A registered factory needs its class metadata.
+        fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+            static METADATA: std::sync::LazyLock<gst::subclass::ElementMetadata> =
+                std::sync::LazyLock::new(|| {
+                    gst::subclass::ElementMetadata::new(
+                        "Held camera stand-in",
+                        "Source/Video",
+                        "A camera stand-in whose open or close a test can hold",
+                        "CeraLive",
+                    )
+                });
+            Some(&METADATA)
+        }
+
         fn change_state(
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::NullToReady {
+                let name = self.obj().name();
+                let opening = {
+                    let mut held = OPEN_HELD.lock();
+                    held.iter()
+                        .position(|(at, _)| at.as_str() == name.as_str())
+                        .map(|index| held.remove(index).1)
+                };
+                if let Some((entered, resume)) = opening {
+                    let _ = entered.send(());
+                    let _ = resume.recv_timeout(BOUND);
+                }
+            }
             let hold = (step == gst::StateChange::ReadyToNull)
                 .then(|| self.hold.lock().take())
                 .flatten();
@@ -1413,32 +1465,132 @@ async fn a_renumbered_camera_is_held_by_its_serial_identity() {
     }
 }
 
-/// N2: a full Apply's teardown waits for a camera step admitted on the old
-/// graph only within the bound, so a camera open that never returns does not
-/// hold the Apply: it completes while the step is still held.
+/// A full Apply against a recovery probe already inside its native open: the
+/// Apply's teardown waits for that camera step, so the replacement, the
+/// production session build that admits and probes the same camera, never
+/// runs while the old graph's probe still owns it. (The node is a plain file,
+/// which `v4l2src` refuses before opening: what the build reached is reported.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_apply_is_not_held_by_a_camera_step_that_never_returns() {
-    let cameras = Cameras::new(false, source());
+async fn a_full_apply_never_reopens_a_camera_an_entered_probe_owns() {
+    let frames = Frames::new("entered-probe");
+    let mut probe = GraphSpec::new();
+    probe.push(ElementSpec::new(HELD_FACTORY));
+    probe.push(ElementSpec::new("videotestsrc"));
+    let cameras = Cameras::on(
+        HardwareKind::Generic,
+        false,
+        probe,
+        json!({"layout":"pip-top-right"}),
+    );
+    let receiver = hdmi_receiver(&cameras.secondary.id, &frames);
+    discover(&cameras.engine, &[&cameras.primary, &receiver]);
     cameras.engine.set_change_deadlines(ChangeDeadlines {
         teardown_ms: 4_000,
         ..ChangeDeadlines::PRODUCTION
     });
-    *cameras.engine.test_change_io.lock() =
-        Some(Arc::new(TestChangeIo::starting(Box::new(|_, _| Ok(())))));
-    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let mut wanted = cameras.params.clone();
+    wanted.composition = None;
+    wanted.input_id = Some(receiver.id.clone());
+    let built = Arc::new(parking_lot::Mutex::new(None));
+    let (building, owner) = (Arc::clone(&built), Arc::downgrade(&cameras.engine));
+    cameras.engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("the engine");
+        let outcome = match engine.build_session(&wanted) {
+            Ok(mut session) => {
+                let _ = session.pipeline.set_state(gst::State::Null);
+                session.teardown();
+                "built".to_string()
+            }
+            Err(error) => error.to_string(),
+        };
+        *building.lock() = Some(outcome);
+        let liveness = Arc::new(FrameLiveness::new(0, 0));
+        liveness.record(0);
+        liveness.record(1);
+        Ok(Session::fake_with_gate(
+            Arc::new(BuildTransport { fail: false }),
+            Arc::new(AtomicU64::new(2)),
+            liveness,
+        ))
+    }));
+    let (entered, release) = hold_open(capture_leg_element_name(&cameras.secondary.id, 0));
     let tick = cameras.tick();
-    reached(at_probe, "the rejoin's admitted probe").await;
+    reached(entered, "the recovery probe's native open").await;
     let mut apply = Peer::connect(&cameras.server).await;
-    let reply = apply
-        .call(
+    apply
+        .send(
             "change-config",
             json!({"stream_id":cameras.stream,"attempt_id":"full","composition":null}),
         )
         .await;
-    probe.send(()).unwrap();
+    let reply = apply.next_with_timeout(BOUND).await;
+    let replaced = built.lock().clone();
+    release.send(()).unwrap();
     joined(tick);
     assert_eq!(
-        reply["result"]["phase"], "applied",
-        "a camera step held the Apply's teardown: {reply}"
+        replaced, None,
+        "the replacement opened a camera its old graph's probe still owned: {reply}"
+    );
+}
+
+/// One recovery pass spends one budget: a close that outlives it leaves the
+/// next refused camera for a later pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_pass_spends_one_budget_across_refused_closes() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let (slow, next) = (
+        hold_camera(&engine, "/dev/video5"),
+        hold_camera(&engine, "/dev/video6"),
+    );
+    for camera in [&slow, &next] {
+        camera.imp().refusals.store(0, Ordering::Release);
+    }
+    let (closing, release) = hold_close(&slow);
+    tokio::task::block_in_place(|| engine.capture_rebind_tick());
+    reached(closing, "the pass's first close").await;
+    let after = next.current_state();
+    release.send(()).unwrap();
+    assert_eq!(
+        after,
+        gst::State::Ready,
+        "a recovery pass closed another camera after its budget was spent"
+    );
+    settle(&slow);
+    settle(&next);
+}
+
+/// The release owner has one closer at a time: a Stop's handback arriving
+/// while a recovery pass closes waits for that pass and closes nothing
+/// meanwhile, then releases everything once that close lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_handback_closes_nothing_while_a_recovery_pass_closes() {
+    gst::init().unwrap();
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
+    let (slow, next) = (
+        hold_camera(&engine, "/dev/video5"),
+        hold_camera(&engine, "/dev/video6"),
+    );
+    for camera in [&slow, &next] {
+        camera.imp().refusals.store(0, Ordering::Release);
+    }
+    let (closing, release) = hold_close(&slow);
+    let pass = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.capture_rebind_tick())
+    };
+    reached(closing, "the recovery pass's close").await;
+    let handback = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.kept_capture.release_all())
+    };
+    joined(pass);
+    let during = next.current_state();
+    release.send(()).unwrap();
+    let released = tokio::task::block_in_place(|| handback.join()).unwrap();
+    assert_eq!(
+        (during, released),
+        (gst::State::Ready, true),
+        "a Stop's handback closed a camera while a recovery pass was closing"
     );
 }
