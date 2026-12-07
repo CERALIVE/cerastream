@@ -1531,6 +1531,11 @@ async fn a_full_apply_never_reopens_a_camera_an_entered_probe_owns() {
         replaced, None,
         "the replacement opened a camera its old graph's probe still owned: {reply}"
     );
+    assert_eq!(
+        reply["result"],
+        json!({"attempt_id":"full","phase":"rollback_failed","reason":"teardown_timeout","state":"idle"}),
+        "the Apply did not end at its teardown deadline: {reply}"
+    );
 }
 
 /// One recovery pass spends one budget: a close that outlives it leaves the
@@ -1558,6 +1563,33 @@ async fn a_recovery_pass_spends_one_budget_across_refused_closes() {
     );
     settle(&slow);
     settle(&next);
+}
+
+/// Across passes: a camera one pass's budget did not reach is tried first by
+/// the next, so it recovers while an earlier camera keeps outliving the budget
+/// and refusing its close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_the_budget_did_not_reach_recovers_on_the_next_pass() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let (slow, next) = (
+        hold_camera(&engine, "/dev/video5"),
+        hold_camera(&engine, "/dev/video6"),
+    );
+    next.imp().refusals.store(0, Ordering::Release);
+    for pass in ["first", "second"] {
+        let (closing, release) = hold_close(&slow);
+        tokio::task::block_in_place(|| engine.capture_rebind_tick());
+        reached(closing, &format!("the {pass} pass's slow close")).await;
+        release.send(()).unwrap();
+        tokio::task::block_in_place(|| engine.kept_capture.workers_finished());
+    }
+    assert_eq!(
+        (slow.current_state(), next.current_state()),
+        (gst::State::Ready, gst::State::Null),
+        "a camera the budget did not reach was never retried"
+    );
+    settle(&slow);
 }
 
 /// The release owner has one closer at a time: a Stop's handback arriving

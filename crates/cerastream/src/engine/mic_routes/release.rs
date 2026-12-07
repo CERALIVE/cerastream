@@ -351,7 +351,7 @@ impl CaptureRelease {
     /// Close again what an earlier close left unconfirmed once no worker still
     /// runs it, so a refusal that has passed frees its camera without a Stop.
     /// A pass skips while a handback releases, and spends one budget in all:
-    /// what it does not reach waits for the next pass.
+    /// what it does not reach goes first in the next pass.
     pub(in crate::engine) fn retry_unconfirmed(&self) {
         let Some(_pass) = self.closing.try_lock() else {
             return;
@@ -371,6 +371,7 @@ impl CaptureRelease {
                 _ => true,
             }
         });
+        let mut deferred = Vec::new();
         for (element, worker) in stuck {
             if worker.is_some_and(|worker| worker.join.join().is_err()) {
                 self.quarantined.store(true, Ordering::Release);
@@ -379,7 +380,28 @@ impl CaptureRelease {
                 self.close_until(&element, until);
             } else {
                 self.retain_unconfirmed_close(&element);
+                deferred.push(element);
             }
+        }
+        // What the budget did not reach goes ahead of what this pass tried.
+        self.pending.lock().sort_by_key(|job| {
+            job.element
+                .as_ref()
+                .is_none_or(|element| !deferred.contains(element))
+        });
+    }
+
+    /// Test seam: wait until every native worker this owner tracks has finished.
+    #[cfg(test)]
+    pub(in crate::engine) fn workers_finished(&self) {
+        let done: Vec<_> = self
+            .pending
+            .lock()
+            .iter()
+            .filter_map(|job| job.worker.as_ref().map(|worker| Arc::clone(&worker.done)))
+            .collect();
+        for done in done {
+            done.wait();
         }
     }
 
