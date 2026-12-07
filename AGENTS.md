@@ -30,28 +30,7 @@ Stop only. Limits: [the IPC schema](docs/adr/schema.md).
 - `docs/` — ADRs, engineering notes and preserved contracts
 
 ## COMMANDS
-CI definition: `.github/workflows/ci.yml` (read all jobs for platform prerequisites).
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --all --profile ci
-cargo test --all # documented fallback when nextest is unavailable
-cargo test --doc --all
-cargo test -p cerastream-ipc
-cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
-# WebRTC Nextest: .github/workflows/ci.yml, rust job, "webrtc feature (clippy + real-webrtcbin tests)".
-python3 -m unittest discover -s scripts/tests -v
-python3 scripts/check_loc.py check-register --base origin/main
-python3 scripts/check_loc.py gate --base origin/main
-cargo build -p cerastream-ipc --example ipc-echo-server
-# in bindings/typescript:
-bun install --frozen-lockfile
-bun run lint
-bun run typecheck
-bun test
-bun run build
-```
-Use `CERASTREAM_E2E_SECS=5` for PR-fast soaks; unset it for release-full.
+Gates, the CI definition and soak settings: [commands](docs/agents/commands.md).
 
 ## WHERE TO LOOK
 Before changing anything else here, open [docs/agents/README.md](docs/agents/README.md)
