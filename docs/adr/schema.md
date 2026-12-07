@@ -1411,10 +1411,14 @@ new keys and keeps the event or reply.
   another connection a level or hydration snapshot already picked for delivery
   when the change applied may still arrive. Withheld levels leave a gap in the
   topic's `seq`; re-sending the same list withholds none.
-- A busy meter (a tick, a device open or close, a stream handoff) delays only
-  the reply to the `set-meter-targets` or `reload-config` (with
-  `audio.meter_device`) that waits for it; the change is applied before that
-  reply, and other connections keep being served.
+- Requests that wait for a busy meter (`set-meter-targets`, `reload-config`
+  with `audio.meter_device`, or a `start`, `stop` or `change-config` at its
+  meter step) do not park an IPC worker. The meter step runs before the reply,
+  and unrelated requests that do not need the meter remain serviceable.
+  A `change-config` holds the lifecycle lock while queued for the meter,
+  so a later `start` or untargeted `stop` can wait behind it even on another
+  connection. The meter queue wait has no deadline of its own; each native
+  sidecar close or reopen ahead of it has a 1.5 s bound.
 - `audio-level.input_states` lists every meter target with a `state`:
   `level`, `quiet`, `muted`, `no_signal`, `absent`, `busy`, `unsupported` or
   `stale` (`METER_INPUT_STATES`). `inputs` keeps its exact shape and lists only

@@ -381,6 +381,7 @@ impl Engine {
         Ok(())
     }
 
+    /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     async fn launch_graph(
         &self,
         params: StartParams,

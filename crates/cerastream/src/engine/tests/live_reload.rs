@@ -852,24 +852,30 @@ async fn hold_restore_one() -> HeldRestore {
     }
 }
 
+type NativeGateWatcher = std::thread::JoinHandle<Result<(), mpsc::RecvTimeoutError>>;
+
 /// Which comes first: restore 2's own `record` (sent as `label`) or its native
-/// gate entry. Returns that order, the gate's watcher, and restore 2's resume.
+/// gate entry. The recorder can be rearmed for a second decision while the same
+/// native gate is still held.
 fn race_restore_two(
     gates: &mut Vec<NativeGate>,
     record: &parking_lot::Mutex<Option<mpsc::Sender<()>>>,
     label: &'static str,
 ) -> (
     mpsc::Receiver<&'static str>,
-    std::thread::JoinHandle<Result<(), mpsc::RecvTimeoutError>>,
+    NativeGateWatcher,
+    mpsc::Sender<()>,
     mpsc::Sender<()>,
 ) {
     let (first_tx, first) = mpsc::channel();
     let (recorded_tx, recorded) = mpsc::channel();
-    *record.lock() = Some(recorded_tx);
+    *record.lock() = Some(recorded_tx.clone());
     let forward = first_tx.clone();
     std::thread::spawn(move || {
-        if recorded.recv_timeout(Duration::from_secs(10)).is_ok() {
-            let _ = forward.send(label);
+        while recorded.recv_timeout(Duration::from_secs(10)).is_ok() {
+            if forward.send(label).is_err() {
+                break;
+            }
         }
     });
     let (entered, resume) = gates.remove(1);
@@ -880,7 +886,7 @@ fn race_restore_two(
         }
         entry
     });
-    (first, gate, resume)
+    (first, gate, resume, recorded_tx)
 }
 
 /// Once restore 2 entered its gate: restore 3 is owed (the saved backend moves
@@ -911,11 +917,18 @@ async fn g14_a_restore_a_pass_scheduled_waits_for_the_pass_and_its_re_run() {
     let mut held = hold_restore_one().await;
     let engine = Arc::clone(&held.engine);
     let seams = &engine.runner.seams;
-    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.restore_waits, "waits");
+    let (first, gate, resume, record) =
+        race_restore_two(&mut held.gates, &seams.quiet_waiting, "waits");
     let (step0_tx, step0) = mpsc::channel();
     let (step0_go, step0_held) = mpsc::channel();
     *seams.after_step0.lock() = Some((step0_tx, step0_held));
+    let (kick_tx, kicking) = mpsc::channel();
+    let (kick_go, kick_held) = mpsc::channel();
+    *seams.before_completion_kick.lock() = Some((kick_tx, kick_held));
     held.gates[0].1.send(()).unwrap();
+    tokio::task::block_in_place(|| kicking.recv_timeout(bound))
+        .expect("restore 1 stored its result; its kick is held");
+    engine.runner.kick();
     tokio::task::block_in_place(|| step0.recv_timeout(bound))
         .expect("the pass that took restore 1's result");
     let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
@@ -928,8 +941,27 @@ async fn g14_a_restore_a_pass_scheduled_waits_for_the_pass_and_its_re_run() {
     let (start_tx, start) = mpsc::channel();
     let (start_go, start_held) = mpsc::channel();
     *seams.pass_start.lock() = Some((start_tx, start_held));
+    let (checked_tx, checked) = tokio::sync::oneshot::channel();
+    let (check_go, check_held) = tokio::sync::oneshot::channel();
+    *seams.between_quiet_reads.lock() = Some((checked_tx, check_held));
+    *seams.quiet_waiting.lock() = Some(record);
+
+    // Settle the completion while the first pass still owes its re-run. That
+    // wakes restore 2 with no kick owed; hold its state read until the re-run is running.
+    kick_go.send(()).unwrap();
+    timeout(bound, checked)
+        .await
+        .expect("restore 2 re-checks quiet after the completion settles")
+        .unwrap();
     step0_go.send(()).unwrap();
     tokio::task::block_in_place(|| start.recv_timeout(bound)).expect("the owed re-run");
+    check_go.send(()).unwrap();
+    let event = tokio::task::block_in_place(|| first.recv_timeout(bound))
+        .expect("restore 2's decision while the owed re-run is parked");
+    assert_eq!(
+        event, "waits",
+        "restore 2 entered its native gate while the owed re-run was parked"
+    );
     assert_eq!(
         held.monitor.entered.load(Ordering::SeqCst),
         1,
@@ -974,7 +1006,8 @@ async fn g14_a_restore_keeps_its_wait_across_a_runner_handoff() {
     *seams.pass_exit.lock() = Some(exit_tx);
     handoff_go.send(()).unwrap();
     tokio::task::block_in_place(|| exit.recv_timeout(bound)).expect("pass A exited");
-    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.restore_waits, "waits");
+    let (first, gate, resume, _record) =
+        race_restore_two(&mut held.gates, &seams.restore_waits, "waits");
     let (step0_tx, step0) = mpsc::channel();
     let (step0_go, step0_held) = mpsc::channel();
     *seams.after_step0.lock() = Some((step0_tx, step0_held));
@@ -1011,7 +1044,8 @@ async fn g14_a_restore_waits_for_a_completion_kick_still_owed() {
     held.gates[0].1.send(()).unwrap();
     tokio::task::block_in_place(|| kicking.recv_timeout(bound))
         .expect("restore 1 stored its result; its kick is held");
-    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.quiet_held, "held");
+    let (first, gate, resume, _record) =
+        race_restore_two(&mut held.gates, &seams.quiet_held, "held");
     engine.runner.kick();
     let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
     assert_eq!(
@@ -1145,7 +1179,8 @@ async fn g14_a_restore_reads_one_quiet_point_across_a_completion_kick() {
     tokio::task::block_in_place(|| start.recv_timeout(bound)).expect("the owed kick queued pass B");
     tokio::task::block_in_place(|| settled.recv_timeout(bound))
         .expect("the owed count dropped to zero");
-    let (first, gate, resume) = race_restore_two(&mut held.gates, &seams.quiet_waiting, "waits");
+    let (first, gate, resume, _record) =
+        race_restore_two(&mut held.gates, &seams.quiet_waiting, "waits");
     between_go.send(()).unwrap();
     let event = tokio::task::block_in_place(|| first.recv_timeout(bound)).expect("restore 2");
     assert_eq!(

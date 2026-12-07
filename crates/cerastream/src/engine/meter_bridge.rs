@@ -38,7 +38,9 @@ pub(super) struct MeterGate {
     /// A subscriber found the meter busy, or a meter path drained host observations
     /// and published none of them (a fenced tick, a refused start): the next open tick
     /// publishes the current snapshot, and no hydration is served until then. Every
-    /// meter path publishes what it drains, sets this, or replaces what it drained.
+    /// meter path publishes what it drains, sets this, or replaces what it drained, in
+    /// the same meter hold: a lifecycle job does it inside the job, never after an
+    /// `.await` its caller can abandon.
     owed: AtomicBool,
     /// The one meter job that may hold a blocking-pool thread while it waits for the meter.
     jobs: Arc<tokio::sync::Mutex<()>>,
@@ -157,73 +159,74 @@ impl Engine {
             events.extend(meter.publish_program_level(frame, mix_identity, now));
         }
         if self.meter_gate.owed.swap(false, Ordering::AcqRel) {
-            events.extend(meter.hydration());
+            // A batch that already ends with the current state repays the debt itself.
+            let state = meter.hydration();
+            if events.last() != state.as_ref() {
+                events.extend(state);
+            }
         }
-        meter.note_published(&events);
         // The meter lock also fences replaced idle rosters. The bus send does not block.
-        for event in events {
-            self.publish(event);
-        }
+        publish_levels(&mut meter, &self.bus, events);
     }
 
-    /// Enter the launch's ADR-0007 §7 meter row: for a row with audio, bar
-    /// and release the captures that cannot share a card with a program that opens it
-    /// through `backend`; for the `none`/silence row, do neither. `Ok` after each is
-    /// positively released and off-limits to the meter (the program graph may now open
-    /// them); `Err` is the typed `audio.device_busy`/`audio.start_failed` code the start
-    /// fails with.
+    /// Enter the launch's ADR-0007 §7 meter row (see [`begin`]). The program opens its
+    /// cards only after this returns `Ok`; `Err` is the typed `audio.device_busy` /
+    /// `audio.start_failed` code the start fails with. Off the worker, with no `.await`:
+    /// a launch can never be dropped between its handover and its outcome.
     pub(super) fn audio_meter_begin_stream(
         &self,
         mode: &MeterMode,
         backend: AudioBackend,
     ) -> Result<(), &'static str> {
-        let mut meter = self.audio_meter.lock();
-        // The previous bus worker is joined before another launch is admitted.
-        // Clear its last queued sample before the new program can own the meter.
-        self.streaming_levels.configure(None);
-        let events = meter
-            .begin_stream(mode, backend, Instant::now())
-            .inspect_err(|_| self.meter_gate.owed.store(true, Ordering::Release))?;
-        meter.note_published(&events);
-        for event in events {
-            self.publish(event);
-        }
-        Ok(())
+        #[cfg(test)]
+        seam::entering(&self.audio_meter);
+        let handover = || {
+            let mut meter = self.audio_meter.lock();
+            // The previous bus worker is joined before another launch is admitted.
+            // Clear its last queued sample before the new program can own the meter.
+            self.streaming_levels.configure(None);
+            begin(&mut meter, &self.bus, &self.meter_gate.owed, mode, backend)
+        };
+        off_worker(handover)
     }
 
     /// Name the ALSA device the program pipeline opened, so levels metered off its
     /// audio tail are attributed to that card rather than to the idle sidecar's.
     pub(super) fn audio_meter_set_streaming_device(&self, device: Option<String>) {
-        self.audio_meter.lock().set_streaming_device(device);
+        #[cfg(test)]
+        seam::entering(&self.audio_meter);
+        off_worker(|| self.audio_meter.lock().set_streaming_device(device));
     }
 
-    /// Confirm the program pipeline reached PLAYING (`started`) or failed to start.
+    /// [`stopping`] for the teardown of a change or a recovery, waited for on the
+    /// blocking pool: both keep their session in `inner` across the `.await`.
+    pub(super) async fn meter_stream_stopping(&self) {
+        let bus = Arc::clone(&self.bus);
+        if let Err(error) = self.on_meter(move |meter| stopping(meter, &bus)).await {
+            cerastream_core::jlog!(Error, "audio meter stream stopping: {error}");
+        }
+    }
+
+    /// A failed launch's [`confirmed`], from synchronous lifecycle code.
     pub(super) fn audio_meter_confirm_stream(&self, started: bool) {
-        let mut meter = self.audio_meter.lock();
-        if !started {
-            meter.set_streaming_device(None);
-        }
-        let events = meter.confirm_stream(started, Instant::now());
-        meter.note_published(&events);
-        for event in events {
-            self.publish(event);
-        }
+        #[cfg(test)]
+        seam::entering(&self.audio_meter);
+        off_worker(|| confirmed(&mut self.audio_meter.lock(), &self.bus, started));
     }
 
-    /// Return the idle sidecar to the device around a stream stop: begin the return
-    /// before teardown, and reacquire once teardown has run (`audio_meter_stream_released`,
-    /// which an ordinary stop calls whether or not the pipeline reached NULL).
+    /// [`stopping`] from synchronous lifecycle code: the untargeted Stop's retirement,
+    /// a failed launch's, shutdown's and the runner pass's.
     pub(super) fn audio_meter_stream_stopping(&self) {
-        let mut meter = self.audio_meter.lock();
-        let events = meter.stream_stopping(Instant::now());
-        meter.note_published(&events);
-        for event in events {
-            self.publish(event);
-        }
+        #[cfg(test)]
+        seam::entering(&self.audio_meter);
+        off_worker(|| stopping(&mut self.audio_meter.lock(), &self.bus));
     }
 
+    /// [`released`] from the Stop of a session with no stream identity.
     pub(super) fn audio_meter_stream_released(&self) {
-        release_stream_meter(&self.audio_meter, &self.bus);
+        #[cfg(test)]
+        seam::entering(&self.audio_meter);
+        off_worker(|| released(&mut self.audio_meter.lock(), &self.bus));
     }
 
     /// The hydration for a late `audio-level` subscriber, read without waiting. The
@@ -241,7 +244,10 @@ impl Engine {
         if self.meter_gate.owed.load(Ordering::Acquire) {
             return None;
         }
-        meter.hydration()
+        let served = meter.hydration();
+        #[cfg(test)]
+        meter.check_hydration(served.as_ref());
+        served
     }
 
     /// Replace the idle per-input meter targets (`set-meter-targets`). Nothing opens
@@ -313,6 +319,8 @@ fn replace_targets(
     params: SetMeterTargetsParams,
 ) -> SetMeterTargetsResult {
     if meter.set_targets(&params.targets) {
+        #[cfg(test)]
+        meter.note_roster_fence();
         // Levels are published under the meter lock, so every one published before
         // this change is numbered below the fence.
         if let Some(bus) = bus.get() {
@@ -324,19 +332,81 @@ fn replace_targets(
     }
 }
 
+/// The one place the bridge sends `audio-level` events, under the meter lock its
+/// caller holds: hydration's retained end marker follows exactly what was sent.
+pub(super) fn publish_levels(meter: &mut AudioMeter, bus: &OnceLock<EventBus>, events: Vec<Event>) {
+    meter.note_published(&events);
+    #[cfg(test)]
+    if let Some(last) = events.last() {
+        meter.sent = Some(last.clone());
+    }
+    if let Some(bus) = bus.get() {
+        for event in events {
+            bus.publish(event);
+        }
+    }
+}
+
+/// Run `work`, which waits on the meter or on native device work, without parking a
+/// Tokio worker: on a multi-thread worker it first hands the worker's core to another
+/// thread. Anywhere else (a current-thread runtime, a blocking-pool thread such as the
+/// runner's pass, no runtime) it runs inline, which parks no worker.
+pub(super) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
+/// Enter the launch's ADR-0007 §7 meter row: for a row with audio, bar and release
+/// the captures that cannot share a card with a program that opens it through
+/// `backend`; for the `none`/silence row, do neither. `Ok` after each is positively
+/// released and off-limits to the meter (the program graph may now open them); a
+/// refusal publishes nothing it drained, so it owes the snapshot.
+pub(super) fn begin(
+    meter: &mut AudioMeter,
+    bus: &OnceLock<EventBus>,
+    owed: &AtomicBool,
+    mode: &MeterMode,
+    backend: AudioBackend,
+) -> Result<(), &'static str> {
+    let events = meter
+        .begin_stream(mode, backend, Instant::now())
+        .inspect_err(|_| owed.store(true, Ordering::Release))?;
+    publish_levels(meter, bus, events);
+    Ok(())
+}
+
+/// Confirm the program pipeline reached PLAYING (`started`) or failed to start.
+pub(super) fn confirmed(meter: &mut AudioMeter, bus: &OnceLock<EventBus>, started: bool) {
+    if !started {
+        meter.set_streaming_device(None);
+    }
+    let events = meter.confirm_stream(started, Instant::now());
+    publish_levels(meter, bus, events);
+}
+
+/// Return the idle sidecar to the device around a stream stop: begin the return
+/// before teardown, and reacquire once teardown has run ([`released`], which an
+/// ordinary stop runs whether or not the pipeline reached NULL). Each publishes the
+/// program's end marker it produces in the same job.
+pub(super) fn stopping(meter: &mut AudioMeter, bus: &OnceLock<EventBus>) {
+    let events = meter.stream_stopping(Instant::now());
+    publish_levels(meter, bus, events);
+}
+
+pub(super) fn released(meter: &mut AudioMeter, bus: &OnceLock<EventBus>) {
+    meter.set_streaming_device(None);
+    let events = meter.stream_released(Instant::now());
+    publish_levels(meter, bus, events);
+}
+
+/// [`released`] for a caller already off the workers (the retirement's blocking job).
 pub(super) fn release_stream_meter(
     meter: &Mutex<super::audio_meter::AudioMeter>,
     bus: &OnceLock<EventBus>,
 ) {
-    let mut meter = meter.lock();
-    meter.set_streaming_device(None);
-    let events = meter.stream_released(Instant::now());
-    meter.note_published(&events);
-    for event in events {
-        if let Some(bus) = bus.get() {
-            bus.publish(event);
-        }
-    }
+    released(&mut meter.lock(), bus);
 }
 
 /// Tells a test that an IPC request's meter job is submitted, its place in the meter
@@ -352,6 +422,30 @@ pub(super) mod seam {
     type Signals = (UnboundedSender<()>, UnboundedSender<()>);
 
     static ARMED: Mutex<Vec<(Weak<Meter>, Signals)>> = Mutex::new(Vec::new());
+    static YIELDS: Mutex<Vec<Weak<Meter>>> = Mutex::new(Vec::new());
+
+    /// One yield at the next untargeted Stop's entry on `meter`'s engine: after it the
+    /// Stop's task runs on a worker that holds a core, so an earlier `block_in_place`
+    /// cannot hide a meter wait taken inline.
+    pub(in crate::engine) fn arm_yield(meter: &Arc<Meter>) {
+        YIELDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(meter));
+    }
+
+    pub(in crate::engine) async fn yielded(meter: &Meter) {
+        let armed = {
+            let mut armed = YIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = armed
+                .iter()
+                .position(|weak| std::ptr::eq(weak.as_ptr(), meter));
+            at.map(|at| armed.remove(at))
+        };
+        if armed.is_some() {
+            tokio::task::yield_now().await;
+        }
+    }
 
     /// The receivers of `meter`'s entering and applied signals.
     pub(in crate::engine) fn arm(
@@ -366,7 +460,8 @@ pub(super) mod seam {
         (entering, applied)
     }
 
-    pub(super) fn entering(meter: &Meter) {
+    /// A meter job is submitted, or a lifecycle meter step is about to wait for the meter.
+    pub(in crate::engine) fn entering(meter: &Meter) {
         signal(meter, |signals| &signals.0);
     }
 

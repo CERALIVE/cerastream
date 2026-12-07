@@ -278,7 +278,7 @@ async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<
     let deadline = Instant::now() + deadlines.teardown();
     engine.known_good.lock().forget_candidate();
     if engine.inner.lock().session.is_some() {
-        engine.audio_meter_stream_stopping();
+        engine.meter_stream_stopping().await;
     }
     engine.retire_session();
     engine

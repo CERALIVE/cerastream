@@ -35,9 +35,11 @@ pub(super) fn playing(engine: &Engine) -> Instant {
             .lock()
             .publish_program_level((level, Vec::new()), None, started);
     assert_eq!(published.len(), 1, "the program's level is published");
-    for event in published {
-        engine.publish(event);
-    }
+    crate::engine::meter_bridge::publish_levels(
+        &mut engine.audio_meter.lock(),
+        &engine.bus,
+        published,
+    );
     started
 }
 

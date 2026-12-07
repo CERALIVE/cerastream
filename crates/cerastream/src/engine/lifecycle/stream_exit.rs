@@ -55,6 +55,8 @@ impl Engine {
                 ),
             }
         };
+        #[cfg(test)]
+        crate::engine::meter_bridge::seam::yielded(&self.audio_meter).await;
         if let Some(owner) = owner {
             if active {
                 self.retire_scoped_stream();
@@ -120,6 +122,7 @@ impl Engine {
 
     /// The `stop` body, with the caller ALREADY holding `lifecycle` (see
     /// [`Self::start_locked`] for why the split exists).
+    /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
         let (legacy, guarded) = {
             let inner = self.inner.lock();

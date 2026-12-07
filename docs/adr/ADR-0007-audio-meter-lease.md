@@ -518,10 +518,18 @@ unimplemented") is resolved by this amendment.
 
 Amended (2026-12-06): the engine writes the preference under the meter lock, which
 device work and the meter tick can hold for a while, and waits for that lock away
-from the connection's worker: a busy meter delays only that `reload-config` reply,
-never other connections. Meter writes from all connections apply one at a time, in
+from the connection's worker, so unrelated requests that do not need the meter
+remain serviceable. Meter writes from all connections apply one at a time, in
 the order they reach the meter queue, and each reply follows its write. An idle
-`reload-config` writes the preference after its other fields.
+`reload-config` writes the preference after its other fields. A `change-config`'s
+teardown and the engine's own recovery take their meter step through the same
+queue, so they can wait behind a queued write. The meter queue wait has no
+deadline of its own; each native sidecar close or reopen ahead of it has a
+1.5 s bound. A `change-config` holds the lifecycle lock while waiting, so a later
+Start or untargeted Stop can wait behind it even on another connection. A Start's
+handover and confirmation and a Stop's meter step wait for the meter lock directly
+without holding a worker the runtime needs. They keep the §7 order: the handover
+finishes before the program opens its cards, and the release follows teardown.
 
 ### 12. Amendment (2026-07-25) — the candidate list must SEE a card before it can order it
 

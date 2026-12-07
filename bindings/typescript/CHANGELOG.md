@@ -42,6 +42,9 @@ the same gates without the tag-push-only CeraUI refresh notification.
   reply is owed (the Stop still completes), and closes an authority subscription
   that lagged past an `error` or `config-change` frame: reconnect and reconcile
   from a fresh snapshot.
+- A `start`, `stop` or `change-config` that waits for a busy audio meter or the
+  device monitor no longer ties up an engine worker, so requests from other
+  connections that do not need the meter are no longer delayed.
 - `hello` reports an optional process UUID (`instance_id`).
 - After a service restart, `hello.previous_stream` can report the last recorded
   Stop cause and its actual outcome, without delaying Stop or service readiness.

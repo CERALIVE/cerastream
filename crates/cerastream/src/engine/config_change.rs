@@ -139,6 +139,7 @@ impl Drop for ChangeClaim {
 }
 
 impl Engine {
+    /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     pub(crate) async fn change_config_impl(
         &self,
         delta: ChangeConfigParams,
@@ -671,7 +672,7 @@ impl Engine {
             return Ok(deadline);
         }
         if self.inner.lock().session.is_some() {
-            self.audio_meter_stream_stopping();
+            self.meter_stream_stopping().await;
         }
         self.retire_session();
         self.teardown_until(deadline).await?;
