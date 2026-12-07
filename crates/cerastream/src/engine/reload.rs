@@ -11,7 +11,9 @@
 //! ([`ReloadConfigParams::preview_encode`]).
 
 use std::future::Future;
+use std::sync::Arc;
 
+use cerastream_core::config::AudioBackend;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::FailoverRatePolicy;
 use cerastream_ipc::messages::{
@@ -19,15 +21,16 @@ use cerastream_ipc::messages::{
     ReloadConfigParams, ReloadConfigResult, ReloadLive,
 };
 use cerastream_ipc::start_attempt::StartAttemptId;
+use gstreamer::prelude::*;
 use tokio::time::{timeout_at, Instant};
 
 use super::bitrate_bounds::{resolve_reload_bounds, BitrateBounds};
 use super::encode::{
-    clamp_audio_delay_ms, encoder_bitrate_kbps, floor_bitrate_kbps, set_audio_delay_signed,
-    set_encoder_bitrate,
+    clamp_audio_delay_ms, encoder_bitrate_kbps, floor_bitrate_kbps, set_encoder_bitrate,
 };
+use super::intent::LiveField;
 use super::preview_encode::config_mode_from_wire;
-use super::{Engine, Inner, STANDBY_LEG_ID};
+use super::{Engine, Inner, Session};
 
 impl Engine {
     pub(crate) async fn reload_config_impl(
@@ -44,109 +47,121 @@ impl Engine {
         before_bitrate_commit: impl FnOnce(),
         before_backend_commit: impl Future<Output = ()> + Send + 'static,
     ) -> Result<ReloadConfigResult, EngineError> {
-        if let Some(stream) = params.live_target() {
+        let (mut result, committed) = if let Some(stream) = params.live_target() {
             #[cfg(test)]
             self.live_reload_pause().await;
-            let result = self.reload_live(stream, &params, before_bitrate_commit)?;
-            // After the `inner` section: the meter tick takes the meter before `inner`.
-            if result.live == Some(ReloadLive::Applied) {
-                if let Some(meter_device) = params
-                    .audio
-                    .as_ref()
-                    .and_then(|audio| audio.meter_device.clone())
-                {
-                    self.set_meter_preference(meter_device).await?;
-                }
-            }
-            #[cfg(test)]
-            self.live_reload_report(result.live);
-            return Ok(result);
-        }
-        let mut applied = params.clone();
-        // A bitrate-bearing reload is a NO-OP during passthrough (no encoder to
-        // drive) — report it honestly rather than let the loop think it adapted.
-        let mut bitrate_control = None;
-        let mut reason = None;
-        let mut applies = None;
-        if let Some(bitrate) = &params.bitrate {
-            let mut inner = self.inner.lock();
-            let plan = plan_bitrate(&inner, bitrate)?;
-            before_bitrate_commit();
-            (bitrate_control, reason) = commit_bitrate(&mut inner, bitrate, plan)?;
-        }
-        if let Some(audio) = applied.audio.as_mut() {
-            if let Some(backend) = audio.backend {
-                let backend = super::audio_backend::backend_from_wire(backend);
-                if !self.save_next_audio_backend(backend) {
-                    let budget = self.change_deadlines.lock().teardown();
-                    let end = Instant::now() + budget;
-                    // A clean rebuild gap is not idle ownership. Hold lifecycle
-                    // only long enough to classify and install the retained job.
-                    let lifecycle = timeout_at(end, self.lifecycle.lock()).await.map_err(|_| {
-                        EngineError::Internal(
-                            "idle audio backend reload admission timed out".into(),
-                        )
-                    })?;
-                    if !self.save_next_audio_backend(backend) {
-                        let mut receipt = self.lifecycle_jobs.while_open(|| {
-                            Ok(self.install_idle_audio_reload(backend, before_backend_commit))
-                        })?;
-                        drop(lifecycle);
-                        timeout_at(end, async {
-                            let mut reap = tokio::time::interval(std::time::Duration::from_millis(2));
-                            loop {
-                                tokio::select! {
-                                    result = &mut receipt => return result.map_err(|_| {
-                                        EngineError::Internal("idle audio backend settlement lost".into())
-                                    })?,
-                                    _ = reap.tick() => self.session_retirement_tick(),
-                                }
-                            }
-                        })
-                        .await
-                        .map_err(|_| EngineError::Internal(
-                            "idle audio backend apply timed out; settlement is pending".into(),
-                        ))??;
-                    }
-                }
-                applies = Some(ReloadApplies::NextSession);
-            }
-            if let Some(delay_ms) = audio.delay_ms.as_mut() {
-                let clamped = clamp_audio_delay_ms(*delay_ms);
-                commit_delay(&mut self.inner.lock(), signed_delay(clamped)?)?;
-                *delay_ms = clamped;
-            }
-        }
-        // The authoritative preview-encoder fact, WRITTEN — not echoed. A live
-        // session keeps the encoder it was built with (the graph fixes it); the
-        // next session build reads this.
-        if let Some(mode) = params.preview_encode {
-            self.cfg.lock().preview.preview_encode = config_mode_from_wire(mode);
-        }
-        if let Some(policy) = params.failover_rate_policy {
-            commit_policy(&mut self.inner.lock(), policy);
-        }
-        // Idle-safe by design: the meter's selection policy sits above the lease,
-        // so an operator changing the audio source while not streaming is exactly
-        // when this must take effect (`switch-audio` is stream-only). Last, so a reload
-        // dropped while it waits for the meter has written everything else.
-        if let Some(meter_device) = params
-            .audio
-            .as_ref()
-            .and_then(|audio| audio.meter_device.clone())
-        {
-            self.set_meter_preference(meter_device).await?;
-        }
-        let result = ReloadConfigResult {
-            live: None,
-            applied,
-            bitrate_control,
-            reason,
-            applies,
+            self.reload_live(stream, &params, before_bitrate_commit)?
+        } else {
+            self.reload_legacy(&params, before_bitrate_commit, before_backend_commit)
+                .await?
         };
+        // Meter work takes the meter before `inner` and outlives a dropped caller.
+        // A failed ancillary write cannot turn an already committed live write
+        // into an RPC refusal; omit just the meter field in that case.
+        if let Some((audio, device)) = result.applied.audio.as_mut().and_then(|audio| {
+            let device = audio.meter_device.clone()?;
+            Some((audio, device))
+        }) {
+            if let Err(error) = self.set_meter_preference(device).await {
+                if !committed {
+                    return Err(error);
+                }
+                cerastream_core::jlog!(Warning, "reload-config meter preference: {error}");
+                audio.meter_device = None;
+            }
+        }
         #[cfg(test)]
         self.live_reload_report(result.live);
         Ok(result)
+    }
+
+    async fn reload_legacy(
+        &self,
+        params: &ReloadConfigParams,
+        before_bitrate_commit: impl FnOnce(),
+        before_backend_commit: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(ReloadConfigResult, bool), EngineError> {
+        let Some(backend) = requested_backend(params) else {
+            return self.commit_reload(
+                &mut self.inner.lock(),
+                params,
+                None,
+                None,
+                before_bitrate_commit,
+            );
+        };
+        #[cfg(test)]
+        self.pause_legacy_backend_admission().await;
+        {
+            let mut inner = self.inner.lock();
+            if Self::can_save_next_audio_backend(&inner) {
+                return self.commit_reload(
+                    &mut inner,
+                    params,
+                    None,
+                    Some(backend),
+                    before_bitrate_commit,
+                );
+            }
+            // No live graph to mutate. Still reject invalid requests before
+            // taking lifecycle or installing the idle backend job.
+            if let Some(bitrate) = params.bitrate.as_ref() {
+                plan_bitrate(&inner, bitrate)?;
+            }
+        }
+        let end = Instant::now() + self.change_deadlines.lock().teardown();
+        // A clean rebuild gap is not idle ownership.
+        let lifecycle = timeout_at(end, self.lifecycle.lock()).await.map_err(|_| {
+            EngineError::Internal("idle audio backend reload admission timed out".into())
+        })?;
+        {
+            let mut inner = self.inner.lock();
+            if Self::can_save_next_audio_backend(&inner) {
+                return self.commit_reload(
+                    &mut inner,
+                    params,
+                    None,
+                    Some(backend),
+                    before_bitrate_commit,
+                );
+            }
+        }
+        let mut receipt = self
+            .lifecycle_jobs
+            .while_open(|| Ok(self.install_idle_audio_reload(backend, before_backend_commit)))?;
+        drop(lifecycle);
+        timeout_at(end, async {
+            let mut reap = tokio::time::interval(std::time::Duration::from_millis(2));
+            loop {
+                tokio::select! {
+                    result = &mut receipt => return result.map_err(|_| {
+                        EngineError::Internal("idle audio backend settlement lost".into())
+                    })?,
+                    _ = reap.tick() => self.session_retirement_tick(),
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            EngineError::Internal(
+                "idle audio backend apply timed out; settlement is pending".into(),
+            )
+        })??;
+        // This request was admitted as idle. Do not apply its stream controls
+        // to an unrelated Start that won admission after the job released.
+        let mut inner = self.inner.lock();
+        let mut idle = params.clone();
+        idle.bitrate = None;
+        if inner.current_record().is_some() {
+            idle.failover_rate_policy = None;
+            if let Some(audio) = idle.audio.as_mut() {
+                audio.delay_ms = None;
+            }
+        }
+        let (mut result, _) =
+            self.commit_reload(&mut inner, &idle, None, None, before_bitrate_commit)?;
+        result.applies = Some(ReloadApplies::NextSession);
+        Ok((result, true))
     }
 
     /// A `live_only` reload: all or nothing against the named stream, in one
@@ -159,22 +174,22 @@ impl Engine {
         stream: &StartAttemptId,
         params: &ReloadConfigParams,
         at_audio_boundary: impl FnOnce(),
-    ) -> Result<ReloadConfigResult, EngineError> {
-        let backend = params.audio.as_ref().and_then(|audio| audio.backend);
+    ) -> Result<(ReloadConfigResult, bool), EngineError> {
+        let backend = requested_backend(params);
         let mut inner = self.inner.lock();
         if !inner.is_current_stream(stream) {
-            return Ok(live_result(
-                ReloadLive::NotLive,
-                ReloadConfigParams::default(),
+            return Ok((
+                live_result(ReloadLive::NotLive, ReloadConfigParams::default()),
+                false,
             ));
         }
         if inner.session.is_none() {
             // The stream still owns its Start, rebuild or retained slot: save only
             // the backend preference its restore or next Start reads.
-            let Some(backend) = backend else {
-                return Ok(live_result(
-                    ReloadLive::NotLive,
-                    ReloadConfigParams::default(),
+            let Some(backend) = params.audio.as_ref().and_then(|audio| audio.backend) else {
+                return Ok((
+                    live_result(ReloadLive::NotLive, ReloadConfigParams::default()),
+                    false,
                 ));
             };
             self.cfg.lock().audio.backend = super::audio_backend::backend_from_wire(backend);
@@ -189,64 +204,139 @@ impl Engine {
                 },
             );
             result.applies = Some(ReloadApplies::NextSession);
-            return Ok(result);
+            return Ok((result, true));
         }
-        // Validate every field before the first write.
+        self.commit_reload(
+            &mut inner,
+            params,
+            Some(ReloadLive::Applied),
+            backend,
+            at_audio_boundary,
+        )
+    }
+
+    /// Inside one admission: resolve before the first write, then acknowledge
+    /// only applied settings. The checked encoder write is the last fallible step.
+    fn commit_reload(
+        &self,
+        inner: &mut Inner,
+        params: &ReloadConfigParams,
+        live: Option<ReloadLive>,
+        backend: Option<AudioBackend>,
+        at_boundary: impl FnOnce(),
+    ) -> Result<(ReloadConfigResult, bool), EngineError> {
+        let scoped = live.is_some();
+        let delay = params
+            .audio
+            .as_ref()
+            .map(|audio| live_delay(audio, scoped))
+            .transpose()?
+            .flatten();
+        let delay_state = match (delay, inner.session.as_ref()) {
+            (Some(_), Some(session)) => Some(Arc::clone(&session.audio_delay_ms)),
+            _ => None,
+        };
+        // Serialize pad discovery and the offset update with a late network
+        // audio branch reading its initial delay.
+        let mut live_delay = delay_state.as_ref().map(|state| state.lock());
+        let pads = match (live_delay.as_ref(), inner.session.as_ref()) {
+            (Some(_), Some(session)) => {
+                Some(super::audio_mix::track_delay_pads(&session.pipeline)?)
+            }
+            _ => None,
+        };
         let plan = params
             .bitrate
             .as_ref()
-            .map(|bitrate| plan_bitrate(&inner, bitrate))
-            .transpose()?;
-        let delay = params.audio.as_ref().map(live_delay).transpose()?.flatten();
-        // `srt` and the balancer are not live-reloadable: `applied` leaves them out
-        // rather than claim them.
-        let mut applied = ReloadConfigParams {
-            live_only: None,
-            stream_id: None,
-            srt: None,
-            ..params.clone()
+            .map(|bitrate| plan_bitrate(inner, bitrate))
+            .transpose()?
+            .flatten();
+        let after_bitrate = match (live, params.bitrate.is_some()) {
+            (None, true) => {
+                at_boundary();
+                None
+            }
+            (None, false) => None,
+            (Some(_), _) => Some(at_boundary),
         };
-        if let Some(bitrate) = applied.bitrate.as_mut() {
-            bitrate.balancer = None;
-        }
-        let (bitrate_control, reason) = match (params.bitrate.as_ref(), plan) {
-            (Some(bitrate), Some(plan)) => commit_bitrate(&mut inner, bitrate, plan)?,
-            _ => (None, None),
+        let (bitrate_control, reason) = match params.bitrate.as_ref() {
+            Some(bitrate) => commit_bitrate(inner, bitrate, plan)?,
+            None => (None, None),
         };
-        // A passthrough graph applies no bounds; `reason` says why.
-        if bitrate_control == Some(BitrateControl::SourceFixed) {
-            applied.bitrate = None;
+        if let Some(hook) = after_bitrate {
+            hook();
         }
-        at_audio_boundary();
+        let mut committed = plan.is_some() && bitrate_control == Some(BitrateControl::Encoder);
+        let mut applied = params.clone();
+        if live.is_some() {
+            applied.live_only = None;
+            applied.stream_id = None;
+            applied.srt = None;
+            if bitrate_control == Some(BitrateControl::SourceFixed) {
+                applied.bitrate = None;
+            } else if let Some(bitrate) = applied.bitrate.as_mut() {
+                bitrate.balancer = None;
+            }
+        }
         if let Some(delay) = delay {
-            commit_delay(&mut inner, delay)?;
+            if let Some((pads, mut state)) = pads.zip(live_delay.take()) {
+                for pad in pads {
+                    pad.set_offset(i64::from(delay) * 1_000_000);
+                }
+                *state = delay;
+                drop(state);
+                inner.remember_live_params(LiveField::Audio, |saved| {
+                    saved.audio.get_or_insert_with(Default::default).delay_ms = Some(delay);
+                });
+                committed = true;
+            }
             if let Some(audio) = applied.audio.as_mut() {
-                if audio.delay_ms_signed.is_some() {
-                    audio.delay_ms_signed = Some(delay);
+                if scoped && audio.delay_ms_signed.is_some() {
+                    audio.delay_ms_signed = inner.session.is_some().then_some(delay);
                     audio.delay_ms = None;
                 } else {
+                    // Keep the legacy clamped unsigned reply even when idle.
                     audio.delay_ms = u32::try_from(delay).ok();
                 }
             }
         }
         if let Some(backend) = backend {
-            self.cfg.lock().audio.backend = super::audio_backend::backend_from_wire(backend);
+            if live.is_some() {
+                self.cfg.lock().audio.backend = backend;
+            } else {
+                self.save_next_audio_backend(inner, backend);
+            }
+            committed = true;
         }
+        // A live session keeps its realized preview encoder. The builder reads this.
         if let Some(mode) = params.preview_encode {
             self.cfg.lock().preview.preview_encode = config_mode_from_wire(mode);
+            committed = true;
         }
         if let Some(policy) = params.failover_rate_policy {
-            commit_policy(&mut inner, policy);
+            // Policy is effective at graph installation even in a rebuild gap.
+            commit_policy(inner, policy);
+            committed = true;
         }
-        drop(inner);
-        Ok(ReloadConfigResult {
-            live: Some(ReloadLive::Applied),
-            applied,
-            bitrate_control,
-            reason,
-            applies: backend.map(|_| ReloadApplies::NextSession),
-        })
+        Ok((
+            ReloadConfigResult {
+                live,
+                applied,
+                bitrate_control,
+                reason,
+                applies: backend.map(|_| ReloadApplies::NextSession),
+            },
+            committed,
+        ))
     }
+}
+
+fn requested_backend(params: &ReloadConfigParams) -> Option<AudioBackend> {
+    params
+        .audio
+        .as_ref()?
+        .backend
+        .map(super::audio_backend::backend_from_wire)
 }
 
 fn live_result(live: ReloadLive, applied: ReloadConfigParams) -> ReloadConfigResult {
@@ -259,39 +349,22 @@ fn live_result(live: ReloadLive, applied: ReloadConfigParams) -> ReloadConfigRes
     }
 }
 
-/// A bitrate reload, resolved against the session's current pair before any write.
-struct BitratePlan {
-    standby: bool,
-    proposed: Option<BitrateBounds>,
-}
-
-fn plan_bitrate(inner: &Inner, bitrate: &ReloadBitrate) -> Result<BitratePlan, EngineError> {
-    // While on standby the live pair stays clamped to the floor
-    // (`Session::enter_standby_bitrate_floor`); a reload updates ONLY the SAVED
-    // pair, so it takes effect the moment standby exits. Otherwise resolve the
-    // COMPLETE pair the session would end up with, and reject it, BEFORE anything
-    // is mutated: `min` and `max` arrive independently, so one valid number can
-    // still produce an inverted range against the half already in force.
-    let standby = inner
-        .session
-        .as_ref()
-        .is_some_and(|s| s.active == STANDBY_LEG_ID);
-    let current = if standby {
-        inner.session.as_ref().and_then(|s| s.standby_saved_bounds)
-    } else {
-        inner.session.as_ref().map(|s| s.bounds.get())
-    };
-    Ok(BitratePlan {
-        standby,
-        proposed: resolve_reload_bounds(current, bitrate.min_bitrate, bitrate.max_bitrate)?,
-    })
+fn plan_bitrate(
+    inner: &Inner,
+    bitrate: &ReloadBitrate,
+) -> Result<Option<BitrateBounds>, EngineError> {
+    resolve_reload_bounds(
+        inner.session.as_ref().map(Session::configured_bounds),
+        bitrate.min_bitrate,
+        bitrate.max_bitrate,
+    )
 }
 
 /// Apply a planned bitrate reload; a passthrough graph reports it source-fixed.
 fn commit_bitrate(
     inner: &mut Inner,
     bitrate: &ReloadBitrate,
-    plan: BitratePlan,
+    proposed: Option<BitrateBounds>,
 ) -> Result<(Option<BitrateControl>, Option<String>), EngineError> {
     let source_fixed = || {
         (
@@ -299,45 +372,36 @@ fn commit_bitrate(
             Some("passthrough".to_string()),
         )
     };
-    let Some(session) = inner.session.as_mut() else {
+    let Some(session) = inner.session.as_ref() else {
         return Ok((None, None));
     };
-    if plan.standby {
-        if session.encoder.is_none() {
-            return Ok(source_fixed());
-        }
-        if let Some(bounds) = plan.proposed {
-            session.standby_saved_bounds = Some(bounds);
-        }
-        return Ok((Some(BitrateControl::Encoder), None));
-    }
-    let Some(encoder) = session.encoder.clone() else {
+    let Some(encoder) = session.encoder.as_ref() else {
         return Ok(source_fixed());
     };
-    if let Some(bounds) = plan.proposed {
-        // An explicit ceiling is applied as the new target, as it always was; a
-        // min-only update must not jump the encode to the ceiling, so it re-floors
-        // whatever the loop last wrote.
-        let target = match bitrate.max_bitrate {
-            Some(max) => max,
-            None => encoder_bitrate_kbps(&encoder, session.bitrate_property, session.bitrate_unit)
-                .min(bounds.max_kbps),
-        };
-        set_encoder_bitrate(
-            &encoder,
-            session.bitrate_property,
-            session.bitrate_unit,
-            floor_bitrate_kbps(target, bounds.min_kbps),
-        )?;
-        session.bounds.set(bounds);
+    if let Some(bounds) = proposed {
+        if session.standby_saved_bounds.is_none() {
+            // A min-only update re-floors the current target; it must not
+            // jump up to the ceiling like an explicit max reload does.
+            let target = bitrate.max_bitrate.unwrap_or_else(|| {
+                encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit)
+                    .min(bounds.max_kbps)
+            });
+            set_encoder_bitrate(
+                encoder,
+                session.bitrate_property,
+                session.bitrate_unit,
+                floor_bitrate_kbps(target, bounds.min_kbps),
+            )?;
+        }
+        inner.commit_live_bounds(bounds);
     }
     Ok((Some(BitrateControl::Encoder), None))
 }
 
-/// The live delay a reload asks for: the signed value wins over the legacy
-/// unsigned one, each clamped as at Start.
-fn live_delay(audio: &ReloadAudioConfig) -> Result<Option<i32>, EngineError> {
-    match (audio.delay_ms_signed, audio.delay_ms) {
+/// Unscoped reloads echo the signed field for compatibility; only scoped
+/// reloads can actuate it in preference to the unsigned field.
+fn live_delay(audio: &ReloadAudioConfig, scoped: bool) -> Result<Option<i32>, EngineError> {
+    match (audio.delay_ms_signed.filter(|_| scoped), audio.delay_ms) {
         (Some(signed), _) => Ok(Some(clamp_audio_delay_ms_signed(signed))),
         (None, Some(unsigned)) => signed_delay(clamp_audio_delay_ms(unsigned)).map(Some),
         (None, None) => Ok(None),
@@ -349,39 +413,15 @@ fn signed_delay(clamped: u32) -> Result<i32, EngineError> {
         .map_err(|error| EngineError::Internal(format!("clamped audio delay: {error}")))
 }
 
-/// Apply a clamped A/V delay to the live session and remember it for rebuilds.
-fn commit_delay(inner: &mut Inner, signed: i32) -> Result<(), EngineError> {
-    let Some(session) = inner.session.as_ref() else {
-        return Ok(());
-    };
-    let mut current_delay = session.audio_delay_ms.lock();
-    set_audio_delay_signed(&session.pipeline, signed)?;
-    *current_delay = signed;
-    drop(current_delay);
-    let Inner {
-        current_params,
-        intent,
-        ..
-    } = inner;
-    for saved in [current_params.as_mut(), intent.intended.as_mut()]
-        .into_iter()
-        .flatten()
-    {
-        saved.audio.get_or_insert_with(Default::default).delay_ms = Some(signed);
-    }
-    Ok(())
-}
-
 fn commit_policy(inner: &mut Inner, policy: FailoverRatePolicy) {
     inner.failover_rate_policy = policy;
     if let Some(session) = inner.session.as_mut() {
         session.failover_rate_policy = policy;
     }
-    if let Some(current) = inner.current_params.as_mut() {
-        current.failover_rate_policy = Some(policy);
-    }
-    if let Some(intended) = inner.intent.intended.as_mut() {
-        intended.failover_rate_policy = Some(policy);
+    if inner.session.is_some() || inner.current_record().is_some() {
+        inner.remember_live_params(LiveField::Policy, |saved| {
+            saved.failover_rate_policy = Some(policy)
+        });
     }
     inner.rate_adapt_dwell = None;
 }
@@ -395,7 +435,32 @@ pub(super) type LiveReloadBarrier = (
 );
 
 #[cfg(test)]
+type BackendBarrier = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+pub(super) static LEGACY_BACKEND_ADMISSION: parking_lot::Mutex<Vec<(usize, BackendBarrier)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
 impl Engine {
+    async fn pause_legacy_backend_admission(&self) {
+        let key = std::ptr::from_ref(self) as usize;
+        let barrier = {
+            let mut barriers = LEGACY_BACKEND_ADMISSION.lock();
+            barriers
+                .iter()
+                .position(|(owner, _)| *owner == key)
+                .map(|index| barriers.remove(index).1)
+        };
+        if let Some((entered, resume)) = barrier {
+            entered.send(()).expect("backend admission observer");
+            resume.await.expect("resume backend admission");
+        }
+    }
+
     async fn live_reload_pause(&self) {
         let barrier = self.live_reload_barrier.lock().take();
         if let Some((entered, resume, done)) = barrier {

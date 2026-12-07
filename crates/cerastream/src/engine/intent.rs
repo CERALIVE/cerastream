@@ -8,8 +8,7 @@
 //! needed to run the session through a temporarily reduced projection without
 //! forgetting what the operator actually configured.
 //!
-//! [`IntentState`] lives on `Inner` and is updated by exactly two kinds of
-//! writer, never a third:
+//! [`IntentState`] lives on `Inner`:
 //!
 //! - **Operator transactions** (`start`/`stop`/`change-config`/`switch-input`,
 //!   driven from `lifecycle.rs` and `config_change.rs`) write [`Self::intended`]
@@ -19,6 +18,8 @@
 //! - **The internal transition executor** (`internal_transition.rs`) writes
 //!   [`Self::pending`] (via [`Engine::request_internal_transition`]) and, on a
 //!   terminal outcome, [`Self::suspension`] — it NEVER touches [`Self::intended`].
+//! - **Acknowledged live writes** update only the applied controls in both
+//!   projections and advance their field's write order.
 //!
 //! [`Self::intended`] is therefore always "what the operator would see running if
 //! nothing were suspended", and [`Self::suspension`] (when `Some`) is the honest
@@ -28,7 +29,55 @@ use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 use std::sync::Arc;
 
-use super::mic_routes::BoundAudio;
+use super::{mic_routes::BoundAudio, Inner};
+
+impl Inner {
+    /// Record a live write in both projections. Call only at the actuator's
+    /// commit point, never with fields copied from an RPC's echoed reply.
+    pub(super) fn remember_live_params(
+        &mut self,
+        field: LiveField,
+        mut write: impl FnMut(&mut StartParams),
+    ) {
+        for params in [&mut self.current_params, &mut self.intent.intended]
+            .into_iter()
+            .flatten()
+        {
+            write(params);
+        }
+        self.intent.live_order.note(field);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LiveField {
+    Bitrate,
+    Audio,
+    Policy,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LiveOrder {
+    bitrate: u64,
+    audio: u64,
+    policy: u64,
+}
+
+impl LiveOrder {
+    fn note(&mut self, field: LiveField) {
+        let revision = match field {
+            LiveField::Bitrate => &mut self.bitrate,
+            LiveField::Audio => &mut self.audio,
+            LiveField::Policy => &mut self.policy,
+        };
+        *revision = revision.wrapping_add(1);
+    }
+}
+
+pub(super) struct LiveSnapshot {
+    params: StartParams,
+    order: LiveOrder,
+}
 
 /// A capture-loss internal transition still queued for execution. Storing a new
 /// request OVERWRITES any not-yet-executed prior one — latest-wins, because only
@@ -64,6 +113,7 @@ impl Suspension {
 /// request slot every internal transaction is driven from.
 #[derive(Debug, Default)]
 pub(crate) struct IntentState {
+    live_order: LiveOrder,
     /// What the operator most recently asked for, via `start` or `change-config`.
     /// `None` only before the first `start` of this process. NEVER written by an
     /// internal transition.
@@ -90,12 +140,10 @@ pub(crate) struct IntentState {
 }
 
 impl IntentState {
-    /// Operator `start`: this is the ONLY writer of `intended` outside
-    /// `change-config`'s merge, and the first thing every operator transaction
-    /// does — clear whatever internal-transition state a PRIOR session left
-    /// behind, so a brand-new session never inherits a stale suspension.
+    /// A fresh Start cannot inherit the previous session's suspension or writes.
     pub(crate) fn on_operator_start(&mut self, params: StartParams) {
         self.intended = Some(params);
+        self.live_order = LiveOrder::default();
         self.bound_audio = None;
         self.pending = None;
         self.suspension = None;
@@ -150,17 +198,30 @@ impl IntentState {
         self.intended = Some(merged);
     }
 
-    /// Carry what the operator changed on the running session since `before` into `next`,
-    /// which was derived from an older snapshot: a switched picture and the mix it goes
-    /// with. No delta carries audio, so the live one is always the newest.
-    pub(crate) fn carry_live(&self, before: Option<&StartParams>, next: &mut StartParams) {
+    pub(super) fn live_snapshot(&self) -> Option<LiveSnapshot> {
+        Some(LiveSnapshot {
+            params: self.intended.clone()?,
+            order: self.live_order,
+        })
+    }
+
+    /// Carry writes newer than the snapshot, even if they reaffirmed its value.
+    pub(super) fn carry_live(&self, before: Option<&LiveSnapshot>, next: &mut StartParams) {
         let Some((before, live)) = before.zip(self.intended.as_ref()) else {
             return;
         };
-        if live.audio != before.audio {
+        if self.live_order.bitrate != before.order.bitrate {
+            next.bitrate.clone_from(&live.bitrate);
+        }
+        if self.live_order.policy != before.order.policy {
+            next.failover_rate_policy = live.failover_rate_policy;
+        }
+        if self.live_order.audio != before.order.audio {
             next.audio = live.audio.clone();
         }
-        if (&live.input_id, &live.composition) != (&before.input_id, &before.composition) {
+        if (&live.input_id, &live.composition)
+            != (&before.params.input_id, &before.params.composition)
+        {
             next.input_id = live.input_id.clone();
             next.composition = live.composition.clone();
         }
@@ -183,6 +244,34 @@ impl IntentState {
     /// Take the queued request, if any — the supervision tick's admission read.
     pub(crate) fn take_pending(&mut self) -> Option<InternalRequest> {
         self.pending.take()
+    }
+}
+
+/// Carry applied tuning across a graph replacement without changing the graph's
+/// proven capture or audio bindings. Mix settings follow the logical leg ID.
+pub(super) fn copy_live_controls(from: &StartParams, to: &mut StartParams) {
+    to.bitrate.min_bitrate = from.bitrate.min_bitrate;
+    to.bitrate.max_bitrate = from.bitrate.max_bitrate;
+    to.failover_rate_policy = from.failover_rate_policy;
+    let Some(audio) = from.audio.as_ref() else {
+        return;
+    };
+    if let Some(delay) = audio.delay_ms {
+        to.audio.get_or_insert_with(Default::default).delay_ms = Some(delay);
+    }
+    let Some((from, to)) = audio
+        .inputs
+        .as_ref()
+        .zip(to.audio.as_mut().and_then(|audio| audio.inputs.as_mut()))
+    else {
+        return;
+    };
+    for leg in to {
+        if let Some(live) = from.iter().find(|live| live.input_id == leg.input_id) {
+            leg.gain_db = live.gain_db;
+            leg.mute = live.mute;
+            leg.delay_ms = live.delay_ms;
+        }
     }
 }
 

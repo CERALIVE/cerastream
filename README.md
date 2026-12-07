@@ -28,6 +28,12 @@ when that identity matches; a camera that merely reused the old path is unchange
 If the candidate fails, rollback restores the matching camera at its fresh node
 and accepts the corresponding explicit selection before reporting `reverted`.
 
+Apply Now keeps the stream's live bitrate bounds, failover policy and audio
+adjustments. If Apply fails, rollback restores the proven capture configuration
+with those live settings. Source-fixed and refused bitrate requests do not
+change what the next rebuild uses. If a live write succeeds during Apply, Apply
+does not overwrite it, even when it repeats the previous value.
+
 Engine stderr diagnostics carry journal severity prefixes when `JOURNAL_STREAM`
 matches stderr's device and inode. Errors use `<3>`, warnings use `<4>`, and
 informational lines stay unprefixed unless `<6>` is needed to protect

@@ -1011,6 +1011,15 @@ recovery. Otherwise the known-good config is restarted **once**; if that also
 fails the engine goes Idle and says so. There is no retry loop: one would hold
 the capture device hostage and destroy the bound below.
 
+Rebuild and rollback retain applied bitrate bounds, failover rate policy, A/V
+delay and mix gain, mute and delay for retained legs. Rollback still restores
+the proven picture and its audio bindings. Refused or source-fixed bitrate
+requests and echoed-only reload fields do not change the rebuild settings.
+In a `live_only` reload, signed A/V delay takes precedence over the unsigned
+field. An unscoped reload echoes the signed field without applying or saving it.
+Backend admission precedes live writes in a combined reload. An acknowledged
+live write after Apply begins wins even if it repeats the previous value.
+
 **DECLARED WORST-CASE TRANSACTION BOUND — 65 000 ms.** Every phase carries a
 deadline, including teardown (previously unbounded), so the whole transaction is
 bounded and a client can size its own timeout from a published number rather than

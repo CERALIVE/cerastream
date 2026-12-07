@@ -32,7 +32,7 @@ use cerastream_ipc::messages::{
 
 use super::encode::{encoder_bitrate_kbps, floor_bitrate_kbps, set_encoder_bitrate};
 use super::pipeline::kbps_to_bps_i32;
-use super::Session;
+use super::{Inner, Session};
 
 /// Hard ceiling on either bitrate bound (Kbps); above it a request is an
 /// out-of-range error rather than a silent clamp.
@@ -156,6 +156,12 @@ pub(crate) fn resolve_reload_bounds(
 }
 
 impl Session {
+    /// Configured bounds, not the temporary standby clamp the balancer sees.
+    pub(super) fn configured_bounds(&self) -> BitrateBounds {
+        self.standby_saved_bounds
+            .unwrap_or_else(|| self.bounds.get())
+    }
+
     /// Enter the standby bitrate floor (Todo 7): save the pair currently in
     /// force, then clamp both bounds to `max(session_min, STANDBY_BITRATE_FLOOR_KBPS)`
     /// so the SRT stream keeps producing a non-zero feed while on standby.
@@ -178,8 +184,26 @@ impl Session {
     }
 }
 
+impl Inner {
+    /// Commit only the complete pair the live command admitted. The running
+    /// projection and operator intent must agree with what the encoder will use.
+    pub(super) fn commit_live_bounds(&mut self, bounds: BitrateBounds) {
+        if let Some(session) = self.session.as_mut() {
+            if let Some(saved) = session.standby_saved_bounds.as_mut() {
+                *saved = bounds;
+            } else {
+                session.bounds.set(bounds);
+            }
+            self.remember_live_params(super::intent::LiveField::Bitrate, |params| {
+                params.bitrate.min_bitrate = bounds.min_kbps;
+                params.bitrate.max_bitrate = bounds.max_kbps;
+            });
+        }
+    }
+}
+
 impl super::Engine {
-    /// `set-bitrate` on the live encoder, moved from the facade with no behavior change.
+    /// Set the transcode ceiling; standby keeps its clamp until it exits.
     pub(super) fn set_bitrate_impl(
         &self,
         params: &SetBitrateParams,
@@ -190,7 +214,7 @@ impl super::Engine {
         // (`applied` echoes the request, but `bitrate_control: source-fixed` +
         // `reason: passthrough` report it was NOT applied) rather than dereference a
         // `None` encoder or silently pretend adaptation happened.
-        if session.encoder.is_none() {
+        let Some(encoder) = session.encoder.as_ref() else {
             return Ok(SetBitrateResult {
                 applied: AppliedBitrate {
                     max_bitrate: params.max_bitrate,
@@ -198,8 +222,8 @@ impl super::Engine {
                 bitrate_control: Some(BitrateControl::SourceFixed),
                 reason: Some("passthrough".to_string()),
             });
-        }
-        let live = session.bounds.get();
+        };
+        let live = session.configured_bounds();
         if params.max_bitrate < live.min_kbps || params.max_bitrate > MAX_BITRATE_CEILING_KBPS {
             return Err(EngineError::BitrateOutOfRange {
                 min: live.min_kbps,
@@ -207,25 +231,19 @@ impl super::Engine {
                 got: params.max_bitrate,
             });
         }
-        let encoder = session
-            .encoder
-            .clone()
-            .expect("transcode session has an encoder");
-        // Cap the running encode down to the new ceiling, then floor it so a stale
-        // 0/sub-floor encoder value is never written back as a 0 bitrate. Read back
-        // through the encoder's HAL-resolved property name and unit.
-        let current_kbps =
-            encoder_bitrate_kbps(&encoder, session.bitrate_property, session.bitrate_unit);
-        let target_kbps = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);
-        set_encoder_bitrate(
-            &encoder,
-            session.bitrate_property,
-            session.bitrate_unit,
-            target_kbps,
-        )?;
-        session
-            .bounds
-            .set(BitrateBounds::new(live.min_kbps, params.max_bitrate));
+        if session.standby_saved_bounds.is_none() {
+            // Cap the running target without raising it to the ceiling.
+            let current_kbps =
+                encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit);
+            let target = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);
+            set_encoder_bitrate(
+                encoder,
+                session.bitrate_property,
+                session.bitrate_unit,
+                target,
+            )?;
+        }
+        inner.commit_live_bounds(BitrateBounds::new(live.min_kbps, params.max_bitrate));
         drop(inner);
 
         self.publish(Event::Bitrate {

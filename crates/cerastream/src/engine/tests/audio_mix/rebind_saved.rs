@@ -175,10 +175,23 @@ async fn audio_mix_rollback_puts_the_sound_back_with_the_picture() {
 async fn audio_mix_rollback_keeps_the_operators_levels_as_intent() {
     let live = proven();
     changes(&live, 1, |_, _| ());
-    live.update(serde_json::json!([{"input_id": "source", "gain_db": -6.0, "mute": true}]))
-        .await;
+    live.update(serde_json::json!([
+        {"input_id": "source", "gain_db": -6.0, "mute": true, "delay_ms": 120}
+    ]))
+    .await;
     live.rebind("source", "silence").await.unwrap();
-    live.h.engine.change_config(resize()).await.unwrap();
+    let result = live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted);
+    let restored = live.h.engine.inner.lock().current_params.clone().unwrap();
+    let restored = restored.audio.unwrap().inputs.unwrap().remove(0);
+    assert_eq!(
+        (restored.gain_db, restored.mute, restored.delay_ms),
+        (Some(-6.0), Some(true), Some(120))
+    );
+    assert_eq!(
+        (restored.device.as_deref(), restored.silent),
+        (Some("hw:CARD=A"), None)
+    );
     let kept = live.h.engine.inner.lock().intent.intended.clone().unwrap();
     let source = kept.audio.unwrap().inputs.unwrap().remove(0);
     assert_eq!((source.gain_db, source.mute), (Some(-6.0), Some(true)));

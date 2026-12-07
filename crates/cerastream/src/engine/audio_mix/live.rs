@@ -118,17 +118,9 @@ impl Engine {
             applied.push(state);
         }
         drop(graph);
-        let super::super::Inner {
-            current_params,
-            intent,
-            ..
-        } = &mut *inner;
-        for saved in [current_params.as_mut(), intent.intended.as_mut()]
-            .into_iter()
-            .flatten()
-        {
+        inner.remember_live_params(crate::engine::intent::LiveField::Audio, |saved| {
             saved.audio = Some(audio.clone());
-        }
+        });
         Ok(SetAudioMixResult { inputs: applied })
     }
 }
