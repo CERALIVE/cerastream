@@ -26,13 +26,13 @@
 //! surfaces immediately.
 
 use cerastream_core::sources::{
-    carry_mode_ladders, carry_physical_identity, DiscoveredDevice, InputKind,
+    carry_mode_ladders, carry_physical_identity, stable_identity, DiscoveredDevice, InputKind,
 };
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
 
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
-use super::devices::map_devices;
+use super::devices::map_devices_except;
 use super::{Engine, Leg, Session};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
@@ -98,9 +98,65 @@ impl Engine {
     /// therefore cannot see. Dropping the held ones is what made CeraUI badge a
     /// camera `Lost` while the engine was streaming from it.
     pub(crate) fn list_devices_result(&self) -> ListDevicesResult {
+        let present = self.present_devices();
+        let held: Vec<String> = present
+            .iter()
+            .filter(|device| self.camera_held(device))
+            .map(|device| device.id.clone())
+            .collect();
         ListDevicesResult {
-            devices: map_devices(&self.present_devices()),
+            devices: map_devices_except(&present, &held),
         }
+    }
+
+    /// Whether the release owner still holds `device`: an element opened on it,
+    /// or on a row this session knows by its stable identity, is not confirmed
+    /// closed. Every camera open asks this first.
+    pub(super) fn camera_held(&self, device: &DiscoveredDevice) -> bool {
+        let mut ids = vec![device.id.clone()];
+        if let Some(identity) = stable_identity(device) {
+            let inner = self.inner.lock();
+            if let Some(ctx) = inner
+                .session
+                .as_ref()
+                .and_then(|session| session.rebind.as_ref())
+            {
+                ids.extend(
+                    ctx.identities
+                        .iter()
+                        .filter(|(_, known)| known.as_deref() == Some(identity.as_str()))
+                        .map(|(id, _)| id.clone()),
+                );
+            }
+        }
+        self.kept_capture.holds(&ids)
+    }
+
+    /// Why a camera open is refused at its entry: busy while an earlier close
+    /// of it is unconfirmed; a rejoin opens only the discovery row it was
+    /// planned from.
+    pub(super) fn refuse_open(
+        &self,
+        device: &DiscoveredDevice,
+        rejoin: bool,
+    ) -> Result<Option<CaptureCause>, EngineError> {
+        if self.camera_held(device) {
+            return Ok(Some(CaptureCause::DeviceBusy));
+        }
+        if rejoin && !self.still_committed(device) {
+            return Err(EngineError::Internal(format!(
+                "capture rejoin '{}' left discovery before its probe",
+                device.id
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Whether discovery still commits `device`'s row, with the same identity.
+    pub(super) fn still_committed(&self, device: &DiscoveredDevice) -> bool {
+        self.device_registry_guard()
+            .get(&device.id)
+            .is_some_and(|row| stable_identity(row) == stable_identity(device))
     }
 
     /// Shared presence snapshot, before current-signal/capability projection.

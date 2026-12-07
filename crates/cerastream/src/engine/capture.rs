@@ -19,7 +19,7 @@ use cerastream_ipc::error::{CaptureCause, EngineError};
 
 use super::capture_resilience::LegReadiness;
 use super::devices::CaptureFamily;
-use super::encode::{link, make, make_from_spec};
+use super::encode::{link, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::mic_routes::CaptureRelease;
 use super::platform_plan::PlatformPlan;
@@ -253,7 +253,7 @@ pub(crate) struct RealizedCaptureLeg {
 /// The live element/pad contract a capture leg feeds. Ordinary switching asks
 /// `fallbackswitch` for its next pad and sets priority; composition names one of
 /// `rgacompositor`'s two fixed request-pad indices and configures secondary alpha.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum CaptureLegTarget {
     Switch(gst::Element),
     Compositor {
@@ -316,6 +316,14 @@ impl CaptureLegTarget {
 
     pub(crate) fn release_pad(&self, pad: &gst::Pad) {
         self.element().release_request_pad(pad);
+    }
+
+    /// The rectangle a compositor pad is configured with, if any.
+    pub(crate) fn rectangle(&self) -> Option<super::composition::geometry::PixelRect> {
+        match self {
+            Self::Compositor { rectangle, .. } => *rectangle,
+            Self::Switch(_) => None,
+        }
     }
 }
 
@@ -448,7 +456,8 @@ pub(crate) fn probe_capture_leg_spec(
     let pipeline = gst::Pipeline::new();
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len() + 1);
     for spec in &leg.elements {
-        let element = make(&spec.factory)?;
+        // The leg's own names: a probe whose release is unconfirmed names its camera.
+        let element = make_from_spec(spec)?;
         apply_properties(&element, spec).map_err(capture_property_error)?;
         pipeline
             .add(&element)

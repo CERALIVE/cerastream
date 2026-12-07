@@ -628,10 +628,11 @@ async fn the_proof_template_follows_an_encode_rebuilt_under_inner() {
     operator.call("stop", Value::Null).await;
 }
 
-/// The change-config claim (`config_change.rs`) revokes a proof a reader
-/// already checked, as the recovery claim does. The Apply claims, publishes and
-/// then waits for lifecycle, which the test holds, so its teardown (which would
-/// revoke on its own) has not run when the reader resumes.
+/// The change-config claim (stage B S4's `config_change.rs:205`) revokes a proof
+/// a reader already checked, as the recovery claim does. S4's `CLAIM_HELD`
+/// barrier holds the Apply right after its claim and the claim's publication,
+/// before it takes lifecycle, so its teardown (which would revoke on its own)
+/// has not run when the reader resumes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_config_claim_revokes_a_proof_a_reader_already_checked() {
     let engine = engine();
@@ -645,15 +646,18 @@ async fn a_change_config_claim_revokes_a_proof_a_reader_already_checked() {
     parked
         .recv_timeout(WAIT)
         .expect("the reader passed its first epoch check");
-    let (claimed_tx, claimed) = mpsc::channel();
-    *engine.runner.seams.claim_published.lock() = Some(claimed_tx);
-    let lifecycle = engine.lifecycle.lock().await;
+    let (entered, at_claim) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    crate::engine::config_change::CLAIM_HELD
+        .lock()
+        .push((Arc::as_ptr(&engine) as usize, (entered, held)));
     operator
         .send("change-config", json!({"resolution":"1280x720"}))
         .await;
-    claimed
-        .recv_timeout(WAIT)
-        .expect("the Apply claimed and now waits for lifecycle");
+    timeout(WAIT, at_claim)
+        .await
+        .expect("the Apply claimed and is held right after publishing its claim")
+        .unwrap();
     resume.send(()).expect("the reader is parked");
     let served = reader.join().expect("the reader").expect("a cut");
 
@@ -661,7 +665,7 @@ async fn a_change_config_claim_revokes_a_proof_a_reader_already_checked() {
         !has_encode(&served),
         "a sample taken across a change claim is never served"
     );
-    drop(lifecycle);
+    release.send(()).expect("the Apply is held at its claim");
     let reply = operator.next().await;
     assert!(reply.get("result").is_some(), "{reply}");
     operator.call("stop", Value::Null).await;

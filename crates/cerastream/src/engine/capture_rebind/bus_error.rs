@@ -241,11 +241,30 @@ pub(crate) fn plan_bus_error(
 #[derive(Clone, Default)]
 pub(crate) struct CaptureErrorRouter {
     inner: Option<Arc<Mutex<Inner>>>,
+    /// The bus of the one graph whose errors this router acts on.
+    graph: Option<gst::Bus>,
 }
 
 impl CaptureErrorRouter {
-    pub(in crate::engine) fn new(inner: Arc<Mutex<Inner>>) -> Self {
-        Self { inner: Some(inner) }
+    pub(in crate::engine) fn new(inner: Arc<Mutex<Inner>>, graph: gst::Bus) -> Self {
+        Self {
+            inner: Some(inner),
+            graph: Some(graph),
+        }
+    }
+
+    /// Test entry: the router of the live session's own graph.
+    #[cfg(test)]
+    pub(in crate::engine) fn live(inner: Arc<Mutex<Inner>>) -> Self {
+        let graph = inner
+            .lock()
+            .session
+            .as_ref()
+            .and_then(|session| session.pipeline.bus());
+        Self {
+            inner: Some(inner),
+            graph,
+        }
     }
 
     pub(crate) fn publish_eos(&self, pipeline_bus: &gst::Bus, bus: &EventBus) {
@@ -281,11 +300,24 @@ impl CaptureErrorRouter {
         // The lock covers the decision + teardown + bookkeeping only; the caller
         // publishes after it is released, matching the run-loop ticks' shape.
         let mut guard = inner.lock();
+        let stopped = guard.operator_stop_matched();
         let Some(session) = guard.session.as_mut() else {
             return Some(raw_capture_error(reason));
         };
+        // Only the live graph's own errors act on the live session's legs.
+        if session.pipeline.bus() != self.graph {
+            return None;
+        }
         if leg.is_none() && (egress_origin || session.egress.down.load(atomic::Ordering::Acquire)) {
             return Some(egress_transport_error(reason));
+        }
+        let composition_origin = session
+            .composition
+            .as_ref()
+            .is_some_and(|composition| names_element(src, &composition.element));
+        // A matched Stop leaves this graph's cameras to its retirement.
+        if stopped && (leg.is_some() || composition_origin) {
+            return None;
         }
         if let Some(event) = leg
             .as_deref()
@@ -298,10 +330,6 @@ impl CaptureErrorRouter {
         } else {
             session.live_capture_ids()
         };
-        let composition_origin = session
-            .composition
-            .as_ref()
-            .is_some_and(|composition| names_element(src, &composition.element));
         let plan = plan_session_bus_error(&SessionBusError {
             mode: session.mode,
             composition_primary: session

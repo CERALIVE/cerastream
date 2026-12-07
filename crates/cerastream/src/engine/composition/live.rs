@@ -1,9 +1,25 @@
+use std::sync::Arc;
+
 use cerastream_core::graph::Resolution;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::{CompositionConfig, CompositionLayout, StartParams};
+use cerastream_ipc::messages::{
+    ChangeConfigResult, CompositionConfig, CompositionLayout, StartParams,
+};
 
+use super::compensation::ChangeFailure;
+#[cfg(test)]
+use crate::engine::authority::CutIn;
 use crate::engine::capture::CaptureLegTarget;
-use crate::engine::Engine;
+use crate::engine::config_change::ChangeClaim;
+use crate::engine::stop_ledger::verdict::Terminal;
+use crate::engine::{Engine, Inner};
+
+/// The secondary camera swap, under `inner` as at base (r18 B4.4).
+mod camera_swap;
+/// The layout-only change, its setters outside `inner` (r18 B4.2).
+mod layout_only;
+#[cfg(test)]
+pub(in crate::engine) use layout_only::INSTALLED_HELD;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum CompositionProperty {
@@ -37,12 +53,50 @@ pub(crate) fn apply_live_change_with(
 }
 
 impl Engine {
-    pub(in crate::engine) fn apply_live_composition(
+    /// Test entry: a live composition change driven without `change-config`'s
+    /// claim holds its own verdict for the run.
+    #[cfg(test)]
+    pub(crate) fn run_live_composition_change(
         &self,
+        attempt_id: &str,
+        merged: StartParams,
+        intended: StartParams,
+        composition: CompositionConfig,
+    ) -> ChangeConfigResult {
+        self.admit_unclaimed(attempt_id, CutIn::Layout);
+        let result = self.live_change(attempt_id, merged, intended, composition, None);
+        self.inner.lock().stop_ledger.change.release(attempt_id);
+        result
+    }
+
+    /// The live composition change of an admitted `change-config`; `claim`
+    /// stays alive with the native job that writes its layout.
+    pub(in crate::engine) fn live_change(
+        &self,
+        attempt_id: &str,
+        merged: StartParams,
+        intended: StartParams,
+        composition: CompositionConfig,
+        claim: Option<&Arc<ChangeClaim>>,
+    ) -> ChangeConfigResult {
+        let terminal =
+            match self.apply_live_composition(attempt_id, composition, merged, intended, claim) {
+                Ok(terminal) => terminal,
+                Err(failure) => self.settle_failure(attempt_id, failure),
+            };
+        self.finish_change(&mut self.inner.lock(), attempt_id, terminal)
+    }
+
+    /// The final verdict of a live change, or the failure and what it left on
+    /// the graph, for [`Engine::settle_failure`].
+    fn apply_live_composition(
+        &self,
+        attempt: &str,
         next: CompositionConfig,
         params: StartParams,
         intended: StartParams,
-    ) -> Result<(), EngineError> {
+        claim: Option<&Arc<ChangeClaim>>,
+    ) -> Result<Terminal, ChangeFailure> {
         super::validate_geometry_support(&next)?;
         let overrides = crate::engine::session::resolve_overrides(&params)?;
         let frame = overrides.resolution.map_or((640, 480), Resolution::dims);
@@ -54,84 +108,109 @@ impl Engine {
             .and_then(|session| session.composition.as_ref())
             .map(|composition| {
                 composition.check_properties_writable()?;
-                Ok(composition.config().clone())
+                Ok::<_, EngineError>(composition.config().clone())
             })
             .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
-        let mut properties = Vec::with_capacity(8);
         let mut secondary = None;
-        apply_live_change_with(
-            &current,
-            &next,
-            |property| {
-                if matches!(property, CompositionProperty::Layout(_)) {
-                    super::geometry::write_live_rectangles((&current, &next), frame, |rectangle| {
-                        properties.push(rectangle)
-                    });
-                }
-                properties.push(property);
-            },
-            |input_id, alpha| {
-                secondary = self.prepare_composition_secondary(input_id, alpha)?;
-                Ok(())
-            },
-        )?;
-        let mut inner = self.inner.lock();
-        if inner.stop_cuts_in(crate::engine::authority::CutIn::Layout) {
-            return Err(EngineError::StartCancelled);
-        }
-        let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-        let write_layout = |session: &mut crate::engine::Session| {
-            let composition = session
-                .composition
-                .as_mut()
-                .ok_or(EngineError::NotStreaming)?;
-            composition.check_properties_writable()?;
-            for property in properties {
-                composition.write_property(property)?;
-            }
+        let forward = layout_writes(&current, &next, frame, |input_id, alpha| {
+            secondary = self.prepare_composition_secondary(input_id, alpha)?;
             Ok(())
+        })?;
+        let undo = layout_writes(&next, &current, frame, |_, _| Ok(()))?;
+        let install = Install {
+            next,
+            params,
+            intended,
+            frame,
         };
-        let notices = if let Some(secondary) = secondary {
-            secondary.commit(session, &self.kept_capture, write_layout)?
-        } else {
-            write_layout(session)?;
-            Vec::new()
-        };
+        match secondary {
+            Some(secondary) => {
+                self.swap_secondary(attempt, &forward, &undo, install, |session, write| {
+                    secondary.commit(session, &self.kept_capture, write)
+                })
+            }
+            None => self.write_layout(attempt, &forward, &undo, install, claim),
+        }
+    }
+}
+
+/// The compositor properties that move `current` to `next`, in write order.
+fn layout_writes(
+    current: &CompositionConfig,
+    next: &CompositionConfig,
+    frame: (u32, u32),
+    rebind_secondary: impl FnOnce(&str, Option<f64>) -> Result<(), EngineError>,
+) -> Result<Vec<CompositionProperty>, EngineError> {
+    let mut properties = Vec::with_capacity(8);
+    apply_live_change_with(
+        current,
+        next,
+        |property| {
+            if matches!(property, CompositionProperty::Layout(_)) {
+                super::geometry::write_live_rectangles((current, next), frame, |rectangle| {
+                    properties.push(rectangle);
+                });
+            }
+            properties.push(property);
+        },
+        rebind_secondary,
+    )?;
+    Ok(properties)
+}
+
+/// A live change's in-memory commit, staged before its irrevocable point.
+struct Install {
+    next: CompositionConfig,
+    params: StartParams,
+    intended: StartParams,
+    frame: (u32, u32),
+}
+
+impl Install {
+    /// Plain assignments after `reserve_install`: the caller proved, in this
+    /// hold, that the live composition is there.
+    fn apply(self, inner: &mut Inner) {
+        let Self {
+            next,
+            params,
+            intended,
+            frame,
+        } = self;
         let alpha = next.alpha;
-        let (secondary_input_id, target) = {
-            let composition = session.composition.as_mut().ok_or_else(|| {
-                EngineError::ParamsInvalid("composition is not active".to_string())
-            })?;
-            composition.commit(next);
-            (
-                composition.secondary_input_id.clone(),
-                CaptureLegTarget::Compositor {
-                    element: composition.element.clone(),
-                    pad_index: super::SECONDARY_PAD_INDEX,
-                    alpha,
-                    rectangle: super::geometry::pad_rectangle(composition.config(), 1, frame),
-                },
-            )
-        };
-        session.capture_targets.insert(secondary_input_id, target);
-        if let Some(composition) = &session.composition {
-            session.capture_targets.insert(
-                composition.primary_input_id.clone(),
-                CaptureLegTarget::Compositor {
-                    element: composition.element.clone(),
-                    pad_index: super::PRIMARY_PAD_INDEX,
-                    alpha: None,
-                    rectangle: super::geometry::pad_rectangle(composition.config(), 0, frame),
-                },
-            );
+        if let Some(session) = inner.session.as_mut() {
+            if let Some(composition) = session.composition.as_mut() {
+                composition.commit(next);
+                let element = composition.element.clone();
+                let config = composition.config();
+                let targets = [
+                    (
+                        composition.secondary_input_id.clone(),
+                        super::SECONDARY_PAD_INDEX,
+                        alpha,
+                        super::geometry::pad_rectangle(config, 1, frame),
+                    ),
+                    (
+                        composition.primary_input_id.clone(),
+                        super::PRIMARY_PAD_INDEX,
+                        None,
+                        super::geometry::pad_rectangle(config, 0, frame),
+                    ),
+                ];
+                for (input, pad_index, alpha, rectangle) in targets {
+                    session.capture_targets.insert(
+                        input,
+                        CaptureLegTarget::Compositor {
+                            element: element.clone(),
+                            pad_index,
+                            alpha,
+                            rectangle,
+                        },
+                    );
+                }
+            }
         }
         inner.current_params = Some(params.clone());
         inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
         inner.intent.set_intended(intended, &params);
-        drop(inner);
-        for notice in notices {
-            self.publish(notice);
-        }
-        Ok(())
     }
 }

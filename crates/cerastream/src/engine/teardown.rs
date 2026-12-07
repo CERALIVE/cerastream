@@ -256,6 +256,8 @@ impl Session {
 
     fn unwind(&mut self, retain_egress: bool) -> bool {
         let mut released = true;
+        // First: no native step opens on this graph, and every admitted one ends.
+        self.native.retire(retain_egress);
         // Before anything else: a re-bind in flight opens nothing more on this graph and
         // ends its waits while the steps below run.
         if let Some(mix) = &self.audio_mix {

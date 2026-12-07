@@ -67,6 +67,10 @@ use cerastream_core::sources::{BarrierOutcome, DeviceKind, InputKind, UsbIdentit
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
+/// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
+mod terminal;
+#[cfg(test)]
+pub(in crate::engine) use terminal::{CHANGE_PANIC, CLAIM_HELD};
 
 use super::audio_mix::rebind::copy_bindings;
 use super::capture::{
@@ -78,6 +82,7 @@ use super::change_policy::{
 };
 use super::devices::CaptureFamily;
 use super::session::resolve_session_encode;
+use super::stop_ledger::verdict::Terminal;
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session};
 use mode_switch::{await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan};
@@ -125,14 +130,18 @@ const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Releases the in-flight claim on EVERY exit path, including a panic — a stuck
 /// claim would refuse every future `change-config` for the life of the process.
-struct ChangeClaim {
+/// A native job's custody shares it, so it drops with its last holder: what the
+/// verdict still owes goes out, then the verdict and the claim go (r18 B2.5).
+pub(in crate::engine) struct ChangeClaim {
     inner: Arc<Mutex<Inner>>,
     bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
+    attempt: String,
 }
 
 impl Drop for ChangeClaim {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
+        terminal::release_change(&self.bus, &mut inner, &self.attempt);
         inner.change_in_flight = false;
         super::authority::publish_authority(&self.bus, &inner);
     }
@@ -151,7 +160,7 @@ impl Engine {
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
-        let (attempt_id, base, claimed, generation) = {
+        let (attempt_id, base, claimed, generation, suspension, live_composition) = {
             let mut inner = self.inner.lock();
             if inner.stop_cuts_in(super::authority::CutIn::Apply)
                 || delta
@@ -171,34 +180,62 @@ impl Engine {
                 return Err(EngineError::NotStreaming);
             };
             let base = inner.intent.merge_base(running);
+            let suspension = inner.intent.suspension;
+            let live_composition =
+                suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
             inner.change_counter += 1;
-            inner.claim_in_flight();
             let attempt = delta
                 .attempt_id
                 .clone()
                 .map_or_else(|| format!("cc-{}", inner.change_counter), String::from);
-            if let Some((stream, _)) = inner.current_stream() {
+            let stream = inner.current_stream().map(|(stream, _)| stream);
+            // The verdict: bound to the stream current now, cut on its own path.
+            let path = if live_composition {
+                super::authority::CutIn::Layout
+            } else {
+                super::authority::CutIn::Apply
+            };
+            if !inner
+                .stop_ledger
+                .change
+                .admit(&attempt, stream.clone(), path)
+            {
+                return Err(EngineError::AlreadyStreaming);
+            }
+            inner.claim_in_flight();
+            if let Some(stream) = stream {
                 self.preview_leg
                     .capture_geometry()
                     .register(stream, attempt.clone());
             }
             self.publish_authority(&inner);
-            (attempt, base, inner.intent.intended.clone(), inner.counter)
+            let claimed = inner.intent.intended.clone();
+            (
+                attempt,
+                base,
+                claimed,
+                inner.counter,
+                suspension,
+                live_composition,
+            )
         };
-        let _claim = ChangeClaim {
+        // Declared first so it drops last: the claim's fallback announcement goes
+        // out before the lifecycle release kicks the runner (r18 B2.5).
+        let _lifecycle;
+        let claim = Arc::new(ChangeClaim {
             inner: Arc::clone(&self.inner),
             bus: Arc::clone(&self.bus),
-        };
+            attempt: attempt_id.clone(),
+        });
+        #[cfg(test)]
+        terminal::reach_claimed(self).await;
 
         let merged = merge_delta(&base, &delta);
-        let suspension = self.inner.lock().intent.suspension;
         let projection = super::intent::project(&merged, suspension);
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
         resolve_session_encode(self.platform, &projection)?;
-        let live_composition =
-            suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
         let primary_input_id = if live_composition {
             self.inner
                 .lock()
@@ -220,45 +257,47 @@ impl Engine {
                 )?;
             }
         } else {
-            self.resolve_composition(primary_input_id.as_deref(), projection.composition.as_ref())?;
+            self.resolve_composition(
+                primary_input_id.as_deref(),
+                projection.composition.as_ref(),
+                |_| self.admit_change_trial(&attempt_id),
+            )?;
         }
 
         let deadlines = *self.change_deadlines.lock();
-        let _lifecycle = self.lifecycle.lock().await;
+        _lifecycle = self.lifecycle.lock().await;
         self.lifecycle_jobs.check_open()?;
-        // A `stop` may have won the lifecycle race while we waited for it.
+        // A `stop` may have won the lifecycle race while we waited for it: its
+        // verdict refuses `applying`, which otherwise goes out in this section.
         {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming
                 || inner.counter != generation
-                || inner.stop_cuts_in(super::authority::CutIn::Apply)
+                || !inner.stop_ledger.change.mark_applying(&attempt_id)
             {
                 return Err(EngineError::NotStreaming);
             }
+            self.publish(Event::config_change(
+                &attempt_id,
+                ConfigChangePhase::Applying,
+                None,
+            ));
         }
-        self.publish(Event::config_change(
-            &attempt_id,
-            ConfigChangePhase::Applying,
-            None,
-        ));
-        if live_composition {
-            if let Some(Some(composition)) = delta.composition {
-                let live = || {
-                    self.run_live_composition_change(&attempt_id, projection, merged, composition)
-                };
-                let result = if tokio::runtime::Handle::current().runtime_flavor()
+        let live = delta.composition.filter(|_| live_composition).flatten();
+        let work = async {
+            if let Some(composition) = live {
+                let live =
+                    || self.live_change(&attempt_id, projection, merged, composition, Some(&claim));
+                return if tokio::runtime::Handle::current().runtime_flavor()
                     == tokio::runtime::RuntimeFlavor::MultiThread
                 {
                     tokio::task::block_in_place(live)
                 } else {
                     live()
                 };
-                return Ok(result);
             }
-        }
-        let result = self
-            .run_change(
+            self.apply_change(
                 &attempt_id,
                 PreparedChange {
                     intended: merged,
@@ -267,52 +306,36 @@ impl Engine {
                 },
                 deadlines,
             )
-            .await;
-        Ok(result)
-    }
-
-    pub(crate) fn run_live_composition_change(
-        &self,
-        attempt_id: &str,
-        merged: StartParams,
-        intended: StartParams,
-        composition: cerastream_ipc::messages::CompositionConfig,
-    ) -> ChangeConfigResult {
-        match self.apply_live_composition(composition, merged, intended) {
-            Ok(()) => {
-                self.publish(Event::config_change(
-                    attempt_id,
-                    ConfigChangePhase::Applied,
-                    None,
-                ));
-                ChangeConfigResult {
-                    attempt_id: attempt_id.to_string(),
-                    phase: ConfigChangePhase::Applied,
-                    state: StreamState::Streaming,
-                    reason: None,
-                }
-            }
-            Err(error) => {
-                if let Some(stopped) = self.change_stopped(attempt_id) {
-                    return stopped;
-                }
-                let reason = error.to_string();
-                self.publish(Event::config_change(
-                    attempt_id,
-                    ConfigChangePhase::Reverted,
-                    Some(reason.clone()),
-                ));
-                ChangeConfigResult {
-                    attempt_id: attempt_id.to_string(),
-                    phase: ConfigChangePhase::Reverted,
-                    state: StreamState::Streaming,
-                    reason: Some(reason),
-                }
+            .await
+        };
+        match terminal::Unwinding(Box::pin(work)).await {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                cerastream_core::jlog!(Error, "change-config {attempt_id}: its work unwound");
+                Ok(self.change_unwound(&attempt_id).await)
             }
         }
     }
 
+    /// Test entry: an Apply driven without `change-config`'s claim holds its own
+    /// verdict for the run.
+    #[cfg(test)]
     async fn run_change(
+        &self,
+        attempt_id: &str,
+        change: PreparedChange,
+        deadlines: ChangeDeadlines,
+    ) -> ChangeConfigResult {
+        self.admit_unclaimed(attempt_id, super::authority::CutIn::Apply);
+        self.inner.lock().claim_in_flight();
+        let result = self.apply_change(attempt_id, change, deadlines).await;
+        let mut inner = self.inner.lock();
+        inner.stop_ledger.change.release(attempt_id);
+        inner.change_in_flight = false;
+        result
+    }
+
+    async fn apply_change(
         &self,
         attempt_id: &str,
         change: PreparedChange,
@@ -352,7 +375,9 @@ impl Engine {
         // node returns asynchronously and possibly renumbered, so the incoming
         // v4l2 leg must not open ANYTHING until the device is proven back.
         if let Some(identity) = barrier {
-            let outcome = self.await_change_barrier(identity.clone()).await;
+            let outcome = self
+                .await_change_barrier(attempt_id, identity.clone())
+                .await;
             if let Some(stopped) = self.change_stopped(attempt_id) {
                 return stopped;
             }
@@ -388,16 +413,25 @@ impl Engine {
         }
         let binding = self.inner.lock().intent.bound_audio.clone();
         match self
-            .start_and_gate(&projection, binding.clone(), deadlines)
+            .start_and_gate(attempt_id, &projection, binding.clone(), deadlines)
             .await
         {
             Ok(()) => {
                 let input_identity = self.capture_input_identity(&projection);
                 let geometry = super::session::resolve_overrides(&projection);
+                let applied = Terminal {
+                    phase: ConfigChangePhase::Applied,
+                    reason: None,
+                };
                 {
                     let mut inner = self.inner.lock();
-                    if let Some(stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
-                        return stopped;
+                    // The irrevocable point: only infallible swaps follow it.
+                    if let Err(decided) = inner
+                        .stop_ledger
+                        .change
+                        .reserve_install(attempt_id, applied.clone())
+                    {
+                        return self.finish_change(&mut inner, attempt_id, decided);
                     }
                     self.known_good
                         .lock()
@@ -413,23 +447,14 @@ impl Engine {
                     // What the operator changed on the candidate while it was proving itself.
                     inner.intent.carry_live(retired.as_ref(), &mut intended);
                     inner.intent.set_intended(intended, &projection);
-                    inner.settled_encode_generation = inner.counter;
-                    self.publish(Event::config_change(
-                        attempt_id,
-                        ConfigChangePhase::Applied,
-                        None,
-                    ));
+                    inner.settle_claimed();
+                    self.announce_owed_locked(&mut inner);
                 }
                 let preview = self.preview_leg.capture_geometry();
                 if let Err(error) = tokio::task::spawn_blocking(move || preview.persist()).await {
                     cerastream_core::jlog!(Error, "preview persistence worker: {error}");
                 }
-                ChangeConfigResult {
-                    attempt_id: attempt_id.to_string(),
-                    phase: ConfigChangePhase::Applied,
-                    state: StreamState::Streaming,
-                    reason: None,
-                }
+                self.finish_change(&mut self.inner.lock(), attempt_id, applied)
             }
             Err(reason) => self.rollback(attempt_id, &reason, deadlines).await,
         }
@@ -481,14 +506,28 @@ impl Engine {
             (inner.intent.intended.clone(), same)
         };
         match self
-            .start_and_gate(&good.params, good.bound_audio.clone(), deadlines)
+            .start_and_gate(
+                attempt_id,
+                &good.params,
+                good.bound_audio.clone(),
+                deadlines,
+            )
             .await
         {
             Ok(()) => {
+                let reverted = Terminal {
+                    phase: ConfigChangePhase::Reverted,
+                    reason: Some(cause.to_string()),
+                };
                 {
                     let mut inner = self.inner.lock();
-                    if let Some(stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
-                        return stopped;
+                    // The irrevocable point: only infallible swaps follow it.
+                    if let Err(decided) = inner
+                        .stop_ledger
+                        .change
+                        .reserve_install(attempt_id, reverted.clone())
+                    {
+                        return self.finish_change(&mut inner, attempt_id, decided);
                     }
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
@@ -514,19 +553,8 @@ impl Engine {
                         .intended
                         .as_ref()
                         .is_some_and(|intended| intended != &good.params);
-                    inner.settled_encode_generation = inner.counter;
-                }
-                let reason = cause.to_string();
-                self.publish(Event::config_change(
-                    attempt_id,
-                    ConfigChangePhase::Reverted,
-                    Some(reason.clone()),
-                ));
-                ChangeConfigResult {
-                    attempt_id: attempt_id.to_string(),
-                    phase: ConfigChangePhase::Reverted,
-                    state: StreamState::Streaming,
-                    reason: Some(reason),
+                    inner.settle_claimed();
+                    self.finish_change(inner, attempt_id, reverted)
                 }
             }
             Err(rollback_cause) => {
@@ -546,6 +574,24 @@ impl Engine {
                 .await
             }
         }
+    }
+
+    /// The Apply's READY trial (r18 B5 site 1): admitted only while its verdict
+    /// is open, and registered with the live graph's teardown until the probe
+    /// is back at NULL.
+    pub(in crate::engine) fn admit_change_trial(
+        &self,
+        attempt: &str,
+    ) -> Result<super::audio_mix::Opening, EngineError> {
+        let inner = self.inner.lock();
+        if !inner.stop_ledger.change.is_open(attempt) {
+            return Err(EngineError::NotStreaming);
+        }
+        inner
+            .session
+            .as_ref()
+            .and_then(|session| session.native.steps().open())
+            .ok_or(EngineError::NotStreaming)
     }
 
     /// The re-enumeration barrier this change needs, resolved against the LIVE
@@ -628,7 +674,7 @@ impl Engine {
         usb_identity_of(&device)
     }
 
-    async fn await_change_barrier(&self, identity: UsbIdentity) -> BarrierOutcome {
+    async fn await_change_barrier(&self, attempt: &str, identity: UsbIdentity) -> BarrierOutcome {
         #[cfg(test)]
         if let Some(io) = self.test_change_io.lock().as_ref() {
             return io.outcome.clone();
@@ -638,7 +684,7 @@ impl Engine {
             tokio::select! {
                 outcome = &mut wait => return outcome.unwrap_or(BarrierOutcome::Timeout),
                 () = tokio::time::sleep(GATE_POLL) => {
-                    if self.inner.lock().stop_cuts_in(super::authority::CutIn::Apply) {
+                    if !self.inner.lock().stop_ledger.change.is_open(attempt) {
                         // This task only polls sysfs and holds no capture.
                         return BarrierOutcome::Timeout;
                     }
@@ -683,6 +729,7 @@ impl Engine {
     /// the outcome gate.
     async fn start_and_gate(
         &self,
+        attempt: &str,
         params: &StartParams,
         binding: Option<Arc<super::mic_routes::BoundAudio>>,
         deadlines: ChangeDeadlines,
@@ -701,18 +748,18 @@ impl Engine {
         )
         .await
         .map_err(|e| e.to_string())?;
-        self.await_gate(deadlines).await
+        self.await_gate(attempt, deadlines).await
     }
 
     /// Wait for the committed session to PROVE itself: PLAYING, frames actually
     /// advancing, and (when a transport is connected) at least one successful
     /// egress send.
-    async fn await_gate(&self, deadlines: ChangeDeadlines) -> Result<(), String> {
+    async fn await_gate(&self, attempt: &str, deadlines: ChangeDeadlines) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + deadlines.gate();
         loop {
             let sample = {
                 let inner = self.inner.lock();
-                if inner.stop_cuts_in(super::authority::CutIn::Apply) {
+                if !inner.stop_ledger.change.is_open(attempt) {
                     return Err("stopped".into());
                 }
                 inner.session.as_ref().map(Session::gate_sample)
@@ -728,73 +775,6 @@ impl Engine {
             }
             tokio::time::sleep_until(deadline.min(now + GATE_POLL)).await;
         }
-    }
-
-    /// Terminal escalation: publish `rollback_failed` FIRST (so a consumer — and
-    /// todo 12's renderer — sees the honest cause before anything else reacts),
-    /// then settle the engine on Idle. A stopped stream is the truthful state; a
-    /// silent dead pipeline is not.
-    async fn terminal_idle(
-        &self,
-        attempt_id: &str,
-        reason: &str,
-        deadline: Option<Instant>,
-    ) -> ChangeConfigResult {
-        {
-            let mut inner = self.inner.lock();
-            if let Some(mut stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
-                if reason == REASON_TEARDOWN_TIMEOUT {
-                    stopped.reason = Some(reason.into());
-                }
-                return stopped;
-            }
-            inner.session = None;
-            inner.current_params = None;
-            self.project(
-                &mut inner,
-                StreamState::Idle,
-                super::lifecycle::Step::Ending,
-            );
-        }
-        #[cfg(test)]
-        self.runner.seams.terminal_handoff().await;
-        self.settle_terminal_audio(deadline).await;
-        self.known_good.lock().forget_candidate();
-        self.publish(Event::config_change(
-            attempt_id,
-            ConfigChangePhase::RollbackFailed,
-            Some(reason.to_string()),
-        ));
-        // The terminal edge is derived and built like every other: a scoped
-        // identity's Stopping keeps its attempt.
-        let state = self.publish_terminal(&mut self.inner.lock());
-        ChangeConfigResult {
-            attempt_id: attempt_id.to_string(),
-            phase: ConfigChangePhase::RollbackFailed,
-            state,
-            reason: Some(reason.to_string()),
-        }
-    }
-
-    fn change_stopped(&self, attempt: &str) -> Option<ChangeConfigResult> {
-        self.change_stopped_locked(&mut self.inner.lock(), attempt)
-    }
-
-    fn change_stopped_locked(
-        &self,
-        inner: &mut super::Inner,
-        attempt: &str,
-    ) -> Option<ChangeConfigResult> {
-        if !inner.stop_cuts_in(super::authority::CutIn::Apply) {
-            return None;
-        }
-        self.leave_to_stop(inner);
-        Some(ChangeConfigResult {
-            attempt_id: attempt.into(),
-            phase: ConfigChangePhase::RollbackFailed,
-            state: inner.state,
-            reason: Some("stopped".into()),
-        })
     }
 
     /// Run-loop tick: promote a pending candidate once the LIVE session has
@@ -820,6 +800,45 @@ impl Engine {
         if satisfied {
             self.known_good.lock().confirm_candidate();
         }
+    }
+
+    /// Test seam: hold a verdict for a change driven without `change-config`'s
+    /// claim, admitted as the claim section admits one; a Stop that already cut
+    /// into the identity decides it `stopped` before anything runs.
+    #[cfg(test)]
+    pub(in crate::engine) fn admit_unclaimed(&self, attempt: &str, path: super::authority::CutIn) {
+        let mut inner = self.inner.lock();
+        let stream = inner.current_stream().map(|(stream, _)| stream);
+        assert!(
+            inner.stop_ledger.change.admit(attempt, stream, path),
+            "another change holds the verdict"
+        );
+        if inner.stop_cuts_in(path) {
+            inner
+                .stop_ledger
+                .change
+                .decide(attempt, Terminal::stopped());
+        }
+    }
+
+    /// Test seam: claim a change as `change-config`'s claim section does, with
+    /// `applying` out, and return the RPC's handle on its claim.
+    #[cfg(test)]
+    pub(in crate::engine) fn test_claim_change(
+        &self,
+        attempt: &str,
+        path: super::authority::CutIn,
+    ) -> Arc<ChangeClaim> {
+        let mut inner = self.inner.lock();
+        let stream = inner.current_stream().map(|(stream, _)| stream);
+        assert!(inner.stop_ledger.change.admit(attempt, stream, path));
+        assert!(inner.stop_ledger.change.mark_applying(attempt));
+        inner.claim_in_flight();
+        Arc::new(ChangeClaim {
+            inner: Arc::clone(&self.inner),
+            bus: Arc::clone(&self.bus),
+            attempt: attempt.to_string(),
+        })
     }
 
     #[cfg(test)]

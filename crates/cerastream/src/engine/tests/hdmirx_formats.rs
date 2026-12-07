@@ -436,7 +436,7 @@ fn source_change_before_bus_error_does_not_surface_raw_only_source_failure() {
             .elements[0]
             .clone()
     };
-    let router = super::capture_rebind::bus_error::CaptureErrorRouter::new(engine.inner.clone());
+    let router = super::capture_rebind::bus_error::CaptureErrorRouter::live(engine.inner.clone());
     let event = router.route(Some(source.upcast_ref()), "raw driver error");
     assert!(matches!(
         event,

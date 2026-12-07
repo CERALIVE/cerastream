@@ -537,6 +537,7 @@ impl Engine {
             mode: SessionMode::transcode(composition.is_some()),
             switch,
             composition,
+            native: Default::default(),
             // Seeded against the freshly realized element, so a restart in the
             // PLAYING-to-first-heartbeat window still reads as a rise.
             encoder_health: EncoderHealth::probe(&encoder),

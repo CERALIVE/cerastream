@@ -1528,7 +1528,7 @@ fn an_egress_origin_bus_error_is_classified_as_transport_not_capture() {
         return;
     }
     let harness = Harness::new(true, None, None);
-    let router = CaptureErrorRouter::new(Arc::clone(&harness.engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&harness.engine.inner));
     let appsink = gst::ElementFactory::make("appsink")
         .name("appsink")
         .build()
@@ -1562,7 +1562,7 @@ fn an_unattributable_error_with_healthy_egress_keeps_todays_classification() {
         return;
     }
     let harness = Harness::new(true, None, None);
-    let router = CaptureErrorRouter::new(Arc::clone(&harness.engine.inner));
+    let router = CaptureErrorRouter::live(Arc::clone(&harness.engine.inner));
     match router.route(None, "some encoder failure") {
         Some(Event::Error { code, .. }) => assert_eq!(
             code,

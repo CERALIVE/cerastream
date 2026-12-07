@@ -152,7 +152,23 @@ pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<()
 /// [`GraphError::ElementPreflight`] when its NULL→READY trial fails, and
 /// [`GraphError::Property`]/[`GraphError::Caps`] from [`apply_properties`].
 pub fn preflight_element(spec: &ElementSpec) -> Result<(), GraphError> {
-    preflight_probe(spec).0
+    unadmitted(spec).0
+}
+
+/// [`preflight_element`] whose NULL→READY trial starts only once `admit` allows
+/// it, after the probe was built and configured; `admit` receives that probe. A
+/// refusal starts nothing and comes back as the caller's own error. What `admit`
+/// returns is held until the probe is back at NULL and dropped, so whatever it
+/// registers covers the whole trial.
+///
+/// # Errors
+/// The refusal `admit` returned; otherwise the trial's result as
+/// [`preflight_element`] reports it.
+pub fn preflight_element_admitted<A, E>(
+    spec: &ElementSpec,
+    admit: impl FnOnce(&gst::Element) -> Result<A, E>,
+) -> Result<Result<(), GraphError>, E> {
+    preflight_probe(spec, admit).map(|(result, _)| result)
 }
 
 /// [`preflight_element`] plus a weak handle to the probe it built.
@@ -165,13 +181,25 @@ pub fn preflight_element(spec: &ElementSpec) -> Result<(), GraphError> {
 pub fn preflight_element_probe_for_test(
     spec: &ElementSpec,
 ) -> (Result<(), GraphError>, glib::WeakRef<gst::Element>) {
-    preflight_probe(spec)
+    unadmitted(spec)
 }
 
-fn preflight_probe(spec: &ElementSpec) -> (Result<(), GraphError>, glib::WeakRef<gst::Element>) {
+fn unadmitted(spec: &ElementSpec) -> Probed {
+    match preflight_probe(spec, |_| Ok::<(), std::convert::Infallible>(())) {
+        Ok(probed) => probed,
+        Err(never) => match never {},
+    }
+}
+
+type Probed = (Result<(), GraphError>, glib::WeakRef<gst::Element>);
+
+fn preflight_probe<A, E>(
+    spec: &ElementSpec,
+    admit: impl FnOnce(&gst::Element) -> Result<A, E>,
+) -> Result<Probed, E> {
     let weak = glib::WeakRef::new();
     if gst::ElementFactory::find(&spec.factory).is_none() {
-        return (Err(GraphError::MissingElement(spec.factory.clone())), weak);
+        return Ok((Err(GraphError::MissingElement(spec.factory.clone())), weak));
     }
     let probe = match gst::ElementFactory::make(&spec.factory).build() {
         Ok(probe) => probe,
@@ -180,23 +208,30 @@ fn preflight_probe(spec: &ElementSpec) -> (Result<(), GraphError>, glib::WeakRef
                 factory: spec.factory.clone(),
                 source,
             };
-            return (Err(err), weak);
+            return Ok((Err(err), weak));
         }
     };
     weak.set(Some(&probe));
-    let result = apply_properties(&probe, spec).and_then(|()| {
-        probe
-            .set_state(gst::State::Ready)
-            .map(|_| ())
-            .map_err(|_| GraphError::ElementPreflight {
-                factory: spec.factory.clone(),
-            })
-    });
+    let (result, admitted) = match apply_properties(&probe, spec) {
+        Ok(()) => {
+            // A refusal returns here: the probe drops without ever leaving NULL.
+            let admitted = admit(&probe)?;
+            let ready = probe.set_state(gst::State::Ready).map(|_| ()).map_err(|_| {
+                GraphError::ElementPreflight {
+                    factory: spec.factory.clone(),
+                }
+            });
+            (ready, Some(admitted))
+        }
+        Err(error) => (Err(error), None),
+    };
     // The probe never joined a pipeline, so nothing else holds a reference: the
     // explicit Null plus this drop is the whole teardown.
     let _ = probe.set_state(gst::State::Null);
     drop(probe);
-    (result, weak)
+    // Only now: the admission covered the trial until the probe was gone.
+    drop(admitted);
+    Ok((result, weak))
 }
 
 /// Tear down the elements a failed [`super::realize::RealizedGraph::realize`]
@@ -352,5 +387,67 @@ mod tests {
             assert!(element.parent().is_none(), "element still has a parent");
             assert_eq!(element.current_state(), gst::State::Null);
         }
+    }
+
+    /// Records, when dropped, whether the probe it was admitted for still existed.
+    struct Admission {
+        probe: glib::WeakRef<gst::Element>,
+        probe_alive_at_drop: std::rc::Rc<std::cell::Cell<Option<bool>>>,
+    }
+
+    impl Drop for Admission {
+        fn drop(&mut self) {
+            self.probe_alive_at_drop
+                .set(Some(self.probe.upgrade().is_some()));
+        }
+    }
+
+    /// What an admission registers covers the whole READY trial: it drops only
+    /// once the probe is back at NULL and gone, so a teardown waiting on it never
+    /// races a probe still at READY.
+    #[test]
+    fn an_admission_outlives_the_probe_it_admitted() {
+        init();
+        let probe_alive_at_drop = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&probe_alive_at_drop);
+
+        let result = preflight_element_admitted(&ElementSpec::new("identity"), |probe| {
+            assert_eq!(probe.current_state(), gst::State::Null);
+            Ok::<_, ()>(Admission {
+                probe: probe.downgrade(),
+                probe_alive_at_drop: seen,
+            })
+        });
+
+        assert!(matches!(result, Ok(Ok(()))), "{result:?}");
+        assert_eq!(
+            probe_alive_at_drop.get(),
+            Some(false),
+            "the admission was dropped while its probe still existed"
+        );
+    }
+
+    /// A refused admission starts nothing: the refusal is the caller's own error
+    /// and the probe never leaves NULL. `filesink` opens its file on NULL→READY,
+    /// so the file is the witness; the admitted twin shows the witness works.
+    #[test]
+    fn a_refused_admission_never_reaches_ready() {
+        init();
+        let location =
+            std::env::temp_dir().join(format!("cerastream-refused-ready-{}", std::process::id()));
+        let _ = std::fs::remove_file(&location);
+        let spec = ElementSpec::new("filesink").prop("location", location.to_str().expect("utf-8"));
+
+        let refused = preflight_element_admitted(&spec, |_| Err::<(), _>("refused"));
+
+        assert!(
+            !location.exists(),
+            "a refused admission still ran the READY trial"
+        );
+        assert!(matches!(refused, Err("refused")), "{refused:?}");
+        let admitted = preflight_element_admitted(&spec, |_| Ok::<(), ()>(()));
+        assert!(matches!(admitted, Ok(Ok(()))), "{admitted:?}");
+        assert!(location.exists(), "the admitted trial reached READY");
+        std::fs::remove_file(&location).expect("remove the trial's file");
     }
 }

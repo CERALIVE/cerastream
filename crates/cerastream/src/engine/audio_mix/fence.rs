@@ -1,5 +1,6 @@
-//! What Stop and the re-bind in flight on its mix tell each other: nothing opens once Stop
-//! began, no wait outlives it, and Stop waits for the open it found under way.
+//! What Stop and the native work in flight on its graph tell each other: nothing opens once
+//! Stop began, no wait outlives it, and Stop waits for every open it found under way.
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -11,7 +12,7 @@ const OPEN_WAIT: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct State {
     retired: bool,
-    opening: bool,
+    opening: usize,
 }
 
 #[derive(Default)]
@@ -21,11 +22,11 @@ pub(in crate::engine) struct Fence {
 }
 
 /// An open under way, registered with Stop until dropped.
-pub(super) struct Opening<'a>(&'a Fence);
+pub(in crate::engine) struct Opening(Arc<Fence>);
 
-impl Drop for Opening<'_> {
+impl Drop for Opening {
     fn drop(&mut self) {
-        self.0.state.lock().opening = false;
+        self.0.state.lock().opening -= 1;
         self.0.changed.notify_all();
     }
 }
@@ -41,12 +42,12 @@ impl Fence {
         self.state.lock().retired
     }
 
-    /// Wait for the open that was under way, so its capture is known and can be closed. One
-    /// that takes longer finds the mix retired and closes what it opened itself.
-    pub(super) fn wait_opened(&self, retained: bool) {
+    /// Wait for the opens that were under way, so what they opened is known and can be closed.
+    /// One that takes longer finds the fence retired and closes what it opened itself.
+    pub(in crate::engine) fn wait_opened(&self, retained: bool) {
         let deadline = Instant::now() + OPEN_WAIT;
         let mut state = self.state.lock();
-        while state.opening {
+        while state.opening != 0 {
             if retained {
                 // The lifecycle worker owns the wait past the caller's deadline.
                 self.changed.wait(&mut state);
@@ -56,14 +57,20 @@ impl Fence {
         }
     }
 
-    /// Begin the one open a mix's turn allows at a time, unless the mix is retired.
-    pub(super) fn open(&self) -> Option<Opening<'_>> {
+    /// Begin an open unless the fence is retired; a mix's turn allows one at a time.
+    pub(in crate::engine) fn open(self: &Arc<Self>) -> Option<Opening> {
         let mut state = self.state.lock();
         if state.retired {
             return None;
         }
-        state.opening = true;
-        Some(Opening(self))
+        state.opening += 1;
+        Some(Opening(Arc::clone(self)))
+    }
+
+    /// Test seam: the opens under way, which a retained wait waits for.
+    #[cfg(test)]
+    pub(in crate::engine) fn openings(&self) -> usize {
+        self.state.lock().opening
     }
 
     pub(super) fn wake(&self) {

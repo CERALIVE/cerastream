@@ -43,7 +43,7 @@ pub(super) mod levels;
 mod live;
 pub(super) mod rebind;
 
-pub(super) use fence::Fence;
+pub(super) use fence::{Fence, Opening};
 use graph::{CaptureOpen, Leg, MixGraph};
 
 #[derive(Clone)]

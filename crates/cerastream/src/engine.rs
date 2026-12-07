@@ -355,6 +355,7 @@ pub(crate) struct Session {
     /// source is muxed straight through, so there is no switch to drive).
     switch: Option<gst::Element>,
     composition: Option<composition::CompositionSession>,
+    native: composition::NativeOwner,
     /// The program encoder — `None` in a passthrough session (no re-encode). Every
     /// bitrate write site guards on this being `Some`.
     encoder: Option<gst::Element>,
@@ -526,6 +527,7 @@ impl Session {
             mode: SessionMode::Transcode,
             switch: Some(switch),
             composition: None,
+            native: Default::default(),
             // `identity` exposes no `encoder-restarts`, so the watch is correctly
             // absent here — the same answer a software encoder gives in production.
             encoder_health: encoder_health::EncoderHealth::probe(&encoder),

@@ -37,6 +37,29 @@ the same gates without the tag-push-only CeraUI refresh notification.
   write; a capture recovery still yields only to an operator Stop. `change-config`
   accepts `stream_id` and echoes the caller's `attempt_id` in replies and events.
   Targeted `stop` accepts `discard_change` to restore the last accepted preview.
+- A `change-config` that a targeted Stop cuts into after `applying` publishes
+  its one `config-change` terminal, `rollback_failed` with reason `stopped`, in
+  the section that accepts the Stop, before that Stop's `stopping` edge; its
+  reply carries the same `stopped`. That event never proves native release: wait
+  for the Stop's `released` settlement, and show no failure for reason
+  `stopped`. A live composition change reads `reverted` only when nothing on the
+  graph changed or every touched link and layout property was proven put back;
+  otherwise it ends `rollback_failed` and the stream ends. A change whose own
+  work unwinds after `applying` ends `rollback_failed` with the new reason
+  `internal_error`.
+- A camera whose earlier close the engine has not confirmed is not opened again
+  by a capture rejoin, a live secondary swap, a passthrough GOP probe or
+  `list-devices`; the swap and the probe refuse with `capture-source-unavailable`
+  and cause `device_busy`. Once an operator Stop is accepted, camera recovery
+  starts no further native step on that stream, and a camera lost or a capture
+  error there publishes no degrade. A camera that rejoins during a live layout
+  change is attached with the current rectangle and opacity. Each recovery pass
+  asks again for a close a camera refused, so a camera whose close lands later
+  rejoins without a Stop, and a rejoin to a held camera reads `device_busy`. A
+  Stop never reads `released` while such a close is unconfirmed: a close that
+  returns without reaching NULL ends the stream `quarantined`, and one that never
+  returns leaves the Stop answering `cerastream.state.stop_retiring`. Camera work
+  still yields only to an operator Stop.
 - The engine holds event lines on a connection until an owed Stop reply has
   started, closes a connection that makes no write progress for 5 s while a Stop
   reply is owed (the Stop still completes), and closes an authority subscription
