@@ -92,18 +92,14 @@ impl Engine {
     ) -> Vec<Event> {
         let mut notices = Vec::new();
         let mut inner = self.inner.lock();
-        // A change in flight may still move this route's rectangle, and one that
-        // moved it since the plan leaves the attached pad stale: the next tick
-        // attaches again with the current one.
+        // A change in flight may still move this route's rectangle or opacity,
+        // and one that changed either since the plan leaves the attached pad
+        // stale: the next tick attaches again with the current target.
         let stale = inner.operator_stop_matched()
             || inner.change_in_flight
             || inner.session.as_ref().is_none_or(|session| {
                 session.session_id != job.session_id
-                    || session
-                        .capture_targets
-                        .get(&job.route_id)
-                        .map(CaptureLegTarget::rectangle)
-                        != Some(job.target.rectangle())
+                    || session.capture_targets.get(&job.route_id) != Some(&job.target)
             });
         if stale {
             drop(inner);

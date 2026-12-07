@@ -45,7 +45,16 @@ impl Fence {
     /// Wait for the opens that were under way, so what they opened is known and can be closed.
     /// One that takes longer finds the fence retired and closes what it opened itself.
     pub(in crate::engine) fn wait_opened(&self, retained: bool) {
-        let deadline = Instant::now() + OPEN_WAIT;
+        self.wait_opened_until(retained, Self::deadline());
+    }
+
+    /// When a wait for opens begun now ends.
+    pub(in crate::engine) fn deadline() -> Instant {
+        Instant::now() + OPEN_WAIT
+    }
+
+    /// [`Self::wait_opened`], against a `deadline` another fence's wait shares.
+    pub(in crate::engine) fn wait_opened_until(&self, retained: bool, deadline: Instant) {
         let mut state = self.state.lock();
         while state.opening != 0 {
             if retained {

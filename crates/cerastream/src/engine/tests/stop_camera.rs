@@ -11,7 +11,9 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
 use cerastream_core::graph::{ElementSpec, GraphSpec, Resolution};
-use cerastream_core::sources::{CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink};
+use cerastream_core::sources::{
+    stable_identity, CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink,
+};
 use cerastream_ipc::error::{CaptureCause, ProcessErrorCode};
 use cerastream_ipc::messages::CompositionConfig;
 use gst::glib;
@@ -28,6 +30,7 @@ use crate::engine::capture_rebind::{CaptureRebindCtx, REJOIN_SPEC};
 use crate::engine::capture_resilience::OwnedCaptureLegBuild;
 use crate::engine::composition::geometry::pad_rectangle;
 use crate::engine::composition::{CompositionSession, STEP_HELD};
+use crate::engine::config_change::TestChangeIo;
 use crate::engine::pipeline::bus_loop;
 use crate::engine::start_attempt::LegacyStream;
 use crate::engine::stop_ledger::StopRecord;
@@ -379,16 +382,39 @@ fn named(id: &str, mut spec: GraphSpec) -> GraphSpec {
     spec
 }
 
-/// Leave an element opened on camera `id` with the release owner, its close
-/// unconfirmed, exactly as a timed-out close leaves it.
-fn hold_camera(engine: &Engine, id: &str) -> gst::Element {
-    let element = gst::ElementFactory::make("identity")
-        .name(capture_leg_element_name(id, 0))
-        .build()
-        .unwrap();
-    element.set_state(gst::State::Ready).unwrap();
-    engine.kept_capture.retain_unconfirmed_close(&element);
-    element
+/// A camera stand-in opened on `id`, at READY, refusing its next `refusals` closes.
+fn camera_stand_in(id: &str, refusals: usize) -> HeldNull {
+    let camera: HeldNull = glib::Object::builder()
+        .property("name", capture_leg_element_name(id, 0))
+        .build();
+    camera.imp().refusals.store(refusals, Ordering::Release);
+    camera.set_state(gst::State::Ready).unwrap();
+    camera
+}
+
+/// Leave camera `id` with the release owner after it refused its close, and
+/// have it keep refusing every retry until [`settle`].
+fn hold_camera(engine: &Engine, id: &str) -> HeldNull {
+    let camera = camera_stand_in(id, usize::MAX);
+    assert!(
+        !engine.kept_capture.close(&camera),
+        "a refused close was confirmed"
+    );
+    camera
+}
+
+/// The held camera's refusal passes and its close lands.
+fn settle(camera: &HeldNull) {
+    camera.imp().refusals.store(0, Ordering::Release);
+    camera.set_state(gst::State::Null).unwrap();
+}
+
+/// Hold `camera`'s next close inside its native transition.
+fn hold_close(camera: &HeldNull) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, at) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    *camera.imp().hold.lock() = Some((entered, wait));
+    (at, release)
 }
 
 async fn reached(entered: oneshot::Receiver<()>, what: &str) {
@@ -624,7 +650,7 @@ async fn a_held_camera_is_not_reopened_by_its_rejoin() {
         "the rejoin opened a camera still held by an unconfirmed release"
     );
     assert!(!cameras.has_leg(&cameras.secondary.id));
-    held.set_state(gst::State::Null).unwrap();
+    settle(&held);
 }
 
 /// Todo 53's control: an unrelated held camera leaves the rejoin admitted;
@@ -637,7 +663,7 @@ async fn an_unrelated_held_camera_leaves_the_rejoin_admitted() {
     joined(cameras.tick());
     assert!(frames.opens() > 0, "the returning camera was never opened");
     assert!(cameras.has_leg(&cameras.secondary.id));
-    held.set_state(gst::State::Null).unwrap();
+    settle(&held);
 }
 
 /// Todo 53, layout Apply: a live secondary swap to a camera the release owner
@@ -675,8 +701,8 @@ async fn a_live_swap_never_opens_a_held_camera() {
             assert!(applied && opens > 0, "{reply}");
             assert!(cameras.has_leg(&replacement.id));
         }
-        if let Some(element) = holding {
-            element.set_state(gst::State::Null).unwrap();
+        if let Some(camera) = holding {
+            settle(&camera);
         }
     }
 }
@@ -700,7 +726,7 @@ async fn inventory_never_opens_a_held_camera() {
     let listed = engine.list_devices_result();
     assert_eq!(frames.opens(), 0, "list-devices opened a camera still held");
     assert_eq!(listed.devices.len(), 1, "the held camera's row was dropped");
-    held.set_state(gst::State::Null).unwrap();
+    settle(&held);
     engine.list_devices_result();
     assert!(
         frames.opens() > 0,
@@ -852,7 +878,7 @@ async fn the_gop_probe_never_opens_a_held_camera() {
         ),
         "the GOP probe was not refused for a held camera: {refused:?}"
     );
-    held.set_state(gst::State::Null).unwrap();
+    settle(&held);
     let probed = engine.resolve_passthrough_decision(&params, &resolved);
     assert!(
         !matches!(probed, Err(EngineError::CaptureUnavailable { .. })),
@@ -960,6 +986,8 @@ mod held_null {
     pub struct HeldNull {
         pub(super) hold: parking_lot::Mutex<Option<Hold>>,
         pub(super) closed: parking_lot::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// Closes still to refuse.
+        pub(super) refusals: std::sync::atomic::AtomicUsize,
     }
 
     #[glib::object_subclass]
@@ -982,6 +1010,16 @@ mod held_null {
                 let _ = entered.send(());
                 let _ = resume.recv_timeout(BOUND);
             }
+            if step == gst::StateChange::ReadyToNull
+                && self
+                    .refusals
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Err(gst::StateChangeError);
+            }
             let changed = self.parent_change_state(step);
             if step == gst::StateChange::ReadyToNull {
                 if let Some(closed) = self.closed.lock().as_ref() {
@@ -994,8 +1032,8 @@ mod held_null {
 }
 
 glib::wrapper! {
-    /// A camera stand-in whose close the test can hold, and which reports its
-    /// close when it lands.
+    /// A camera stand-in whose close the test can hold or refuse, and which
+    /// reports its close when it lands.
     pub struct HeldNull(ObjectSubclass<held_null::HeldNull>)
         @extends gst::Element, gst::Object;
 }
@@ -1117,4 +1155,290 @@ async fn a_held_child_close_keeps_the_matched_stop_from_reading_released() {
         "{ended}"
     );
     assert!(frames.opens() > 0, "the replacement was never opened");
+}
+
+/// H1, a refusal that passes: a returning camera whose earlier close was
+/// refused is closed again by the next recovery pass, then opened and
+/// rejoined, with no Stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_whose_refused_close_passes_rejoins_without_a_stop() {
+    let frames = Frames::new("refusal-passes");
+    let cameras = Cameras::new(false, frames.spec());
+    let held = hold_camera(&cameras.engine, &cameras.secondary.id);
+    held.imp().refusals.store(0, Ordering::Release);
+    joined(cameras.tick());
+    assert!(
+        cameras.has_leg(&cameras.secondary.id) && frames.opens() > 0,
+        "a camera whose refusal passed stayed out until a Stop"
+    );
+    assert_eq!(held.current_state(), gst::State::Null);
+}
+
+/// H1, a refusal that persists: a close that outlives its wait and is then
+/// refused stays with the release owner, so an argumentless Stop ends the
+/// stream quarantined, never `released`. Confirmed late, the same close lets
+/// it end `released`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_never_confirmed_keeps_an_argumentless_stop_from_reading_released() {
+    for refused in [true, false] {
+        let cameras = Cameras::new(false, source());
+        let camera = camera_stand_in(&cameras.secondary.id, if refused { usize::MAX } else { 0 });
+        let (closing, release) = hold_close(&camera);
+        let close = {
+            let (kept, camera) = (Arc::clone(&cameras.engine.kept_capture), camera.clone());
+            std::thread::spawn(move || kept.close(&camera))
+        };
+        reached(closing, "the camera's close").await;
+        let confirmed = tokio::task::block_in_place(|| close.join()).unwrap();
+        assert!(!confirmed, "a held close was confirmed within its wait");
+        release.send(()).unwrap();
+        let (mut observer, _) = observe(&cameras.server).await;
+        let mut stop = Peer::connect(&cameras.server).await;
+        stop.send("stop", Value::Null).await;
+        let ended = until_reaping(&cameras.engine, &mut observer, |frame| {
+            frame["last_end"]["stream_id"] == cameras.stream
+        })
+        .await;
+        let outcome = if refused { "quarantined" } else { "released" };
+        assert_eq!(
+            ended["last_end"]["outcome"], outcome,
+            "a Stop read released while its camera's close was never confirmed: {ended}"
+        );
+        settle(&camera);
+    }
+}
+
+/// Finding 4: while the release owner closes what it holds at a Stop's
+/// handback, `list-devices` reads none of those cameras.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_never_reads_a_camera_the_handback_is_closing() {
+    gst::init().unwrap();
+    let frames = Frames::new("handback");
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
+    let receiver = DiscoveredDevice::video("receiver", frames.path.to_str().unwrap())
+        .with_caps_entries(vec![CapsEntry {
+            media_type: "video/x-raw".into(),
+            width: Some(0),
+            height: Some(0),
+            framerates: Vec::new(),
+        }]);
+    discover(&engine, &[&receiver]);
+    let camera = hold_camera(&engine, &receiver.id);
+    camera.imp().refusals.store(0, Ordering::Release);
+    let (closing, release) = hold_close(&camera);
+    let releasing = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || engine.kept_capture.release_all())
+    };
+    reached(closing, "the handback's close").await;
+    engine.list_devices_result();
+    let read = frames.opens();
+    release.send(()).unwrap();
+    let released = tokio::task::block_in_place(|| releasing.join()).unwrap();
+    assert_eq!(
+        (read, released),
+        (0, true),
+        "list-devices read a camera the handback was still closing"
+    );
+}
+
+/// Finding 2: a rejoin overtaken by an opacity-only Apply is not committed
+/// with the opacity it planned with; the next tick attaches it with the
+/// current one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_overtaken_by_an_opacity_change_attaches_with_the_current_opacity() {
+    let cameras = Cameras::composed(
+        false,
+        source(),
+        json!({"layout":"pip-top-right","alpha":0.4}),
+    );
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the rejoin's admitted probe").await;
+    let next: CompositionConfig = serde_json::from_value(json!({
+        "secondary_input_id":cameras.secondary.id,"layout":"pip-top-right","alpha":0.8
+    }))
+    .unwrap();
+    let mut params = cameras.params.clone();
+    params.composition = Some(next.clone());
+    let changed = tokio::task::block_in_place(|| {
+        cameras
+            .engine
+            .run_live_composition_change("opacity", params.clone(), params, next)
+    });
+    assert_eq!(
+        serde_json::to_value(&changed).unwrap()["phase"],
+        "applied",
+        "{changed:?}"
+    );
+    probe.send(()).unwrap();
+    joined(tick);
+    joined(cameras.tick());
+    let pad = cameras
+        .compositor
+        .static_pad("sink_1")
+        .expect("the rejoined camera's pad");
+    assert_eq!(
+        pad.property::<f64>("alpha"),
+        0.8,
+        "the rejoined camera kept the opacity it planned with"
+    );
+}
+
+/// An RK3588 HDMI receiver row (raw caps, `rk_hdmirx`) whose timings read is a
+/// counted file open.
+fn hdmi_receiver(id: &str, frames: &Frames) -> DiscoveredDevice {
+    let mut receiver =
+        DiscoveredDevice::video("receiver", id).with_caps_entries(vec![CapsEntry::new(
+            "video/x-raw",
+        )
+        .dims(1920, 1080)
+        .framerate("60/1")]);
+    receiver.path = Some(frames.path.to_str().unwrap().into());
+    receiver.platform_hints.driver = Some("rk_hdmirx".into());
+    receiver
+}
+
+/// Finding 3, rejoin: a held HDMI receiver reads busy before its spec, which
+/// on RK3588 reads the receiver's timings. Planning's own read precedes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_hdmi_receivers_rejoin_reads_busy_before_its_spec() {
+    let frames = Frames::new("hdmi-rejoin-held");
+    let cameras = Cameras::new(false, source());
+    REJOIN_SPEC.lock().retain(|(at, _)| at != &cameras.pipeline);
+    let receiver = hdmi_receiver(&cameras.secondary.id, &frames);
+    discover(&cameras.engine, &[&cameras.primary, &receiver]);
+    let held = hold_camera(&cameras.engine, &receiver.id);
+    let (at_spec, spec) = cameras.hold("rejoin-prepare", true);
+    let tick = cameras.tick();
+    reached(at_spec, "the rejoin's admitted spec step").await;
+    let planned = frames.opens();
+    spec.send(()).unwrap();
+    joined(tick);
+    let cause = cameras
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .and_then(|session| session.rebind.as_ref())
+        .and_then(|ctx| ctx.capture_causes.get(&receiver.id).copied());
+    assert_eq!(
+        (frames.opens(), cause),
+        (0, Some(CaptureCause::DeviceBusy)),
+        "the rejoin read a held receiver before refusing it ({planned} planning reads)"
+    );
+    settle(&held);
+}
+
+/// Finding 3, live swap: a swap to a held HDMI receiver is refused before its
+/// spec, which on RK3588 reads the receiver's timings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swap_to_a_held_hdmi_receiver_is_refused_before_its_spec() {
+    let frames = Frames::new("hdmi-swap-held");
+    let cameras = Cameras::new(true, source());
+    let receiver = hdmi_receiver("/dev/video2", &frames);
+    discover(
+        &cameras.engine,
+        &[&cameras.primary, &cameras.secondary, &receiver],
+    );
+    let held = hold_camera(&cameras.engine, &receiver.id);
+    let (entered, at_spec) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    *cameras.engine.layout_probe_barrier.lock() = Some((entered, wait));
+    let mut apply = Peer::connect(&cameras.server).await;
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                "composition":{"secondary_input_id":receiver.id,"layout":"pip-top-right"}}),
+        )
+        .await;
+    reached(at_spec, "the swap's spec").await;
+    let planned = frames.opens();
+    resume.send(()).unwrap();
+    let reply = apply.next_with_timeout(BOUND).await;
+    assert!(
+        frames.opens() == 0 && reply["result"]["phase"] == "reverted",
+        "the swap read a held receiver before refusing it ({planned} planning reads): {reply}"
+    );
+    assert!(cameras.has_leg(&cameras.secondary.id));
+    settle(&held);
+}
+
+/// Todo 53, serial identity: a camera that returns under a new node with the
+/// serial and vendor ids of one whose close is unconfirmed is not opened.
+/// Matching that identity takes the engine lock, which the rejoin does not
+/// hold. Held under another id, the same camera is opened and rejoined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renumbered_camera_is_held_by_its_serial_identity() {
+    for same in [true, false] {
+        let frames = Frames::new(if same { "serial-held" } else { "serial-other" });
+        let cameras = Cameras::new(false, frames.spec());
+        let mut returning = DiscoveredDevice::video("secondary", "/dev/video3");
+        returning.serial = Some("SN-1".into());
+        returning.platform_hints.vendor_id = Some("2ca3".into());
+        returning.platform_hints.product_id = Some("0023".into());
+        cameras
+            .engine
+            .inner
+            .lock()
+            .session
+            .as_mut()
+            .and_then(|session| session.rebind.as_mut())
+            .unwrap()
+            .identities
+            .insert(cameras.secondary.id.clone(), stable_identity(&returning));
+        discover(&cameras.engine, &[&cameras.primary, &returning]);
+        let other = "/dev/video9".to_string();
+        let held = hold_camera(
+            &cameras.engine,
+            if same { &cameras.secondary.id } else { &other },
+        );
+        joined(cameras.tick());
+        let (opens, rejoined) = (frames.opens(), cameras.has_leg(&returning.id));
+        if same {
+            assert_eq!(
+                (opens, rejoined),
+                (0, false),
+                "a camera held under its serial identity was opened under its new node"
+            );
+        } else {
+            assert!(
+                opens > 0 && rejoined,
+                "the renumbered camera never rejoined"
+            );
+        }
+        settle(&held);
+    }
+}
+
+/// N2: a full Apply's teardown waits for a camera step admitted on the old
+/// graph only within the bound, so a camera open that never returns does not
+/// hold the Apply: it completes while the step is still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_apply_is_not_held_by_a_camera_step_that_never_returns() {
+    let cameras = Cameras::new(false, source());
+    cameras.engine.set_change_deadlines(ChangeDeadlines {
+        teardown_ms: 4_000,
+        ..ChangeDeadlines::PRODUCTION
+    });
+    *cameras.engine.test_change_io.lock() =
+        Some(Arc::new(TestChangeIo::starting(Box::new(|_, _| Ok(())))));
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the rejoin's admitted probe").await;
+    let mut apply = Peer::connect(&cameras.server).await;
+    let reply = apply
+        .call(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"full","composition":null}),
+        )
+        .await;
+    probe.send(()).unwrap();
+    joined(tick);
+    assert_eq!(
+        reply["result"]["phase"], "applied",
+        "a camera step held the Apply's teardown: {reply}"
+    );
 }

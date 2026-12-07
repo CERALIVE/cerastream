@@ -253,7 +253,7 @@ pub(crate) struct RealizedCaptureLeg {
 /// The live element/pad contract a capture leg feeds. Ordinary switching asks
 /// `fallbackswitch` for its next pad and sets priority; composition names one of
 /// `rgacompositor`'s two fixed request-pad indices and configures secondary alpha.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum CaptureLegTarget {
     Switch(gst::Element),
     Compositor {

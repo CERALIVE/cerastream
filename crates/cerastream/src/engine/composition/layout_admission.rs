@@ -7,7 +7,8 @@
 //! that may still
 //! enter its native call after `inner` is released: it finishes, and the Stop's
 //! teardown, which waits for every registered step and for the job that owns it,
-//! retires what it did. A driver that hangs can make that teardown wait.
+//! retires what it did. A layout setter that hangs can make a change's teardown
+//! wait; a camera step is waited for only within the bound.
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -26,6 +27,10 @@ use crate::engine::{Engine, Inner};
 #[derive(Default)]
 pub(in crate::engine) struct NativeOwner {
     steps: Arc<Fence>,
+    /// Camera operations, waited for within the bound even by a change's
+    /// teardown: a driver open that never returns must not hold its worker. A
+    /// later step finds the fence retired, and what it opened is closed.
+    cameras: Arc<Fence>,
 }
 
 impl NativeOwner {
@@ -37,7 +42,10 @@ impl NativeOwner {
     /// Admit nothing more, then wait for every step already admitted.
     pub(in crate::engine) fn retire(&self, retained: bool) {
         self.steps.retire();
-        self.steps.wait_opened(retained);
+        self.cameras.retire();
+        let deadline = Fence::deadline();
+        self.cameras.wait_opened_until(false, deadline);
+        self.steps.wait_opened_until(retained, deadline);
     }
 }
 
@@ -85,8 +93,8 @@ pub(in crate::engine) struct StepPermit<Op> {
 struct Graph {
     inner: Arc<Mutex<Inner>>,
     pipeline: gst::Pipeline,
-    /// The session's fence, taken in the section that admitted the job; the
-    /// pipeline check pins every later step to that same session.
+    /// The session's fence for `path`, taken in the section that admitted the
+    /// job; the pipeline check pins every later step to that same session.
     steps: Arc<Fence>,
     /// The path a Stop cuts into, fixed at admission for every step.
     path: CutIn,
@@ -111,7 +119,11 @@ impl Engine {
             Graph {
                 inner: Arc::clone(&self.inner),
                 pipeline: pipeline.clone(),
-                steps: native.steps(),
+                steps: Arc::clone(if path == CutIn::Camera {
+                    &native.cameras
+                } else {
+                    &native.steps
+                }),
                 path,
             },
             change,

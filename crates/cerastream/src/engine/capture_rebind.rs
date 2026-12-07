@@ -348,6 +348,11 @@ impl Engine {
         let prepare = rejoin
             .map(|job| job.next::<op::Prepare>("rejoin-prepare"))
             .transpose()?;
+        // Each native entry reads the fence first: on RK3588 the spec already
+        // reads an HDMI receiver.
+        if let Some(cause) = self.refuse_open(device, rejoin.is_some())? {
+            return Ok(ProbedCaptureLeg::Unavailable(cause));
+        }
         #[cfg(test)]
         let seam = REJOIN_SPEC
             .lock()
@@ -374,19 +379,11 @@ impl Engine {
         if self.inner.lock().operator_stop_matched() {
             return Err(EngineError::StartCancelled);
         }
-        // A camera whose earlier close is still unconfirmed is not opened again.
-        if self.camera_held(device) {
-            return Ok(ProbedCaptureLeg::Unavailable(CaptureCause::DeviceBusy));
-        }
         let probing = rejoin
             .map(|job| job.next::<op::Probe>("rejoin-probe"))
             .transpose()?;
-        // A rejoin opens only the discovery row it was planned from.
-        if rejoin.is_some() && !self.still_committed(device) {
-            return Err(EngineError::Internal(format!(
-                "capture rejoin '{}' left discovery before its probe",
-                device.id
-            )));
+        if let Some(cause) = self.refuse_open(device, rejoin.is_some())? {
+            return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = probe_capture_leg_spec(&spec, timeout, owner)?;
         drop(probing);
@@ -536,6 +533,8 @@ impl Engine {
     /// probe and realize now run OUTSIDE it against a snapshot, and the result is
     /// committed only if the session that asked is still the live one.
     pub fn capture_rebind_tick(&self) {
+        // A close a camera refused earlier is tried again before this pass plans.
+        self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
 
         let (mut notices, work) = self.plan_rebind_tick(registry);

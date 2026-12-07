@@ -13,7 +13,7 @@ pub(in crate::engine) const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 pub(in crate::engine) struct CaptureRelease {
-    elements: Mutex<Vec<gst::Element>>,
+    elements: Mutex<Vec<Retained>>,
     pending: Mutex<Vec<Pending>>,
     quarantined: AtomicBool,
     build_until: Mutex<Option<Instant>>,
@@ -29,6 +29,14 @@ impl Drop for CaptureJob {
         *self.0.jobs.lock() -= 1;
         self.0.jobs_changed.notify_all();
     }
+}
+
+/// An element held until it is confirmed closed, with the cameras its
+/// capture-leg names say it opened, read once when it was retained.
+#[derive(Debug)]
+struct Retained {
+    element: gst::Element,
+    cameras: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -124,9 +132,13 @@ impl CaptureRelease {
     }
 
     pub(in crate::engine) fn retain(&self, element: &impl IsA<gst::Element>) {
+        let element = element.upcast_ref();
         let mut elements = self.elements.lock();
-        if !elements.contains(element.upcast_ref()) {
-            elements.push(element.upcast_ref().clone());
+        if !elements.iter().any(|held| &held.element == element) {
+            elements.push(Retained {
+                element: element.clone(),
+                cameras: opened_on(element),
+            });
         }
     }
 
@@ -204,6 +216,10 @@ impl CaptureRelease {
             Ok(result) => worker.join.join().ok().map(|()| result),
             Err(_) => {
                 drop(receipt);
+                // Owned until its close is confirmed, whatever becomes of the worker.
+                if let Some(element) = &element {
+                    self.retain(element);
+                }
                 self.pending.lock().push(Pending {
                     element,
                     worker: Some(worker),
@@ -271,7 +287,7 @@ impl CaptureRelease {
     fn forget_closed(&self, root: &gst::Element) {
         self.elements
             .lock()
-            .retain(|child| child != root && !child.has_as_ancestor(root));
+            .retain(|held| held.element != *root && !held.element.has_as_ancestor(root));
     }
 
     pub(in crate::engine) fn retain_unconfirmed_close(&self, element: &gst::Element) {
@@ -289,34 +305,11 @@ impl CaptureRelease {
     }
 
     /// Whether an element this owner has not confirmed closed was opened on one
-    /// of `ids`, read from the capture-leg names it or its children carry.
+    /// of `ids`. Every unconfirmed close stays retained until it reaches NULL.
     pub(in crate::engine) fn holds(&self, ids: &[String]) -> bool {
-        let pending: Vec<gst::Element> = self
-            .pending
-            .lock()
-            .iter()
-            .filter(|job| {
-                job.worker
-                    .as_ref()
-                    .is_some_and(|worker| !worker.join.is_finished())
-                    || job
-                        .element
-                        .as_ref()
-                        .is_some_and(|element| !at_null(element))
-            })
-            .filter_map(|job| job.element.clone())
-            .collect();
-        let retained: Vec<gst::Element> = self
-            .elements
-            .lock()
-            .iter()
-            .filter(|element| !at_null(element))
-            .cloned()
-            .collect();
-        pending
-            .iter()
-            .chain(&retained)
-            .any(|element| opened_on(element, ids))
+        self.elements.lock().iter().any(|held| {
+            held.cameras.iter().any(|camera| ids.contains(camera)) && !at_null(&held.element)
+        })
     }
 
     pub(in crate::engine) fn can_open(&self) -> bool {
@@ -349,20 +342,52 @@ impl CaptureRelease {
         jobs.is_empty() && !self.quarantined.load(Ordering::Acquire)
     }
 
+    /// Close again what an earlier close left unconfirmed once no worker still
+    /// runs it, so a refusal that has passed frees its camera without a Stop.
+    /// A handback waits for this pass like any other job.
+    pub(in crate::engine) fn retry_unconfirmed(self: &Arc<Self>) {
+        let _job = self.hold_job();
+        let mut stuck = Vec::new();
+        self.pending.lock().retain_mut(|job| {
+            let idle = job
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.done.get().is_some());
+            match &job.element {
+                Some(element) if idle && !at_null(element) => {
+                    stuck.push((element.clone(), job.worker.take()));
+                    false
+                }
+                _ => true,
+            }
+        });
+        for (element, worker) in stuck {
+            if worker.is_some_and(|worker| worker.join.join().is_err()) {
+                self.quarantined.store(true, Ordering::Release);
+            }
+            self.close(&element);
+        }
+    }
+
     pub(in crate::engine) fn release_all(&self) -> bool {
         let workers_released = self.join_native();
-        let mut elements = std::mem::take(&mut *self.elements.lock());
+        // Closed in place, so `holds` sees each until it is confirmed NULL.
+        let elements: Vec<gst::Element> = self
+            .elements
+            .lock()
+            .iter()
+            .map(|held| held.element.clone())
+            .collect();
         // Parents were retained after their leaves; close from the outside in.
         for element in elements.iter().rev() {
             if !at_null(element) {
                 request_null(element);
             }
         }
+        let mut elements = self.elements.lock();
         // An unstarted parent can already be NULL while its READY leaf is not.
-        elements.retain(|element| !at_null(element));
-        let released = elements.is_empty() && workers_released;
-        self.elements.lock().append(&mut elements);
-        released
+        elements.retain(|held| !at_null(&held.element));
+        elements.is_empty() && workers_released
     }
 
     pub(in crate::engine) fn join_native(&self) -> bool {
@@ -419,20 +444,24 @@ fn at_null(element: &gst::Element) -> bool {
         })
 }
 
-/// Whether `element`, or a child of it, carries a capture-leg name for one of `ids`.
-fn opened_on(element: &gst::Element, ids: &[String]) -> bool {
+/// The cameras `element` and its children carry capture-leg names for.
+fn opened_on(element: &gst::Element) -> Vec<String> {
     let named = |element: &gst::Element| {
         crate::engine::capture_rebind::bus_error::capture_leg_id_from_element_name(
             element.name().as_str(),
         )
-        .is_some_and(|id| ids.iter().any(|held| held == id))
+        .map(str::to_string)
     };
+    let children = element.downcast_ref::<gst::Bin>().map(|bin| {
+        bin.iterate_recurse()
+            .into_iter()
+            .filter_map(|child| child.ok().and_then(|child| named(&child)))
+            .collect::<Vec<_>>()
+    });
     named(element)
-        || element.downcast_ref::<gst::Bin>().is_some_and(|bin| {
-            bin.iterate_recurse()
-                .into_iter()
-                .any(|child| child.is_ok_and(|child| named(&child)))
-        })
+        .into_iter()
+        .chain(children.into_iter().flatten())
+        .collect()
 }
 
 pub(in crate::engine) fn request_null(element: &gst::Element) -> bool {

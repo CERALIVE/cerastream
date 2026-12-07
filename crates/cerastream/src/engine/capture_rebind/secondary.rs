@@ -80,6 +80,15 @@ impl Engine {
                 let _ = resume.recv_timeout(std::time::Duration::from_secs(5));
             }
         }
+        // A camera whose earlier close is still unconfirmed is not opened again,
+        // read before the spec (it may read the device: HDMI timings) and the probe.
+        let held = || {
+            self.camera_held(&job.device)
+                .then(|| secondary_capture_unavailable(&job.device.id, CaptureCause::DeviceBusy))
+        };
+        if let Some(busy) = held() {
+            return Err(busy);
+        }
         #[cfg(test)]
         let spec = self.layout_test_spec.lock().take();
         #[cfg(not(test))]
@@ -97,12 +106,8 @@ impl Engine {
         if self.inner.lock().operator_stop_matched() {
             return Err(EngineError::StartCancelled);
         }
-        // A camera whose earlier close is still unconfirmed is not opened again.
-        if self.camera_held(&job.device) {
-            return Err(secondary_capture_unavailable(
-                &job.device.id,
-                CaptureCause::DeviceBusy,
-            ));
+        if let Some(busy) = held() {
+            return Err(busy);
         }
         let leg =
             match probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, Some(&self.kept_capture))? {

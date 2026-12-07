@@ -28,7 +28,7 @@
 use cerastream_core::sources::{
     carry_mode_ladders, carry_physical_identity, stable_identity, DiscoveredDevice, InputKind,
 };
-use cerastream_ipc::error::EngineError;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
 
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
@@ -130,6 +130,26 @@ impl Engine {
             }
         }
         self.kept_capture.holds(&ids)
+    }
+
+    /// Why a camera open is refused at its entry: busy while an earlier close
+    /// of it is unconfirmed; a rejoin opens only the discovery row it was
+    /// planned from.
+    pub(super) fn refuse_open(
+        &self,
+        device: &DiscoveredDevice,
+        rejoin: bool,
+    ) -> Result<Option<CaptureCause>, EngineError> {
+        if self.camera_held(device) {
+            return Ok(Some(CaptureCause::DeviceBusy));
+        }
+        if rejoin && !self.still_committed(device) {
+            return Err(EngineError::Internal(format!(
+                "capture rejoin '{}' left discovery before its probe",
+                device.id
+            )));
+        }
+        Ok(None)
     }
 
     /// Whether discovery still commits `device`'s row, with the same identity.

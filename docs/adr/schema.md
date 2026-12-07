@@ -273,12 +273,18 @@ A camera whose earlier close the engine has not yet confirmed is not opened
 again. A Start or full Apply whose passthrough GOP probe would open it fails
 with this `capture-source-unavailable` error and cause `device_busy`. A live
 secondary swap to it is refused the same way before anything on the graph
-changes, so the change reads `reverted`. A capture rejoin does not open it, and
-`list-devices` reports its row with the caps it enumerated, without the
-live-signal and capture-element narrowing that would open it. Two reads are not
-fenced yet and can each read the device node once: a `device` hotplug event for
-such a camera, and `list-devices` while a failed Start's own probe close is
-still pending.
+changes, so the change reads `reverted`. A Start's capture leg, a swap and a
+rejoin are refused before their capture spec is built, which on RK3588 already
+reads an HDMI receiver. A capture rejoin does not open it and reads `device_busy`, and `list-devices`
+reports its row with the caps it enumerated, without the live-signal and
+capture-element narrowing that would open it. Each recovery pass asks for that
+close again, so a camera whose close lands later rejoins without a Stop. A Stop
+never reads `released` while such a close is unconfirmed; if it still cannot be
+confirmed, the stream ends `quarantined`. Three reads are not fenced yet and
+can each read the device node once: a `device` hotplug event for such a camera,
+`list-devices` while a failed Start's own probe close is still pending, and on
+RK3588 the HDMI receiver's current timings, read once when a rejoin or a Start
+plans that receiver's source mode.
 
 The additive (0.4.0) `codec` / `resolution` / `framerate` fields carry the
 operator's egress-encode picks; all three are absent on a legacy caller (the
@@ -933,8 +939,8 @@ bounded rebind seam. It still emits `applying` then one terminal phase; `applied
 means the property write/rebind completed, while `reverted` leaves the primary
 program running and the old secondary eligible for the normal rejoin loop.
 A camera that rejoins while a live change is still in flight, or after one
-moved its rectangle, is attached again on a later recovery pass with the
-current rectangle.
+moved its rectangle or changed its opacity, is attached again on a later
+recovery pass with the current rectangle and opacity.
 `reverted` requires that nothing on the graph changed, or that every link and
 layout property the change touched was proven put back. A refused relink or
 layout write-back ends the change `rollback_failed` with the reason the graph
@@ -1044,7 +1050,9 @@ block in its driver and ordinary camera replug is unchanged. Once an operator
 Stop is accepted for the stream, camera recovery on it starts no further native
 step (one already admitted finishes), and a camera lost from its graph, or a
 capture or compositor error on that graph's bus, is left to the stream's
-retirement and publishes no degrade. An operator Stop
+retirement and publishes no degrade. The teardown of a Stop or of a full Apply
+waits at most 2 s for a camera step already admitted; one that takes longer
+finds its graph retired, and what it opened is closed. An operator Stop
 also closes new video-piece and microphone-retry admission even on a settled
 graph. A video piece
 already handed to the transport can finish all its native sends. A legacy
