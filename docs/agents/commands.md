@@ -1,0 +1,25 @@
+<!-- Moved verbatim from AGENTS.md on 2026-12-07 to keep it within its 10 KiB budget -->
+
+## COMMANDS
+CI definition: `.github/workflows/ci.yml` (read all jobs for platform prerequisites).
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --all --profile ci
+cargo test --all # documented fallback when nextest is unavailable
+cargo test --doc --all
+cargo test -p cerastream-ipc
+cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
+# WebRTC Nextest: .github/workflows/ci.yml, rust job, "webrtc feature (clippy + real-webrtcbin tests)".
+python3 -m unittest discover -s scripts/tests -v
+python3 scripts/check_loc.py check-register --base origin/main
+python3 scripts/check_loc.py gate --base origin/main
+cargo build -p cerastream-ipc --example ipc-echo-server
+# in bindings/typescript:
+bun install --frozen-lockfile
+bun run lint
+bun run typecheck
+bun test
+bun run build
+```
+Use `CERASTREAM_E2E_SECS=5` for PR-fast soaks; unset it for release-full.

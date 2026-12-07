@@ -9,6 +9,7 @@ Original text is preserved; dated qualification limits remain in force.
 | Preamble | [overview.md](overview.md) | `../AGENTS.md`, `engine/egress.rs`, `engine/retirement.rs` |
 | ROLE IN THE GROUP | [role-in-the-group.md](role-in-the-group.md) | ` / `, `@ceralive/cerastream`, `CERALIVE/cerastream`, `src/engine.rs`, `tests/crash_restart.rs`, `tests/e2e_stream.rs` |
 | STRUCTURE | [structure.md](structure.md) | Subsystem contract described in this section |
+| COMMANDS | [commands.md](commands.md) | `.github/workflows/ci.yml`, `scripts/check_loc.py`, `scripts/tests`, `bindings/typescript` |
 | PLATFORM LAYER MODEL [EXISTS] | [adding-a-platform.md](../adding-a-platform.md) | `crates/cerastream-hal/src/platform/`, `crates/cerastream/src/engine/platform_plan.rs`, `crates/cerastream/src/engine/hardware.rs`, `crates/cerastream/tests/platform_branch_ratchet.rs` |
 | BUILD | [build.md](build.md) | ` (1081 tests, 1078 run / 3 ignored). `, `.config/nextest.toml`, `@types/bun`, `docs/notes/transport-bitrate-feedback.md`, `engine/lifecycle.rs::spawn_threads`, `engine/pipeline.rs::bitrate_loop`, `preview/webrtc/ice.rs::WebrtcConsumer`, `preview/webrtc/ws.rs` |
 | PURE-LOC GATE + LEGACY DEBT REGISTER (Todo 6) | [pure-loc-gate-legacy-debt-register-todo-6.md](pure-loc-gate-legacy-debt-register-todo-6.md) | ` remains the coordinator/facade that dispatches to the `, `docs/PIPELINES.md`, `docs/media-island/ledger/phase7.md`, `docs/notes/static-quality-audit.md`, `engine/preview.rs`, `engine/session.rs`, `graph/builder.rs`, `graph/builder/tests.rs` |
