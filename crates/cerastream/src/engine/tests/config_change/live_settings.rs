@@ -289,6 +289,95 @@ async fn a_reload_that_times_out_at_backend_admission_cannot_change_apply_or_res
     assert_eq!(*seen.lock(), [START_MAX, START_MAX]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unscoped_reload_waiting_in_apply_cannot_change_the_replacement_stream() {
+    use crate::engine::config_change::TestChangeIo;
+    use std::future::{poll_fn, Future};
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    async fn enqueue<F: Future>(mut job: Pin<&mut F>) {
+        poll_fn(|cx| {
+            assert!(job.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    let engine = started(false).await;
+    let original = engine.inner.lock().current_stream().unwrap().0;
+    let (at_gap, gap) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let latch = parking_lot::Mutex::new(Some((at_gap, wait)));
+    let bound = Duration::from_secs(8);
+    *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo::starting(Box::new(
+        move |engine, _| {
+            if let Some((at_gap, wait)) = latch.lock().take() {
+                assert!(engine.inner.lock().session.is_none());
+                at_gap.send(()).unwrap();
+                tokio::task::block_in_place(|| wait.recv_timeout(bound)).unwrap();
+            }
+            Err("held candidate refused".into())
+        },
+    ))));
+    let apply = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.change_config(delta_720p()).await.unwrap() }
+    });
+    tokio::time::timeout(bound, gap).await.unwrap().unwrap();
+
+    let mut replacement = start_params();
+    replacement.bitrate.max_bitrate = START_MAX;
+    replacement.failover_rate_policy = Some(FailoverRatePolicy::Retime);
+    let reload = serde_json::from_value(serde_json::json!({
+        "bitrate": {"max_bitrate": LIVE_MAX},
+        "audio": {"backend": "pipewire", "delay_ms": 200},
+        "failover_rate_policy": "adapt"
+    }))
+    .unwrap();
+    let stop = engine.stop(None);
+    let start = engine.start(replacement);
+    let reload = engine.reload_config(reload);
+    tokio::pin!(stop, start, reload);
+    // Queue Stop, Start and reload behind the same Apply, in that order.
+    enqueue(stop.as_mut()).await;
+    enqueue(start.as_mut()).await;
+    enqueue(reload.as_mut()).await;
+    release.send(()).unwrap();
+    let (stopped, started, reloaded) =
+        tokio::time::timeout(bound, async { tokio::join!(stop, start, reload) })
+            .await
+            .expect("the queued operations settled");
+    stopped.expect("Stop ends the old stream");
+    started.expect("the queued Start installs its own stream");
+    let reply = reloaded.expect("the backend preference can still be saved");
+    apply.await.unwrap();
+
+    let (id, installed) = {
+        let inner = engine.inner.lock();
+        (
+            inner.current_stream().unwrap().0,
+            inner.current_params.clone().unwrap(),
+        )
+    };
+    engine.stop(None).await.expect("cleanup");
+    assert_ne!(id, original);
+    assert_eq!(installed.bitrate.max_bitrate, START_MAX);
+    assert_eq!(
+        installed.failover_rate_policy,
+        Some(FailoverRatePolicy::Retime)
+    );
+    assert_eq!(
+        installed.audio.as_ref().and_then(|audio| audio.delay_ms),
+        None
+    );
+    assert!(reply.applied.bitrate.is_none());
+    assert!(reply.applied.failover_rate_policy.is_none());
+    let audio = reply.applied.audio.unwrap();
+    assert!(audio.backend.is_some());
+    assert!(audio.delay_ms.is_none());
+}
+
 async fn apply_policy_while_proving(reassert: bool) {
     let (engine, mut events) = start_with_candidate(SessionPlan::frozen()).await;
     let apply = tokio::spawn({

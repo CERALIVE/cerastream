@@ -234,6 +234,31 @@ async fn a_transition_runs_the_mix_as_it_was_changed_live_since_its_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn camera_recovery_keeps_bitrate_applied_after_it_was_queued() {
+    use cerastream_ipc::messages::{BitrateControl, SetBitrateParams};
+
+    let (engine, counts, _) = streaming(vec![Plan::healthy(); 2]).await;
+    let mut projection = params();
+    projection.resolution = Some("1280x720".into());
+    let lifecycle = engine.lifecycle.lock().await;
+    request(&engine, TransitionKind::Restore, projection);
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    claimed(&engine).await;
+    let reply = engine
+        .set_bitrate(SetBitrateParams { max_bitrate: 4_000 })
+        .await
+        .expect("outgoing encoder accepts the ceiling");
+    assert_eq!(reply.bitrate_control, Some(BitrateControl::Encoder));
+    drop(lifecycle);
+    settled(&engine, &counts, 2).await;
+
+    let installed = engine.inner.lock().current_params.clone().unwrap();
+    engine.stop(None).await.expect("cleanup");
+    assert_eq!(installed.resolution.as_deref(), Some("1280x720"));
+    assert_eq!(installed.bitrate.max_bitrate, 4_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_operator_stop_during_an_internal_transition_ends_idle_without_building_a_second_session(
 ) {
     let (engine, counts, _) = streaming(vec![Plan {

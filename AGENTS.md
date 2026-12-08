@@ -19,8 +19,8 @@ The sole CeraLive streaming engine: typed capture graphs, encode, bonded egress,
 control IPC, local preview and audio meter. Hardware receipts remain tuple-specific.
 Any targeted Stop cuts into Start, Apply, layout; capture rebuilds: operator
 Stop only. Limits: [the IPC schema](docs/adr/schema.md).
-Persist applied live controls for Apply and rollback; never persist echoed
-requests or temporary standby clamps.
+Persist applied live controls for Apply, rollback and camera recovery; never
+persist echoed requests or temporary standby clamps.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types

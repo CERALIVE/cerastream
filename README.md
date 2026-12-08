@@ -33,6 +33,9 @@ adjustments. If Apply fails, rollback restores the proven capture configuration
 with those live settings. Source-fixed and refused bitrate requests do not
 change what the next rebuild uses. If a live write succeeds during Apply, Apply
 does not overwrite it, even when it repeats the previous value.
+Camera recovery also keeps changes applied to the outgoing graph before it
+retires. A reload waiting to save an audio backend cannot retune a new stream
+that started while the reload was waiting.
 
 Engine stderr diagnostics carry journal severity prefixes when `JOURNAL_STREAM`
 matches stderr's device and inode. Errors use `<3>`, warnings use `<4>`, and

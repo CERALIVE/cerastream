@@ -10,6 +10,7 @@
 //! delay) or records a persistent fact the next session build reads
 //! ([`ReloadConfigParams::preview_encode`]).
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -92,7 +93,7 @@ impl Engine {
         };
         #[cfg(test)]
         self.pause_legacy_backend_admission().await;
-        {
+        let target = {
             let mut inner = self.inner.lock();
             if Self::can_save_next_audio_backend(&inner) {
                 return self.commit_reload(
@@ -108,7 +109,8 @@ impl Engine {
             if let Some(bitrate) = params.bitrate.as_ref() {
                 plan_bitrate(&inner, bitrate)?;
             }
-        }
+            inner.held_record().map(|record| record.id.clone())
+        };
         let end = Instant::now() + self.change_deadlines.lock().teardown();
         // A clean rebuild gap is not idle ownership.
         let lifecycle = timeout_at(end, self.lifecycle.lock()).await.map_err(|_| {
@@ -117,9 +119,10 @@ impl Engine {
         {
             let mut inner = self.inner.lock();
             if Self::can_save_next_audio_backend(&inner) {
+                let params = legacy_controls_for(&inner, target.as_ref(), params);
                 return self.commit_reload(
                     &mut inner,
-                    params,
+                    &params,
                     None,
                     Some(backend),
                     before_bitrate_commit,
@@ -147,17 +150,10 @@ impl Engine {
                 "idle audio backend apply timed out; settlement is pending".into(),
             )
         })??;
-        // This request was admitted as idle. Do not apply its stream controls
-        // to an unrelated Start that won admission after the job released.
+        // A Start can also win after the idle job releases, before its reply.
         let mut inner = self.inner.lock();
-        let mut idle = params.clone();
+        let mut idle = legacy_controls_for(&inner, target.as_ref(), params).into_owned();
         idle.bitrate = None;
-        if inner.current_record().is_some() {
-            idle.failover_rate_policy = None;
-            if let Some(audio) = idle.audio.as_mut() {
-                audio.delay_ms = None;
-            }
-        }
         let (mut result, _) =
             self.commit_reload(&mut inner, &idle, None, None, before_bitrate_commit)?;
         result.applies = Some(ReloadApplies::NextSession);
@@ -329,6 +325,24 @@ impl Engine {
             committed,
         ))
     }
+}
+
+/// An unscoped request that waited may still save preferences, not retune a successor.
+fn legacy_controls_for<'a>(
+    inner: &Inner,
+    target: Option<&StartAttemptId>,
+    params: &'a ReloadConfigParams,
+) -> Cow<'a, ReloadConfigParams> {
+    if inner.held_record().map(|record| &record.id) == target {
+        return Cow::Borrowed(params);
+    }
+    let mut prefs = params.clone();
+    prefs.bitrate = None;
+    prefs.failover_rate_policy = None;
+    if let Some(audio) = prefs.audio.as_mut() {
+        audio.delay_ms = None;
+    }
+    Cow::Owned(prefs)
 }
 
 fn requested_backend(params: &ReloadConfigParams) -> Option<AudioBackend> {

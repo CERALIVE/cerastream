@@ -1703,9 +1703,12 @@ It answers `live`:
 | `next_only` | No live session, but `stream_id` still owns the engine (Start, rebuild or retained slot) and the request carried `audio.backend`; only that preference was saved. |
 | `not_live` | Anything else; nothing was written. |
 
-Unflagged `reload-config` is unchanged. A Stop or failed Start that restores the
-saved audio backend rechecks the preference after each restore, so a
-`next_only` write during the restore is restored too.
+An unflagged `reload-config` that waits to save an audio backend may keep
+that preference if its original stream ends, but leaves bitrate, unsigned
+audio delay and failover policy off the reply and does not apply them to a
+replacement stream. A Stop or failed Start that restores the saved audio
+backend rechecks the preference after each restore, so a `next_only` write
+during the restore is restored too.
 
 **Reply order.** Replies go out in the order their requests were read, and a
 line already going out is not cut short except when the connection closes (see
