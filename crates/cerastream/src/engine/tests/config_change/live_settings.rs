@@ -312,7 +312,8 @@ async fn an_unscoped_reload_waiting_in_apply_cannot_change_the_replacement_strea
     let bound = Duration::from_secs(8);
     *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo::starting(Box::new(
         move |engine, _| {
-            if let Some((at_gap, wait)) = latch.lock().take() {
+            let parked = latch.lock().take();
+            if let Some((at_gap, wait)) = parked {
                 assert!(engine.inner.lock().session.is_none());
                 at_gap.send(()).unwrap();
                 tokio::task::block_in_place(|| wait.recv_timeout(bound)).unwrap();
