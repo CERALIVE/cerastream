@@ -99,6 +99,11 @@ pub struct ChangeConfigParams {
     /// Caller correlation, echoed in every result and event for this delta.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<ChangeAttemptId>,
+    /// Additive (`change-receipt`): keep this change's terminal for
+    /// `get-change-receipt` under `(hello.instance_id, stream_id, attempt_id)`.
+    /// Requires both ids; not a setting. Absent keeps nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt: bool,
     /// New pipeline id / profile name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<String>,
@@ -183,6 +188,13 @@ impl From<ChangeAttemptId> for String {
     }
 }
 
+impl ChangeAttemptId {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 fn nullable_delta<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -239,6 +251,55 @@ pub struct ChangeConfigResult {
     /// Machine-stable failure reason for a non-`applied` phase; absent on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// `error.data.reason` beside `cerastream.state.attempt_capacity`: the receipt
+/// table is full, so a receipt-keeping change was refused before it started.
+pub const CHANGE_RECEIPT_CAPACITY: &str = "change-receipt-capacity";
+/// `cerastream.params.invalid` prefix: `receipt` without `stream_id` and `attempt_id`.
+pub const CHANGE_RECEIPT_KEY_REQUIRED: &str = "change-receipt-key-required";
+/// `cerastream.params.invalid` prefix: a receipt is already kept under this key,
+/// so the request did not run; read it with `get-change-receipt`.
+pub const CHANGE_RECEIPT_DUPLICATE: &str = "change-receipt-duplicate";
+
+/// The exact key of one receipt-keeping change (`changeReceiptKeySchema`): the
+/// engine process (`hello.instance_id`), the stream the change named, and the
+/// change's own attempt id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeReceiptKey {
+    pub instance_id: uuid::Uuid,
+    pub stream_id: crate::start_attempt::StartAttemptId,
+    pub attempt_id: ChangeAttemptId,
+}
+
+/// `get-change-receipt` result (`changeReceiptSchema`). Only `Settled` is a
+/// verdict: every other status leaves the change's outcome unknown, never
+/// evidence that it was not installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ChangeReceipt {
+    /// The change's one immutable terminal, as its reply and terminal event
+    /// carry it; never `applying`.
+    Settled {
+        phase: ConfigChangePhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Admitted, and not yet decided.
+    Pending,
+    /// No receipt under this key: never kept, refused before `applying` with no
+    /// verdict, or already acknowledged.
+    NotFound,
+    /// The key names another engine process.
+    InstanceMismatch,
+}
+
+/// `ack-change-receipt` result (`ackChangeReceiptResultSchema`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckChangeReceiptResult {
+    /// This call retired a settled receipt; `false` when it retired none.
+    pub retired: bool,
 }
 
 #[cfg(test)]
@@ -362,6 +423,72 @@ mod tests {
             serde_json::to_value(omitted).unwrap(),
             serde_json::json!({})
         );
+    }
+
+    #[test]
+    fn a_receipt_is_an_opt_in_and_never_a_setting() {
+        let legacy: ChangeConfigParams =
+            serde_json::from_str(r#"{"resolution":"1280x720"}"#).unwrap();
+        assert!(!legacy.receipt);
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"resolution":"1280x720"}"#,
+            "a legacy delta is unchanged on the wire"
+        );
+        let alone: ChangeConfigParams = serde_json::from_str(r#"{"receipt":true}"#).unwrap();
+        assert!(alone.receipt && alone.is_empty());
+    }
+
+    #[test]
+    fn a_receipt_key_is_exact_and_its_result_is_tagged_by_status() {
+        let key = serde_json::json!({
+            "instance_id": "3f2a6c1e-8d4b-4e9a-9c1f-0b7d5e6a2c48",
+            "stream_id": "6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d",
+            "attempt_id": "apply-1"
+        });
+        let parsed: ChangeReceiptKey = serde_json::from_value(key.clone()).unwrap();
+        assert_eq!(parsed.attempt_id.as_str(), "apply-1");
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), key);
+        let mut extra = key.clone();
+        extra["receipt"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ChangeReceiptKey>(extra).is_err());
+        let mut missing = key;
+        missing.as_object_mut().unwrap().remove("stream_id");
+        assert!(serde_json::from_value::<ChangeReceiptKey>(missing).is_err());
+        for (receipt, wire) in [
+            (
+                ChangeReceipt::Settled {
+                    phase: ConfigChangePhase::Applied,
+                    reason: None,
+                },
+                serde_json::json!({"status": "settled", "phase": "applied"}),
+            ),
+            (
+                ChangeReceipt::Settled {
+                    phase: ConfigChangePhase::RollbackFailed,
+                    reason: Some("stopped".into()),
+                },
+                serde_json::json!({"status": "settled", "phase": "rollback_failed", "reason": "stopped"}),
+            ),
+            (
+                ChangeReceipt::Pending,
+                serde_json::json!({"status": "pending"}),
+            ),
+            (
+                ChangeReceipt::NotFound,
+                serde_json::json!({"status": "not_found"}),
+            ),
+            (
+                ChangeReceipt::InstanceMismatch,
+                serde_json::json!({"status": "instance_mismatch"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&receipt).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<ChangeReceipt>(wire).unwrap(),
+                receipt
+            );
+        }
     }
 
     #[test]

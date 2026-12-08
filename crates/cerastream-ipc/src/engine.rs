@@ -12,6 +12,7 @@
 
 use async_trait::async_trait;
 
+use crate::config_change::{AckChangeReceiptResult, ChangeReceipt, ChangeReceiptKey};
 use crate::error::EngineError;
 use crate::messages::{
     ChangeConfigParams, ChangeConfigResult, GetAudioMixResult, GetCapabilitiesResult,
@@ -230,6 +231,33 @@ pub trait EngineControl: Send + Sync + 'static {
         let _ = params;
         Err(EngineError::Internal(
             "change-config is not supported by this engine".to_string(),
+        ))
+    }
+
+    /// Read one kept Apply terminal by its exact key (`change-receipt`), while
+    /// Idle or on a later stream. Read-only: it waits for no change, Stop or
+    /// lifecycle. Gate on the running engine's `change-receipt` token: an older
+    /// engine answers `cerastream.protocol.method_not_found`, one without the
+    /// token `cerastream.internal` (not supported).
+    async fn get_change_receipt(
+        &self,
+        key: ChangeReceiptKey,
+    ) -> Result<ChangeReceipt, EngineError> {
+        let _ = key;
+        Err(EngineError::Internal(
+            "get-change-receipt is not supported by this engine".to_string(),
+        ))
+    }
+
+    /// Retire one settled receipt once its consumer has persisted the outcome.
+    /// Cleanup only: idempotent, and never part of a Stop.
+    async fn ack_change_receipt(
+        &self,
+        key: ChangeReceiptKey,
+    ) -> Result<AckChangeReceiptResult, EngineError> {
+        let _ = key;
+        Err(EngineError::Internal(
+            "ack-change-receipt is not supported by this engine".to_string(),
         ))
     }
 

@@ -1067,6 +1067,10 @@ hyphens or underscores). These are not settings. A stale `stream_id` is
 `cerastream.state.not_streaming`. The reply and every change event echo the
 supplied attempt id; otherwise the engine produces `cc-N`.
 
+With `change-receipt`, `change-config` also accepts `receipt: true`, which keeps
+the change's terminal for an exact-key lookup after the reply is lost; see
+[Change receipts](#change-receipts-0300).
+
 Targeted `stop` can include `discard_change` with the same syntax as a change
 attempt id. It undoes the unaccepted Apply's idle preview geometry for that
 exact stream, even if release already completed. Duplicate or stale delivery
@@ -1315,7 +1319,7 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.state.already_streaming` | -32002 | `start` while already streaming |
 | `cerastream.state.not_owner` | -32007 | no matching Start attempt at its decision point |
 | `cerastream.state.start_cancelled` | -32008 | matching Cancel aborted an admitted Start |
-| `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free |
+| `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free; with `data.reason` `change-receipt-capacity`, no change receipt slot is free |
 | `cerastream.state.stop_retiring` | -32010 | ordinary Stop is waiting for its committed scoped stream to release |
 | `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
 | `cerastream.audio.device_not_found` | -32006 | `switch-audio` unknown `audio_input_id` |
@@ -1740,6 +1744,66 @@ other replies or events is never closed for reading slowly. A lost Stop reply
 is not confirmation either way: after reconnecting, read the outcome from a
 fresh snapshot or status.
 
+#### Change receipts (0.30.0)
+
+Gate on the `get-capabilities.features` token `change-receipt` from the same
+engine instance that answered `hello`. It is additive within
+`cerastream-ipc/1`: a `change-config` without `receipt` gets today's replies
+and events and keeps nothing.
+
+**Keeping a receipt.** Send `change-config` with `receipt: true`, `stream_id`
+and a fresh `attempt_id`. The receipt key is `{instance_id, stream_id,
+attempt_id}`, where `instance_id` is that engine's `hello.instance_id`. The
+engine writes the change's terminal into its receipt in the section that
+decides it: the install of `applied` or `reverted`, a decided
+`rollback_failed`, or a targeted Stop of any cause that cuts into the change
+(`rollback_failed` with reason `stopped`). The receipt carries the same phase
+and reason as the reply and the one terminal event, and is never rewritten. It
+does not depend on the change's connection, its claim, its stream's Stop record,
+later streams or any subscriber.
+
+These refusals come before the change starts and publish no event; the
+ordinary not-streaming and busy refusals keep their order and come first:
+
+| Request | Error |
+| --- | --- |
+| `receipt` without `stream_id` or `attempt_id` | `cerastream.params.invalid`, message prefix `change-receipt-key-required` |
+| A receipt is already kept under the key | `cerastream.params.invalid`, prefix `change-receipt-duplicate`. Nothing ran; read the kept receipt instead. |
+| 32 receipts are kept, pending ones included | `cerastream.state.attempt_capacity` (-32009) with `data.reason` `change-receipt-capacity`. Acknowledge settled receipts, then retry. |
+
+A full table never drops an unacknowledged receipt, and never refuses a change
+that keeps none.
+
+**`get-change-receipt`** takes exactly the key and answers by `status`:
+
+| `status` | Meaning |
+| --- | --- |
+| `settled` | The verdict: `phase` (`applied`, `reverted` or `rollback_failed`) and optional `reason`. Only `applied` installed the candidate. |
+| `pending` | Admitted and not yet decided. |
+| `not_found` | No receipt under this key: never kept, refused before `applying` without a verdict, or already acknowledged. |
+| `instance_mismatch` | The key names another engine process. |
+
+Only `settled` is a verdict. `pending`, `not_found`, `instance_mismatch`, an
+RPC error or a lost reply leave the outcome unknown, never "not installed".
+The lookup takes one short engine lock in any state, Idle or a later stream
+included, and waits for no change, Stop or lifecycle work.
+
+**`ack-change-receipt`** takes the same key and answers `{retired}`, `true` when
+it retired a settled receipt. It is cleanup only and idempotent: a repeat, a
+pending receipt, an unknown key or another instance retires nothing. A Stop
+never waits for it, and a lost acknowledgement costs a slot, not correctness.
+Acknowledge only after the outcome is persisted.
+
+A Stop that cuts into a change before `applying` leaves `rollback_failed` with
+reason `stopped` in its receipt, although that request was answered
+`cerastream.state.not_streaming` and published no event. A change refused before
+`applying` for any other reason keeps no receipt.
+
+Receipts live only in the engine process. After an engine restart the
+replacement answers `instance_mismatch` for an old key, which is unknown, not a
+negative verdict: there is no disk journal and no durability across engine
+restarts.
+
 ### 0.26.0 — current lifecycle snapshot
 
 `status-snapshot` is runtime support for `subscribe-events.snapshot: true`,
@@ -2135,7 +2199,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 |---------|--------|
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
 | `0.29.0` (unreleased) | Optional process identity in `hello`. |
-| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. |
+| `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. `change-receipt`: a `change-config` `receipt` kept under its exact key, read by `get-change-receipt` and retired by `ack-change-receipt`. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

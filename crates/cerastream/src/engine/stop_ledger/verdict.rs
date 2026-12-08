@@ -11,6 +11,7 @@
 use cerastream_ipc::messages::ConfigChangePhase;
 use cerastream_ipc::start_attempt::StartAttemptId;
 
+use super::receipt::Receipts;
 use crate::engine::authority::CutIn;
 use crate::engine::stop_ledger::Found;
 
@@ -76,27 +77,49 @@ struct ChangeVerdict {
     state: State,
 }
 
-/// The ledger's one in-flight Apply verdict.
+/// The ledger's one in-flight Apply verdict, and the receipts kept for changes
+/// that asked for one.
 #[derive(Default)]
-pub(in crate::engine) struct ChangeSlot(Option<ChangeVerdict>);
+pub(in crate::engine) struct ChangeSlot {
+    verdict: Option<ChangeVerdict>,
+    /// Each takes its verdict's terminal in the section that decides it, and
+    /// outlives the verdict, its claim and its stream.
+    pub(in crate::engine) receipts: Receipts,
+}
 
 impl ChangeSlot {
     fn of(&mut self, attempt: &str) -> Option<&mut ChangeVerdict> {
-        self.0.as_mut().filter(|verdict| verdict.attempt == attempt)
+        self.verdict
+            .as_mut()
+            .filter(|verdict| verdict.attempt == attempt)
+    }
+
+    /// The verdict just went final in this section: its receipt takes it.
+    fn keep_final(&mut self) {
+        if let Some(verdict) = &self.verdict {
+            if let (Some(stream), Some(terminal)) = (&verdict.stream, verdict.state.terminal()) {
+                self.receipts.settle(stream, &verdict.attempt, terminal);
+            }
+        }
     }
 
     /// Admission, in the section that claims the change: refused while another
-    /// change's verdict is still held.
+    /// change's verdict is still held. A change that keeps a receipt, checked by
+    /// [`Receipts::admission`] in that section, reserves it with its stream.
     pub(in crate::engine) fn admit(
         &mut self,
         attempt: &str,
         stream: Option<StartAttemptId>,
         path: CutIn,
+        receipt: bool,
     ) -> bool {
-        if self.0.is_some() {
+        if self.verdict.is_some() {
             return false;
         }
-        self.0 = Some(ChangeVerdict {
+        if let Some(stream) = stream.as_ref().filter(|_| receipt) {
+            self.receipts.reserve(stream, attempt);
+        }
+        self.verdict = Some(ChangeVerdict {
             attempt: attempt.to_owned(),
             stream,
             path,
@@ -108,14 +131,14 @@ impl ChangeSlot {
 
     /// Admitted and not yet decided: the change may still act.
     pub(in crate::engine) fn is_open(&self, attempt: &str) -> bool {
-        self.0.as_ref().is_some_and(|verdict| {
+        self.verdict.as_ref().is_some_and(|verdict| {
             verdict.attempt == attempt && matches!(verdict.state, State::Admitted)
         })
     }
 
     /// The final outcome, once decided.
     pub(in crate::engine) fn settled(&self, attempt: &str) -> Option<Terminal> {
-        self.0
+        self.verdict
             .as_ref()
             .filter(|verdict| verdict.attempt == attempt)
             .and_then(|verdict| verdict.state.terminal().cloned())
@@ -142,13 +165,14 @@ impl ChangeSlot {
         let Found::Held { record, .. } = found else {
             return false;
         };
-        match self.0.as_mut() {
+        match self.verdict.as_mut() {
             Some(verdict)
                 if matches!(verdict.state, State::Admitted)
                     && verdict.stream.as_ref() == Some(&record.id)
                     && record.cuts_in(verdict.path) =>
             {
                 verdict.state = State::Decided(Terminal::stopped());
+                self.keep_final();
                 true
             }
             _ => false,
@@ -170,6 +194,7 @@ impl ChangeSlot {
         match verdict.state {
             State::Admitted => {
                 verdict.state = State::Installed(terminal);
+                self.keep_final();
                 Ok(())
             }
             State::Decided(ref decided)
@@ -188,6 +213,7 @@ impl ChangeSlot {
             return decided.clone();
         }
         verdict.state = State::Decided(terminal.clone());
+        self.keep_final();
         terminal
     }
 
@@ -195,7 +221,7 @@ impl ChangeSlot {
     /// publishes it, then calls [`Self::mark_announced`]: a publish that
     /// unwinds leaves it owed, and nothing is ever sent twice.
     pub(in crate::engine) fn owed(&self) -> Option<(String, Terminal)> {
-        let verdict = self.0.as_ref().filter(|verdict| verdict.applying)?;
+        let verdict = self.verdict.as_ref().filter(|verdict| verdict.applying)?;
         match &verdict.state {
             State::Decided(terminal) | State::Installed(terminal) => {
                 Some((verdict.attempt.clone(), terminal.clone()))
@@ -206,7 +232,7 @@ impl ChangeSlot {
 
     pub(in crate::engine) fn mark_announced(&mut self) {
         let owed = self.owed().map(|(_, terminal)| terminal);
-        if let (Some(terminal), Some(verdict)) = (owed, self.0.as_mut()) {
+        if let (Some(terminal), Some(verdict)) = (owed, self.verdict.as_mut()) {
             verdict.state = State::Announced(terminal);
         }
     }
@@ -214,17 +240,23 @@ impl ChangeSlot {
     /// The last holder of the change's claim is gone: the verdict goes, and the
     /// terminal it still owes is returned for the caller to publish in this
     /// hold. An undecided change that published `applying` owes
-    /// `internal_error`.
+    /// `internal_error`, and its receipt keeps it; one that did not keeps none.
     pub(in crate::engine) fn release(&mut self, attempt: &str) -> Option<Terminal> {
-        let verdict = self.0.take_if(|verdict| verdict.attempt == attempt)?;
-        if !verdict.applying {
-            return None;
-        }
-        match verdict.state {
+        let verdict = self.verdict.take_if(|verdict| verdict.attempt == attempt)?;
+        let undecided = matches!(verdict.state, State::Admitted);
+        let owed = match verdict.state {
+            _ if !verdict.applying => None,
             State::Admitted => Some(Terminal::internal_error()),
             State::Decided(terminal) | State::Installed(terminal) => Some(terminal),
             State::Announced(_) => None,
+        };
+        if let Some(stream) = verdict.stream.as_ref().filter(|_| undecided) {
+            match &owed {
+                Some(terminal) => self.receipts.settle(stream, attempt, terminal),
+                None => self.receipts.forget_undecided(stream, attempt),
+            }
         }
+        owed
     }
 }
 

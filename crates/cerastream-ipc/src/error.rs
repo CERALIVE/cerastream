@@ -287,6 +287,9 @@ pub enum EngineError {
     StartCancelled,
     #[error("no Start attempt reservations available")]
     AttemptCapacity,
+    /// A receipt-keeping `change-config` found the receipt table full.
+    #[error("no change receipt reservations available")]
+    ChangeReceiptCapacity,
     #[error("Stop is waiting for the committed stream to release")]
     StopRetiring(StartAttemptId),
     /// A request parameter has no realizable graph mapping (unsupported
@@ -332,7 +335,9 @@ impl EngineError {
             Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
             Self::NotOwner => RpcErrorCode::StateNotOwner,
             Self::StartCancelled => RpcErrorCode::StateStartCancelled,
-            Self::AttemptCapacity => RpcErrorCode::StateAttemptCapacity,
+            Self::AttemptCapacity | Self::ChangeReceiptCapacity => {
+                RpcErrorCode::StateAttemptCapacity
+            }
             Self::StopRetiring(_) => RpcErrorCode::StateStopRetiring,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
             Self::CaptureUnavailable { .. } => RpcErrorCode::ParamsInvalid,
@@ -355,6 +360,9 @@ impl EngineError {
                 Some(json!({ "reason": "audio-backend-reload-superseded" }))
             }
             Self::StopRetiring(attempt_id) => Some(json!({ "attempt_id": attempt_id })),
+            Self::ChangeReceiptCapacity => Some(json!({
+                "reason": crate::config_change::CHANGE_RECEIPT_CAPACITY
+            })),
             Self::NotStreaming
             | Self::AlreadyStreaming
             | Self::NotOwner

@@ -23,10 +23,16 @@ import {
 } from './errors.js';
 import { type EventParams, eventParamsSchema, type StatusEvent } from './events.js';
 import {
+	type AckChangeReceiptResult,
+	ackChangeReceiptResultSchema,
 	type ChangeConfigParams,
 	type ChangeConfigResult,
+	type ChangeReceipt,
+	type ChangeReceiptKey,
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
+	changeReceiptKeySchema,
+	changeReceiptSchema,
 	type EventTopic,
 	eventTopicSchema,
 	type GetAudioMixResult,
@@ -283,6 +289,19 @@ export interface CerastreamClient {
 	 * streaming, a concurrent change, or an empty/invalid delta).
 	 */
 	changeConfig(params: ChangeConfigParams): Promise<ChangeConfigResult>;
+
+	/**
+	 * Read one kept Apply terminal by its exact key, while Idle or on a later
+	 * stream. Require the running engine's `change-receipt` token. Only `settled`
+	 * is a verdict; every other status leaves the outcome unknown.
+	 */
+	getChangeReceipt?(key: ChangeReceiptKey): Promise<ChangeReceipt>;
+
+	/**
+	 * Retire a settled receipt once its outcome is persisted. Cleanup only:
+	 * idempotent, `retired: false` when there was none to retire.
+	 */
+	ackChangeReceipt?(key: ChangeReceiptKey): Promise<AckChangeReceiptResult>;
 
 	/**
 	 * Subscribe to the live event stream; `handler` fires for each pushed event.
@@ -599,6 +618,16 @@ class ClientImpl implements CerastreamClient {
 	async changeConfig(params: ChangeConfigParams): Promise<ChangeConfigResult> {
 		return changeConfigResultSchema.parse(
 			await this.rawRequest('change-config', changeConfigParamsSchema.parse(params)),
+		);
+	}
+	async getChangeReceipt(key: ChangeReceiptKey): Promise<ChangeReceipt> {
+		return changeReceiptSchema.parse(
+			await this.rawRequest('get-change-receipt', changeReceiptKeySchema.parse(key)),
+		);
+	}
+	async ackChangeReceipt(key: ChangeReceiptKey): Promise<AckChangeReceiptResult> {
+		return ackChangeReceiptResultSchema.parse(
+			await this.rawRequest('ack-change-receipt', changeReceiptKeySchema.parse(key)),
 		);
 	}
 	previewSession(params: PreviewSessionParams): Promise<PreviewSessionResult> {

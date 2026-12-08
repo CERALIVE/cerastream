@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type {
+	AckChangeReceiptResult,
 	BalancerAlgorithm,
 	BitrateConfig,
 	BitrateEvent,
@@ -12,6 +13,8 @@ import type {
 	CerastreamEvent,
 	ChangeConfigParams,
 	ChangeConfigResult,
+	ChangeReceipt,
+	ChangeReceiptKey,
 	ConfigChangeEvent,
 	ConfigChangePhase,
 	ConnectOptions,
@@ -81,6 +84,7 @@ import * as pkg from '../src/index.js';
 // Referencing every public TYPE export keeps `bun run typecheck` as the guard: a
 // removed/renamed type fails to resolve here before any consumer notices.
 type PublicTypeSurface = [
+	AckChangeReceiptResult,
 	BalancerAlgorithm,
 	BitrateConfig,
 	BitrateEvent,
@@ -93,6 +97,8 @@ type PublicTypeSurface = [
 	CerastreamEvent,
 	ChangeConfigParams,
 	ChangeConfigResult,
+	ChangeReceipt,
+	ChangeReceiptKey,
 	ConfigChangeEvent,
 	ConfigChangePhase,
 	ConnectOptions,
@@ -172,6 +178,7 @@ const VALUE_EXPORTS = [
 	'DEFAULT_MAX_BITRATE',
 	'DEFAULT_SRT_LATENCY',
 	'DEFAULT_BALANCER',
+	'CHANGE_RECEIPT_FEATURE',
 	// errors.ts
 	'NotImplementedError',
 	'CerastreamRpcError',
@@ -234,6 +241,12 @@ const VALUE_EXPORTS = [
 	'getCapabilitiesResultSchema',
 	'changeConfigParamsSchema',
 	'changeConfigResultSchema',
+	'changeReceiptKeySchema',
+	'changeReceiptSchema',
+	'ackChangeReceiptResultSchema',
+	'CHANGE_RECEIPT_KEY_REQUIRED',
+	'CHANGE_RECEIPT_DUPLICATE',
+	'CHANGE_RECEIPT_CAPACITY',
 	'REASON_TEARDOWN_TIMEOUT',
 	'V1_METHODS',
 	'requestSchemas',

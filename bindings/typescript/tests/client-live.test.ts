@@ -13,6 +13,7 @@ import { z } from 'zod';
 // If no engine binary is present (Bun-only CI), the suite self-skips.
 
 import { type CerastreamClient, connect } from '../src/client.js';
+import { CHANGE_RECEIPT_FEATURE } from '../src/constants.js';
 import { CerastreamRpcError } from '../src/errors.js';
 import type { EventParams, StatusEvent } from '../src/events.js';
 
@@ -133,6 +134,22 @@ run('client drives the live engine', () => {
 
 	test('an empty delta is refused before it reaches the socket', async () => {
 		await expect(client.changeConfig({})).rejects.toThrow();
+	});
+
+	test('an engine without change-receipt refuses a lookup rather than answer one', async () => {
+		const capabilities = await client.getCapabilities();
+		expect(capabilities.features ?? []).not.toContain(CHANGE_RECEIPT_FEATURE);
+		if (!client.getChangeReceipt) throw new Error('concrete client must expose getChangeReceipt');
+		const refused = await client
+			.getChangeReceipt({
+				instance_id: z.uuidv4().parse(client.hello.instance_id),
+				stream_id: '6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d',
+				attempt_id: 'apply-1',
+			})
+			.catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(CerastreamRpcError);
+		if (!(refused instanceof CerastreamRpcError)) throw refused;
+		expect(refused.dataCode).toBe('cerastream.internal');
 	});
 
 	test('subscribe + start → bitrate → switch → stop round-trips', async () => {

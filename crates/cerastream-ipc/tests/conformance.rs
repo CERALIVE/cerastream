@@ -862,28 +862,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
         },
     );
 
-    // ---- 10. change-config (additive) ----
-    e.method_params(
-        "change-config",
-        &ChangeConfigParams {
-            resolution: Some("1280x720".into()),
-            framerate: Some(30.0),
-            input_id: Some(None),
-            input_mode: Some(None),
-            composition: Some(None),
-            failover_rate_policy: Some(FailoverRatePolicy::Adapt),
-            ..Default::default()
-        },
-    );
-    e.method_result(
-        "change-config",
-        &ChangeConfigResult {
-            attempt_id: "cc-1".into(),
-            phase: ConfigChangePhase::Applied,
-            state: StreamState::Streaming,
-            reason: None,
-        },
-    );
+    emit_change_config(&mut e);
 
     emit_attempt_methods(&mut e);
     emit_audio_mix_method(&mut e);
@@ -894,7 +873,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 90, "fixture corpus count drifted");
+    assert_eq!(count, 100, "fixture corpus count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {
@@ -1213,6 +1192,96 @@ fn emit_attempt_methods(e: &mut Emitter) {
             RpcErrorCode::StateNotOwner,
             "no matching Start attempt",
             None,
+        ),
+    );
+}
+
+fn emit_change_config(e: &mut Emitter) {
+    use cerastream_ipc::config_change::{AckChangeReceiptResult, ChangeReceipt, ChangeReceiptKey};
+
+    e.method_params(
+        "change-config",
+        &ChangeConfigParams {
+            resolution: Some("1280x720".into()),
+            framerate: Some(30.0),
+            input_id: Some(None),
+            input_mode: Some(None),
+            composition: Some(None),
+            failover_rate_policy: Some(FailoverRatePolicy::Adapt),
+            ..Default::default()
+        },
+    );
+    e.method_result(
+        "change-config",
+        &ChangeConfigResult {
+            attempt_id: "cc-1".into(),
+            phase: ConfigChangePhase::Applied,
+            state: StreamState::Streaming,
+            reason: None,
+        },
+    );
+
+    let stream: cerastream_ipc::start_attempt::StartAttemptId =
+        "6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d"
+            .to_string()
+            .try_into()
+            .unwrap();
+    let key = ChangeReceiptKey {
+        instance_id: uuid::Uuid::parse_str("3f2a6c1e-8d4b-4e9a-9c1f-0b7d5e6a2c48").unwrap(),
+        stream_id: stream.clone(),
+        attempt_id: "apply-1".to_string().try_into().unwrap(),
+    };
+    e.emit(
+        "change-config.receipt-params",
+        json!({"group": "method-params", "method": "change-config"}),
+        &ChangeConfigParams {
+            stream_id: Some(stream),
+            attempt_id: Some(key.attempt_id.clone()),
+            receipt: true,
+            resolution: Some("1280x720".into()),
+            ..Default::default()
+        },
+    );
+    e.method_params("get-change-receipt", &key);
+    e.method_result(
+        "get-change-receipt",
+        &ChangeReceipt::Settled {
+            phase: ConfigChangePhase::Applied,
+            reason: None,
+        },
+    );
+    for (name, receipt) in [
+        (
+            "stopped",
+            ChangeReceipt::Settled {
+                phase: ConfigChangePhase::RollbackFailed,
+                reason: Some("stopped".into()),
+            },
+        ),
+        ("pending", ChangeReceipt::Pending),
+        ("not-found", ChangeReceipt::NotFound),
+        ("instance-mismatch", ChangeReceipt::InstanceMismatch),
+    ] {
+        e.emit(
+            &format!("get-change-receipt.{name}-result"),
+            json!({"group": "method-result", "method": "get-change-receipt"}),
+            &receipt,
+        );
+    }
+    e.method_params("ack-change-receipt", &key);
+    e.method_result(
+        "ack-change-receipt",
+        &AckChangeReceiptResult { retired: true },
+    );
+    let full = EngineError::ChangeReceiptCapacity;
+    e.envelope(
+        "envelope.error-change-receipt-capacity",
+        "error",
+        &ErrorResponse::application(
+            Some(RequestId::Number(6)),
+            full.rpc_code(),
+            full.to_string(),
+            full.rpc_data(),
         ),
     );
 }

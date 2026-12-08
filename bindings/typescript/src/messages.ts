@@ -464,6 +464,7 @@ export const changeConfigParamsSchema = z
 	.object({
 		stream_id: startAttemptIdSchema.optional(),
 		attempt_id: changeAttemptIdSchema.optional(),
+		receipt: z.boolean().optional(), // change-receipt: keep the terminal; needs stream_id + attempt_id
 		pipeline: z.string().optional(),
 		resolution: z.string().optional(), // "WxH" pixels, e.g. "3840x2160"
 		framerate: z.number().optional(),
@@ -480,7 +481,8 @@ export const changeConfigParamsSchema = z
 		failover_rate_policy: failoverRatePolicyInputSchema.optional(),
 	})
 	.refine(
-		({ stream_id, attempt_id, ...delta }) => Object.values(delta).some((v) => v !== undefined),
+		({ stream_id, attempt_id, receipt, ...delta }) =>
+			Object.values(delta).some((v) => v !== undefined),
 		{ message: 'change-config delta must carry at least one field' },
 	);
 export type ChangeConfigParams = z.infer<typeof changeConfigParamsSchema>;
@@ -505,6 +507,39 @@ export type ChangeConfigResult = z.infer<typeof changeConfigResultSchema>;
  * `REASON_TEARDOWN_TIMEOUT`; consumers render it distinctly.
  */
 export const REASON_TEARDOWN_TIMEOUT = 'teardown_timeout' as const;
+
+// ---- change receipts (change-receipt, additive) ----
+// A change-config with `receipt: true`, `stream_id` and `attempt_id` keeps its
+// one terminal under that exact key in the engine process until acknowledged.
+
+/** `error.data.reason` beside `cerastream.state.attempt_capacity`: the receipt table is full. */
+export const CHANGE_RECEIPT_CAPACITY = 'change-receipt-capacity' as const;
+/** `cerastream.params.invalid` message prefix: `receipt` without `stream_id` and `attempt_id`. */
+export const CHANGE_RECEIPT_KEY_REQUIRED = 'change-receipt-key-required' as const;
+/** `cerastream.params.invalid` message prefix: the key already has a receipt; nothing ran. */
+export const CHANGE_RECEIPT_DUPLICATE = 'change-receipt-duplicate' as const;
+
+export const changeReceiptKeySchema = z.strictObject({
+	instance_id: z.uuidv4(), // hello.instance_id of the engine that admitted the change
+	stream_id: startAttemptIdSchema,
+	attempt_id: changeAttemptIdSchema,
+});
+export type ChangeReceiptKey = z.infer<typeof changeReceiptKeySchema>;
+
+// Only `settled` is a verdict. `pending`, `not_found` and `instance_mismatch`
+// leave the outcome unknown: none of them means the change was not installed.
+export const changeReceiptSchema = z.discriminatedUnion('status', [
+	z.object({
+		status: z.literal('settled'),
+		phase: configChangePhaseSchema.exclude(['applying']),
+		reason: z.string().optional(),
+	}),
+	z.object({ status: z.enum(['pending', 'not_found', 'instance_mismatch']) }),
+]);
+export type ChangeReceipt = z.infer<typeof changeReceiptSchema>;
+
+export const ackChangeReceiptResultSchema = z.object({ retired: z.boolean() });
+export type AckChangeReceiptResult = z.infer<typeof ackChangeReceiptResultSchema>;
 
 // ---- method registry (count-assertion source of truth) ----
 

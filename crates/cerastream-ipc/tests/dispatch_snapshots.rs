@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use cerastream_ipc::config_change::{AckChangeReceiptResult, ChangeReceipt, ChangeReceiptKey};
 use cerastream_ipc::dispatch::{handle_method, Dispatch, HandshakeConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
@@ -253,6 +254,18 @@ impl EngineControl for ScriptedEngine {
             pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
         })
     }
+    async fn get_change_receipt(&self, _k: ChangeReceiptKey) -> Result<ChangeReceipt, EngineError> {
+        Ok(ChangeReceipt::Settled {
+            phase: ConfigChangePhase::Applied,
+            reason: None,
+        })
+    }
+    async fn ack_change_receipt(
+        &self,
+        _k: ChangeReceiptKey,
+    ) -> Result<AckChangeReceiptResult, EngineError> {
+        Ok(AckChangeReceiptResult { retired: true })
+    }
 }
 
 // --- snapshot harness -------------------------------------------------------
@@ -415,6 +428,17 @@ fn start_params() -> Value {
         "pipeline": "h264_camlink_1080p",
         "srt": { "host": "relay.example.com", "port": 8890, "latency_ms": 2000 },
         "bitrate": { "min_bitrate": 500, "max_bitrate": 6000 }
+    })
+}
+
+const RECEIPT_INSTANCE: &str = "3f2a6c1e-8d4b-4e9a-9c1f-0b7d5e6a2c48";
+const RECEIPT_STREAM: &str = "6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d";
+
+fn receipt_key() -> Value {
+    json!({
+        "instance_id": RECEIPT_INSTANCE,
+        "stream_id": RECEIPT_STREAM,
+        "attempt_id": "apply-1"
     })
 }
 
@@ -622,6 +646,40 @@ fn cases() -> Vec<Case> {
             json!({ "input_id": "video1" }),
         )
         .with_engine(|e| e.change_config_err = Some(EngineError::NotStreaming)),
+        // A full receipt table refuses before the change starts: the capacity code
+        // with its additive reason, never an evicted receipt.
+        Case::ok(
+            "change-config.error.receipt_capacity",
+            "change-config",
+            json!({
+                "stream_id": RECEIPT_STREAM,
+                "attempt_id": "apply-2",
+                "resolution": "1280x720",
+                "receipt": true
+            }),
+        )
+        .with_engine(|e| e.change_config_err = Some(EngineError::ChangeReceiptCapacity)),
+        // ---- change receipts (change-receipt) ----
+        Case::ok(
+            "get-change-receipt.success",
+            "get-change-receipt",
+            receipt_key(),
+        ),
+        Case::ok(
+            "get-change-receipt.error.params_unknown_field",
+            "get-change-receipt",
+            json!({
+                "instance_id": RECEIPT_INSTANCE,
+                "stream_id": RECEIPT_STREAM,
+                "attempt_id": "apply-1",
+                "phase": "applied"
+            }),
+        ),
+        Case::ok(
+            "ack-change-receipt.success",
+            "ack-change-receipt",
+            receipt_key(),
+        ),
         // ---- list-devices ----
         Case::ok(
             "list-devices.success",
@@ -720,6 +778,8 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
         "hdmirx.setEdidProfile",
         "set-meter-targets",
         "get-audio-mix",
+        "get-change-receipt",
+        "ack-change-receipt",
     ] {
         assert!(
             names
@@ -770,7 +830,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
     // The corpus size is asserted so a dropped snapshot is caught, not silently lost.
     assert_eq!(
         cases.len(),
-        45,
+        49,
         "dispatch characterization corpus size drifted"
     );
 }

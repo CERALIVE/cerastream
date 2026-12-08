@@ -197,6 +197,7 @@ impl Engine {
             let suspension = inner.intent.suspension;
             let live_composition =
                 suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
+            let receipt = inner.stop_ledger.change.receipts.admission(&delta)?;
             inner.change_counter += 1;
             let attempt = delta
                 .attempt_id
@@ -212,7 +213,7 @@ impl Engine {
             if !inner
                 .stop_ledger
                 .change
-                .admit(&attempt, stream.clone(), path)
+                .admit(&attempt, stream.clone(), path, receipt)
             {
                 return Err(EngineError::AlreadyStreaming);
             }
@@ -822,7 +823,7 @@ impl Engine {
         let mut inner = self.inner.lock();
         let stream = inner.current_stream().map(|(stream, _)| stream);
         assert!(
-            inner.stop_ledger.change.admit(attempt, stream, path),
+            inner.stop_ledger.change.admit(attempt, stream, path, false),
             "another change holds the verdict"
         );
         if inner.stop_cuts_in(path) {
@@ -843,7 +844,7 @@ impl Engine {
     ) -> Arc<ChangeClaim> {
         let mut inner = self.inner.lock();
         let stream = inner.current_stream().map(|(stream, _)| stream);
-        assert!(inner.stop_ledger.change.admit(attempt, stream, path));
+        assert!(inner.stop_ledger.change.admit(attempt, stream, path, false));
         assert!(inner.stop_ledger.change.mark_applying(attempt));
         inner.claim_in_flight();
         Arc::new(ChangeClaim {

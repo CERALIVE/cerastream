@@ -1,0 +1,25 @@
+{
+  "error": {
+    "error": {
+      "code": -32009,
+      "data": {
+        "code": "cerastream.state.attempt_capacity",
+        "reason": "change-receipt-capacity"
+      },
+      "message": "no change receipt reservations available"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "change-config",
+    "params": {
+      "attempt_id": "apply-2",
+      "receipt": true,
+      "resolution": "1280x720",
+      "stream_id": "6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d"
+    }
+  }
+}
