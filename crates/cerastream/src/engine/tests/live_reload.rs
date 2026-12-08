@@ -741,10 +741,12 @@ async fn recheck_three_passes(
     stream: &Value,
     first: AudioBackend,
     gates: &[NativeGate],
+    mut observe_pass: impl FnMut(usize),
 ) {
     let mut peer = Peer::connect(server).await;
-    for (gate, written) in gates.iter().zip([other(first), first, first]) {
+    for (index, (gate, written)) in gates.iter().zip([other(first), first, first]).enumerate() {
         wait_native(gate);
+        observe_pass(index);
         assert!(
             engine.inner.try_lock().is_some(),
             "the native restore runs without `inner`"
@@ -783,7 +785,7 @@ async fn g14_a_legacy_stop_rechecks_the_backend_until_it_is_stable() {
     operator
         .send("stop", json!({"attempt_id": id, "cause": "operator"}))
         .await;
-    recheck_three_passes(&engine, &server, &id, initial, &gates).await;
+    recheck_three_passes(&engine, &server, &id, initial, &gates, |_| {}).await;
     let stop = operator.next().await;
     assert_eq!(stop["result"]["outcome"], "released", "{stop}");
     assert_eq!(engine.restore_passes.load(Ordering::SeqCst), 3);
@@ -1212,7 +1214,30 @@ async fn g14_a_failed_operator_launch_rechecks_the_backend_until_it_is_stable() 
     let starting = until(&mut observer, |frame| frame["state"] == "starting").await;
     let id = starting["stream_id"].clone();
     assert!(id.is_string(), "{starting}");
-    recheck_three_passes(&engine, &server, &id, initial, &gates).await;
+    let bound = 2 * crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+    let mut first_at = 0;
+    let mut watchdog = None;
+    recheck_three_passes(&engine, &server, &id, initial, &gates, |pass| match pass {
+        0 => {
+            first_at = engine.now_ms();
+            // Ensure completion lands on a later millisecond than the first hold.
+            while engine.now_ms() == first_at {
+                std::hint::spin_loop();
+            }
+            watchdog = Some((
+                engine.watchdog_healthy_at(first_at + bound + 1),
+                false,
+                false,
+            ));
+        }
+        1 => {
+            let checks = watchdog.as_mut().expect("observed the first restore");
+            checks.1 = engine.watchdog_healthy_at(first_at + bound + 1);
+            checks.2 = engine.watchdog_healthy_at(engine.now_ms() + bound + 1);
+        }
+        _ => {}
+    })
+    .await;
     let start = operator.next().await;
     assert!(start.get("error").is_some(), "{start}");
     assert_eq!(engine.restore_passes.load(Ordering::SeqCst), 3);
@@ -1221,4 +1246,9 @@ async fn g14_a_failed_operator_launch_rechecks_the_backend_until_it_is_stable() 
     let idle = authority_view(&server).await;
     assert_view(&idle, "idle", None, true);
     assert_end(&idle, &id, "released", "engine");
+    assert_eq!(
+        watchdog.expect("observed the restore passes"),
+        (false, true, false),
+        "(first pass stalled, completed pass renews, second pass stalled)"
+    );
 }

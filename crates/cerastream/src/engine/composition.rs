@@ -348,7 +348,8 @@ pub(in crate::engine) fn relink_refused(sink: &gst::Pad) -> bool {
 #[cfg(test)]
 pub(crate) static READY_TRIAL_SPEC: Mutex<Vec<(usize, ElementSpec)>> = Mutex::new(Vec::new());
 
-/// Test seam: hold this engine's next build just before its READY trial, once.
+/// Test seam: hold this engine's next READY trial, a build's or an Apply's, just
+/// before it runs, once.
 #[cfg(test)]
 pub(crate) static READY_TRIAL_HELD: Mutex<
     Vec<(usize, super::internal_transition::RecoveryClearBarrier)>,

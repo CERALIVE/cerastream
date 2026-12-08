@@ -47,9 +47,13 @@ deadlines.
 
 Stalled production, stalled egress without retry progress, permanent rejection,
 and exhausted retries suppress notifications. Idle is eligible only after any
-outstanding retirement is reaped. The live loop's `frames-not-advancing` log
-label also covers egress and retirement failures; it is not proof of an encoder
-stall. Withheld attempts follow the configured cadence; the first transition
+outstanding retirement is reaped. A lifecycle-lock holder without progress (taking
+the lock, entering transport connect, resolving the SRT host, returning from a
+failed SRT dial, or returning from an inline audio-backend restore pass) suppresses
+them in any state after twice the published change bound (130 s). The same limit
+applies to a change's READY trial before that lock. The live loop's `frames-not-advancing` log label
+also covers egress, retirement and stuck-change failures; it is not proof of an
+encoder stall. Withheld attempts follow the configured cadence; the first transition
 back to eligible notifies immediately.
 
 ## Connect-error codes → which window is in play

@@ -144,8 +144,10 @@ impl PreparedSecondary {
         let old_peer = old_pad.as_ref().and_then(gstreamer::Pad::peer);
         let reused = old_pad.is_some();
         // An unlinked push would stop the old camera's streaming task before
-        // rollback had a chance to restore the peer.
-        let old_stream = old_peer.as_ref().map(PadExtManual::stream_lock);
+        // rollback had a chance to restore the peer. That task owns its pad's
+        // stream lock while it runs, so its next push is held at the pad
+        // instead: nothing here waits on the camera under `inner`.
+        let old_stream = old_peer.as_ref().map(HeldPush::at);
         let mut relinked = Restoration::NeverChanged;
         let attached = if let Some(pad) = &old_pad {
             leg.attach_with(&job.pipeline, |tail| {
@@ -196,13 +198,63 @@ impl PreparedSecondary {
                 restoration,
             });
         }
-        drop(old_stream);
         session.remove_capture_leg(&job.route_id, !reused, Some(kept));
+        if let Some(held) = old_stream {
+            held.until_closed();
+        }
         let _ = switch.source_lost(&job.route_id);
         session.switch_engine = switch;
         let mut notices = Vec::new();
         record_attached(&mut notices, session, &job, leg);
         Ok(notices)
+    }
+}
+
+/// The old camera's next push, held at its pad until this is dropped.
+struct HeldPush(gstreamer::Pad, Option<gstreamer::PadProbeId>);
+
+impl HeldPush {
+    fn at(pad: &gstreamer::Pad) -> Self {
+        let probe = pad.add_probe(gstreamer::PadProbeType::BLOCK_DOWNSTREAM, |_pad, _info| {
+            #[cfg(test)]
+            if matches!(_info.data, Some(gstreamer::PadProbeData::Buffer(_))) {
+                reached_held(_pad);
+            }
+            gstreamer::PadProbeReturn::Ok
+        });
+        Self(pad.clone(), probe)
+    }
+
+    /// Never let it into the unlinked pad: the old camera's close flushes it.
+    fn until_closed(mut self) {
+        self.1 = None;
+    }
+}
+
+impl Drop for HeldPush {
+    fn drop(&mut self) {
+        if let Some(probe) = self.1.take() {
+            self.0.remove_probe(probe);
+        }
+    }
+}
+
+/// Test seam: signal once a buffer reaches this held pad, just before it parks.
+#[cfg(test)]
+pub(in crate::engine) static PUSH_HELD: parking_lot::Mutex<
+    Vec<(gstreamer::Pad, tokio::sync::oneshot::Sender<()>)>,
+> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn reached_held(pad: &gstreamer::Pad) {
+    let reached = {
+        let mut held = PUSH_HELD.lock();
+        held.iter()
+            .position(|(at, _)| at == pad)
+            .map(|index| held.remove(index).1)
+    };
+    if let Some(reached) = reached {
+        let _ = reached.send(());
     }
 }
 

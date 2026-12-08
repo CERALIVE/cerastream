@@ -297,7 +297,18 @@ async fn finish_terminal(engine: &Engine, deadline: Option<Instant>) {
 
 /// The spawned execution task. See the module doc for the full outcome table.
 async fn run_internal_transition(engine: Arc<Engine>) {
-    let (request, cancel, mut claim) = {
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Built before the claim and inert until its transition is installed, so an
+    // unwind anywhere after the claim drops `inner` first and then releases it.
+    let mut claim = InternalClaim {
+        cancel: Arc::clone(&cancel),
+        inner: Arc::clone(&engine.inner),
+        bus: Arc::clone(&engine.bus),
+        lifecycle: None,
+        #[cfg(test)]
+        clear_barrier: None,
+    };
+    let request = {
         let mut inner = engine.inner.lock();
         inner.transition_scheduled = false;
         if inner.change_in_flight || inner.retiring.is_some() || inner.operator_stop_matched() {
@@ -306,7 +317,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let Some(request) = inner.intent.take_pending() else {
             return;
         };
-        let cancel = Arc::new(AtomicBool::new(false));
         // Do not attribute a queued request from an earlier graph to a successor.
         let stream_id = if inner.counter == request.generation
             && inner.state == StreamState::Streaming
@@ -322,19 +332,14 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         });
         inner.claim_in_flight();
         engine.publish_authority(&inner);
-        (
-            request,
-            Arc::clone(&cancel),
-            InternalClaim {
-                cancel,
-                inner: Arc::clone(&engine.inner),
-                bus: Arc::clone(&engine.bus),
-                lifecycle: None,
-                #[cfg(test)]
-                clear_barrier: engine.recovery_clear_barrier.lock().take(),
-            },
-        )
+        #[cfg(test)]
+        super::config_change::change_panic(&engine, "internal-claimed");
+        request
     };
+    #[cfg(test)]
+    {
+        claim.clear_barrier = engine.recovery_clear_barrier.lock().take();
+    }
     claim.lifecycle = Some(engine.lifecycle.lock().await);
     if cancel.load(Ordering::SeqCst) || engine.lifecycle_jobs.check_open().is_err() {
         return;

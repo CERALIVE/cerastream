@@ -76,6 +76,38 @@ async fn terminal_idle_keeps_the_retained_owner_active_until_recovery_unlocks() 
     until_reaping(&engine, &mut observer, |frame| frame["vacant"] == true).await;
 }
 
+/// A recovery that unwinds right after its claim, inside the section that
+/// claimed it, leaves no claim behind: its guard already existed, so the claim
+/// clears and the next recovery is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_unwound_right_after_its_claim_leaves_no_claim_behind() {
+    let (engine, _, server) = setup();
+    let mut operator = Peer::connect(&server).await;
+    let id = start_scoped(&mut operator).await;
+    let (mut observer, _) = observe(&server).await;
+    crate::engine::config_change::CHANGE_PANIC
+        .lock()
+        .push((Arc::as_ptr(&engine) as usize, "internal-claimed"));
+
+    request_transition(&engine, TransitionKind::Suspend);
+    let active = until(&mut observer, |frame| frame[RECOVERY] == true).await;
+    // Shorter than a peer read's own budget, so a held claim fails here.
+    let cleared = timeout(
+        Duration::from_secs(4),
+        until(&mut observer, |frame| frame[RECOVERY] == false),
+    )
+    .await
+    .expect("a recovery that unwound after its claim left it held");
+    assert_eq!(cleared["stream_id"], id, "{cleared}");
+    assert!(
+        cleared["seq"].as_u64() > active["seq"].as_u64(),
+        "{cleared}"
+    );
+    request_transition(&engine, TransitionKind::Suspend);
+    until(&mut observer, |frame| frame[RECOVERY] == true).await;
+    operator.call("stop", Value::Null).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unwinding_recovery_unlocks_before_clearing_its_live_identity() {
     let (engine, _, server) = setup();

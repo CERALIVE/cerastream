@@ -20,6 +20,7 @@ mod rist_ffi;
 mod srt;
 mod srt_transport;
 
+pub mod progress;
 pub mod reconnect;
 pub mod rist;
 pub mod rtmp;

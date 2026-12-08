@@ -90,6 +90,8 @@ pub(super) static REJOIN_SPEC: parking_lot::Mutex<
 mod rejoin;
 mod secondary;
 use rejoin::RebindJob;
+#[cfg(test)]
+pub(super) use secondary::PUSH_HELD;
 const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) enum ProbedCaptureLeg {
@@ -302,12 +304,16 @@ impl Session {
                 target.release_pad(&leg.sink_pad);
             }
         }
-        for element in &leg.elements {
+        // Tail first, as a bin orders it: a push parked in a full tail queue returns
+        // once that queue flushes; unlinking waits for all, so no push hits an unlinked pad.
+        for element in leg.elements.iter().rev() {
             if let Some(kept) = kept {
                 kept.close(element);
             } else {
                 let _ = element.set_state(gst::State::Null);
             }
+        }
+        for element in &leg.elements {
             let _ = self.pipeline.remove(element);
         }
         let _ = self.switch_engine.source_lost(id);

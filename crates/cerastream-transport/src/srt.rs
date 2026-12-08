@@ -217,12 +217,16 @@ fn set_fec_filter(
 pub fn connect(cfg: &TransportConfig, timeout_ms: i32) -> Result<ffi::SRTSOCKET, TransportError> {
     ensure_startup()?;
     let addrs = resolve(cfg)?;
+    crate::progress::step();
     let socket = Candidate::new(cfg, timeout_ms)?;
     let mut reject = TransportError::Connect(-3);
     for addr in addrs {
         match socket.dial(&addr) {
             Ok(()) => return Ok(socket.into_raw()),
-            Err(error) => reject = error,
+            Err(error) => {
+                reject = error;
+                crate::progress::step();
+            }
         }
     }
     Err(reject)

@@ -11,7 +11,7 @@ pub(in crate::engine) static CHANGE_PANIC: Mutex<Vec<(usize, &'static str)>> =
     Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn change_panic(engine: &Engine, stage: &'static str) {
+pub(in crate::engine) fn change_panic(engine: &Engine, stage: &'static str) {
     let key = std::ptr::from_ref(engine) as usize;
     let armed = {
         let mut armed = CHANGE_PANIC.lock();
