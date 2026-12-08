@@ -146,6 +146,9 @@ pub const MIC_ROUTE_CHECK_FEATURE: &str = "mic-route-check";
 /// last end; `subscribe-events` accepts `authority`, `stop` accepts a target and
 /// cause, and `reload-config` accepts `live_only`.
 pub const LIFECYCLE_AUTHORITY_FEATURE: &str = "lifecycle-authority";
+/// `change-config` accepts `receipt`; `get-change-receipt` reads the kept
+/// terminal by exact key and `ack-change-receipt` retires it.
+pub const CHANGE_RECEIPT_FEATURE: &str = "change-receipt";
 
 /// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
 pub const AUDIO_SILENCE_INPUT_ID: &str = "silence";
@@ -163,7 +166,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 16] = [
+pub const ENGINE_FEATURES: [&str; 17] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -180,6 +183,7 @@ pub const ENGINE_FEATURES: [&str; 16] = [
     AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
     MIC_ROUTE_CHECK_FEATURE,
     LIFECYCLE_AUTHORITY_FEATURE,
+    CHANGE_RECEIPT_FEATURE,
 ];
 
 #[cfg(test)]

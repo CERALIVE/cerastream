@@ -156,6 +156,14 @@ the live value and an empty delta is refused. Its optional `composition` field
 reuses `compositionConfigSchema`; on an active composition it is applied without
 a pipeline rebuild. Likewise kept out of `V1_METHODS`.
 
+Also additive (`change-receipt`): the `changeConfigParamsSchema` `receipt` flag,
+`changeReceiptKeySchema` / `ChangeReceiptKey`, `changeReceiptSchema` /
+`ChangeReceipt` and `ackChangeReceiptResultSchema` / `AckChangeReceiptResult`
+for `get-change-receipt` and `ack-change-receipt`, plus the
+`CHANGE_RECEIPT_CAPACITY`, `CHANGE_RECEIPT_KEY_REQUIRED` and
+`CHANGE_RECEIPT_DUPLICATE` tokens. Only a `settled` receipt is a verdict. Kept
+out of `V1_METHODS`.
+
 ## `events.ts` — the nine event payloads
 
 Each topic exports `<name>EventSchema` + `<name>Event`:
@@ -219,7 +227,9 @@ what `client.start()` accepts.
 
 `CerastreamClient` members: `hello` (readonly), `start`, `stop`, `reloadConfig`,
 `setBitrate`, `requestKeyframe`, `setEdidProfile`, `switchInput`, `listDevices`,
-`getCapabilities`, `changeConfig`, `subscribeEvents`, `previewSession`, `close`.
+`getCapabilities`, `changeConfig`, `subscribeEvents`, `previewSession`, `close`,
+and the optional `getChangeReceipt` and `ackChangeReceipt` (gate on
+`CHANGE_RECEIPT_FEATURE`).
 
 ### `onDisconnect` contract
 

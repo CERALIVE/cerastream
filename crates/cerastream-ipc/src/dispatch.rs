@@ -9,6 +9,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::config_change::ChangeReceiptKey;
 use crate::engine::EngineControl;
 use crate::error::{
     EngineError, RpcErrorCode, HANDSHAKE_REQUIRED, INVALID_REQUEST_NUMERIC, METHOD_NOT_FOUND,
@@ -384,6 +385,24 @@ pub(crate) async fn handle_connected_method(
             }
             engine
                 .change_config(p)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "get-change-receipt" => {
+            let key: ChangeReceiptKey = required(params)?;
+            engine
+                .get_change_receipt(key)
+                .await
+                .map_err(engine_fail)
+                .and_then(to_value)
+                .map(Dispatch::Reply)
+        }
+        "ack-change-receipt" => {
+            let key: ChangeReceiptKey = required(params)?;
+            engine
+                .ack_change_receipt(key)
                 .await
                 .map_err(engine_fail)
                 .and_then(to_value)

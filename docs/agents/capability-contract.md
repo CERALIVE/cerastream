@@ -36,6 +36,15 @@ effect, and a flagged reload writes nothing for another stream. Without those
 parameters every reply and frame is unchanged. See
 [the wire contract](../adr/schema.md#lifecycle-authority-0300).
 
+**Change receipts (schema 0.30.0) [EXISTS; host tests only].** Require the
+running engine's `CHANGE_RECEIPT_FEATURE` (`change-receipt`) before sending
+`change-config` `receipt: true`, `get-change-receipt` or `ack-change-receipt`.
+Only a `settled` receipt is a verdict; `pending`, `not_found`,
+`instance_mismatch` and errors are unknown. Receipts live in the engine process
+only, so they do not survive an engine restart. A full table refuses the next
+receipt-keeping change instead of dropping one. See
+[the wire contract](../adr/schema.md#change-receipts-0300).
+
 **Previous stream history (schema 0.30.0) [EXISTS; host tests only].** The
 packaged service can recover its last published Stop evidence in the additive
 `hello.previous_stream` field. It never gates current authority or reports

@@ -21,8 +21,11 @@ import { rpcErrorSchema, rpcRequestSchema, rpcResponseSchema } from '../src/enve
 import { RPC_ERROR_NUMERIC, stopRetiringDataSchema } from '../src/errors.js';
 import { cerastreamEventSchema, EVENT_TOPICS } from '../src/events.js';
 import {
+	ackChangeReceiptResultSchema,
 	changeConfigParamsSchema,
 	changeConfigResultSchema,
+	changeReceiptKeySchema,
+	changeReceiptSchema,
 	getAudioMixParamsSchema,
 	getAudioMixResultSchema,
 	getCapabilitiesResultSchema,
@@ -90,6 +93,14 @@ const additiveMethodSchemas: Record<string, { params: z.ZodTypeAny; result: z.Zo
 	'check-mic-routes': {
 		params: checkMicRoutesParamsSchema,
 		result: checkMicRoutesResultSchema,
+	},
+	'get-change-receipt': {
+		params: changeReceiptKeySchema,
+		result: changeReceiptSchema,
+	},
+	'ack-change-receipt': {
+		params: changeReceiptKeySchema,
+		result: ackChangeReceiptResultSchema,
 	},
 };
 
@@ -170,7 +181,7 @@ describe('Rust IPC fixtures conform to the TS Zod contract', () => {
 	test('manifest is well-formed and protocol-pinned', () => {
 		expect(manifest.protocol).toBe('cerastream-ipc/1');
 		expect(Array.isArray(manifest.fixtures)).toBe(true);
-		expect(manifest.fixtures.length).toBe(90);
+		expect(manifest.fixtures.length).toBe(100);
 	});
 
 	test('pending Stop error decodes a required scoped attempt ID without becoming a success', () => {

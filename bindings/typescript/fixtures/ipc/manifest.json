@@ -193,6 +193,66 @@
       "name": "change-config.result"
     },
     {
+      "file": "change-config.receipt-params.json",
+      "group": "method-params",
+      "method": "change-config",
+      "name": "change-config.receipt-params"
+    },
+    {
+      "file": "get-change-receipt.params.json",
+      "group": "method-params",
+      "method": "get-change-receipt",
+      "name": "get-change-receipt.params"
+    },
+    {
+      "file": "get-change-receipt.result.json",
+      "group": "method-result",
+      "method": "get-change-receipt",
+      "name": "get-change-receipt.result"
+    },
+    {
+      "file": "get-change-receipt.stopped-result.json",
+      "group": "method-result",
+      "method": "get-change-receipt",
+      "name": "get-change-receipt.stopped-result"
+    },
+    {
+      "file": "get-change-receipt.pending-result.json",
+      "group": "method-result",
+      "method": "get-change-receipt",
+      "name": "get-change-receipt.pending-result"
+    },
+    {
+      "file": "get-change-receipt.not-found-result.json",
+      "group": "method-result",
+      "method": "get-change-receipt",
+      "name": "get-change-receipt.not-found-result"
+    },
+    {
+      "file": "get-change-receipt.instance-mismatch-result.json",
+      "group": "method-result",
+      "method": "get-change-receipt",
+      "name": "get-change-receipt.instance-mismatch-result"
+    },
+    {
+      "file": "ack-change-receipt.params.json",
+      "group": "method-params",
+      "method": "ack-change-receipt",
+      "name": "ack-change-receipt.params"
+    },
+    {
+      "file": "ack-change-receipt.result.json",
+      "group": "method-result",
+      "method": "ack-change-receipt",
+      "name": "ack-change-receipt.result"
+    },
+    {
+      "file": "envelope.error-change-receipt-capacity.json",
+      "group": "envelope",
+      "name": "envelope.error-change-receipt-capacity",
+      "schema": "error"
+    },
+    {
       "file": "prepare-start.result.json",
       "group": "method-result",
       "method": "prepare-start",

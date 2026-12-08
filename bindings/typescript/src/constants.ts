@@ -155,6 +155,12 @@ export const COMPOSITION_FEATURE = 'composition' as const;
 export const LIFECYCLE_AUTHORITY_FEATURE = 'lifecycle-authority' as const;
 
 /**
+ * `change-config` accepts `receipt`; `get-change-receipt` reads the kept terminal
+ * by exact key and `ack-change-receipt` retires it.
+ */
+export const CHANGE_RECEIPT_FEATURE = 'change-receipt' as const;
+
+/**
  * Named engine features `get-capabilities` advertises in `features`. This is the
  * fail-closed negotiation contract: CeraUI sends a new out-of-schema field ONLY
  * when its feature is listed, so an engine that predates a feature (and silently
@@ -182,6 +188,7 @@ export const ENGINE_FEATURES = [
 	AUDIO_MIX_SOURCE_FOLLOW_FEATURE,
 	MIC_ROUTE_CHECK_FEATURE,
 	LIFECYCLE_AUTHORITY_FEATURE,
+	CHANGE_RECEIPT_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

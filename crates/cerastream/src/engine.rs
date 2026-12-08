@@ -41,12 +41,13 @@ use cerastream_core::switching::SwitchEngine;
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::events::{DeviceChange, Event, RetimeCounters};
 use cerastream_ipc::messages::{
-    ChangeConfigParams, ChangeConfigResult, GetCapabilitiesResult, ListDevicesParams,
-    ListDevicesResult, MediaClass, PreviewAvailability, PreviewSessionParams, PreviewSessionResult,
-    ReloadConfigParams, ReloadConfigResult, RequestKeyframeResult, SetBitrateParams,
-    SetBitrateResult, SetEdidProfileParams, SetEdidProfileResult, SetMeterTargetsParams,
-    SetMeterTargetsResult, StartParams, StartResult, StopParams, StopResult, StreamState,
-    SwitchAudioParams, SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
+    AckChangeReceiptResult, ChangeConfigParams, ChangeConfigResult, ChangeReceipt,
+    ChangeReceiptKey, GetCapabilitiesResult, ListDevicesParams, ListDevicesResult, MediaClass,
+    PreviewAvailability, PreviewSessionParams, PreviewSessionResult, ReloadConfigParams,
+    ReloadConfigResult, RequestKeyframeResult, SetBitrateParams, SetBitrateResult,
+    SetEdidProfileParams, SetEdidProfileResult, SetMeterTargetsParams, SetMeterTargetsResult,
+    StartParams, StartResult, StopParams, StopResult, StreamState, SwitchAudioParams,
+    SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_ipc::{engine::EngineControl, error::EngineError};
@@ -1105,6 +1106,20 @@ impl EngineControl for Engine {
         params: ChangeConfigParams,
     ) -> Result<ChangeConfigResult, EngineError> {
         self.change_config_impl(params).await
+    }
+
+    async fn get_change_receipt(
+        &self,
+        key: ChangeReceiptKey,
+    ) -> Result<ChangeReceipt, EngineError> {
+        Ok(self.change_receipt(&key))
+    }
+
+    async fn ack_change_receipt(
+        &self,
+        key: ChangeReceiptKey,
+    ) -> Result<AckChangeReceiptResult, EngineError> {
+        Ok(self.acknowledge_change_receipt(&key))
     }
 
     async fn switch_input(

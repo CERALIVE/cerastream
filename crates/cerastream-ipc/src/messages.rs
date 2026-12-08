@@ -20,7 +20,8 @@ pub use crate::capture_device::{
     CaptureCap, CaptureDevice, CaptureMode, ListDevicesParams, ListDevicesResult,
 };
 pub use crate::config_change::{
-    ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, REASON_TEARDOWN_TIMEOUT,
+    AckChangeReceiptResult, ChangeConfigParams, ChangeConfigResult, ChangeReceipt,
+    ChangeReceiptKey, ConfigChangePhase, REASON_TEARDOWN_TIMEOUT,
 };
 pub use crate::device_class::{CaptureDeviceKind, DeviceTransport};
 use crate::events::FailoverRatePolicy;

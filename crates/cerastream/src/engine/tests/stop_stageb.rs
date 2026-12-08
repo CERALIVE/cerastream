@@ -5,6 +5,7 @@
 //! held seam is released before its observation is asserted.
 
 use cerastream_core::graph::ElementSpec;
+use cerastream_ipc::config_change::{CHANGE_RECEIPT_DUPLICATE, CHANGE_RECEIPT_KEY_REQUIRED};
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 use gstreamer as gst;
 
@@ -16,6 +17,7 @@ use crate::engine::composition::{
 };
 use crate::engine::config_change::{CHANGE_PANIC, CLAIM_HELD};
 use crate::engine::start_attempt::LegacyStream;
+use crate::engine::stop_ledger::{receipt::CAPACITY, verdict::Terminal};
 
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -1329,4 +1331,234 @@ async fn stageb_a_launch_stopped_before_its_ready_trial_never_runs_it() {
         refused["error"]["data"]["code"], "cerastream.state.start_cancelled",
         "{refused}"
     );
+}
+
+/// The exact receipt key of `attempt` on `stream`, in this engine process.
+fn receipt_key(stream: &Value, attempt: &str) -> Value {
+    json!({"instance_id":cerastream_ipc::instance_id(),"stream_id":stream,"attempt_id":attempt})
+}
+
+/// One request on a new connection, as a consumer that lost its own makes it.
+async fn afresh(server: &Server, method: &str, params: Value) -> Value {
+    Peer::connect(server).await.call(method, params).await
+}
+
+/// A kept receipt is written when the change installs, before its reply, and
+/// outlives the Apply's connection, the stream's release and a repeated Stop.
+/// Only its exact key reads it; its acknowledgement retires it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_a_receipt_outlives_its_connection_the_release_and_a_repeated_stop() {
+    let live = LiveLayout::new(50);
+    let mut observer = watch(&live.server).await;
+    let mut apply = Peer::connect(&live.server).await;
+    let mut stop = Peer::connect(&live.server).await;
+    let (entered, at_install) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    INSTALLED_HELD
+        .lock()
+        .push((live.element.clone(), (entered, wait)));
+    let key = receipt_key(&live.stream, "kept");
+    let mut request = live.change("kept", &live.next);
+    request["receipt"] = json!(true);
+    apply.send("change-config", request).await;
+    timeout(BOUND, at_install)
+        .await
+        .expect("the install was never reached")
+        .unwrap();
+    let installed = afresh(&live.server, "get-change-receipt", key.clone()).await;
+    stop.send("stop", json!({"attempt_id":live.stream,"cause":"operator"}))
+        .await;
+    resume.send(()).unwrap();
+    let applied = timeout(BOUND, apply.next())
+        .await
+        .expect("the Apply never replied");
+    drop(apply);
+    let end = frames_until(&live.engine, &mut observer, vacant).await;
+    let repeated = stop
+        .call("stop", json!({"attempt_id":live.stream,"cause":"operator"}))
+        .await;
+    let released = afresh(&live.server, "get-change-receipt", key.clone()).await;
+    let other = json!(LegacyStream::new().unwrap().id);
+    let mut reader = Peer::connect(&live.server).await;
+    let mut missed = Vec::new();
+    for miss in [
+        receipt_key(&other, "kept"),
+        receipt_key(&live.stream, "other"),
+        json!({"instance_id":NEVER_SEEN,"stream_id":live.stream,"attempt_id":"kept"}),
+    ] {
+        missed.push(reader.call("get-change-receipt", miss).await["result"].clone());
+    }
+    let retired = reader.call("ack-change-receipt", key.clone()).await;
+    let again = reader.call("ack-change-receipt", key.clone()).await;
+    let gone = reader.call("get-change-receipt", key).await;
+
+    let settled = json!({"status":"settled","phase":"applied"});
+    assert_eq!(
+        installed["result"], settled,
+        "the install kept no receipt: {installed}"
+    );
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    assert_end(end.last().unwrap(), &live.stream, "released", "operator");
+    assert_eq!(repeated["result"]["outcome"], "not_target", "{repeated}");
+    assert_eq!(
+        released["result"], settled,
+        "the release lost the receipt: {released}"
+    );
+    assert_eq!(
+        missed,
+        [
+            json!({"status":"not_found"}),
+            json!({"status":"not_found"}),
+            json!({"status":"instance_mismatch"}),
+        ]
+    );
+    assert_eq!(retired["result"], json!({"retired":true}), "{retired}");
+    assert_eq!(again["result"], json!({"retired":false}), "{again}");
+    assert_eq!(gone["result"], json!({"status":"not_found"}), "{gone}");
+}
+
+/// A targeted Stop of either cause a consumer sends, cutting into a rebuild,
+/// keeps `stopped` in the receipt: a new connection reads it while the engine
+/// is Idle and again once a later stream is live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn stageb_a_receipt_keeps_the_stop_that_cut_a_rebuild_for_either_cause() {
+    let stopped = json!({"status":"settled","phase":"rollback_failed","reason":"stopped"});
+    for cause in ["operator", "reconfigure"] {
+        let (engine, server, gate) = gated_setup(2, &[]);
+        let mut apply = Peer::connect(&server).await;
+        let mut stop = Peer::connect(&server).await;
+        let stream = start_scoped(&mut apply).await;
+        let mut observer = watch(&server).await;
+        apply
+            .send(
+                "change-config",
+                json!({"stream_id":stream,"attempt_id":"rebuild","resolution":"1280x720","receipt":true}),
+            )
+            .await;
+        entered(&gate).await;
+        stop.send("stop", json!({"attempt_id":stream,"cause":cause}))
+            .await;
+        frames_until(&engine, &mut observer, |frame| {
+            frame["type"] == "status" && frame["state"] == "stopping"
+        })
+        .await;
+        gate.release.send(()).unwrap();
+        let applied = timeout(BOUND, apply.next())
+            .await
+            .expect("the Apply never replied");
+        drop(apply);
+        frames_until(&engine, &mut observer, vacant).await;
+        let key = receipt_key(&stream, "rebuild");
+        let idle = afresh(&server, "get-change-receipt", key.clone()).await;
+        let mut next = Peer::connect(&server).await;
+        let later = start_scoped(&mut next).await;
+        let on_later = afresh(&server, "get-change-receipt", key).await;
+        assert_eq!(
+            (&applied["result"]["phase"], &applied["result"]["reason"]),
+            (&json!("rollback_failed"), &json!("stopped")),
+            "{cause}: {applied}"
+        );
+        assert_eq!(idle["result"], stopped, "{cause}: {idle}");
+        assert_ne!(later, stream, "{cause}");
+        assert_eq!(on_later["result"], stopped, "{cause}: {on_later}");
+    }
+}
+
+/// Admission keeps a receipt only for a keyed request, refuses a resend of a
+/// kept key without running it, and at the bound refuses the next request
+/// rather than drop an unacknowledged receipt; an acknowledgement frees room.
+/// A change that asks for no receipt keeps its reply shape, keeps nothing and
+/// is never refused for room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_receipt_admission_refuses_a_resend_and_a_full_table_but_no_old_peer() {
+    let (engine, server, _gate) = gated_setup(0, &[]);
+    let mut apply = Peer::connect(&server).await;
+    let stream = start_scoped(&mut apply).await;
+    let caps = apply.call("get-capabilities", Value::Null).await;
+    let keyed = |attempt: &str| json!({"stream_id":stream,"attempt_id":attempt,"resolution":"1280x720","receipt":true});
+    let first = apply.call("change-config", keyed("first")).await;
+    let mut changes = Peer::connect(&server).await;
+    subscribe(&mut changes, json!({"topics":["config-change"]})).await;
+    let resent = apply.call("change-config", keyed("first")).await;
+    let unkeyed = apply
+        .call(
+            "change-config",
+            json!({"stream_id":stream,"resolution":"1280x720","receipt":true}),
+        )
+        .await;
+    {
+        let id: StartAttemptId = serde_json::from_value(stream.clone()).unwrap();
+        let mut inner = engine.inner.lock();
+        for n in 1..CAPACITY {
+            let attempt = format!("fill-{n}");
+            let change = &mut inner.stop_ledger.change;
+            assert!(change.admit(&attempt, Some(id.clone()), CutIn::Apply, true));
+            change.decide(&attempt, Terminal::stopped());
+            change.release(&attempt);
+        }
+    }
+    let full = apply.call("change-config", keyed("over")).await;
+    let legacy = apply
+        .call(
+            "change-config",
+            json!({"stream_id":stream,"attempt_id":"legacy","resolution":"1920x1080"}),
+        )
+        .await;
+    let first_kept = afresh(&server, "get-change-receipt", receipt_key(&stream, "first")).await;
+    let legacy_kept = afresh(
+        &server,
+        "get-change-receipt",
+        receipt_key(&stream, "legacy"),
+    )
+    .await;
+    let retired = afresh(&server, "ack-change-receipt", receipt_key(&stream, "first")).await;
+    let over = apply.call("change-config", keyed("over")).await;
+    let over_kept = afresh(&server, "get-change-receipt", receipt_key(&stream, "over")).await;
+    let frames = frames_until(&engine, &mut changes, |frame| {
+        frame["attempt_id"] == "over" && frame["phase"] != "applying"
+    })
+    .await;
+
+    let features = caps["result"]["features"].as_array().expect("features");
+    assert!(features.contains(&json!("change-receipt")), "{caps}");
+    assert_eq!(first["result"]["phase"], "applied", "{first}");
+    for (refused, token) in [
+        (&resent, CHANGE_RECEIPT_DUPLICATE),
+        (&unkeyed, CHANGE_RECEIPT_KEY_REQUIRED),
+    ] {
+        assert_eq!(
+            refused["error"]["data"]["code"], "cerastream.params.invalid",
+            "{refused}"
+        );
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(token), "{refused}");
+    }
+    assert!(
+        frames.iter().all(|frame| frame["attempt_id"] != "first"),
+        "a refused resend ran another Apply: {frames:?}"
+    );
+    assert_eq!(full["error"]["code"], -32009, "{full}");
+    assert_eq!(
+        full["error"]["data"],
+        json!({"code":"cerastream.state.attempt_capacity","reason":"change-receipt-capacity"}),
+        "{full}"
+    );
+    let shape: Vec<&String> = legacy["result"]
+        .as_object()
+        .expect("result")
+        .keys()
+        .collect();
+    assert_eq!(shape, ["attempt_id", "phase", "state"], "{legacy}");
+    assert_eq!(legacy["result"]["phase"], "applied", "{legacy}");
+    let applied = json!({"status":"settled","phase":"applied"});
+    assert_eq!(first_kept["result"], applied, "{first_kept}");
+    assert_eq!(legacy_kept["result"], json!({"status":"not_found"}));
+    assert_eq!(retired["result"], json!({"retired":true}), "{retired}");
+    assert_eq!(over["result"]["phase"], "applied", "{over}");
+    assert_eq!(over_kept["result"], applied, "{over_kept}");
+    let runs = frames
+        .iter()
+        .filter(|frame| frame["attempt_id"] == "over" && frame["phase"] == "applying")
+        .count();
+    assert_eq!(runs, 1, "the refused request ran: {frames:?}");
 }

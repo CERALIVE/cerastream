@@ -68,6 +68,13 @@ the same gates without the tag-push-only CeraUI refresh notification.
 - A `start`, `stop` or `change-config` that waits for a busy audio meter or the
   device monitor no longer ties up an engine worker, so requests from other
   connections that do not need the meter are no longer delayed.
+- Change receipts (`change-receipt`): a `change-config` with `receipt: true`,
+  `stream_id` and `attempt_id` keeps its one terminal under
+  `{instance_id, stream_id, attempt_id}`. `getChangeReceipt()` reads it while
+  Idle or on a later stream and `ackChangeReceipt()` retires it. Only `settled`
+  is a verdict. A full table (32) refuses with
+  `cerastream.state.attempt_capacity` and `data.reason`
+  `change-receipt-capacity`. Receipts do not survive an engine restart.
 - `hello` reports an optional process UUID (`instance_id`).
 - After a service restart, `hello.previous_stream` can report the last recorded
   Stop cause and its actual outcome, without delaying Stop or service readiness.
