@@ -70,7 +70,7 @@ pub(crate) mod mode_switch;
 /// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
 mod terminal;
 #[cfg(test)]
-pub(in crate::engine) use terminal::{CHANGE_PANIC, CLAIM_HELD};
+pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 
 use super::audio_mix::rebind::copy_bindings;
 use super::capture::{
@@ -135,13 +135,18 @@ const GATE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 pub(in crate::engine) struct ChangeClaim {
     inner: Arc<Mutex<Inner>>,
     bus: Arc<std::sync::OnceLock<cerastream_ipc::EventBus>>,
-    attempt: String,
+    /// Set in the section that claims: the guard exists before the claim, so an
+    /// unwind anywhere after it drops `inner` first and then releases it here.
+    attempt: std::sync::OnceLock<String>,
 }
 
 impl Drop for ChangeClaim {
     fn drop(&mut self) {
+        let Some(attempt) = self.attempt.get() else {
+            return;
+        };
         let mut inner = self.inner.lock();
-        terminal::release_change(&self.bus, &mut inner, &self.attempt);
+        terminal::release_change(&self.bus, &mut inner, attempt);
         inner.change_in_flight = false;
         super::authority::publish_authority(&self.bus, &inner);
     }
@@ -158,6 +163,14 @@ impl Engine {
                 "change-config requires at least one field to change".to_string(),
             ));
         }
+        // Declared first so it drops last: the claim's fallback announcement goes
+        // out before the lifecycle release kicks the runner (r18 B2.5).
+        let _lifecycle;
+        let claim = Arc::new(ChangeClaim {
+            inner: Arc::clone(&self.inner),
+            bus: Arc::clone(&self.bus),
+            attempt: std::sync::OnceLock::new(),
+        });
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
@@ -203,7 +216,10 @@ impl Engine {
             {
                 return Err(EngineError::AlreadyStreaming);
             }
+            let _ = claim.attempt.set(attempt.clone());
             inner.claim_in_flight();
+            #[cfg(test)]
+            terminal::change_panic(self, "claimed");
             if let Some(stream) = stream {
                 self.preview_leg
                     .capture_geometry()
@@ -220,14 +236,6 @@ impl Engine {
                 live_composition,
             )
         };
-        // Declared first so it drops last: the claim's fallback announcement goes
-        // out before the lifecycle release kicks the runner (r18 B2.5).
-        let _lifecycle;
-        let claim = Arc::new(ChangeClaim {
-            inner: Arc::clone(&self.inner),
-            bus: Arc::clone(&self.bus),
-            attempt: attempt_id.clone(),
-        });
         #[cfg(test)]
         terminal::reach_claimed(self).await;
 
@@ -258,6 +266,7 @@ impl Engine {
                 )?;
             }
         } else {
+            let _trial = self.lifecycle.trial();
             self.resolve_composition(
                 primary_input_id.as_deref(),
                 projection.composition.as_ref(),
@@ -584,6 +593,8 @@ impl Engine {
         &self,
         attempt: &str,
     ) -> Result<super::audio_mix::Opening, EngineError> {
+        #[cfg(test)]
+        super::composition::reach_ready_trial(self);
         let inner = self.inner.lock();
         if !inner.stop_ledger.change.is_open(attempt) {
             return Err(EngineError::NotStreaming);
@@ -838,7 +849,7 @@ impl Engine {
         Arc::new(ChangeClaim {
             inner: Arc::clone(&self.inner),
             bus: Arc::clone(&self.bus),
-            attempt: attempt.to_string(),
+            attempt: std::sync::OnceLock::from(attempt.to_string()),
         })
     }
 

@@ -24,6 +24,12 @@ use super::stop_ledger::{Holder, StopRecord};
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session, SharedPreviewLeg};
 
+/// A lifecycle holder making no progress, or a change's pre-lock READY trial
+/// running longer than twice the published change bound, is treated as stuck:
+/// withholding the ping lets systemd restart the engine instead of leaving every
+/// Stop queued behind the lifecycle lock.
+const STUCK_HOLD_MS: u64 = 2 * super::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+
 type TaskResult = Result<Option<AudioBackend>, RetirementFailure>;
 type TaskCell = Arc<Mutex<Option<TaskResult>>>;
 
@@ -688,8 +694,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether the unit is healthy for a WATCHDOG=1 ping: idle is healthy only after
-    /// outstanding session retirement completes; streaming requires program
+    /// Whether the unit is healthy for a WATCHDOG=1 ping: never while the
+    /// lifecycle holder's last progress or a change's READY trial is past
+    /// `STUCK_HOLD_MS`; idle is healthy only after outstanding session
+    /// retirement completes; streaming requires program
     /// production and either accepted payload or bounded reconnect progress.
     #[must_use]
     pub fn watchdog_healthy(&self) -> bool {
@@ -706,9 +714,17 @@ impl Engine {
         if inner.retiring.is_some() {
             return false;
         }
+        let now = now_ms();
+        let since = self
+            .lifecycle
+            .stuck_since()
+            .map(|at| at.saturating_duration_since(self.origin).as_millis() as u64);
+        if since.is_some_and(|since| now.saturating_sub(since) > STUCK_HOLD_MS) {
+            return false;
+        }
         match &inner.session {
             None => true,
-            Some(s) => s.watchdog_healthy_at(now_ms()),
+            Some(s) => s.watchdog_healthy_at(now),
         }
     }
 

@@ -405,6 +405,17 @@ impl CaptureRelease {
         }
     }
 
+    /// Test seam: the elements whose close this owner has not confirmed, by name.
+    #[cfg(test)]
+    pub(in crate::engine) fn unconfirmed(&self) -> Vec<String> {
+        self.pending
+            .lock()
+            .iter()
+            .filter_map(|job| job.element.as_ref())
+            .map(|element| element.name().to_string())
+            .collect()
+    }
+
     pub(in crate::engine) fn release_all(&self) -> bool {
         // A recovery pass in flight finishes first, and none starts meanwhile.
         let _closing = self.closing.lock();

@@ -689,9 +689,13 @@ impl Engine {
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Result<(), EngineError> {
         let tcfg = self.transport_config(params);
-        tokio::task::spawn_blocking(move || match cancel.as_deref() {
-            Some(cancel) => transport.start_cancellable(&tcfg, cancel),
-            None => transport.start(&tcfg),
+        let progress = self.lifecycle.progress();
+        progress();
+        tokio::task::spawn_blocking(move || {
+            cerastream_transport::progress::reporting(progress, || match cancel.as_deref() {
+                Some(cancel) => transport.start_cancellable(&tcfg, cancel),
+                None => transport.start(&tcfg),
+            })
         })
         .await
         .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?

@@ -18,7 +18,9 @@ pub(crate) fn connect_replacement(
     ensure_startup()?;
     let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or_default());
     let mut reject = TransportError::Connect(-3);
-    for addr in resolve(cfg)? {
+    let addrs = resolve(cfg)?;
+    crate::progress::step();
+    for addr in addrs {
         cancel.check()?;
         // A failed asynchronous dial can leave its socket BROKEN; it cannot
         // be reused for another address, even in the same address family.
@@ -30,7 +32,10 @@ pub(crate) fn connect_replacement(
                 return Ok(socket.into_raw());
             }
             Err(error @ TransportError::ReconnectCancelled) => return Err(error),
-            Err(error) => reject = error,
+            Err(error) => {
+                reject = error;
+                crate::progress::step();
+            }
         }
     }
     Err(reject)

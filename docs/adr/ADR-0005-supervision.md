@@ -31,7 +31,16 @@ For a live session, `WATCHDOG=1` requires recent program output at the appsink-t
 boundary and either recent accepted transport sends or bounded reconnect progress.
 Production and accepted sends are separate evidence; buffering and a handshake alone
 do not record a send. The startup grace for the first output is still finite. Idle is
-healthy unless a session retirement is outstanding.
+healthy unless a session retirement is outstanding. In any state, pings are withheld
+while the lifecycle lock's current holder (a Start, Stop, change or internal capture
+transition) has made no progress, or a change's READY trial before that lock has run,
+for more than twice the published change bound (130 s). Progress is taking the lock,
+entering transport connect, resolving the SRT host, returning from a failed SRT dial, or
+returning from an inline audio-backend restore pass. Waiting for the lock does not count.
+A hung resolver or restore pass never renews the stamp.
+A camera call that never returns inside one then ends in a systemd restart
+instead of leaving every Stop queued behind the lock. A thread in uninterruptible
+sleep can still keep the process from exiting.
 
 The egress worker publishes the scheduled retry deadline (plus a 3 s handoff margin)
 or, before starting potentially blocking transport work, a 30 s supervision deadline.

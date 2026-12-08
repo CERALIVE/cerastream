@@ -306,6 +306,149 @@ async fn stageb_an_installed_layout_outlives_a_later_stop() {
     assert_end(end.last().unwrap(), &live.stream, "released", "operator");
 }
 
+/// The watchdog's lifecycle-holder rule through a real change. Held right after
+/// its claim, before it takes the lifecycle lock, nothing counts; once it holds
+/// the lock the ping stays inside twice the published bound and is withheld past
+/// it; releasing the lock ends the rule. Media is healthy at every probe, so only
+/// the rule decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_only_a_change_holding_its_lock_past_twice_its_bound_withholds_the_ping() {
+    let live = LiveLayout::new(2_000);
+    let bound = 2 * crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+    let healthy_at = |at: u64| {
+        {
+            let inner = live.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            session.liveness.record(at);
+            session.egress.ring.push(&[0x47; 188], at);
+        }
+        live.engine.watchdog_healthy_at(at)
+    };
+    let (entered, at_claim) = oneshot::channel();
+    let (resume_claim, held) = oneshot::channel();
+    CLAIM_HELD
+        .lock()
+        .push((Arc::as_ptr(&live.engine) as usize, (entered, held)));
+    let (at_write, resume_write) = hold_next_write(&live.element);
+    let mut apply = Peer::connect(&live.server).await;
+    apply
+        .send("change-config", live.change("stuck", &live.next))
+        .await;
+    timeout(BOUND, at_claim)
+        .await
+        .expect("the change never claimed")
+        .unwrap();
+    let before_lock = healthy_at(live.engine.now_ms() + bound + 1);
+    let locking = live.engine.now_ms();
+    resume_claim.send(()).unwrap();
+    timeout(BOUND, at_write)
+        .await
+        .expect("the change never reached its layout write")
+        .unwrap();
+    let locked = live.engine.now_ms();
+    let inside = healthy_at(locking + bound);
+    let stuck = healthy_at(locked + bound + 1);
+    resume_write.send(()).unwrap();
+    let applied = timeout(BOUND, apply.next())
+        .await
+        .expect("the change never replied");
+    let settled = healthy_at(locked + bound + 1);
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    assert_eq!(
+        (before_lock, inside, stuck, settled),
+        (true, true, false, true),
+        "(before its lock, inside the bound, past it, settled)"
+    );
+}
+
+/// The change's one native step before the lifecycle lock, its READY trial, is
+/// held to the same rule: held inside the trial with the lock free, the ping
+/// continues within twice the published bound and is withheld past it, and the
+/// trial's stamp ends with the trial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_a_ready_trial_stuck_past_twice_the_bound_withholds_the_ping() {
+    let live = LiveLayout::new(50);
+    let _trial = ReadyTrial::new(&live.engine, "stuck");
+    let bound = 2 * crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+    let healthy_at = |at: u64| {
+        {
+            let inner = live.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            session.liveness.record(at);
+            session.egress.ring.push(&[0x47; 188], at);
+        }
+        live.engine.watchdog_healthy_at(at)
+    };
+    let (entered, at_trial) = oneshot::channel();
+    let (resume, held) = mpsc::channel();
+    READY_TRIAL_HELD
+        .lock()
+        .push((Arc::as_ptr(&live.engine) as usize, (entered, held)));
+    let mut apply = Peer::connect(&live.server).await;
+    let mut stop = Peer::connect(&live.server).await;
+    let trialing = live.engine.now_ms();
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":live.stream,"attempt_id":"stuck","resolution":"1280x720"}),
+        )
+        .await;
+    timeout(BOUND, at_trial)
+        .await
+        .expect("the Apply never reached its READY trial")
+        .unwrap();
+    let (held_at, held_since) = (live.engine.now_ms(), std::time::Instant::now());
+    let unlocked = live.engine.lifecycle.try_lock().is_ok();
+    let inside = healthy_at(trialing + bound);
+    let stuck = healthy_at(held_at + bound + 1);
+    // The Stop refuses the trial at its admission once it resumes.
+    let stopped = stop
+        .call("stop", json!({"attempt_id":live.stream,"cause":"client"}))
+        .await;
+    resume.send(()).unwrap();
+    let refused = timeout(BOUND, apply.next())
+        .await
+        .expect("the Apply never replied");
+    // A holder that took the lock after the trial may have stamped since.
+    let cleared = live
+        .engine
+        .lifecycle
+        .stuck_since()
+        .is_none_or(|at| at > held_since);
+    assert_eq!(
+        (unlocked, inside, stuck, cleared),
+        (true, true, false, true),
+        "(lock free, inside the bound, past it, trial stamp cleared): {refused} {stopped}"
+    );
+}
+
+/// A change that unwinds right after its claim, before anything else in its
+/// claim's section runs, leaves no claim behind: its guard already existed, so
+/// the next change is admitted and applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_a_change_unwound_right_after_its_claim_leaves_no_claim_behind() {
+    let live = LiveLayout::new(2_000);
+    CHANGE_PANIC
+        .lock()
+        .push((Arc::as_ptr(&live.engine) as usize, "claimed"));
+    let params: cerastream_ipc::messages::ChangeConfigParams =
+        serde_json::from_value(live.change("unwound", &live.next)).unwrap();
+    let engine = Arc::clone(&live.engine);
+    let unwound = tokio::spawn(async move { engine.change_config_impl(params).await }).await;
+    assert!(
+        unwound.is_err_and(|error| error.is_panic()),
+        "the change never unwound after its claim"
+    );
+    let mut apply = Peer::connect(&live.server).await;
+    let next = apply
+        .call("change-config", live.change("next", &live.next))
+        .await;
+    assert_eq!(
+        next["result"]["phase"], "applied",
+        "a change that unwound after its claim left it held: {next}"
+    );
+}
+
 /// B-P8b: a refused forward write whose undo is proven keeps the stream and
 /// says `reverted`, once (owner decision: a proven restore reads `reverted`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

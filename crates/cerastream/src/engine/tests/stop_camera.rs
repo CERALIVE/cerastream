@@ -26,10 +26,10 @@ use crate::engine::capture::{realize_capture_leg_into, CaptureLegBuild, CaptureL
 use crate::engine::capture_rebind::bus_error::{
     capture_leg_element_name, name_capture_leg_elements, CaptureErrorRouter,
 };
-use crate::engine::capture_rebind::{CaptureRebindCtx, REJOIN_SPEC};
+use crate::engine::capture_rebind::{CaptureRebindCtx, PUSH_HELD, REJOIN_SPEC};
 use crate::engine::capture_resilience::OwnedCaptureLegBuild;
 use crate::engine::composition::geometry::pad_rectangle;
-use crate::engine::composition::{CompositionSession, STEP_HELD};
+use crate::engine::composition::{CompositionSession, STEP_HELD, WRITE_HELD};
 use crate::engine::pipeline::bus_loop;
 use crate::engine::start_attempt::LegacyStream;
 use crate::engine::stop_ledger::StopRecord;
@@ -726,6 +726,256 @@ async fn a_live_swap_never_opens_a_held_camera() {
             settle(&camera);
         }
     }
+}
+
+/// Play the composed stream for real: each leg's source live, the compositor
+/// feeding the session's own program appsink, drained as egress drains it, and
+/// PLAYING until `tail` has pushed a buffer. Returns the pipeline state that
+/// appsink saw its EOS in, once it does.
+async fn play_live(
+    cameras: &Cameras,
+    tail: &gst::Pad,
+) -> Arc<parking_lot::Mutex<Option<gst::State>>> {
+    let (sources, sink) = {
+        let inner = cameras.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let sources: Vec<gst::Element> = session
+            .legs
+            .iter()
+            .map(|leg| leg.elements[0].clone())
+            .collect();
+        (
+            sources,
+            session
+                .program_sink
+                .clone()
+                .downcast::<gstreamer_app::AppSink>()
+                .unwrap(),
+        )
+    };
+    for source in sources {
+        source.set_property("is-live", true);
+    }
+    let eos_in = Arc::new(parking_lot::Mutex::new(None));
+    // Weak: the appsink lives inside this pipeline, so a strong ref would cycle.
+    let (seen, pipeline) = (Arc::clone(&eos_in), cameras.pipeline.downgrade());
+    sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(|sink| {
+                sink.pull_sample()
+                    .map(|_| gst::FlowSuccess::Ok)
+                    .map_err(|_| gst::FlowError::Eos)
+            })
+            .eos(move |_| *seen.lock() = pipeline.upgrade().map(|p| p.current_state()))
+            .build(),
+    );
+    cameras.pipeline.add(&sink).unwrap();
+    cameras.compositor.link(&sink).unwrap();
+    let (streaming, first) = oneshot::channel();
+    let streaming = parking_lot::Mutex::new(Some(streaming));
+    tail.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let streaming = streaming.lock().take();
+        if let Some(streaming) = streaming {
+            let _ = streaming.send(());
+        }
+        gst::PadProbeReturn::Remove
+    });
+    cameras.pipeline.set_state(gst::State::Playing).unwrap();
+    timeout(BOUND, first)
+        .await
+        .expect("the old camera never streamed")
+        .unwrap();
+    eos_in
+}
+
+/// A live swap of the secondary to a live replacement, held at its first
+/// layout write once the old camera is unlinked: the Apply's connection, an
+/// observer subscribed before it, and the write's release. A swap that never
+/// reaches the write within `BOUND` waits on the old pad's stream lock;
+/// stopping `owner`, whose task holds that lock, lets the engine go first.
+async fn swap_held_at_layout_write(
+    cameras: &Cameras,
+    owner: &gst::Element,
+) -> (Peer, Peer, mpsc::Sender<()>) {
+    let replacement = DiscoveredDevice::video("replacement", "/dev/video2");
+    discover(
+        &cameras.engine,
+        &[&cameras.primary, &cameras.secondary, &replacement],
+    );
+    let mut live = GraphSpec::new();
+    live.push(ElementSpec::new("videotestsrc").prop("is-live", "true"));
+    *cameras.engine.layout_test_spec.lock() = Some(named(&replacement.id, live));
+    let (entered, at_write) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    WRITE_HELD
+        .lock()
+        .push((cameras.compositor.clone(), (entered, wait)));
+    let (observer, _) = observe(&cameras.server).await;
+    let mut apply = Peer::connect(&cameras.server).await;
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                "composition":{"secondary_input_id":replacement.id,"layout":"pip-top-right"}}),
+        )
+        .await;
+    if !matches!(timeout(BOUND, at_write).await, Ok(Ok(()))) {
+        resume.send(()).unwrap();
+        let owner = owner.clone();
+        std::thread::spawn(move || owner.set_state(gst::State::Null));
+        panic!("the live swap waited on the running old camera's stream lock");
+    }
+    (apply, observer, resume)
+}
+
+/// The error messages the graph's bus holds from any of `elements`.
+fn bus_errors_from(cameras: &Cameras, elements: &[gst::Element]) -> Vec<String> {
+    cameras
+        .pipeline
+        .bus()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            matches!(message.view(), gst::MessageView::Error(_))
+                && message.src().is_some_and(|src| {
+                    elements
+                        .iter()
+                        .any(|element| src == element.upcast_ref::<gst::Object>())
+                })
+        })
+        .map(|message| format!("{message:?}"))
+        .collect()
+}
+
+/// An operator Stop ends the stream `released`, its teardown's EOS reaching the
+/// program appsink while the graph is still above NULL.
+async fn ends_released_by_operator_stop(
+    cameras: &Cameras,
+    observer: &mut Peer,
+    eos_in: &parking_lot::Mutex<Option<gst::State>>,
+) {
+    cameras.matched_stop(observer).await;
+    let ended = until_reaping(&cameras.engine, observer, |frame| {
+        frame["last_end"]["stream_id"] == cameras.stream
+    })
+    .await;
+    assert_eq!(ended["last_end"]["outcome"], "released", "{ended}");
+    let at_eos = *eos_in.lock();
+    assert!(
+        at_eos.is_some_and(|state| state != gst::State::Null)
+            && cameras.pipeline.current_state() == gst::State::Null,
+        "the program appsink saw no EOS before NULL: {at_eos:?}"
+    );
+}
+
+/// Todo 47: a live swap on a playing stream. A running camera's streaming task
+/// owns its pad's stream lock between pushes, so a splice that took that lock
+/// under `inner` would hold every Stop out for as long as the camera ran. With
+/// the forward layout write held, the old camera is unlinked and its next push
+/// is held at its pad; the swap applies, the old camera closes without a
+/// not-linked error, and an operator Stop then releases the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swap_on_a_playing_stream_never_waits_on_the_old_cameras_task() {
+    let cameras = Cameras::new(true, source());
+    let old = cameras.source_of(&cameras.secondary.id);
+    let old_src = old.static_pad("src").unwrap();
+    let eos_in = play_live(&cameras, &old_src).await;
+    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &old).await;
+    let held = (old_src.peer(), old_src.is_blocked());
+    resume.send(()).unwrap();
+    let applied = apply.next_with_timeout(BOUND).await;
+    assert_eq!(
+        held,
+        (None, true),
+        "the old camera's next push was free to reach its unlinked pad"
+    );
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    let not_linked = bus_errors_from(&cameras, &[old]);
+    assert!(
+        not_linked.is_empty(),
+        "the old camera pushed into its unlinked pad: {not_linked:?}"
+    );
+    ends_released_by_operator_stop(&cameras, &mut observer, &eos_in).await;
+}
+
+/// Todo 47, the production-shaped tail: every capture leg ends in a `queue`,
+/// whose task owns the old pad's stream lock. While the swap's layout write is
+/// held, a buffer reaches the held pad and parks there and the queue fills up
+/// behind it; the swap applies with nothing reaching the unlinked pad and every
+/// old element's close confirmed, none deferred behind the camera's parked push,
+/// and the operator Stop's teardown (EOS drain, NULL) ends the stream `released`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swap_parks_a_full_queue_tail_until_its_close() {
+    let cameras = Cameras::new(false, source());
+    let mut spec = GraphSpec::new();
+    let camera = spec.push(ElementSpec::new("videotestsrc"));
+    let queue = spec.push(
+        ElementSpec::new("queue")
+            .prop("max-size-buffers", "2")
+            .prop("max-size-bytes", "0")
+            .prop("max-size-time", "0"),
+    );
+    spec.link(camera, queue);
+    let old = {
+        let mut inner = cameras.engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        let target = session.capture_targets[&cameras.secondary.id].clone();
+        let leg = realize_capture_leg_into(
+            &session.pipeline,
+            &target,
+            &named(&cameras.secondary.id, spec),
+            1,
+        )
+        .unwrap();
+        session.degraded_inputs.clear();
+        session.legs.push(Leg {
+            id: cameras.secondary.id.clone(),
+            sink_pad: leg.sink_pad,
+            elements: leg.elements.clone(),
+            is_capture: true,
+            held_device: None,
+            source_mode: None,
+        });
+        leg.elements
+    };
+    let tail = old[queue].clone();
+    let tail_src = tail.static_pad("src").unwrap();
+    let eos_in = play_live(&cameras, &tail_src).await;
+    let (parks, parked) = oneshot::channel();
+    PUSH_HELD.lock().push((tail_src.clone(), parks));
+    let (fills, full) = oneshot::channel();
+    let fills = parking_lot::Mutex::new(Some(fills));
+    tail.connect("overrun", false, move |_| {
+        let fills = fills.lock().take();
+        if let Some(fills) = fills {
+            let _ = fills.send(());
+        }
+        None
+    });
+    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &tail).await;
+    let parked = timeout(BOUND, parked).await.is_ok_and(|sent| sent.is_ok());
+    let full = timeout(BOUND, full).await.is_ok_and(|sent| sent.is_ok());
+    let depth = tail.property::<u32>("current-level-buffers");
+    let held = (tail_src.peer(), tail_src.is_blocked());
+    resume.send(()).unwrap();
+    let applied = apply.next_with_timeout(BOUND).await;
+    assert_eq!(
+        (parked, full, depth, held),
+        (true, true, 2, (None, true)),
+        "the queue's next buffer did not park at the held old pad behind a full queue"
+    );
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    let deferred = cameras.engine.kept_capture.unconfirmed();
+    assert!(
+        deferred.is_empty(),
+        "the swap left the old camera's close deferred: {deferred:?}"
+    );
+    let not_linked = bus_errors_from(&cameras, &old);
+    assert!(
+        not_linked.is_empty(),
+        "the old camera pushed into its unlinked pad: {not_linked:?}"
+    );
+    ends_released_by_operator_stop(&cameras, &mut observer, &eos_in).await;
 }
 
 /// Todo 53, inventory: `list-devices` reads no camera the release owner still

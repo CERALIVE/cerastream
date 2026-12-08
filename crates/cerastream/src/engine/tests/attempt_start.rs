@@ -161,6 +161,38 @@ fn start_with(id: &Value) -> Value {
     params
 }
 
+/// A fresh Start held before its session commit holds the lifecycle lock with
+/// no session and no claim: the ping continues within twice the published
+/// change bound and is withheld past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_stuck_before_its_commit_withholds_the_ping_past_twice_the_bound() {
+    let (engine, _, server) = setup();
+    let mut launch = Peer::connect(&server).await;
+    let id = launch.prepare().await;
+    let bound = 2 * crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+    let (entered, at_commit) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *engine.start_commit_barrier.lock() = Some((entered, held));
+    let locking = engine.now_ms();
+    launch.send("start", start_with(&id)).await;
+    timeout(Duration::from_secs(5), at_commit)
+        .await
+        .expect("the Start never reached its commit")
+        .unwrap();
+    let locked = engine.now_ms();
+    let sessionless = engine.inner.lock().session.is_none();
+    let inside = engine.watchdog_healthy_at(locking + bound);
+    let stuck = engine.watchdog_healthy_at(locked + bound + 1);
+    resume.send(()).unwrap();
+    let started = launch.next().await;
+    assert_eq!(started["result"]["attempt_id"], id, "{started}");
+    assert_eq!(
+        (sessionless, inside, stuck),
+        (true, true, false),
+        "(no session yet, inside the bound, past it)"
+    );
+}
+
 #[tokio::test]
 async fn verified_start_uses_the_same_exact_route_for_probe_and_single_or_mix_open() {
     use crate::engine::mic_routes::tests::{Fixture, FIRST};
@@ -440,6 +472,82 @@ impl Transport for GatedConnect {
     fn stop(&self) {
         self.closed.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// Completes one connect step on the test's cue, then waits to finish.
+struct SteppingConnect {
+    reached: tokio::sync::mpsc::UnboundedSender<()>,
+    cues: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Transport for SteppingConnect {
+    fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+        let cues = self.cues.lock();
+        self.reached.send(()).expect("connect observer");
+        cues.recv().expect("test cue");
+        cerastream_transport::progress::step();
+        self.reached.send(()).expect("step observer");
+        cues.recv().expect("test cue");
+        Ok(())
+    }
+
+    fn send(&self, bytes: &[u8]) -> Result<usize, TransportError> {
+        Ok(bytes.len())
+    }
+
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Err(TransportError::NotConnected)
+    }
+
+    fn stop(&self) {}
+}
+
+/// A fresh Start whose connect keeps completing steps keeps its ping: each
+/// completed resolve or dial renews the lifecycle holder's stamp, so only a
+/// step that never returns for twice the bound withholds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_whose_connect_keeps_progressing_keeps_the_ping() {
+    let (engine, _, server) = setup();
+    let mut launch = Peer::connect(&server).await;
+    let id = launch.prepare().await;
+    let bound = 2 * crate::engine::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+    let (reached, mut at) = tokio::sync::mpsc::unbounded_channel();
+    let (cue, cues) = std::sync::mpsc::channel();
+    let transport = Arc::new(SteppingConnect {
+        reached,
+        cues: parking_lot::Mutex::new(cues),
+    });
+    engine.set_test_session_factory(Arc::new(move || Ok(Session::fake(transport.clone()))));
+    launch.send("start", start_with(&id)).await;
+    timeout(Duration::from_secs(5), at.recv())
+        .await
+        .expect("the Start never began its connect")
+        .unwrap();
+    let locked = engine.now_ms();
+    // The rule counts engine milliseconds: the step must land on a later one.
+    let stepping = loop {
+        let now = engine.now_ms();
+        if now > locked {
+            break now;
+        }
+        std::hint::spin_loop();
+    };
+    cue.send(()).unwrap();
+    timeout(Duration::from_secs(5), at.recv())
+        .await
+        .expect("the connect never completed its step")
+        .unwrap();
+    let stepped = engine.now_ms();
+    let progressing = engine.watchdog_healthy_at(stepping + bound);
+    let stalled = engine.watchdog_healthy_at(stepped + bound + 1);
+    cue.send(()).unwrap();
+    let started = launch.next().await;
+    assert_eq!(started["result"]["attempt_id"], id, "{started}");
+    assert_eq!(
+        (progressing, stalled),
+        (true, false),
+        "(a step inside the bound, none past it)"
+    );
 }
 
 #[tokio::test]

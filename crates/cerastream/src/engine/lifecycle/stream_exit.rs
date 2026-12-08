@@ -199,11 +199,13 @@ impl Engine {
     /// restored too. The caller ends the stream under the returned guard, so a
     /// later save finds no identity.
     pub(super) fn restore_until_stable(&self, context: &str) -> parking_lot::MutexGuard<'_, Inner> {
+        let progress = self.lifecycle.progress();
         let mut restored = self.cfg.lock().audio.backend;
         loop {
             if let Err(error) = self.apply_audio_backend(restored) {
                 cerastream_core::jlog!(Error, "audio backend restore {context}: {error}");
             }
+            progress();
             #[cfg(test)]
             self.restore_pass_for_test();
             let inner = self.inner.lock();
