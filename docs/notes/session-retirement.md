@@ -37,16 +37,20 @@ the caller awaits. Dropping a waiting RPC future does not drop this owner.
 All three config-change teardown sites use the same mechanism. Release means:
 
 1. Ordered pipeline teardown, including successful NULL and control-thread joins.
-2. Egress worker completion, not the ordinary-stop detached-join fallback.
+2. Egress worker completion, not a detached egress join.
 3. Session field destruction, including the independent program-audio bridge's
    NULL transition and the transport destructor's native-handle reaper join.
-4. Meter handback and preview-leg cleanup/rearm on the retained blocking task.
+4. Meter handback, preview-leg cleanup/rearm and saved audio backend settlement.
 
-Only a successful completed task releases the admission fence. Native failure
-retains the failed Session; a task panic latches the fence rather than pretending
-to acknowledge release. No driver cancellation or forced native resource reuse is
-introduced. Preview's existing session-mode fence remains set until cleanup, and
-the engine's `LegControl` adapter returns `device-busy` during retirement.
+The retirement slot starts a 15 s deadline at custody transfer, distinct from
+the 5 s Stop reply wait. The meter's stopping step, native release, capture
+and preview handback, and audio backend restore run on owned threads outside
+the Tokio blocking pool. An outgoing graph in Apply or capture recovery goes
+into the slot before the meter step, just like an explicit Stop. Their receipts
+share that deadline. Unconfirmed release quarantines the slot
+and closes media admission before publication, for every cause. A send
+admitted earlier can still return. There is no driver cancellation, parallel
+retry or forced resource reuse. Only verified release clears the fence.
 
 New program starts remain `AlreadyStreaming`; EDID writes remain capture-active;
 audio-backend reload persists the next-session choice without switching the active
@@ -55,25 +59,46 @@ ordinary Stop, the bounded reply reports pending until release, and the retained
 owner publishes one matching release or quarantine receipt via
 [lifecycle status](../adr/schema.md#ordinary-stop-retirement-additive-unreleased).
 Its absence from the ordinary heartbeat is not a new lifecycle decision.
-Shutdown waits for owned retirement, subject to the service's existing
-process-stop deadline.
+SIGTERM retires a legacy stream through the same slot even without a prior
+Stop; shutdown alone does not create Stop history. A separate signal thread
+exits the process with failure if graceful shutdown has not exited within
+20 s of signal receipt. It does not join a native worker or run destructors.
+This is a last resort for a blocked main loop, accepted job or destructor.
+An exit forced before the engine can publish an end is not a Stop receipt.
 
-Retained teardown has one 600 ms EOS budget starting at the beginning of the
-unwind. It includes dispatch, not just the wait for the program appsink. If
-dispatch returns but the sink does not reach EOS in time, teardown continues to
-NULL and can still report `released` after cleanup. If dispatch cannot be
-confirmed by the deadline, teardown does not race it with NULL. The retirement
-slot keeps the session fenced and publishes `quarantined` for an accepted Stop.
-The native dispatch thread keeps its graph references but is not joined by
-the runtime. A late return does not clear the fence; recovery requires a service
-restart.
+The EOS worker gets a 600 ms media flush target starting at unwind entry.
+It owns both the synchronous send and every appsink probe. A responsive sink
+that has not seen EOS by the target does not prevent verified NULL and normal
+release. If earlier setup has used the target, there is no EOS send to wait
+for. If an outstanding send or observation has no receipt by the 1,500 ms
+native cutoff, the owner does not attempt NULL. The worker keeps its graph
+references. A late return does not clear quarantine or replay EOS.
+
+The September 19 ROCK 5B+ measurements behind the 600 ms flush target covered
+ten H.264/H.265 sessions at 1080p30/60 and 2160p30/60, with EOS phases of
+136–304 ms. That timer included dispatch in its log but bounded only the
+post-dispatch observation. Later ROCK 5B+ outage measurements logged EOS
+at 116–140 ms and Stop to the tail marker up to 5.954 s. Neither series
+measured a loaded-device dispatch tail or an exact end-to-end release
+percentile. The native EOS cutoff leaves nearly five times the historical
+maximum without extending the media flush target; the slot leaves more than
+twice the longest recorded Stop-to-tail interval. These are conservative
+engineering margins, not a measured false-quarantine rate.
 
 The normal 200 ms supervision loop polls completion with `try_lock` and
 `JoinSet::try_join_next`. It performs no native destruction, join wait or preview
 build. The transaction's own bounded waiter polls the same owner while holding
 lifecycle serialization. An outstanding or failed retirement withholds watchdog
 pings even if a config-change path already reports Idle; successful reap restores the
-ordinary idle health policy. Systemd remains the sole restart authority.
+ordinary idle health policy. Systemd remains the restart authority. The slot
+deadline starts after lifecycle admission, not at the instant an RPC is sent.
+The same native deadline covers the initial unwind of a failed legacy Start;
+a Stop targeting that launch sees quarantine if its native work never returns.
+An earlier Start, Apply or capture recovery that holds lifecycle or the engine
+lock can still delay admission. In particular, live capture loss can take the
+engine lock before native graph edits. These are not calls the Stop retirement
+owner can cancel. The SIGTERM process backstop does not depend on those locks;
+it cannot publish a receipt on behalf of a blocked engine.
 
 ## Retiring during reconnect
 
@@ -148,12 +173,8 @@ timeout 90s cargo nextest run -p cerastream \
 
 ## Deliberate limits
 
-The existing 5,000 ms teardown deadline and 65,000 ms declared transaction bound,
-config-change failure vocabulary and normal stop ordering remain unchanged. Unscoped stop's
-bounded egress join can still detach a stalled send; that separate trade-off is not
-redefined here. Config-change retirement does not use that escape, since it cannot
-honestly declare a complete release while an old worker still owns its transport.
-Unbounded native start/build failures and final process destruction are not made
-cancellable by this change. A permanent wedge requires service restart. No board,
-release, deployment, image pin, hardware qualification or RSS-bound claim follows
-from these host tests.
+The existing 5,000 ms reply/transaction teardown wait, 65,000 ms transaction
+bound and config-change failure vocabulary remain unchanged. Native work is
+not cancellable just because a caller or the slot stops waiting. A quarantined
+instance requires a service restart. These host tests are not a hardware or
+installed-package qualification.

@@ -35,6 +35,9 @@ sending `subscribe-events` `authority`, a targeted `stop` or `reload-config`
 effect, and a flagged reload writes nothing for another stream. Without those
 parameters every reply and frame is unchanged. See
 [the wire contract](../adr/schema.md#lifecycle-authority-0300).
+A matched `quarantined` end is final for that engine instance. Keep Start
+blocked until the streaming service restarts and a fresh authority snapshot
+from the replacement instance proves vacancy. Do not retry Stop to clear it.
 
 **Change receipts (schema 0.30.0) [EXISTS; host tests only].** Require the
 running engine's `CHANGE_RECEIPT_FEATURE` (`change-receipt`) before sending

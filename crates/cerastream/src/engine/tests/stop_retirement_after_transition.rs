@@ -2,6 +2,37 @@ use cerastream_ipc::events::TransitionKind;
 
 use super::*;
 
+#[tokio::test]
+async fn recovery_transfers_the_graph_before_waiting_for_the_meter() {
+    let pending = PendingStop::hold(false).await;
+    let (locked, entered) = oneshot::channel();
+    let (unlock, held) = oneshot::channel::<()>();
+    let meter = Arc::clone(&pending.engine.audio_meter);
+    let holder = std::thread::spawn(move || {
+        let _guard = meter.lock();
+        locked.send(()).unwrap();
+        let _ = held.blocking_recv();
+    });
+    entered.await.unwrap();
+    let (mut stopping, _) = crate::engine::meter_bridge::seam::arm(&pending.engine.audio_meter);
+    lifecycle_authority::request_transition(&pending.engine, TransitionKind::Suspend);
+    timeout(Duration::from_secs(3), stopping.recv())
+        .await
+        .expect("recovery reached the meter")
+        .expect("the meter entry signal");
+    let retained = {
+        let inner = pending.engine.inner.lock();
+        inner.session.is_none() && inner.retiring.is_some()
+    };
+    drop(unlock);
+    holder.join().unwrap();
+    assert!(
+        retained,
+        "the meter blocked recovery before the retirement slot"
+    );
+    pending.release.send(()).expect("release the old graph");
+}
+
 pub(super) async fn change_config_timeout(quarantine: bool) -> PendingStop {
     let mut pending = PendingStop::hold(quarantine).await;
     let mut config_events = Peer::connect(&pending.server).await;

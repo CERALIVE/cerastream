@@ -12,11 +12,13 @@
 //! * ONLY a successful `transport.send` records egress liveness. Retained bytes
 //!   and dropped bytes NEVER do, which is what makes the watchdog backstop mean
 //!   something again (§9.1);
-//! * shutdown is bounded: [`join_bounded`] never waits past its deadline.
+//! * shutdown joins egress on the retained native worker, not on the control plane.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
+#[cfg(test)]
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -45,6 +47,7 @@ use super::{mark_chunk_discontinuous, Engine, Inner};
 /// §3.3) — and still leave room inside the 5 000 ms config-change teardown
 /// deadline. An overrun detaches the thread rather than waiting: `TimeoutStopSec`
 /// does not forgive.
+#[cfg(test)]
 pub(crate) const EGRESS_JOIN_DEADLINE_MS: u64 = 2_500;
 
 /// How long the worker parks when there is nothing to send, no reconnect to
@@ -553,6 +556,7 @@ fn absorb_into_spool_tail(worker: &EgressWorker, spool: &DiskSpool, buf: &mut Ve
 
 /// Join `handle` but never past `deadline`; `false` when the deadline expired and
 /// the thread was detached instead (§7.5).
+#[cfg(test)]
 pub(crate) fn join_bounded(
     handle: JoinHandle<()>,
     finished: &AtomicBool,

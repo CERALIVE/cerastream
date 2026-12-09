@@ -38,7 +38,7 @@ use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
-use super::{teardown_off_worker, Engine, Inner, Session};
+use super::{Engine, Inner, Session};
 
 mod failed_launch;
 mod projection;
@@ -155,22 +155,6 @@ async fn play_graph(
     })
     .await
     .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
-}
-
-// Preserve the legacy partial-Start unwind. Scoped graphs use retained release.
-async fn unwind_legacy_start(inner: &parking_lot::Mutex<Inner>, session: &mut Session) {
-    inner.lock().assembling = None;
-    let pipeline = session.pipeline.clone();
-    let transport = Arc::clone(&session.transport);
-    let router = session.allocation_router.take();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(router) = router {
-            router.close();
-        }
-        let _ = pipeline.set_state(gst::State::Null);
-        transport.stop();
-    })
-    .await;
 }
 
 impl Engine {

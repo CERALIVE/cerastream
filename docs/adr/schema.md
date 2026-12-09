@@ -1675,7 +1675,7 @@ and replies `{state, attempt_id, outcome}`:
 | `not_started` | A prepared ID that never started; its reservation is removed. |
 | `released` | The identity ended and its resources were released. |
 | `retiring` | Its retained release is outstanding, or a Stop for it is already in progress. |
-| `quarantined` | Its release failed; the Start fence stays. |
+| `quarantined` | Release failed or could not be verified. The current engine will not admit another Start; the streaming service must restart. |
 | `not_target` | Nothing matches; nothing changed. |
 
 A repeated Stop for the same identity keeps the first recorded cause. An
@@ -1683,6 +1683,18 @@ operator repeat after a client Stop still cuts in like an operator Stop: it
 closes session media admission and cuts into capture recovery. While its stream
 is still held a repeat replies at once with its current outcome; the transaction
 bound above lists the Stops that wait.
+
+A matching `quarantined` is terminal for that engine instance, whether it
+arrives in the targeted reply, `last_end`, or a correlated `stop_settlement`.
+New media sends are closed before publication. This is not proof that a send
+already admitted has returned or that the graph released. A retry or camera
+replug does not clear the fence. After the service restarts, use a fresh
+negotiated authority snapshot from the replacement instance and require
+`vacant: true` before offering Start (and finish any client-owned cleanup).
+A changed `hello.instance_id` alone is not readiness, and `previous_stream`
+is history, not evidence of current occupancy or success of the old Stop.
+An untargeted Stop may instead return `cerastream.internal`; that generic
+error is not by itself proof of quarantine.
 
 `reload-config` accepts `live_only: true` with a required `stream_id`. A flagged
 request never installs an idle reload and never waits for the lifecycle lock.

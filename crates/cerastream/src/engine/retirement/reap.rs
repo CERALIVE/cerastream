@@ -20,7 +20,13 @@ impl Engine {
     pub(in crate::engine) fn reap_session_retirement(&self, inner: &mut Inner) -> bool {
         let reaped = self.reap_slot(inner);
         // Vacancy and the recorded end change here without a lifecycle edge.
-        self.publish_authority(inner);
+        if !inner
+            .retiring
+            .as_ref()
+            .is_some_and(|slot| slot.quiet_shutdown)
+        {
+            self.publish_authority(inner);
+        }
         reaped
     }
 
@@ -36,6 +42,7 @@ impl Engine {
             }
             let identity = retiring.identity();
             let stop_pending = retiring.stop_pending;
+            let quiet_shutdown = std::mem::take(&mut retiring.quiet_shutdown);
             let dropped = match (&retiring.failure, retiring.idle_reload.as_mut()) {
                 (Some(failure), Some(reload)) => {
                     let (error, agreement) = match failure {
@@ -62,10 +69,10 @@ impl Engine {
                     stop_pending,
                     Holder::KeptSlot,
                     |_, settlement| {
-                        settlement.map(|settlement| {
+                        (settlement.is_some() || quiet_shutdown).then(|| {
                             Event::status(StreamState::Stopping, false, None)
-                                .with_attempt(Some(id))
-                                .with_stop_settlement(Some(settlement))
+                                .with_attempt(settlement.as_ref().map(|_| id))
+                                .with_stop_settlement(settlement)
                         })
                     },
                 );

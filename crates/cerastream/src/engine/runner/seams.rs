@@ -27,6 +27,8 @@ pub(in crate::engine) struct Seams {
     pub(in crate::engine) fail_before_claim: Mutex<Option<mpsc::Sender<()>>>,
     /// Park the next handback task before it waits for its native release.
     pub(in crate::engine) handback: Mutex<Option<Hold>>,
+    /// Short bound for a test that deliberately leaves a native stage blocked.
+    pub(in crate::engine) retirement_limit: Mutex<Option<std::time::Duration>>,
     /// Record, as the next reaper replies to an idle reload (under `inner`),
     /// whether the Bus already holds the vacancy.
     pub(in crate::engine) before_reload_reply: Mutex<Option<mpsc::Sender<bool>>>,

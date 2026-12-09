@@ -277,9 +277,6 @@ async fn attempt_and_gate(
 async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<Instant> {
     let deadline = Instant::now() + deadlines.teardown();
     engine.known_good.lock().forget_candidate();
-    if engine.inner.lock().session.is_some() {
-        engine.meter_stream_stopping().await;
-    }
     engine.retire_session();
     engine
         .teardown_until(deadline)

@@ -1,15 +1,5 @@
-//! Session teardown — the ADR-0005 ordered unwind, and its BOUNDED variant.
-//!
-//! Extracted from the engine facade so the transactional config change (Todo 9)
-//! has one place to reach for both shapes:
-//!
-//! * [`teardown_off_worker`] — the unchanged, UNBOUNDED unwind `stop`/`shutdown`
-//!   use. It blocks for as long as the pipeline takes; the async worker stays
-//!   free because the whole sequence runs on a `spawn_blocking` thread.
-//! * [`super::Engine::teardown_bounded`] — the same unwind under a deadline. A config-change
-//!   transaction cannot afford an unbounded phase: its whole point is a bound the
-//!   orchestrator can size a timeout from. An overrun is NOT retried and does NOT
-//!   fall through to building a replacement session — see [`TeardownTimeout`].
+//! Session teardown in ADR-0005 order. The retirement slot owns the native
+//! worker and the deadline for acknowledging release.
 //!
 //! # The stop tail
 //!
@@ -60,7 +50,7 @@ use gstreamer_app as gst_app;
 
 use cerastream_transport::Transport;
 
-use super::egress::{join_bounded, EgressHandles, EGRESS_JOIN_DEADLINE_MS};
+use super::egress::EgressHandles;
 use super::Session;
 
 /// How long to wait for EOS to travel the graph and leave `mpegtsmux` with a
@@ -78,6 +68,10 @@ use super::Session;
 /// instead would re-truncate precisely the configurations that are slowest to
 /// drain, which is the defect this exists to fix.
 pub(crate) const DRAIN_EOS_MS: u64 = 600;
+
+/// Allow native dispatch/observation more time than the media flush target.
+/// The 304 ms Rock 5B+ maximum was not measured under representative load.
+const NATIVE_EOS_LIMIT: Duration = Duration::from_millis(1_500);
 
 /// How long to let the egress worker finish the chunks the EOS flush just handed
 /// it. Short by construction: these are the last few kilobytes of one access
@@ -97,6 +91,11 @@ pub(crate) const DRAIN_SEND_BUFFER_MS: u64 = 300;
 /// Poll cadence shared by all three drains. Two milliseconds keeps the common
 /// path's overshoot under the granularity of anything that measures it.
 const DRAIN_POLL_MS: u64 = 2;
+
+#[cfg(test)]
+pub(in crate::engine) static SINK_PROBE_HOLDS: parking_lot::Mutex<
+    Vec<(gst::Element, super::runner::seams::Hold)>,
+> = parking_lot::Mutex::new(Vec::new());
 
 /// What one bounded drain achieved. Carried (rather than a bare `bool`) so the
 /// teardown log distinguishes "there was nothing to wait for" from "we gave up",
@@ -121,10 +120,7 @@ impl DrainOutcome {
     }
 }
 
-/// A teardown that did not finish inside its deadline.
-///
-/// The engine retains the blocking task and its admission fence. There is no safe
-/// way to abort a native NULL transition; only successful completion releases it.
+/// A teardown that did not prove release inside the caller's wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TeardownTimeout;
 
@@ -166,49 +162,54 @@ fn wait_until(
 pub(crate) fn drain_pipeline_eos(
     pipeline: &gst::Pipeline,
     program_sink: &gst::Element,
-    budget: EosBudget,
+    deadline: Instant,
 ) -> io::Result<DrainOutcome> {
-    let Some(appsink) = program_sink.downcast_ref::<gst_app::AppSink>() else {
+    let Ok(appsink) = program_sink.clone().downcast::<gst_app::AppSink>() else {
         return Ok(DrainOutcome::Skipped("program sink is not an appsink"));
     };
-    let (skipped, remaining) = match budget {
-        EosBudget::Retained(deadline) => {
-            if Instant::now() >= deadline {
-                return Ok(DrainOutcome::TimedOut);
-            }
-            let pipeline = pipeline.clone();
-            let appsink = appsink.clone();
-            let (complete, receipt) = mpsc::sync_channel(1);
-            // Sending EOS can hold the bin's state lock while waiting for a
-            // source streaming task. Never make runtime shutdown join it.
-            let _worker = thread::Builder::new()
-                .name("program-eos".into())
-                .spawn(move || {
-                    let skipped = dispatch_eos(&pipeline, &appsink);
-                    drop((pipeline, appsink));
-                    let _retirement = complete.send(skipped);
-                })?;
-            let skipped = receipt
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(io::Error::other)?;
-            (skipped, deadline.saturating_duration_since(Instant::now()))
-        }
-        EosBudget::Direct(wait) => (dispatch_eos(pipeline, appsink), wait),
-    };
-    Ok(skipped.unwrap_or_else(|| {
-        wait_until(
-            remaining,
-            || appsink.is_eos().then_some(DrainOutcome::Complete),
-            thread::sleep,
-        )
-    }))
+    if Instant::now() >= deadline {
+        return Ok(DrainOutcome::TimedOut);
+    }
+    let pipeline = pipeline.clone();
+    let (complete, receipt) = mpsc::sync_channel(1);
+    // Dispatch and every probe share native custody. Only the receipt can
+    // authorize NULL; timeout must never start a state change on that graph.
+    let _worker = thread::Builder::new()
+        .name("program-eos".into())
+        .spawn(move || {
+            let outcome = dispatch_eos(&pipeline, &appsink)
+                .unwrap_or_else(|| observe_eos(&appsink, deadline));
+            drop((pipeline, appsink));
+            let _retirement = complete.send(outcome);
+        })?;
+    let extra = NATIVE_EOS_LIMIT.saturating_sub(Duration::from_millis(DRAIN_EOS_MS));
+    receipt
+        .recv_timeout((deadline + extra).saturating_duration_since(Instant::now()))
+        .map_err(io::Error::other)
 }
 
-pub(crate) enum EosBudget {
-    /// A deadline shared by dispatch and drain, with a slot to quarantine on failure.
-    Retained(Instant),
-    /// The unretained unwind has no place to quarantine an outstanding send.
-    Direct(Duration),
+fn observe_eos(appsink: &gst_app::AppSink, deadline: Instant) -> DrainOutcome {
+    while Instant::now() < deadline {
+        #[cfg(test)]
+        {
+            let hold = {
+                let mut holds = SINK_PROBE_HOLDS.lock();
+                holds
+                    .iter()
+                    .position(|(sink, _)| sink == appsink.upcast_ref::<gst::Element>())
+                    .map(|index| holds.swap_remove(index).1)
+            };
+            super::runner::seams::park(hold);
+        }
+        if appsink.is_eos() {
+            return DrainOutcome::Complete;
+        }
+        thread::sleep(
+            Duration::from_millis(DRAIN_POLL_MS)
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    DrainOutcome::TimedOut
 }
 
 fn dispatch_eos(pipeline: &gst::Pipeline, appsink: &gst_app::AppSink) -> Option<DrainOutcome> {
@@ -274,31 +275,26 @@ pub(crate) fn drain_send_buffer(transport: &dyn Transport, deadline: Duration) -
 }
 
 impl Session {
+    /// Fixture-only unwind for graphs not installed into the engine.
+    #[cfg(test)]
+    pub(crate) fn teardown(&mut self) {
+        self.cancel_reconnect();
+        let _ = self.unwind(false);
+    }
+
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
     /// the pipeline to NULL (which ends the appsink → transport sends), then close
     /// the transport, then stop the bus reader.
     ///
     /// Each of the three discard points is preceded by its bounded drain, so the
     /// stream ends on an access-unit boundary (see the module header).
-    pub(crate) fn teardown(&mut self) {
-        self.cancel_reconnect();
-        let _ = self.unwind(false);
-    }
-
-    /// Config-change has an outer deadline and retains this worker across timeout,
-    /// so unlike ordinary stop it can keep ownership of an unfinished egress join.
     pub(super) fn teardown_retained(&mut self) -> bool {
         self.unwind(true)
     }
 
     fn unwind(&mut self, retain_egress: bool) -> bool {
         let eos_started = Instant::now();
-        let eos_budget = Duration::from_millis(DRAIN_EOS_MS);
-        let eos_budget = if retain_egress {
-            EosBudget::Retained(eos_started + eos_budget)
-        } else {
-            EosBudget::Direct(eos_budget)
-        };
+        let eos_budget = eos_started + Duration::from_millis(DRAIN_EOS_MS);
         let mut released = true;
         // First: no native step opens on this graph, and every admitted one ends.
         self.native.retire(retain_egress);
@@ -320,7 +316,7 @@ impl Session {
                 // still-owned session to its retirement slot for quarantine.
                 cerastream_core::jlog!(
                     Error,
-                    "teardown: native EOS dispatch unconfirmed ({error}); skipping pipeline NULL"
+                    "teardown: native EOS work unconfirmed ({error}); skipping pipeline NULL"
                 );
                 return false;
             }
@@ -369,8 +365,8 @@ impl Session {
         // socket whose `SRTO_LINGER` is libsrt's LIVE-mode `{0, 0}` default and
         // DISCARDS whatever it still had buffered, so calling it under a live
         // worker throws away bytes the worker was about to account for; and the
-        // join must be BOUNDED, because one blocking `srt_send` was measured at
-        // ~2.0 s and `TimeoutStopSec` does not forgive. Closing the ring is what
+        // join cannot keep the slot pending. The slot owns that deadline.
+        // Closing the ring is what
         // makes the worker leave `next_unsent` at once — hence the drain first.
         let ring_started = Instant::now();
         let ring = drain_egress_ring(&self.egress, Duration::from_millis(DRAIN_RING_MS));
@@ -380,14 +376,19 @@ impl Session {
         #[cfg(test)]
         self.egress.reach_ring_drain_checkpoint();
         if let Some(h) = self.egress_thread.take() {
-            if retain_egress {
-                released &= h.join().is_ok();
-            } else {
-                join_bounded(
+            #[cfg(test)]
+            if !retain_egress {
+                super::egress::join_bounded(
                     h,
                     &self.egress.finished,
-                    Duration::from_millis(EGRESS_JOIN_DEADLINE_MS),
+                    Duration::from_millis(super::egress::EGRESS_JOIN_DEADLINE_MS),
                 );
+            } else {
+                released &= h.join().is_ok();
+            }
+            #[cfg(not(test))]
+            {
+                released &= h.join().is_ok();
             }
         }
         let sndbuf_started = Instant::now();
@@ -409,18 +410,4 @@ impl Session {
         }
         released
     }
-}
-
-/// Run a session's blocking [`Session::teardown`] (thread joins + the GStreamer
-/// NULL transition + transport close) on a `spawn_blocking` thread, so the async
-/// IPC worker that called `stop`/`shutdown` stays free to answer other RPCs. The
-/// whole ADR-0005 ordered sequence (pipeline NULL → transport close) lives inside
-/// the single closure, never split.
-pub(crate) async fn teardown_off_worker(mut session: Session) {
-    let _ = tokio::task::spawn_blocking(move || {
-        session.teardown();
-        drop(session);
-        crate::memory_policy::after_session_drop();
-    })
-    .await;
 }

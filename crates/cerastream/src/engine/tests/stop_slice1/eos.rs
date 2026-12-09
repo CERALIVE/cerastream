@@ -7,6 +7,7 @@ mod gated_pipeline {
     #[derive(Default)]
     pub struct Pipeline {
         pub(super) send: parking_lot::Mutex<Option<(Hold, mpsc::Sender<bool>)>>,
+        pub(super) closing: parking_lot::Mutex<Option<Hold>>,
     }
 
     #[glib::object_subclass]
@@ -22,6 +23,20 @@ mod gated_pipeline {
     impl PipelineImpl for Pipeline {}
 
     impl ElementImpl for Pipeline {
+        fn change_state(
+            &self,
+            step: gst::StateChange,
+        ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::ReadyToNull {
+                let hold = self.closing.lock().take();
+                if let Some((entered, release)) = hold {
+                    entered.send(()).unwrap();
+                    let _opened = release.recv();
+                }
+            }
+            self.parent_change_state(step)
+        }
+
         fn send_event(&self, event: gst::Event) -> bool {
             if event.type_() != gst::EventType::Eos {
                 return self.parent_send_event(event);
@@ -107,6 +122,159 @@ async fn stop_releases_after_a_late_sink_eos_misses_the_drain_deadline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnecting_the_stop_caller_does_not_cancel_eos_or_release() {
     check_release(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_quarantines_a_blocked_sink_probe_without_requesting_null() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, _) = install_playing(&engine, pipeline.upcast_ref(), true).await;
+    let (hold, (entered, release)) = seam();
+    let sink = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .program_sink
+        .clone();
+    crate::engine::teardown::SINK_PROBE_HOLDS
+        .lock()
+        .push((sink, hold));
+    let (closing, (at_null, allow_null)) = seam();
+    *pipeline.imp().closing.lock() = Some(closing);
+    let (mut observer, _) = observe(&server).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.send("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    reached(entered).await;
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| f["last_end"]["stream_id"] == id),
+    )
+    .await;
+    let null_while_blocked = at_null.try_recv().is_ok();
+    drop(release);
+    drop(allow_null);
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_end(
+        &end.expect("blocked sink observation held the end"),
+        &id,
+        "quarantined",
+        "operator",
+    );
+    assert!(
+        !null_while_blocked,
+        "NULL raced with the native observation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_quarantine_closes_media_before_the_end_is_observable() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, _) = install_playing(&engine, pipeline.upcast_ref(), true).await;
+    let media = engine.inner.lock().session.as_ref().unwrap().egress.clone();
+    let (gate, (entered, release)) = seam();
+    let (returned, done) = mpsc::channel();
+    *pipeline.imp().send.lock() = Some((gate, returned));
+    let (mut observer, _) = observe(&server).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.send("stop", json!({"attempt_id": id, "cause": "client"}))
+        .await;
+    reached(entered).await;
+    assert!(
+        !media.sends_closed.load(Ordering::Acquire),
+        "an orderly client Stop may still drain its tail"
+    );
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    let closed_at_end = media.sends_closed.load(Ordering::Acquire);
+    release.send(()).unwrap();
+    done.recv_timeout(BOUND).unwrap();
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_end(&end, &id, "quarantined", "client");
+    assert!(closed_at_end, "a quarantined session still admits sends");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_without_a_prior_stop_quarantines_a_blocked_legacy_eos() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, _) = install_playing(&engine, pipeline.upcast_ref(), true).await;
+    let (gate, (entered, release)) = seam();
+    let (returned, done) = mpsc::channel();
+    *pipeline.imp().send.lock() = Some((gate, returned));
+    let (mut observer, _) = observe(&server).await;
+    let shutdown = tokio::spawn(async move { engine.shutdown().await });
+    reached(entered).await;
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| f["last_end"]["stream_id"] == id),
+    )
+    .await;
+    release.send(()).unwrap();
+    done.recv_timeout(BOUND).unwrap();
+    timeout(BOUND, shutdown).await.unwrap().unwrap();
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_end(
+        &end.expect("legacy shutdown never published its end"),
+        &id,
+        "quarantined",
+        "engine",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_quarantines_if_program_null_does_not_return() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, _) = install_playing(&engine, pipeline.upcast_ref(), false).await;
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    let (closing, (entered, release)) = seam();
+    *pipeline.imp().closing.lock() = Some(closing);
+    let (mut observer, _) = observe(&server).await;
+    let mut peer = Peer::connect(&server).await;
+    peer.send("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    reached(entered).await;
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| f["last_end"]["stream_id"] == id),
+    )
+    .await;
+    drop(release);
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_end(
+        &end.expect("blocked NULL held the end"),
+        &id,
+        "quarantined",
+        "operator",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_quarantines_if_capture_and_preview_handback_never_acknowledges() {
+    let (engine, _, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut peer).await;
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    let (entered, release) = arm(&engine.runner.seams.handback);
+    let (mut observer, _) = observe(&server).await;
+    peer.send("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    reached(entered).await;
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| f["last_end"]["stream_id"] == id),
+    )
+    .await;
+    release.send(()).unwrap();
+    assert_end(
+        &end.expect("blocked handback held the end"),
+        &id,
+        "quarantined",
+        "operator",
+    );
 }
 
 async fn check_release(withhold_eos: bool, disconnect: bool) {

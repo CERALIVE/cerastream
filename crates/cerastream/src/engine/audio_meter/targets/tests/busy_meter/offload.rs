@@ -401,6 +401,14 @@ fn a_repayment_never_repeats_the_level_its_own_tick_publishes() {
         joiner
             .subscribe_audio("the joiner subscribes while the meter is busy")
             .await;
+        // The hydration is done after the subscribe reply, before the next RPC.
+        let hydrated = joiner
+            .before_reply("the joiner's hydration completes while the meter is busy")
+            .await;
+        assert!(
+            hydrated.is_empty(),
+            "hydrated with a stale level: {hydrated:?}"
+        );
         drop(held);
         post_level(&card, NEXT_RMS);
         tick_at(&engine, now + Duration::from_secs(1));

@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::StreamState;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use super::{teardown_off_worker, Engine};
+use super::Engine;
 
 /// Admission and task lifetime, independent of the response waiter.
 #[derive(Default)]
@@ -102,43 +101,11 @@ impl Engine {
         let _lifecycle = self.lifecycle.lock().await;
         let retire = {
             let inner = self.inner.lock();
-            // A legacy stream with an accepted Stop ends with its cause, retired.
-            inner.attempt_owner.is_some()
-                || inner
-                    .legacy_stream
-                    .as_ref()
-                    .is_some_and(|legacy| legacy.record.accepted())
+            inner.session.is_some() || inner.current_record().is_some()
         };
         if retire {
             self.retire_current_stream(true);
         }
-        let idle_reload = self
-            .inner
-            .lock()
-            .retiring
-            .as_ref()
-            .is_some_and(super::retirement::SessionRetirement::has_idle_reload);
-        if idle_reload {
-            let budget = self.change_deadlines.lock().teardown();
-            let _settlement = self.teardown_bounded(budget).await;
-        } else {
-            self.await_session_retirement().await;
-        }
-        // A failed native release remains fenced for the rest of this process.
-        if self.inner.lock().retiring.is_some() {
-            return;
-        }
-        let session = {
-            let mut inner = self.inner.lock();
-            inner.write_state(StreamState::Stopping);
-            inner.current_params = None;
-            inner.session.take()
-        };
-        self.known_good.lock().forget_candidate();
-        if let Some(session) = session {
-            teardown_off_worker(session).await;
-        }
-        self.preview_leg.leave_session();
-        self.inner.lock().write_state(StreamState::Idle);
+        self.await_session_retirement().await;
     }
 }

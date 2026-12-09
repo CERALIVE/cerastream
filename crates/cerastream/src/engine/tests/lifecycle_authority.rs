@@ -467,10 +467,24 @@ async fn g3_a_snapshot_subscriber_sees_todays_capture_transition() {
     );
     request_transition(&engine, TransitionKind::Suspend);
     entered(&gate).await;
-    gate.release.send(()).unwrap();
     let frame = hydrated.next().await["params"].clone();
     assert_status(&frame, "streaming", Some(&id), false);
-    assert!(statuses(&engine, &mut hydrated).await.is_empty());
+    assert_eq!(
+        frame["active_encode"]["capture"]["transition"]["kind"],
+        "suspend"
+    );
+    let extra = statuses(&engine, &mut hydrated).await;
+    assert!(
+        extra.is_empty(),
+        "unexpected frames before rebuild: {extra:?}"
+    );
+    gate.release.send(()).unwrap();
+    let rebuilt = hydrated.next().await["params"].clone();
+    assert_status(&rebuilt, "streaming", Some(&id), false);
+    assert_eq!(
+        rebuilt["active_encode"]["capture"]["transition"],
+        Value::Null
+    );
     let stop = operator.call("stop", Value::Null).await;
     assert_eq!(stop["result"], json!({"state":"idle"}), "{stop}");
 }

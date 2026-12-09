@@ -652,8 +652,15 @@ async fn audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind() {
     closing
         .recv_timeout(Duration::from_secs(5))
         .expect("the old capture closes");
-    live.h.engine.stop(None).await.unwrap();
-    drop(stopped);
+    let (retired, finish_stop) = live.h.mix.hold_at("before-program-eos");
+    let (stop, ()) = tokio::join!(live.h.engine.stop(None), async {
+        // The old close is still in flight when Stop retires the mix. Let it
+        // return before requiring the Stop to acknowledge verified handback.
+        reached(retired).await;
+        drop(stopped);
+        drop(finish_stop);
+    });
+    stop.unwrap();
     refused_unheard(request.await, &mut events);
 }
 

@@ -24,11 +24,25 @@ use super::stop_ledger::{Holder, StopRecord};
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session, SharedPreviewLeg};
 
+mod legacy_launch;
+mod native;
+
 /// A lifecycle holder making no progress, or a change's pre-lock READY trial
 /// running longer than twice the published change bound, is treated as stuck:
 /// withholding the ping lets systemd restart the engine instead of leaving every
 /// Stop queued behind the lifecycle lock.
 const STUCK_HOLD_MS: u64 = 2 * super::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
+
+/// Separate from the RPC reply budget: a slow release can still finish after a
+/// pending reply, but a slot must not retain an unpublished Stop indefinitely.
+pub(super) const NATIVE_RETIREMENT_LIMIT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReleaseAudio {
+    KeepBackend,
+    RestoreBackend,
+    QuietShutdown,
+}
 
 type TaskResult = Result<Option<AudioBackend>, RetirementFailure>;
 type TaskCell = Arc<Mutex<Option<TaskResult>>>;
@@ -67,9 +81,13 @@ pub(super) struct SessionRetirement {
     attempt: Option<Arc<AttemptOwner>>,
     /// A legacy identity this slot retired; it keeps the stream named until release.
     legacy: Option<LegacyStream>,
+    /// A failed launch's initial unwind is still in native custody. Never retry NULL.
+    _unconfirmed_launch: Option<Box<Session>>,
     stop_pending: bool,
     restore_audio: bool,
+    pub(super) quiet_shutdown: bool,
     deadline: Instant,
+    native_deadline: Instant,
     media: Option<super::authority::StopMedia>,
     native_released: Option<Arc<OnceLock<bool>>>,
     applied_backend: Option<AudioBackend>,
@@ -106,7 +124,12 @@ enum RetirementFailure {
         error: EngineError,
         agreement: Option<AudioBackend>,
     },
-    Worker(tokio::task::JoinError),
+    Unconfirmed {
+        stage: &'static str,
+        reason: &'static str,
+        _keep: std::sync::mpsc::Sender<()>,
+    },
+    Deadline,
     /// The task ended without a result: it panicked or never ran.
     Abandoned,
 }
@@ -122,6 +145,14 @@ impl SessionRetirement {
     }
 
     fn new(restore_audio: bool, deadline: Instant, runner: &Arc<Runner>) -> Self {
+        let native_limit = NATIVE_RETIREMENT_LIMIT;
+        #[cfg(test)]
+        let native_limit = runner
+            .seams
+            .retirement_limit
+            .lock()
+            .take()
+            .unwrap_or(native_limit);
         Self {
             task: JoinSet::new(),
             pending: Vec::new(),
@@ -129,9 +160,12 @@ impl SessionRetirement {
             failure: None,
             attempt: None,
             legacy: None,
+            _unconfirmed_launch: None,
             stop_pending: false,
             restore_audio,
+            quiet_shutdown: false,
             deadline,
+            native_deadline: Instant::now() + native_limit,
             media: None,
             native_released: None,
             applied_backend: None,
@@ -150,10 +184,28 @@ impl SessionRetirement {
         }
     }
 
-    fn spawn_blocking(&mut self, body: impl FnOnce() -> TaskResult + Send + 'static) {
+    fn spawn_native(
+        &mut self,
+        stage: &'static str,
+        body: impl FnOnce() -> TaskResult + Send + 'static,
+    ) {
         let completion = self.completion();
-        self.task
-            .spawn_blocking_on(move || completion.finish(body()), &self.runtime);
+        let work = native::run(self.native_deadline, stage, body);
+        self.task.spawn_on(
+            async move {
+                let result = work.await;
+                #[cfg(not(test))]
+                completion.finish(result);
+                // The test seam parks after storing the result, before its kick.
+                #[cfg(test)]
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || completion.finish(result)).await
+                {
+                    std::panic::resume_unwind(error.into_panic());
+                }
+            },
+            &self.runtime,
+        );
     }
 
     fn apply_backend(
@@ -169,6 +221,7 @@ impl SessionRetirement {
         let completion = self.completion();
         let inner = Arc::clone(&engine.inner);
         let after_pass = engine.runner.in_pass().then(|| Arc::clone(&engine.runner));
+        let deadline = self.native_deadline;
         #[cfg(test)]
         let waits = after_pass
             .as_ref()
@@ -178,8 +231,6 @@ impl SessionRetirement {
             .as_ref()
             .and_then(|_| engine.runner.seams.before_quiet.lock().take());
         let apply = async move {
-            // The restore starts once the section that scheduled it released `inner`.
-            drop(inner.lock());
             // A pass's restore starts once that pass, any re-run it owes and the
             // kicks still owed by the results it took have ended. A kick this
             // wait cannot see (an acceptance, a lifecycle release, a lost-lifecycle
@@ -199,7 +250,9 @@ impl SessionRetirement {
                 }
                 runner.quiet().await;
             }
-            tokio::task::spawn_blocking(move || {
+            native::run(deadline, "audio-backend-restore", move || {
+                // Never wait for a holder of the engine lock on a Tokio worker.
+                drop(inner.lock());
                 super::audio_backend::apply_audio_backend(&monitor, &meter, backend).map_err(
                     |error| {
                         let active = monitor.lock().active_backend();
@@ -207,17 +260,24 @@ impl SessionRetirement {
                             active.filter(|backend| meter.lock().configured_backend() == *backend);
                         RetirementFailure::BackendApply { error, agreement }
                     },
-                )
+                )?;
+                Ok(Some(backend))
             })
-            .await
-            .map_err(RetirementFailure::Worker)??;
+            .await?;
             #[cfg(test)]
             passes.fetch_add(1, Ordering::SeqCst);
             before_commit.await;
             Ok(Some(backend))
         };
-        self.task
-            .spawn_on(async move { completion.finish(apply.await) }, &self.runtime);
+        self.task.spawn_on(
+            async move {
+                let result = tokio::time::timeout_at(deadline, apply)
+                    .await
+                    .unwrap_or(Err(RetirementFailure::Deadline));
+                completion.finish(result);
+            },
+            &self.runtime,
+        );
     }
 
     pub(super) fn track_attempt(&mut self, owner: Arc<AttemptOwner>) {
@@ -321,6 +381,10 @@ impl SessionRetirement {
     }
 
     fn fail(&mut self, failure: RetirementFailure) {
+        self.cut_in_media();
+        if let Some(native) = &self.native_released {
+            native.get_or_init(|| false);
+        }
         match &failure {
             RetirementFailure::Native { .. } => cerastream_core::jlog!(
                 Error,
@@ -329,9 +393,13 @@ impl SessionRetirement {
             RetirementFailure::BackendApply { error, .. } => {
                 cerastream_core::jlog!(Error, "audio backend settlement apply failed: {error}")
             }
-            RetirementFailure::Worker(error) => cerastream_core::jlog!(
+            RetirementFailure::Unconfirmed { stage, reason, .. } => cerastream_core::jlog!(
                 Error,
-                "session retirement worker failed: {error}; lifecycle remains fenced"
+                "session retirement at {stage}: {reason}; lifecycle remains fenced"
+            ),
+            RetirementFailure::Deadline => cerastream_core::jlog!(
+                Error,
+                "session retirement exceeded the deadline; lifecycle remains fenced"
             ),
             RetirementFailure::Abandoned => cerastream_core::jlog!(
                 Error,
@@ -387,14 +455,18 @@ impl Engine {
         let preview = Arc::clone(&self.preview_leg);
         let meter = Arc::clone(&self.audio_meter);
         let bus = Arc::clone(&self.bus);
+        let deadline = retiring.native_deadline;
         #[cfg(test)]
         let hold = self.runner.seams.handback.lock().take();
-        retiring.spawn_blocking(move || {
+        retiring.spawn_native("capture-preview-handback", move || {
             #[cfg(test)]
             super::runner::seams::park(hold);
             if native.is_some_and(|released| !*released.wait()) {
                 // The native job itself reports the failure, retaining its resources.
                 return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Err(RetirementFailure::Deadline);
             }
             kept.wait_jobs();
             if !kept.release_all() {
@@ -403,6 +475,9 @@ impl Engine {
                 });
             }
             super::meter_bridge::release_stream_meter(&meter, &bus);
+            if Instant::now() >= deadline {
+                return Err(RetirementFailure::Deadline);
+            }
             preview.leave_session();
             Ok(None)
         });
@@ -527,7 +602,7 @@ impl Engine {
         let mut inner = self.inner.lock();
         inner.current_params = None;
         if let Some(session) = inner.session.take() {
-            self.install_retirement(&mut inner, session, false);
+            self.install_retirement(&mut inner, session, ReleaseAudio::KeepBackend);
         }
         let step = inner.holding_step();
         self.project(&mut inner, StreamState::Idle, step);
@@ -538,11 +613,11 @@ impl Engine {
         &self,
         inner: &mut Inner,
         mut session: Session,
-        restore_audio: bool,
+        audio: ReleaseAudio,
     ) {
         let media = super::authority::StopMedia::from_session(&session);
         session.cancel_reconnect();
-        self.install_release(inner, restore_audio, move || {
+        self.install_release(inner, audio, move || {
             if !session.teardown_retained() {
                 return Err(Unreleased::Session {
                     _session: Box::new(session),
@@ -571,9 +646,9 @@ impl Engine {
         &self,
         inner: &mut Inner,
         capture: Arc<CaptureRelease>,
-        restore_audio: bool,
+        audio: ReleaseAudio,
     ) {
-        self.install_release(inner, restore_audio, move || {
+        self.install_release(inner, audio, move || {
             if capture.release_all() {
                 Ok(())
             } else {
@@ -585,7 +660,7 @@ impl Engine {
     fn install_release(
         &self,
         inner: &mut Inner,
-        restore_audio: bool,
+        audio: ReleaseAudio,
         release: impl FnOnce() -> Result<(), Unreleased> + Send + 'static,
     ) {
         struct NativeReceipt(Arc<OnceLock<bool>>);
@@ -600,16 +675,21 @@ impl Engine {
         let native = Arc::new(OnceLock::new());
         retiring.native_released = Some(Arc::clone(&native));
         let receipt = NativeReceipt(native);
+        let stop_meter =
+            (audio != ReleaseAudio::QuietShutdown).then(|| self.retirement_meter_stop());
         // A graph handed to its release is no longer a settled live owner: revoke
         // its proof before the release can start, ahead of the caller's projection.
         inner.proofs.revoke();
-        retiring.spawn_blocking(move || {
+        retiring.spawn_native("session-release", move || {
             let receipt = receipt;
+            if let Some(stop_meter) = stop_meter {
+                stop_meter();
+            }
             release().map_err(|held| RetirementFailure::Native { _held: held })?;
             receipt.0.get_or_init(|| true);
             Ok(None)
         });
-        if restore_audio {
+        if audio == ReleaseAudio::RestoreBackend {
             self.start_handback(&mut retiring);
         }
         inner.retiring = Some(retiring);
