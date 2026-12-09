@@ -178,9 +178,19 @@ jobs:
       # fixtures are COMPARED (not regenerated) unless UPDATE_FIXTURES is set — which
       # CI never sets — so a behavior drift fails the gate.
       - name: test (nextest — incl. golden-fixture + characterization guards)
+        id: nextest
         env:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
+          CERASTREAM_CAMERA_SWAP_CHECKPOINT_DIR: ${{ runner.temp }}/camera-swap-checkpoints
         run: cargo nextest run --all --profile ci
+
+      - name: Upload camera-swap timeout checkpoints
+        if: failure() && steps.nextest.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: camera-swap-timeout-checkpoints
+          path: ${{ runner.temp }}/camera-swap-checkpoints/
+          if-no-files-found: ignore
 
       - name: Host ownership cycles + retained-reference negative control
         run: python3 scripts/check_memory_cycles.py check "${RUNNER_TEMP}/memory-cycles-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

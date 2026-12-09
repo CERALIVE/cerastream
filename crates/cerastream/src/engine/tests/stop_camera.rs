@@ -810,7 +810,12 @@ async fn swap_held_at_layout_write(
     WRITE_HELD
         .lock()
         .push((cameras.compositor.clone(), (entered, wait)));
-    let (observer, _) = observe(&cameras.server).await;
+    let mut observer = Peer::connect(&cameras.server).await;
+    observer.checkpoint = Some(camera_swap_checkpoint::Checkpoint::new(
+        Arc::clone(&cameras.engine),
+        cameras.stream.clone(),
+    ));
+    start_observing(&mut observer).await;
     let mut apply = Peer::connect(&cameras.server).await;
     apply
         .send(
@@ -855,6 +860,9 @@ async fn ends_released_by_operator_stop(
     eos_in: &parking_lot::Mutex<Option<gst::State>>,
 ) {
     cameras.matched_stop(observer).await;
+    if let Some(checkpoint) = &mut observer.checkpoint {
+        checkpoint.armed = true;
+    }
     let ended = until_reaping(&cameras.engine, observer, |frame| {
         frame["last_end"]["stream_id"] == cameras.stream
     })

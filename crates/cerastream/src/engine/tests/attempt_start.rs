@@ -17,6 +17,8 @@ use tokio::time::timeout;
 use super::*;
 use crate::engine::probe::NetworkCodecCell;
 
+#[path = "camera_swap_checkpoint.rs"]
+mod camera_swap_checkpoint;
 #[path = "idle_backend_reload.rs"]
 mod idle_backend_reload;
 #[path = "previous_stream.rs"]
@@ -60,6 +62,7 @@ struct Peer {
     read: BufReader<OwnedReadHalf>,
     write: OwnedWriteHalf,
     last: u64,
+    checkpoint: Option<camera_swap_checkpoint::Checkpoint>,
 }
 
 impl Peer {
@@ -72,6 +75,7 @@ impl Peer {
             read: BufReader::new(read),
             write,
             last: 0,
+            checkpoint: None,
         };
         assert_eq!(
             peer.call(
@@ -99,14 +103,22 @@ impl Peer {
 
     async fn next_with_timeout(&mut self, budget: Duration) -> Value {
         let mut line = String::new();
-        assert_ne!(
-            timeout(budget, self.read.read_line(&mut line))
-                .await
-                .expect("control response")
-                .unwrap(),
-            0
-        );
-        serde_json::from_str(&line).unwrap()
+        let result = timeout(budget, self.read.read_line(&mut line)).await;
+        if result.is_err() {
+            self.dump_checkpoint("control response");
+        }
+        assert_ne!(result.expect("control response").unwrap(), 0);
+        let response = serde_json::from_str(&line).unwrap();
+        if let Some(checkpoint) = &mut self.checkpoint {
+            checkpoint.receive(&response);
+        }
+        response
+    }
+
+    fn dump_checkpoint(&self, deadline: &str) {
+        if let Some(checkpoint) = self.checkpoint.as_ref().filter(|c| c.armed) {
+            checkpoint.dump(deadline);
+        }
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
