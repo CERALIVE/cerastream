@@ -21,8 +21,8 @@ use cerastream_transport::{Transport, TransportConfig, TransportError, Transport
 
 use crate::engine::egress::EgressHandles;
 use crate::engine::teardown::{
-    drain_egress_ring, drain_pipeline_eos, drain_send_buffer, DrainOutcome, DRAIN_EOS_MS,
-    DRAIN_RING_MS, DRAIN_SEND_BUFFER_MS,
+    drain_egress_ring, drain_pipeline_eos, drain_send_buffer, DrainOutcome, EosBudget,
+    DRAIN_EOS_MS, DRAIN_RING_MS, DRAIN_SEND_BUFFER_MS,
 };
 
 fn init_gst() {
@@ -350,8 +350,9 @@ fn the_eos_flush_reaches_the_program_sink_and_releases_what_the_mux_was_holding(
     let outcome = drain_pipeline_eos(
         &fixture.pipeline,
         &fixture.sink,
-        Duration::from_millis(DRAIN_EOS_MS),
-    );
+        EosBudget::Retained(Instant::now() + Duration::from_millis(DRAIN_EOS_MS)),
+    )
+    .expect("dispatch EOS");
     let after = fixture.bytes.load(Ordering::Relaxed);
 
     assert_eq!(
@@ -391,7 +392,12 @@ fn the_eos_flush_is_bounded_when_the_graph_cannot_complete_it() {
     // An unstarted appsink answers `is_eos()` truthfully only once it has run, so
     // pin the precondition rather than assuming it.
     if appsink.is_eos() {
-        let outcome = drain_pipeline_eos(&pipeline, &sink, Duration::from_millis(40));
+        let outcome = drain_pipeline_eos(
+            &pipeline,
+            &sink,
+            EosBudget::Retained(Instant::now() + Duration::from_millis(40)),
+        )
+        .expect("dispatch EOS");
         assert_eq!(
             outcome,
             DrainOutcome::Skipped("program sink already at EOS"),
@@ -401,7 +407,8 @@ fn the_eos_flush_is_bounded_when_the_graph_cannot_complete_it() {
     }
     let deadline = Duration::from_millis(40);
     let started = Instant::now();
-    let outcome = drain_pipeline_eos(&pipeline, &sink, deadline);
+    let outcome = drain_pipeline_eos(&pipeline, &sink, EosBudget::Retained(started + deadline))
+        .expect("dispatch EOS");
     let elapsed = started.elapsed();
     assert!(
         matches!(outcome, DrainOutcome::TimedOut | DrainOutcome::Skipped(_)),
@@ -419,7 +426,12 @@ fn a_program_sink_that_is_not_an_appsink_is_skipped_rather_than_waited_on() {
         .build()
         .expect("fakesink is a core element");
     let started = Instant::now();
-    let outcome = drain_pipeline_eos(&pipeline, &sink, Duration::from_millis(DRAIN_EOS_MS));
+    let outcome = drain_pipeline_eos(
+        &pipeline,
+        &sink,
+        EosBudget::Retained(started + Duration::from_millis(DRAIN_EOS_MS)),
+    )
+    .expect("dispatch EOS");
     assert_eq!(
         outcome,
         DrainOutcome::Skipped("program sink is not an appsink")

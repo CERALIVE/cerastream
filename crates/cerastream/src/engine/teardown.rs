@@ -48,7 +48,9 @@
 //! this module owns. (cerastream reaches libsrt through its own FFI, never a
 //! GStreamer `srtsink`, so there is no element property in play here at all.)
 
+use std::io;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -164,22 +166,57 @@ fn wait_until(
 pub(crate) fn drain_pipeline_eos(
     pipeline: &gst::Pipeline,
     program_sink: &gst::Element,
-    deadline: Duration,
-) -> DrainOutcome {
+    budget: EosBudget,
+) -> io::Result<DrainOutcome> {
     let Some(appsink) = program_sink.downcast_ref::<gst_app::AppSink>() else {
-        return DrainOutcome::Skipped("program sink is not an appsink");
+        return Ok(DrainOutcome::Skipped("program sink is not an appsink"));
     };
+    let (skipped, remaining) = match budget {
+        EosBudget::Retained(deadline) => {
+            if Instant::now() >= deadline {
+                return Ok(DrainOutcome::TimedOut);
+            }
+            let pipeline = pipeline.clone();
+            let appsink = appsink.clone();
+            let (complete, receipt) = mpsc::sync_channel(1);
+            // Sending EOS can hold the bin's state lock while waiting for a
+            // source streaming task. Never make runtime shutdown join it.
+            let _worker = thread::Builder::new()
+                .name("program-eos".into())
+                .spawn(move || {
+                    let skipped = dispatch_eos(&pipeline, &appsink);
+                    drop((pipeline, appsink));
+                    let _retirement = complete.send(skipped);
+                })?;
+            let skipped = receipt
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(io::Error::other)?;
+            (skipped, deadline.saturating_duration_since(Instant::now()))
+        }
+        EosBudget::Direct(wait) => (dispatch_eos(pipeline, appsink), wait),
+    };
+    Ok(skipped.unwrap_or_else(|| {
+        wait_until(
+            remaining,
+            || appsink.is_eos().then_some(DrainOutcome::Complete),
+            thread::sleep,
+        )
+    }))
+}
+
+pub(crate) enum EosBudget {
+    /// A deadline shared by dispatch and drain, with a slot to quarantine on failure.
+    Retained(Instant),
+    /// The unretained unwind has no place to quarantine an outstanding send.
+    Direct(Duration),
+}
+
+fn dispatch_eos(pipeline: &gst::Pipeline, appsink: &gst_app::AppSink) -> Option<DrainOutcome> {
     if appsink.is_eos() {
-        return DrainOutcome::Skipped("program sink already at EOS");
+        return Some(DrainOutcome::Skipped("program sink already at EOS"));
     }
-    if !pipeline.send_event(gst::event::Eos::new()) {
-        return DrainOutcome::Skipped("pipeline refused the EOS event");
-    }
-    wait_until(
-        deadline,
-        || appsink.is_eos().then_some(DrainOutcome::Complete),
-        thread::sleep,
-    )
+    (!pipeline.send_event(gst::event::Eos::new()))
+        .then_some(DrainOutcome::Skipped("pipeline refused the EOS event"))
 }
 
 /// Stage 2 — let the egress worker send the chunks the EOS flush just produced,
@@ -255,6 +292,13 @@ impl Session {
     }
 
     fn unwind(&mut self, retain_egress: bool) -> bool {
+        let eos_started = Instant::now();
+        let eos_budget = Duration::from_millis(DRAIN_EOS_MS);
+        let eos_budget = if retain_egress {
+            EosBudget::Retained(eos_started + eos_budget)
+        } else {
+            EosBudget::Direct(eos_budget)
+        };
         let mut released = true;
         // First: no native step opens on this graph, and every admitted one ends.
         self.native.retire(retain_egress);
@@ -269,12 +313,18 @@ impl Session {
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
         // very pads EOS has to travel, so the flush cannot come after them.
-        let eos_started = Instant::now();
-        let eos = drain_pipeline_eos(
-            &self.pipeline,
-            &self.program_sink,
-            Duration::from_millis(DRAIN_EOS_MS),
-        );
+        let eos = match drain_pipeline_eos(&self.pipeline, &self.program_sink, eos_budget) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // NULL would contend for the same native lock. Return the
+                // still-owned session to its retirement slot for quarantine.
+                cerastream_core::jlog!(
+                    Error,
+                    "teardown: native EOS dispatch unconfirmed ({error}); skipping pipeline NULL"
+                );
+                return false;
+            }
+        };
         let eos_ms = eos_started.elapsed().as_millis();
         #[cfg(test)]
         if let Some(mix) = &self.audio_mix {

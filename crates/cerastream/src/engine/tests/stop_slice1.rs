@@ -21,6 +21,8 @@ mod close;
 mod custody;
 #[path = "stop_slice1/ends.rs"]
 mod ends;
+#[path = "stop_slice1/eos.rs"]
+mod eos;
 #[path = "stop_slice1/paths.rs"]
 mod paths;
 #[path = "stop_slice1/scheduling.rs"]

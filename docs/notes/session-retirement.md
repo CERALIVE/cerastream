@@ -58,6 +58,16 @@ Its absence from the ordinary heartbeat is not a new lifecycle decision.
 Shutdown waits for owned retirement, subject to the service's existing
 process-stop deadline.
 
+Retained teardown has one 600 ms EOS budget starting at the beginning of the
+unwind. It includes dispatch, not just the wait for the program appsink. If
+dispatch returns but the sink does not reach EOS in time, teardown continues to
+NULL and can still report `released` after cleanup. If dispatch cannot be
+confirmed by the deadline, teardown does not race it with NULL. The retirement
+slot keeps the session fenced and publishes `quarantined` for an accepted Stop.
+The native dispatch thread keeps its graph references but is not joined by
+the runtime. A late return does not clear the fence; recovery requires a service
+restart.
+
 The normal 200 ms supervision loop polls completion with `try_lock` and
 `JoinSet::try_join_next`. It performs no native destruction, join wait or preview
 build. The transaction's own bounded waiter polls the same owner while holding
