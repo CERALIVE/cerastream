@@ -104,9 +104,11 @@ impl Peer {
     async fn next_with_timeout(&mut self, budget: Duration) -> Value {
         let mut line = String::new();
         let result = timeout(budget, self.read.read_line(&mut line)).await;
-        if result.is_err() {
-            self.dump_checkpoint("control response");
-        }
+        let _checkpoint = if result.is_err() {
+            self.timeout_checkpoint("control response")
+        } else {
+            None
+        };
         assert_ne!(result.expect("control response").unwrap(), 0);
         let response = serde_json::from_str(&line).unwrap();
         if let Some(checkpoint) = &mut self.checkpoint {
@@ -115,10 +117,11 @@ impl Peer {
         response
     }
 
-    fn dump_checkpoint(&self, deadline: &str) {
-        if let Some(checkpoint) = self.checkpoint.as_ref().filter(|c| c.armed) {
-            checkpoint.dump(deadline);
-        }
+    fn timeout_checkpoint(
+        &mut self,
+        deadline: &'static str,
+    ) -> Option<camera_swap_checkpoint::TimeoutCheckpoint> {
+        self.checkpoint.as_mut()?.on_timeout(deadline)
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {

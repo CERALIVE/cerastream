@@ -861,7 +861,7 @@ async fn ends_released_by_operator_stop(
 ) {
     cameras.matched_stop(observer).await;
     if let Some(checkpoint) = &mut observer.checkpoint {
-        checkpoint.armed = true;
+        checkpoint.arm();
     }
     let ended = until_reaping(&cameras.engine, observer, |frame| {
         frame["last_end"]["stream_id"] == cameras.stream

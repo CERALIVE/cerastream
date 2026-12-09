@@ -112,9 +112,11 @@ pub(super) async fn until_reaping(
         })
         .await
     };
-    if result.is_err() {
-        peer.dump_checkpoint("last_end wait");
-    }
+    let _checkpoint = if result.is_err() {
+        peer.timeout_checkpoint("last_end wait")
+    } else {
+        None
+    };
     result.expect("the expected lifecycle frame never arrived")
 }
 

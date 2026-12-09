@@ -189,7 +189,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: camera-swap-timeout-checkpoints
-          path: ${{ runner.temp }}/camera-swap-checkpoints/
+          path: ${{ runner.temp }}/camera-swap-checkpoints/camera-swap-*/last-end.json
           if-no-files-found: ignore
 
       - name: Host ownership cycles + retained-reference negative control
