@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::*;
@@ -14,36 +15,48 @@ use cerastream_ipc::start_attempt::StartAttemptId;
 
 const EVENT_LIMIT: usize = 32;
 const THREAD_LIMIT: usize = 32;
-const WRITE_GRACE: Duration = Duration::from_millis(100);
+// One static mailbox per libtest case. Only the owning test writes it, and the
+// reporter only waits. On Linux the single initialization wakes via a futex,
+// without a receiver-owned mutex or reference-counted teardown on unwind.
+pub(super) struct Mailbox {
+    claimed: AtomicBool,
+    pending: OnceLock<Option<Report>>,
+}
+
+impl Mailbox {
+    pub(super) const fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            pending: OnceLock::new(),
+        }
+    }
+}
 
 pub(super) struct Checkpoint {
-    engine: Arc<Engine>,
     stream: Value,
     started: Instant,
     events: VecDeque<Value>,
     dropped: usize,
-    writer: Option<Writer>,
-}
-
-struct Writer {
-    submit: SyncSender<Report>,
-    done: Receiver<()>,
+    mailbox: Option<&'static Mailbox>,
+    armed: bool,
 }
 
 pub(super) struct TimeoutCheckpoint {
-    writer: Writer,
+    mailbox: &'static Mailbox,
     report: Option<Report>,
 }
 
 impl Drop for TimeoutCheckpoint {
     fn drop(&mut self) {
         // The unchanged expect has already called the panic hook by the time we unwind.
-        let Some(report) = self.report.take() else {
-            return;
-        };
-        if self.writer.submit.try_send(report).is_ok() {
-            // Give healthy I/O a chance before Nextest's child exits; never join the writer.
-            let _finished = self.writer.done.recv_timeout(WRITE_GRACE);
+        let _published = self.mailbox.pending.set(self.report.take());
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        if let Some(mailbox) = self.mailbox.take() {
+            let _cancelled = mailbox.pending.set(None);
         }
     }
 }
@@ -51,10 +64,14 @@ impl Drop for TimeoutCheckpoint {
 struct Report {
     deadline: &'static str,
     stream: Value,
-    elapsed_us: u128,
-    engine: Option<EngineSnapshot>,
     events: VecDeque<Value>,
     dropped: usize,
+}
+
+pub(super) enum ReportStage {
+    BeforeEngineUnlock,
+    BeforeFileWrite,
+    Finished,
 }
 
 struct EngineSnapshot {
@@ -69,9 +86,9 @@ struct EngineSnapshot {
 }
 
 impl EngineSnapshot {
-    fn sample(engine: &Engine) -> Option<Self> {
+    fn sample(engine: &Engine, stage: &impl Fn(ReportStage)) -> Option<Self> {
         let inner = engine.inner.try_lock()?;
-        Some(Self {
+        let snapshot = Self {
             state: inner.state,
             // Read only the ID; the Stop cause on the record has its own blocking lock.
             stream_id: inner.held_record().map(|record| record.id.clone()),
@@ -81,7 +98,10 @@ impl EngineSnapshot {
             retirement_pending: inner.retiring.is_some(),
             end_publication_pending: inner.stop_ledger.pending.is_some(),
             last_end: inner.last_end.clone(),
-        })
+        };
+        stage(ReportStage::BeforeEngineUnlock);
+        drop(inner);
+        Some(snapshot)
     }
 
     fn as_json(&self) -> Value {
@@ -99,37 +119,51 @@ impl EngineSnapshot {
 }
 
 impl Checkpoint {
-    pub(super) fn new(engine: Arc<Engine>, stream: Value) -> Self {
+    pub(super) fn new(stream: Value) -> Self {
         Self {
-            engine,
             stream,
             started: Instant::now(),
             events: VecDeque::with_capacity(EVENT_LIMIT),
             dropped: 0,
-            writer: None,
+            mailbox: None,
+            armed: false,
+        }
+    }
+
+    pub(super) fn prepare(&mut self, mailbox: &'static Mailbox, engine: Arc<Engine>) {
+        let root = std::env::var_os("CERASTREAM_CAMERA_SWAP_CHECKPOINT_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        self.prepare_at(mailbox, engine, root, |_| {});
+    }
+
+    pub(super) fn prepare_at(
+        &mut self,
+        mailbox: &'static Mailbox,
+        engine: Arc<Engine>,
+        root: PathBuf,
+        stage: impl Fn(ReportStage) + Send + 'static,
+    ) {
+        if mailbox.claimed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let started = self.started;
+        let worker = std::thread::Builder::new()
+            .name("camera-swap-dump".into())
+            .spawn(move || {
+                if let Some(report) = mailbox.pending.wait() {
+                    let elapsed_us = started.elapsed().as_micros();
+                    let snapshot = EngineSnapshot::sample(&engine, &stage);
+                    report.write(&root, elapsed_us, snapshot.as_ref(), &stage);
+                    stage(ReportStage::Finished);
+                }
+            });
+        if worker.is_ok() {
+            self.mailbox = Some(mailbox);
         }
     }
 
     pub(super) fn arm(&mut self) {
-        let root = std::env::var_os("CERASTREAM_CAMERA_SWAP_CHECKPOINT_DIR")
-            .map_or_else(std::env::temp_dir, PathBuf::from);
-        self.arm_at(root, || {});
-    }
-
-    pub(super) fn arm_at(&mut self, root: PathBuf, before_write: impl FnOnce() + Send + 'static) {
-        let (submit, pending) = sync_channel::<Report>(1);
-        let (finished, done) = sync_channel(1);
-        let worker = std::thread::Builder::new()
-            .name("camera-swap-dump".into())
-            .spawn(move || {
-                if let Ok(report) = pending.recv() {
-                    report.write(&root, before_write);
-                    let _receiver = finished.try_send(());
-                }
-            });
-        if worker.is_ok() {
-            self.writer = Some(Writer { submit, done });
-        }
+        self.armed = true;
     }
 
     pub(super) fn receive(&mut self, message: &Value) {
@@ -159,30 +193,37 @@ impl Checkpoint {
     }
 
     pub(super) fn on_timeout(&mut self, deadline: &'static str) -> Option<TimeoutCheckpoint> {
-        let writer = self.writer.take()?;
+        if !self.armed {
+            return None;
+        }
+        let mailbox = self.mailbox.take()?;
         let report = Report {
             deadline,
             stream: std::mem::take(&mut self.stream),
-            elapsed_us: self.started.elapsed().as_micros(),
-            engine: EngineSnapshot::sample(&self.engine),
             events: std::mem::take(&mut self.events),
             dropped: self.dropped,
         };
         Some(TimeoutCheckpoint {
             report: Some(report),
-            writer,
+            mailbox,
         })
     }
 }
 
 impl Report {
-    fn write(self, root: &Path, before_write: impl FnOnce()) {
+    fn write(
+        &self,
+        root: &Path,
+        elapsed_us: u128,
+        engine: Option<&EngineSnapshot>,
+        stage: &impl Fn(ReportStage),
+    ) {
         let summary = json!({
             "deadline": self.deadline,
             "stream_id": self.stream,
-            "elapsed_us": self.elapsed_us,
-            "engine": self.engine.as_ref().map(EngineSnapshot::as_json),
-            "engine_lock_busy": self.engine.is_none(),
+            "elapsed_us": elapsed_us,
+            "engine": engine.map(EngineSnapshot::as_json),
+            "engine_lock_busy": engine.is_none(),
             "last_event": self.events.back(),
             "events_kept": self.events.len(),
             "events_dropped": self.dropped,
@@ -191,8 +232,15 @@ impl Report {
         report["events"] = json!(self.events);
         report["threads"] = json!(thread_names());
         report["pid"] = json!(std::process::id());
-        before_write();
-        let location = match write_report(root, &report) {
+        stage(ReportStage::BeforeFileWrite);
+        let result = write_report(root, &report);
+        // libtest can hold the original panic in its capture buffer.
+        if !std::env::args_os().any(|arg| arg == "--nocapture" || arg == "--no-capture")
+            && std::env::var("RUST_TEST_NOCAPTURE").map_or(true, |value| value == "0")
+        {
+            return;
+        }
+        let location = match result {
             Ok(path) => path.display().to_string(),
             Err(err) => format!("write failed: {err}"),
         };
