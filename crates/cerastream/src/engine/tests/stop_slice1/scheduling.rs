@@ -494,9 +494,8 @@ async fn slice1_a_kick_during_an_unwind_requeue_keeps_a_worker() {
 
 /// GPT H2 / model N-3, in the only order S3 still allows: A's Stop pass waits
 /// before it decides; A ends through an untargeted Stop, B starts, and B's
-/// ordinary Stop times out with B retained in its slot. B's slot completes and
-/// the pass resumes: B's slot is not runner-owned, so the pass never takes
-/// lifecycle for it and B's end waits for the tick (CE2).
+/// ordinary Stop times out with B retained in its slot. Resuming A's stale
+/// pass cannot end the still-held B. B only ends once its own work completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slice1_a_resumed_pass_never_ends_a_successors_ordinary_slot() {
     let (engine, _, server) = setup();
@@ -528,25 +527,6 @@ async fn slice1_a_resumed_pass_never_ends_a_successors_ordinary_slot() {
         timed_out["error"]["data"]["code"], "cerastream.state.stop_retiring",
         "{timed_out}"
     );
-    release.send(()).unwrap();
-    timeout(BOUND, async {
-        loop {
-            let stored = Arc::clone(&engine.runner.changed).notified_owned();
-            let finished = engine
-                .inner
-                .lock()
-                .retiring
-                .as_ref()
-                .is_some_and(|slot| slot.tasks_finished());
-            if finished {
-                return;
-            }
-            stored.await;
-        }
-    })
-    .await
-    .expect("B's slot tasks stored their results");
-
     let took = record(&engine.runner.seams.holding_step0);
     resume_until_idle(&engine, go).await;
     assert!(
@@ -561,10 +541,8 @@ async fn slice1_a_resumed_pass_never_ends_a_successors_ordinary_slot() {
         None,
         "B's end was published early: {seen}"
     );
-    let ended = until_reaping(&engine, &mut observer, |frame| {
-        frame["last_end"]["stream_id"] == b
-    })
-    .await;
+    release.send(()).unwrap();
+    let ended = until(&mut observer, |frame| frame["last_end"]["stream_id"] == b).await;
     assert_end(&ended, &b, "released", "client");
 }
 

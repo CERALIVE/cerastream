@@ -277,6 +277,65 @@ async fn stop_quarantines_if_capture_and_preview_handback_never_acknowledges() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_stop_publishes_quarantine_while_preview_rearm_is_held() {
+    let (engine, _, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut peer).await;
+    let (mut observer, _) = observe(&server).await;
+    let (gate, (entered, release)) = seam();
+    let gate = parking_lot::Mutex::new(Some(gate));
+    engine.preview_leg.set_idle_builder(Box::new(move |_| {
+        let blocked = gate.lock().take();
+        if let Some((entered, release)) = blocked {
+            entered.send(()).unwrap();
+            let _released = release.recv();
+        }
+        crate::engine::IdleBuildOutcome::Failed(crate::engine::PreviewSourceFailure::DeviceBusy)
+    }));
+    engine.preview_leg_control().activate(Some("camera"));
+    budget(&engine, 0);
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    peer.send("stop", Value::Null).await;
+    reached(entered).await;
+    assert!(
+        peer.next().await.get("error").is_some(),
+        "unverified release"
+    );
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| f["last_end"]["stream_id"] == id),
+    )
+    .await;
+    drop(release);
+    let end = end.expect("ordinary Stop did not publish while preview rearm held");
+    assert_end(&end, &id, "quarantined", "client");
+    assert_view(&end, "stopping", Some(&id), false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_stop_publishes_quarantine_while_lifecycle_is_held() {
+    let (engine, _, server) = setup();
+    let mut operator = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut operator).await;
+    let (mut observer, _) = observe(&server).await;
+    budget(&engine, 50);
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    let lifecycle = engine.lifecycle.lock().await;
+    let mut stopper = stop_accepted(&server, &mut observer, &id).await;
+    assert_eq!(stopper.next().await["result"]["outcome"], "retiring");
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| f["last_end"]["stream_id"] == id),
+    )
+    .await;
+    drop(lifecycle);
+    let end = end.expect("accepted Stop did not publish with lifecycle held");
+    assert_end(&end, &id, "quarantined", "operator");
+    assert_view(&end, "stopping", Some(&id), false);
+    assert_start_fenced(&mut operator).await;
+}
+
 async fn check_release(withhold_eos: bool, disconnect: bool) {
     let (engine, _, server) = setup();
     let pipeline: GatedPipeline = glib::Object::new();

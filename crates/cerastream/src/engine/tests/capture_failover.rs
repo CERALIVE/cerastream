@@ -710,7 +710,8 @@ fn hdmi_source_change_on_the_last_leg_enters_standby() {
             "hdmi".to_string(),
             super::capture::hdmirx::node::SourceChanges::Mock(std::sync::atomic::AtomicBool::new(
                 true,
-            )),
+            ))
+            .into(),
         );
     }
     engine.capture_rebind_tick();

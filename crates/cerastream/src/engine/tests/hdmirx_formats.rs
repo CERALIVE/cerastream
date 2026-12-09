@@ -426,7 +426,8 @@ fn source_change_before_bus_error_does_not_surface_raw_only_source_failure() {
             "hdmi".into(),
             super::capture::hdmirx::node::SourceChanges::Mock(std::sync::atomic::AtomicBool::new(
                 true,
-            )),
+            ))
+            .into(),
         );
         session
             .legs
@@ -505,7 +506,8 @@ fn source_change_emits_typed_notice_and_rejoins_through_existing_tick() {
             "hdmi".into(),
             super::capture::hdmirx::node::SourceChanges::Mock(std::sync::atomic::AtomicBool::new(
                 true,
-            )),
+            ))
+            .into(),
         );
     engine.capture_rebind_tick();
     // Then it remains the same session, with the capture leg restored and a typed event.

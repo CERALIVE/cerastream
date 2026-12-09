@@ -24,7 +24,6 @@ impl Engine {
         &self,
         err: EngineError,
         session: Session,
-        unwind: bool,
         launch: Launch,
     ) -> EngineError {
         let unverified = {
@@ -35,13 +34,8 @@ impl Engine {
             self.retire_failed_start(session, launch);
             return err;
         }
-        let session = if unwind {
-            let Some(session) = self.unwind_legacy_start(session).await else {
-                return err;
-            };
-            session
-        } else {
-            session
+        let Some(session) = self.unwind_legacy_start(session).await else {
+            return err;
         };
         self.fail_launch(err, Some(session), launch)
     }

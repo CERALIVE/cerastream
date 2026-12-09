@@ -88,6 +88,8 @@ pub(super) struct SessionRetirement {
     pub(super) quiet_shutdown: bool,
     deadline: Instant,
     native_deadline: Instant,
+    _publication_deadline: Option<std::sync::mpsc::Sender<()>>,
+    deadline_owner: Arc<()>,
     media: Option<super::authority::StopMedia>,
     native_released: Option<Arc<OnceLock<bool>>>,
     applied_backend: Option<AudioBackend>,
@@ -130,6 +132,7 @@ enum RetirementFailure {
         _keep: std::sync::mpsc::Sender<()>,
     },
     Deadline,
+    NullUnconfirmed,
     /// The task ended without a result: it panicked or never ran.
     Abandoned,
 }
@@ -153,6 +156,11 @@ impl SessionRetirement {
             .lock()
             .take()
             .unwrap_or(native_limit);
+        let native_deadline = Instant::now() + native_limit;
+        let deadline_owner = Arc::new(());
+        let owner = Arc::clone(&deadline_owner);
+        let publication_deadline =
+            runner.deadline(native_deadline, move |engine| engine.expire_slot(&owner));
         Self {
             task: JoinSet::new(),
             pending: Vec::new(),
@@ -165,7 +173,9 @@ impl SessionRetirement {
             restore_audio,
             quiet_shutdown: false,
             deadline,
-            native_deadline: Instant::now() + native_limit,
+            native_deadline,
+            _publication_deadline: publication_deadline,
+            deadline_owner,
             media: None,
             native_released: None,
             applied_backend: None,
@@ -325,6 +335,16 @@ impl SessionRetirement {
         self.failure.is_some()
     }
 
+    pub(super) fn ready_to_reap(&self) -> bool {
+        self.retained_id().is_none() || self.pending.iter().any(|cell| cell.lock().is_some())
+    }
+
+    pub(super) fn keep_quarantined(&mut self) {
+        if !self.failed() {
+            self.fail(RetirementFailure::Deadline);
+        }
+    }
+
     /// Every task stored its result, consumed or not.
     #[cfg(test)]
     pub(super) fn tasks_finished(&self) -> bool {
@@ -400,6 +420,10 @@ impl SessionRetirement {
             RetirementFailure::Deadline => cerastream_core::jlog!(
                 Error,
                 "session retirement exceeded the deadline; lifecycle remains fenced"
+            ),
+            RetirementFailure::NullUnconfirmed => cerastream_core::jlog!(
+                Error,
+                "failed launch did not reach NULL; lifecycle remains fenced"
             ),
             RetirementFailure::Abandoned => cerastream_core::jlog!(
                 Error,
@@ -791,7 +815,7 @@ impl Engine {
 
     fn watchdog_healthy_with_clock(&self, now_ms: impl FnOnce() -> u64) -> bool {
         let inner = self.inner.lock();
-        if inner.retiring.is_some() {
+        if inner.retiring.is_some() || inner.quarantined() {
             return false;
         }
         let now = now_ms();

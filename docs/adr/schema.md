@@ -1687,7 +1687,10 @@ bound above lists the Stops that wait.
 A matching `quarantined` is terminal for that engine instance, whether it
 arrives in the targeted reply, `last_end`, or a correlated `stop_settlement`.
 New media sends are closed before publication. This is not proof that a send
-already admitted has returned or that the graph released. A retry or camera
+already admitted has returned or that the graph released. If the Stop deadline
+expires before teardown can take ownership, the still-held graph is fenced and
+the same `quarantined` result is published; it is not a release receipt.
+A retry or camera
 replug does not clear the fence. After the service restarts, use a fresh
 negotiated authority snapshot from the replacement instance and require
 `vacant: true` before offering Start (and finish any client-owned cleanup).

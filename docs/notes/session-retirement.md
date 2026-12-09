@@ -85,20 +85,21 @@ maximum without extending the media flush target; the slot leaves more than
 twice the longest recorded Stop-to-tail interval. These are conservative
 engineering margins, not a measured false-quarantine rate.
 
-The normal 200 ms supervision loop polls completion with `try_lock` and
-`JoinSet::try_join_next`. It performs no native destruction, join wait or preview
-build. The transaction's own bounded waiter polls the same owner while holding
-lifecycle serialization. An outstanding or failed retirement withholds watchdog
-pings even if a config-change path already reports Idle; successful reap restores the
-ordinary idle health policy. Systemd remains the restart authority. The slot
-deadline starts after lifecycle admission, not at the instant an RPC is sent.
-The same native deadline covers the initial unwind of a failed legacy Start;
-a Stop targeting that launch sees quarantine if its native work never returns.
-An earlier Start, Apply or capture recovery that holds lifecycle or the engine
-lock can still delay admission. In particular, live capture loss can take the
-engine lock before native graph edits. These are not calls the Stop retirement
-owner can cancel. The SIGTERM process backstop does not depend on those locks;
-it cannot publish a receipt on behalf of a blocked engine.
+Completion wakes the Stop runner. The 15 s deadline also has an independent
+publication timer that does not need the supervision loop, a native worker,
+or the lifecycle permit. A Stop that matches before custody transfer starts
+its bound at the match. If a lifecycle holder has not handed off its graph,
+the timer closes media admission, retains that owner, and publishes quarantine
+without claiming that its work stopped. A slot's own deadline also applies when
+there was no matching Stop. Neither timer retries EOS or races an admitted
+native operation with NULL.
+
+Camera loss records the change and admits edits against the original graph
+under the engine lock; the pad, close, and remove work runs outside it.
+The initial unwind of a failed legacy Start requires verified NULL within its
+native deadline. An error or missing receipt retains custody and fences Start.
+An outstanding or failed retirement withholds watchdog pings. Systemd remains
+the restart authority, and SIGTERM retains the independent process exit bound.
 
 ## Retiring during reconnect
 

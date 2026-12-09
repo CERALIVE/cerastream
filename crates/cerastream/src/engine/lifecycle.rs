@@ -498,7 +498,7 @@ impl Engine {
             )
             .await
         {
-            return Err(self.fail_built(e, session, false, launch).await);
+            return Err(self.fail_built(e, session, launch).await);
         }
         if cancelled() {
             self.retire_failed_start(session, launch);
@@ -513,7 +513,7 @@ impl Engine {
         )
         .await
         {
-            return Err(self.fail_built(e, session, true, launch).await);
+            return Err(self.fail_built(e, session, launch).await);
         }
         if cancelled() {
             self.retire_failed_start(session, launch);
@@ -531,13 +531,13 @@ impl Engine {
         // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
         // while status still reports the requested input.
         if let Err(error) = session.reassert_active_pad() {
-            return Err(self.fail_built(error, session, true, launch).await);
+            return Err(self.fail_built(error, session, launch).await);
         }
 
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
                 let error = EngineError::ParamsInvalid(error.to_string());
-                return Err(self.fail_built(error, session, true, launch).await);
+                return Err(self.fail_built(error, session, launch).await);
             }
         }
 
@@ -733,7 +733,8 @@ impl Engine {
             // The bus thread's only reach into engine state, and it degrades a leg
             // under the SAME lock the run-loop ticks take — so a bus-error degrade
             // and a hotplug degrade can never double-process one leg.
-            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner), gst_bus.clone());
+            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner), gst_bus.clone())
+                .with_kept(Arc::clone(&self.kept_capture));
             let stop = Arc::clone(&session.bus_stop);
             session.bus_thread = Some(thread::spawn(move || {
                 bus_loop(gst_bus, bus, levels, capture_errors, stop);

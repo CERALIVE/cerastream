@@ -119,8 +119,12 @@ impl Engine {
             }
             return notices;
         };
-        match commit_attached(&mut notices, session, job, leg) {
-            Ok(()) => {}
+        let mut edits = CameraEdits::default();
+        match commit_attached(&mut notices, session, job, leg, &mut edits) {
+            Ok(()) => {
+                drop(inner);
+                edits.run(Some(&self.kept_capture));
+            }
             Err(leg) => {
                 drop(inner);
                 discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
@@ -135,6 +139,7 @@ fn commit_attached(
     session: &mut Session,
     job: &RebindJob,
     leg: RealizedCaptureLeg,
+    edits: &mut CameraEdits,
 ) -> Result<(), RealizedCaptureLeg> {
     match prepare_switch(session, job) {
         Ok(switch) => session.switch_engine = switch,
@@ -154,7 +159,7 @@ fn commit_attached(
             return Err(leg);
         }
     }
-    record_attached(notices, session, job, leg);
+    record_attached(notices, session, job, leg, edits);
     Ok(())
 }
 
@@ -177,6 +182,7 @@ pub(super) fn record_attached(
     session: &mut Session,
     job: &RebindJob,
     leg: RealizedCaptureLeg,
+    edits: &mut CameraEdits,
 ) {
     session.legs.push(Leg {
         id: job.device.id.clone(),
@@ -214,7 +220,7 @@ pub(super) fn record_attached(
             }
         }
     }
-    session.resume_composition(&job.device.id);
+    session.resume_composition(&job.device.id, edits);
     notices.push(capture_rejoined_notice(&job.device.id));
     // Standby exit is the ONE re-promotion case with no dwell (Todo 7): a
     // real camera returning while the program is on the passive standby leg
@@ -226,7 +232,7 @@ pub(super) fn record_attached(
     if session.active == STANDBY_LEG_ID {
         session.standby_since = None;
         session.exit_standby_bitrate_floor();
-        session.repoint_active_to_first_leg();
+        session.plan_failover(edits);
         if session.active != STANDBY_LEG_ID {
             let promoted = session.active.clone();
             notices.push(capture_promoted_notice(&promoted));
@@ -238,6 +244,7 @@ pub(super) fn record_attached(
             .as_ref()
             .map(CaptureRebindCtx::now)
             .unwrap_or_else(Instant::now),
+        edits,
     ) {
         notices.push(capture_promoted_notice(&job.device.id));
     }

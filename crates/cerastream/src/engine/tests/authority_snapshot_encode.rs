@@ -273,11 +273,11 @@ async fn safe_harbor_keeps_the_latch_until_settled_encode_is_available() {
     entered(&gate).await;
     let harbor_build = view(&server).await;
     gate.release.send(()).unwrap();
-    drop(
-        timeout(Duration::from_secs(5), engine.lifecycle.lock())
-            .await
-            .unwrap(),
-    );
+    let settled = until(&mut observer, |frame| {
+        frame["stream_id"] == id && frame[RECOVERY] == false
+    })
+    .await;
+    assert_view(&settled, "streaming", Some(&id), false);
     let harbor = refresh(&mut observer, true).await;
     assert_encode(&harbor, &id, "640x480", 2);
     assert_eq!(harbor[RECOVERY], false, "{harbor}");

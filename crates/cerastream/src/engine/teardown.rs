@@ -349,12 +349,13 @@ impl Session {
         if let Some(capture) = &self.mic_release {
             released &= capture.join_native();
         }
-        let null_requested = self.pipeline.set_state(gst::State::Null).is_ok();
-        if retain_egress {
-            let (result, current, _) = self.pipeline.state(gst::ClockTime::ZERO);
-            if !null_requested || result.is_err() || current != gst::State::Null {
-                return false;
-            }
+        let null_requested = if retain_egress {
+            verified_null(&self.pipeline)
+        } else {
+            self.pipeline.set_state(gst::State::Null).is_ok()
+        };
+        if retain_egress && !null_requested {
+            return false;
         }
         released &= null_requested;
         if let Some(mix) = &self.audio_mix {
@@ -410,4 +411,13 @@ impl Session {
         }
         released
     }
+}
+
+/// Returning from the native request is not evidence that the graph released.
+pub(super) fn verified_null(pipeline: &gst::Pipeline) -> bool {
+    if pipeline.set_state(gst::State::Null).is_err() {
+        return false;
+    }
+    let (result, current, _) = pipeline.state(gst::ClockTime::ZERO);
+    result.is_ok() && current == gst::State::Null
 }

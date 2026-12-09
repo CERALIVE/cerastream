@@ -50,6 +50,7 @@ pub(super) struct StopRecord {
     /// An operator Stop was accepted, whatever cause was recorded first.
     operator: AtomicBool,
     published: AtomicU8,
+    pub(super) deadline: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Signalled after `published` is stored.
     pub(super) changed: Notify,
 }
@@ -63,6 +64,7 @@ impl StopRecord {
             accepted: AtomicBool::new(false),
             operator: AtomicBool::new(false),
             published: AtomicU8::new(UNPUBLISHED),
+            deadline: Mutex::new(None),
             changed: Notify::new(),
         })
     }
@@ -84,6 +86,9 @@ impl StopRecord {
     /// an operator Stop alone until the camera cut-in PR, which changes only that
     /// arm.
     pub(super) fn cuts_in(&self, path: CutIn) -> bool {
+        if self.published() == Some(StopOutcome::Quarantined) {
+            return true;
+        }
         match path {
             CutIn::Launch | CutIn::Apply | CutIn::Layout => self.accepted(),
             CutIn::Camera => self.operator_accepted(),
@@ -262,6 +267,8 @@ pub(super) struct PendingEnd {
 pub(super) enum Holder {
     /// `inner`'s current identity: it leaves `inner` in the step that stores its end.
     Current,
+    /// Lifecycle is still held; the existing owner stays fenced in place.
+    KeptCurrent,
     /// A retirement slot, dropped once the end is committed.
     ReleasedSlot,
     /// A quarantined slot, which keeps the identity.

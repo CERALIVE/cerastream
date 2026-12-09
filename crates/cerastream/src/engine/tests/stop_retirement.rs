@@ -203,6 +203,9 @@ fn ordinary_stop_reaps_completed_quarantine_without_supervision_tick() {
     runtime.block_on(async {
         let mut pending = PendingStop::hold(true).await;
         pending.expect_pending(0).await;
+        // Prevent the asynchronous publisher from claiming the result before
+        // the repeat Stop can adopt it. No supervision tick runs.
+        let lifecycle = pending.engine.lifecycle.lock().await;
         pending.release.send(()).unwrap();
         // Observe the stored native result without running the reaper.
         timeout(Duration::from_secs(5), async {
@@ -235,6 +238,7 @@ fn ordinary_stop_reaps_completed_quarantine_without_supervision_tick() {
             .await
             .is_empty());
 
+        drop(lifecycle);
         assert_quarantined_stop(&mut pending.operator).await;
         let terminal = pending.observer.next().await;
         let params = &terminal["params"];

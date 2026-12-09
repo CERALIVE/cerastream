@@ -167,6 +167,25 @@ async fn slice1_a_stop_during_the_playing_unwind_keeps_custody() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_legacy_start_without_stop_quarantines_a_returned_null_error() {
+    let (engine, _, server) = setup();
+    let element = refusing(true);
+    let (closing, (entered, release)) = seam();
+    *element.imp().closing.lock() = Some(closing);
+    refusing_factory(&engine, &element, Arc::new(Counting::default()), |_| {});
+    let (mut observer, _) = observe(&server).await;
+    let mut operator = Peer::connect(&server).await;
+    let id = legacy_start_until(&server, &mut operator, entered).await;
+    release.send(()).unwrap();
+    assert!(operator.next().await.get("error").is_some());
+    let end = until(&mut observer, |frame| frame["last_end"]["stream_id"] == id).await;
+    element.imp().refuse.store(false, Ordering::Release);
+    assert_end(&end, &id, "quarantined", "engine");
+    assert_view(&end, "stopping", Some(&id), false);
+    assert_start_fenced(&mut operator).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_legacy_start_unwind_publishes_quarantine_for_its_stop() {
     let (engine, _, server) = setup();
     budget(&engine, 30_000);

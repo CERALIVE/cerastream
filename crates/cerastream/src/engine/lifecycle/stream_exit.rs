@@ -19,6 +19,9 @@ impl Engine {
             inner.cancel_capture_transition();
             let target = inner.current_stream().map(|(id, _)| id);
             inner.record_untargeted_stop();
+            if let Some(record) = inner.current_record() {
+                self.arm_stop_deadline(record);
+            }
             self.publish_authority(&inner);
             target
         };
@@ -27,7 +30,12 @@ impl Engine {
         // start's session (C2). Held until stop returns. A config change holds the
         // SAME mutex for its whole transaction, so a stop issued mid-change queues
         // behind it and resolves within the declared worst-case bound.
-        let _lifecycle = self.lifecycle.lock().await;
+        let _lifecycle =
+            tokio::time::timeout_at(self.stop_publication_deadline(), self.lifecycle.lock())
+                .await
+                .map_err(|_| {
+                    EngineError::Internal("Stop could not obtain lifecycle custody".into())
+                })?;
         let (owner, active) = {
             // Name the stream this Stop actually ends: one may have claimed the
             // engine while it waited. The first recorded cause still wins.
@@ -147,6 +155,9 @@ impl Engine {
     pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
         let legacy = {
             let mut inner = self.inner.lock();
+            if inner.quarantined() {
+                return Err(EngineError::Internal("session release unconfirmed".into()));
+            }
             if inner.session.is_none()
                 && inner
                     .retiring

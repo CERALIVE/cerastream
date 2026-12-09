@@ -1,8 +1,5 @@
 //! Legacy partial-Start unwind, before a graph has reached `Inner.session`.
 
-use gstreamer as gst;
-use gstreamer::prelude::*;
-
 use super::*;
 
 impl Engine {
@@ -23,13 +20,16 @@ impl Engine {
             if let Some(router) = router {
                 router.close();
             }
-            // Return of the legacy unwind, not proof that the graph reached NULL.
-            let _ = pipeline.set_state(gst::State::Null);
+            if !super::super::teardown::verified_null(&pipeline) {
+                return Err(RetirementFailure::NullUnconfirmed);
+            }
             transport.stop();
             Ok(None)
         })
         .await;
         if let Err(failure) = result {
+            #[cfg(test)]
+            self.runner.seams.failed_start_between();
             let mut inner = self.inner.lock();
             inner.current_params = None;
             inner.rebuild_cancel = None;
