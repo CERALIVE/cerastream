@@ -39,14 +39,19 @@ const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";
 /// An authority subscriber: its snapshot, then lifecycle frames only.
 pub(super) async fn observe(server: &Server) -> (Peer, Value) {
     let mut peer = Peer::connect(server).await;
+    let snapshot = start_observing(&mut peer).await;
+    (peer, snapshot)
+}
+
+async fn start_observing(peer: &mut Peer) -> Value {
     subscribe(
-        &mut peer,
+        peer,
         json!({"topics":AUTHORITY,"snapshot":true,"authority":true}),
     )
     .await;
     let snapshot = peer.next().await["params"].clone();
     assert_eq!(snapshot["snapshot"], true, "{snapshot}");
-    (peer, snapshot)
+    snapshot
 }
 
 /// The engine's lifecycle facts right now, through a fresh authority snapshot.
@@ -93,19 +98,23 @@ pub(super) async fn until_reaping(
     peer: &mut Peer,
     matches: impl Fn(&Value) -> bool,
 ) -> Value {
-    let found = until(peer, matches);
-    tokio::pin!(found);
-    let mut tick = tokio::time::interval(Duration::from_millis(2));
-    timeout(Duration::from_secs(10), async {
-        loop {
-            tokio::select! {
-                frame = &mut found => return frame,
-                _ = tick.tick() => engine.session_retirement_tick(),
+    let result = {
+        let found = until(peer, matches);
+        tokio::pin!(found);
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    frame = &mut found => return frame,
+                    _ = tick.tick() => engine.session_retirement_tick(),
+                }
             }
-        }
+        })
+        .await
+    };
+    result.unwrap_or_else(|elapsed| {
+        peer.panic_on_timeout("the expected lifecycle frame never arrived", elapsed)
     })
-    .await
-    .expect("the expected lifecycle frame never arrived")
 }
 
 /// A barrier on one session build: the test sees it entered, then releases it.

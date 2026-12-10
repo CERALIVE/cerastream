@@ -810,7 +810,9 @@ async fn swap_held_at_layout_write(
     WRITE_HELD
         .lock()
         .push((cameras.compositor.clone(), (entered, wait)));
-    let (observer, _) = observe(&cameras.server).await;
+    let mut observer = Peer::connect(&cameras.server).await;
+    observer.history = Some(subscriber_history::SubscriberHistory::new());
+    start_observing(&mut observer).await;
     let mut apply = Peer::connect(&cameras.server).await;
     apply
         .send(
