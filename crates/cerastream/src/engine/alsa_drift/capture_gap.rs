@@ -1,3 +1,6 @@
+//! Track reported ring-buffer loss within one comparable capture offset epoch.
+//! Stock ALSA can recover an XRUN without reporting skipped offsets; we do not infer that loss.
+
 use std::sync::Arc;
 
 use cerastream_ipc::error::EngineError;
@@ -7,6 +10,7 @@ use parking_lot::Mutex;
 
 #[derive(Default)]
 pub(super) struct CaptureLoss {
+    rate: Option<u64>,
     end: Option<u64>,
     captured: Option<(gst::ClockTime, gst::ClockTime)>,
     normalized: Option<gst::ClockTime>,
@@ -22,17 +26,12 @@ pub(super) fn track(source: &gst::Element) -> Result<Arc<Mutex<CaptureLoss>>, En
         gst::PadProbeType::BUFFER
             | gst::PadProbeType::EVENT_DOWNSTREAM
             | gst::PadProbeType::EVENT_FLUSH,
-        move |pad, info| {
+        move |_, info| {
             let mut loss = observed.lock();
             if let Some(buffer) = info.buffer() {
-                loss.capture(pad, buffer);
-            } else if info.event().is_some_and(|event| {
-                matches!(
-                    event.type_(),
-                    gst::EventType::StreamStart | gst::EventType::Caps | gst::EventType::FlushStop
-                )
-            }) {
-                *loss = CaptureLoss::default();
+                loss.capture(buffer);
+            } else if let Some(event) = info.event() {
+                loss.event(event);
             }
             gst::PadProbeReturn::Ok
         },
@@ -41,7 +40,34 @@ pub(super) fn track(source: &gst::Element) -> Result<Arc<Mutex<CaptureLoss>>, En
 }
 
 impl CaptureLoss {
-    fn capture(&mut self, pad: &gst::Pad, buffer: &gst::BufferRef) {
+    fn event(&mut self, event: &gst::EventRef) {
+        let rate = match event.view() {
+            gst::EventView::Caps(caps) => {
+                let rate = caps
+                    .caps()
+                    .structure(0)
+                    .and_then(|caps| u64::try_from(caps.get::<i32>("rate").ok()?).ok())
+                    .filter(|rate| *rate != 0);
+                // Format/layout changes at the same rate don't change the offset units.
+                if rate.is_some() && rate == self.rate {
+                    return;
+                }
+                rate
+            }
+            gst::EventView::StreamStart(_)
+            | gst::EventView::Segment(_)
+            | gst::EventView::FlushStop(_) => self.rate,
+            _ => return,
+        };
+        // Never carry the prior offset or an in-flight loss across a new epoch.
+        *self = Self {
+            rate,
+            ..Self::default()
+        };
+    }
+
+    fn capture(&mut self, buffer: &gst::BufferRef) {
+        let Some(rate) = self.rate else { return };
         let offset = buffer.offset();
         let end = buffer.offset_end();
         let valid_end = (offset < end && end != gst::format::Buffers::OFFSET_NONE).then_some(end);
@@ -57,13 +83,7 @@ impl CaptureLoss {
             return;
         };
         // GstAudioBaseSrc reports dropped ring-buffer frames in the source offsets.
-        let rate = pad
-            .current_caps()
-            .and_then(|caps| u64::try_from(caps.structure(0)?.get::<i32>("rate").ok()?).ok());
-        if let Some(gap) = rate
-            .filter(|rate| *rate > 0)
-            .and_then(|rate| gst::ClockTime::SECOND.mul_div_round(missing, rate))
-        {
+        if let Some(gap) = gst::ClockTime::SECOND.mul_div_round(missing, rate) {
             self.captured = Some((start, gap));
         }
     }

@@ -72,7 +72,7 @@ It runs with `CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --t
 The [ALSA drift characterization](docs/notes/alsa-drift.md) compares source-time
 PCM with an independent clock for four simulated hours at each required skew.
 The adapter advances the program audio timeline for reported missing capture
-frames, not for a delay in delivering intact audio.
+frames with comparable offsets, not for a delay in delivering intact audio.
 Physical capture and listening qualification remain separate.
 Raw Cargo unit tests also serialize independent synthetic live-mix fixture
 lifetimes; the [audio test contract](docs/agents/audio-switching-phase-1-5.md)

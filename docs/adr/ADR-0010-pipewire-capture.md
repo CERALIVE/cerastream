@@ -383,6 +383,10 @@ the measured missing-frame duration, without changing the current resampling
 rate. Delivery delays without that evidence do not trigger a jump. This is not
 a new program clock or a production fallback to native skew slaving.
 
+Capture offsets are compared only within the same stream, segment, and sample
+rate. A flush or rebuild also starts a new baseline. Same-rate format changes
+preserve the baseline so they do not conceal a reported loss.
+
 The [decision and characterization](../notes/alsa-drift.md) distinguish host
 measurements from physical HDMI/USB capture, listening, transport, hotplug and
 four-hour board qualification. Neither this path nor the PipeWire host harness

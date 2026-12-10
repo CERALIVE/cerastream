@@ -143,6 +143,14 @@ The adapter requires both signals at the source pad and inserts only the
 duration of the missing frames at the resumed buffer boundary, after any
 resampler drain. It re-anchors the phase measurement but keeps the current
 rate command. A pause with intact samples does not move the output timeline.
+
+The capture offset baseline and any pending loss reset on stream start, a new
+segment, or flush completion. A rebuilt adapter starts with no baseline.
+CAPS changes keep it when the input sample rate stays the same; a changed or
+unknown rate invalidates the comparison. The first buffer after a reset
+establishes the new origin, so a loss cannot be inferred across the boundary.
+These resets do not rebase the program PTS of an existing adapter.
+
 Stock [`alsasrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/ext/alsa/gstalsasrc.c)
 can recover a PCM XRUN inside its read loop without reporting skipped offsets.
 Such an interruption cannot be distinguished from a delivery stall here and
@@ -193,6 +201,13 @@ resampler case also checks that a drain stays on the old timeline and that an
 additional stall does not inflate the measured gap. A source pause without
 reported loss checks that the output does not guess. These synthetic cases do
 not exercise a physical ALSA XRUN or a receiver.
+
+Separate event-boundary tests drive the production adapter with serialized
+events and observe PCM PTS. They check that stream start, segment, flush,
+replacement, and changed-rate CAPS do not invent a gap at a new origin or
+hide reported loss after the new baseline is established. Same-rate CAPS
+controls check intact delivery and reported loss on the first buffer after
+renegotiation.
 
 A separate two-minute +550 ppm case supplies driver-clock timestamps before
 normalization. It checks continuity and the 80 ms offset bound without treating

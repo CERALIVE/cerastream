@@ -6,6 +6,8 @@ mod alsa_drift;
 mod encode;
 #[path = "alsa_drift/gap.rs"]
 mod gap;
+#[path = "alsa_drift/gap_boundaries.rs"]
+mod gap_boundaries;
 #[path = "alsa_drift/native_source.rs"]
 mod native_source;
 #[path = "alsa_drift/source.rs"]
