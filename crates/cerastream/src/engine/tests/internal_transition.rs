@@ -279,7 +279,7 @@ async fn keep_output_reload_revokes_adaptation_waiting_to_install() {
         assert_eq!(
             inner.counter,
             generation + 1,
-            "only safe harbor may install"
+            "only the recovery graph may install"
         );
         let running = inner.current_params.as_ref().unwrap();
         assert_eq!(

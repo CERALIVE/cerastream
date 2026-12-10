@@ -1099,9 +1099,9 @@ route (`preserve_intended_route`) so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws any adaptation that has not installed yet without
-discarding a queued restore or safe-harbor transition. If adaptation had already
-retired the old graph, it uses the normal safe harbor at the intended mode
-instead of installing the lower mode.
+discarding a queued restore or safe-harbor transition. If adaptation already
+retired the old graph, the engine rebuilds at the previous output mode and
+keeps the camera rejoin routes, including cameras absent during the rebuild.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.

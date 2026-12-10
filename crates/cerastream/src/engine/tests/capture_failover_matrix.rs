@@ -18,8 +18,8 @@ use cerastream_ipc::events::{
     CaptureState, Event, EventEnvelope, FailoverRatePolicy, TransitionKind,
 };
 use cerastream_ipc::messages::{
-    CompositionConfig, CompositionLayout, InputMode, StartParams, StreamState, SwitchInputParams,
-    VideoPassthrough,
+    CompositionConfig, CompositionLayout, InputMode, ReloadConfigParams, StartParams, StreamState,
+    SwitchInputParams, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -80,7 +80,15 @@ struct Matrix {
 impl Matrix {
     fn streaming(devices: Vec<DiscoveredDevice>, selected: &str) -> Self {
         gst::init().expect("GStreamer");
-        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+        Self::streaming_with(
+            Engine::new(Config::default(), HardwareKind::Generic),
+            devices,
+            selected,
+        )
+    }
+
+    fn streaming_with(engine: Engine, devices: Vec<DiscoveredDevice>, selected: &str) -> Self {
+        let engine = Arc::new(engine);
         let output_caps = Arc::new(Mutex::new(
             "video/x-raw,format=I420,width=852,height=480,framerate=30/1".to_string(),
         ));
@@ -1028,6 +1036,81 @@ fn failover_policy(matrix: &Matrix, policy: FailoverRatePolicy) {
         .as_mut()
         .expect("session")
         .failover_rate_policy = policy;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_keep_output_reload_restores_backup_picture_and_rejoin() {
+    gst::init().expect("GStreamer");
+    let primary = camera("a-cam", "image/jpeg");
+    let backup = DiscoveredDevice::video("b-cam", "b-cam").with_caps_entries(vec![CapsEntry::new(
+        "image/jpeg",
+    )
+    .dims(852, 480)
+    .framerate("25/1")]);
+    let fixture = super::mic_routes::tests::Fixture::new();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(
+        &mut engine,
+        Arc::new(MatrixTransport {
+            links_up: true,
+            stop_delay: Duration::ZERO,
+        }),
+    );
+    let mut matrix = Matrix::streaming_with(engine, vec![primary.clone(), backup.clone()], "a-cam");
+    failover_policy(&matrix, FailoverRatePolicy::Adapt);
+    matrix.registry(vec![backup.clone()]);
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    let since = matrix
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .automatic_failover
+        .as_ref()
+        .unwrap()
+        .since;
+    matrix
+        .engine
+        .rate_adapt_tick_at(since + Duration::from_millis(5_000));
+
+    // Real graph build and install: only transport and camera sources are fixtures.
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *matrix.engine.start_commit_barrier.lock() = Some((entered, held));
+    *matrix.output_caps.lock().unwrap() =
+        "video/x-raw,format=I420,width=852,height=480,framerate=25/1".into();
+    assert!(matrix
+        .engine
+        .internal_transition_tick(&tokio::runtime::Handle::current()));
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("lower-mode graph reached the install boundary")
+        .expect("install barrier reached");
+    let reply = matrix
+        .engine
+        .reload_config(ReloadConfigParams {
+            failover_rate_policy: Some(FailoverRatePolicy::Retime),
+            ..Default::default()
+        })
+        .await
+        .expect("keep output acknowledged");
+    assert_eq!(
+        reply.applied.failover_rate_policy,
+        Some(FailoverRatePolicy::Retime)
+    );
+    *matrix.output_caps.lock().unwrap() =
+        "video/x-raw,format=I420,width=852,height=480,framerate=30/1".into();
+    resume.send(()).expect("resume install");
+    matrix.await_transition().await;
+
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    matrix.registry(vec![]);
+    matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam", "b-cam"]);
+    matrix.registry(vec![primary]);
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    matrix.engine.stop(None).await.expect("cleanup");
 }
 
 #[tokio::test(flavor = "multi_thread")]
