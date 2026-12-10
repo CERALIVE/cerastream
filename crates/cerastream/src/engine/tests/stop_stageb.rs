@@ -1537,10 +1537,10 @@ async fn stageb_receipt_admission_refuses_a_resend_and_a_full_table_but_no_old_p
         frames.iter().all(|frame| frame["attempt_id"] != "first"),
         "a refused resend ran another Apply: {frames:?}"
     );
-    assert_eq!(full["error"]["code"], -32009, "{full}");
+    assert_eq!(full["error"]["code"], -32011, "{full}");
     assert_eq!(
         full["error"]["data"],
-        json!({"code":"cerastream.state.attempt_capacity","reason":"change-receipt-capacity"}),
+        json!({"code":"cerastream.state.change_receipt_capacity","reason":"change-receipt-capacity"}),
         "{full}"
     );
     let shape: Vec<&String> = legacy["result"]
