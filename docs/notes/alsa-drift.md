@@ -136,13 +136,18 @@ counts. Rate-CAPS changes drain and reset audioresample's own timestamp origin;
 the adapter's output timeline includes those drained frames instead of jumping
 back to capture-clock timestamps.
 
-The adapter handles a break in delivery separately from drift. If the incoming
-buffer's estimated live start (program running time minus its PCM duration) is
-at least 100 ms beyond both the preceding delivery and its predicted PTS, the
-adapter marks a discontinuity and starts a new timing epoch at that live start.
-It clears the accumulated phase error but keeps the current rate command and
-does not invent missing samples. A stall elsewhere in the streaming thread can
-look like a capture gap: this rule detects missed delivery time, not its cause.
+The adapter treats reported capture loss separately from drift.
+[`GstAudioBaseSrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/gst-libs/gst/audio/gstaudiobasesrc.c)
+flags a ring-buffer drop as `DISCONT` and advances the capture sample offset.
+The adapter requires both signals at the source pad and inserts only the
+duration of the missing frames at the resumed buffer boundary, after any
+resampler drain. It re-anchors the phase measurement but keeps the current
+rate command. A pause with intact samples does not move the output timeline.
+Stock [`alsasrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/ext/alsa/gstalsasrc.c)
+can recover a PCM XRUN inside its read loop without reporting skipped offsets.
+Such an interruption cannot be distinguished from a delivery stall here and
+does not trigger a timestamp jump. Recovering it safely requires the capture
+source to expose the loss.
 
 A separate failing-first unit regression established a startup bug: a fixed
 packet-availability offset changed the requested rate to 1.00003. Clock
@@ -180,10 +185,14 @@ is not a production fallback or operator setting.
 The device-loss regression exercises the real program audio actuator while a
 black video source and the system clock continue running.
 
-The in-place gap regression advances the program clock by 200 ms without
-advancing the capture sample counter. It checks the first resumed PCM PTS
-and the timestamp jump after Opus is muxed to MPEG-TS and demuxed. It does not
-exercise a real ALSA XRUN or a receiver.
+The gap fixture skips 200 ms of capture frames and supplies the source
+discontinuity and forward offset jump. The downstream-stall control delays
+delivery by the same amount with all capture frames intact. Both check the
+PCM timeline and the Opus timestamps after an MPEG-TS mux/demux. An active
+resampler case also checks that a drain stays on the old timeline and that an
+additional stall does not inflate the measured gap. A source pause without
+reported loss checks that the output does not guess. These synthetic cases do
+not exercise a physical ALSA XRUN or a receiver.
 
 A separate two-minute +550 ppm case supplies driver-clock timestamps before
 normalization. It checks continuity and the 80 ms offset bound without treating

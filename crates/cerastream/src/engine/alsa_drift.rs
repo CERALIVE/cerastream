@@ -1,5 +1,10 @@
 //! ALSA capture follows the program clock across sustained skew and capture gaps.
 
+#[path = "alsa_drift/capture_gap.rs"]
+mod capture_gap;
+
+use std::sync::Arc;
+
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_ipc::error::EngineError;
 use gstreamer as gst;
@@ -8,11 +13,9 @@ use parking_lot::Mutex;
 
 use super::encode::{link, make, property_error};
 
-const CAPTURE_GAP: gst::ClockTime = gst::ClockTime::from_mseconds(100);
-
 struct Drift {
     first_delivery: Option<(gst::ClockTime, gst::ClockTime)>,
-    last_delivery: Option<gst::ClockTime>,
+    next_pts: Option<gst::ClockTime>,
     delivered: gst::ClockTime,
     last_update: gst::ClockTime,
     filtered_phase: f32,
@@ -23,7 +26,7 @@ impl Default for Drift {
     fn default() -> Self {
         Self {
             first_delivery: None,
-            last_delivery: None,
+            next_pts: None,
             delivered: gst::ClockTime::ZERO,
             last_update: gst::ClockTime::ZERO,
             filtered_phase: 0.0,
@@ -37,30 +40,27 @@ impl Drift {
         &mut self,
         now: gst::ClockTime,
         duration: gst::ClockTime,
-    ) -> (gst::ClockTime, Option<f32>, bool) {
+        gap: Option<gst::ClockTime>,
+    ) -> (gst::ClockTime, Option<f32>) {
+        let pts = self
+            .next_pts
+            .unwrap_or_else(|| now.saturating_sub(duration))
+            + gap.unwrap_or(gst::ClockTime::ZERO);
+        self.next_pts = Some(pts + duration);
+        if gap.is_some() {
+            // The timestamp jump comes from lost frames, never delivery latency.
+            self.first_delivery = None;
+            self.delivered = gst::ClockTime::ZERO;
+            self.filtered_phase = 0.0;
+        }
         let (first_clock, first_duration) = *self.first_delivery.get_or_insert_with(|| {
             self.last_update = now;
             (now, duration)
         });
-        let pts = first_clock.saturating_sub(first_duration) + self.delivered;
-        let live_pts = now.saturating_sub(duration);
-        let previous = self.last_delivery.replace(now);
-        // Require both a break in delivery and stale media. A short packet after
-        // a resampler drain or a slow build-up of phase error isn't a capture gap.
-        if previous.is_some_and(|last| live_pts.saturating_sub(last) >= CAPTURE_GAP)
-            && live_pts.saturating_sub(pts) >= CAPTURE_GAP
-        {
-            self.first_delivery = Some((now, duration));
-            self.delivered = duration;
-            self.last_update = now;
-            self.filtered_phase = 0.0;
-            // Keep the rate already installed in caps; missing time is not skew.
-            return (live_pts, None, true);
-        }
         self.delivered += duration;
         let interval = now.saturating_sub(self.last_update);
         if interval < gst::ClockTime::SECOND {
-            return (pts, None, false);
+            return (pts, None);
         }
         let elapsed = now.saturating_sub(first_clock);
         let delivered = self.delivered - first_duration;
@@ -75,7 +75,7 @@ impl Drift {
         let step = std::time::Duration::from(interval).as_secs_f32() * 0.00005;
         self.rate = desired.clamp(self.rate - step, self.rate + step);
         self.last_update = now;
-        (pts, Some(self.rate), false)
+        (pts, Some(self.rate))
     }
 }
 
@@ -120,10 +120,13 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
+    let loss = capture_gap::track(&source)?;
+    let normalize_loss = Arc::clone(&loss);
     rate.static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
-        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             if let Some(buffer) = info.buffer_mut() {
+                normalize_loss.lock().normalize(buffer);
                 // Capture-clock PTS is invalid after rate relabelling. The output
                 // owns time; retaining this PTS would trigger resampler flushes.
                 let buffer = buffer.make_mut();
@@ -170,11 +173,12 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
             }
         };
         let mut state = state.lock();
-        let (pts, adjustment, discontinuity) = state.0.update(now, duration);
+        let gap = loss.lock().output(buffer);
+        let (pts, adjustment) = state.0.update(now, duration, gap);
         let buffer = buffer.make_mut();
         buffer.set_pts(pts);
         buffer.set_duration(duration);
-        if discontinuity {
+        if gap.is_some() {
             buffer.set_flags(gst::BufferFlags::DISCONT);
         }
         buffer.set_offset(state.1);
@@ -227,7 +231,7 @@ mod tests {
             let mut observed = Vec::new();
             for tick in 0..=600 {
                 let now = gst::ClockTime::from_mseconds(first_delivery_ms + tick * 10);
-                let (_, rate, _) = drift.update(now, gst::ClockTime::from_mseconds(10));
+                let (_, rate) = drift.update(now, gst::ClockTime::from_mseconds(10), None);
                 if let Some(rate) = rate {
                     assert!(
                         (rate - 1.0).abs() <= f32::EPSILON,

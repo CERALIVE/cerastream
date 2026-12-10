@@ -377,10 +377,11 @@ clock time, filters packet jitter and bounds rate correction to 2000 ppm.
 Nominal capture PTS is invalid after relabelling and would otherwise make the
 resampler flush periodically. The adapter removes it internally and assigns
 continuous output PTS, duration and offsets from delivered PCM. Resampler drains
-also belong to that output timeline. After a sustained delivery gap, the adapter
-marks the first resumed buffer discontinuous and re-anchors PTS to the program
-clock without changing the current resampling rate. This is not a new program
-clock or a production fallback to native skew slaving.
+also belong to that output timeline. When the source marks a discontinuity
+and reports a forward jump in sample offsets, the adapter advances PTS by
+the measured missing-frame duration, without changing the current resampling
+rate. Delivery delays without that evidence do not trigger a jump. This is not
+a new program clock or a production fallback to native skew slaving.
 
 The [decision and characterization](../notes/alsa-drift.md) distinguish host
 measurements from physical HDMI/USB capture, listening, transport, hotplug and
