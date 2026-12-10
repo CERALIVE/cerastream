@@ -27,6 +27,8 @@ mod eos;
 mod paths;
 #[path = "stop_slice1/scheduling.rs"]
 mod scheduling;
+#[path = "stop_slice1/status.rs"]
+mod status;
 #[path = "stop_slice1/transactions.rs"]
 mod transactions;
 

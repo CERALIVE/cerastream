@@ -327,8 +327,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
 
     // Close admission to new IPC peers, then seal and drain engine jobs
     // (including jobs from existing peers) before retiring the graph.
-    // The preview server closes after release or quarantine. The independent
-    // signal thread bounds this sequence, including final native destruction.
+    // The preview server closes after release or quarantine. If shutdown stalls,
+    // the independent signal thread requests process exit without joining it.
     serve.abort();
     // Drop aborts queued maintenance; an already-running native call cannot be
     // cancelled and remains covered by the existing runtime shutdown timeout.

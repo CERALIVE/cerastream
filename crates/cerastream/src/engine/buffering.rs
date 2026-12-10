@@ -308,8 +308,9 @@ impl Engine {
         }
         let (restart, subject) = {
             let mut inner = self.inner.lock();
-            if inner.attempt_owner.is_some()
-                && inner.state != cerastream_ipc::messages::StreamState::Streaming
+            if inner.quarantined()
+                || (inner.attempt_owner.is_some()
+                    && inner.state != cerastream_ipc::messages::StreamState::Streaming)
             {
                 return;
             }

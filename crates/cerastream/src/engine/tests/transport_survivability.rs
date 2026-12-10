@@ -1658,8 +1658,8 @@ fn egress_join_timeout_is_a_journal_error() {
 }
 
 #[test]
-fn a_blocked_send_during_stop_still_shuts_down_within_the_bound() {
-    if !gst_ready("a_blocked_send_during_stop_still_shuts_down_within_the_bound") {
+fn the_egress_join_detaches_a_worker_blocked_in_send() {
+    if !gst_ready("the_egress_join_detaches_a_worker_blocked_in_send") {
         return;
     }
     // §3.3 measured a single unpaced `srt_send` blocking ~2.0 s; §7.5 requires the
@@ -1681,8 +1681,8 @@ fn a_blocked_send_during_stop_still_shuts_down_within_the_bound() {
 }
 
 #[test]
-fn a_full_session_teardown_is_bounded_even_with_a_blocked_send() {
-    if !gst_ready("a_full_session_teardown_is_bounded_even_with_a_blocked_send") {
+fn direct_teardown_of_the_test_graph_does_not_wait_out_a_blocked_send() {
+    if !gst_ready("direct_teardown_of_the_test_graph_does_not_wait_out_a_blocked_send") {
         return;
     }
     let harness = Harness::new(true, None, None);

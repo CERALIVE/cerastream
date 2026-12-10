@@ -240,7 +240,10 @@ engine could not verify release and will keep Start blocked in that
 instance. A Stop retry cannot clear it. After the streaming service
 restarts, require a fresh authority snapshot with `vacant: true` from
 the replacement instance before offering Start. Treat `previous_stream`
-as history, not readiness or success of the old Stop.
+as history, not readiness or success of the old Stop. Finish client-owned
+cleanup before offering Start. A reply or a final status may be missing;
+`retiring`, a disconnect, or an ordinary status heartbeat is not release
+proof. See the [Stop and shutdown limits](../../docs/notes/session-retirement.md#known-stop-and-shutdown-limits).
 
 ### `onDisconnect` contract
 

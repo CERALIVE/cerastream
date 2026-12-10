@@ -2,10 +2,26 @@
 //! the control plane. The slot's deadline governs their receipts, not execution.
 
 use std::mem::ManuallyDrop;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 
-use super::{Instant, RetirementFailure, TaskResult};
+use super::{CaptureRelease, Instant, RetirementFailure, TaskResult, Unreleased};
+
+pub(super) fn release_detached_capture(
+    kept: Arc<CaptureRelease>,
+    deadline: Instant,
+) -> Result<(), RetirementFailure> {
+    if Instant::now() >= deadline {
+        return Err(RetirementFailure::Deadline);
+    }
+    kept.wait_jobs();
+    if !kept.release_all() {
+        return Err(RetirementFailure::Native {
+            _held: Unreleased::Capture { _capture: kept },
+        });
+    }
+    Ok(())
+}
 
 pub(super) fn run(
     deadline: Instant,

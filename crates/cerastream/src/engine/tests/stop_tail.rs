@@ -455,7 +455,7 @@ fn the_three_drain_budgets_stay_inside_the_measured_live_switch_time() {
 }
 
 #[test]
-fn the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_deadline() {
+fn the_configured_tail_waits_and_egress_join_fit_the_teardown_budget() {
     // The same unwind runs inside `teardown_bounded`, whose budget CeraUI's
     // orchestrator sizes its own timeout from. The egress join already spends most
     // of it, so the drains must fit in what is left or an overrun becomes a
@@ -467,6 +467,6 @@ fn the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_dead
         + DRAIN_SEND_BUFFER_MS;
     assert!(
         worst < declared,
-        "the bounded unwind's worst case is {worst} ms against a declared {declared} ms deadline"
+        "configured waits sum to {worst} ms against the {declared} ms teardown budget"
     );
 }

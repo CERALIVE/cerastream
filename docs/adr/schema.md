@@ -1105,9 +1105,9 @@ no failed-change row.
 | `gate` | 3 000 | the outcome-gate window | `DEFAULT_STALL_MS` = 3 000 ms |
 | **one start** | **25 000** | build + connect + play + gate | |
 | **one attempt** | **30 000** | one teardown + one start | |
-| **worst case** | **65 000** | **3** teardowns + **2** starts | |
+| **total budget** | **65 000** | **3** teardowns + **2** starts | |
 
-The worst case is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
+The budget is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
 A transaction runs at most two start attempts (the replacement and the single
 rollback) but **three** teardowns: the live session, the failed replacement, and
 the failed rollback session. That third unwind is not optional — a rollback
@@ -1118,7 +1118,8 @@ pipeline out of NULL, so the capture device would never be released.
 The guarded build checks its deadline at the probe owners, not by cancelling
 the graph build. A video or audio probe still releasing after expiry stays
 owned by retirement. The `connect` and `play` phases keep their own underlying
-waits; the engine logs the transaction bound at boot.
+waits; the engine logs the transaction budget at boot. This is not a wall-clock
+guarantee for the transaction or for a Stop that overlaps it.
 
 A **teardown**-deadline overrun is special: it is a terminal supervisor escalation
 published as `phase:"rollback_failed"` with the distinct `reason:"teardown_timeout"`.
@@ -1681,17 +1682,18 @@ and replies `{state, attempt_id, outcome}`:
 A repeated Stop for the same identity keeps the first recorded cause. An
 operator repeat after a client Stop still cuts in like an operator Stop: it
 closes session media admission and cuts into capture recovery. While its stream
-is still held a repeat replies at once with its current outcome; the transaction
-bound above lists the Stops that wait.
+is still held a repeat can return its current outcome without repeating
+teardown, once it can match the owner.
 
 A matching `quarantined` is terminal for that engine instance, whether it
 arrives in the targeted reply, `last_end`, or a correlated `stop_settlement`.
 New media sends are closed before publication. This is not proof that a send
 already admitted has returned or that the graph released. If the Stop deadline
-expires before teardown can take ownership, the still-held graph is fenced and
-the same `quarantined` result is published; it is not a release receipt.
-A retry or camera
-replug does not clear the fence. After the service restarts, use a fresh
+expires before teardown can take ownership, a working publication path fences
+the still-held graph and publishes `quarantined`, not release. Stop may get no
+acknowledgement or stay `retiring` if that path stalls. See
+[known Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
+A retry or camera replug does not clear the fence. After the service restarts, use a fresh
 negotiated authority snapshot from the replacement instance and require
 `vacant: true` before offering Start (and finish any client-owned cleanup).
 A changed `hello.instance_id` alone is not readiness, and `previous_stream`

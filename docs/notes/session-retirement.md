@@ -54,17 +54,17 @@ retry or forced resource reuse. Only verified release clears the fence.
 
 New program starts remain `AlreadyStreaming`; EDID writes remain capture-active;
 audio-backend reload persists the next-session choice without switching the active
-backend under the old owner. For a committed scoped owner retiring through
-ordinary Stop, the bounded reply reports pending until release, and the retained
-owner publishes one matching release or quarantine receipt via
-[lifecycle status](../adr/schema.md#ordinary-stop-retirement-additive-unreleased).
-Its absence from the ordinary heartbeat is not a new lifecycle decision.
-SIGTERM retires a legacy stream through the same slot even without a prior
-Stop; shutdown alone does not create Stop history. A separate signal thread
-exits the process with failure if graceful shutdown has not exited within
-20 s of signal receipt. It does not join a native worker or run destructors.
-This is a last resort for a blocked main loop, accepted job or destructor.
-An exit forced before the engine can publish an end is not a Stop receipt.
+backend under the old owner. Ordinary Stop may report pending for a committed
+scoped owner in retirement. Read the matching release or quarantine receipt in
+[lifecycle status](../adr/schema.md#ordinary-stop-retirement-additive-unreleased),
+not in the ordinary heartbeat. An ordinary Stop can also return a generic
+error; that is not proof of either outcome.
+
+Graceful SIGTERM handling can retire a legacy stream through the same slot
+even without a prior Stop. This quiet path must verify the program and any
+detached capture closes before publishing release. It does not rearm preview
+or restore the meter for a process that is shutting down. Shutdown alone
+does not create Stop history.
 
 The EOS worker gets a 600 ms media flush target starting at unwind entry.
 It owns both the synchronous send and every appsink probe. A responsive sink
@@ -85,21 +85,18 @@ maximum without extending the media flush target; the slot leaves more than
 twice the longest recorded Stop-to-tail interval. These are conservative
 engineering margins, not a measured false-quarantine rate.
 
-Completion wakes the Stop runner. The 15 s deadline also has an independent
-publication timer that does not need the supervision loop, a native worker,
-or the lifecycle permit. A Stop that matches before custody transfer starts
-its bound at the match. If a lifecycle holder has not handed off its graph,
-the timer closes media admission, retains that owner, and publishes quarantine
-without claiming that its work stopped. A slot's own deadline also applies when
-there was no matching Stop. Neither timer retries EOS or races an admitted
-native operation with NULL.
+Completion wakes the Stop runner. Once armed, the publication timer does not
+need the supervision loop, a native worker, or the lifecycle permit, but still
+needs the engine lock and a working publication path. The timer for a matched
+Stop can quarantine its owner even before custody transfer. A slot's timer
+also covers retirement without a matching Stop. In either case quarantine
+closes new media admission without claiming that work stopped. Neither timer
+retries EOS or races an admitted native operation with NULL.
 
 Camera loss records the change and admits edits against the original graph
 under the engine lock; the pad, close, and remove work runs outside it.
 The initial unwind of a failed legacy Start requires verified NULL within its
 native deadline. An error or missing receipt retains custody and fences Start.
-An outstanding or failed retirement withholds watchdog pings. Systemd remains
-the restart authority, and SIGTERM retains the independent process exit bound.
 
 ## Retiring during reconnect
 
@@ -172,10 +169,45 @@ timeout 90s cargo nextest run -p cerastream \
   -E 'test(config_change_tests::session_retirement)' --no-capture --no-fail-fast
 ```
 
-## Deliberate limits
+## Known Stop and shutdown limits
 
-The existing 5,000 ms reply/transaction teardown wait, 65,000 ms transaction
-bound and config-change failure vocabulary remain unchanged. Native work is
-not cancellable just because a caller or the slot stops waiting. A quarantined
-instance requires a service restart. These host tests are not a hardware or
-installed-package qualification.
+There is no end-to-end deadline for Stop or graceful shutdown. The reply,
+native receipt, and transaction budgets cover particular waits, not every
+operation that precedes them.
+
+| What the operator sees | Why it can happen and what can recover |
+| --- | --- |
+| Stop does not acknowledge, stays at `retiring`/Stopping, or returns an error with no matching end. | A native getter can hold the engine lock before Stop is matched or while the deadline is trying to publish. A deadline thread may also fail to start, or publication may stall. If the blocked work returns, the engine can make progress; otherwise use supported service recovery. Do not treat pending, generic failure, or silence as release. |
+| Start, Cancel, settings Apply, or capture recovery stays busy. | These paths can hold lifecycle before any retirement owns the work, or between retiring the old graph and trying a replacement. A failed legacy launch can still wait on audio or preview after program NULL. A separate Stop can only take over publication if it can match the held identity and its timer and publication path work. A stalled operation may need service recovery. |
+| The service disconnects during shutdown or restarts without a matching result for the old stream. | The supervision loop or an already accepted job can stall before graceful shutdown reaches retirement. The signal thread requests `_exit(1)` after 20 s from observing SIGTERM/SIGINT. That cannot prove process exit, resource release, IPC delivery, or saved history. |
+| Stop reports `quarantined` and Start stays blocked. | Release could not be verified. Retrying Stop or reconnecting a camera will not clear the instance fence. A service restart is necessary; confirm fresh authority vacancy and client-owned cleanup before enabling Start. Preserve the old result. |
+
+The packaged systemd watchdog can restart a failed service after missed pings;
+it is not a per-Stop recovery guarantee. An explicit service stop does not
+automatically restart it, restart rate limits can leave it failed, and a
+kernel or device stall can survive a restart attempt. If automatic recovery
+does not restore the service, use the supported service or device recovery
+procedure. A replacement process reporting Idle is not proof the old stream
+released or that the camera is ready.
+
+### Existing status and release limits
+
+- A failed initial legacy Start can report Idle and `released` before idle
+  preview handback finishes. The release ordering in `lifecycle/failed_launch.rs`
+  predates these Stop changes. Verified program NULL does not verify preview
+  or audio recovery.
+- Unsolicited live EOS can send legacy Idle without tearing down the live graph
+  (`capture_rebind/bus_error.rs`). That frame is not a correlated Stop result
+  and does not replace negotiated authority. Apply can also project Idle with a
+  retained owner and `vacant: false`; only the latter fields convey occupancy.
+- A live camera swap can return `Applied` while an old camera close is still
+  owned by retained capture (`capture_rebind/secondary.rs`). That has never
+  certified the old camera was released.
+
+Automatic camera edits now run outside the engine lock. Source reporting can
+lead or disagree with a selector change that stalls, is refused, or is overtaken.
+A rejoin can race the earlier edit before its close is tracked. Those are live
+camera operation limits; a source notice is not a capture-close receipt or
+program vacancy.
+
+The host tests do not qualify installed packages or physical recovery.

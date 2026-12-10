@@ -1103,12 +1103,9 @@ async fn concurrent_change_is_refused_with_the_typed_busy_error() {
     engine.stop(None).await.expect("stop ok");
 }
 
-/// STOP QUEUED BEHIND A CHANGE: `stop` shares the lifecycle mutex, so it waits
-/// out the transaction instead of interleaving with it — and resolves WITHIN the
-/// declared bound. Run against a change that goes all the way through a rollback,
-/// i.e. the worst case.
+/// A Stop without cut-in waits for this replacement to fail and roll back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stop_issued_during_a_change_resolves_within_the_declared_bound() {
+async fn ordinary_stop_runs_after_the_failed_replacement_rolls_back() {
     let Some((engine, counts, _rx)) = streaming_engine(vec![
         SessionPlan::healthy(),
         SessionPlan::frozen(),
@@ -1116,7 +1113,7 @@ async fn stop_issued_during_a_change_resolves_within_the_declared_bound() {
     ])
     .await
     else {
-        eprintln!("SKIP stop_during_change_resolves_within_bound: gstreamer init failed");
+        eprintln!("SKIP ordinary_stop_runs_after_the_failed_replacement_rolls_back: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1137,7 +1134,7 @@ async fn stop_issued_during_a_change_resolves_within_the_declared_bound() {
     assert_eq!(stopped.state, StreamState::Idle);
     assert!(
         waited <= bound,
-        "stop waited {waited:?}, beyond the declared worst-case bound {bound:?}",
+        "stop waited {waited:?}, beyond this fixture's transaction budget {bound:?}",
     );
     let change = change.await.expect("change joined").expect("ran");
     assert_eq!(
@@ -1156,7 +1153,7 @@ async fn stop_issued_during_a_change_resolves_within_the_declared_bound() {
 /// STOP DURING THE ROLLBACK specifically: the same serialization must hold when
 /// the stop lands after the replacement has already failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stop_issued_during_the_rollback_still_resolves_within_the_bound() {
+async fn ordinary_stop_during_a_progressing_rollback_runs_after_it() {
     let Some((engine, counts, _rx)) = streaming_engine(vec![
         SessionPlan::healthy(),
         SessionPlan::frozen(),
@@ -1166,7 +1163,9 @@ async fn stop_issued_during_the_rollback_still_resolves_within_the_bound() {
     ])
     .await
     else {
-        eprintln!("SKIP stop_during_rollback_resolves_within_bound: gstreamer init failed");
+        eprintln!(
+            "SKIP ordinary_stop_during_a_progressing_rollback_runs_after_it: gstreamer init failed"
+        );
         return;
     };
     engine.known_good_tick();
@@ -1185,7 +1184,7 @@ async fn stop_issued_during_the_rollback_still_resolves_within_the_bound() {
     assert_eq!(stopped.state, StreamState::Idle);
     assert!(
         waited <= bound,
-        "stop waited {waited:?}, beyond the declared worst-case bound {bound:?}",
+        "stop waited {waited:?}, beyond this fixture's transaction budget {bound:?}",
     );
     assert_eq!(
         change.await.expect("change joined").expect("ran").phase,

@@ -489,15 +489,7 @@ impl Engine {
                 // The native job itself reports the failure, retaining its resources.
                 return Ok(None);
             }
-            if Instant::now() >= deadline {
-                return Err(RetirementFailure::Deadline);
-            }
-            kept.wait_jobs();
-            if !kept.release_all() {
-                return Err(RetirementFailure::Native {
-                    _held: Unreleased::Capture { _capture: kept },
-                });
-            }
+            native::release_detached_capture(kept, deadline)?;
             super::meter_bridge::release_stream_meter(&meter, &bus);
             if Instant::now() >= deadline {
                 return Err(RetirementFailure::Deadline);
@@ -701,6 +693,9 @@ impl Engine {
         let receipt = NativeReceipt(native);
         let stop_meter =
             (audio != ReleaseAudio::QuietShutdown).then(|| self.retirement_meter_stop());
+        let quiet_capture =
+            (audio == ReleaseAudio::QuietShutdown).then(|| Arc::clone(&self.kept_capture));
+        let native_deadline = retiring.native_deadline;
         // A graph handed to its release is no longer a settled live owner: revoke
         // its proof before the release can start, ahead of the caller's projection.
         inner.proofs.revoke();
@@ -710,6 +705,9 @@ impl Engine {
                 stop_meter();
             }
             release().map_err(|held| RetirementFailure::Native { _held: held })?;
+            if let Some(kept) = quiet_capture {
+                native::release_detached_capture(kept, native_deadline)?;
+            }
             receipt.0.get_or_init(|| true);
             Ok(None)
         });

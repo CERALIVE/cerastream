@@ -28,8 +28,8 @@ impl Engine {
         // Serialize against an in-flight start() for this whole call so we never
         // no-op on the transient Starting/session:None state and orphan the late
         // start's session (C2). Held until stop returns. A config change holds the
-        // SAME mutex for its whole transaction, so a stop issued mid-change queues
-        // behind it and resolves within the declared worst-case bound.
+        // SAME mutex for its whole transaction. An ordinary Stop can time out
+        // waiting for that permit; this does not bound matching or publication.
         let _lifecycle =
             tokio::time::timeout_at(self.stop_publication_deadline(), self.lifecycle.lock())
                 .await
