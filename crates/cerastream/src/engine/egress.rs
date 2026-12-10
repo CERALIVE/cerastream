@@ -114,6 +114,7 @@ impl EgressCtx {
             return;
         };
         if !Arc::ptr_eq(ring, &session.egress.ring)
+            || inner.quarantined()
             || (inner.attempt_owner.is_some()
                 && inner.state != cerastream_ipc::messages::StreamState::Streaming)
         {

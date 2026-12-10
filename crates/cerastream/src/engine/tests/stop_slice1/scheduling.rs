@@ -498,11 +498,23 @@ async fn slice1_a_kick_during_an_unwind_requeue_keeps_a_worker() {
 /// pass cannot end the still-held B. B only ends once its own work completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slice1_a_resumed_pass_never_ends_a_successors_ordinary_slot() {
+    resume_with_successor_slot(false).await;
+}
+
+/// If the successor already has its own release receipt, the resumed pass may
+/// reap it, but must publish only the successor's end and cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slice1_a_resumed_pass_publishes_only_the_ready_successors_end() {
+    resume_with_successor_slot(true).await;
+}
+
+async fn resume_with_successor_slot(ready_before_resume: bool) {
     let (engine, _, server) = setup();
     budget(&engine, 30_000);
     let (mut observer, _) = observe(&server).await;
     let mut operator = Peer::connect(&server).await;
     let a = start_scoped(&mut operator).await;
+    timeout(BOUND, engine.runner.quiet()).await.unwrap();
     let (parked, go) = arm(&engine.runner.seams.pass_start);
     let mut stopper = Peer::connect(&server).await;
     stopper
@@ -514,8 +526,11 @@ async fn slice1_a_resumed_pass_never_ends_a_successors_ordinary_slot() {
         json!({"state":"idle"})
     );
     assert_eq!(stopper.next().await["result"]["outcome"], "released");
+    let ended = until(&mut observer, |frame| frame["last_end"]["stream_id"] == a).await;
+    assert_end(&ended, &a, "released", "operator");
 
     let b = start_scoped(&mut operator).await;
+    until(&mut observer, |frame| frame["stream_id"] == b).await;
     let (release, held) = oneshot::channel::<()>();
     engine.inner.lock().session.as_mut().unwrap().audio_thread =
         Some(std::thread::spawn(move || {
@@ -527,23 +542,68 @@ async fn slice1_a_resumed_pass_never_ends_a_successors_ordinary_slot() {
         timed_out["error"]["data"]["code"], "cerastream.state.stop_retiring",
         "{timed_out}"
     );
-    let took = record(&engine.runner.seams.holding_step0);
-    resume_until_idle(&engine, go).await;
-    assert!(
-        took.try_recv().is_err(),
-        "the resumed pass took lifecycle for B's ordinary slot"
-    );
-    engine.runner.seams.holding_step0.lock().take();
-    let seen = view(&server).await;
+    let seen = if ready_before_resume {
+        release.send(()).unwrap();
+        timeout(BOUND, async {
+            loop {
+                let stored = engine.runner.changed.notified();
+                tokio::pin!(stored);
+                stored.as_mut().enable();
+                if engine
+                    .inner
+                    .lock()
+                    .retiring
+                    .as_ref()
+                    .is_some_and(|slot| slot.tasks_finished())
+                {
+                    break;
+                }
+                stored.await;
+            }
+        })
+        .await
+        .expect("B stored its results while A's pass was still parked");
+        let seen = view(&server).await;
+        go.send(()).unwrap();
+        seen
+    } else {
+        let took = record(&engine.runner.seams.holding_step0);
+        resume_until_idle(&engine, go).await;
+        assert!(
+            took.try_recv().is_err(),
+            "the resumed pass took lifecycle for B's ordinary slot"
+        );
+        engine.runner.seams.holding_step0.lock().take();
+        let seen = view(&server).await;
+        release.send(()).unwrap();
+        seen
+    };
     assert_view(&seen, "stopping", Some(&b), false);
     assert_eq!(
         seen.get("last_end"),
         None,
         "B's end was published early: {seen}"
     );
-    release.send(()).unwrap();
-    let ended = until(&mut observer, |frame| frame["last_end"]["stream_id"] == b).await;
+    let ended = until(&mut observer, |frame| {
+        assert_ne!(frame["last_end"]["stream_id"], a, "A ended twice: {frame}");
+        frame["last_end"]["stream_id"] == b
+    })
+    .await;
     assert_end(&ended, &b, "released", "client");
+    assert_eq!(
+        ended["stop_settlement"],
+        json!({"attempt_id": b, "outcome": "released"}),
+        "{ended}"
+    );
+    timeout(BOUND, engine.runner.quiet()).await.unwrap();
+    let later = statuses(&engine, &mut observer).await;
+    assert_eq!(settlements(&later, &b), 0, "B ended twice: {later:?}");
+    assert!(
+        later
+            .iter()
+            .all(|frame| frame["last_end"]["stream_id"] != a),
+        "A ended twice: {later:?}"
+    );
 }
 
 /// Model N-2: the pass an accepted Stop kicked unwinds at its start. An unwind
