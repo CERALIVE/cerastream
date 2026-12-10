@@ -24,6 +24,8 @@ mod stop_camera;
 mod stop_cut_in;
 #[path = "stop_cut_in_review.rs"]
 mod stop_cut_in_review;
+#[path = "stop_preview_undo.rs"]
+mod stop_preview_undo;
 #[path = "stop_slice1.rs"]
 mod stop_slice1;
 #[path = "stop_stageb.rs"]
