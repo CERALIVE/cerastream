@@ -293,8 +293,23 @@ fn write_geometry(path: &PathBuf, geometry: &Overrides) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use cerastream_core::graph::{Framerate, Resolution};
+
+    impl super::super::SharedPreviewLeg {
+        pub(in crate::engine) fn use_geometry_file(&mut self, path: PathBuf) {
+            self.geometry = Arc::new(CaptureGeometryStore {
+                current: Mutex::new(Geometry {
+                    value: read_geometry(&path),
+                    apply: None,
+                }),
+                writer: Mutex::new(()),
+                path: Some(path),
+            });
+        }
+    }
 
     fn configured() -> Overrides {
         Overrides {
