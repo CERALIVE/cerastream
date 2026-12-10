@@ -61,6 +61,86 @@ async fn audio_delay_live_reload_moves_and_resets_without_replacing_pipeline() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_signed_delay_echo_does_not_reach_the_graph_apply_or_rollback() {
+    use super::config_change::TestChangeIo;
+
+    let h = Harness::tail();
+    let engine = engine_for_pipeline(&h.pipeline, params("test", 0));
+    engine.force_known_good(params("test", 0));
+    h.play();
+    h.wait_delay(0, Duration::from_secs(5));
+    let pad = h
+        .pipeline
+        .by_name(AUDIO_DELAY_ELEMENT)
+        .unwrap()
+        .static_pad("src")
+        .unwrap();
+    // CeraUI sends signed only. If both fields are present, only unsigned actuates.
+    for (unsigned, expected) in [(None, 0), (Some(300), 300)] {
+        h.drain();
+        let request = ReloadConfigParams {
+            audio: Some(ReloadAudioConfig {
+                delay_ms: unsigned,
+                delay_ms_signed: Some(-120),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reply = engine
+            .reload_config(request)
+            .await
+            .unwrap()
+            .applied
+            .audio
+            .unwrap();
+        assert_eq!(pad.offset(), i64::from(expected) * 1_000_000);
+        assert_eq!(
+            (reply.delay_ms, reply.delay_ms_signed),
+            (unsigned, Some(-120))
+        );
+        let inner = engine.inner.lock();
+        assert_eq!(
+            *inner.session.as_ref().unwrap().audio_delay_ms.lock(),
+            expected,
+        );
+        for saved in [
+            inner.current_params.as_ref(),
+            inner.intent.intended.as_ref(),
+        ] {
+            assert_eq!(
+                saved.unwrap().audio.as_ref().unwrap().delay_ms,
+                Some(expected)
+            );
+        }
+    }
+    h.wait_segment_delay(300);
+    h.assert_no_error();
+
+    let delays = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&delays);
+    *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo::starting(Box::new(
+        move |_, params| {
+            let mut seen = seen.lock();
+            seen.push(params.audio.as_ref().and_then(|audio| audio.delay_ms));
+            if seen.len() == 1 {
+                Err("candidate intentionally refused".into())
+            } else {
+                Ok(())
+            }
+        },
+    ))));
+    let result = engine
+        .change_config(ChangeConfigParams {
+            resolution: Some("1280x720".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted);
+    assert_eq!(*delays.lock(), [Some(300), Some(300)]);
+}
+
 /// A `live_only` reload of CeraUI's real settings payload: the signed delay reaches
 /// the live graph and the saved stream state, and `applied` names only what was
 /// applied. `srt` and `bitrate.balancer` are not live-reloadable and are left out.

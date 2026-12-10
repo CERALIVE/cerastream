@@ -122,7 +122,7 @@ struct PreparedChange {
     intended: StartParams,
     projection: StartParams,
     /// The intent both were derived from.
-    claimed: Option<StartParams>,
+    claimed: Option<super::intent::LiveSnapshot>,
 }
 
 /// How often the outcome gate re-samples the session.
@@ -227,7 +227,7 @@ impl Engine {
                     .register(stream, attempt.clone());
             }
             self.publish_authority(&inner);
-            let claimed = inner.intent.intended.clone();
+            let claimed = inner.intent.live_snapshot();
             (
                 attempt,
                 base,
@@ -380,7 +380,7 @@ impl Engine {
                 inner.intent.carry_live(claimed.as_ref(), params);
             }
             barrier = barrier.filter(|_| projection.input_id == planned);
-            inner.intent.intended.clone()
+            inner.intent.live_snapshot()
         };
         // The libuvc hold is released only now that the teardown is complete. The
         // node returns asynchronously and possibly renumbered, so the incoming
@@ -444,6 +444,9 @@ impl Engine {
                     {
                         return self.finish_change(&mut inner, attempt_id, decided);
                     }
+                    // What the operator changed on the candidate while it was proving itself.
+                    inner.intent.carry_live(retired.as_ref(), &mut intended);
+                    super::intent::copy_live_controls(&intended, &mut projection);
                     self.known_good
                         .lock()
                         .confirm(super::change_policy::KnownGoodTarget {
@@ -454,9 +457,14 @@ impl Engine {
                     if let Ok(geometry) = geometry {
                         self.preview_leg.capture_geometry().apply(&geometry);
                     }
-                    inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
-                    // What the operator changed on the candidate while it was proving itself.
-                    inner.intent.carry_live(retired.as_ref(), &mut intended);
+                    let policy = intended.failover_rate_policy.unwrap_or_default();
+                    inner.failover_rate_policy = policy;
+                    if let Some(session) = inner.session.as_mut() {
+                        session.failover_rate_policy = policy;
+                    }
+                    if let Some(running) = inner.current_params.as_mut() {
+                        running.failover_rate_policy = intended.failover_rate_policy;
+                    }
                     inner.intent.set_intended(intended, &projection);
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
@@ -514,6 +522,11 @@ impl Engine {
                 // an ordinary local open in a stream that required proof.
                 good.bound_audio = Some(Arc::new(super::mic_routes::BoundAudio::no_local()));
             }
+            if let Some(intended) = inner.intent.intended.as_ref() {
+                // The failed candidate never installed its intent. Restore the
+                // proven graph with the tuning that really took effect live.
+                super::intent::copy_live_controls(intended, &mut good.params);
+            }
             (inner.intent.intended.clone(), same)
         };
         match self
@@ -539,6 +552,12 @@ impl Engine {
                         .reserve_install(attempt_id, reverted.clone())
                     {
                         return self.finish_change(&mut inner, attempt_id, decided);
+                    }
+                    if let Some(intended) = inner.intent.intended.as_ref() {
+                        super::intent::copy_live_controls(intended, &mut good.params);
+                    }
+                    if let Some(running) = inner.current_params.as_mut() {
+                        running.failover_rate_policy = good.params.failover_rate_policy;
                     }
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;

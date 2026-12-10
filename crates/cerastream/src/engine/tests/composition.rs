@@ -385,6 +385,10 @@ fn change_config_layout_path_keeps_the_live_pipeline_instance() {
         inner.session = Some(session);
     }
     let merged = start_params(next.clone());
+    // Another client changes the encoder after the layout snapshots its params.
+    engine
+        .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams { max_bitrate: 4_000 })
+        .expect("the live encoder accepts the new ceiling");
 
     let result =
         engine.run_live_composition_change("cc-live", merged.clone(), merged, next.clone());
@@ -409,6 +413,11 @@ fn change_config_layout_path_keeps_the_live_pipeline_instance() {
             CompositionProperty::Layout(CompositionLayout::PbpTopBottom),
             CompositionProperty::Alpha(0.35),
         ]
+    );
+    assert_eq!(
+        inner.current_params.as_ref().unwrap().bitrate.max_bitrate,
+        4_000,
+        "a layout commit must not restore the ceiling it snapped before the live write"
     );
 }
 

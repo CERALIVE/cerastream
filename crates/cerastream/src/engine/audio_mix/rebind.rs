@@ -203,19 +203,13 @@ fn bind(input: &mut AudioInputConfig, key: &str) {
 
 /// Keep `leg` bound to `key` for rebuilds and reconnects.
 fn save(inner: &mut Inner, leg: &str, key: &str) {
-    for saved in [
-        inner.current_params.as_mut(),
-        inner.intent.intended.as_mut(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    inner.remember_live_params(crate::engine::intent::LiveField::Audio, |saved| {
         let inputs = saved.audio.as_mut().and_then(|audio| audio.inputs.as_mut());
         let input = inputs.and_then(|inputs| inputs.iter_mut().find(|i| i.input_id == leg));
         if let Some(input) = input {
             bind(input, key);
         }
-    }
+    });
 }
 
 /// Bind every leg of `to` as `from` binds it, so a picture put back keeps its own sound.
