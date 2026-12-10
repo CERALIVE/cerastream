@@ -790,12 +790,20 @@ pub(super) fn attach_embedded_mix_audio(
 }
 
 pub(super) fn set_track_delays(pipeline: &gst::Pipeline, offset: i64) -> Result<(), EngineError> {
-    for track in 1..=AUDIO_MIX_MAX_TRACKS {
-        if let Some(delay) = pipeline.by_name(&track_name(AUDIO_DELAY_ELEMENT, track)) {
-            source_pad(&delay)?.set_offset(offset);
-        }
+    for pad in track_delay_pads(pipeline)? {
+        pad.set_offset(offset);
     }
     Ok(())
+}
+
+pub(super) fn track_delay_pads(pipeline: &gst::Pipeline) -> Result<Vec<gst::Pad>, EngineError> {
+    let mut pads = Vec::new();
+    for track in 1..=AUDIO_MIX_MAX_TRACKS {
+        if let Some(delay) = pipeline.by_name(&track_name(AUDIO_DELAY_ELEMENT, track)) {
+            pads.push(source_pad(&delay)?);
+        }
+    }
+    Ok(pads)
 }
 
 pub(super) fn mix_actuator_loop(

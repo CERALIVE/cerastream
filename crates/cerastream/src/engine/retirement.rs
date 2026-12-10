@@ -532,17 +532,16 @@ impl Engine {
             .map(|slot| slot.deadline)
     }
     /// Save without applying when a launch or retirement already owns audio.
-    pub(super) fn save_next_audio_backend(&self, backend: AudioBackend) -> bool {
-        let mut inner = self.inner.lock();
-        if inner.session.is_none()
-            && inner
+    pub(super) fn can_save_next_audio_backend(inner: &Inner) -> bool {
+        inner.session.is_some()
+            || inner
                 .retiring
                 .as_ref()
-                .is_none_or(SessionRetirement::can_retry_idle_reload)
-            && inner.state != StreamState::Starting
-        {
-            return false;
-        }
+                .is_some_and(|owner| !owner.can_retry_idle_reload())
+            || inner.state == StreamState::Starting
+    }
+
+    pub(super) fn save_next_audio_backend(&self, inner: &mut Inner, backend: AudioBackend) {
         self.cfg.lock().audio.backend = backend;
         if let Some(reload) = inner
             .retiring
@@ -551,7 +550,6 @@ impl Engine {
         {
             reload.fail_request(EngineError::AudioBackendReloadSuperseded);
         }
-        true
     }
 
     /// Install under lifecycle before yielding it. The same slot that fences

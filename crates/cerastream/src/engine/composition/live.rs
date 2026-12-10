@@ -168,8 +168,8 @@ impl Install {
     fn apply(self, inner: &mut Inner) {
         let Self {
             next,
-            params,
-            intended,
+            mut params,
+            mut intended,
             frame,
         } = self;
         let alpha = next.alpha;
@@ -203,6 +203,17 @@ impl Install {
                         },
                     );
                 }
+            }
+        }
+        // A layout-only delta cannot supersede controls written since its snapshot.
+        for (live, next) in [
+            (inner.current_params.as_ref(), &mut params),
+            (inner.intent.intended.as_ref(), &mut intended),
+        ] {
+            if let Some(live) = live {
+                next.bitrate.clone_from(&live.bitrate);
+                next.audio.clone_from(&live.audio);
+                next.failover_rate_policy = live.failover_rate_policy;
             }
         }
         inner.current_params = Some(params.clone());
