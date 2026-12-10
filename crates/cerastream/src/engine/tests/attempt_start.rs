@@ -29,6 +29,8 @@ mod previous_stream_recovery;
 mod status_snapshot;
 #[path = "stop_reconnect.rs"]
 mod stop_reconnect;
+#[path = "subscriber_history.rs"]
+mod subscriber_history;
 #[path = "verified_graph.rs"]
 mod verified_graph;
 
@@ -60,6 +62,7 @@ struct Peer {
     read: BufReader<OwnedReadHalf>,
     write: OwnedWriteHalf,
     last: u64,
+    history: Option<subscriber_history::SubscriberHistory>,
 }
 
 impl Peer {
@@ -72,6 +75,7 @@ impl Peer {
             read: BufReader::new(read),
             write,
             last: 0,
+            history: None,
         };
         assert_eq!(
             peer.call(
@@ -99,14 +103,23 @@ impl Peer {
 
     async fn next_with_timeout(&mut self, budget: Duration) -> Value {
         let mut line = String::new();
-        assert_ne!(
-            timeout(budget, self.read.read_line(&mut line))
-                .await
-                .expect("control response")
-                .unwrap(),
-            0
-        );
-        serde_json::from_str(&line).unwrap()
+        let received = timeout(budget, self.read.read_line(&mut line))
+            .await
+            .unwrap_or_else(|elapsed| self.panic_on_timeout("control response", elapsed));
+        assert_ne!(received.unwrap(), 0);
+        let response = serde_json::from_str(&line).unwrap();
+        if let Some(history) = &mut self.history {
+            history.receive(&response);
+        }
+        response
+    }
+
+    #[track_caller]
+    fn panic_on_timeout(&self, message: &str, elapsed: tokio::time::error::Elapsed) -> ! {
+        if let Some(history) = &self.history {
+            panic!("{message}: {elapsed:?}\nrecent subscriber events (oldest first): {history}");
+        }
+        panic!("{message}: {elapsed:?}");
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {

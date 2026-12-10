@@ -39,14 +39,19 @@ const NEVER_SEEN: &str = "f40cf49d-8284-4fab-b1b5-91e11b77432b";
 /// An authority subscriber: its snapshot, then lifecycle frames only.
 pub(super) async fn observe(server: &Server) -> (Peer, Value) {
     let mut peer = Peer::connect(server).await;
+    let snapshot = start_observing(&mut peer).await;
+    (peer, snapshot)
+}
+
+async fn start_observing(peer: &mut Peer) -> Value {
     subscribe(
-        &mut peer,
+        peer,
         json!({"topics":AUTHORITY,"snapshot":true,"authority":true}),
     )
     .await;
     let snapshot = peer.next().await["params"].clone();
     assert_eq!(snapshot["snapshot"], true, "{snapshot}");
-    (peer, snapshot)
+    snapshot
 }
 
 /// The engine's lifecycle facts right now, through a fresh authority snapshot.
@@ -93,19 +98,23 @@ pub(super) async fn until_reaping(
     peer: &mut Peer,
     matches: impl Fn(&Value) -> bool,
 ) -> Value {
-    let found = until(peer, matches);
-    tokio::pin!(found);
-    let mut tick = tokio::time::interval(Duration::from_millis(2));
-    timeout(Duration::from_secs(10), async {
-        loop {
-            tokio::select! {
-                frame = &mut found => return frame,
-                _ = tick.tick() => engine.session_retirement_tick(),
+    let result = {
+        let found = until(peer, matches);
+        tokio::pin!(found);
+        let mut tick = tokio::time::interval(Duration::from_millis(2));
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    frame = &mut found => return frame,
+                    _ = tick.tick() => engine.session_retirement_tick(),
+                }
             }
-        }
+        })
+        .await
+    };
+    result.unwrap_or_else(|elapsed| {
+        peer.panic_on_timeout("the expected lifecycle frame never arrived", elapsed)
     })
-    .await
-    .expect("the expected lifecycle frame never arrived")
 }
 
 /// A barrier on one session build: the test sees it entered, then releases it.
@@ -705,13 +714,19 @@ async fn g5_a_stream_mid_transition_is_stopped_by_its_id() {
     let (engine, server, gate) = gated_setup(2, &[]);
     let mut operator = Peer::connect(&server).await;
     let id = start_scoped(&mut operator).await;
+    let (mut observer, _) = observe(&server).await;
     request_transition(&engine, TransitionKind::Suspend);
     entered(&gate).await;
     operator
         .send("stop", json!({"attempt_id": id, "cause": "operator"}))
         .await;
-    gate.release.send(()).unwrap();
-    let stop = operator.next_with_timeout(Duration::from_secs(10)).await;
+    let stop = timeout(Duration::from_secs(10), async {
+        until(&mut observer, |frame| frame["stop_cause"] == "operator").await;
+        gate.release.send(()).unwrap();
+        operator.next_with_timeout(Duration::from_secs(10)).await
+    })
+    .await
+    .expect("the Stop matches before the transition is released and then settles");
     assert_eq!(stop["result"]["outcome"], "released", "{stop}");
     let idle = view(&server).await;
     assert_view(&idle, "idle", None, true);
