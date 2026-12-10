@@ -1887,3 +1887,6 @@ async fn a_stop_handback_closes_nothing_while_a_recovery_pass_closes() {
         "a Stop's handback closed a camera while a recovery pass was closing"
     );
 }
+
+#[path = "stop_camera_rejoin.rs"]
+mod rejoin;
