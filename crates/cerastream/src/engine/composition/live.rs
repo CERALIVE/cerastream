@@ -124,11 +124,7 @@ impl Engine {
             frame,
         };
         match secondary {
-            Some(secondary) => {
-                self.swap_secondary(attempt, &forward, &undo, install, |session, write| {
-                    secondary.commit(session, &self.kept_capture, write)
-                })
-            }
+            Some(secondary) => self.swap_secondary(attempt, &forward, &undo, install, secondary),
             None => self.write_layout(attempt, &forward, &undo, install, claim),
         }
     }

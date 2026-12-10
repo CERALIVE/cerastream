@@ -652,8 +652,20 @@ async fn audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind() {
     closing
         .recv_timeout(Duration::from_secs(5))
         .expect("the old capture closes");
-    live.h.engine.stop(None).await.unwrap();
+    let (retired, finish_stop) = live.h.mix.hold_at("before-program-eos");
+    let mut stop = Box::pin(live.h.engine.stop(None));
+    tokio::select! {
+        biased;
+        answer = &mut stop => panic!("Stop replied before verified release: {answer:?}"),
+        () = reached(retired) => {}
+    }
+    assert!(
+        !poll_once(stop.as_mut()),
+        "Stop replied with the old close held"
+    );
     drop(stopped);
+    drop(finish_stop);
+    stop.await.unwrap();
     refused_unheard(request.await, &mut events);
 }
 

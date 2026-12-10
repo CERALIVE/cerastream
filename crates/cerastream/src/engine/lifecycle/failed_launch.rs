@@ -2,25 +2,18 @@
 //! per launch kind.
 
 use super::*;
+use crate::engine::retirement::ReleaseAudio;
 
 impl Engine {
     /// A failed launch's graph goes to verified custody. Whether the identity
     /// ends is decided in the section that installs it.
     pub(super) fn retire_failed_start(&self, session: Session, launch: Launch) {
-        self.audio_meter_stream_stopping();
         let mut inner = self.inner.lock();
-        self.retire_failed_start_locked(&mut inner, session, launch, true);
+        self.retire_failed_start_locked(&mut inner, session, launch);
     }
 
-    /// With `inner` held; `restore` is false when the caller restored audio already.
-    pub(super) fn retire_failed_start_locked(
-        &self,
-        inner: &mut Inner,
-        session: Session,
-        launch: Launch,
-        restore: bool,
-    ) {
-        self.install_retirement(inner, session, restore && launch.owns_identity());
+    fn retire_failed_start_locked(&self, inner: &mut Inner, session: Session, launch: Launch) {
+        self.install_retirement(inner, session, release_audio(launch));
         self.end_failed_launch(inner, launch);
     }
 
@@ -30,8 +23,7 @@ impl Engine {
     pub(super) async fn fail_built(
         &self,
         err: EngineError,
-        mut session: Session,
-        unwind: bool,
+        session: Session,
         launch: Launch,
     ) -> EngineError {
         let unverified = {
@@ -42,9 +34,9 @@ impl Engine {
             self.retire_failed_start(session, launch);
             return err;
         }
-        if unwind {
-            super::unwind_legacy_start(&self.inner, &mut session).await;
-        }
+        let Some(session) = self.unwind_legacy_start(session).await else {
+            return err;
+        };
         self.fail_launch(err, Some(session), launch)
     }
 
@@ -87,7 +79,7 @@ impl Engine {
         // A Stop accepted since the first section gets the same custody; its
         // handback rearms the idle preview once the release is proved.
         if let Some(session) = built.take_if(|_| inner.stop_cuts_in(launch.cut_in())) {
-            self.retire_failed_start_locked(&mut inner, session, launch, true);
+            self.retire_failed_start_locked(&mut inner, session, launch);
             return err;
         }
         // The end derives its state in this section. A Stop accepted since the
@@ -128,9 +120,16 @@ impl Engine {
         release: Arc<crate::engine::mic_routes::CaptureRelease>,
         launch: Launch,
     ) {
-        self.audio_meter_stream_stopping();
         let mut inner = self.inner.lock();
-        self.install_capture_retirement(&mut inner, release, launch.owns_identity());
+        self.install_capture_retirement(&mut inner, release, release_audio(launch));
         self.end_failed_launch(&mut inner, launch);
+    }
+}
+
+fn release_audio(launch: Launch) -> ReleaseAudio {
+    if launch.owns_identity() {
+        ReleaseAudio::RestoreBackend
+    } else {
+        ReleaseAudio::KeepBackend
     }
 }

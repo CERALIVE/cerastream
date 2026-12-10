@@ -5,7 +5,7 @@ async fn a_slot_task_that_panics_still_completes_its_slot_as_abandoned() {
     let runner = Arc::new(Runner::default());
     let mut slot = SessionRetirement::new(false, Instant::now(), &runner);
     let stored = Arc::clone(&runner.changed).notified_owned();
-    slot.spawn_blocking(|| panic!("injected slot task panic"));
+    slot.spawn_native("test-release", || panic!("injected slot task panic"));
     tokio::time::timeout(Duration::from_secs(5), stored)
         .await
         .expect("a panicked slot task still signals");

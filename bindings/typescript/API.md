@@ -231,6 +231,20 @@ what `client.start()` accepts.
 and the optional `getChangeReceipt` and `ackChangeReceipt` (gate on
 `CHANGE_RECEIPT_FEATURE`).
 
+### Stop quarantine
+
+The client returns the targeted `stop` outcome without translating
+`quarantined` into an exception. A matching quarantine, including one
+observed later in authority `last_end` or `stop_settlement`, means the
+engine could not verify release and will keep Start blocked in that
+instance. A Stop retry cannot clear it. After the streaming service
+restarts, require a fresh authority snapshot with `vacant: true` from
+the replacement instance before offering Start. Treat `previous_stream`
+as history, not readiness or success of the old Stop. Finish client-owned
+cleanup before offering Start. A reply or a final status may be missing;
+`retiring`, a disconnect, or an ordinary status heartbeat is not release
+proof. See the [Stop and shutdown limits](../../docs/notes/session-retirement.md#known-stop-and-shutdown-limits).
+
 ### `onDisconnect` contract
 
 A subscription belongs to the connection that acknowledged it. Its events and its
