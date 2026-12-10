@@ -784,12 +784,13 @@ async fn play_live(
         gst::PadProbeReturn::Remove
     });
     cameras.pipeline.set_state(gst::State::Playing).unwrap();
-    timeout(BOUND, first)
+    let deadline = tokio::time::Instant::now() + BOUND;
+    tokio::time::timeout_at(deadline, first)
         .await
         .expect("the old camera never streamed")
         .unwrap();
     // A camera can push upstream while the program is still in preroll.
-    timeout(BOUND, first_program_sample)
+    tokio::time::timeout_at(deadline, first_program_sample)
         .await
         .expect("the program appsink never delivered a sample")
         .unwrap();
