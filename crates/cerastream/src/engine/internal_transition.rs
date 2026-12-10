@@ -91,9 +91,36 @@ const GATE_POLL_MS: u64 = 20;
 pub(super) struct ActiveTransition {
     stream_id: Option<StartAttemptId>,
     cancel: Arc<AtomicBool>,
+    adaptation: Option<Adaptation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adaptation {
+    Requested,
+    Withdrawn,
 }
 
 impl Inner {
+    pub(super) fn withdraw_rate_adaptation(&mut self) {
+        self.intent
+            .pending
+            .take_if(|request| request.kind == TransitionKind::Adapt);
+        if let Some(adaptation) = self
+            .capture_transition
+            .as_mut()
+            .and_then(|transition| transition.adaptation.as_mut())
+        {
+            // Re-enabling adaptation must not revive this particular request.
+            *adaptation = Adaptation::Withdrawn;
+        }
+    }
+
+    pub(super) fn rate_adaptation_withdrawn(&self) -> bool {
+        self.capture_transition
+            .as_ref()
+            .is_some_and(|transition| transition.adaptation == Some(Adaptation::Withdrawn))
+    }
+
     pub(super) fn capture_transition_for(&self, id: &StartAttemptId) -> bool {
         self.capture_transition
             .as_ref()
@@ -329,6 +356,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         inner.capture_transition = Some(ActiveTransition {
             stream_id,
             cancel: Arc::clone(&cancel),
+            adaptation: (request.kind == TransitionKind::Adapt).then_some(Adaptation::Requested),
         });
         inner.claim_in_flight();
         engine.publish_authority(&inner);
@@ -350,6 +378,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         if inner.session.is_none()
             || inner.state != StreamState::Streaming
             || inner.counter != request.generation
+            || inner.rate_adaptation_withdrawn()
         {
             return;
         }
@@ -454,7 +483,14 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    let intended = engine.inner.lock().intent.intended.clone();
+    let intended = {
+        let mut inner = engine.inner.lock();
+        // The safety fallback does not install the adaptation's lower mode.
+        if let Some(transition) = inner.capture_transition.as_mut() {
+            transition.adaptation = None;
+        }
+        inner.intent.intended.clone()
+    };
     let Some(intended) = intended else {
         finish_terminal(&engine, Some(teardown_end)).await;
         engine.publish(internal_transition_failed_error(
