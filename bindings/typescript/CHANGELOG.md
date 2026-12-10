@@ -33,14 +33,30 @@ the same gates without the tag-push-only CeraUI refresh notification.
 
 ## [Unreleased] - schema 0.31.0
 
+- A full change receipt table (32) refuses a receipt-keeping `change-config`
+  with `cerastream.state.change_receipt_capacity` (`-32011`) instead of
+  `cerastream.state.attempt_capacity` (`-32009`), which stays the Start
+  reservation code. `data.reason` is still `change-receipt-capacity`; match it
+  to handle schema 0.30.0 engines too.
+
+## [2026.12.1] - schema 0.30.0 (unreleased)
+
 - Change receipts (`change-receipt`): a `change-config` with `receipt: true`,
   `stream_id` and `attempt_id` keeps its one terminal under
   `{instance_id, stream_id, attempt_id}`. `getChangeReceipt()` reads it while
   Idle or on a later stream and `ackChangeReceipt()` retires it. Only `settled`
   is a verdict. A full table (32) refuses with
-  `cerastream.state.change_receipt_capacity` (`-32011`) and `data.reason`
-  `change-receipt-capacity`, leaving `cerastream.state.attempt_capacity`
-  (`-32009`) for Start. Receipts do not survive an engine restart.
+  `cerastream.state.attempt_capacity` and `data.reason`
+  `change-receipt-capacity`. Receipts do not survive an engine restart.
+- A stream rebuild or its rollback keeps the applied bitrate bounds, failover
+  rate policy, A/V delay, and the mix gain, mute and delay of retained legs.
+  Rollback still restores the proven picture and its audio bindings. Refused or
+  source-fixed bitrate requests and echoed-only `reload-config` fields do not
+  change what a rebuild uses. A live write acknowledged after Apply begins wins,
+  even when it repeats the previous value. In a `live_only` reload, the signed
+  A/V delay takes precedence over the unsigned field; an unscoped reload echoes
+  the signed field without applying or saving it. This is engine behavior: the
+  TypeScript API and the wire schema are unchanged.
 
 ## [2026.12.0] - schema 0.30.0 (published 2026-12-08)
 
