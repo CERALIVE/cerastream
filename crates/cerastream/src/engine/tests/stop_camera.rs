@@ -728,10 +728,9 @@ async fn a_live_swap_never_opens_a_held_camera() {
     }
 }
 
-/// Play the composed stream for real: each leg's source live, the compositor
-/// feeding the session's own program appsink, drained as egress drains it, and
-/// PLAYING until `tail` has pushed a buffer. Returns the pipeline state that
-/// appsink saw its EOS in, once it does.
+/// Play the composed stream and drain its program appsink as egress does.
+/// Wait until both the old camera tail and the program appsink deliver data.
+/// Returns the pipeline state that appsink saw its EOS in, once it does.
 async fn play_live(
     cameras: &Cameras,
     tail: &gst::Pad,
@@ -756,15 +755,19 @@ async fn play_live(
     for source in sources {
         source.set_property("is-live", true);
     }
+    let (program_sample, first_program_sample) = oneshot::channel();
+    let mut program_sample = Some(program_sample);
     let eos_in = Arc::new(parking_lot::Mutex::new(None));
     // Weak: the appsink lives inside this pipeline, so a strong ref would cycle.
     let (seen, pipeline) = (Arc::clone(&eos_in), cameras.pipeline.downgrade());
     sink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
-            .new_sample(|sink| {
-                sink.pull_sample()
-                    .map(|_| gst::FlowSuccess::Ok)
-                    .map_err(|_| gst::FlowError::Eos)
+            .new_sample(move |sink| {
+                sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                if let Some(program_sample) = program_sample.take() {
+                    let _ = program_sample.send(());
+                }
+                Ok(gst::FlowSuccess::Ok)
             })
             .eos(move |_| *seen.lock() = pipeline.upgrade().map(|p| p.current_state()))
             .build(),
@@ -784,6 +787,11 @@ async fn play_live(
     timeout(BOUND, first)
         .await
         .expect("the old camera never streamed")
+        .unwrap();
+    // A camera can push upstream while the program is still in preroll.
+    timeout(BOUND, first_program_sample)
+        .await
+        .expect("the program appsink never delivered a sample")
         .unwrap();
     eos_in
 }
