@@ -401,6 +401,11 @@ fn a_repayment_never_repeats_the_level_its_own_tick_publishes() {
         joiner
             .subscribe_audio("the joiner subscribes while the meter is busy")
             .await;
+        // The subscribe reply precedes hydration; the next request waits for it.
+        let hello = joiner.hello().await;
+        joiner
+            .reply(hello, "the busy meter sends no hydration")
+            .await;
         drop(held);
         post_level(&card, NEXT_RMS);
         tick_at(&engine, now + Duration::from_secs(1));

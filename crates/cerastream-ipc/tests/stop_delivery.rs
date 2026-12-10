@@ -41,6 +41,8 @@ use cerastream_ipc::messages::{
 use cerastream_ipc::server::{bind_at, IpcServer};
 use cerastream_ipc::MeterOwner;
 
+mod stop_delivery_trace;
+
 const WAIT: Duration = Duration::from_secs(5);
 /// Far larger than the host's default AF_UNIX send buffer (212992 bytes), so the
 /// server's writer stays inside such a line until the client reads on.
@@ -290,12 +292,22 @@ impl TestServer {
     }
 
     async fn spawn_with(server: IpcServer, runtime: fn() -> tokio::runtime::Runtime) -> Self {
+        Self::spawn_traced(server, runtime, None).await
+    }
+
+    async fn spawn_traced(
+        server: IpcServer,
+        runtime: fn() -> tokio::runtime::Runtime,
+        receipt: Option<stop_delivery_trace::Receipt>,
+    ) -> Self {
+        stop_delivery_trace::install();
         let path = unique_socket_path();
         let bus = server.event_bus();
         let (bound, ready) = oneshot::channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let at = path.clone();
         let thread = std::thread::spawn(move || {
+            stop_delivery_trace::arm(receipt);
             runtime().block_on(async move {
                 let listener = bind_at(&at).expect("bind control socket");
                 let _ = bound.send(());
@@ -961,27 +973,21 @@ async fn the_engine_is_asked_for_a_hydration_only_once_the_lines_before_it_are_w
 #[tokio::test]
 async fn an_authority_resubscribe_behind_a_blocked_line_asks_for_its_snapshot_before_the_line_drains(
 ) {
-    let (past_tx, past) = oneshot::channel();
-    let probe = Arc::new(Probe {
-        past_stall_limit: hook(past_tx),
-        ..Probe::default()
-    });
+    let probe = Arc::new(Probe::default());
     let server = TestServer::spawn(IpcServer::with_default_handshake(probe.clone())).await;
     server.bus.initialize_lifecycle();
     let mut client = Client::connect(&server.path).await;
     client.hello().await;
     client.subscribe_authority(json!(["status", "error"])).await;
-    let (asked_tx, mut asked) = oneshot::channel();
+    let (asked_tx, asked) = oneshot::channel();
     *probe.authority_asked.lock().unwrap() = Some(asked_tx);
     client.big_error_line(&server.bus).await;
     let again = json!({"topics": ["status", "error"], "snapshot": true, "authority": true});
     client.send(request(3, "subscribe-events", again)).await;
-    // Once the server is idle, it has read the resubscribe and answered it.
-    let _other = server.pass_twice_the_stall_limit(past).await;
-    assert!(
-        asked.try_recv().is_ok(),
-        "the engine is asked for the resubscribe's snapshot while an older line is still blocked"
-    );
+    timeout(WAIT, asked)
+        .await
+        .expect("the engine is asked for the resubscribe's snapshot while an older line is still blocked")
+        .unwrap();
 
     client.finish_line("the older line").await;
     assert_eq!(client.recv().await["id"], 3, "the resubscribe reply");
@@ -1508,7 +1514,17 @@ async fn an_ordinary_subscription_that_lags_past_must_deliver_frames_resumes() {
 /// so the server closes the connection instead, after the line in progress.
 #[tokio::test]
 async fn a_resubscribe_that_would_drop_an_unread_must_deliver_frame_closes_the_connection() {
-    let server = plain_server().await;
+    let (receipt, rejected) = stop_delivery_trace::observe(
+        "cerastream_ipc::server::requests",
+        "resubscribe would drop an unread must-deliver event; closing connection",
+    );
+    let server = TestServer::spawn_traced(
+        IpcServer::with_default_handshake(Arc::new(Probe::default())),
+        one_real_worker,
+        Some(receipt),
+    )
+    .await;
+    server.bus.initialize_lifecycle();
     let mut client = Client::connect(&server.path).await;
     client.hello().await;
     client.subscribe_authority(json!(["status", "error"])).await;
@@ -1517,7 +1533,12 @@ async fn a_resubscribe_that_would_drop_an_unread_must_deliver_frame_closes_the_c
     let again = json!({"topics": ["status", "error"], "snapshot": true, "authority": true});
     client.send(request(3, "subscribe-events", again)).await;
 
-    client.finish_line("the line in progress").await;
+    timeout(WAIT, async {
+        rejected.await.expect("the server traces the rejection");
+        client.finish_line("the line in progress").await;
+    })
+    .await
+    .expect("the server rejects the resubscribe before the blocked line drains");
     assert_eq!(
         client.line().await,
         None,
@@ -1633,14 +1654,29 @@ async fn repeated_topics_do_not_make_a_complete_subscriber_look_short() {
 /// ring starts no line once the close is seen.
 #[tokio::test]
 async fn a_half_closed_peer_gets_no_new_event_line_after_its_owed_output() {
-    let server = plain_server().await;
+    let (receipt, half_closed) = stop_delivery_trace::observe(
+        "cerastream_ipc::server::connection",
+        "peer closed its write side",
+    );
+    let server = TestServer::spawn_traced(
+        IpcServer::with_default_handshake(Arc::new(Probe::default())),
+        one_real_worker,
+        Some(receipt),
+    )
+    .await;
+    server.bus.initialize_lifecycle();
     let mut client = Client::connect(&server.path).await;
     client.hello().await;
     client.mid_line(&server.bus).await;
     client.writer.shutdown().await.unwrap();
     server.bus.publish(error_event("after".into()));
 
-    client.finish_line("the line in progress").await;
+    timeout(WAIT, async {
+        half_closed.await.expect("the server traces the half-close");
+        client.finish_line("the line in progress").await;
+    })
+    .await
+    .expect("the server sees EOF before the blocked line drains");
     assert_eq!(
         client.line().await,
         None,
