@@ -385,7 +385,10 @@ a new program clock or a production fallback to native skew slaving.
 
 Capture offsets are compared only within the same stream, segment, and sample
 rate. A flush or rebuild also starts a new baseline. Same-rate format changes
-preserve the baseline so they do not conceal a reported loss.
+preserve the baseline so they do not conceal a reported loss. Once confirmed,
+missing frames are accounted for exactly once on the next available PCM after
+older resampler output drains. A baseline reset within the same adapter does
+not discard confirmed loss.
 
 The [decision and characterization](../notes/alsa-drift.md) distinguish host
 measurements from physical HDMI/USB capture, listening, transport, hotplug and

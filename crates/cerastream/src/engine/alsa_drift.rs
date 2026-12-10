@@ -3,8 +3,6 @@
 #[path = "alsa_drift/capture_gap.rs"]
 mod capture_gap;
 
-use std::sync::Arc;
-
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_ipc::error::EngineError;
 use gstreamer as gst;
@@ -120,13 +118,11 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
-    let loss = capture_gap::track(&source)?;
-    let normalize_loss = Arc::clone(&loss);
+    let loss = capture_gap::track(&source, &output_caps)?;
     rate.static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
-        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
             if let Some(buffer) = info.buffer_mut() {
-                normalize_loss.lock().normalize(buffer);
                 // Capture-clock PTS is invalid after rate relabelling. The output
                 // owns time; retaining this PTS would trigger resampler flushes.
                 let buffer = buffer.make_mut();
@@ -173,7 +169,11 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
             }
         };
         let mut state = state.lock();
-        let gap = loss.lock().output(buffer);
+        let gap = if frames == 0 {
+            None
+        } else {
+            loss.lock().take_pending()
+        };
         let (pts, adjustment) = state.0.update(now, duration, gap);
         let buffer = buffer.make_mut();
         buffer.set_pts(pts);

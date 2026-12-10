@@ -144,12 +144,20 @@ duration of the missing frames at the resumed buffer boundary, after any
 resampler drain. It re-anchors the phase measurement but keeps the current
 rate command. A pause with intact samples does not move the output timeline.
 
-The capture offset baseline and any pending loss reset on stream start, a new
-segment, or flush completion. A rebuilt adapter starts with no baseline.
-CAPS changes keep it when the input sample rate stays the same; a changed or
-unknown rate invalidates the comparison. The first buffer after a reset
-establishes the new origin, so a loss cannot be inferred across the boundary.
-These resets do not rebase the program PTS of an existing adapter.
+The capture offset baseline resets on stream start, a new segment, or flush
+completion. A rebuilt adapter starts with no baseline. CAPS changes keep the
+baseline at the same sample rate; a changed or unknown rate invalidates it.
+The first buffer after a reset establishes the new origin, so a loss cannot
+be inferred across the boundary.
+
+Once the source proves a loss, the adapter drains older PCM from its resamplers
+with a private segment event that does not reach downstream consumers. It adds
+the measured duration to any amount still waiting for output. The next
+nonempty PCM buffer takes that total exactly once. No buffer or flag has to
+survive resampling for the loss to count; in-place baseline resets only discard
+the previous offset, not confirmed loss. The frame-to-time conversion carries
+sub-nanosecond remainder at the same input rate so that packet boundaries do
+not change the total.
 
 Stock [`alsasrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/ext/alsa/gstalsasrc.c)
 can recover a PCM XRUN inside its read loop without reporting skipped offsets.
@@ -207,7 +215,11 @@ events and observe PCM PTS. They check that stream start, segment, flush,
 replacement, and changed-rate CAPS do not invent a gap at a new origin or
 hide reported loss after the new baseline is established. Same-rate CAPS
 controls check intact delivery and reported loss on the first buffer after
-renegotiation.
+renegotiation. Generated sequences at 24, 44.1 and 48 kHz compare the total
+output PTS gap with total source frames reported missing. They include adjacent
+losses with sub-filter packet sizes, and a separate flush test shows that a
+confirmed loss survives even when the short resumed packet has not yet yielded
+PCM.
 
 A separate two-minute +550 ppm case supplies driver-clock timestamps before
 normalization. It checks continuity and the 80 ms offset bound without treating

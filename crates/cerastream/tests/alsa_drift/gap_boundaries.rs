@@ -1,4 +1,5 @@
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 
 use gst::prelude::*;
 use gstreamer as gst;
@@ -18,6 +19,7 @@ struct Capture {
     source: gst::Pad,
     clock: TestClock,
     output: mpsc::Receiver<(gst::ClockTime, gst::ClockTime)>,
+    segments: Arc<AtomicUsize>,
 }
 
 impl Capture {
@@ -38,14 +40,23 @@ impl Capture {
             .build()
             .unwrap();
         let (tx, output) = mpsc::channel();
-        sink.static_pad("sink")
-            .unwrap()
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let buffer = info.buffer().unwrap();
-                tx.send((buffer.pts().unwrap(), buffer.duration().unwrap()))
-                    .unwrap();
+        let segments = Arc::new(AtomicUsize::new(0));
+        let seen_segments = Arc::clone(&segments);
+        sink.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    tx.send((buffer.pts().unwrap(), buffer.duration().unwrap()))
+                        .unwrap();
+                } else if info
+                    .event()
+                    .is_some_and(|event| event.type_() == gst::EventType::Segment)
+                {
+                    seen_segments.fetch_add(1, Ordering::Relaxed);
+                }
                 gst::PadProbeReturn::Ok
-            });
+            },
+        );
         pipeline.add_many([&adapter, &sink]).unwrap();
         adapter.link(&sink).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
@@ -54,6 +65,7 @@ impl Capture {
             source,
             clock,
             output,
+            segments,
         };
         capture.event(gst::event::StreamStart::new("initial"));
         capture.caps("F32LE", RATE);
@@ -81,18 +93,34 @@ impl Capture {
     }
 
     fn packet(&self, pts: gst::ClockTime, offset: u64, rate: u64, discont: bool) {
-        let frames = rate * PACKET.mseconds() / 1000;
+        self.push(
+            pts,
+            offset,
+            rate * PACKET.mseconds() / 1000,
+            PACKET,
+            discont,
+        );
+    }
+
+    fn push(
+        &self,
+        pts: gst::ClockTime,
+        offset: u64,
+        frames: u64,
+        duration: gst::ClockTime,
+        discont: bool,
+    ) {
         let mut buffer =
             gst::Buffer::from_mut_slice(vec![0u8; usize::try_from(frames * 8).unwrap()]);
         let packet = buffer.get_mut().unwrap();
         packet.set_pts(pts);
-        packet.set_duration(PACKET);
+        packet.set_duration(duration);
         packet.set_offset(offset);
         packet.set_offset_end(offset + frames);
         if discont {
             packet.set_flags(gst::BufferFlags::DISCONT);
         }
-        self.clock.set_time(pts + PACKET);
+        self.clock.set_time(pts + duration);
         self.source.push(buffer).unwrap();
     }
 
@@ -132,6 +160,102 @@ impl Capture {
         }
         assert_eq!(gaps, [LOSS], "subsequent comparable loss was not preserved");
     }
+}
+
+fn time_for(frames: u64, rate: u64) -> gst::ClockTime {
+    gst::ClockTime::from_nseconds((frames * 1_000_000_000 + rate / 2) / rate)
+}
+
+#[test]
+fn generated_packet_sequences_conserve_reported_loss() {
+    let mut results = Vec::new();
+    for rate in [24_000, 44_100, 48_000] {
+        let normal = rate * 60 / 1000;
+        let capture = Capture::new(gst::ClockTime::ZERO);
+        capture.caps("F32LE", rate);
+        let mut offset = 0;
+        let mut lost = 0;
+        // Start with the review witness (two 200 ms losses separated by 24 frames).
+        // Then vary both the packet and gap sizes, including single lost frames.
+        let packets = [(normal, 0), (24, rate / 5), (normal, rate / 5)]
+            .into_iter()
+            .chain([1, 8, 16, 32, 48, 97, normal].into_iter().enumerate().map(
+                |(index, frames)| {
+                    let missing = [1, 3, 0, 13, 25, 0, 2][index];
+                    (frames, missing)
+                },
+            ));
+        for (frames, missing) in packets {
+            offset += missing;
+            lost += missing;
+            let pts = time_for(offset, rate);
+            capture.push(
+                pts,
+                offset,
+                frames,
+                time_for(offset + frames, rate) - pts,
+                missing != 0,
+            );
+            offset += frames;
+        }
+        capture.event(gst::event::Eos::new());
+        assert_eq!(
+            capture.segments.load(Ordering::Relaxed),
+            1,
+            "loss changed the downstream segment"
+        );
+        results.push((rate, total_pts_gap(&capture), time_for(lost, rate)));
+    }
+    assert!(
+        results
+            .iter()
+            .all(|(_, actual, expected)| actual == expected),
+        "reported loss (Hz, observed, expected): {results:?}"
+    );
+}
+
+#[test]
+fn reported_loss_on_a_short_packet_survives_a_flush_reset() {
+    let capture = Capture::new(gst::ClockTime::ZERO);
+    let rate = 24_000;
+    capture.caps("F32LE", rate);
+    capture.packet(gst::ClockTime::ZERO, 0, rate, false);
+    let offset = rate * 260 / 1000;
+    let pts = PACKET + LOSS;
+    capture.push(pts, offset, 1, time_for(1, rate), true);
+    capture.event(gst::event::FlushStart::new());
+    capture.event(gst::event::FlushStop::new(false));
+    let restart = pts + time_for(1, rate);
+    capture.segment(restart);
+    capture.packet(restart, 0, rate, true);
+    capture.packet(restart + PACKET, rate * 60 / 1000, rate, false);
+    capture.event(gst::event::Eos::new());
+    assert_eq!(
+        capture.segments.load(Ordering::Relaxed),
+        2,
+        "loss added a downstream segment"
+    );
+    assert_eq!(
+        total_pts_gap(&capture),
+        LOSS,
+        "flush erased already reported loss"
+    );
+}
+
+fn total_pts_gap(capture: &Capture) -> gst::ClockTime {
+    let output: Vec<_> = capture.output.try_iter().collect();
+    assert!(output.len() >= 3, "capture did not deliver PCM: {output:?}");
+    output
+        .windows(2)
+        .map(|pair| {
+            let previous_end = pair[0].0 + pair[0].1;
+            assert!(
+                pair[1].0 >= previous_end,
+                "overlapping PCM at {previous_end}"
+            );
+            pair[1].0 - previous_end
+        })
+        .sum()
 }
 
 impl Drop for Capture {
