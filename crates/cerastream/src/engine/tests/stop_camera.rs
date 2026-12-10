@@ -75,10 +75,16 @@ impl Cameras {
     /// The same two cameras on platform `kind`.
     fn on(kind: HardwareKind, live_secondary: bool, rejoin: GraphSpec, layout: Value) -> Self {
         gst::init().unwrap();
+        // Each fixture owns ids no sibling test's stand-in shares: an open hold is
+        // looked up by element name, so a shared id would let a sibling steal it.
+        static INSTANCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
         let engine = Arc::new(Engine::new(Config::default(), kind));
         let server = Server::new(engine.clone());
-        let primary = DiscoveredDevice::video("primary", "/dev/video0");
-        let secondary = DiscoveredDevice::video("secondary", "/dev/video1");
+        let primary =
+            DiscoveredDevice::video("primary", &format!("/dev/video{}", 100 + instance * 2));
+        let secondary =
+            DiscoveredDevice::video("secondary", &format!("/dev/video{}", 101 + instance * 2));
         discover(&engine, &[&primary, &secondary]);
         let mut config = layout;
         config["secondary_input_id"] = json!(secondary.id);
@@ -1834,8 +1840,8 @@ async fn a_camera_the_budget_did_not_reach_recovers_on_the_next_pass() {
     gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
     let (slow, next) = (
-        hold_camera(&engine, "/dev/video5"),
-        hold_camera(&engine, "/dev/video6"),
+        hold_camera(&engine, "/dev/video7"),
+        hold_camera(&engine, "/dev/video8"),
     );
     next.imp().refusals.store(0, Ordering::Release);
     for pass in ["first", "second"] {
@@ -1861,8 +1867,8 @@ async fn a_stop_handback_closes_nothing_while_a_recovery_pass_closes() {
     gst::init().unwrap();
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
     let (slow, next) = (
-        hold_camera(&engine, "/dev/video5"),
-        hold_camera(&engine, "/dev/video6"),
+        hold_camera(&engine, "/dev/video10"),
+        hold_camera(&engine, "/dev/video11"),
     );
     for camera in [&slow, &next] {
         camera.imp().refusals.store(0, Ordering::Release);
