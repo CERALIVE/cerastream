@@ -19,6 +19,8 @@ The sole CeraLive streaming engine: typed capture graphs, encode, bonded egress,
 control IPC, local preview and audio meter. Hardware receipts remain tuple-specific.
 Any targeted Stop cuts into Start, Apply, layout; capture rebuilds: operator
 Stop only. Limits: [the IPC schema](docs/adr/schema.md).
+Persist applied live controls for Apply, rollback and camera recovery; never
+persist echoed requests or temporary standby clamps.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
@@ -55,21 +57,21 @@ and read the contract for the subsystem you touch. This index routes every prese
 | PipeWire capture clock policy and bounded hand-over | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
 | ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
-| HDMI EDID transactions | [HDMI-RX EDID PROFILES ARE A TRANSACTION (2026-09-05) [EXISTS — code only, unrun on a board]](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
+| HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]](docs/agents/same-codec-passthrough-todo-16.md) |
 | SRT connection budget | [SRT CONNECT TIMEOUT (per-role `SRTO_CONNTIMEO`) [EXISTS]](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep-output reload during a rate adaptation | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
-| Capture-leg degradation / recovery / live startup order | [CAPTURE-LEG BUS ERRORS (post-splice degrade, 2026-07-27) [EXISTS]](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
+| Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | RK3588 normalization | [RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
 | Composition graph | [RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
-| Composition primary loss | [A COMPOSITION PRIMARY LOSS IS ONE FAULT, NOT ONE PER LEG (2026-09-19) [EXISTS — host-verified, physical cable test still owed]](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
-| Live capture loss / standby | [CAPTURE LOSS NEVER STOPS THE PICTURE: STANDBY, SUSPENSIONS, INTERNAL TRANSITIONS [EXISTS — host-verified; board rows per todo 17, all 16 OWED, no board access this execution]](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
+| Composition primary loss | [Primary-loss fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
+| Live capture loss / standby | [Standby, suspensions and transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
 | UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
-| Held capture devices | [LIBUVC-HELD DEVICES (the engine's own open is not an unplug, 2026-07-27) [EXISTS]](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
+| Held capture devices | [libuvc presence contract](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
 | Preview errors / timeline | [Idle errors, WebRTC liveness, fMP4 [EXISTS]](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
 | Preview geometry | [IDLE PREVIEW GEOMETRY (2026-07-31) [EXISTS]](docs/agents/idle-preview-geometry-2026-07-31.md) |
 | Audio-meter stuck release | [A STUCK SIDECAR RELEASE IS QUARANTINED, NEVER ABANDONED (2026-09-21) [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |

@@ -75,7 +75,7 @@ use tokio::time::Instant;
 
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
-use super::intent::{standby_only_projection, suspension_after_success};
+use super::intent::{copy_live_controls, standby_only_projection, suspension_after_success};
 use super::{Engine, Inner, Session};
 
 mod retimed_camera;
@@ -145,8 +145,8 @@ impl Inner {
         let intended = self.intent.intended.as_ref();
         if let Some(PreviousProjection { mut params, .. }) = previous {
             if let Some(intended) = intended {
-                params.audio = intended.audio.clone();
-                params.failover_rate_policy = intended.failover_rate_policy;
+                copy_live_controls(intended, &mut params);
+                params.audio.clone_from(&intended.audio);
             }
             (Some(params), true)
         } else {
@@ -455,22 +455,19 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    let require_passthrough = request.kind == TransitionKind::Resume
-        && engine
-            .inner
-            .lock()
-            .intent
-            .intended
-            .as_ref()
-            .is_some_and(|p| {
-                p.video_passthrough != Some(cerastream_ipc::messages::VideoPassthrough::Off)
-                    && p.composition.is_none()
-            });
-    // The request is older than what was changed live on the session just retired.
-    let mut projection = request.projection.clone();
-    if let Some(intended) = engine.inner.lock().intent.intended.as_ref() {
-        projection.audio = intended.audio.clone();
-    }
+    let mut projection = request.projection;
+    let require_passthrough = {
+        // Lifecycle still owns the same stream; retirement closed live graph writes.
+        let inner = engine.inner.lock();
+        inner.intent.intended.as_ref().is_some_and(|intended| {
+            copy_live_controls(intended, &mut projection);
+            projection.audio.clone_from(&intended.audio);
+            request.kind == TransitionKind::Resume
+                && intended.video_passthrough
+                    != Some(cerastream_ipc::messages::VideoPassthrough::Off)
+                && intended.composition.is_none()
+        })
+    };
     let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await;
 
     if handover(&engine) {

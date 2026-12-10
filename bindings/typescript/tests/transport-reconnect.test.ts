@@ -110,13 +110,16 @@ test('opt-in receives a coalesced lifecycle receipt on subscribe and reconnect',
 	});
 	const observed: EventParams[] = [];
 	const legacy: EventParams[] = [];
+	const initialSnapshot = Promise.withResolvers<void>();
 	const reconnected = Promise.withResolvers<void>();
 	try {
 		await legacyClient.subscribeEvents({ topics: ['status'] }, (event) => legacy.push(event));
 		await client.subscribeEvents({ topics: ['status'], snapshot: true }, (event) => {
 			observed.push(event);
 			if (mock.connections === 3) reconnected.resolve();
+			else initialSnapshot.resolve();
 		});
+		await initialSnapshot.promise;
 		const expected = { type: 'status', seq: 0, state: 'idle', streaming: false, snapshot: true };
 		expect(observed).toEqual([expected]);
 		mock.dropActive();

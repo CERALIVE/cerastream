@@ -714,13 +714,19 @@ async fn g5_a_stream_mid_transition_is_stopped_by_its_id() {
     let (engine, server, gate) = gated_setup(2, &[]);
     let mut operator = Peer::connect(&server).await;
     let id = start_scoped(&mut operator).await;
+    let (mut observer, _) = observe(&server).await;
     request_transition(&engine, TransitionKind::Suspend);
     entered(&gate).await;
     operator
         .send("stop", json!({"attempt_id": id, "cause": "operator"}))
         .await;
-    gate.release.send(()).unwrap();
-    let stop = operator.next_with_timeout(Duration::from_secs(10)).await;
+    let stop = timeout(Duration::from_secs(10), async {
+        until(&mut observer, |frame| frame["stop_cause"] == "operator").await;
+        gate.release.send(()).unwrap();
+        operator.next_with_timeout(Duration::from_secs(10)).await
+    })
+    .await
+    .expect("the Stop matches before the transition is released and then settles");
     assert_eq!(stop["result"]["outcome"], "released", "{stop}");
     let idle = view(&server).await;
     assert_view(&idle, "idle", None, true);

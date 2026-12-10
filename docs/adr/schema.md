@@ -1011,6 +1011,15 @@ recovery. Otherwise the known-good config is restarted **once**; if that also
 fails the engine goes Idle and says so. There is no retry loop: one would hold
 the capture device hostage and destroy the bound below.
 
+Rebuild and rollback retain applied bitrate bounds, failover rate policy, A/V
+delay and mix gain, mute and delay for retained legs. Rollback still restores
+the proven picture and its audio bindings. Refused or source-fixed bitrate
+requests and echoed-only reload fields do not change the rebuild settings.
+In a `live_only` reload, signed A/V delay takes precedence over the unsigned
+field. An unscoped reload echoes the signed field without applying or saving it.
+Backend admission precedes live writes in a combined reload. An acknowledged
+live write after Apply begins wins even if it repeats the previous value.
+
 **DECLARED WORST-CASE TRANSACTION BOUND — 65 000 ms.** Every phase carries a
 deadline, including teardown (previously unbounded), so the whole transaction is
 bounded and a client can size its own timeout from a published number rather than
@@ -1694,9 +1703,12 @@ It answers `live`:
 | `next_only` | No live session, but `stream_id` still owns the engine (Start, rebuild or retained slot) and the request carried `audio.backend`; only that preference was saved. |
 | `not_live` | Anything else; nothing was written. |
 
-Unflagged `reload-config` is unchanged. A Stop or failed Start that restores the
-saved audio backend rechecks the preference after each restore, so a
-`next_only` write during the restore is restored too.
+An unflagged `reload-config` that waits to save an audio backend may keep
+that preference if its original stream ends, but leaves bitrate, unsigned
+audio delay and failover policy off the reply and does not apply them to a
+replacement stream. A Stop or failed Start that restores the saved audio
+backend rechecks the preference after each restore, so a `next_only` write
+during the restore is restored too.
 
 **Reply order.** Replies go out in the order their requests were read, and a
 line already going out is not cut short except when the connection closes (see
