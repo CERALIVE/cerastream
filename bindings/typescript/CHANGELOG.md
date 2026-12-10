@@ -31,7 +31,26 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.12.0] - schema 0.30.0 (unreleased)
+## [2026.12.1] - schema 0.30.0 (unreleased)
+
+- Change receipts (`change-receipt`): a `change-config` with `receipt: true`,
+  `stream_id` and `attempt_id` keeps its one terminal under
+  `{instance_id, stream_id, attempt_id}`. `getChangeReceipt()` reads it while
+  Idle or on a later stream and `ackChangeReceipt()` retires it. Only `settled`
+  is a verdict. A full table (32) refuses with
+  `cerastream.state.attempt_capacity` and `data.reason`
+  `change-receipt-capacity`. Receipts do not survive an engine restart.
+- A stream rebuild or its rollback keeps the applied bitrate bounds, failover
+  rate policy, A/V delay, and the mix gain, mute and delay of retained legs.
+  Rollback still restores the proven picture and its audio bindings. Refused or
+  source-fixed bitrate requests and echoed-only `reload-config` fields do not
+  change what a rebuild uses. A live write acknowledged after Apply begins wins,
+  even when it repeats the previous value. In a `live_only` reload, the signed
+  A/V delay takes precedence over the unsigned field; an unscoped reload echoes
+  the signed field without applying or saving it. This is engine behavior: the
+  TypeScript API and the wire schema are unchanged.
+
+## [2026.12.0] - schema 0.30.0 (published 2026-12-08)
 
 - A targeted Stop of any cause cuts into an in-flight Start, Apply or live layout
   write; a capture recovery still yields only to an operator Stop. `change-config`
@@ -68,13 +87,6 @@ the same gates without the tag-push-only CeraUI refresh notification.
 - A `start`, `stop` or `change-config` that waits for a busy audio meter or the
   device monitor no longer ties up an engine worker, so requests from other
   connections that do not need the meter are no longer delayed.
-- Change receipts (`change-receipt`): a `change-config` with `receipt: true`,
-  `stream_id` and `attempt_id` keeps its one terminal under
-  `{instance_id, stream_id, attempt_id}`. `getChangeReceipt()` reads it while
-  Idle or on a later stream and `ackChangeReceipt()` retires it. Only `settled`
-  is a verdict. A full table (32) refuses with
-  `cerastream.state.attempt_capacity` and `data.reason`
-  `change-receipt-capacity`. Receipts do not survive an engine restart.
 - `hello` reports an optional process UUID (`instance_id`).
 - After a service restart, `hello.previous_stream` can report the last recorded
   Stop cause and its actual outcome, without delaying Stop or service readiness.
