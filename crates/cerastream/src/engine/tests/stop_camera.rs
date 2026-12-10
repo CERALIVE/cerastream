@@ -796,7 +796,6 @@ async fn play_live(
 async fn swap_held_at_layout_write(
     cameras: &Cameras,
     owner: &gst::Element,
-    mailbox: &'static camera_swap_checkpoint::Mailbox,
 ) -> (Peer, Peer, mpsc::Sender<()>) {
     let replacement = DiscoveredDevice::video("replacement", "/dev/video2");
     discover(
@@ -812,9 +811,7 @@ async fn swap_held_at_layout_write(
         .lock()
         .push((cameras.compositor.clone(), (entered, wait)));
     let mut observer = Peer::connect(&cameras.server).await;
-    let mut checkpoint = camera_swap_checkpoint::Checkpoint::new(cameras.stream.clone());
-    checkpoint.prepare(mailbox, Arc::clone(&cameras.engine));
-    observer.checkpoint = Some(checkpoint);
+    observer.history = Some(subscriber_history::SubscriberHistory::new());
     start_observing(&mut observer).await;
     let mut apply = Peer::connect(&cameras.server).await;
     apply
@@ -860,9 +857,6 @@ async fn ends_released_by_operator_stop(
     eos_in: &parking_lot::Mutex<Option<gst::State>>,
 ) {
     cameras.matched_stop(observer).await;
-    if let Some(checkpoint) = &mut observer.checkpoint {
-        checkpoint.arm();
-    }
     let ended = until_reaping(&cameras.engine, observer, |frame| {
         frame["last_end"]["stream_id"] == cameras.stream
     })
@@ -884,13 +878,11 @@ async fn ends_released_by_operator_stop(
 /// not-linked error, and an operator Stop then releases the stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_swap_on_a_playing_stream_never_waits_on_the_old_cameras_task() {
-    static REPORT: camera_swap_checkpoint::Mailbox = camera_swap_checkpoint::Mailbox::new();
     let cameras = Cameras::new(true, source());
     let old = cameras.source_of(&cameras.secondary.id);
     let old_src = old.static_pad("src").unwrap();
     let eos_in = play_live(&cameras, &old_src).await;
-    let (mut apply, mut observer, resume) =
-        swap_held_at_layout_write(&cameras, &old, &REPORT).await;
+    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &old).await;
     let held = (old_src.peer(), old_src.is_blocked());
     resume.send(()).unwrap();
     let applied = apply.next_with_timeout(BOUND).await;
@@ -916,7 +908,6 @@ async fn a_live_swap_on_a_playing_stream_never_waits_on_the_old_cameras_task() {
 /// and the operator Stop's teardown (EOS drain, NULL) ends the stream `released`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_swap_parks_a_full_queue_tail_until_its_close() {
-    static REPORT: camera_swap_checkpoint::Mailbox = camera_swap_checkpoint::Mailbox::new();
     let cameras = Cameras::new(false, source());
     let mut spec = GraphSpec::new();
     let camera = spec.push(ElementSpec::new("videotestsrc"));
@@ -963,8 +954,7 @@ async fn a_live_swap_parks_a_full_queue_tail_until_its_close() {
         }
         None
     });
-    let (mut apply, mut observer, resume) =
-        swap_held_at_layout_write(&cameras, &tail, &REPORT).await;
+    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &tail).await;
     let parked = timeout(BOUND, parked).await.is_ok_and(|sent| sent.is_ok());
     let full = timeout(BOUND, full).await.is_ok_and(|sent| sent.is_ok());
     let depth = tail.property::<u32>("current-level-buffers");

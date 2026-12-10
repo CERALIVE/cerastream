@@ -17,8 +17,6 @@ use tokio::time::timeout;
 use super::*;
 use crate::engine::probe::NetworkCodecCell;
 
-#[path = "camera_swap_checkpoint.rs"]
-mod camera_swap_checkpoint;
 #[path = "idle_backend_reload.rs"]
 mod idle_backend_reload;
 #[path = "previous_stream.rs"]
@@ -31,6 +29,8 @@ mod previous_stream_recovery;
 mod status_snapshot;
 #[path = "stop_reconnect.rs"]
 mod stop_reconnect;
+#[path = "subscriber_history.rs"]
+mod subscriber_history;
 #[path = "verified_graph.rs"]
 mod verified_graph;
 
@@ -62,7 +62,7 @@ struct Peer {
     read: BufReader<OwnedReadHalf>,
     write: OwnedWriteHalf,
     last: u64,
-    checkpoint: Option<camera_swap_checkpoint::Checkpoint>,
+    history: Option<subscriber_history::SubscriberHistory>,
 }
 
 impl Peer {
@@ -75,7 +75,7 @@ impl Peer {
             read: BufReader::new(read),
             write,
             last: 0,
-            checkpoint: None,
+            history: None,
         };
         assert_eq!(
             peer.call(
@@ -103,25 +103,23 @@ impl Peer {
 
     async fn next_with_timeout(&mut self, budget: Duration) -> Value {
         let mut line = String::new();
-        let result = timeout(budget, self.read.read_line(&mut line)).await;
-        let _checkpoint = if result.is_err() {
-            self.timeout_checkpoint("control response")
-        } else {
-            None
-        };
-        assert_ne!(result.expect("control response").unwrap(), 0);
+        let received = timeout(budget, self.read.read_line(&mut line))
+            .await
+            .unwrap_or_else(|elapsed| self.panic_on_timeout("control response", elapsed));
+        assert_ne!(received.unwrap(), 0);
         let response = serde_json::from_str(&line).unwrap();
-        if let Some(checkpoint) = &mut self.checkpoint {
-            checkpoint.receive(&response);
+        if let Some(history) = &mut self.history {
+            history.receive(&response);
         }
         response
     }
 
-    fn timeout_checkpoint(
-        &mut self,
-        deadline: &'static str,
-    ) -> Option<camera_swap_checkpoint::TimeoutCheckpoint> {
-        self.checkpoint.as_mut()?.on_timeout(deadline)
+    #[track_caller]
+    fn panic_on_timeout(&self, message: &str, elapsed: tokio::time::error::Elapsed) -> ! {
+        if let Some(history) = &self.history {
+            panic!("{message}: {elapsed:?}\nrecent subscriber events (oldest first): {history}");
+        }
+        panic!("{message}: {elapsed:?}");
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {

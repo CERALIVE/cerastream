@@ -14,8 +14,6 @@ use super::*;
 
 #[path = "authority_reader.rs"]
 mod authority_reader;
-#[path = "camera_swap_checkpoint_fixture.rs"]
-mod camera_swap_checkpoint_fixture;
 #[path = "authority_recovery_unlock.rs"]
 mod recovery_unlock;
 #[path = "authority_snapshot_encode.rs"]
@@ -114,12 +112,9 @@ pub(super) async fn until_reaping(
         })
         .await
     };
-    let _checkpoint = if result.is_err() {
-        peer.timeout_checkpoint("last_end wait")
-    } else {
-        None
-    };
-    result.expect("the expected lifecycle frame never arrived")
+    result.unwrap_or_else(|elapsed| {
+        peer.panic_on_timeout("the expected lifecycle frame never arrived", elapsed)
+    })
 }
 
 /// A barrier on one session build: the test sees it entered, then releases it.

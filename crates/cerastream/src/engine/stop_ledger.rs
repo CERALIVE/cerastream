@@ -71,12 +71,6 @@ impl StopRecord {
         self.state.lock().0
     }
 
-    #[cfg(test)]
-    pub(super) fn with_state_held_for_test(&self, run: impl FnOnce()) {
-        let _held = self.state.lock();
-        run();
-    }
-
     pub(super) fn accepted(&self) -> bool {
         self.accepted.load(Ordering::Acquire)
     }
