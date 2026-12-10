@@ -1,19 +1,24 @@
-use std::{collections::VecDeque, fmt};
+use std::{collections::VecDeque, fmt, time::Instant};
 
 use serde_json::{json, Value};
-use tokio::time::Instant;
 
 const EVENT_LIMIT: usize = 32;
 
 pub(super) struct SubscriberHistory {
     started: Instant,
+    now: fn() -> Instant,
     events: VecDeque<Value>,
 }
 
 impl SubscriberHistory {
     pub(super) fn new() -> Self {
+        Self::with_clock(Instant::now)
+    }
+
+    fn with_clock(now: fn() -> Instant) -> Self {
         Self {
-            started: Instant::now(),
+            started: now(),
+            now,
             events: VecDeque::with_capacity(EVENT_LIMIT),
         }
     }
@@ -22,7 +27,7 @@ impl SubscriberHistory {
         if frame["method"] != "event" {
             return;
         }
-        let receipt_us = self.started.elapsed().as_micros();
+        let receipt_us = (self.now)().duration_since(self.started).as_micros();
         let event = &frame["params"];
         if self.events.len() == EVENT_LIMIT {
             self.events.pop_front();
@@ -73,7 +78,9 @@ async fn subscriber_timeout_reports_the_last_32_received_events() {
         read: BufReader::new(read),
         write,
         last: 0,
-        history: Some(SubscriberHistory::new()),
+        history: Some(SubscriberHistory::with_clock(|| {
+            tokio::time::Instant::now().into_std()
+        })),
     };
     for seq in 1..=34_u64 {
         tokio::time::advance(Duration::from_millis(1)).await;
@@ -101,7 +108,9 @@ async fn subscriber_timeout_reports_the_last_32_received_events() {
     let text = failure.downcast_ref::<String>().unwrap();
     let (message, history) = text.split_once('\n').expect("timeout omitted the history");
     assert_eq!(message, "control response: Elapsed(())");
-    let (_, events) = history.split_once(": ").unwrap();
+    let events = history
+        .strip_prefix("recent subscriber events (oldest first): ")
+        .expect("timeout history label changed");
     let events: Vec<Value> = serde_json::from_str(events).unwrap();
     let receipts: Vec<_> = events
         .iter()
