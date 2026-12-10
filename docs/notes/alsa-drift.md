@@ -136,11 +136,19 @@ counts. Rate-CAPS changes drain and reset audioresample's own timestamp origin;
 the adapter's output timeline includes those drained frames instead of jumping
 back to capture-clock timestamps.
 
+The adapter handles a break in delivery separately from drift. If the incoming
+buffer's estimated live start (program running time minus its PCM duration) is
+at least 100 ms beyond both the preceding delivery and its predicted PTS, the
+adapter marks a discontinuity and starts a new timing epoch at that live start.
+It clears the accumulated phase error but keeps the current rate command and
+does not invent missing samples. A stall elsewhere in the streaming thread can
+look like a capture gap: this rule detects missed delivery time, not its cause.
+
 A separate failing-first unit regression established a startup bug: a fixed
 packet-availability offset changed the requested rate to 1.00003. Clock
 comparison now subtracts the first delivered packet on both sides. An early
-synthetic packet and a later packet therefore produce the same rate, without
-requiring a negative program timestamp.
+synthetic packet and a later packet must each produce rate updates, and the
+updates must agree without requiring a negative program timestamp.
 
 The four fixed cases run concurrently inside the test. Only the engine package's
 test profile is optimized; debug assertions and overflow checks remain enabled.
@@ -171,6 +179,11 @@ The earlier full-horizon baseline observations are retained above. This switch
 is not a production fallback or operator setting.
 The device-loss regression exercises the real program audio actuator while a
 black video source and the system clock continue running.
+
+The in-place gap regression advances the program clock by 200 ms without
+advancing the capture sample counter. It checks the first resumed PCM PTS
+and the timestamp jump after Opus is muxed to MPEG-TS and demuxed. It does not
+exercise a real ALSA XRUN or a receiver.
 
 A separate two-minute +550 ppm case supplies driver-clock timestamps before
 normalization. It checks continuity and the 80 ms offset bound without treating

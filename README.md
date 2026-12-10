@@ -71,6 +71,8 @@ records capture drivers and delayed program sample age in a private daemon pair.
 It runs with `CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipewire -- --nocapture`.
 The [ALSA drift characterization](docs/notes/alsa-drift.md) compares source-time
 PCM with an independent clock for four simulated hours at each required skew.
+The adapter re-anchors resumed capture after a delivery gap instead of
+correcting missing time as clock drift.
 Physical capture and listening qualification remain separate.
 Raw Cargo unit tests also serialize independent synthetic live-mix fixture
 lifetimes; the [audio test contract](docs/agents/audio-switching-phase-1-5.md)

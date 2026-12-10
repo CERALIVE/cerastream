@@ -1,4 +1,4 @@
-//! ALSA capture stays sample-continuous while the program keeps its own clock.
+//! ALSA capture follows the program clock across sustained skew and capture gaps.
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_ipc::error::EngineError;
@@ -8,8 +8,11 @@ use parking_lot::Mutex;
 
 use super::encode::{link, make, property_error};
 
+const CAPTURE_GAP: gst::ClockTime = gst::ClockTime::from_mseconds(100);
+
 struct Drift {
     first_delivery: Option<(gst::ClockTime, gst::ClockTime)>,
+    last_delivery: Option<gst::ClockTime>,
     delivered: gst::ClockTime,
     last_update: gst::ClockTime,
     filtered_phase: f32,
@@ -20,6 +23,7 @@ impl Default for Drift {
     fn default() -> Self {
         Self {
             first_delivery: None,
+            last_delivery: None,
             delivered: gst::ClockTime::ZERO,
             last_update: gst::ClockTime::ZERO,
             filtered_phase: 0.0,
@@ -33,16 +37,30 @@ impl Drift {
         &mut self,
         now: gst::ClockTime,
         duration: gst::ClockTime,
-    ) -> (gst::ClockTime, Option<f32>) {
-        self.delivered += duration;
+    ) -> (gst::ClockTime, Option<f32>, bool) {
         let (first_clock, first_duration) = *self.first_delivery.get_or_insert_with(|| {
             self.last_update = now;
             (now, duration)
         });
-        let pts = first_clock.saturating_sub(first_duration) + self.delivered - duration;
+        let pts = first_clock.saturating_sub(first_duration) + self.delivered;
+        let live_pts = now.saturating_sub(duration);
+        let previous = self.last_delivery.replace(now);
+        // Require both a break in delivery and stale media. A short packet after
+        // a resampler drain or a slow build-up of phase error isn't a capture gap.
+        if previous.is_some_and(|last| live_pts.saturating_sub(last) >= CAPTURE_GAP)
+            && live_pts.saturating_sub(pts) >= CAPTURE_GAP
+        {
+            self.first_delivery = Some((now, duration));
+            self.delivered = duration;
+            self.last_update = now;
+            self.filtered_phase = 0.0;
+            // Keep the rate already installed in caps; missing time is not skew.
+            return (live_pts, None, true);
+        }
+        self.delivered += duration;
         let interval = now.saturating_sub(self.last_update);
         if interval < gst::ClockTime::SECOND {
-            return (pts, None);
+            return (pts, None, false);
         }
         let elapsed = now.saturating_sub(first_clock);
         let delivered = self.delivered - first_duration;
@@ -57,7 +75,7 @@ impl Drift {
         let step = std::time::Duration::from(interval).as_secs_f32() * 0.00005;
         self.rate = desired.clamp(self.rate - step, self.rate + step);
         self.last_update = now;
-        (pts, Some(self.rate))
+        (pts, Some(self.rate), false)
     }
 }
 
@@ -152,10 +170,13 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
             }
         };
         let mut state = state.lock();
-        let (pts, adjustment) = state.0.update(now, duration);
+        let (pts, adjustment, discontinuity) = state.0.update(now, duration);
         let buffer = buffer.make_mut();
         buffer.set_pts(pts);
         buffer.set_duration(duration);
+        if discontinuity {
+            buffer.set_flags(gst::BufferFlags::DISCONT);
+        }
         buffer.set_offset(state.1);
         state.1 += frames;
         buffer.set_offset_end(state.1);
@@ -201,18 +222,26 @@ mod tests {
 
     #[test]
     fn fixed_packet_delivery_offset_does_not_change_the_clock_rate() {
-        for first_delivery_ms in [1, 500] {
+        let [early, late] = [1, 500].map(|first_delivery_ms| {
             let mut drift = Drift::default();
+            let mut observed = Vec::new();
             for tick in 0..=600 {
                 let now = gst::ClockTime::from_mseconds(first_delivery_ms + tick * 10);
-                let (_, rate) = drift.update(now, gst::ClockTime::from_mseconds(10));
+                let (_, rate, _) = drift.update(now, gst::ClockTime::from_mseconds(10));
                 if let Some(rate) = rate {
                     assert!(
                         (rate - 1.0).abs() <= f32::EPSILON,
                         "fixed delivery offset changed rate to {rate}"
                     );
+                    observed.push(rate);
                 }
             }
-        }
+            assert!(
+                !observed.is_empty(),
+                "no rate update for initial delivery at {first_delivery_ms} ms"
+            );
+            observed
+        });
+        assert_eq!(early, late);
     }
 }

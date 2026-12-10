@@ -4,6 +4,8 @@
 mod alsa_drift;
 #[path = "../src/engine/encode/elements.rs"]
 mod encode;
+#[path = "alsa_drift/gap.rs"]
+mod gap;
 #[path = "alsa_drift/native_source.rs"]
 mod native_source;
 #[path = "alsa_drift/source.rs"]
