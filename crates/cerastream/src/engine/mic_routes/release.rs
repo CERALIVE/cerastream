@@ -405,6 +405,12 @@ impl CaptureRelease {
         }
     }
 
+    /// Test seam: how many capture jobs release is waiting on right now.
+    #[cfg(test)]
+    pub(in crate::engine) fn jobs_held(&self) -> usize {
+        *self.jobs.lock()
+    }
+
     /// Test seam: the elements whose close this owner has not confirmed, by name.
     #[cfg(test)]
     pub(in crate::engine) fn unconfirmed(&self) -> Vec<String> {
