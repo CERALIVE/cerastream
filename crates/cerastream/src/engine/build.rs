@@ -116,12 +116,7 @@ fn build_standby_leg(
     build_leg(pipeline, switch, &standby_caps, index, "black", plan)
 }
 
-fn initial_switch_engine(
-    switch: &gst::Element,
-    legs: &[Leg],
-    initial: &str,
-) -> Result<SwitchEngine, EngineError> {
-    select_initial_pad(switch, legs, initial)?;
+fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, EngineError> {
     let mut engine = SwitchEngine::new(SwitchPolicy::default());
     for leg in legs {
         engine
@@ -163,13 +158,7 @@ fn degraded_selected_for_origin(
     }
 }
 
-fn finish_capture_start(
-    mut session: Session,
-    retimed_camera: Option<&super::internal_transition::RetimedCamera>,
-) -> Session {
-    if let Some(camera) = retimed_camera {
-        camera.restore(&mut session);
-    }
+fn finish_standby_start(mut session: Session) -> Session {
     if session.active == STANDBY_LEG_ID {
         session.standby_since = Some(std::time::SystemTime::now());
         session.enter_standby_bitrate_floor();
@@ -332,7 +321,6 @@ impl Engine {
 
         let out_caps = leg_output_caps(overrides, self.platform);
         let input_mode = requested_capture_mode(params.input_mode)?;
-        let retimed_camera = self.inner.lock().retimed_camera();
         let (
             switch,
             composition,
@@ -493,13 +481,10 @@ impl Engine {
                     initial_active.degraded_selected,
                 );
             }
-            let initial = if retimed_camera.is_some() {
-                // Select the pre-adaptation picture after restoring the old roster.
-                STANDBY_LEG_ID.to_string()
-            } else {
-                initial_leg_for_origin(origin, rebind.is_some(), &legs, initial_active.active)
-            };
-            let switch_engine = initial_switch_engine(&switch, &legs, &initial)?;
+            let initial =
+                initial_leg_for_origin(origin, rebind.is_some(), &legs, initial_active.active);
+            select_initial_pad(&switch, &legs, &initial)?;
+            let switch_engine = initial_switch_engine(&legs, &initial)?;
             (
                 Some(switch),
                 None,
@@ -612,7 +597,7 @@ impl Engine {
             preview_encode,
             pixel_audit,
         };
-        Ok(finish_capture_start(session, retimed_camera.as_deref()))
+        Ok(finish_standby_start(session))
     }
 
     fn attach_built_preview(

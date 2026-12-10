@@ -742,7 +742,7 @@ impl Session {
 
     /// The single active-pad actuator both the degrade fail-over and the
     /// operator-source re-promotion route through.
-    pub(super) fn set_active_leg(&mut self, id: &str) -> bool {
+    fn set_active_leg(&mut self, id: &str) -> bool {
         let pad = self.leg_pad(id).cloned();
         let (Some(switch), Some(pad)) = (&self.switch, pad) else {
             return false;

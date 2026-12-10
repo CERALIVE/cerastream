@@ -88,6 +88,13 @@ pub(crate) struct InternalRequest {
     pub(crate) kind: TransitionKind,
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
+    backup_recovery: bool,
+}
+
+impl InternalRequest {
+    pub(super) fn is_quality_adaptation(&self) -> bool {
+        self.kind == TransitionKind::Adapt && !self.backup_recovery
+    }
 }
 
 /// Why the RUNNING session currently deviates from [`IntentState::intended`].
@@ -238,6 +245,17 @@ impl IntentState {
             kind,
             projection,
             generation,
+            backup_recovery: false,
+        });
+    }
+
+    /// Restore camera delivery from safe harbor, not an optional quality change.
+    pub(super) fn set_pending_backup_recovery(&mut self, projection: StartParams, generation: u64) {
+        self.pending = Some(InternalRequest {
+            kind: TransitionKind::Adapt,
+            projection,
+            generation,
+            backup_recovery: true,
         });
     }
 

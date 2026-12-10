@@ -255,46 +255,6 @@ async fn keep_output_reload_revokes_taken_adaptation_even_if_adapt_is_reenabled(
     engine.stop(None).await.expect("cleanup");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keep_output_reload_revokes_adaptation_waiting_to_install() {
-    let (engine, _, _) = streaming(vec![Plan::healthy()]).await;
-    acknowledge_rate_policy(&engine, FailoverRatePolicy::Adapt).await;
-    let generation = engine.inner.lock().counter;
-    let (entered, at_commit) = tokio::sync::oneshot::channel();
-    let (resume, held) = tokio::sync::oneshot::channel();
-    *engine.start_commit_barrier.lock() = Some((entered, held));
-    request_lower_mode(&engine);
-    tokio::time::timeout(Duration::from_secs(5), at_commit)
-        .await
-        .expect("adapted graph reached the install boundary")
-        .expect("install barrier reached");
-
-    acknowledge_rate_policy(&engine, FailoverRatePolicy::Retime).await;
-    resume.send(()).expect("resume install");
-    wait_for_recovery_job(&engine).await;
-
-    {
-        let inner = engine.inner.lock();
-        assert_eq!(inner.state, StreamState::Streaming);
-        assert_eq!(
-            inner.counter,
-            generation + 1,
-            "only the recovery graph may install"
-        );
-        let running = inner.current_params.as_ref().unwrap();
-        assert_eq!(
-            running.resolution,
-            params().resolution,
-            "the lower mode was installed after keep output was acknowledged"
-        );
-        assert_eq!(
-            running.failover_rate_policy,
-            Some(FailoverRatePolicy::Retime)
-        );
-    }
-    engine.stop(None).await.expect("cleanup");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn an_internal_transition_publishes_no_config_change_event() {
     let (engine, counts, mut rx) = streaming(vec![Plan::healthy(); 2]).await;

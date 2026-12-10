@@ -200,8 +200,10 @@ eligible) of a retimed/rescaled class, within the operator's ceilings, held for
 camera's stable identity into the adapted session's rebind roster so its return
 can be seen; a stable 3 s return requests `Restore` with the ENTIRE original
 request, three bounded attempts. `reload-config` changes the policy at once,
-including idle. Selecting `retime` withdraws an `Adapt` that was queued or taken
-but not installed; `Restore` and other recovery work are not withdrawn.
+including idle. Selecting `retime` withdraws a queued quality `Adapt`, including
+one waiting for teardown admission. An `Adapt` already admitted to teardown runs
+normally. This withdrawal does not remove `Restore`, `SafeHarbor`, or the
+one-shot backup recovery after a failed `Restore`.
 `change-config` merges onto intent. Composition reports the
 policy and never adapts. Both `capture-standby` and `failover-rate-policy` are
 now emitted by `advertised_features`.

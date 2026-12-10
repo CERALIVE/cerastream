@@ -78,9 +78,7 @@ use super::change_policy::ChangeDeadlines;
 use super::intent::{copy_live_controls, standby_only_projection, suspension_after_success};
 use super::{Engine, Inner, Session};
 
-mod retimed_camera;
 mod status;
-pub(super) use retimed_camera::RetimedCamera;
 use status::{internal_transition_failed_error, publish_terminal_idle, transition_status_event};
 
 /// How often the outcome gate re-samples the session — the same cadence
@@ -93,64 +91,27 @@ const GATE_POLL_MS: u64 = 20;
 pub(super) struct ActiveTransition {
     stream_id: Option<StartAttemptId>,
     cancel: Arc<AtomicBool>,
-    adaptation: Option<Adaptation>,
-    retimed_camera: Option<Arc<RetimedCamera>>,
+    waiting_adaptation: Option<WaitingAdaptation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Adaptation {
-    Requested,
+enum WaitingAdaptation {
+    Pending,
     Withdrawn,
-}
-
-struct PreviousProjection {
-    params: StartParams,
-    camera: Option<Arc<RetimedCamera>>,
 }
 
 impl Inner {
     pub(super) fn withdraw_rate_adaptation(&mut self) {
         self.intent
             .pending
-            .take_if(|request| request.kind == TransitionKind::Adapt);
+            .take_if(|request| request.is_quality_adaptation());
         if let Some(adaptation) = self
             .capture_transition
             .as_mut()
-            .and_then(|transition| transition.adaptation.as_mut())
+            .and_then(|transition| transition.waiting_adaptation.as_mut())
         {
             // Re-enabling adaptation must not revive this particular request.
-            *adaptation = Adaptation::Withdrawn;
-        }
-    }
-
-    pub(super) fn rate_adaptation_withdrawn(&self) -> bool {
-        self.capture_transition
-            .as_ref()
-            .is_some_and(|transition| transition.adaptation == Some(Adaptation::Withdrawn))
-    }
-
-    pub(super) fn retimed_camera(&self) -> Option<Arc<RetimedCamera>> {
-        self.capture_transition.as_ref()?.retimed_camera.clone()
-    }
-
-    fn alternate_projection(
-        &mut self,
-        previous: Option<PreviousProjection>,
-    ) -> (Option<StartParams>, bool) {
-        let previous = previous.filter(|_| self.rate_adaptation_withdrawn());
-        if let Some(transition) = self.capture_transition.as_mut() {
-            transition.adaptation = None;
-            transition.retimed_camera = previous.as_ref().and_then(|saved| saved.camera.clone());
-        }
-        let intended = self.intent.intended.as_ref();
-        if let Some(PreviousProjection { mut params, .. }) = previous {
-            if let Some(intended) = intended {
-                copy_live_controls(intended, &mut params);
-                params.audio.clone_from(&intended.audio);
-            }
-            (Some(params), true)
-        } else {
-            (intended.map(standby_only_projection), false)
+            *adaptation = WaitingAdaptation::Withdrawn;
         }
     }
 
@@ -389,8 +350,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         inner.capture_transition = Some(ActiveTransition {
             stream_id,
             cancel: Arc::clone(&cancel),
-            adaptation: (request.kind == TransitionKind::Adapt).then_some(Adaptation::Requested),
-            retimed_camera: None,
+            waiting_adaptation: request
+                .is_quality_adaptation()
+                .then_some(WaitingAdaptation::Pending),
         });
         inner.claim_in_flight();
         engine.publish_authority(&inner);
@@ -407,26 +369,24 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
     // A stop() may have won the lifecycle race while we waited for it.
-    let previous = {
-        let inner = engine.inner.lock();
-        let Some(session) = inner.session.as_ref() else {
-            return;
-        };
-        if inner.state != StreamState::Streaming
+    {
+        let mut inner = engine.inner.lock();
+        if inner.session.is_none()
+            || inner.state != StreamState::Streaming
             || inner.counter != request.generation
-            || inner.rate_adaptation_withdrawn()
         {
             return;
         }
-        inner
-            .current_params
-            .as_ref()
-            .filter(|_| request.kind == TransitionKind::Adapt)
-            .map(|params| PreviousProjection {
-                params: params.clone(),
-                camera: RetimedCamera::snapshot(session).map(Arc::new),
-            })
-    };
+        // Admit teardown under the same lock as reload. Once admitted, the
+        // transaction must finish normally rather than discard its replacement.
+        let adaptation = inner
+            .capture_transition
+            .as_mut()
+            .and_then(|transition| transition.waiting_adaptation.take());
+        if adaptation == Some(WaitingAdaptation::Withdrawn) {
+            return;
+        }
+    }
     let deadlines = *engine.change_deadlines.lock();
     let since_ms = engine.now_ms();
     if let Some(status) = transition_status_event(&engine, request.kind, since_ms) {
@@ -524,15 +484,16 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    let (recovery, withdrawn) = engine.inner.lock().alternate_projection(previous);
-    let Some(recovery) = recovery else {
+    let intended = engine.inner.lock().intent.intended.clone();
+    let Some(intended) = intended else {
         finish_terminal(&engine, Some(teardown_end)).await;
         engine.publish(internal_transition_failed_error(
             "no operator intent recorded",
         ));
         return;
     };
-    let recovery_ok = attempt_and_gate(&engine, recovery, deadlines, false).await;
+    let harbor_params = standby_only_projection(&intended);
+    let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
 
     if handover(&engine) {
         return;
@@ -543,25 +504,23 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    if recovery_ok {
+    if harbor_ok {
         let Some(mut inner) = commit_recovery(&engine) else {
             return;
         };
         inner.settle_claimed();
         let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
-        if !withdrawn {
-            inner.intent.suspension = suspension_after_success(
-                TransitionKind::SafeHarbor,
-                since_ms,
-                inner.intent.intended.as_ref(),
-            )
-            .map(|mut suspension| {
-                if let Some(kind) = previous_cause {
-                    suspension.suspension_kind = kind;
-                }
-                suspension
-            });
-        }
+        inner.intent.suspension = suspension_after_success(
+            TransitionKind::SafeHarbor,
+            since_ms,
+            inner.intent.intended.as_ref(),
+        )
+        .map(|mut suspension| {
+            if let Some(kind) = previous_cause {
+                suspension.suspension_kind = kind;
+            }
+            suspension
+        });
         let capture_suspension = inner
             .intent
             .suspension
@@ -577,20 +536,18 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    // The recovery also failed its gate. Retire it (a no-op if it never
+    // The safe harbor also failed its gate. Retire it (a no-op if it never
     // committed) and settle Idle with the typed notice.
     let torn_down = retire_and_wait(&engine, deadlines).await;
     if handover(&engine) {
         return;
     }
     finish_terminal(&engine, torn_down).await;
-    engine.publish(internal_transition_failed_error(
-        match (torn_down, withdrawn) {
-            (None, _) => "teardown_timeout",
-            (Some(_), true) => "keep-output camera graph failed to establish",
-            (Some(_), false) => "standby safe harbor failed to establish",
-        },
-    ));
+    engine.publish(internal_transition_failed_error(if torn_down.is_some() {
+        "standby safe harbor failed to establish"
+    } else {
+        "teardown_timeout"
+    }));
 }
 
 fn handover(engine: &Engine) -> bool {

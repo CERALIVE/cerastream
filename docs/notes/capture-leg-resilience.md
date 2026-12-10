@@ -1098,10 +1098,12 @@ adapted session retains the missing intended camera's stable identity and rejoin
 route (`preserve_intended_route`) so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
 `reload-config` changes the policy immediately, including while idle.
-Selecting `retime` withdraws any adaptation that has not installed yet without
-discarding a queued restore or safe-harbor transition. If adaptation already
-retired the old graph, the engine rebuilds at the previous output mode and
-keeps the camera rejoin routes, including cameras absent during the rebuild.
+Selecting `retime` withdraws a queued quality adaptation, including one already
+taken but still waiting for teardown admission. Once teardown is admitted,
+Keep Output no longer cancels that rebuild. If it succeeds, the lower mode can
+still take effect. The reload does not discard a queued restore or safe-harbor
+transition. If a restore fails into safe harbor, the existing backup recovery
+runs once even under Keep Output, without starting another restore.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.

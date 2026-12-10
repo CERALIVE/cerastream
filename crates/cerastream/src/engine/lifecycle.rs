@@ -384,7 +384,7 @@ impl Engine {
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     async fn launch_graph(
         &self,
-        mut params: StartParams,
+        params: StartParams,
         origin: StartOrigin,
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
@@ -600,9 +600,7 @@ impl Engine {
         let session_audio;
         {
             let mut inner = self.inner.lock();
-            // Reload writes the withdrawal under this same lock, before it can
-            // acknowledge keep-output. A rejected graph still needs retirement.
-            if cancelled() || (launch == Launch::Recovery && inner.rate_adaptation_withdrawn()) {
+            if cancelled() {
                 drop(inner);
                 self.retire_failed_start(session, launch);
                 return Err(EngineError::StartCancelled);
@@ -613,9 +611,6 @@ impl Engine {
             }
             if origin == StartOrigin::Internal {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
-                if let Some(intended) = inner.intent.intended.as_ref() {
-                    params.failover_rate_policy = intended.failover_rate_policy;
-                }
             }
             session.failover_rate_policy = inner.failover_rate_policy;
             inner.counter += 1;
