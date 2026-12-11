@@ -53,6 +53,7 @@ pub(crate) fn map_devices(devices: &[DiscoveredDevice]) -> Vec<CaptureDevice> {
 pub(crate) fn map_devices_except(
     devices: &[DiscoveredDevice],
     held: &[String],
+    probe: impl Fn(&str) -> DvProbe + Copy,
 ) -> Vec<CaptureDevice> {
     let open = |id: &str| !held.iter().any(|held| held == id);
     map_devices_with(
@@ -64,7 +65,7 @@ pub(crate) fn map_devices_except(
             if held_path {
                 DvProbe::Unsupported
             } else {
-                probe_dv_timings(path)
+                probe(path)
             }
         },
         |device| {

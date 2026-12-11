@@ -362,6 +362,10 @@ The reported `rollback_failed` / `teardown_timeout` result and transaction deadl
 are unchanged. See [session retirement](docs/notes/session-retirement.md) for the
 host reproduction and the distinction between wire Idle and released resources.
 
+An operator Stop cuts off new HDMI timings reads and probes for a live camera
+swap. Native camera close waits for an in-flight inventory timings read of
+that node without treating the read as a capture.
+
 cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
 ([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
 `WatchdogSec=90`, `Restart=on-failure`). `cerastream run --config <toml>` brings up the

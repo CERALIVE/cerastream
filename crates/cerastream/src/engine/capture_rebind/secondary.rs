@@ -3,9 +3,11 @@ use gstreamer::prelude::*;
 
 use crate::engine::capture::{prepare_capture_leg, CaptureLegSpecError, PreparedCaptureLeg};
 use crate::engine::composition::{
-    secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Restoration,
+    op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Restoration,
     SECONDARY_PAD_INDEX,
 };
+use crate::engine::{authority::CutIn, config_change::ChangeClaim};
+use std::sync::Arc;
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
@@ -24,16 +26,14 @@ impl Engine {
         &self,
         input_id: &str,
         alpha: Option<f64>,
+        claim: Option<Arc<ChangeClaim>>,
     ) -> Result<Option<PreparedSecondary>, EngineError> {
         let device = capture_video_devices(&self.device_registry_guard())
             .into_iter()
             .find(|device| device.id == input_id)
             .ok_or_else(|| secondary_unavailable(input_id))?;
-        let job = {
+        let (job, custody) = {
             let inner = self.inner.lock();
-            if inner.operator_stop_matched() {
-                return Err(EngineError::StartCancelled);
-            }
             let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
             let composition = session
                 .composition
@@ -42,6 +42,13 @@ impl Engine {
             if composition.secondary_input_id == input_id {
                 return Ok(None);
             }
+            let custody = self.admit_native(
+                &inner,
+                &session.pipeline,
+                &session.native,
+                CutIn::Camera,
+                claim,
+            )?;
             let route_id = composition.secondary_input_id.clone();
             let build = session
                 .rebind
@@ -60,7 +67,7 @@ impl Engine {
                     .get(&route_id)
                     .and_then(CaptureLegTarget::rectangle),
             };
-            RebindJob {
+            let job = RebindJob {
                 session_id: session.session_id.clone(),
                 device,
                 pipeline: session.pipeline.clone(),
@@ -69,17 +76,12 @@ impl Engine {
                 source_mode: None,
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
-            }
+            };
+            (job, custody)
         };
 
         #[cfg(test)]
-        {
-            let barrier = self.layout_probe_barrier.lock().take();
-            if let Some((entered, resume)) = barrier {
-                let _ = entered.send(());
-                let _ = resume.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
+        self.pause_swap_preparation();
         // A camera whose earlier close is still unconfirmed is not opened again,
         // read before the spec (it may read the device: HDMI timings) and the probe.
         let held = || {
@@ -89,6 +91,7 @@ impl Engine {
         if let Some(busy) = held() {
             return Err(busy);
         }
+        let prepare = custody.next::<op::Prepare>("swap-prepare")?;
         #[cfg(test)]
         let spec = self.layout_test_spec.lock().take();
         #[cfg(not(test))]
@@ -103,12 +106,13 @@ impl Engine {
             }
             Err(CaptureLegSpecError::Engine(error)) => return Err(error),
         };
-        if self.inner.lock().operator_stop_matched() {
-            return Err(EngineError::StartCancelled);
-        }
+        drop(prepare);
         if let Some(busy) = held() {
             return Err(busy);
         }
+        #[cfg(test)]
+        self.pause_swap_preparation();
+        let _probe = custody.next::<op::Probe>("swap-probe")?;
         let leg =
             match probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, Some(&self.kept_capture))? {
                 LegReadiness::Playable => prepare_capture_leg(&spec)?,
@@ -117,6 +121,15 @@ impl Engine {
                 }
             };
         Ok(Some(PreparedSecondary { job, leg }))
+    }
+
+    #[cfg(test)]
+    fn pause_swap_preparation(&self) {
+        let barrier = self.layout_probe_barrier.lock().take();
+        if let Some((entered, resume)) = barrier {
+            let _ = entered.send(());
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(5));
+        }
     }
 }
 

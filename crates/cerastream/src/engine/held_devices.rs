@@ -98,6 +98,13 @@ impl Engine {
     /// therefore cannot see. Dropping the held ones is what made CeraUI badge a
     /// camera `Lost` while the engine was streaming from it.
     pub(crate) fn list_devices_result(&self) -> ListDevicesResult {
+        self.list_devices_with_dv_probe(cerastream_core::sources::probe_dv_timings)
+    }
+
+    pub(super) fn list_devices_with_dv_probe(
+        &self,
+        probe: impl Fn(&str) -> cerastream_core::sources::DvProbe + Copy,
+    ) -> ListDevicesResult {
         let present = self.present_devices();
         let held: Vec<String> = present
             .iter()
@@ -105,7 +112,11 @@ impl Engine {
             .map(|device| device.id.clone())
             .collect();
         ListDevicesResult {
-            devices: map_devices_except(&present, &held),
+            devices: map_devices_except(&present, &held, |path| {
+                self.kept_capture
+                    .read_inventory_timings(path, || probe(path))
+                    .unwrap_or(cerastream_core::sources::DvProbe::Unsupported)
+            }),
         }
     }
 

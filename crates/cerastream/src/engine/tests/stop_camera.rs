@@ -1719,6 +1719,106 @@ fn hdmi_receiver(id: &str, frames: &Frames) -> DiscoveredDevice {
     receiver
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_swap_spec_admission_never_reads_hdmi_timings() {
+    stop_before_swap_step(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_swap_probe_admission_never_opens_the_camera() {
+    stop_before_swap_step(true).await;
+}
+
+async fn stop_before_swap_step(probe: bool) {
+    let tag = if probe {
+        "stop-before-probe"
+    } else {
+        "stop-before-spec"
+    };
+    let frames = Frames::new(tag);
+    let cameras = Cameras::new(true, source());
+    let receiver = hdmi_receiver("/dev/video2", &frames);
+    discover(
+        &cameras.engine,
+        &[&cameras.primary, &cameras.secondary, &receiver],
+    );
+    if probe {
+        *cameras.engine.layout_test_spec.lock() = Some(frames.spec());
+    }
+    let (entered, at_spec) = oneshot::channel();
+    let (resume_spec, wait) = mpsc::channel();
+    *cameras.engine.layout_probe_barrier.lock() = Some((entered, wait));
+    let (mut observer, _) = observe(&cameras.server).await;
+    let mut apply = Peer::connect(&cameras.server).await;
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                "composition":{"secondary_input_id":receiver.id,"layout":"pip-top-right"}}),
+        )
+        .await;
+    reached(at_spec, "the swap's spec boundary").await;
+    let resume = if probe {
+        let (entered, at_probe) = oneshot::channel();
+        let (resume, wait) = mpsc::channel();
+        *cameras.engine.layout_probe_barrier.lock() = Some((entered, wait));
+        resume_spec.send(()).unwrap();
+        reached(at_probe, "the swap's probe boundary").await;
+        resume
+    } else {
+        resume_spec
+    };
+    assert_eq!(frames.opens(), 0, "the test missed the {tag} boundary");
+    let mut stop = cameras.matched_stop(&mut observer).await;
+    resume.send(()).unwrap();
+    assert_eq!(
+        apply.next_with_timeout(BOUND).await["result"]["reason"],
+        "stopped"
+    );
+    assert_eq!(
+        stop.next_with_timeout(BOUND).await["result"]["outcome"],
+        "released"
+    );
+    assert_eq!(frames.opens(), 0, "native open after {tag}");
+}
+
+#[test]
+fn inventory_read_already_running_defers_the_native_camera_close() {
+    use cerastream_core::sources::DvProbe;
+    use std::cell::Cell;
+
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let receiver = DiscoveredDevice::video("receiver", "/dev/video-inventory-read")
+        .with_caps_entries(vec![CapsEntry::new("video/x-raw")
+            .dims(1920, 1080)
+            .framerate("0/1")]);
+    discover(&engine, &[&receiver]);
+    let camera = camera_stand_in(&receiver.id, 0);
+    let close = Cell::new(None);
+    let inventory = engine.list_devices_with_dv_probe(|path| {
+        assert_eq!(Some(path), receiver.path.as_deref());
+        assert!(!engine.camera_held(&receiver), "inventory claimed capture");
+        assert!(
+            engine.kept_capture.can_open(),
+            "inventory blocked capture admission"
+        );
+        let confirmed = engine.kept_capture.close(&camera);
+        close.set(Some((confirmed, camera.current_state())));
+        DvProbe::NoSignal
+    });
+    engine.kept_capture.workers_finished();
+
+    assert_eq!(
+        close.get(),
+        Some((false, gst::State::Ready)),
+        "native close ran before the in-flight DV-timings read returned"
+    );
+    assert_eq!(camera.current_state(), gst::State::Null);
+    assert_eq!(inventory.devices.len(), 1);
+    assert_eq!(inventory.devices[0].input_id, receiver.id);
+}
+
 /// Finding 3, rejoin: a held HDMI receiver reads busy before its spec, which
 /// on RK3588 reads the receiver's timings. Planning's own read precedes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

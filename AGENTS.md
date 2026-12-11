@@ -98,6 +98,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 - Preview WebRTC reuses the shared encode; host ICE only by default, no shipped STUN/TURN.
 - Never open a stream graph before idle preview's bounded NULL acknowledgement; timeout is preview-encoder-busy.
 - Quarantine unresolved GStreamer teardown; never abandon still-owned pipelines or race replacement ownership.
+- Admit live camera-swap steps separately; order inventory DV reads against native close without claiming capture.
 - No engine await in IPC inbound select!; no engine mutex held across bounded GStreamer probes.
 - Release from canonical main SHA only; immutable tags, target-suite containers, suite-coupled plugin pin and both ELF GLIBC gates.
 - No GStreamer srtsink, production gst_parse_launch or IPC internal crate deps; keep typed graph and transport boundaries.

@@ -113,7 +113,7 @@ impl Engine {
             .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
         let mut secondary = None;
         let forward = layout_writes(&current, &next, frame, |input_id, alpha| {
-            secondary = self.prepare_composition_secondary(input_id, alpha)?;
+            secondary = self.prepare_composition_secondary(input_id, alpha, claim.cloned())?;
             Ok(())
         })?;
         let undo = layout_writes(&next, &current, frame, |_, _| Ok(()))?;

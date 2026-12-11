@@ -631,8 +631,9 @@ impl Engine {
     ) {
         let media = super::authority::StopMedia::from_session(&session);
         session.cancel_reconnect();
+        let kept = Arc::clone(&self.kept_capture);
         self.install_release(inner, audio, move || {
-            if !session.teardown_retained() {
+            if !session.teardown_retained(&kept) {
                 return Err(Unreleased::Session {
                     _session: Box::new(session),
                 });
