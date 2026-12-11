@@ -81,8 +81,9 @@ const VIDEO_GAP_MAX_MS: f64 = 67.0;
 ///
 /// The two quantities are measured on different clocks. The ffprobe budgets above
 /// bound MEDIA-timeline deltas — ffprobe `pts_time` differences on the encoded TS —
-/// which are a property of the bitstream and are load-independent: `max_audio_gap_ms`
-/// reads exactly 24.00 ms (one MP3 frame) run after run. `switch_gap_ms` instead
+/// which are a property of the bitstream and are load-independent: with frame-sized
+/// PCM buffers ([`AUDIO_BUFFER_SAMPLES`]) `max_audio_gap_ms` reads exactly 24.00 ms
+/// (one MP3 frame) wherever the switch lands. `switch_gap_ms` instead
 /// bounds a WALL-CLOCK delta: `switch_meter_tick` stamps `Instant::now()` when the
 /// next buffer is forwarded past the terminal pad and subtracts the instant captured
 /// just before `set_active`, so it carries the host's thread-scheduling latency on
@@ -205,7 +206,11 @@ enum Fault {
 }
 
 const DESYNC_OFFSET_NS: u64 = 150_000_000; // +150 ms — a clear > 80 ms A/V step.
-const AUDIO_BUFFER_SAMPLES: u32 = 1024;
+/// One MP3 frame. On a switch, fallbackswitch re-forwards the new leg's buffer for
+/// the slot it last forwarded, and lamemp3enc resyncs there. Frame-sized buffers make
+/// that backward step exactly one 24 ms frame at every slot; 1024-sample buffers made
+/// it 21.3 to 42.7 ms depending on the slot, beyond `AUDIO_GAP_MAX_MS` at one of nine.
+const AUDIO_BUFFER_SAMPLES: u32 = 1152;
 const STARTUP_DROPS: u32 = 12;
 const FIRST_RETAINED_SAMPLE: u64 = (STARTUP_DROPS * AUDIO_BUFFER_SAMPLES) as u64;
 const VIDEO_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
