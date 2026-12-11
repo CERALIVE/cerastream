@@ -1,5 +1,8 @@
 use super::{gst, time_for, Capture};
 
+#[path = "adaptive_pair.rs"]
+mod adaptive_pair;
+
 const SHIFT_TOLERANCE_NS: u64 = 1;
 const PLACEMENT_TOLERANCE_FRAMES: usize = 1;
 

@@ -21,11 +21,19 @@ ordered record of loss durations at dense frame positions. Output projects
 those positions through the resampling ratios and cuts a buffer at a gap
 boundary if necessary. Only presentation metadata changes; the loss must not
 change the output PCM bytes or frame count relative to an intact control with
-the same input payload and external events. The rate estimator uses the program
-delivery clock minus confirmed missing time, so reported gaps cannot change
-rate commands. The timestamp tolerance is one nanosecond at equal output-frame
-positions; positioning a boundary in the resampled stream is quantized to an
-output frame.
+the same input payload and external events. The rate estimator uses a
+separate delivery clock. On a loss report, it excludes the entire wall-clock
+interval from the previous packet and advances by the resumed packet's
+duration at the preceding observed cadence (nominal cadence until there is
+a usable observation). Later observations retain the wall-clock spacing
+with the new origin; loss-free delivery uses the original program clock.
+The wall interval cannot tell us what an uninterrupted delivery would have
+done, so this estimates the ordinary packet interval rather than assuming
+the missing frames took their nominal presentation duration to elapse.
+The timestamp tolerance is one nanosecond at equal output-frame positions;
+boundary placement in the resampled stream is quantized to an output frame.
+The adaptive-skew pairs require exactly matching rate commands and PCM, and
+an exact 200 ms presentation shift, independent of the wall-clock pause.
 
 Why the earlier approaches failed:
 
@@ -40,3 +48,6 @@ Why the earlier approaches failed:
   The second filter did not drain every old sample without a valid internal
   input PTS. Neither a clock read at output nor a successful segment event is
   proof of when a sample was captured or whether it survived.
+- Subtracting nominal missing-frame time from wall time left a false phase
+  step when the wall pause was shorter or longer. The controller retuned and
+  changed PCM even though the reported loss should only affect presentation.

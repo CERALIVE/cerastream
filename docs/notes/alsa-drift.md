@@ -139,8 +139,9 @@ The adapter treats reported capture loss separately from drift.
 flags a ring-buffer drop as `DISCONT` and advances the capture sample offset.
 The adapter requires both signals at the source pad and inserts only the
 duration of the missing frames at their projected sample position. The phase
-measurement removes confirmed missing time from the delivery clock. A pause
-with intact samples does not insert a gap.
+measurement excludes the delivery interval spanning a confirmed gap and
+advances by one ordinary packet at the pre-gap cadence. A pause with intact
+samples does not insert a gap.
 
 The capture offset baseline resets on stream start, a new segment, or flush
 completion. A rebuilt adapter starts with no baseline. CAPS changes keep the

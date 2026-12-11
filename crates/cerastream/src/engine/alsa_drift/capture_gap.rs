@@ -1,6 +1,9 @@
 //! Capture offsets prove loss; the resamplers only see a dense PCM stream.
 //! Stock ALSA can recover an XRUN without skipped offsets. We do not infer that loss.
 
+#[path = "delivery_clock.rs"]
+mod delivery_clock;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -9,6 +12,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_audio::AudioInfo;
 use parking_lot::Mutex;
+
+use self::delivery_clock::DeliveryClock;
 
 pub(super) const PROGRAM_RATE: u64 = 48_000;
 pub(super) const PROGRAM_BPF: usize = 8;
@@ -38,7 +43,7 @@ struct CaptureClock {
 }
 
 impl CaptureClock {
-    fn event(&mut self, event: &gst::EventRef) {
+    fn event(&mut self, event: &gst::EventRef) -> bool {
         match event.view() {
             gst::EventView::Caps(caps) => {
                 let info = AudioInfo::from_caps(caps.caps()).ok();
@@ -52,6 +57,7 @@ impl CaptureClock {
                     self.remainder = u64::from(new_rate.unwrap_or(0)) / 2;
                 }
                 self.info = info;
+                old_rate != new_rate
             }
             gst::EventView::Segment(segment) => {
                 self.end = None;
@@ -63,9 +69,13 @@ impl CaptureClock {
                         self.next = self.next.max(pos + u64::from(duration(pos, rate) < start));
                     }
                 }
+                true
             }
-            gst::EventView::StreamStart(_) | gst::EventView::FlushStop(_) => self.end = None,
-            _ => {}
+            gst::EventView::StreamStart(_) | gst::EventView::FlushStop(_) => {
+                self.end = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -150,16 +160,16 @@ pub(super) struct LossTiming {
     normalized: VecDeque<(u64, gst::ClockTime)>,
     output: VecDeque<(gst::ClockTime, gst::ClockTime)>,
     origin: Option<gst::ClockTime>,
-    reported: gst::ClockTime,
+    delivery: DeliveryClock,
 }
 
 impl LossTiming {
     fn capture(&mut self, now: gst::ClockTime, buffer: &mut gst::BufferRef) {
         if let Some((length, gap)) = self.capture.packet(buffer) {
+            self.delivery.observe(now, length, gap.is_some());
             self.origin
                 .get_or_insert_with(|| now.saturating_sub(length));
             if let (Some(gap), Some(pts)) = (gap, buffer.pts()) {
-                self.reported += gap;
                 self.normalized.push_back((frames(pts, PROGRAM_RATE), gap));
             }
         }
@@ -190,7 +200,7 @@ impl LossTiming {
     }
 
     pub(super) fn clock_without_loss(&self, now: gst::ClockTime) -> gst::ClockTime {
-        now.saturating_sub(self.reported)
+        self.delivery.translate(now)
     }
 
     pub(super) fn next_gap(
@@ -223,7 +233,10 @@ pub(super) fn track(
                 | gst::PadProbeType::EVENT_FLUSH,
             move |pad, info| {
                 if let Some(event) = info.event() {
-                    capture.lock().capture.event(event);
+                    let mut timing = capture.lock();
+                    if timing.capture.event(event) {
+                        timing.delivery.reset_cadence();
+                    }
                 } else if let Some(buffer) = info.buffer_mut() {
                     let Some(source) = pad.parent_element() else {
                         return gst::PadProbeReturn::Remove;

@@ -157,6 +157,18 @@ impl Capture {
         duration: gst::ClockTime,
         discont: bool,
     ) {
+        self.clock.set_time(pts + duration);
+        self.push_pcm_on_clock(pts, offset, bytes, duration, discont);
+    }
+
+    fn push_pcm_on_clock(
+        &self,
+        pts: gst::ClockTime,
+        offset: u64,
+        bytes: Vec<u8>,
+        duration: gst::ClockTime,
+        discont: bool,
+    ) {
         let frames = u64::try_from(bytes.len() / 8).unwrap();
         let mut buffer = gst::Buffer::from_mut_slice(bytes);
         let packet = buffer.get_mut().unwrap();
@@ -167,7 +179,6 @@ impl Capture {
         if discont {
             packet.set_flags(gst::BufferFlags::DISCONT);
         }
-        self.clock.set_time(pts + duration);
         self.source.push(buffer).unwrap();
     }
 
