@@ -50,15 +50,14 @@ impl Engine {
 }
 
 fn rate_adapt_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
-    let adapt_enabled = inner.failover_rate_policy == FailoverRatePolicy::Adapt;
-    if !adapt_enabled {
+    if inner.failover_rate_policy != FailoverRatePolicy::Adapt {
         inner.rate_adapt_dwell = None;
+        return None;
     }
     if inner.state != StreamState::Streaming
         || inner.change_in_flight
         || inner.intent.pending.is_some()
         || inner.transition_scheduled
-        || inner.operator_stop_matched()
     {
         return None;
     }
@@ -66,21 +65,34 @@ fn rate_adapt_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
     if session.mode != SessionMode::Transcode || session.composition.is_some() {
         return None;
     }
-    if inner.rate_adapt_restore_pending
-        && inner.intent.suspension.is_some_and(|suspension| {
-            suspension.suspension_kind == SuspensionKind::RateAdapted
-                && suspension.kind == TransitionKind::SafeHarbor
-        })
-    {
-        return recover_backup_after_failed_restore(inner);
-    }
-    if !adapt_enabled {
-        return None;
-    }
     match inner.intent.suspension {
         Some(suspension) if suspension.suspension_kind == SuspensionKind::RateAdapted => {
             inner.rate_adapt_dwell = None;
             match suspension.kind {
+                TransitionKind::SafeHarbor if inner.rate_adapt_restore_pending => {
+                    inner.intent.resume_attempts += 1;
+                    let exhausted = inner.intent.resume_attempts == MAX_RESUME_ATTEMPTS;
+                    inner.rate_adapt_restore_pending = false;
+                    if let Some(projection) = inner
+                        .rate_adapt_projection
+                        .clone()
+                        .filter(|_| !inner.operator_stop_matched())
+                    {
+                        inner
+                            .intent
+                            .set_pending_backup_recovery(projection, inner.counter);
+                    }
+                    exhausted.then_some(Event::Error {
+                        seq: 0,
+                        code: ProcessErrorCode::CaptureVideoError,
+                        source: ProcessErrorSource::Engine,
+                        reason: Some(
+                            "failover mode restore failed; streaming the backup camera".into(),
+                        ),
+                        selected: false,
+                        capture_cause: None,
+                    })
+                }
                 TransitionKind::Adapt => {
                     if inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS {
                         return None;
@@ -184,26 +196,6 @@ fn rate_adapt_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
             None
         }
     }
-}
-
-fn recover_backup_after_failed_restore(inner: &mut Inner) -> Option<Event> {
-    inner.rate_adapt_dwell = None;
-    // Consume the failed Restore's recovery once, even under Keep Output.
-    inner.rate_adapt_restore_pending = false;
-    inner.intent.resume_attempts += 1;
-    if let Some(projection) = inner.rate_adapt_projection.clone() {
-        inner
-            .intent
-            .set_pending_backup_recovery(projection, inner.counter);
-    }
-    (inner.intent.resume_attempts == MAX_RESUME_ATTEMPTS).then_some(Event::Error {
-        seq: 0,
-        code: ProcessErrorCode::CaptureVideoError,
-        source: ProcessErrorSource::Engine,
-        reason: Some("failover mode restore failed; streaming the backup camera".into()),
-        selected: false,
-        capture_cause: None,
-    })
 }
 
 /// A physical unplug removes the intended device from the registry. An adapted

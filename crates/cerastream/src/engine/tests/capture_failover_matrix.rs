@@ -1152,7 +1152,7 @@ fn primary_rejoin_time(engine: &Engine) -> Instant {
         .committed_at["a-cam"]
 }
 
-async fn failed_restore_keeps_backup_picture(when: KeepDuring) {
+async fn check_failed_restore_recovery(when: KeepDuring) {
     let fixture = super::mic_routes::tests::Fixture::new();
     let (mut matrix, primary, backup) = queue_slower_backup(&fixture);
     let handle = tokio::runtime::Handle::current();
@@ -1180,10 +1180,22 @@ async fn failed_restore_keeps_backup_picture(when: KeepDuring) {
     }
     // It returned long enough to queue Restore, then vanished before the
     // explicit intended-camera rebuild. Leave the real backup available.
-    *matrix.engine.device_registry.lock().unwrap() = registry(vec![backup]);
+    *matrix.engine.device_registry.lock().unwrap() = registry(vec![backup.clone()]);
     assert!(matrix.engine.internal_transition_tick(&handle));
     matrix.await_transition().await;
     matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
+
+    if matches!(when, KeepDuring::RestoreQueued) {
+        matrix.registry(vec![primary, backup]);
+        matrix.engine.rate_adapt_tick_at(stable);
+        assert!(
+            !matrix.engine.internal_transition_tick(&handle),
+            "Keep Output must not schedule teardown of safe harbor"
+        );
+        matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
+        matrix.engine.stop(None).await.expect("cleanup");
+        return;
+    }
 
     let engine = Arc::clone(&matrix.engine);
     let lifecycle = if matches!(when, KeepDuring::BackupWaiting) {
@@ -1231,18 +1243,18 @@ async fn failed_restore_keeps_backup_picture(when: KeepDuring) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn matrix_keep_output_reload_before_failed_restore_recovers_backup_picture() {
-    failed_restore_keeps_backup_picture(KeepDuring::RestoreQueued).await;
+async fn matrix_keep_output_reload_before_failed_restore_does_not_start_backup_recovery() {
+    check_failed_restore_recovery(KeepDuring::RestoreQueued).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matrix_keep_output_reload_preserves_queued_backup_recovery() {
-    failed_restore_keeps_backup_picture(KeepDuring::BackupQueued).await;
+    check_failed_restore_recovery(KeepDuring::BackupQueued).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn matrix_keep_output_reload_preserves_waiting_backup_recovery() {
-    failed_restore_keeps_backup_picture(KeepDuring::BackupWaiting).await;
+    check_failed_restore_recovery(KeepDuring::BackupWaiting).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

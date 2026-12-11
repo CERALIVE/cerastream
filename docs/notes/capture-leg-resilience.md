@@ -1102,8 +1102,11 @@ Selecting `retime` withdraws a queued quality adaptation, including one already
 taken but still waiting for teardown admission. Once teardown is admitted,
 Keep Output no longer cancels that rebuild. If it succeeds, the lower mode can
 still take effect. The reload does not discard a queued restore or safe-harbor
-transition. If a restore fails into safe harbor, the existing backup recovery
-runs once even under Keep Output, without starting another restore.
+transition, or the one-shot backup recovery already queued after a failed
+restore. If Keep Output takes effect before that recovery is queued and the
+restore fails into camera-free safe harbor, the stream can remain on black
+standby until the operator switches back to Adapt or stops and starts the
+stream. That existing behavior is unchanged.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.

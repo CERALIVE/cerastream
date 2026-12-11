@@ -127,8 +127,8 @@ the engine will rebuild at that mode after five seconds on the backup and
 restore your configured mode when your camera returns. Reloading with `"retime"`
 (keep output) cancels a queued quality adaptation, including one still waiting
 for teardown admission. Once teardown is admitted, Keep Output no longer cancels
-that rebuild. If it succeeds, the lower mode can still take effect. The backup
-camera recovery after a failed restore still runs once under Keep Output.
+that rebuild. If it succeeds, the lower mode can still take effect. An already
+queued backup recovery after a failed restore is not canceled by Keep Output.
 Manual switches never trigger adaptation. Capture recovery is host-tested
 against a 29-scenario failure matrix, not on boards. An earlier design kept the
 composition picture black-with-overlay (instead of frozen) during that two-second window through an

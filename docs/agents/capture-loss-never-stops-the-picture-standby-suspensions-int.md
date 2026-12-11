@@ -203,7 +203,8 @@ request, three bounded attempts. `reload-config` changes the policy at once,
 including idle. Selecting `retime` withdraws a queued quality `Adapt`, including
 one waiting for teardown admission. An `Adapt` already admitted to teardown runs
 normally. This withdrawal does not remove `Restore`, `SafeHarbor`, or the
-one-shot backup recovery after a failed `Restore`.
+one-shot backup recovery already queued after a failed `Restore`. Keep Output
+does not schedule that recovery if it was already effective when the tick ran.
 `change-config` merges onto intent. Composition reports the
 policy and never adapts. Both `capture-standby` and `failover-rate-policy` are
 now emitted by `advertised_features`.
