@@ -99,10 +99,12 @@ Live secondary-camera preparation admits spec resolution (including HDMI
 timings) and the PLAYING probe separately on that graph. A matched operator
 Stop refuses the next step; a step already admitted can finish.
 
-The read-only `list-devices` DV-timings query is ordered against native NULL on
-the same node. Close waits for a read already admitted. A read refused while
-close owns the node leaves its advertised modes alone and does not claim
-capture. This does not change hotplug probing or camera identity matching.
+The read-only `list-devices` DV-timings query and native NULL share a gate on
+the same node. Close waits at most 25 ms for a read already admitted, then
+attempts NULL even if the read is still in the driver; the native result alone
+decides release. A read refused while close owns the node leaves its advertised
+modes alone and does not claim capture. This does not change hotplug probing or
+camera identity matching.
 
 The initial unwind of a failed legacy Start requires verified NULL within its
 native deadline. An error or missing receipt retains custody and fences Start.
