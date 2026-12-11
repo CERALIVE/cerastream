@@ -14,6 +14,13 @@ can make a restored artifact unsafe or stale.
 | `ci.yml` fallbackswitch plugin | Plugin build target | runner OS + hash of `ci/cross/target-suite.env` | `/tmp/gst-plugins-rs-target` |
 | `publish-release.yml` build matrix | Compressed Cargo dependency stores and reusable release targets | runner OS + **target suite** + arch + Rust compiler fingerprint + `Cargo.lock` + CeraLive SRT pin/installer inputs + gst-plugins-rs tag and immutable commit | `~/.cargo/registry/cache`, `~/.cargo/git/db`; selected workspace/plugin release dependency subdirectories |
 
+The CI plugin cache speeds up compilation but does not cache the source checkout.
+The Rust and generic boot jobs still clone from the authoritative upstream. The
+shared build script retries an HTTP 500 twice (after 2 and 4 seconds); exhausted
+retries, other clone errors, a mismatched pin, and an unloadable plugin all fail
+the job. `bash tests/ci/fallbackswitch-fetch-contract.sh` exercises the clone
+failure paths without depending on upstream availability.
+
 The release matrix runs inside `debian:${TARGET_SUITE}-slim`, so the cache paths
 resolve under the container's `$HOME` (`/github/home`) rather than the runner's. The
 paths are unchanged — `~` expands to whichever `$HOME` the job has — but the suite is

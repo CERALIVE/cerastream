@@ -30,8 +30,23 @@ fi
 src_dir="${GST_PLUGINS_RS_SRC_DIR:-/tmp/gst-plugins-rs}"
 target_dir="${GST_PLUGINS_RS_TARGET_DIR:-/tmp/gst-plugins-rs-target}"
 
-git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
-  https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "${src_dir}"
+# The build cache does not contain the checkout, so even a warm runner can hit GitLab's HTTP 500.
+for attempt in 1 2 3; do
+  if clone_log="$(LC_ALL=C git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
+    https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "${src_dir}" 2>&1)"; then
+    printf '%s\n' "$clone_log"
+    break
+  else
+    clone_status=$?
+  fi
+  printf '%s\n' "$clone_log" >&2
+  if [[ "$attempt" == 3 || ! "$clone_log" =~ The\ requested\ URL\ returned\ error:\ 500($|[[:space:]]) ]]; then
+    exit "$clone_status"
+  fi
+  delay=$((attempt * 2))
+  printf 'Retrying gst-plugins-rs clone in %s s after HTTP 500 (attempt %s/3 failed)\n' "$delay" "$attempt" >&2
+  sleep "$delay"
+done
 actual_commit="$(git -C "${src_dir}" rev-parse HEAD)"
 if [[ "$actual_commit" != "$GST_PLUGINS_RS_COMMIT" ]]; then
   echo "ERROR: gst-plugins-rs ${GST_PLUGINS_RS_REV} resolved to ${actual_commit}, expected ${GST_PLUGINS_RS_COMMIT}" >&2

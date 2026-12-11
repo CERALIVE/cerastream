@@ -85,6 +85,7 @@ jobs:
 
       - name: Workflow, cache, and target-suite contracts
         run: |
+          bash tests/ci/fallbackswitch-fetch-contract.sh
           bash tests/ci/workflow-cache-contract.sh
           bash tests/ci/workflow-cache-mutation-contract.sh
           bash tests/ci/check-glibc-floor-test.sh
