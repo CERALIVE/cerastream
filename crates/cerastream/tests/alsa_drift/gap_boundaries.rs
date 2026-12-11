@@ -7,6 +7,9 @@ use gstreamer_check::TestClock;
 
 use super::alsa_drift;
 
+#[path = "paired.rs"]
+mod paired;
+
 const RATE: u64 = 48_000;
 const PACKET: gst::ClockTime = gst::ClockTime::from_mseconds(60);
 const MIDPOINT: gst::ClockTime = gst::ClockTime::from_mseconds(480);
@@ -20,10 +23,15 @@ struct Capture {
     clock: TestClock,
     output: mpsc::Receiver<(gst::ClockTime, gst::ClockTime)>,
     segments: Arc<AtomicUsize>,
+    pcm: mpsc::Receiver<gst::Buffer>,
 }
 
 impl Capture {
     fn new(start: gst::ClockTime) -> Self {
+        Self::with_compensation(start, None)
+    }
+
+    fn with_compensation(start: gst::ClockTime, active_rate: Option<i32>) -> Self {
         gst::init().unwrap();
         let pipeline = gst::Pipeline::new();
         let clock = TestClock::with_start_time(start);
@@ -34,18 +42,39 @@ impl Capture {
         let identity = gst::ElementFactory::make("identity").build().unwrap();
         let source = identity.static_pad("src").unwrap();
         let adapter = alsa_drift::source(identity).unwrap();
+        if let Some(active_rate) = active_rate {
+            let bin = adapter.downcast_ref::<gst::Bin>().unwrap();
+            let rate = bin
+                .iterate_elements()
+                .into_iter()
+                .map(Result::unwrap)
+                .find(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.name() == "capssetter")
+                })
+                .unwrap();
+            rate.set_property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("rate", active_rate)
+                    .build(),
+            );
+        }
         let sink = gst::ElementFactory::make("fakesink")
             .property("async", false)
             .property("sync", false)
             .build()
             .unwrap();
         let (tx, output) = mpsc::channel();
+        let (pcm_tx, pcm) = mpsc::channel();
         let segments = Arc::new(AtomicUsize::new(0));
         let seen_segments = Arc::clone(&segments);
         sink.static_pad("sink").unwrap().add_probe(
             gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
             move |_, info| {
                 if let Some(buffer) = info.buffer() {
+                    pcm_tx.send(buffer.clone()).unwrap();
                     tx.send((buffer.pts().unwrap(), buffer.duration().unwrap()))
                         .unwrap();
                 } else if info
@@ -66,6 +95,7 @@ impl Capture {
             clock,
             output,
             segments,
+            pcm,
         };
         capture.event(gst::event::StreamStart::new("initial"));
         capture.caps("F32LE", RATE);
@@ -110,8 +140,25 @@ impl Capture {
         duration: gst::ClockTime,
         discont: bool,
     ) {
-        let mut buffer =
-            gst::Buffer::from_mut_slice(vec![0u8; usize::try_from(frames * 8).unwrap()]);
+        self.push_pcm(
+            pts,
+            offset,
+            vec![0u8; usize::try_from(frames * 8).unwrap()],
+            duration,
+            discont,
+        );
+    }
+
+    fn push_pcm(
+        &self,
+        pts: gst::ClockTime,
+        offset: u64,
+        bytes: Vec<u8>,
+        duration: gst::ClockTime,
+        discont: bool,
+    ) {
+        let frames = u64::try_from(bytes.len() / 8).unwrap();
+        let mut buffer = gst::Buffer::from_mut_slice(bytes);
         let packet = buffer.get_mut().unwrap();
         packet.set_pts(pts);
         packet.set_duration(duration);

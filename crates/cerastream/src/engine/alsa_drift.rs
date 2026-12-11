@@ -2,6 +2,8 @@
 
 #[path = "alsa_drift/capture_gap.rs"]
 mod capture_gap;
+#[path = "alsa_drift/program_output.rs"]
+mod program_output;
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_ipc::error::EngineError;
@@ -9,12 +11,14 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
+use self::capture_gap::{duration, track, PROGRAM_BPF, PROGRAM_RATE};
+use self::program_output::ProgramOutput;
 use super::encode::{link, make, property_error};
 
 struct Drift {
     first_delivery: Option<(gst::ClockTime, gst::ClockTime)>,
-    next_pts: Option<gst::ClockTime>,
     delivered: gst::ClockTime,
+    update_at: gst::ClockTime,
     last_update: gst::ClockTime,
     filtered_phase: f32,
     rate: f32,
@@ -24,8 +28,8 @@ impl Default for Drift {
     fn default() -> Self {
         Self {
             first_delivery: None,
-            next_pts: None,
             delivered: gst::ClockTime::ZERO,
+            update_at: gst::ClockTime::SECOND,
             last_update: gst::ClockTime::ZERO,
             filtered_phase: 0.0,
             rate: 1.0,
@@ -34,34 +38,20 @@ impl Default for Drift {
 }
 
 impl Drift {
-    fn update(
-        &mut self,
-        now: gst::ClockTime,
-        duration: gst::ClockTime,
-        gap: Option<gst::ClockTime>,
-    ) -> (gst::ClockTime, Option<f32>) {
-        let pts = self
-            .next_pts
-            .unwrap_or_else(|| now.saturating_sub(duration))
-            + gap.unwrap_or(gst::ClockTime::ZERO);
-        self.next_pts = Some(pts + duration);
-        if gap.is_some() {
-            // The timestamp jump comes from lost frames, never delivery latency.
-            self.first_delivery = None;
-            self.delivered = gst::ClockTime::ZERO;
-            self.filtered_phase = 0.0;
-        }
+    fn update(&mut self, now: gst::ClockTime, duration: gst::ClockTime) -> Option<f32> {
         let (first_clock, first_duration) = *self.first_delivery.get_or_insert_with(|| {
             self.last_update = now;
             (now, duration)
         });
         self.delivered += duration;
         let interval = now.saturating_sub(self.last_update);
-        if interval < gst::ClockTime::SECOND {
-            return (pts, None);
-        }
-        let elapsed = now.saturating_sub(first_clock);
         let delivered = self.delivered - first_duration;
+        // An arrival stall alone cannot make the controller retune early.
+        if delivered < self.update_at || interval < gst::ClockTime::SECOND {
+            return None;
+        }
+        self.update_at = delivered + gst::ClockTime::SECOND;
+        let elapsed = now.saturating_sub(first_clock);
         let phase = if delivered >= elapsed {
             std::time::Duration::from(delivered - elapsed).as_secs_f32()
         } else {
@@ -73,7 +63,7 @@ impl Drift {
         let step = std::time::Duration::from(interval).as_secs_f32() * 0.00005;
         self.rate = desired.clamp(self.rate - step, self.rate + step);
         self.last_update = now;
-        (pts, Some(self.rate))
+        Some(self.rate)
     }
 }
 
@@ -118,27 +108,14 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
-    let loss = capture_gap::track(&source, &output_caps)?;
-    rate.static_pad("src")
-        .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
-        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
-            if let Some(buffer) = info.buffer_mut() {
-                // Capture-clock PTS is invalid after rate relabelling. The output
-                // owns time; retaining this PTS would trigger resampler flushes.
-                let buffer = buffer.make_mut();
-                buffer.set_pts(gst::ClockTime::NONE);
-                buffer.set_dts(gst::ClockTime::NONE);
-            }
-            gst::PadProbeReturn::Ok
-        });
-
+    let loss = track(&source, &rate)?;
     let output = output_caps
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA drift has no src pad".into()))?;
     let weak_output = output_caps.downgrade();
     let weak_rate = rate.downgrade();
-    let state = Mutex::new((Drift::default(), 0u64));
-    output.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    let state = Mutex::new((Drift::default(), ProgramOutput::default()));
+    output.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let (Some(output), Some(rate), Some(buffer)) = (
             weak_output.upgrade(),
             weak_rate.upgrade(),
@@ -154,39 +131,21 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
             );
             return gst::PadProbeReturn::Drop;
         };
-        let (frames, duration) = match u64::try_from(buffer.size() / 8).and_then(|frames| {
-            u64::try_from(u128::from(frames) * 1_000_000_000 / 48000)
-                .map(|ns| (frames, gst::ClockTime::from_nseconds(ns)))
-        }) {
-            Ok(timing) => timing,
+        let frames = (buffer.size() / PROGRAM_BPF) as u64;
+        let mut loss = loss.lock();
+        let mut state = state.lock();
+        let adjustment = state
+            .0
+            .update(loss.clock_without_loss(now), duration(frames, PROGRAM_RATE));
+        let parts = match state.1.stamp(buffer, &mut loss, frames) {
+            Ok(parts) => parts,
             Err(error) => {
-                gst::element_error!(
-                    output,
-                    gst::StreamError::Failed,
-                    ("ALSA drift frame duration overflow: {error}")
-                );
+                gst::element_error!(output, gst::StreamError::Failed, ("{error}"));
                 return gst::PadProbeReturn::Drop;
             }
         };
-        let mut state = state.lock();
-        let gap = if frames == 0 {
-            None
-        } else {
-            loss.lock().take_pending()
-        };
-        let (pts, adjustment) = state.0.update(now, duration, gap);
-        let buffer = buffer.make_mut();
-        buffer.set_pts(pts);
-        buffer.set_duration(duration);
-        if gap.is_some() {
-            buffer.set_flags(gst::BufferFlags::DISCONT);
-        }
-        buffer.set_offset(state.1);
-        state.1 += frames;
-        buffer.set_offset_end(state.1);
         drop(state);
-        // Rate CAPS reset audioresample's timestamp origin. The program timeline
-        // instead follows every frame it actually delivered, including drains.
+        drop(loss);
         if let Some(adjustment) = adjustment {
             let wanted = (48000.0 * f64::from(adjustment)).round().to_value();
             let wanted = match wanted.transform::<i32>().and_then(|value| {
@@ -211,7 +170,19 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
                     .build(),
             );
         }
-        gst::PadProbeReturn::Ok
+        if parts.is_empty() {
+            gst::PadProbeReturn::Ok
+        } else {
+            let Some(peer) = pad.peer() else {
+                info.flow_res = Err(gst::FlowError::NotLinked);
+                return gst::PadProbeReturn::Handled;
+            };
+            // The chunks are already stamped. Send them directly to the peer.
+            info.flow_res = parts
+                .into_iter()
+                .try_fold(gst::FlowSuccess::Ok, |_, part| peer.chain(part));
+            gst::PadProbeReturn::Handled
+        }
     });
     let ghost = gst::GhostPad::with_target(&output)
         .map_err(|error| EngineError::Internal(format!("ALSA drift output pad: {error}")))?;
@@ -231,7 +202,7 @@ mod tests {
             let mut observed = Vec::new();
             for tick in 0..=600 {
                 let now = gst::ClockTime::from_mseconds(first_delivery_ms + tick * 10);
-                let (_, rate) = drift.update(now, gst::ClockTime::from_mseconds(10), None);
+                let rate = drift.update(now, gst::ClockTime::from_mseconds(10));
                 if let Some(rate) = rate {
                     assert!(
                         (rate - 1.0).abs() <= f32::EPSILON,

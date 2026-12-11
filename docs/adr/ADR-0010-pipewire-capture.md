@@ -374,21 +374,19 @@ open budget, meter ownership and recovery cadence remain in place.
 
 The slow controller compares actual delivered frame time with elapsed program
 clock time, filters packet jitter and bounds rate correction to 2000 ppm.
-Nominal capture PTS is invalid after relabelling and would otherwise make the
-resampler flush periodically. The adapter removes it internally and assigns
-continuous output PTS, duration and offsets from delivered PCM. Resampler drains
-also belong to that output timeline. When the source marks a discontinuity
-and reports a forward jump in sample offsets, the adapter advances PTS by
-the measured missing-frame duration, without changing the current resampling
-rate. Delivery delays without that evidence do not trigger a jump. This is not
-a new program clock or a production fallback to native skew slaving.
+Both resamplers use synthetic sample time at their negotiated rates, not
+capture PTS. The first captured PCM selects the program-clock origin.
+Output PTS advances with delivered PCM, including filter tails, plus measured
+losses at their projected sample positions. Delivery delay alone does not
+trigger a jump. This is not a new program clock or a production fallback to
+native skew slaving.
 
 Capture offsets are compared only within the same stream, segment, and sample
 rate. A flush or rebuild also starts a new baseline. Same-rate format changes
-preserve the baseline so they do not conceal a reported loss. Once confirmed,
-missing frames are accounted for exactly once on the next available PCM after
-older resampler output drains. A baseline reset within the same adapter does
-not discard confirmed loss.
+preserve the baseline so they do not conceal a reported loss. A baseline reset
+within the same adapter does not discard confirmed loss. The
+[timestamp model](../notes/alsa-loss-timing.md) explains how the adapter
+preserves older PCM and applies each loss exactly once.
 
 The [decision and characterization](../notes/alsa-drift.md) distinguish host
 measurements from physical HDMI/USB capture, listening, transport, hotplug and

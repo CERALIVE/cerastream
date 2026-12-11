@@ -128,21 +128,19 @@ All fixed limits pass. The native source-policy, early-packet, initial/rebuilt
 source-construction and black-video/silence loss regressions also pass. No
 physical or subjective listening result follows from these numbers.
 
-Nominal capture PTS cannot describe the relabelled sample rate. Retaining it
-would eventually cross audioresample's timestamp-discontinuity threshold and
-flush the filter. The adapter removes that internal PTS/DTS and reconstructs
-duration, contiguous offsets and program PTS from actual F32 stereo frame
-counts. Rate-CAPS changes drain and reset audioresample's own timestamp origin;
-the adapter's output timeline includes those drained frames instead of jumping
-back to capture-clock timestamps.
+Nominal capture PTS cannot describe the relabelled sample rate. Both resamplers
+get dense sample timestamps at their negotiated rates instead. Program PTS
+belongs to the first capture-clock anchor and advances with the actual F32
+stereo frames that reach output. This includes output drained on normal events
+such as rate CAPS and EOS.
 
 The adapter treats reported capture loss separately from drift.
 [`GstAudioBaseSrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/gst-libs/gst/audio/gstaudiobasesrc.c)
 flags a ring-buffer drop as `DISCONT` and advances the capture sample offset.
 The adapter requires both signals at the source pad and inserts only the
-duration of the missing frames at the resumed buffer boundary, after any
-resampler drain. It re-anchors the phase measurement but keeps the current
-rate command. A pause with intact samples does not move the output timeline.
+duration of the missing frames at their projected sample position. The phase
+measurement removes confirmed missing time from the delivery clock. A pause
+with intact samples does not insert a gap.
 
 The capture offset baseline resets on stream start, a new segment, or flush
 completion. A rebuilt adapter starts with no baseline. CAPS changes keep the
@@ -150,14 +148,13 @@ baseline at the same sample rate; a changed or unknown rate invalidates it.
 The first buffer after a reset establishes the new origin, so a loss cannot
 be inferred across the boundary.
 
-Once the source proves a loss, the adapter drains older PCM from its resamplers
-with a private segment event that does not reach downstream consumers. It adds
-the measured duration to any amount still waiting for output. The next
-nonempty PCM buffer takes that total exactly once. No buffer or flag has to
-survive resampling for the loss to count; in-place baseline resets only discard
-the previous offset, not confirmed loss. The frame-to-time conversion carries
-sub-nanosecond remainder at the same input rate so that packet boundaries do
-not change the total.
+Reported loss does not drain or reset either resampler. The adapter tracks
+the loss separately through both sample-rate conversions and splits output
+at a gap position if needed. See the [timestamp model](alsa-loss-timing.md)
+for ownership of held, drained and new frames, and why earlier fixes failed.
+The generated paired checks accept one nanosecond of timestamp difference at
+equal output-frame positions and one output frame of boundary quantization.
+The output frame count and PCM bytes must match the intact control exactly.
 
 Stock [`alsasrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/ext/alsa/gstalsasrc.c)
 can recover a PCM XRUN inside its read loop without reporting skipped offsets.
