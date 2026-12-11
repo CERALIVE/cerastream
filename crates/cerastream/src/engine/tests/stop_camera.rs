@@ -37,6 +37,9 @@ use crate::engine::{Leg, StreamingLevelTap};
 
 const BOUND: Duration = Duration::from_secs(10);
 
+#[path = "stop_camera/inventory_close.rs"]
+mod inventory_close;
+
 /// What the graph saw: a pad request or an added element, with whether the
 /// Stop was already accepted when it happened.
 type Seen = Arc<parking_lot::Mutex<Vec<(String, bool)>>>;
@@ -1717,6 +1720,69 @@ fn hdmi_receiver(id: &str, frames: &Frames) -> DiscoveredDevice {
     receiver.path = Some(frames.path.to_str().unwrap().into());
     receiver.platform_hints.driver = Some("rk_hdmirx".into());
     receiver
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_swap_spec_admission_never_reads_hdmi_timings() {
+    stop_before_swap_step(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_swap_probe_admission_never_opens_the_camera() {
+    stop_before_swap_step(true).await;
+}
+
+async fn stop_before_swap_step(probe: bool) {
+    let tag = if probe {
+        "stop-before-probe"
+    } else {
+        "stop-before-spec"
+    };
+    let frames = Frames::new(tag);
+    let cameras = Cameras::new(true, source());
+    let receiver = hdmi_receiver("/dev/video2", &frames);
+    discover(
+        &cameras.engine,
+        &[&cameras.primary, &cameras.secondary, &receiver],
+    );
+    if probe {
+        *cameras.engine.layout_test_spec.lock() = Some(frames.spec());
+    }
+    let (entered, at_spec) = oneshot::channel();
+    let (resume_spec, wait) = mpsc::channel();
+    *cameras.engine.layout_probe_barrier.lock() = Some((entered, wait));
+    let (mut observer, _) = observe(&cameras.server).await;
+    let mut apply = Peer::connect(&cameras.server).await;
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                "composition":{"secondary_input_id":receiver.id,"layout":"pip-top-right"}}),
+        )
+        .await;
+    reached(at_spec, "the swap's spec boundary").await;
+    let resume = if probe {
+        let (entered, at_probe) = oneshot::channel();
+        let (resume, wait) = mpsc::channel();
+        *cameras.engine.layout_probe_barrier.lock() = Some((entered, wait));
+        resume_spec.send(()).unwrap();
+        reached(at_probe, "the swap's probe boundary").await;
+        resume
+    } else {
+        resume_spec
+    };
+    assert_eq!(frames.opens(), 0, "the test missed the {tag} boundary");
+    let mut stop = cameras.matched_stop(&mut observer).await;
+    resume.send(()).unwrap();
+    assert_eq!(
+        apply.next_with_timeout(BOUND).await["result"]["reason"],
+        "stopped"
+    );
+    assert_eq!(
+        stop.next_with_timeout(BOUND).await["result"]["outcome"],
+        "released"
+    );
+    assert_eq!(frames.opens(), 0, "native open after {tag}");
 }
 
 /// Finding 3, rejoin: a held HDMI receiver reads busy before its spec, which

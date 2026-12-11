@@ -3,6 +3,8 @@ use cerastream_core::sources::{CapsEntry, DeviceEvent, NullSink, DEFAULT_DEBOUNC
 use gst::prelude::*;
 use gstreamer as gst;
 
+mod close_overlap;
+
 const TEST_BOUND: Duration = Duration::from_secs(5);
 
 #[test]

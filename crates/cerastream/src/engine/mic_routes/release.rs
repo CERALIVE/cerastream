@@ -9,12 +9,16 @@ use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::{Condvar, Mutex};
 
+mod inventory;
+use self::inventory::InventoryReads;
+
 pub(in crate::engine) const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 pub(in crate::engine) struct CaptureRelease {
     elements: Mutex<Vec<Retained>>,
     pending: Mutex<Vec<Pending>>,
+    inventory: Arc<InventoryReads>,
     quarantined: AtomicBool,
     /// One closer at a time: a recovery pass or a handback's `release_all`.
     closing: Mutex<()>,
@@ -84,6 +88,23 @@ impl NativeWorker {
 }
 
 impl CaptureRelease {
+    pub(in crate::engine) fn read_inventory_timings<T>(
+        &self,
+        path: &str,
+        probe: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.inventory.read(path, probe)
+    }
+
+    pub(in crate::engine) fn closing_camera_nodes<T>(
+        &self,
+        root: &gst::Element,
+        close: impl FnOnce(&gst::Element) -> T,
+    ) -> T {
+        self.inventory
+            .closing(root, InventoryReads::deadline(), close)
+    }
+
     pub(in crate::engine) fn hold_job(self: &Arc<Self>) -> CaptureJob {
         *self.jobs.lock() += 1;
         CaptureJob(Arc::clone(self))
@@ -222,15 +243,15 @@ impl CaptureRelease {
         step: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         let working = element.clone();
+        let inventory = Arc::clone(&self.inventory);
         let (done, receipt) = mpsc::sync_channel(0);
         let worker = NativeWorker::spawn(move || {
             if done.send(step()).is_err() {
                 // The waiter expired while this native transition was in flight.
                 // The owning join remains outstanding through the NULL transition.
-                if working
-                    .as_ref()
-                    .is_some_and(|element| !request_null(element))
-                {
+                if working.as_ref().is_some_and(|element| {
+                    !inventory.closing(element, InventoryReads::deadline(), request_null)
+                }) {
                     cerastream_core::jlog!(
                         Error,
                         "timed-out native transition did not release capture"
@@ -281,11 +302,12 @@ impl CaptureRelease {
             if !predecessors.is_empty() {
                 self.retain(root);
                 let closing = root.clone();
+                let inventory = Arc::clone(&self.inventory);
                 let worker = NativeWorker::spawn(move || {
                     for done in predecessors {
                         done.wait();
                     }
-                    if !request_null(&closing) {
+                    if !inventory.closing(&closing, InventoryReads::deadline(), request_null) {
                         cerastream_core::jlog!(Error, "deferred microphone close not acknowledged");
                     }
                 });
@@ -299,7 +321,10 @@ impl CaptureRelease {
         let settled = if at_null(root) {
             Some(true)
         } else {
-            self.run_native(element, until, request_null)
+            let inventory = Arc::clone(&self.inventory);
+            self.run_native(element, until, move |element| {
+                inventory.closing(element, InventoryReads::deadline().min(until), request_null)
+            })
         };
         match settled {
             Some(true) => {
@@ -530,9 +555,10 @@ impl CaptureRelease {
         // Closed in place, so `holds` sees each until it is confirmed NULL.
         let elements = self.retained_elements();
         // Parents were retained after their leaves; close from the outside in.
+        let read_deadline = InventoryReads::deadline();
         for element in elements.iter().rev() {
             if !at_null(element) {
-                request_null(element);
+                self.inventory.closing(element, read_deadline, request_null);
             }
         }
         // An unstarted parent can already be NULL while its READY leaf is not.

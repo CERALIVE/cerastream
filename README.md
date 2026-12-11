@@ -362,6 +362,14 @@ The reported `rollback_failed` / `teardown_timeout` result and transaction deadl
 are unchanged. See [session retirement](docs/notes/session-retirement.md) for the
 host reproduction and the distinction between wire Idle and released resources.
 
+An operator Stop cuts off new HDMI timings reads and probes for a live camera
+swap. List uses cached discovery timings when available. On a cache miss,
+native camera close gives an in-flight List timings probe at most 25 ms to
+finish, then attempts NULL even if the probe is still in the driver. New List
+probes during close keep the advertised row without sampling. List probes do
+not reserve capture or block a peer close, and close does not wait for discovery's
+own timing workers.
+
 cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
 ([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),
 `WatchdogSec=90`, `Restart=on-failure`). `cerastream run --config <toml>` brings up the

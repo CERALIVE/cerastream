@@ -279,7 +279,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn teardown(&mut self) {
         self.cancel_reconnect();
-        let _ = self.unwind(false);
+        let _ = self.unwind(None);
     }
 
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
@@ -288,11 +288,12 @@ impl Session {
     ///
     /// Each of the three discard points is preceded by its bounded drain, so the
     /// stream ends on an access-unit boundary (see the module header).
-    pub(super) fn teardown_retained(&mut self) -> bool {
-        self.unwind(true)
+    pub(super) fn teardown_retained(&mut self, kept: &super::mic_routes::CaptureRelease) -> bool {
+        self.unwind(Some(kept))
     }
 
-    fn unwind(&mut self, retain_egress: bool) -> bool {
+    fn unwind(&mut self, kept: Option<&super::mic_routes::CaptureRelease>) -> bool {
+        let retain_egress = kept.is_some();
         let eos_started = Instant::now();
         let eos_budget = eos_started + Duration::from_millis(DRAIN_EOS_MS);
         let mut released = true;
@@ -349,8 +350,10 @@ impl Session {
         if let Some(capture) = &self.mic_release {
             released &= capture.join_native();
         }
-        let null_requested = if retain_egress {
-            verified_null(&self.pipeline)
+        let null_requested = if let Some(kept) = kept {
+            kept.closing_camera_nodes(self.pipeline.upcast_ref(), |_| {
+                verified_null(&self.pipeline)
+            })
         } else {
             self.pipeline.set_state(gst::State::Null).is_ok()
         };

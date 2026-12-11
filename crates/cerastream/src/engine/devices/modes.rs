@@ -18,9 +18,9 @@ use cerastream_core::sources::{
 /// instead (`32768x32768`, `0/1`, `2147483647/1` on `rk_hdmirx`). Those are not
 /// modes: reported as-is they clamp to a nonsense 4K ceiling with an EMPTY
 /// framerate half. `VIDIOC_QUERY_DV_TIMINGS` answers what the ranges cannot, and
-/// runs here — per `list-devices`, not once at discovery — so replugging a
-/// different signal is reflected on the next enumeration. A device with honest
-/// discrete caps is never opened: that probe is gated on [`any_degenerate`].
+/// uses the last discovery sample when present, or the caller's probe on a
+/// cache miss. A device with honest discrete caps needs neither: timing
+/// refinement is gated on [`any_degenerate`].
 ///
 /// A UVC camera's advertised ladder is not a promise either. The DJI Osmo Pocket
 /// 3 advertises 4K@60/50/48 and `gstlibuvch264src` refuses all three on its
