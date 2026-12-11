@@ -63,23 +63,24 @@ asks what the next build resolves instead of reading `result.applied`.
 
 ### 3. Four outcomes, deliberately distinguished
 
-This table describes the shared resolver. A bound live RK3588 preview uses RGA/MPP
-for either saved preference, or leaves the branch out if hardware is unavailable.
-The `rk3588-live-preview` journal warning distinguishes that policy from a software
-fallback. It does not change the saved preference or the IPC contract.
+This table describes the shared resolver. A refused hardware encoder is NEVER
+replaced by software: the resolver returns no encoder, so live and idle preview
+leave the branch out and report `pipeline-failed`. A bound live RK3588 preview
+also uses RGA/MPP for a saved Software preference. The `rk3588-live-preview`
+(sealed) or `live-preview` journal warning and the idle `idle preview unavailable`
+warning name the refusal. The saved preference and the IPC contract are unchanged.
 
 | # | Situation | Result | Reported |
 |---|-----------|--------|----------|
-| a | platform publishes no preview capability | software | **nothing** — this is not a fallback |
-| b | capability published, factory not installed | software | `{"code":"factory-missing"}` |
-| c | factory installed, refuses a declared property | software | `{"code":"property-failure","property":"<name>"}` |
+| a | platform publishes no preview capability | software | **nothing** — nothing was refused |
+| b | capability published, factory not installed | no preview | `pipeline-failed`; journal `FactoryMissing` |
+| c | factory installed, refuses a declared property | no preview | `pipeline-failed`; journal `PropertyFailure { property }` |
 | d | built fine, then failed a state transition | existing preview error path | unchanged |
 
-(a) is not a fallback: the toggle is never offered on a board that publishes nothing,
-so there was no request to fall back FROM, and reporting one would tell an operator
-their board failed at something it never claimed. (c) always names the property —
-that is the entire difference between "hardware preview is broken" and "this image's
-encoder plugin does not take `rc-mode`". (d) is out of scope by construction; a
+(a) is not a refusal: the toggle is never offered on a board that publishes nothing,
+so there was no hardware request to refuse. (c) always names the property — that is
+the entire difference between "hardware preview is broken" and "this image's encoder
+plugin does not take `rc-mode`". (d) is out of scope by construction; a
 post-build state-transition failure surfaces through the preview leg's own error
 path, exactly as a software preview failure always has.
 
@@ -113,8 +114,11 @@ informational content:
 | absent | `x264enc` | software | absent | board publishes no preview encoder |
 | `<hw>` | `x264enc` | software | absent | operator CHOSE software on a capable board |
 | `<hw>` | `<hw>` | hardware | absent | hardware delivered; a saved Software request can also produce this on RK3588 |
-| `<hw>` | `x264enc` | software | `factory-missing` | plugin not in this image |
-| `<hw>` | `x264enc` | software | `property-failure` + `property` | plugin rejected a declared property |
+| `<hw>` | `x264enc` | software | `factory-missing` | OLDER engines only: plugin not in this image |
+| `<hw>` | `x264enc` | software | `property-failure` + `property` | OLDER engines only: plugin rejected a declared property |
+
+Current engines never emit the last two rows: a refused hardware encoder leaves
+the preview out, so the field is absent and the preview reports `pipeline-failed`.
 
 **The rule that outranks all of the above:** absent ≠ `"software"` ≠
 `preview_hw_capability: false` ≠ `preview_hw_capability` absent. Four readings, four
