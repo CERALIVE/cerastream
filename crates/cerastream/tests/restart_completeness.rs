@@ -50,7 +50,7 @@ use session::{Fixture, RESTART_SOURCE, WIREPLUMBER_CONFIG};
 const FIXTURE_IDS: &[&str] = &[RESTART_SOURCE];
 const READY_LOG_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVER_PLAYING_TIMEOUT: Duration = Duration::from_secs(10);
-const READY_LOG: &str = "READY=1 (control plane up, device enumeration settled)";
+const READY_LOG: &str = "READY=1 (control plane up)";
 
 fn with_graph(name: &str, tag: &str, body: impl FnOnce(&TestDir, &Plugins, &Path, &[&str])) {
     let fixture = Fixture::Restart;
