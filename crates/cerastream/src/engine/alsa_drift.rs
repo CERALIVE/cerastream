@@ -201,8 +201,9 @@ mod tests {
 
     #[test]
     fn fixed_packet_delivery_offset_does_not_change_the_clock_rate() {
-        for first_delivery_ms in [1, 500] {
+        let [early, late] = [1, 500].map(|first_delivery_ms| {
             let mut drift = Drift::default();
+            let mut observed = Vec::new();
             for tick in 0..=600 {
                 let now = gst::ClockTime::from_mseconds(first_delivery_ms + tick * 10);
                 let (_, rate) = drift.update(now, gst::ClockTime::from_mseconds(10));
@@ -211,8 +212,15 @@ mod tests {
                         (rate - 1.0).abs() <= f32::EPSILON,
                         "fixed delivery offset changed rate to {rate}"
                     );
+                    observed.push(rate);
                 }
             }
-        }
+            assert!(
+                !observed.is_empty(),
+                "no rate update for initial delivery at {first_delivery_ms} ms"
+            );
+            observed
+        });
+        assert_eq!(early, late);
     }
 }

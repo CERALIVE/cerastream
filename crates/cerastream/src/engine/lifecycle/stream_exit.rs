@@ -2,6 +2,7 @@
 //! legacy `stop` body.
 
 use super::*;
+use crate::engine::retirement::ReleaseAudio;
 
 impl Engine {
     pub(in crate::engine) async fn stop_untargeted(&self) -> Result<StopResult, EngineError> {
@@ -18,15 +19,23 @@ impl Engine {
             inner.cancel_capture_transition();
             let target = inner.current_stream().map(|(id, _)| id);
             inner.record_untargeted_stop();
+            if let Some(record) = inner.current_record() {
+                self.arm_stop_deadline(record);
+            }
             self.publish_authority(&inner);
             target
         };
         // Serialize against an in-flight start() for this whole call so we never
         // no-op on the transient Starting/session:None state and orphan the late
         // start's session (C2). Held until stop returns. A config change holds the
-        // SAME mutex for its whole transaction, so a stop issued mid-change queues
-        // behind it and resolves within the declared worst-case bound.
-        let _lifecycle = self.lifecycle.lock().await;
+        // SAME mutex for its whole transaction. An ordinary Stop can time out
+        // waiting for that permit; this does not bound matching or publication.
+        let _lifecycle =
+            tokio::time::timeout_at(self.stop_publication_deadline(), self.lifecycle.lock())
+                .await
+                .map_err(|_| {
+                    EngineError::Internal("Stop could not obtain lifecycle custody".into())
+                })?;
         let (owner, active) = {
             // Name the stream this Stop actually ends: one may have claimed the
             // engine while it waited. The first recorded cause still wins.
@@ -75,46 +84,66 @@ impl Engine {
     /// Only shutdown's own retirement (not an accepted job or retained end)
     /// may mark the exact no-cause owner for omission from restart history.
     pub(in crate::engine) fn retire_current_stream(&self, shutdown: bool) {
-        let had_session = {
+        {
             let mut inner = self.inner.lock();
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
+            let quiet_shutdown = shutdown
+                && inner.attempt_owner.is_none()
+                && inner
+                    .current_record()
+                    .is_none_or(|record| record.cause().is_none())
+                && inner.session.is_some();
             if inner.session.is_some() {
-                self.project(&mut inner, StreamState::Stopping, Step::Ending);
+                if quiet_shutdown {
+                    // Revoke the live proof before teardown, without announcing an
+                    // ordinary service shutdown as a user-initiated Stop.
+                    inner.write_state(StreamState::Stopping);
+                } else {
+                    self.project(&mut inner, StreamState::Stopping, Step::Ending);
+                }
             }
-            inner.session.is_some()
-        };
-        if had_session {
-            self.audio_meter_stream_stopping();
-        }
-        {
-            let mut inner = self.inner.lock();
             if shutdown {
-                if let Some(owner) = inner
-                    .attempt_owner
-                    .as_ref()
-                    .filter(|owner| owner.cause().is_none())
+                if let Some(record) = inner
+                    .current_record()
+                    .filter(|record| record.cause().is_none())
                 {
                     if let Some(bus) = self.bus.get() {
-                        bus.suppress_shutdown_end(owner.id.clone());
+                        bus.suppress_shutdown_end(record.id.clone());
                     }
                 }
             }
             inner.current_params = None;
             if let Some(session) = inner.session.take() {
-                self.install_retirement(&mut inner, session, true);
+                let audio = if quiet_shutdown {
+                    ReleaseAudio::QuietShutdown
+                } else {
+                    ReleaseAudio::RestoreBackend
+                };
+                self.install_retirement(&mut inner, session, audio);
+                if quiet_shutdown {
+                    let legacy = inner.legacy_stream.take();
+                    if let Some(slot) = &mut inner.retiring {
+                        slot.quiet_shutdown = true;
+                        if let Some(legacy) = legacy {
+                            slot.track_legacy(legacy);
+                        }
+                    }
+                }
             } else if inner.stop_owed() {
                 // An identity owed an accepted Stop's end never ends without its
                 // release proved.
                 self.leave_to_stop(&mut inner);
             }
-            if inner.retiring.is_some() {
-                self.project(&mut inner, StreamState::Stopping, Step::Ending);
-                self.end_current(&mut inner, None);
-            } else {
-                let state = self.project(&mut inner, StreamState::Idle, Step::Ending);
-                let edge = Self::state_edge(&inner, state);
-                self.end_current(&mut inner, Some(edge));
+            if !quiet_shutdown {
+                if inner.retiring.is_some() {
+                    self.project(&mut inner, StreamState::Stopping, Step::Ending);
+                    self.end_current(&mut inner, None);
+                } else {
+                    let state = self.project(&mut inner, StreamState::Idle, Step::Ending);
+                    let edge = Self::state_edge(&inner, state);
+                    self.end_current(&mut inner, Some(edge));
+                }
             }
         }
         self.known_good.lock().forget_candidate();
@@ -124,73 +153,39 @@ impl Engine {
     /// [`Self::start_locked`] for why the split exists).
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     pub(crate) async fn stop_locked(&self) -> Result<StopResult, EngineError> {
-        let (legacy, guarded) = {
-            let inner = self.inner.lock();
-            (
-                inner
-                    .legacy_stream
-                    .as_ref()
-                    .map(|legacy| legacy.id.clone())
-                    .or_else(|| {
-                        inner
-                            .retiring
-                            .as_ref()
-                            .and_then(|slot| slot.retained_legacy_id().cloned())
-                    }),
-                inner
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.mic_release.is_some()),
-            )
-        };
-        if let Some(target) = legacy {
-            self.retire_scoped_stream();
-            return self.settle_legacy_stop(target).await;
-        }
-        if guarded {
-            self.retire_scoped_stream();
-            let deadline = self.change_deadlines.lock().teardown();
-            self.teardown_bounded(deadline).await.map_err(|_| {
-                EngineError::Internal("verified microphone release unconfirmed".into())
-            })?;
-            return Ok(StopResult::idle());
-        }
-        {
+        let legacy = {
             let mut inner = self.inner.lock();
-            if inner.session.is_none() {
+            if inner.quarantined() {
+                return Err(EngineError::Internal("session release unconfirmed".into()));
+            }
+            if inner.session.is_none()
+                && inner
+                    .retiring
+                    .as_ref()
+                    .is_none_or(|slot| slot.has_idle_reload())
+            {
                 self.end_current(&mut inner, None);
                 return Ok(StopResult::idle());
             }
-            self.project(&mut inner, StreamState::Stopping, Step::Ending);
-        }
-        // Take the session OUT from under the lock before tearing it down:
-        // teardown blocks on thread joins and a GStreamer NULL transition
-        // (hundreds of ms on an SBC, unbounded if an element hangs), so it runs on
-        // a spawn_blocking thread (C4) — the async worker stays free to answer
-        // other RPCs and the watchdog ping keeps acquiring `inner` meanwhile.
-        let session = {
-            let mut inner = self.inner.lock();
-            inner.current_params = None;
-            inner.session.take()
+            inner
+                .legacy_stream
+                .as_ref()
+                .map(|legacy| legacy.id.clone())
+                .or_else(|| {
+                    inner
+                        .retiring
+                        .as_ref()
+                        .and_then(|slot| slot.retained_legacy_id().cloned())
+                })
         };
-        self.known_good.lock().forget_candidate();
-        // ALSA enters Restoring before teardown and reacquires once teardown has run,
-        // whether or not the pipeline reached NULL; PipeWire only clears concurrent
-        // program-tail reporting. The coordinator owns that distinction on both calls.
-        self.audio_meter_stream_stopping();
-        if let Some(session) = session {
-            teardown_off_worker(session).await;
+        self.retire_scoped_stream();
+        if let Some(target) = legacy {
+            return self.settle_legacy_stop(target).await;
         }
-        self.audio_meter_stream_released();
-        // Drop the now-dead program preview leg and leave session mode: the teardown
-        // has run, so re-arm the idle preview pipeline if a consumer is still
-        // connected (Todo 58). The desired-active flag survives the transition. It
-        // runs before the restore so no native work follows the final comparison.
-        self.preview_leg.leave_session();
-        let mut inner = self.restore_until_stable("after stop");
-        let state = self.project(&mut inner, StreamState::Idle, Step::Ending);
-        let edge = Self::state_edge(&inner, state);
-        self.end_current(&mut inner, Some(edge));
+        let deadline = self.change_deadlines.lock().teardown();
+        self.teardown_bounded(deadline)
+            .await
+            .map_err(|_| EngineError::Internal("session release unconfirmed".into()))?;
         Ok(StopResult::idle())
     }
 

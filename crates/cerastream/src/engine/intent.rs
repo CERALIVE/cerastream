@@ -88,6 +88,14 @@ pub(crate) struct InternalRequest {
     pub(crate) kind: TransitionKind,
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
+    backup_recovery: bool,
+    pub(super) restore_input_id: Option<String>,
+}
+
+impl InternalRequest {
+    pub(super) fn is_quality_adaptation(&self) -> bool {
+        self.kind == TransitionKind::Adapt && !self.backup_recovery
+    }
 }
 
 /// Why the RUNNING session currently deviates from [`IntentState::intended`].
@@ -238,6 +246,34 @@ impl IntentState {
             kind,
             projection,
             generation,
+            backup_recovery: false,
+            restore_input_id: None,
+        });
+    }
+
+    /// Restore camera delivery from safe harbor, not an optional quality change.
+    pub(super) fn set_pending_backup_recovery(&mut self, projection: StartParams, generation: u64) {
+        self.pending = Some(InternalRequest {
+            kind: TransitionKind::Adapt,
+            projection,
+            generation,
+            backup_recovery: true,
+            restore_input_id: None,
+        });
+    }
+
+    pub(super) fn set_pending_rate_restore(
+        &mut self,
+        projection: StartParams,
+        generation: u64,
+        input_id: String,
+    ) {
+        self.pending = Some(InternalRequest {
+            kind: TransitionKind::Restore,
+            projection,
+            generation,
+            backup_recovery: false,
+            restore_input_id: Some(input_id),
         });
     }
 

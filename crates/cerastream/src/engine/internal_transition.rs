@@ -91,9 +91,30 @@ const GATE_POLL_MS: u64 = 20;
 pub(super) struct ActiveTransition {
     stream_id: Option<StartAttemptId>,
     cancel: Arc<AtomicBool>,
+    waiting_adaptation: Option<WaitingAdaptation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitingAdaptation {
+    Pending,
+    Withdrawn,
 }
 
 impl Inner {
+    pub(super) fn withdraw_rate_adaptation(&mut self) {
+        self.intent
+            .pending
+            .take_if(|request| request.is_quality_adaptation());
+        if let Some(adaptation) = self
+            .capture_transition
+            .as_mut()
+            .and_then(|transition| transition.waiting_adaptation.as_mut())
+        {
+            // Re-enabling adaptation must not revive this particular request.
+            *adaptation = WaitingAdaptation::Withdrawn;
+        }
+    }
+
     pub(super) fn capture_transition_for(&self, id: &StartAttemptId) -> bool {
         self.capture_transition
             .as_ref()
@@ -277,9 +298,6 @@ async fn attempt_and_gate(
 async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<Instant> {
     let deadline = Instant::now() + deadlines.teardown();
     engine.known_good.lock().forget_candidate();
-    if engine.inner.lock().session.is_some() {
-        engine.meter_stream_stopping().await;
-    }
     engine.retire_session();
     engine
         .teardown_until(deadline)
@@ -329,6 +347,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         inner.capture_transition = Some(ActiveTransition {
             stream_id,
             cancel: Arc::clone(&cancel),
+            waiting_adaptation: request
+                .is_quality_adaptation()
+                .then_some(WaitingAdaptation::Pending),
         });
         inner.claim_in_flight();
         engine.publish_authority(&inner);
@@ -346,11 +367,29 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
     // A stop() may have won the lifecycle race while we waited for it.
     {
-        let inner = engine.inner.lock();
-        if inner.session.is_none()
-            || inner.state != StreamState::Streaming
-            || inner.counter != request.generation
-        {
+        let mut inner = engine.inner.lock();
+        if inner.state != StreamState::Streaming || inner.counter != request.generation {
+            return;
+        }
+        let Some(session) = inner.session.as_ref() else {
+            return;
+        };
+        if request.restore_input_id.as_deref().is_some_and(|id| {
+            // A manual switch clears the suspension even if it selects this camera.
+            inner.intent.suspension.is_none()
+                || super::rate_adapt::capture_loss_observed(&engine, session, id)
+        }) {
+            // Nothing ran. Disarm failure accounting, not rejoin or Restore eligibility.
+            inner.rate_adapt_restore_pending = false;
+            return;
+        }
+        // Admit teardown under the same lock as reload. Once admitted, the
+        // transaction must finish normally rather than discard its replacement.
+        let adaptation = inner
+            .capture_transition
+            .as_mut()
+            .and_then(|transition| transition.waiting_adaptation.take());
+        if adaptation == Some(WaitingAdaptation::Withdrawn) {
             return;
         }
     }

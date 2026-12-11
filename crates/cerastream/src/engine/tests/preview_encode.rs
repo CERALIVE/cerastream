@@ -1,6 +1,6 @@
 //! Todo 8 — the live preview branch's encoder selection.
 //!
-//! Every branch of the fallback taxonomy, the semantic `reload-config` round
+//! Every branch of the outcome taxonomy, the semantic `reload-config` round
 //! trip, and the default-off guarantee. Nothing here needs a Rockchip board: the
 //! taxonomy takes the platform's descriptor as a PARAMETER, so a synthetic
 //! descriptor pointed at factories that really are (or really are not) installed
@@ -83,8 +83,7 @@ fn a_platform_without_the_capability_is_software_and_not_a_fallback() {
     init();
     for requested in [PreviewEncodeMode::Software, PreviewEncodeMode::Hardware] {
         let resolution = resolve_preview_encode(None, requested, KEY_INT_MAX);
-        assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
-        assert_eq!(resolution.fallback, None);
+        assert!(matches!(resolution.encode, Ok(PreviewEncode::X264 { .. })));
         assert_eq!(
             resolution.selected, None,
             "a platform with no descriptor must not advertise the toggle"
@@ -101,8 +100,7 @@ fn choosing_software_on_a_capable_platform_is_not_a_fallback() {
         PreviewEncodeMode::Software,
         KEY_INT_MAX,
     );
-    assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
-    assert_eq!(resolution.fallback, None);
+    assert!(matches!(resolution.encode, Ok(PreviewEncode::X264 { .. })));
     assert_eq!(
         resolution.selected,
         Some(satisfiable().element),
@@ -110,17 +108,16 @@ fn choosing_software_on_a_capable_platform_is_not_a_fallback() {
     );
 }
 
-// ---- (b) factory absent at construction ----
+// ---- (b) factory absent at construction: no encoder, never software ----
 
 #[test]
-fn an_uninstalled_factory_falls_back_with_factory_missing() {
+fn an_uninstalled_factory_is_refused_with_factory_missing() {
     init();
     let spec = descriptor("no-such-preview-encoder", "bitrate", "gop", &[]);
     let resolution = resolve_preview_encode(Some(spec), PreviewEncodeMode::Hardware, KEY_INT_MAX);
-    assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
     assert_eq!(
-        resolution.fallback,
-        Some(PreviewEncodeFallback::FactoryMissing)
+        resolution.encode,
+        Err(PreviewEncodeFallback::FactoryMissing)
     );
     assert_eq!(
         resolution.selected,
@@ -129,13 +126,13 @@ fn an_uninstalled_factory_falls_back_with_factory_missing() {
     );
 }
 
-// ---- (c) factory present, property refused ----
+// ---- (c) factory present, property refused: no encoder, never software ----
 
 /// The failure fixture drives the REAL preflight seam: `x264enc` is installed and
 /// genuinely has no `rc-mode`, so this is the same code path a board with a
 /// mismatched plugin package would take — not a mocked rejection.
 #[test]
-fn a_refused_property_falls_back_and_names_the_property() {
+fn a_refused_property_is_refused_by_name() {
     init();
     let spec = descriptor(
         "x264enc",
@@ -144,10 +141,9 @@ fn a_refused_property_falls_back_and_names_the_property() {
         &[("rc-mode", "cbr"), ("zero-copy-pkt", "0")],
     );
     let resolution = resolve_preview_encode(Some(spec), PreviewEncodeMode::Hardware, KEY_INT_MAX);
-    assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
     assert_eq!(
-        resolution.fallback,
-        Some(PreviewEncodeFallback::PropertyFailure {
+        resolution.encode,
+        Err(PreviewEncodeFallback::PropertyFailure {
             property: "rc-mode".to_string()
         })
     );
@@ -156,7 +152,7 @@ fn a_refused_property_falls_back_and_names_the_property() {
 /// The other half of the same seam: a real property whose declared value does not
 /// parse. `set_property_from_str` would have PANICKED here.
 #[test]
-fn an_unparseable_property_value_falls_back_and_names_the_property() {
+fn an_unparseable_property_value_is_refused_by_name() {
     init();
     let spec = descriptor(
         "x264enc",
@@ -166,25 +162,21 @@ fn an_unparseable_property_value_falls_back_and_names_the_property() {
     );
     let resolution = resolve_preview_encode(Some(spec), PreviewEncodeMode::Hardware, KEY_INT_MAX);
     assert_eq!(
-        resolution.fallback,
-        Some(PreviewEncodeFallback::PropertyFailure {
+        resolution.encode,
+        Err(PreviewEncodeFallback::PropertyFailure {
             property: "speed-preset".to_string()
         })
     );
 }
 
-/// Nothing half-built survives a (c) rejection: the software rebuild carries the
-/// software element and NONE of the refused descriptor's properties.
+/// A (c) rejection leaves no preview leg to build at all: software never
+/// stands in for the refused hardware encoder.
 #[test]
-fn a_refused_descriptor_leaves_nothing_behind_for_the_rebuild() {
+fn a_refused_descriptor_leaves_no_preview_leg() {
     init();
     let spec = descriptor("x264enc", "bitrate", "key-int-max", &[("rc-mode", "cbr")]);
     let resolution = resolve_preview_encode(Some(spec), PreviewEncodeMode::Hardware, KEY_INT_MAX);
-    let encoder = resolution.leg_spec(HardwareKind::Generic).encode;
-    match encoder {
-        PreviewEncode::X264 { speed_preset } => assert_eq!(speed_preset, "ultrafast"),
-        other => panic!("the rebuild must be plain software, got {other:?}"),
-    }
+    assert!(resolution.leg_spec(HardwareKind::Generic).is_none());
 }
 
 // ---- the honoured hardware path ----
@@ -200,12 +192,11 @@ fn a_satisfiable_descriptor_is_honoured_with_every_declared_property() {
         PreviewEncodeMode::Hardware,
         KEY_INT_MAX,
     );
-    assert_eq!(resolution.fallback, None);
     assert!(resolution.is_hardware());
-    let PreviewEncode::Hardware {
+    let Ok(PreviewEncode::Hardware {
         factory,
         properties,
-    } = resolution.encode
+    }) = resolution.encode
     else {
         panic!("a satisfiable descriptor must resolve to hardware");
     };
@@ -238,7 +229,7 @@ fn the_bitrate_write_follows_the_descriptors_own_scale() {
         scale_divisor: 1,
     };
     let resolution = resolve_preview_encode(Some(spec), PreviewEncodeMode::Hardware, KEY_INT_MAX);
-    let PreviewEncode::Hardware { properties, .. } = resolution.encode else {
+    let Ok(PreviewEncode::Hardware { properties, .. }) = resolution.encode else {
         panic!("expected hardware");
     };
     assert!(properties
@@ -263,8 +254,7 @@ fn the_shipped_default_requests_hardware_and_portable_profiles_stay_software() {
         if platform == HardwareKind::Rk3588 {
             assert_eq!(resolution.selected, Some("mpph264enc"));
         } else {
-            assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
-            assert_eq!(resolution.fallback, None);
+            assert!(matches!(resolution.encode, Ok(PreviewEncode::X264 { .. })));
         }
     }
 }
@@ -310,11 +300,10 @@ async fn reload_config_writes_the_authoritative_preview_encoder_for_the_next_ses
         engine.cfg.lock().preview.preview_encode,
         ConfigPreviewEncodeMode::Software
     );
-    // … and that build resolves the REQUESTED encoder, honouring or falling back
-    // according to what this host actually has installed.
+    // … and that build resolves the REQUESTED encoder.
     let resolution = engine.preview_encode_resolution();
     assert_eq!(resolution.requested, PreviewEncodeMode::Software);
-    assert!(matches!(resolution.encode, PreviewEncode::X264 { .. }));
+    assert!(matches!(resolution.encode, Ok(PreviewEncode::X264 { .. })));
 
     // And it is reversible on the same idle-safe surface.
     engine
@@ -386,8 +375,8 @@ fn a_session_without_a_preview_branch_reports_no_realized_encoder() {
 }
 
 /// Each taxonomy branch reaches live status intact — the element the platform
-/// selected, the element actually built, the ACTIVE mode, and the typed reason
-/// they differ.
+/// selected, the element actually built and the ACTIVE mode. A refused hardware
+/// encoder realizes nothing: there is no software encoder to report.
 #[test]
 fn every_taxonomy_branch_reaches_live_status_intact() {
     init();
@@ -430,43 +419,18 @@ fn every_taxonomy_branch_reaches_live_status_intact() {
     assert_eq!(delivered.realized_element, "x264enc");
     assert_eq!(delivered.fallback_reason, None);
 
-    // (b) factory missing: both names survive, and so does the reason.
-    let missing = resolve_preview_encode(
-        Some(descriptor("no-such-preview-encoder", "bitrate", "gop", &[])),
-        PreviewEncodeMode::Hardware,
-        KEY_INT_MAX,
-    )
-    .attached(true)
-    .realized()
-    .expect("a spliced branch always reports");
-    assert_eq!(
-        missing.selected_element.as_deref(),
-        Some("no-such-preview-encoder")
-    );
-    assert_eq!(missing.realized_element, "x264enc");
-    assert_eq!(missing.mode, PreviewEncodeMode::Software);
-    assert_eq!(
-        missing.fallback_reason,
-        Some(PreviewEncodeFallback::FactoryMissing)
-    );
-
-    // (c) property refused: the property name is what tells an operator their
-    // image's plugin is wrong rather than their board.
-    let refused = resolve_preview_encode(
-        Some(descriptor("x264enc", "bitrate", "no-such-property", &[])),
-        PreviewEncodeMode::Hardware,
-        KEY_INT_MAX,
-    )
-    .attached(true)
-    .realized()
-    .expect("a spliced branch always reports");
-    assert_eq!(refused.mode, PreviewEncodeMode::Software);
-    assert_eq!(
-        refused.fallback_reason,
-        Some(PreviewEncodeFallback::PropertyFailure {
-            property: "no-such-property".to_string()
-        })
-    );
+    // (b) factory missing and (c) property refused: nothing realized, even if
+    // a caller marked the branch attached.
+    for refused in [
+        descriptor("no-such-preview-encoder", "bitrate", "gop", &[]),
+        descriptor("x264enc", "bitrate", "no-such-property", &[]),
+    ] {
+        let realized =
+            resolve_preview_encode(Some(refused), PreviewEncodeMode::Hardware, KEY_INT_MAX)
+                .attached(true)
+                .realized();
+        assert_eq!(realized, None, "{}", refused.element);
+    }
 }
 
 /// The live report must come from the SESSION's own resolution, not from the

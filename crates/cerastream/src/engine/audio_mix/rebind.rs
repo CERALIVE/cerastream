@@ -461,9 +461,9 @@ impl Rebind {
                 return true;
             }
             let until = Instant::now() + Duration::from_nanos(ahead.nseconds());
-            let reached = || clock.time() >= at;
+            // A native clock read must not hold the lock Stop takes to retire the fence.
             if until > deadline
-                || (!self.mix.fence.wait_until(until, reached) && self.mix.fence.retired())
+                || (!self.mix.fence.wait_until(until, || false) && self.mix.fence.retired())
             {
                 return false;
             }

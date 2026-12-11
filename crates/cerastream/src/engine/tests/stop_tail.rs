@@ -350,8 +350,9 @@ fn the_eos_flush_reaches_the_program_sink_and_releases_what_the_mux_was_holding(
     let outcome = drain_pipeline_eos(
         &fixture.pipeline,
         &fixture.sink,
-        Duration::from_millis(DRAIN_EOS_MS),
-    );
+        Instant::now() + Duration::from_millis(DRAIN_EOS_MS),
+    )
+    .expect("dispatch EOS");
     let after = fixture.bytes.load(Ordering::Relaxed);
 
     assert_eq!(
@@ -391,7 +392,9 @@ fn the_eos_flush_is_bounded_when_the_graph_cannot_complete_it() {
     // An unstarted appsink answers `is_eos()` truthfully only once it has run, so
     // pin the precondition rather than assuming it.
     if appsink.is_eos() {
-        let outcome = drain_pipeline_eos(&pipeline, &sink, Duration::from_millis(40));
+        let outcome =
+            drain_pipeline_eos(&pipeline, &sink, Instant::now() + Duration::from_millis(40))
+                .expect("dispatch EOS");
         assert_eq!(
             outcome,
             DrainOutcome::Skipped("program sink already at EOS"),
@@ -401,7 +404,7 @@ fn the_eos_flush_is_bounded_when_the_graph_cannot_complete_it() {
     }
     let deadline = Duration::from_millis(40);
     let started = Instant::now();
-    let outcome = drain_pipeline_eos(&pipeline, &sink, deadline);
+    let outcome = drain_pipeline_eos(&pipeline, &sink, started + deadline).expect("dispatch EOS");
     let elapsed = started.elapsed();
     assert!(
         matches!(outcome, DrainOutcome::TimedOut | DrainOutcome::Skipped(_)),
@@ -419,7 +422,12 @@ fn a_program_sink_that_is_not_an_appsink_is_skipped_rather_than_waited_on() {
         .build()
         .expect("fakesink is a core element");
     let started = Instant::now();
-    let outcome = drain_pipeline_eos(&pipeline, &sink, Duration::from_millis(DRAIN_EOS_MS));
+    let outcome = drain_pipeline_eos(
+        &pipeline,
+        &sink,
+        started + Duration::from_millis(DRAIN_EOS_MS),
+    )
+    .expect("dispatch EOS");
     assert_eq!(
         outcome,
         DrainOutcome::Skipped("program sink is not an appsink")
@@ -447,7 +455,7 @@ fn the_three_drain_budgets_stay_inside_the_measured_live_switch_time() {
 }
 
 #[test]
-fn the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_deadline() {
+fn the_configured_tail_waits_and_egress_join_fit_the_teardown_budget() {
     // The same unwind runs inside `teardown_bounded`, whose budget CeraUI's
     // orchestrator sizes its own timeout from. The egress join already spends most
     // of it, so the drains must fit in what is left or an overrun becomes a
@@ -459,6 +467,6 @@ fn the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_dead
         + DRAIN_SEND_BUFFER_MS;
     assert!(
         worst < declared,
-        "the bounded unwind's worst case is {worst} ms against a declared {declared} ms deadline"
+        "configured waits sum to {worst} ms against the {declared} ms teardown budget"
     );
 }

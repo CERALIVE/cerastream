@@ -1114,9 +1114,9 @@ no failed-change row.
 | `gate` | 3 000 | the outcome-gate window | `DEFAULT_STALL_MS` = 3 000 ms |
 | **one start** | **25 000** | build + connect + play + gate | |
 | **one attempt** | **30 000** | one teardown + one start | |
-| **worst case** | **65 000** | **3** teardowns + **2** starts | |
+| **total budget** | **65 000** | **3** teardowns + **2** starts | |
 
-The worst case is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
+The budget is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
 A transaction runs at most two start attempts (the replacement and the single
 rollback) but **three** teardowns: the live session, the failed replacement, and
 the failed rollback session. That third unwind is not optional — a rollback
@@ -1127,7 +1127,8 @@ pipeline out of NULL, so the capture device would never be released.
 The guarded build checks its deadline at the probe owners, not by cancelling
 the graph build. A video or audio probe still releasing after expiry stays
 owned by retirement. The `connect` and `play` phases keep their own underlying
-waits; the engine logs the transaction bound at boot.
+waits; the engine logs the transaction budget at boot. This is not a wall-clock
+guarantee for the transaction or for a Stop that overlaps it.
 
 A **teardown**-deadline overrun is special: it is a terminal supervisor escalation
 published as `phase:"rollback_failed"` with the distinct `reason:"teardown_timeout"`.
@@ -1229,12 +1230,13 @@ the board cannot honour. `mode` is the ACTIVE mode; the REQUESTED mode is
 deliberately NOT an engine fact (it is CeraUI's persisted config), which is why
 the two element names are reported instead: `selected_element` is what the
 platform's HAL descriptor publishes and `realized_element` is what is in the
-graph. If hardware falls back to software on a profile that permits it,
-`fallback_reason` says why, in the same `code`-tagged vocabulary
-`reload-config` uses. `property-failure` always names the property, which is the
-difference between "hardware preview is broken" and "this image's encoder plugin
-does not take `rc-mode`". A board with no capability never "fell back" — it never
-offered the toggle — so it reports no `selected_element` and no `fallback_reason`.
+graph. The current engine never replaces a refused hardware preview encoder
+with software: a refusal leaves the preview branch out, so this field is absent
+and the preview client gets `pipeline-failed`. It therefore never emits
+`fallback_reason`; it stays in the schema, with its `code`-tagged vocabulary, so
+a consumer can still decode an older engine that fell back. There
+`property-failure` names the refused property. A board with no capability never
+offered the toggle, so it reports no `selected_element` and no `fallback_reason`.
 On RK3588, the hardware status can also accompany a saved `"software"` request;
 if the hardware encoder is unavailable, there is no realized preview to report.
 
@@ -1328,8 +1330,9 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.state.already_streaming` | -32002 | `start` while already streaming |
 | `cerastream.state.not_owner` | -32007 | no matching Start attempt at its decision point |
 | `cerastream.state.start_cancelled` | -32008 | matching Cancel aborted an admitted Start |
-| `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free; with `data.reason` `change-receipt-capacity`, no change receipt slot is free |
+| `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free |
 | `cerastream.state.stop_retiring` | -32010 | ordinary Stop is waiting for its committed scoped stream to release |
+| `cerastream.state.change_receipt_capacity` | -32011 | no change receipt slot is free; `data.reason` is `change-receipt-capacity` |
 | `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
 | `cerastream.audio.device_not_found` | -32006 | `switch-audio` unknown `audio_input_id` |
 | `cerastream.bitrate.out_of_range` | -32004 | bitrate outside `[min,max]` |
@@ -1684,14 +1687,30 @@ and replies `{state, attempt_id, outcome}`:
 | `not_started` | A prepared ID that never started; its reservation is removed. |
 | `released` | The identity ended and its resources were released. |
 | `retiring` | Its retained release is outstanding, or a Stop for it is already in progress. |
-| `quarantined` | Its release failed; the Start fence stays. |
+| `quarantined` | Release failed or could not be verified. The current engine will not admit another Start; the streaming service must restart. |
 | `not_target` | Nothing matches; nothing changed. |
 
 A repeated Stop for the same identity keeps the first recorded cause. An
 operator repeat after a client Stop still cuts in like an operator Stop: it
 closes session media admission and cuts into capture recovery. While its stream
-is still held a repeat replies at once with its current outcome; the transaction
-bound above lists the Stops that wait.
+is still held a repeat can return its current outcome without repeating
+teardown, once it can match the owner.
+
+A matching `quarantined` is terminal for that engine instance, whether it
+arrives in the targeted reply, `last_end`, or a correlated `stop_settlement`.
+New media sends are closed before publication. This is not proof that a send
+already admitted has returned or that the graph released. If the Stop deadline
+expires before teardown can take ownership, a working publication path fences
+the still-held graph and publishes `quarantined`, not release. Stop may get no
+acknowledgement or stay `retiring` if that path stalls. See
+[known Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
+A retry or camera replug does not clear the fence. After the service restarts, use a fresh
+negotiated authority snapshot from the replacement instance and require
+`vacant: true` before offering Start (and finish any client-owned cleanup).
+A changed `hello.instance_id` alone is not readiness, and `previous_stream`
+is history, not evidence of current occupancy or success of the old Stop.
+An untargeted Stop may instead return `cerastream.internal`; that generic
+error is not by itself proof of quarantine.
 
 `reload-config` accepts `live_only: true` with a required `stream_id`. A flagged
 request never installs an idle reload and never waits for the lifecycle lock.
@@ -1781,10 +1800,12 @@ ordinary not-streaming and busy refusals keep their order and come first:
 | --- | --- |
 | `receipt` without `stream_id` or `attempt_id` | `cerastream.params.invalid`, message prefix `change-receipt-key-required` |
 | A receipt is already kept under the key | `cerastream.params.invalid`, prefix `change-receipt-duplicate`. Nothing ran; read the kept receipt instead. |
-| 32 receipts are kept, pending ones included | `cerastream.state.attempt_capacity` (-32009) with `data.reason` `change-receipt-capacity`. Acknowledge settled receipts, then retry. |
+| 32 receipts are kept, pending ones included | `cerastream.state.change_receipt_capacity` (-32011) with `data.reason` `change-receipt-capacity`. Acknowledge settled receipts, then retry. |
 
 A full table never drops an unacknowledged receipt, and never refuses a change
-that keeps none.
+that keeps none. Engines with receipt support before schema `0.31.0` use
+`cerastream.state.attempt_capacity` (-32009) with the same `data.reason` for
+this refusal.
 
 **`get-change-receipt`** takes exactly the key and answers by `status`:
 
@@ -2212,6 +2233,7 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
 | `0.29.0` (unreleased) | Optional process identity in `hello`. |
 | `0.30.0` (unreleased) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. `change-receipt`: a `change-config` `receipt` kept under its exact key, read by `get-change-receipt` and retired by `ack-change-receipt`. |
+| `0.31.0` (unreleased) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

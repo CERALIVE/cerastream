@@ -394,7 +394,11 @@ async fn slice1_an_unwind_after_taking_a_task_failure_requeues_at_once() {
         let record = Arc::clone(&inner.legacy_stream.as_ref().unwrap().record);
         inner.stop_ledger.accept(&record, StopCause::Client);
         let session = inner.session.take().unwrap();
-        engine.install_retirement(&mut inner, session, false);
+        engine.install_retirement(
+            &mut inner,
+            session,
+            crate::engine::retirement::ReleaseAudio::KeepBackend,
+        );
         engine.end_current(&mut inner, None);
         assert!(inner.current_record().is_none(), "L moved into its slot");
         record

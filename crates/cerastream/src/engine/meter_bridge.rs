@@ -198,8 +198,22 @@ impl Engine {
         off_worker(|| self.audio_meter.lock().set_streaming_device(device));
     }
 
-    /// [`stopping`] for the teardown of a change or a recovery, waited for on the
-    /// blocking pool: both keep their session in `inner` across the `.await`.
+    /// Queue the meter stop on the retirement's native owner. The slot, not a
+    /// lifecycle holder before custody transfer, waits for the meter.
+    pub(super) fn retirement_meter_stop(&self) -> impl FnOnce() + Send + 'static {
+        let meter = Arc::clone(&self.audio_meter);
+        let bus = Arc::clone(&self.bus);
+        let jobs = Arc::clone(&self.meter_gate.jobs);
+        let runtime = tokio::runtime::Handle::current();
+        #[cfg(test)]
+        seam::entering(&meter);
+        move || {
+            let _turn = runtime.block_on(jobs.lock_owned());
+            stopping(&mut meter.lock(), &bus);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn meter_stream_stopping(&self) {
         let bus = Arc::clone(&self.bus);
         if let Err(error) = self.on_meter(move |meter| stopping(meter, &bus)).await {
@@ -214,17 +228,14 @@ impl Engine {
         off_worker(|| confirmed(&mut self.audio_meter.lock(), &self.bus, started));
     }
 
-    /// [`stopping`] from synchronous lifecycle code: the untargeted Stop's retirement,
-    /// a failed launch's, shutdown's and the runner pass's.
+    #[cfg(test)]
     pub(super) fn audio_meter_stream_stopping(&self) {
-        #[cfg(test)]
         seam::entering(&self.audio_meter);
         off_worker(|| stopping(&mut self.audio_meter.lock(), &self.bus));
     }
 
-    /// [`released`] from the Stop of a session with no stream identity.
+    #[cfg(test)]
     pub(super) fn audio_meter_stream_released(&self) {
-        #[cfg(test)]
         seam::entering(&self.audio_meter);
         off_worker(|| released(&mut self.audio_meter.lock(), &self.bus));
     }
@@ -387,8 +398,7 @@ pub(super) fn confirmed(meter: &mut AudioMeter, bus: &OnceLock<EventBus>, starte
 }
 
 /// Return the idle sidecar to the device around a stream stop: begin the return
-/// before teardown, and reacquire once teardown has run ([`released`], which an
-/// ordinary stop runs whether or not the pipeline reached NULL). Each publishes the
+/// before teardown, and reacquire after verified release ([`released`]). Each publishes the
 /// program's end marker it produces in the same job.
 pub(super) fn stopping(meter: &mut AudioMeter, bus: &OnceLock<EventBus>) {
     let events = meter.stream_stopping(Instant::now());

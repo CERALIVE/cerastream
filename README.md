@@ -124,10 +124,20 @@ or frame rate now opens at the best mode it really has and is retimed into the
 stream, and status tells you so (`active_source`, `retime`). If you would rather
 the stream follow the backup's real mode, set `failover_rate_policy: "adapt"`;
 the engine will rebuild at that mode after five seconds on the backup and
-restore your configured mode when your camera returns. Manual switches never
-trigger this. All of it is host-tested against a 29-scenario failure matrix; no
-board has run any of it. An earlier design kept the composition picture
-black-with-overlay (instead of frozen) during that two-second window through an
+restore your configured mode when your camera returns. Reloading with `"retime"`
+(keep output) cancels a queued quality adaptation, including one still waiting
+for teardown admission. Once teardown is admitted, Keep Output no longer cancels
+that rebuild. If it succeeds, the lower mode can still take effect. An already
+queued backup recovery after a failed restore is not canceled by Keep Output.
+Before a queued restore retires the live graph, the engine drops the request
+if rejoin state or committed discovery already shows that the queued camera
+ID is absent, or if you selected another input. Discovery is checked only when
+it can be read without waiting. With Adapt enabled, a later stable rejoin can
+queue a fresh restore. A different camera at the same node ID is not detected.
+A failure after teardown admission can still leave the stream on black standby.
+Manual switches never trigger adaptation. Capture recovery is host-tested
+against a 29-scenario failure matrix, not on boards. An earlier design kept the
+composition picture black-with-overlay (instead of frozen) during that two-second window through an
 in-graph floor; its board-verification row came back OWED (no board access at
 all) and was reverted per the project's own floor decision rule — see
 [capture-leg resilience §11](docs/notes/capture-leg-resilience.md#11-internal-transitions-and-suspensions).

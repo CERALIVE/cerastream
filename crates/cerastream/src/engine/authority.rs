@@ -261,10 +261,87 @@ impl Engine {
             let (base, step) = (inner.state, inner.holding_step());
             self.project(inner, base, step);
             if *first {
+                if !retained {
+                    self.arm_stop_deadline(&record);
+                }
                 self.publish_authority(inner);
             }
         }
         Some(found)
+    }
+}
+
+impl Engine {
+    pub(super) fn stop_publication_deadline(&self) -> Instant {
+        let limit = super::retirement::NATIVE_RETIREMENT_LIMIT;
+        #[cfg(test)]
+        let limit = self.runner.seams.retirement_limit.lock().unwrap_or(limit);
+        Instant::now() + limit
+    }
+
+    pub(super) fn arm_stop_deadline(&self, record: &Arc<StopRecord>) {
+        let mut armed = record.deadline.lock();
+        if armed.is_some() || record.published().is_some() {
+            return;
+        }
+        let record = Arc::downgrade(record);
+        *armed = self
+            .runner
+            .deadline(self.stop_publication_deadline(), move |engine| {
+                let Some(record) = record.upgrade() else {
+                    return;
+                };
+                let mut inner = engine.inner.lock();
+                if inner
+                    .current_record()
+                    .is_some_and(|current| Arc::ptr_eq(current, &record))
+                {
+                    engine.quarantine_current(&mut inner);
+                } else if inner
+                    .retiring
+                    .as_ref()
+                    .and_then(|slot| slot.retained_record())
+                    .is_some_and(|current| Arc::ptr_eq(current, &record))
+                {
+                    engine.expire_matched_slot(&mut inner);
+                }
+            });
+    }
+
+    pub(super) fn quarantine_current(&self, inner: &mut Inner) {
+        let Some(identity) = inner.current_identity() else {
+            return;
+        };
+        if identity.0.published().is_some() {
+            return;
+        }
+        if let Some(session) = &inner.session {
+            StopMedia::from_session(session).close();
+        }
+        if let Some((token, _)) = &inner.rebuild_cancel {
+            token.cancel();
+        }
+        inner.clear_for_stop();
+        inner.write_state(StreamState::Stopping);
+        let id = identity.0.id.clone();
+        self.end_identity(
+            inner,
+            identity,
+            StopOutcome::Quarantined,
+            false,
+            super::stop_ledger::Holder::KeptCurrent,
+            |inner, settlement| {
+                let attempt = settlement
+                    .as_ref()
+                    .map(|_| id)
+                    .or_else(|| inner.attempt_id());
+                Some(
+                    Event::status(StreamState::Stopping, false, None)
+                        .with_attempt(attempt)
+                        .with_stop_settlement(settlement),
+                )
+            },
+        );
     }
 }
 
@@ -284,6 +361,11 @@ async fn published_by(record: &StopRecord, deadline: Instant) -> TargetedStopOut
 }
 
 impl Inner {
+    pub(super) fn quarantined(&self) -> bool {
+        self.held_record()
+            .is_some_and(|record| record.published() == Some(StopOutcome::Quarantined))
+    }
+
     /// Whether a Stop accepted on the exact identity the engine holds (current,
     /// or retained by its slot) cuts into `path`: the one rule every cut-in,
     /// verdict and admission check reads. Any cause cuts a launch, an Apply or a

@@ -512,7 +512,7 @@ export const REASON_TEARDOWN_TIMEOUT = 'teardown_timeout' as const;
 // A change-config with `receipt: true`, `stream_id` and `attempt_id` keeps its
 // one terminal under that exact key in the engine process until acknowledged.
 
-/** `error.data.reason` beside `cerastream.state.attempt_capacity`: the receipt table is full. */
+/** `error.data.reason` beside `cerastream.state.change_receipt_capacity`: the receipt table is full. */
 export const CHANGE_RECEIPT_CAPACITY = 'change-receipt-capacity' as const;
 /** `cerastream.params.invalid` message prefix: `receipt` without `stream_id` and `attempt_id`. */
 export const CHANGE_RECEIPT_KEY_REQUIRED = 'change-receipt-key-required' as const;

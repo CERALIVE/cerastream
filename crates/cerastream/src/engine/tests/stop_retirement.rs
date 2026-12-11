@@ -203,12 +203,30 @@ fn ordinary_stop_reaps_completed_quarantine_without_supervision_tick() {
     runtime.block_on(async {
         let mut pending = PendingStop::hold(true).await;
         pending.expect_pending(0).await;
+        // Prevent the asynchronous publisher from claiming the result before
+        // the repeat Stop can adopt it. No supervision tick runs.
+        let lifecycle = pending.engine.lifecycle.lock().await;
         pending.release.send(()).unwrap();
-        // The sole blocking worker finishes the queued retirement before this fence.
-        timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| {}))
-            .await
-            .expect("blocking retirement did not finish")
-            .expect("blocking worker fence");
+        // Observe the stored native result without running the reaper.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = pending.engine.runner.changed.notified();
+                if pending
+                    .engine
+                    .inner
+                    .lock()
+                    .retiring
+                    .as_ref()
+                    .unwrap()
+                    .tasks_finished()
+                {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("native retirement did not store its results");
         assert_eq!(pending.probe.stopped.load(Ordering::SeqCst), 1);
         lifecycle_authority::assert_view(
             &authority_view(&pending.server).await,
@@ -220,6 +238,7 @@ fn ordinary_stop_reaps_completed_quarantine_without_supervision_tick() {
             .await
             .is_empty());
 
+        drop(lifecycle);
         assert_quarantined_stop(&mut pending.operator).await;
         let terminal = pending.observer.next().await;
         let params = &terminal["params"];

@@ -75,10 +75,16 @@ impl Cameras {
     /// The same two cameras on platform `kind`.
     fn on(kind: HardwareKind, live_secondary: bool, rejoin: GraphSpec, layout: Value) -> Self {
         gst::init().unwrap();
+        // Each fixture owns ids no sibling test's stand-in shares: an open hold is
+        // looked up by element name, so a shared id would let a sibling steal it.
+        static INSTANCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
         let engine = Arc::new(Engine::new(Config::default(), kind));
         let server = Server::new(engine.clone());
-        let primary = DiscoveredDevice::video("primary", "/dev/video0");
-        let secondary = DiscoveredDevice::video("secondary", "/dev/video1");
+        let primary =
+            DiscoveredDevice::video("primary", &format!("/dev/video{}", 100 + instance * 2));
+        let secondary =
+            DiscoveredDevice::video("secondary", &format!("/dev/video{}", 101 + instance * 2));
         discover(&engine, &[&primary, &secondary]);
         let mut config = layout;
         config["secondary_input_id"] = json!(secondary.id);
@@ -583,6 +589,92 @@ async fn camera_rejoin_without_a_stop_attaches_after_its_probe() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_stop_publishes_quarantine_while_camera_rejoin_is_held() {
+    let cameras = Cameras::new(false, source());
+    let (mut observer, _) = observe(&cameras.server).await;
+    let media = cameras
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .egress
+        .clone();
+    cameras
+        .engine
+        .set_change_deadlines(crate::engine::change_policy::ChangeDeadlines {
+            teardown_ms: 0,
+            ..crate::engine::change_policy::ChangeDeadlines::PRODUCTION
+        });
+    *cameras.engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    let (at_probe, probe) = cameras.hold("rejoin-probe", true);
+    let tick = cameras.tick();
+    reached(at_probe, "the admitted rejoin probe").await;
+    let mut stop = Peer::connect(&cameras.server).await;
+    let reply = stop.call("stop", Value::Null).await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    assert!(!media.sends_closed.load(Ordering::Acquire));
+    let end = timeout(
+        Duration::from_secs(3),
+        until(&mut observer, |f| {
+            f["last_end"]["stream_id"] == cameras.stream
+        }),
+    )
+    .await;
+    let closed_at_end = media.sends_closed.load(Ordering::Acquire);
+    drop(probe);
+    joined(tick);
+    let end = end.expect("ordinary Stop did not publish while camera rejoin held");
+    assert_end(&end, &cameras.stream, "quarantined", "client");
+    assert_view(&end, "stopping", Some(&cameras.stream), false);
+    assert!(closed_at_end, "rejoin quarantine left media admission open");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_removal_does_not_block_stop_acceptance() {
+    let cameras = Cameras::new(true, source());
+    let (mut observer, _) = observe(&cameras.server).await;
+    let mut stop = Peer::connect(&cameras.server).await;
+    let source = cameras.source_of(&cameras.secondary.id);
+    let (entered, at_remove) = oneshot::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let gate = parking_lot::Mutex::new(Some((entered, held)));
+    cameras.pipeline.connect_element_removed(move |_, element| {
+        if element == &source {
+            let blocked = gate.lock().take();
+            if let Some((entered, held)) = blocked {
+                let _notified = entered.send(());
+                let _released = held.recv();
+            }
+        }
+    });
+    cameras.vanish();
+    let tick = cameras.tick();
+    reached(at_remove, "GStreamer removes the lost camera").await;
+    if cameras.engine.inner.try_lock().is_none() {
+        drop(release);
+        joined(tick);
+        panic!("camera removal held the engine lock across native work");
+    }
+    stop.send(
+        "stop",
+        json!({"attempt_id":cameras.stream,"cause":"operator"}),
+    )
+    .await;
+    let accepted = timeout(
+        Duration::from_secs(2),
+        until(&mut observer, |f| f["stop_cause"] == "operator"),
+    )
+    .await;
+    drop(release);
+    joined(tick);
+    accepted.expect("camera removal held the engine lock across native work");
+    let reply = stop.next().await;
+    assert_eq!(reply["result"]["outcome"], "released", "{reply}");
+}
+
 /// Todo 63: once an operator Stop matched, the supervision tick plans no
 /// loss on the still-installed graph; the vanished camera stays in it for
 /// the retirement to close.
@@ -907,6 +999,21 @@ async fn a_live_swap_on_a_playing_stream_never_waits_on_the_old_cameras_task() {
         "the old camera pushed into its unlinked pad: {not_linked:?}"
     );
     ends_released_by_operator_stop(&cameras, &mut observer, &eos_in).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn camera_swap_does_not_hold_the_engine_mutex_during_the_layout_write() {
+    let cameras = Cameras::new(true, source());
+    let old = cameras.source_of(&cameras.secondary.id);
+    let old_src = old.static_pad("src").unwrap();
+    let eos_in = play_live(&cameras, &old_src).await;
+    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &old).await;
+    let lock_available = cameras.engine.inner.try_lock().is_some();
+    resume.send(()).unwrap();
+    let applied = apply.next_with_timeout(BOUND).await;
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    ends_released_by_operator_stop(&cameras, &mut observer, &eos_in).await;
+    assert!(lock_available, "the native swap held the engine mutex");
 }
 
 /// Todo 47, the production-shaped tail: every capture leg ends in a `queue`,
@@ -1834,8 +1941,8 @@ async fn a_camera_the_budget_did_not_reach_recovers_on_the_next_pass() {
     gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
     let (slow, next) = (
-        hold_camera(&engine, "/dev/video5"),
-        hold_camera(&engine, "/dev/video6"),
+        hold_camera(&engine, "/dev/video7"),
+        hold_camera(&engine, "/dev/video8"),
     );
     next.imp().refusals.store(0, Ordering::Release);
     for pass in ["first", "second"] {
@@ -1861,8 +1968,8 @@ async fn a_stop_handback_closes_nothing_while_a_recovery_pass_closes() {
     gst::init().unwrap();
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
     let (slow, next) = (
-        hold_camera(&engine, "/dev/video5"),
-        hold_camera(&engine, "/dev/video6"),
+        hold_camera(&engine, "/dev/video10"),
+        hold_camera(&engine, "/dev/video11"),
     );
     for camera in [&slow, &next] {
         camera.imp().refusals.store(0, Ordering::Release);
@@ -1887,3 +1994,6 @@ async fn a_stop_handback_closes_nothing_while_a_recovery_pass_closes() {
         "a Stop's handback closed a camera while a recovery pass was closing"
     );
 }
+
+#[path = "stop_camera_rejoin.rs"]
+mod rejoin;

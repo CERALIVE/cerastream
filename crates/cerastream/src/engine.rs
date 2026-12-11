@@ -198,7 +198,6 @@ pub(crate) use cerastream_ipc::messages::clamp_audio_delay_ms_signed;
 pub(crate) use self::state::{
     decide_passthrough, static_passthrough_eligibility, GopProbe, PassthroughDecision, SessionMode,
 };
-pub(crate) use self::teardown::teardown_off_worker;
 pub(crate) use self::types::{mark_chunk_discontinuous, reconnect_reject_reason};
 // These re-exports have no production caller; the moved test modules reach them
 // through `super::*`, so gate them to the test build to avoid unused-import errors.

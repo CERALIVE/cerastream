@@ -20,11 +20,11 @@ landed on, and each now has a BOUNDED drain in front of it
 The requirement is a BOUNDARY, not byte-for-byte delivery: an AU-aligned
 truncation decodes clean. Six things are worth knowing before touching any of it.
 
-- **Every wait is bounded because this is the SAME unwind a live config change
-  runs.** `teardown_bounded` publishes a 5 000 ms budget CeraUI sizes its own
-  timeout from, and the pre-existing egress join already spends 2 500 ms of it.
-  `the_worst_case_stop_tail_still_fits_the_published_config_change_teardown_deadline`
-  fails the build if the three ceilings plus that join stop fitting.
+- **The configured tail waits share the teardown budget with the egress join.**
+  `the_configured_tail_waits_and_egress_join_fit_the_teardown_budget` verifies
+  the three drain ceilings plus the join fit the 5 000 ms teardown budget.
+  This is not an end-to-end deadline; see the
+  [Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
 - **`SRTO_LINGER` is deliberately NOT set, and setting it is the obvious wrong
   fix.** `l_linger` is an integer **seconds** field
   (`srtcore/core.cpp::closeInternal` → `seconds_from(...)`), so its smallest

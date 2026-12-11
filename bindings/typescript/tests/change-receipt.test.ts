@@ -80,9 +80,9 @@ test('the client reads and acknowledges a receipt by its exact key', async () =>
 	];
 	const received: { method: string; params: unknown }[] = [];
 	const capacity = {
-		code: -32009,
+		code: -32011,
 		message: 'no change receipt reservations available',
-		data: { code: 'cerastream.state.attempt_capacity', reason: CHANGE_RECEIPT_CAPACITY },
+		data: { code: 'cerastream.state.change_receipt_capacity', reason: CHANGE_RECEIPT_CAPACITY },
 	};
 	const server = Bun.listen<{ buffer: string }>({
 		unix: path,
@@ -101,7 +101,7 @@ test('the client reads and acknowledges a receipt by its exact key', async () =>
 						payload = {
 							result: {
 								protocol: 'cerastream-ipc/1',
-								schema_version: '0.30.0',
+								schema_version: '0.31.0',
 								engine_version: 'test',
 								instance_id: key.instance_id,
 							},
@@ -147,7 +147,7 @@ test('the client reads and acknowledges a receipt by its exact key', async () =>
 			const refused = await client.changeConfig(keyed).catch((error: unknown) => error);
 			expect(refused).toBeInstanceOf(CerastreamRpcError);
 			if (!(refused instanceof CerastreamRpcError)) throw refused;
-			expect(refused.dataCode).toBe('cerastream.state.attempt_capacity');
+			expect(refused.dataCode).toBe('cerastream.state.change_receipt_capacity');
 			expect(refused.data).toEqual(capacity.data);
 			expect(received).toEqual([
 				{ method: 'get-change-receipt', params: key },

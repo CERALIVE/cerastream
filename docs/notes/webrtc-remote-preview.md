@@ -177,19 +177,19 @@ Four scope facts matter to this tier specifically:
   which would restart a live stream to change a preview setting) and takes effect on
   the **next stream session**. Writing it changes nothing about a WebRTC session that
   is already attached.
-* **Fallback is typed, never silent.** Four outcomes are kept distinct so an operator
-  looking at "software" can tell a board that cannot do this from a board whose plugin
-  package is wrong:
+* **A refused hardware encoder is never replaced by software.** Four outcomes are
+  kept distinct:
 
   | # | Situation | Result | Reported |
   |---|-----------|--------|----------|
-  | a | platform publishes no preview capability | software | **nothing** — not a fallback |
-  | b | capability published, factory not installed | software | `{"code":"factory-missing"}` |
-  | c | factory installed, refuses a declared property | software | `{"code":"property-failure","property":"<name>"}` |
+  | a | platform publishes no preview capability | software | **nothing** — nothing was refused |
+  | b | capability published, factory not installed | no preview | `pipeline-failed`; journal names `FactoryMissing` |
+  | c | factory installed, refuses a declared property | no preview | `pipeline-failed`; journal names the property |
   | d | built fine, then failed a state transition | the preview error path above | unchanged |
 
-  Live RK3588 never splices a software branch. It uses RGA/MPP even for a saved
-  Software preference, or leaves preview unavailable if the hardware check fails.
+  Live RK3588 also never splices a software branch for a saved Software
+  preference: it uses RGA/MPP, or leaves preview unavailable if the hardware check
+  fails.
 
   (d) is the `preview-error` path documented in "A failed leg activation is never
   latched" — it is not special-cased for hardware, because once the graph is built the

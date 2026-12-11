@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use cerastream_core::sources::{DiscoveredDevice, InputKind};
 use cerastream_hal::platform::Quirk;
 use cerastream_ipc::{error::CaptureCause, events::Event};
 
-use super::{CaptureRebindCtx, Session};
+use super::{CameraEdits, CaptureRebindCtx, Engine, Session};
 use crate::engine::capture::hdmirx::node::SourceChanges;
 use crate::engine::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger,
@@ -14,7 +14,7 @@ use crate::engine::capture_resilience::{capture_degraded_notice, OwnedCaptureLeg
 impl CaptureRebindCtx {
     pub(crate) fn watch_sources<'a>(
         routes: impl Iterator<Item = (&'a DiscoveredDevice, &'a OwnedCaptureLegBuild)>,
-    ) -> BTreeMap<String, SourceChanges> {
+    ) -> BTreeMap<String, Arc<SourceChanges>> {
         routes
             .filter_map(|(device, recipe)| {
                 let build = recipe.leg_build();
@@ -27,7 +27,7 @@ impl CaptureRebindCtx {
                     return None;
                 };
                 match SourceChanges::subscribe(&path) {
-                    Ok(watch) => Some((device.id.clone(), watch)),
+                    Ok(watch) => Some((device.id.clone(), Arc::new(watch))),
                     Err(error) => {
                         cerastream_core::jlog!(
                             Error,
@@ -42,44 +42,64 @@ impl CaptureRebindCtx {
     }
 }
 
+pub(super) struct SourceEvents {
+    session_id: String,
+    changed: Vec<String>,
+    retired: Vec<String>,
+}
+
+impl Engine {
+    pub(super) fn poll_source_changes(&self) -> Option<SourceEvents> {
+        let (session_id, watches) = {
+            let inner = self.inner.lock();
+            let session = inner.session.as_ref()?;
+            (
+                session.session_id.clone(),
+                session.rebind.as_ref()?.source_changes.clone(),
+            )
+        };
+        let mut events = SourceEvents {
+            session_id,
+            changed: Vec::new(),
+            retired: Vec::new(),
+        };
+        for (id, watch) in watches {
+            match watch.take_changed() {
+                Ok(true) => events.changed.push(id),
+                Ok(false) => {}
+                Err(error) => {
+                    cerastream_core::jlog!(
+                        Error,
+                        "HDMI source-change watch retired: device={id} error={error}"
+                    );
+                    events.retired.push(id);
+                }
+            }
+        }
+        Some(events)
+    }
+}
+
+impl SourceEvents {
+    pub(super) fn apply_to(self, session: &mut Session, edits: &mut CameraEdits) -> Vec<Event> {
+        if self.session_id != session.session_id {
+            return Vec::new();
+        }
+        if let Some(ctx) = session.rebind.as_mut() {
+            for id in self.retired {
+                ctx.source_changes.remove(&id);
+            }
+        }
+        session.apply_source_changes(&self.changed, edits)
+    }
+}
+
 impl Session {
-    pub(super) fn reconcile_source_changes(&mut self) -> Vec<Event> {
-        let mut changed = Vec::new();
-        if let Some(ctx) = self.rebind.as_mut() {
-            ctx.source_changes
-                .retain(|id, watch| match watch.take_changed() {
-                    Ok(pending) => {
-                        if pending {
-                            changed.push(id.clone());
-                        }
-                        true
-                    }
-                    Err(error) => {
-                        cerastream_core::jlog!(
-                            Error,
-                            "HDMI source-change watch retired: device={id} error={error}"
-                        );
-                        false
-                    }
-                });
-        }
-        self.apply_source_changes(&changed)
-    }
-
-    pub(super) fn source_change_before_bus_error(&mut self, id: &str) -> Option<Event> {
-        let changed = self
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.source_changes.get(id))
-            .is_some_and(|watch| watch.take_changed().unwrap_or(false));
-        if changed {
-            self.apply_source_changes(&[id.to_string()]).pop()
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn apply_source_changes(&mut self, changed: &[String]) -> Vec<Event> {
+    pub(super) fn apply_source_changes(
+        &mut self,
+        changed: &[String],
+        edits: &mut CameraEdits,
+    ) -> Vec<Event> {
         let mut notices = Vec::new();
         // Todo 7: route through the SAME `plan_capture_loss` bus-error and
         // hotplug vanish use, so a signal change on the last real camera enters
@@ -108,7 +128,7 @@ impl Session {
             }
             match disposition {
                 LossDisposition::EnterStandby => {
-                    notices.push(self.enter_standby(id, Some(CaptureCause::SourceChanged)));
+                    notices.push(self.plan_standby(id, Some(CaptureCause::SourceChanged), edits));
                 }
                 LossDisposition::CompositionPrimaryLost => {
                     if let Some(ctx) = self.rebind.as_mut() {
@@ -116,13 +136,13 @@ impl Session {
                             .insert(id.clone(), CaptureCause::SourceChanged);
                     }
                     if let Some(event) =
-                        self.fault_composition("HDMI source changed; renegotiating capture")
+                        self.fault_composition("HDMI source changed; renegotiating capture", edits)
                     {
                         notices.push(event);
                     }
                 }
                 _ => {
-                    self.degrade_capture_leg(id);
+                    self.plan_degrade(id, edits);
                     if let Some(ctx) = self.rebind.as_mut() {
                         ctx.capture_causes
                             .insert(id.clone(), CaptureCause::SourceChanged);

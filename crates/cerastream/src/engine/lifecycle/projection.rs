@@ -43,6 +43,9 @@ impl Inner {
     /// or on a path the Stop cuts; never over a live graph the Stop has not
     /// reached, which the runner's exit projects. Otherwise the step's `base`.
     pub(in crate::engine) fn projection(&self, base: StreamState, step: Step) -> StreamState {
+        if self.quarantined() {
+            return StreamState::Stopping;
+        }
         let stopping = self.held_record().is_some_and(|record| {
             record.owns_projection()
                 && (self.current_record().is_none()

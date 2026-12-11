@@ -42,6 +42,10 @@ use crate::notify::{self, Notifier, State};
 use crate::stream_history;
 use crate::watchdog;
 
+// Leave time for retirement, history and runtime shutdown, but do not wait
+// indefinitely for the main loop, an accepted job, or native destruction.
+const PROCESS_EXIT_LIMIT: Duration = Duration::from_secs(20);
+
 fn env_u64(key: &str, default: u64) -> u64 {
     env::var(key)
         .ok()
@@ -63,6 +67,12 @@ fn control_server(engine: Arc<Engine>, handshake: HandshakeConfig) -> IpcServer 
 /// Run the engine + control plane until `SIGTERM`. Generic over [`Notifier`] so the
 /// e2e test can drive the real binary against a fake `$NOTIFY_SOCKET`.
 pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
+    let term = Arc::new(AtomicBool::new(false));
+    let stall = watchdog::StallHook::new(env::var("CERASTREAM_DEBUG_STALL").as_deref() == Ok("1"));
+    if let Err(error) = install_signals(&term, &stall) {
+        cerastream_core::jlog!(Error, "could not install service signal handlers: {error}");
+        return ExitCode::FAILURE;
+    }
     let history_path = stream_history::path();
     let previous_stream = history_path.clone().and_then(stream_history::start_read);
     let cfg = match Config::load(config_path) {
@@ -216,9 +226,6 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         }
     };
 
-    let term = Arc::new(AtomicBool::new(false));
-    let stall = watchdog::StallHook::new(env::var("CERASTREAM_DEBUG_STALL").as_deref() == Ok("1"));
-    install_signals(&term, &stall);
     let stall_after_ms: Option<u64> = env::var("CERASTREAM_DEBUG_STALL_AFTER_MS")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -320,8 +327,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
 
     // Close admission to new IPC peers, then seal and drain engine jobs
     // (including jobs from existing peers) before retiring the graph.
-    // The preview server closes only after pipeline NULL and transport close.
-    // systemd's TimeoutStopSec, not the runtime drain, bounds native shutdown.
+    // The preview server closes after release or quarantine. If shutdown stalls,
+    // the independent signal thread requests process exit without joining it.
     serve.abort();
     // Drop aborts queued maintenance; an already-running native call cannot be
     // cancelled and remains covered by the existing runtime shutdown timeout.
@@ -337,7 +344,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let _ = std::fs::remove_file(&path);
 
     let _ = notifier.notify(State::Stopping);
-    cerastream_core::jlog!(Info, "STOPPING=1 (SIGTERM received, shut down cleanly)");
+    cerastream_core::jlog!(Info, "STOPPING=1 (service shutdown finished)");
     ExitCode::SUCCESS
 }
 
@@ -371,12 +378,29 @@ pub(crate) fn pet_watchdog(
     }
 }
 
-fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) {
+fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) -> std::io::Result<()> {
     use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
-    let _ = signal_hook::flag::register(SIGTERM, Arc::clone(term));
-    let _ = signal_hook::flag::register(SIGINT, Arc::clone(term));
-    let _ = signal_hook::flag::register(SIGUSR1, stall.flag());
+    signal_hook::flag::register(SIGUSR1, stall.flag())?;
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
+    let term = Arc::clone(term);
+    let limit = PROCESS_EXIT_LIMIT;
+    #[cfg(test)]
+    let limit = TEST_EXIT_LIMIT.get().copied().unwrap_or(limit);
+    let _watch = thread::Builder::new()
+        .name("shutdown-deadline".into())
+        .spawn(move || {
+            if signals.forever().next().is_some() {
+                term.store(true, Ordering::Relaxed);
+                thread::sleep(limit);
+                // No destructors, C exit hooks or journal locks on this path.
+                signal_hook::low_level::exit(1);
+            }
+        })?;
+    Ok(())
 }
+
+#[cfg(test)]
+static TEST_EXIT_LIMIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 mod tests {
@@ -388,6 +412,47 @@ mod tests {
 
     use super::{control_server, preview_listen_addr};
     use crate::engine::Engine;
+
+    #[test]
+    fn sigterm_bounds_process_exit_even_if_the_main_thread_cannot_unwind() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        const CHILD: &str = "CERASTREAM_TEST_HOLD_SHUTDOWN";
+        if std::env::var_os(CHILD).is_some() {
+            super::TEST_EXIT_LIMIT
+                .set(Duration::from_millis(200))
+                .unwrap();
+            let term = Arc::new(AtomicBool::new(false));
+            super::install_signals(&term, &crate::watchdog::StallHook::new(false)).unwrap();
+            signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+            let (_release, blocked) = std::sync::mpsc::channel::<()>();
+            blocked.recv().unwrap();
+            panic!("the held teardown unexpectedly returned");
+        }
+        let status = Command::new("timeout")
+            .args(["--signal=KILL", "5s"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::sigterm_bounds_process_exit_even_if_the_main_thread_cannot_unwind"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "SIGTERM did not bound exit: {status}"
+        );
+    }
 
     #[test]
     fn preview_listener_is_loopback_only() {

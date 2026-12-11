@@ -748,9 +748,6 @@ impl Engine {
             self.project(&mut inner, StreamState::Idle, step);
             return Ok(deadline);
         }
-        if self.inner.lock().session.is_some() {
-            self.meter_stream_stopping().await;
-        }
         self.retire_session();
         self.teardown_until(deadline).await?;
         Ok(deadline)

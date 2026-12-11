@@ -38,9 +38,10 @@ for more than twice the published change bound (130 s). Progress is taking the l
 entering transport connect, resolving the SRT host, returning from a failed SRT dial, or
 returning from an inline audio-backend restore pass. Waiting for the lock does not count.
 A hung resolver or restore pass never renews the stamp.
-A camera call that never returns inside one then ends in a systemd restart
-instead of leaving every Stop queued behind the lock. A thread in uninterruptible
-sleep can still keep the process from exiting.
+This gives systemd a chance to restart the engine if a holder stalls. It does
+not guarantee a Stop result or successful recovery. A thread in uninterruptible
+sleep can still keep the process from exiting. See the
+[Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
 
 The egress worker publishes the scheduled retry deadline (plus a 3 s handoff margin)
 or, before starting potentially blocking transport work, a 30 s supervision deadline.
@@ -56,7 +57,7 @@ an outstanding retirement is never eligible based on the old stream.
 The run loop observes watchdog eligibility on every supervision tick. Attempts made
 while unhealthy retain the configured cadence so a stalled stream cannot flood the
 journal, but the first transition back to healthy bypasses that cadence and sends
-`WATCHDOG=1` immediately. This recovery edge is load-bearing: an acknowledged `stop`
+`WATCHDOG=1` immediately. This recovery edge is load-bearing: a verified release
 makes the engine healthy by removing the session, but does not otherwise wake a
 cadence anchored to the last withheld attempt. Waiting for that cadence can let
 systemd's unchanged deadline expire while the process is already idle.

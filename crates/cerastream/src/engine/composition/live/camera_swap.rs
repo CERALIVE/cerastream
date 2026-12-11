@@ -1,18 +1,13 @@
-//! A live change with a secondary camera swap (r18 B4.4). It stays under
-//! `inner`, as at base: the verdict opens the hold, the swap says what it left
-//! behind, and a layout it began to write is written back and decided in that
-//! hold.
+//! Native swap and compensation run outside `inner` with the old graph retained.
+
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::ConfigChangePhase;
 
 use super::super::compensation::{write_back, ChangeFailure, Restoration};
 use super::{CompositionProperty, Install};
-use crate::engine::stop_ledger::verdict::Terminal;
-use crate::engine::{Engine, Session};
-
-/// The swap's layout step, run by its commit once the new leg plays.
-pub(super) type LayoutWrite<'a> = &'a mut dyn FnMut(&mut Session) -> Result<(), EngineError>;
+use crate::engine::capture_rebind::{CameraEdits, PreparedSecondary};
+use crate::engine::stop_ledger::verdict::{Terminal, REASON_INTERNAL_ERROR};
+use crate::engine::Engine;
 
 impl Engine {
     pub(super) fn swap_secondary(
@@ -21,72 +16,80 @@ impl Engine {
         forward: &[CompositionProperty],
         undo: &[CompositionProperty],
         install: Install,
-        commit: impl FnOnce(&mut Session, LayoutWrite<'_>) -> Result<Vec<Event>, ChangeFailure>,
+        secondary: PreparedSecondary,
     ) -> Result<Terminal, ChangeFailure> {
-        let mut guard = self.inner.lock();
-        let inner = &mut *guard;
-        if !inner.stop_ledger.change.is_open(attempt) {
-            return Err(EngineError::StartCancelled.into());
-        }
-        let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-        let mut wrote = false;
-        let mut write = |session: &mut Session| {
+        let (swap, writer) = {
+            let inner = self.inner.lock();
+            if !inner.stop_ledger.change.is_open(attempt) || inner.quarantined() {
+                return Err(EngineError::StartCancelled.into());
+            }
+            let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
             let composition = session
                 .composition
-                .as_mut()
+                .as_ref()
                 .ok_or(EngineError::NotStreaming)?;
-            composition.check_properties_writable()?;
-            wrote = true;
-            let writer = composition.writer();
+            (secondary.plan(session)?, composition.writer())
+        };
+        let staged = swap.stage(&self.kept_capture)?;
+        let applied = Terminal {
+            phase: ConfigChangePhase::Applied,
+            reason: None,
+        };
+        let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             forward
                 .iter()
                 .try_for_each(|property| writer.write(*property))
-        };
-        let failure = match commit(session, &mut write) {
-            Ok(notices) => {
-                let applied = Terminal {
-                    phase: ConfigChangePhase::Applied,
-                    reason: None,
-                };
-                if let Err(decided) = inner
-                    .stop_ledger
-                    .change
-                    .reserve_install(attempt, applied.clone())
-                {
-                    return Ok(decided);
-                }
-                install.apply(inner);
-                drop(guard);
-                for notice in notices {
-                    self.publish(notice);
-                }
-                return Ok(applied);
-            }
-            Err(failure) => failure,
-        };
-        // The old camera's link is as the commit left it; a layout it began to
-        // write goes back now, and only a proven write-back counts as restored.
-        let restoration = match failure.restoration {
-            Restoration::NeverChanged | Restoration::Restored if wrote => Restoration::of_layout(
-                session
-                    .composition
+        }));
+        let failure = match write {
+            Ok(Ok(())) => {
+                let mut inner = self.inner.lock();
+                let live = inner
+                    .session
                     .as_ref()
-                    .ok_or(EngineError::NotStreaming)
-                    .and_then(|composition| write_back(&composition.writer(), undo)),
-            ),
-            kept @ (Restoration::NeverChanged
-            | Restoration::Restored
-            | Restoration::NotRestored(_)) => kept,
+                    .is_some_and(|session| staged.matches(session));
+                if live && !inner.quarantined() {
+                    match inner
+                        .stop_ledger
+                        .change
+                        .reserve_install(attempt, applied.clone())
+                    {
+                        Ok(()) => {
+                            let mut edits = CameraEdits::default();
+                            let notices = staged.install(
+                                inner.session.as_mut().expect("validated graph"),
+                                &mut edits,
+                            );
+                            install.apply(&mut inner);
+                            drop(inner);
+                            edits.run(Some(&self.kept_capture));
+                            for notice in notices {
+                                self.publish(notice);
+                            }
+                            return Ok(applied);
+                        }
+                        Err(decided) => {
+                            drop(inner);
+                            staged.rollback(&self.kept_capture);
+                            return Ok(decided);
+                        }
+                    }
+                }
+                EngineError::StartCancelled.to_string()
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => REASON_INTERNAL_ERROR.into(),
         };
-        let failure = ChangeFailure {
-            reason: failure.reason,
+        let restoration = Restoration::of_layout(write_back(&writer, undo));
+        let capture = staged.rollback(&self.kept_capture);
+        let restoration = if matches!(capture, Restoration::NotRestored(_)) {
+            capture
+        } else {
+            restoration
+        };
+        ChangeFailure {
+            reason: failure,
             restoration,
-        };
-        if !wrote {
-            return Err(failure);
         }
-        // Decided before the hold ends: a Stop accepted after the write-back
-        // finds this change settled (as before the split).
-        failure.revert(inner, attempt)
+        .revert(&mut self.inner.lock(), attempt)
     }
 }

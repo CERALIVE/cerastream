@@ -43,7 +43,10 @@ fn the_descriptor_scaler_reaches_the_spliced_preview_element() {
     let encoder = graph.push(ElementSpec::new("x264enc").with_role(Role::Encoder));
     graph.link(source, encoder);
 
-    splice_preview(&mut graph, &resolution.leg_spec(HardwareKind::Generic)).expect("splice");
+    let leg = resolution
+        .leg_spec(HardwareKind::Generic)
+        .expect("an encoder");
+    splice_preview(&mut graph, &leg).expect("splice");
 
     let scaler = graph
         .elements
@@ -76,6 +79,13 @@ fn software_and_rk3588_preview_scalers_reach_the_spliced_elements() {
         element: "no-such-preview-encoder",
         ..rk3588
     };
+    // A missing hardware factory yields no preview leg, never a software one.
+    assert!(
+        resolve_preview_encode(Some(missing), PreviewEncodeMode::Hardware, 15)
+            .leg_spec(HardwareKind::Rk3588)
+            .is_none(),
+        "missing factory"
+    );
     for (case, descriptor, requested, hardware, expected) in [
         (
             "no capability",
@@ -88,13 +98,6 @@ fn software_and_rk3588_preview_scalers_reach_the_spliced_elements() {
             "software request",
             Some(rk3588),
             PreviewEncodeMode::Software,
-            false,
-            "videoscale",
-        ),
-        (
-            "missing factory",
-            Some(missing),
-            PreviewEncodeMode::Hardware,
             false,
             "videoscale",
         ),
@@ -113,7 +116,10 @@ fn software_and_rk3588_preview_scalers_reach_the_spliced_elements() {
         let encoder = graph.push(ElementSpec::new("x264enc").with_role(Role::Encoder));
         graph.link(source, encoder);
 
-        splice_preview(&mut graph, &resolution.leg_spec(HardwareKind::Rk3588)).expect("splice");
+        let leg = resolution
+            .leg_spec(HardwareKind::Rk3588)
+            .expect("an encoder");
+        splice_preview(&mut graph, &leg).expect("splice");
 
         let scaler = graph
             .elements
