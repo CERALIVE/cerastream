@@ -128,46 +128,19 @@ All fixed limits pass. The native source-policy, early-packet, initial/rebuilt
 source-construction and black-video/silence loss regressions also pass. No
 physical or subjective listening result follows from these numbers.
 
-Nominal capture PTS cannot describe the relabelled sample rate. Both resamplers
-get dense sample timestamps at their negotiated rates instead. Program PTS
-belongs to the first capture-clock anchor and advances with the actual F32
-stereo frames that reach output. This includes output drained on normal events
-such as rate CAPS and EOS.
-
-The adapter treats reported capture loss separately from drift.
-[`GstAudioBaseSrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/gst-libs/gst/audio/gstaudiobasesrc.c)
-flags a ring-buffer drop as `DISCONT` and advances the capture sample offset.
-The adapter requires both signals at the source pad and inserts only the
-duration of the missing frames at their projected sample position. The phase
-measurement excludes the delivery interval spanning a confirmed gap and
-advances by one ordinary packet at the pre-gap cadence. A pause with intact
-samples does not insert a gap.
-
-The capture offset baseline resets on stream start, a new segment, or flush
-completion. A rebuilt adapter starts with no baseline. CAPS changes keep the
-baseline at the same sample rate; a changed or unknown rate invalidates it.
-The first buffer after a reset establishes the new origin, so a loss cannot
-be inferred across the boundary.
-
-Reported loss does not drain or reset either resampler. The adapter tracks
-the loss separately through both sample-rate conversions and splits output
-at a gap position if needed. See the [timestamp model](alsa-loss-timing.md)
-for ownership of held, drained and new frames, and why earlier fixes failed.
-The generated paired checks accept one nanosecond of timestamp difference at
-equal output-frame positions and one output frame of boundary quantization.
-The output frame count and PCM bytes must match the intact control exactly.
-
-Stock [`alsasrc`](https://github.com/GStreamer/gstreamer/blob/1.28.0/subprojects/gst-plugins-base/ext/alsa/gstalsasrc.c)
-can recover a PCM XRUN inside its read loop without reporting skipped offsets.
-Such an interruption cannot be distinguished from a delivery stall here and
-does not trigger a timestamp jump. Recovering it safely requires the capture
-source to expose the loss.
+Nominal capture PTS cannot describe the relabelled sample rate. Retaining it
+would eventually cross audioresample's timestamp-discontinuity threshold and
+flush the filter. The adapter removes that internal PTS/DTS and reconstructs
+duration, contiguous offsets and program PTS from actual F32 stereo frame
+counts. Rate-CAPS changes drain and reset audioresample's own timestamp origin;
+the adapter's output timeline includes those drained frames instead of jumping
+back to capture-clock timestamps.
 
 A separate failing-first unit regression established a startup bug: a fixed
 packet-availability offset changed the requested rate to 1.00003. Clock
 comparison now subtracts the first delivered packet on both sides. An early
-synthetic packet and a later packet must each produce rate updates, and the
-updates must agree without requiring a negative program timestamp.
+synthetic packet and a later packet therefore produce the same rate, without
+requiring a negative program timestamp.
 
 The four fixed cases run concurrently inside the test. Only the engine package's
 test profile is optimized; debug assertions and overflow checks remain enabled.
@@ -198,26 +171,6 @@ The earlier full-horizon baseline observations are retained above. This switch
 is not a production fallback or operator setting.
 The device-loss regression exercises the real program audio actuator while a
 black video source and the system clock continue running.
-
-The gap fixture skips 200 ms of capture frames and supplies the source
-discontinuity and forward offset jump. The downstream-stall control delays
-delivery by the same amount with all capture frames intact. Both check the
-PCM timeline and the Opus timestamps after an MPEG-TS mux/demux. An active
-resampler case also checks that a drain stays on the old timeline and that an
-additional stall does not inflate the measured gap. A source pause without
-reported loss checks that the output does not guess. These synthetic cases do
-not exercise a physical ALSA XRUN or a receiver.
-
-Separate event-boundary tests drive the production adapter with serialized
-events and observe PCM PTS. They check that stream start, segment, flush,
-replacement, and changed-rate CAPS do not invent a gap at a new origin or
-hide reported loss after the new baseline is established. Same-rate CAPS
-controls check intact delivery and reported loss on the first buffer after
-renegotiation. Generated sequences at 24, 44.1 and 48 kHz compare the total
-output PTS gap with total source frames reported missing. They include adjacent
-losses with sub-filter packet sizes, and a separate flush test shows that a
-confirmed loss survives even when the short resumed packet has not yet yielded
-PCM.
 
 A separate two-minute +550 ppm case supplies driver-clock timestamps before
 normalization. It checks continuity and the 80 ms offset bound without treating
