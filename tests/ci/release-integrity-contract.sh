@@ -350,24 +350,30 @@ EOF
     fail "policy guard must reject an invalid GitHub repository name"
   fi
 
+  cat >"$fixture/bin/pkg-config" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == "--variable=pluginsdir gstreamer-1.0" ]] || exit 1
+printf '/usr/lib/gstreamer-1.0\n'
+EOF
+  chmod +x "$fixture/bin/pkg-config"
   build_script="$fixture/cerastream-build-script"
   if ! rustc --edition=2021 "$root/crates/cerastream/build.rs" -o "$build_script"; then
     fail "build.rs must compile as a standalone Cargo build script"
   else
-    if build_output="$(cd "$fixture" && CERASTREAM_RELEASE_SHA="$main_sha" "$build_script" 2>&1)"; then
+    if build_output="$(cd "$fixture" && PATH="$fixture/bin:$PATH" CERASTREAM_RELEASE_SHA="$main_sha" "$build_script" 2>&1)"; then
       grep -Fq "cargo:rustc-env=CERASTREAM_GIT_SHA=${short_sha}" <<<"$build_output" ||
         fail "build.rs must stamp the validated release SHA"
     else
       fail "build.rs must accept the release SHA that equals git HEAD"
     fi
 
-    if (cd "$fixture" && CERASTREAM_RELEASE_SHA="$base_sha" "$build_script") >/dev/null 2>&1; then
+    if (cd "$fixture" && PATH="$fixture/bin:$PATH" CERASTREAM_RELEASE_SHA="$base_sha" "$build_script") >/dev/null 2>&1; then
       fail "build.rs must reject a release SHA that differs from git HEAD"
     fi
-    if (cd / && CERASTREAM_RELEASE_SHA="$main_sha" "$build_script") >/dev/null 2>&1; then
+    if (cd / && PATH="$fixture/bin:$PATH" CERASTREAM_RELEASE_SHA="$main_sha" "$build_script") >/dev/null 2>&1; then
       fail "build.rs must reject a release build when git HEAD cannot be resolved"
     fi
-    if build_output="$(cd / && env -u CERASTREAM_RELEASE_SHA "$build_script" 2>&1)"; then
+    if build_output="$(cd / && env -u CERASTREAM_RELEASE_SHA PATH="$fixture/bin:$PATH" "$build_script" 2>&1)"; then
       grep -Fq "cargo:rustc-env=CERASTREAM_GIT_SHA=unknown" <<<"$build_output" ||
         fail "build.rs must retain the unknown fallback for non-release builds"
     else
