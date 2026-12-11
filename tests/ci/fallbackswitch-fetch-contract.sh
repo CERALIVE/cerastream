@@ -22,10 +22,10 @@ fi
 if [[ "$FETCH_CASE" == persistent || ! -e "$REPLIED" ]]; then
   touch "$REPLIED"
   if [[ "$FETCH_CASE" == packfile ]]; then
-    echo 'error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500' >&2
+    echo "error: RPC failed; HTTP $HTTP_STATUS curl 22 The requested URL returned error: $HTTP_STATUS" >&2
     echo "fatal: expected 'packfile'" >&2
   else
-    echo "fatal: unable to access 'https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git/': The requested URL returned error: 500" >&2
+    echo "fatal: unable to access 'https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git/': The requested URL returned error: $HTTP_STATUS" >&2
   fi
   exit 128
 fi
@@ -49,7 +49,7 @@ export GST_PLUGINS_RS_COMMIT=07ea11aaa3bdca8c983cc2bfb7573a83da3b0f5b
 export GST_PLUGINS_RS_SRC_DIR="$tmp/source" GST_PLUGINS_RS_TARGET_DIR="$tmp/target"
 
 run_case() (
-  export FETCH_CASE="$1" FIXTURE_COMMIT="$2"
+  export FETCH_CASE="$1" FIXTURE_COMMIT="$2" HTTP_STATUS="${4:-500}"
   export EVENTS="$tmp/$FETCH_CASE.events" REPLIED="$tmp/$FETCH_CASE.replied"
   export GITHUB_ENV="$tmp/$FETCH_CASE.env"
   status=0
@@ -72,4 +72,11 @@ run_case packfile "$GST_PLUGINS_RS_COMMIT" '0: clone sleep:2 clone cargo gst-ins
 run_case persistent "$GST_PLUGINS_RS_COMMIT" '128: clone sleep:2 clone sleep:4 clone'
 run_case missing-tag "$GST_PLUGINS_RS_COMMIT" '128: clone'
 run_case moved-tag 0000000000000000000000000000000000000000 '1: clone sleep:2 clone'
+for status in 502 503 504; do
+  run_case "unavailable-$status" "$GST_PLUGINS_RS_COMMIT" '0: clone sleep:2 clone cargo gst-inspect-1.0' "$status"
+done
+# 501 and client errors are not transient: they fail on the first attempt.
+for status in 501 429 404 403; do
+  run_case "http-$status" "$GST_PLUGINS_RS_COMMIT" '128: clone' "$status"
+done
 echo 'fallbackswitch fetch contract: PASS'
