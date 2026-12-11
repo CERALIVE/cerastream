@@ -363,10 +363,12 @@ are unchanged. See [session retirement](docs/notes/session-retirement.md) for th
 host reproduction and the distinction between wire Idle and released resources.
 
 An operator Stop cuts off new HDMI timings reads and probes for a live camera
-swap. Native camera close gives an in-flight inventory timings read at most
-25 ms to finish, then attempts NULL even if the read is still in the driver.
-New reads during close keep the advertised row without probing, and a read
-does not reserve capture or block another camera's close.
+swap. List uses cached discovery timings when available. On a cache miss,
+native camera close gives an in-flight List timings probe at most 25 ms to
+finish, then attempts NULL even if the probe is still in the driver. New List
+probes during close keep the advertised row without sampling. List probes do
+not reserve capture or block a peer close, and close does not wait for discovery's
+own timing workers.
 
 cerastream runs as `cerastream.service`, a systemd `Type=notify` unit
 ([`packaging/systemd/cerastream.service`](packaging/systemd/cerastream.service),

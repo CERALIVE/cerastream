@@ -1,11 +1,51 @@
 use super::*;
-use cerastream_core::sources::DvProbe;
+use cerastream_core::sources::{DvMode, DvProbe};
 use cerastream_ipc::messages::ListDevicesResult;
 
 fn receiver(id: &str) -> DiscoveredDevice {
     DiscoveredDevice::video("receiver", id).with_caps_entries(vec![CapsEntry::new("video/x-raw")
         .dims(1920, 1080)
         .framerate("0/1")])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inventory_keeps_cached_timings_but_does_not_probe_a_cache_miss_during_close() {
+    gst::init().unwrap();
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Rk3588));
+    let mut receiver = receiver("/dev/video-inventory-sample");
+    discover(&engine, &[&receiver]);
+    let camera = camera_stand_in(&receiver.id, 0);
+    let (native, release) = hold_close(&camera);
+    let closing = {
+        let (engine, camera) = (Arc::clone(&engine), camera.clone());
+        std::thread::spawn(move || {
+            engine
+                .kept_capture
+                .closing_camera_nodes(camera.upcast_ref(), crate::engine::mic_routes::request_null)
+        })
+    };
+    reached(native, "the receiver's native NULL").await;
+
+    let fallback = |_: &str| panic!("List probed a receiver already closing");
+    let cold = engine.list_devices_with_dv_probe(fallback);
+    receiver.dv_timings = Some(DvProbe::Locked(DvMode {
+        width: 1280,
+        height: 720,
+        framerate: "60000/1001".into(),
+    }));
+    discover(&engine, &[&receiver]);
+    let warm = engine.list_devices_with_dv_probe(fallback);
+    release.send(()).unwrap();
+    assert!(closing.join().unwrap());
+
+    assert_eq!(cold.devices[0].input_id, receiver.id);
+    assert_eq!(warm.devices[0].input_id, receiver.id);
+    assert_eq!(cold.devices[0].caps.as_ref().unwrap()[0].width, Some(1920));
+    let cap = &warm.devices[0].caps.as_ref().unwrap()[0];
+    assert_eq!(
+        (cap.width, cap.framerate.as_deref()),
+        (Some(1280), Some("60000/1001"))
+    );
 }
 
 fn park_reader(
