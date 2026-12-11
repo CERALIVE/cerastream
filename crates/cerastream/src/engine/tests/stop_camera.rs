@@ -37,6 +37,9 @@ use crate::engine::{Leg, StreamingLevelTap};
 
 const BOUND: Duration = Duration::from_secs(10);
 
+#[path = "stop_camera/inventory_close.rs"]
+mod inventory_close;
+
 /// What the graph saw: a pad request or an added element, with whether the
 /// Stop was already accepted when it happened.
 type Seen = Arc<parking_lot::Mutex<Vec<(String, bool)>>>;
@@ -1780,43 +1783,6 @@ async fn stop_before_swap_step(probe: bool) {
         "released"
     );
     assert_eq!(frames.opens(), 0, "native open after {tag}");
-}
-
-#[test]
-fn inventory_read_already_running_defers_the_native_camera_close() {
-    use cerastream_core::sources::DvProbe;
-    use std::cell::Cell;
-
-    gst::init().unwrap();
-    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
-    let receiver = DiscoveredDevice::video("receiver", "/dev/video-inventory-read")
-        .with_caps_entries(vec![CapsEntry::new("video/x-raw")
-            .dims(1920, 1080)
-            .framerate("0/1")]);
-    discover(&engine, &[&receiver]);
-    let camera = camera_stand_in(&receiver.id, 0);
-    let close = Cell::new(None);
-    let inventory = engine.list_devices_with_dv_probe(|path| {
-        assert_eq!(Some(path), receiver.path.as_deref());
-        assert!(!engine.camera_held(&receiver), "inventory claimed capture");
-        assert!(
-            engine.kept_capture.can_open(),
-            "inventory blocked capture admission"
-        );
-        let confirmed = engine.kept_capture.close(&camera);
-        close.set(Some((confirmed, camera.current_state())));
-        DvProbe::NoSignal
-    });
-    engine.kept_capture.workers_finished();
-
-    assert_eq!(
-        close.get(),
-        Some((false, gst::State::Ready)),
-        "native close ran before the in-flight DV-timings read returned"
-    );
-    assert_eq!(camera.current_state(), gst::State::Null);
-    assert_eq!(inventory.devices.len(), 1);
-    assert_eq!(inventory.devices[0].input_id, receiver.id);
 }
 
 /// Finding 3, rejoin: a held HDMI receiver reads busy before its spec, which

@@ -89,7 +89,8 @@ impl CaptureRelease {
         root: &gst::Element,
         close: impl FnOnce(&gst::Element) -> T,
     ) -> T {
-        self.inventory.closing(root, close)
+        self.inventory
+            .closing(root, InventoryReads::deadline(), close)
     }
 
     pub(in crate::engine) fn hold_job(self: &Arc<Self>) -> CaptureJob {
@@ -224,10 +225,9 @@ impl CaptureRelease {
             if done.send(step()).is_err() {
                 // The waiter expired while this native transition was in flight.
                 // The owning join remains outstanding through the NULL transition.
-                if working
-                    .as_ref()
-                    .is_some_and(|element| !inventory.closing(element, request_null))
-                {
+                if working.as_ref().is_some_and(|element| {
+                    !inventory.closing(element, InventoryReads::deadline(), request_null)
+                }) {
                     cerastream_core::jlog!(
                         Error,
                         "timed-out native transition did not release capture"
@@ -283,7 +283,7 @@ impl CaptureRelease {
                     for done in predecessors {
                         done.wait();
                     }
-                    if !inventory.closing(&closing, request_null) {
+                    if !inventory.closing(&closing, InventoryReads::deadline(), request_null) {
                         cerastream_core::jlog!(Error, "deferred microphone close not acknowledged");
                     }
                 });
@@ -299,7 +299,7 @@ impl CaptureRelease {
         } else {
             let inventory = Arc::clone(&self.inventory);
             self.run_native(element, until, move |element| {
-                inventory.closing(element, request_null)
+                inventory.closing(element, InventoryReads::deadline().min(until), request_null)
             })
         };
         match settled {
@@ -459,9 +459,10 @@ impl CaptureRelease {
             .map(|held| held.element.clone())
             .collect();
         // Parents were retained after their leaves; close from the outside in.
+        let read_deadline = InventoryReads::deadline();
         for element in elements.iter().rev() {
             if !at_null(element) {
-                self.closing_camera_nodes(element, request_null);
+                self.inventory.closing(element, read_deadline, request_null);
             }
         }
         let mut elements = self.elements.lock();
