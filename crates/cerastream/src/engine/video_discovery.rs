@@ -6,7 +6,9 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cerastream_core::sources::{any_degenerate, DeviceRegistry, DiscoveredDevice, DvProbe};
+use cerastream_core::sources::{
+    any_degenerate, DeviceKind, DeviceRegistry, DiscoveredDevice, DvProbe,
+};
 
 use super::Engine;
 
@@ -34,18 +36,20 @@ impl VideoDiscovery {
     pub(crate) fn start(engine: &Arc<Engine>) -> std::io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let flag = Arc::clone(&stop);
-        let probe_stop = Arc::clone(&stop);
+        let refuse = admission(engine, &stop);
         let registry = engine.device_registry();
-        let owner = Arc::downgrade(engine);
-        let refuse: RefuseProbe = Arc::new(move |row| {
-            *probe_stop.0.lock().unwrap_or_else(PoisonError::into_inner)
-                || owner.upgrade().is_none_or(|owner| owner.camera_held(row))
-        });
         let (ready, initial) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("video-discovery".into())
             .spawn(move || {
-                run(refuse, &registry, &flag, ready);
+                run(
+                    refuse,
+                    &registry,
+                    &flag,
+                    ready,
+                    node::enumerate,
+                    workers::native_probe,
+                );
             })?;
         Ok(Self {
             stop,
@@ -114,11 +118,24 @@ enum State {
     Quarantined,
 }
 
+fn admission(engine: &Arc<Engine>, stop: &Stop) -> RefuseProbe {
+    let stop = Arc::clone(stop);
+    let owner = Arc::downgrade(engine);
+    Arc::new(move |row| {
+        *stop.0.lock().unwrap_or_else(PoisonError::into_inner)
+            || owner
+                .upgrade()
+                .is_none_or(|owner| owner.camera_retained(row, Duration::ZERO))
+    })
+}
+
 fn run(
     refuse: RefuseProbe,
     registry: &Mutex<DeviceRegistry>,
     stop: &Stop,
     ready: mpsc::SyncSender<()>,
+    enumerate: impl Fn() -> std::io::Result<BTreeMap<String, Node>>,
+    probe: impl Fn(Job, &Attachment, &Entry<'_>) -> Answer + Clone + Send + 'static,
 ) {
     let started = Instant::now();
     let debounce = registry
@@ -131,7 +148,7 @@ fn run(
     let mut enumeration_failed = false;
     loop {
         let now = Instant::now();
-        match node::enumerate() {
+        match enumerate() {
             Ok(nodes) => {
                 enumeration_failed = false;
                 for id in discovery.reconcile(nodes) {
@@ -149,10 +166,10 @@ fn run(
             Err(_) => {}
         }
         let (enriched, _) = discovery.collect(registry, now);
-        if discovery.dispatch(registry, now, &refuse, workers::native_probe) || enriched {
+        if discovery.dispatch(registry, now, &refuse, probe.clone()) || enriched {
             settled_at = now + debounce;
         }
-        DeviceRegistry::flush_shared(registry, now);
+        DeviceRegistry::flush_shared(registry, now, DeviceKind::Video);
         if !enumeration_failed && now >= settled_at && discovery.initial_done() {
             if let Some(ready) = ready.take() {
                 if ready.send(()).is_err() {

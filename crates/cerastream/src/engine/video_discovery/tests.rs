@@ -1,5 +1,7 @@
 use super::*;
 use cerastream_core::sources::{CapsEntry, DeviceEvent, NullSink, DEFAULT_DEBOUNCE};
+use gst::prelude::*;
+use gstreamer as gst;
 
 const TEST_BOUND: Duration = Duration::from_secs(5);
 
@@ -191,7 +193,7 @@ fn first_healthy_camera_observation_never_publishes_provisional_modes() {
         Answer::Caps(Some(row))
     });
     probing.recv_timeout(Duration::from_secs(5)).unwrap();
-    DeviceRegistry::flush_shared(&registry, now + DEFAULT_DEBOUNCE);
+    DeviceRegistry::flush_shared(&registry, now + DEFAULT_DEBOUNCE, DeviceKind::Video);
     let listed = registry.lock().unwrap().contains("/dev/video0");
     let published = observed.try_recv();
     release.send(()).unwrap();
@@ -216,10 +218,10 @@ fn first_healthy_camera_observation_never_publishes_provisional_modes() {
     let first = at + DEFAULT_DEBOUNCE;
     let before = first.checked_sub(Duration::from_millis(1)).unwrap();
     assert_eq!(provider.flush(before), 0);
-    DeviceRegistry::flush_shared(&registry, before);
+    DeviceRegistry::flush_shared(&registry, before, DeviceKind::Video);
     assert!(observed.try_recv().is_err());
     assert_eq!(provider.flush(first), 1);
-    DeviceRegistry::flush_shared(&registry, first);
+    DeviceRegistry::flush_shared(&registry, first, DeviceKind::Video);
     assert_eq!(
         observed.recv_timeout(TEST_BOUND).unwrap(),
         provider_observed.recv_timeout(TEST_BOUND).unwrap()
@@ -282,7 +284,7 @@ fn a_stalled_node_does_not_block_another_node_or_retry_after_its_deadline() {
     assert_eq!(opened, ["/dev/video0", "/dev/video1"]);
     receive_worker(&mut discover, "/dev/video1");
     discover.collect(&registry, now);
-    DeviceRegistry::flush_shared(&registry, now);
+    DeviceRegistry::flush_shared(&registry, now, DeviceKind::Video);
     let DeviceEvent::DeviceAdded(ready) = observed.recv_timeout(TEST_BOUND).unwrap() else {
         panic!("healthy camera not announced");
     };
@@ -292,7 +294,7 @@ fn a_stalled_node_does_not_block_another_node_or_retry_after_its_deadline() {
     let after = now + NATIVE_BOUND;
     discover.collect(&registry, after);
     assert!(discover.initial_done());
-    DeviceRegistry::flush_shared(&registry, after);
+    DeviceRegistry::flush_shared(&registry, after, DeviceKind::Video);
     assert!(!registry
         .lock()
         .unwrap()
@@ -306,7 +308,7 @@ fn a_stalled_node_does_not_block_another_node_or_retry_after_its_deadline() {
     discover.reconcile(inventory);
     release.send(()).unwrap();
     discover.dispatch(&registry, after, &admit, probe);
-    DeviceRegistry::flush_shared(&registry, after);
+    DeviceRegistry::flush_shared(&registry, after, DeviceKind::Video);
     assert_eq!(
         registry
             .lock()
@@ -343,7 +345,7 @@ fn a_suppressed_capture_is_listed_without_entering_native_probe() {
     discovery.dispatch(&registry, now, &refuse, |_, _, _| {
         panic!("suppressed node opened")
     });
-    DeviceRegistry::flush_shared(&registry, now);
+    DeviceRegistry::flush_shared(&registry, now, DeviceKind::Video);
     let registry = registry.lock().unwrap();
     let row = registry.get("/dev/video0").unwrap();
     assert_eq!(row.dv_timings, Some(DvProbe::Unsupported));
@@ -384,7 +386,7 @@ fn a_late_result_for_a_removed_node_never_publishes() {
     assert_eq!(receive_worker(&mut discovery, "/dev/video0"), now);
     let (published, timed_out) = discovery.collect(&registry, now);
     assert!(!published && timed_out.is_empty());
-    DeviceRegistry::flush_shared(&registry, now);
+    DeviceRegistry::flush_shared(&registry, now, DeviceKind::Video);
     assert!(!registry.lock().unwrap().contains("/dev/video0"));
     assert!(matches!(
         observed.try_recv(),
@@ -497,4 +499,97 @@ fn a_usb_probe_that_returns_late_is_retried_not_left_quarantined() {
             && matches!(discovery.rows["/dev/video0"].state, State::Withheld),
         "a USB camera whose probe returned stayed quarantined without a block"
     );
+}
+
+struct StopOnDrop(Stop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0 .1.notify_one();
+    }
+}
+
+#[test]
+fn a_retained_camera_parked_in_native_verification_never_stalls_inventory() {
+    gst::init().unwrap();
+    let engine = Arc::new(Engine::new(
+        cerastream_core::config::Config::default(),
+        cerastream_hal::HardwareKind::Generic,
+    ));
+    let (events, published) = mpsc::channel();
+    *engine.device_registry().lock().unwrap() =
+        DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(events));
+    let retained = gst::ElementFactory::make("fakesrc")
+        .name(crate::engine::capture_rebind::bus_error::capture_leg_element_name("/dev/video0", 0))
+        .build()
+        .unwrap();
+    retained.set_state(gst::State::Ready).unwrap();
+    engine.kept_capture.retain_unconfirmed_close(&retained);
+    let stop: Stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let _stop_on_exit = StopOnDrop(Arc::clone(&stop));
+    // Its native state read now waits for as long as this test holds the lock.
+    let parked = retained.object_lock();
+
+    let (probed, probes) = mpsc::channel();
+    let (ready, _initial) = mpsc::sync_channel(1);
+    let (exited, exit) = mpsc::channel();
+    let refuse = admission(&engine, &stop);
+    let registry = engine.device_registry();
+    let flag = Arc::clone(&stop);
+    let coordinator = thread::spawn(move || {
+        run(
+            refuse,
+            &registry,
+            &flag,
+            ready,
+            || Ok(nodes(&["0", "1"])),
+            move |job, _, entry| {
+                let Job::Caps(mut row) = job else {
+                    panic!("a new camera is qualified first")
+                };
+                probed.send(row.id.clone()).unwrap();
+                assert!(entry.begin());
+                row.dv_timings = Some(DvProbe::Unsupported);
+                row.caps_entries.push(
+                    CapsEntry::new("image/jpeg")
+                        .dims(1280, 720)
+                        .framerate("30/1"),
+                );
+                Answer::Caps(Some(row))
+            },
+        );
+        let _ = exited.send(());
+    });
+
+    let qualified = loop {
+        match published
+            .recv_timeout(TEST_BOUND)
+            .expect("no healthy camera was published while a retained one was parked")
+        {
+            DeviceEvent::DeviceAdded(row) if row.id == "/dev/video1" => break row,
+            _ => {}
+        }
+    };
+    assert!(!qualified.caps_entries.is_empty());
+    let listed = engine.list_devices_result();
+    assert!(
+        listed
+            .devices
+            .iter()
+            .any(|device| device.device_path == "/dev/video1"
+                && device.modes.as_ref().is_some_and(|modes| !modes.is_empty())),
+        "list-devices lacked the healthy camera's qualified row: {listed:?}"
+    );
+    *stop.0.lock().unwrap() = true;
+    stop.1.notify_one();
+    exit.recv_timeout(TEST_BOUND)
+        .expect("discovery shutdown waited on the parked camera");
+    assert_eq!(
+        probes.try_iter().collect::<Vec<_>>(),
+        ["/dev/video1"],
+        "discovery probed the retained camera"
+    );
+    drop(parked);
+    coordinator.join().unwrap();
 }

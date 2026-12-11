@@ -190,12 +190,15 @@ impl DeviceRegistry {
         }
     }
 
-    /// Commit and publish outside the lock. Audio seeding can separately
-    /// collect its initial events before it enables bus publication.
-    pub fn flush_shared(registry: &Mutex<Self>, now: Instant) {
+    /// Commit and publish one kind outside the lock. Each kind has a single
+    /// publisher, so its events leave in the order they were committed.
+    pub fn flush_shared(registry: &Mutex<Self>, now: Instant, kind: DeviceKind) {
         let (events, sink) = {
             let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
-            (registry.flush_collect(now), registry.sink_handle())
+            (
+                registry.flush_collect_matching(now, |owned| owned == kind),
+                registry.sink_handle(),
+            )
         };
         for event in events {
             sink.emit(event);
@@ -226,15 +229,31 @@ impl DeviceRegistry {
     /// for emitting the returned events. The monitor calls this under its
     /// registry lock, releases the lock, then emits — a slow or panicking sink
     /// can then neither stall device discovery nor poison the registry mutex.
+    pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
+        self.flush_collect_matching(now, |_| true)
+    }
+
+    /// [`flush_collect`](Self::flush_collect) for the kinds one publisher owns;
+    /// another kind's intents wait for their own publisher.
     #[allow(
         clippy::expect_used,
         reason = "ready keys and was_present are snapshots of these maps in this exclusive mutable borrow"
     )]
-    pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
+    pub fn flush_collect_matching(
+        &mut self,
+        now: Instant,
+        owned: impl Fn(DeviceKind) -> bool,
+    ) -> Vec<DeviceEvent> {
         let ready: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, p)| elapsed_since(now, p.since) >= self.debounce)
+            .filter(|(key, p)| {
+                elapsed_since(now, p.since) >= self.debounce
+                    && p.device
+                        .as_ref()
+                        .or_else(|| self.committed.get(*key))
+                        .is_none_or(|device| owned(device.kind))
+            })
             .map(|(k, _)| k.clone())
             .collect();
 

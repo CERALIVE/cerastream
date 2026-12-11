@@ -4,7 +4,16 @@
 cache-registration probe open host video nodes. The engine's `video_discovery`
 coordinator owns udev video inventory. `GstDeviceMonitor` owns audio providers
 only. Both publish to `DeviceRegistry`; an audio backend reload must not clear
-the camera list.
+the camera list. Each kind has one publisher: the monitor commits and emits
+audio, the coordinator video, so a camera's events leave in commit order.
+
+A camera the release owner retains counts as held until a native NULL check
+verifies it. Each retained element has at most one such check, on its own
+thread; the owner's lock is never held across native work. Discovery admission
+reads the last finished check without waiting, and `list-devices` waits at most
+250 ms for a fresh one, so a retained camera whose native state cannot be read
+does not stall inventory, hide another camera or delay the coordinator's
+shutdown. Start and rejoin admission still read native state directly.
 
 Workers use the stock `v4l2src` caps query on a capture endpoint, and query HDMI
 DV timing when advertised ranges need a current signal to become useful.
