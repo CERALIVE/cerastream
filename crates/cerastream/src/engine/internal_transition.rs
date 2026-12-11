@@ -368,10 +368,19 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // A stop() may have won the lifecycle race while we waited for it.
     {
         let mut inner = engine.inner.lock();
-        if inner.session.is_none()
-            || inner.state != StreamState::Streaming
-            || inner.counter != request.generation
-        {
+        if inner.state != StreamState::Streaming || inner.counter != request.generation {
+            return;
+        }
+        let Some(session) = inner.session.as_ref() else {
+            return;
+        };
+        if request.restore_input_id.as_deref().is_some_and(|id| {
+            // A manual switch clears the suspension even if it selects this camera.
+            inner.intent.suspension.is_none()
+                || super::rate_adapt::capture_loss_observed(&engine, session, id)
+        }) {
+            // Nothing ran. Disarm failure accounting, not rejoin or Restore eligibility.
+            inner.rate_adapt_restore_pending = false;
             return;
         }
         // Admit teardown under the same lock as reload. Once admitted, the

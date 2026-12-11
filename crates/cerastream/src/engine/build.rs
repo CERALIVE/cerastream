@@ -216,46 +216,51 @@ impl Engine {
         let publisher = self.preview_publisher.get();
         let sealed_preview = self.plan.sealed() && publisher.is_some();
         let preview_encode = self.resolve_preview_preference(sealed_preview);
-        let unavailable = if sealed_preview {
-            match &preview_encode.fallback {
-                Some(PreviewEncodeFallback::FactoryMissing) => Some("encoder-factory-missing"),
-                Some(PreviewEncodeFallback::PropertyFailure { .. }) => {
-                    Some("encoder-property-rejected")
-                }
-                None if !preview_encode.is_hardware() => Some("hardware-not-declared"),
-                None if gst::ElementFactory::find(preview_encode.scaler).is_none() => {
-                    Some("scaler-factory-missing")
-                }
-                None => None,
+        // A refused hardware encoder leaves the branch out on every plan; a
+        // sealed plan also refuses software and a missing RGA scaler.
+        let unavailable = match &preview_encode.encode {
+            Err(PreviewEncodeFallback::FactoryMissing) => Some("encoder-factory-missing"),
+            Err(PreviewEncodeFallback::PropertyFailure { .. }) => Some("encoder-property-rejected"),
+            Ok(_) if !sealed_preview => None,
+            Ok(_) if !preview_encode.is_hardware() => Some("hardware-not-declared"),
+            Ok(_) if gst::ElementFactory::find(preview_encode.scaler).is_none() => {
+                Some("scaler-factory-missing")
             }
-        } else {
-            None
+            Ok(_) => None,
         };
-        let spliced = publisher.is_some() && unavailable.is_none();
-        if spliced {
-            splice_preview(tail, &preview_encode.leg_spec(self.platform))
+        let leg = preview_encode
+            .leg_spec(self.platform)
+            .filter(|_| publisher.is_some() && unavailable.is_none());
+        if let Some(leg) = &leg {
+            splice_preview(tail, leg)
                 .map_err(|error| EngineError::Internal(format!("preview leg splice: {error}")))?;
         }
+        let spliced = leg.is_some();
         if self.plan.sealed() {
             cerastream_core::graph::audit_rk3588_graph(tail)
                 .map_err(|error| EngineError::ParamsInvalid(error.to_string()))?;
         }
-        if let Some(publisher) = publisher.filter(|_| sealed_preview) {
+        if let Some(publisher) = publisher {
             let (requested, reason) = match preview_encode.requested {
                 PreviewEncodeMode::Software => ("software", "software-path-not-permitted"),
                 PreviewEncodeMode::Hardware => ("hardware", "hardware-preview-unavailable"),
+            };
+            let scope = if sealed_preview {
+                "rk3588-live-preview"
+            } else {
+                "live-preview"
             };
             if let Some(detail) = unavailable {
                 self.preview_leg.mark_session_preview_unavailable();
                 let _ = publisher.send(PreviewEvent::SourceFailed(
                     PreviewSourceFailure::PipelineFailed,
                 ));
-                let preflight = &preview_encode.fallback;
+                let preflight = preview_encode.encode.as_ref().err();
                 cerastream_core::jlog!(
                     Warning,
-                    "rk3588-live-preview requested={requested} decision=unavailable reason={reason} detail={detail} preflight={preflight:?}"
+                    "{scope} requested={requested} decision=unavailable reason={reason} detail={detail} preflight={preflight:?}"
                 );
-            } else if preview_encode.requested == PreviewEncodeMode::Software {
+            } else if sealed_preview && preview_encode.requested == PreviewEncodeMode::Software {
                 cerastream_core::jlog!(
                     Warning,
                     "rk3588-live-preview requested={requested} decision=hardware reason={reason}"

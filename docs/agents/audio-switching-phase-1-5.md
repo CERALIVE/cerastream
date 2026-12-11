@@ -164,6 +164,11 @@ transaction (`engine/audio_mix/rebind.rs`):
   encoder inputs and the pipeline clock, bounded by the delays and queues. If that cannot
   be shown, or the old capture never goes idle behind a full queue, the request is refused
   with `audio-mix-drain-timeout` and the leg is put back on its previous capture at once.
+  A drain refusal also logs a warning with each queue level on that path, where the old
+  audio ends and the running time (`unknown` without a clock): a full tail queue means the
+  encoder stalled, a full leg queue the mixer, and low levels audio that passed the encoder
+  inputs unmatched, unless `ended=true` says the stream's end had already passed an
+  encoder input, so no more audio could arrive there.
 - **Commit.** Saved binding, `switch` event and reply happen together, under the engine
   lock, after every wait and only while this session still runs the mix. A request that
   was refused, or whose session Stop or a config change retired, saves nothing. A re-bind

@@ -1230,12 +1230,13 @@ the board cannot honour. `mode` is the ACTIVE mode; the REQUESTED mode is
 deliberately NOT an engine fact (it is CeraUI's persisted config), which is why
 the two element names are reported instead: `selected_element` is what the
 platform's HAL descriptor publishes and `realized_element` is what is in the
-graph. If hardware falls back to software on a profile that permits it,
-`fallback_reason` says why, in the same `code`-tagged vocabulary
-`reload-config` uses. `property-failure` always names the property, which is the
-difference between "hardware preview is broken" and "this image's encoder plugin
-does not take `rc-mode`". A board with no capability never "fell back" — it never
-offered the toggle — so it reports no `selected_element` and no `fallback_reason`.
+graph. The current engine never replaces a refused hardware preview encoder
+with software: a refusal leaves the preview branch out, so this field is absent
+and the preview client gets `pipeline-failed`. It therefore never emits
+`fallback_reason`; it stays in the schema, with its `code`-tagged vocabulary, so
+a consumer can still decode an older engine that fell back. There
+`property-failure` names the refused property. A board with no capability never
+offered the toggle, so it reports no `selected_element` and no `fallback_reason`.
 On RK3588, the hardware status can also accompany a saved `"software"` request;
 if the hardware encoder is unavailable, there is no realized preview to report.
 

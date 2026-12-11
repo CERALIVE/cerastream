@@ -89,6 +89,7 @@ pub(crate) struct InternalRequest {
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
     backup_recovery: bool,
+    pub(super) restore_input_id: Option<String>,
 }
 
 impl InternalRequest {
@@ -246,6 +247,7 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: false,
+            restore_input_id: None,
         });
     }
 
@@ -256,6 +258,22 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: true,
+            restore_input_id: None,
+        });
+    }
+
+    pub(super) fn set_pending_rate_restore(
+        &mut self,
+        projection: StartParams,
+        generation: u64,
+        input_id: String,
+    ) {
+        self.pending = Some(InternalRequest {
+            kind: TransitionKind::Restore,
+            projection,
+            generation,
+            backup_recovery: false,
+            restore_input_id: Some(input_id),
         });
     }
 

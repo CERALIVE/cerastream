@@ -103,25 +103,26 @@ preview/config/IPC module names a board or a hardware factory.
 
 ---
 
-## 3. The fallback taxonomy
+## 3. The outcome taxonomy
 
-Four outcomes, deliberately distinguished. Collapsing them would leave an
-operator looking at "software" unable to tell a board that cannot do this from a
-board whose plugin package is wrong.
+Four outcomes, deliberately distinguished. A refused hardware encoder is never
+replaced by software: the preview is unavailable instead, and the journal says
+why.
 
 | # | Situation | Result | Reported |
 |---|-----------|--------|----------|
-| a | platform publishes no preview capability | software | **nothing** — not a fallback |
-| b | capability published, factory not installed | software | `{ "code": "factory-missing" }` |
-| c | factory installed, refuses a declared property | software | `{ "code": "property-failure", "property": "<name>" }` |
+| a | platform publishes no preview capability | software | **nothing** — nothing was refused |
+| b | capability published, factory not installed | no preview | `pipeline-failed` preview error; journal names `FactoryMissing` |
+| c | factory installed, refuses a declared property | no preview | `pipeline-failed` preview error; journal names the property |
 | d | built fine, then failed a state transition | existing preview error path | unchanged |
 
-The software results above describe the shared encoder resolver, not permission
-to splice that result. Live RK3588 handles (b) and (c) by omitting preview and
-leaving `status.preview_encoder_realized` absent, not by attaching software.
+The resolver returns no encoder for (b) and (c), so no caller can splice
+software in its place. Live and idle preview both leave the branch out, report
+`pipeline-failed` to the preview client, and leave
+`status.preview_encoder_realized` absent. The stream itself is unaffected.
 
-(a) is not a fallback: the toggle is never offered on a board that publishes
-nothing, so there was no request to fall back from. (d) is deliberately not
+(a) is not a refusal: the toggle is never offered on a board that publishes
+nothing, so there was no hardware request to refuse. (d) is deliberately not
 handled here — once the graph is built the encoder is not swapped mid-session; a
 state-transition failure surfaces through the preview leg's own error path,
 exactly as a software preview failure always has.

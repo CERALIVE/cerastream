@@ -359,12 +359,15 @@ impl Rebind {
     fn drain(&self, swapped: &Swapped) -> Result<(), EngineError> {
         let (pipeline, out_end) = (&self.pipeline, swapped.out_end);
         let mut queued = 0u64;
+        let mut queues = Vec::new();
         let mut taps = Vec::with_capacity(swapped.tracks.len());
         for &track in &swapped.tracks {
             let mix_queue = element(pipeline, &format!("a_in_queue_{}_{track}", self.index))?;
             let level = element(pipeline, &track_name(PROGRAM_LEVEL_ELEMENT, track))?;
             let tail = graph::peer(&graph::sink_pad(&level)?)?.parent_element();
-            queued = queued.max(max_queued_ns(&mix_queue) + tail.as_ref().map_or(0, max_queued_ns));
+            let cap = |queue: &gst::Element| queue_ns(queue, "max-size-time");
+            queued = queued.max(cap(&mix_queue) + tail.as_ref().map_or(0, cap));
+            queues.extend([Some(mix_queue), tail].into_iter().flatten());
             let delay = element(pipeline, &track_name(AUDIO_DELAY_ELEMENT, track))?;
             taps.push((graph::peer(&source_pad(&delay)?)?, graph::sink_pad(&delay)?));
         }
@@ -379,14 +382,36 @@ impl Rebind {
                 .saturating_add(queued),
         );
         let deadline = Instant::now() + limit;
-        if self.passed(&taps, out_end, deadline)
-            && self.clock_passed(out_end.saturating_add_signed(global()?), deadline)
-        {
+        let reached = self.passed(&taps, out_end, deadline);
+        if reached && self.clock_passed(out_end.saturating_add_signed(global()?), deadline) {
             return Ok(());
         }
         if self.mix.fence.retired() {
             return Err(invalid("audio-mix-inactive"));
         }
+        // Where the audio sat tells a stalled encoder (tail full) from a stalled mixer (leg
+        // queue full) or audio that passed the encoder inputs unmatched (neither). `ended`
+        // tells the last apart from a stream whose end already passed an encoder input.
+        let ended = taps
+            .iter()
+            .any(|(input, _)| input.pad_flags().contains(gst::PadFlags::EOS));
+        let held: Vec<_> = queues
+            .iter()
+            .map(|queue| {
+                let ms = queue_ns(queue, "current-level-time") / 1_000_000;
+                format!("{}={ms}ms", queue.name())
+            })
+            .collect();
+        let (leg, held) = (&self.leg, held.join(" "));
+        let running = pipeline.current_running_time().map_or_else(
+            || "unknown".to_string(),
+            |time| format!("{}ns", time.nseconds()),
+        );
+        cerastream_core::jlog!(
+            Warning,
+            "audio-mix re-bind of {leg} refused after {limit:?}: encoder inputs reached={reached} \
+             ended={ended}, old audio ends at {out_end}ns, running time {running}, queued {held}"
+        );
         Err(drain_timeout(limit))
     }
 
@@ -712,9 +737,9 @@ fn relink(old: &gst::Pad, new: &gst::Pad) -> Result<(), String> {
     Ok(())
 }
 
-fn max_queued_ns(queue: &gst::Element) -> u64 {
-    if queue.find_property("max-size-time").is_some() {
-        queue.property::<u64>("max-size-time")
+fn queue_ns(queue: &gst::Element, property: &str) -> u64 {
+    if queue.find_property(property).is_some() {
+        queue.property::<u64>(property)
     } else {
         0
     }

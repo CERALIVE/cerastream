@@ -129,6 +129,12 @@ restore your configured mode when your camera returns. Reloading with `"retime"`
 for teardown admission. Once teardown is admitted, Keep Output no longer cancels
 that rebuild. If it succeeds, the lower mode can still take effect. An already
 queued backup recovery after a failed restore is not canceled by Keep Output.
+Before a queued restore retires the live graph, the engine drops the request
+if rejoin state or committed discovery already shows that the queued camera
+ID is absent, or if you selected another input. Discovery is checked only when
+it can be read without waiting. With Adapt enabled, a later stable rejoin can
+queue a fresh restore. A different camera at the same node ID is not detected.
+A failure after teardown admission can still leave the stream on black standby.
 Manual switches never trigger adaptation. Capture recovery is host-tested
 against a 29-scenario failure matrix, not on boards. An earlier design kept the
 composition picture black-with-overlay (instead of frozen) during that two-second window through an

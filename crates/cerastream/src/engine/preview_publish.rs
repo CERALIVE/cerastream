@@ -353,11 +353,21 @@ fn plan_idle_preview(
         cerastream_ipc::messages::PreviewEncodeMode::Hardware,
         IdlePreviewSpec::default().key_int_max,
     );
-    if plan.sealed() && !resolution.is_hardware() {
+    let hardware = resolution.is_hardware();
+    let encode = resolution.encode.map_err(|refusal| {
+        cerastream_core::jlog!(
+            Warning,
+            "idle preview unavailable: hardware preview encoder refused ({refusal:?}); \
+             it is never replaced by software"
+        );
+        PreviewSourceFailure::PipelineFailed
+    })?;
+    // After the refusal, so a refused hardware encoder is still journaled.
+    if plan.sealed() && !hardware {
         return Err(PreviewSourceFailure::PipelineFailed);
     }
     let options = IdlePreviewSpec {
-        encode: resolution.encode,
+        encode,
         ..IdlePreviewSpec::default()
     };
     let graph = build_idle_preview_spec(&source, decoder.as_deref(), &options);
@@ -591,6 +601,57 @@ mod tests {
         )
         .expect("H.264 camera plans");
         assert_eq!(capture_constraint(&spec), None);
+    }
+
+    /// RK3588's hardware preview encoder is not installed on this host. The idle
+    /// preview must fail typed rather than encode in software, even with the
+    /// override that lets a software graph past the RK3588 audit.
+    #[test]
+    fn idle_preview_never_encodes_in_software_after_a_hardware_refusal() {
+        const CHILD: &str = "CERASTREAM_TEST_IDLE_PREVIEW_HARDWARE_REFUSAL";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([
+                    "--exact",
+                    "engine::preview_publish::tests::idle_preview_never_encodes_in_software_after_a_hardware_refusal",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("CERASTREAM_ALLOW_SOFTWARE_PIXEL", "1")
+                .output()
+                .expect("run the refusal child");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            // A mistyped name would filter the child down to zero tests and pass.
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(" 1 passed"),
+                "{stderr}"
+            );
+            return;
+        }
+        let _ = gst::init();
+        assert!(gst::ElementFactory::find("mpph264enc").is_none());
+        // A raw Cam Link-style dongle needs no decoder, so only the encoder decides.
+        let raw = DiscoveredDevice::video("Cam Link 4K", "/dev/video3")
+            .with_caps(CapsSummary::from_entries(&[CapsEntry::new("video/x-raw")
+                .dims(1920, 1080)
+                .framerate("30/1")]))
+            .with_hints(cerastream_core::sources::PlatformHints {
+                driver: Some("uvcvideo".into()),
+                vendor_id: Some("0fd9".into()),
+                product_id: Some("0066".into()),
+                ..Default::default()
+            });
+        let planned = plan_idle_preview(
+            &raw,
+            PlatformPlan::new(HardwareKind::Rk3588),
+            &Overrides::default(),
+        );
+        assert!(
+            matches!(planned, Err(PreviewSourceFailure::PipelineFailed)),
+            "{:?}",
+            planned.map(|(spec, _)| cerastream_core::graph::render_launch_string(&spec))
+        );
     }
 
     /// The whole chain the operator's setting travels, minus GStreamer: the wire
