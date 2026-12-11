@@ -374,11 +374,11 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let Some(session) = inner.session.as_ref() else {
             return;
         };
-        if request
-            .restore_camera
-            .as_ref()
-            .is_some_and(|camera| camera.is_stale(&engine, &inner, session))
-        {
+        if request.restore_input_id.as_deref().is_some_and(|id| {
+            // A manual switch clears the suspension even if it selects this camera.
+            inner.intent.suspension.is_none()
+                || super::rate_adapt::capture_loss_observed(&engine, session, id)
+        }) {
             // Nothing ran. Disarm failure accounting, not rejoin or Restore eligibility.
             inner.rate_adapt_restore_pending = false;
             return;

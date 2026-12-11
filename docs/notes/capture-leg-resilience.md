@@ -1097,13 +1097,13 @@ intent is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session retains the missing intended camera's stable identity and rejoin
 route (`preserve_intended_route`) so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
-The producer and teardown admission use only loss already observed in rebind
-state or committed discovery. The check never waits for discovery or opens
-a camera. A missing node is not evidence against a live libuvc leg that
-hides its own node, and an omitted serial does not prove replacement. The
-request names the camera it was queued for, and a manual switch supersedes
-it. Dropping a stale request does not retire the graph, spend a restore
-attempt, or clear the rejoin roster.
+The producer and teardown admission check the queued camera ID for absence
+already observed in rebind state or committed discovery. The check never waits
+for discovery or opens a camera. A missing node is not evidence against a live
+libuvc leg that hides its own node. A different camera at the same node ID is
+not detected and behaves as on main. A manual switch supersedes the request.
+Dropping a stale request does not retire the graph, spend a restore attempt, or
+clear the rejoin roster.
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws a queued quality adaptation, including one already
 taken but still waiting for teardown admission. Once teardown is admitted,
