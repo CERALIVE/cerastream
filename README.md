@@ -194,7 +194,7 @@ Six crates (the approved set — see [`docs/CRATES.md`](docs/CRATES.md)):
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `cerastream-core` | lib | Programmatic GStreamer graph + `fallbackswitch` input switcher + appsink callback + source builders & `GstDeviceMonitor` hotplug discovery |
+| `cerastream-core` | lib | Programmatic GStreamer graph, appsink callback, source builders and shared device registry |
 | `cerastream-hal` | lib | `match`-only encoder selection (no dynamic plugin loading) |
 | `cerastream-transport` | lib | `Transport` trait + libsrt FFI (ADR-0001) |
 | `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
@@ -765,17 +765,12 @@ See [`HDMI-RX negotiation`](docs/notes/hdmirx-negotiation.md).
 `cerastream-core::sources` pairs the ingest source builders with hotplug device
 discovery. `SourceSpec::build(InputKind)` produces a source leg — v4l2 HDMI/camlink/
 MJPEG, UVC-H.264, RTMP/SRT ingest, test pattern, or backend-selected audio — in the same
-`graph::spec` types, spliceable into a `GraphSpec`. `DeviceRegistry`, driven by a
-`GstDeviceMonitor` (`set_show_all_devices(true)`, `Video/Source` + `Audio/Source`
-filters), normalizes each `GstDevice` to a typed `DiscoveredDevice` (id, kind, path,
-serial, probed caps, platform hints), de-duplicates by device path, debounces
-provider churn, and emits add/remove (and `SourceLost`) events through an
-`EventSink` the IPC layer drains. Every hint is read through a candidate list of
-property keys (`sources/props.rs`) because each provider names the same attribute
-differently — GStreamer's v4l2 provider publishes `v4l2.device.driver`, PipeWire
-publishes `api.v4l2.cap.driver` — and the kernel driver name is what distinguishes
-the SoC HDMI-RX port from a USB HDMI-to-USB dongle. No auto-switching lives here (Task 25); selection
-is tracked only so a yanked active device raises `SourceLost`.
+`graph::spec` types, spliceable into a `GraphSpec`. The engine's
+[camera discovery coordinator](docs/agents/video-discovery.md) enumerates
+udev video nodes and qualifies modes using stock V4L2. `GstDeviceMonitor`
+feeds audio rows into the same `DeviceRegistry`. The registry debounces
+churn and emits add, update, remove and `SourceLost` events through the
+IPC layer. The kernel driver name distinguishes SoC HDMI-RX from USB capture.
 
 ALSA input strings are classified once as either physical-card addresses or opaque
 plugin PCMs. Card addresses continue to use registry identity and `/proc/asound`

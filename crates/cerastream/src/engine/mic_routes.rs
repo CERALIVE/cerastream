@@ -33,7 +33,6 @@ mod key;
 mod native;
 mod pipewire;
 mod release;
-#[cfg(test)]
 pub(super) use release::RELEASE_WAIT;
 pub(super) use release::{request_null, CaptureRelease};
 #[cfg(test)]

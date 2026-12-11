@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::alsa_pcm::AlsaPcmSpec;
-use super::device::DiscoveredDevice;
+use super::device::{DeviceKind, DiscoveredDevice};
 use super::event::{DeviceEvent, EventSink};
 use super::mode_ladders::carry_mode_ladders;
 use super::physical_group::carry_physical_identity;
@@ -33,6 +33,7 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(250);
 /// A pending presence intent awaiting debounce.
 struct Pending {
     present: bool,
+    video_refresh: bool,
     device: Option<DiscoveredDevice>,
     since: Instant,
 }
@@ -76,10 +77,21 @@ impl DeviceRegistry {
     /// Record that `device` is present as of `now`. De-duplicated by
     /// `device.id`, so the same node from two providers is one entry.
     pub fn observe_added(&mut self, device: DiscoveredDevice, now: Instant) {
+        self.observe_present(device, now, false);
+    }
+
+    /// Video commits are upserts: changes to a committed row also refresh
+    /// subscribers, without simulating an unplug of the selected source.
+    pub fn observe_video(&mut self, device: DiscoveredDevice, now: Instant) {
+        self.observe_present(device, now, true);
+    }
+
+    fn observe_present(&mut self, device: DiscoveredDevice, now: Instant, video_refresh: bool) {
         self.pending.insert(
             device.id.clone(),
             Pending {
                 present: true,
+                video_refresh,
                 device: Some(device),
                 since: now,
             },
@@ -97,6 +109,7 @@ impl DeviceRegistry {
             id.to_string(),
             Pending {
                 present: false,
+                video_refresh: false,
                 device,
                 since: now,
             },
@@ -139,21 +152,108 @@ impl DeviceRegistry {
         emitted
     }
 
+    /// Retire the audio provider's view without dropping video discovery state.
+    /// The caller emits outside the registry lock.
+    fn clear_audio(&mut self) -> Vec<DeviceEvent> {
+        self.pending.retain(|id, pending| {
+            pending
+                .device
+                .as_ref()
+                .or_else(|| self.committed.get(id))
+                .is_some_and(|device| device.kind != DeviceKind::Audio)
+        });
+        let mut events = Vec::new();
+        self.committed.retain(|id, device| {
+            if device.kind != DeviceKind::Audio {
+                return true;
+            }
+            events.push(DeviceEvent::DeviceRemoved(device.clone()));
+            if self.selected.as_deref() == Some(id.as_str()) {
+                self.selected = None;
+                events.push(DeviceEvent::SourceLost(device.clone()));
+            }
+            false
+        });
+        if !events.is_empty() {
+            self.changed.notify_all();
+        }
+        events
+    }
+
+    pub fn clear_shared_audio(registry: &Mutex<Self>) {
+        let (events, sink) = {
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            (registry.clear_audio(), registry.sink_handle())
+        };
+        for event in events {
+            sink.emit(event);
+        }
+    }
+
+    /// Commit and publish one kind outside the lock. Each kind has a single
+    /// publisher, so its events leave in the order they were committed.
+    pub fn flush_shared(registry: &Mutex<Self>, now: Instant, kind: DeviceKind) {
+        let (events, sink) = {
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                registry.flush_collect_matching(now, |owned| owned == kind),
+                registry.sink_handle(),
+            )
+        };
+        for event in events {
+            sink.emit(event);
+        }
+    }
+
+    /// IPC need not wait on a native read when the timing probe is quarantined.
+    pub fn update_dv_timings(&mut self, id: &str, dv: super::dv_timings::DvProbe, now: Instant) {
+        if let Some(pending) = self.pending.get_mut(id) {
+            if pending.present {
+                if let Some(row) = &mut pending.device {
+                    row.dv_timings = Some(dv);
+                }
+            }
+            return;
+        }
+        if let Some(mut row) = self.committed.get(id).cloned() {
+            if row.dv_timings.as_ref() != Some(&dv) {
+                row.dv_timings = Some(dv);
+                self.observe_video(row, now);
+            }
+        }
+    }
+
     /// Commit every pending intent stable for the debounce window and return the
     /// resulting events in order, **without** emitting them. Mutates committed
     /// state exactly as [`flush`](Self::flush) does; the caller is responsible
     /// for emitting the returned events. The monitor calls this under its
     /// registry lock, releases the lock, then emits — a slow or panicking sink
     /// can then neither stall device discovery nor poison the registry mutex.
+    pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
+        self.flush_collect_matching(now, |_| true)
+    }
+
+    /// [`flush_collect`](Self::flush_collect) for the kinds one publisher owns;
+    /// another kind's intents wait for their own publisher.
     #[allow(
         clippy::expect_used,
         reason = "ready keys and was_present are snapshots of these maps in this exclusive mutable borrow"
     )]
-    pub fn flush_collect(&mut self, now: Instant) -> Vec<DeviceEvent> {
+    pub fn flush_collect_matching(
+        &mut self,
+        now: Instant,
+        owned: impl Fn(DeviceKind) -> bool,
+    ) -> Vec<DeviceEvent> {
         let ready: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, p)| elapsed_since(now, p.since) >= self.debounce)
+            .filter(|(key, p)| {
+                elapsed_since(now, p.since) >= self.debounce
+                    && p.device
+                        .as_ref()
+                        .or_else(|| self.committed.get(*key))
+                        .is_none_or(|device| owned(device.kind))
+            })
             .map(|(k, _)| k.clone())
             .collect();
 
@@ -171,12 +271,14 @@ impl DeviceRegistry {
                     }
                 }
                 (true, true) => {
-                    // Already present: a metadata refresh, not an add. Update the
-                    // record in place; emit nothing.
                     if let Some(mut device) = pending.device {
-                        if let Some(previous) = self.committed.get(&key) {
+                        let previous = self.committed.get(&key).expect("was_present");
+                        if previous.usb_attachment == device.usb_attachment {
                             carry_physical_identity(&mut device, previous);
                             carry_mode_ladders(&mut device, previous);
+                        }
+                        if pending.video_refresh && *previous != device {
+                            events.push(DeviceEvent::DeviceAdded(device.clone()));
                         }
                         self.committed.insert(key, device);
                     }

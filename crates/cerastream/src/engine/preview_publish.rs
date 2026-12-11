@@ -353,6 +353,7 @@ fn plan_idle_preview(
         cerastream_ipc::messages::PreviewEncodeMode::Hardware,
         IdlePreviewSpec::default().key_int_max,
     );
+    let hardware = resolution.is_hardware();
     let encode = resolution.encode.map_err(|refusal| {
         cerastream_core::jlog!(
             Warning,
@@ -361,6 +362,10 @@ fn plan_idle_preview(
         );
         PreviewSourceFailure::PipelineFailed
     })?;
+    // After the refusal, so a refused hardware encoder is still journaled.
+    if plan.sealed() && !hardware {
+        return Err(PreviewSourceFailure::PipelineFailed);
+    }
     let options = IdlePreviewSpec {
         encode,
         ..IdlePreviewSpec::default()

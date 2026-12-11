@@ -193,11 +193,15 @@ fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
     gst::init().map_err(|e| format!("gst init: {e}"))?;
     let monitor = gst::DeviceMonitor::new();
     monitor.set_show_all_devices(true);
+    let mut matching = false;
     if config.video {
-        monitor.add_filter(Some("Video/Source"), None);
+        matching |= monitor.add_filter(Some("Video/Source"), None).is_some();
     }
     if config.audio {
-        monitor.add_filter(Some("Audio/Source"), None);
+        matching |= monitor.add_filter(Some("Audio/Source"), None).is_some();
+    }
+    if !matching {
+        return Err("no device provider matches the configured filters".into());
     }
     monitor
         .start()
@@ -282,13 +286,26 @@ fn run_loop(
         }
         let alsa_settled = alsa.poll(registry, config, Instant::now());
         let now = Instant::now();
-        let events = lock_recover(registry).flush_collect(now);
-        for event in events {
-            sink.emit(event);
-        }
+        publish_ready(registry, sink, config, now);
         if now >= seed_settles_at && alsa_settled {
             initial.raise();
         }
+    }
+}
+
+/// Each kind has one publisher: this monitor commits only the kinds it observes.
+fn publish_ready(
+    registry: &Mutex<DeviceRegistry>,
+    sink: &dyn EventSink,
+    config: &MonitorConfig,
+    now: Instant,
+) {
+    let events = lock_recover(registry).flush_collect_matching(now, |kind| match kind {
+        DeviceKind::Video => config.video,
+        DeviceKind::Audio => config.audio,
+    });
+    for event in events {
+        sink.emit(event);
     }
 }
 
@@ -300,7 +317,10 @@ pub(super) fn to_discovered(
 ) -> Option<DiscoveredDevice> {
     let kind = device_kind(device)?;
     let props = device.properties();
-    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+    if match kind {
+        DeviceKind::Video => !config.video,
+        DeviceKind::Audio => !config.audio || !config.accepts_audio_provider(props.as_ref()),
+    } {
         return None;
     }
 
@@ -353,10 +373,13 @@ pub(super) fn to_discovered(
         serial,
         caps_summary,
         caps_entries,
+        dv_timings: None,
         platform_hints: platform_hints(props.as_ref(), kind, object_path),
         alsa_card_id,
         physical_group_id: None,
         hardware_serial: None,
+        portable_serial: None,
+        usb_attachment: None,
         device_address: device_address(props.as_ref()),
         pipewire_node,
     }))
@@ -367,7 +390,10 @@ fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
     let props = device.properties();
     let display_name = device.display_name().to_string();
     let kind = device_kind(device)?;
-    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+    if match kind {
+        DeviceKind::Video => !config.video,
+        DeviceKind::Audio => !config.audio || !config.accepts_audio_provider(props.as_ref()),
+    } {
         return None;
     }
     let pipewire_node = pipewire_node_identity(props.as_ref());
@@ -397,7 +423,10 @@ struct RemovalIdentity {
 fn removal_identity(device: &gst::Device, config: &MonitorConfig) -> Option<RemovalIdentity> {
     let props = device.properties();
     let kind = device_kind(device)?;
-    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+    if match kind {
+        DeviceKind::Video => !config.video,
+        DeviceKind::Audio => !config.audio || !config.accepts_audio_provider(props.as_ref()),
+    } {
         return None;
     }
     let node_address = pipewire_node_identity(props.as_ref())
@@ -437,7 +466,7 @@ pub fn summarize_caps(caps: &gst::Caps) -> CapsSummary {
 }
 
 /// Flatten a `GstCaps` into one [`CapsEntry`] per structure.
-pub(crate) fn caps_to_entries(caps: &gst::Caps) -> Vec<CapsEntry> {
+pub fn caps_to_entries(caps: &gst::Caps) -> Vec<CapsEntry> {
     caps.iter()
         .map(|s| CapsEntry {
             media_type: s.name().to_string(),
@@ -560,6 +589,109 @@ mod tests {
             DB,
             Arc::new(CollectingSink::default()),
         )))
+    }
+
+    const AUDIO_PUBLISHER: &str = "audio-publisher";
+
+    enum Step {
+        Parked,
+        Returned,
+    }
+
+    /// Holds the audio publisher's first event after its commit, until released.
+    struct HeldAudioSink {
+        seen: Mutex<Vec<super::super::event::DeviceEvent>>,
+        gate: Mutex<Option<(mpsc::Sender<Step>, mpsc::Receiver<()>)>>,
+    }
+
+    impl EventSink for HeldAudioSink {
+        fn emit(&self, event: super::super::event::DeviceEvent) {
+            if std::thread::current().name() == Some(AUDIO_PUBLISHER) {
+                let gate = self.gate.lock().unwrap().take();
+                if let Some((step, release)) = gate {
+                    step.send(Step::Parked).unwrap();
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            self.seen.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn video_events_reach_a_subscriber_in_the_order_they_were_committed() {
+        use super::super::event::DeviceEvent;
+        let mode = |width, height| {
+            vec![CapsEntry::new("video/x-raw")
+                .dims(width, height)
+                .framerate("30/1")]
+        };
+        let first =
+            DiscoveredDevice::video("Camera", "/dev/video0").with_caps_entries(mode(1280, 720));
+        let refreshed = first.clone().with_caps_entries(mode(1920, 1080));
+        for (case, next) in [("unplug", None), ("same-ID modes", Some(refreshed))] {
+            let (step, steps) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let sink = Arc::new(HeldAudioSink {
+                seen: Mutex::new(Vec::new()),
+                gate: Mutex::new(Some((step.clone(), released))),
+            });
+            let registry = Arc::new(Mutex::new(DeviceRegistry::with_debounce(
+                Duration::ZERO,
+                sink.clone(),
+            )));
+            let now = Instant::now();
+            lock_recover(&registry).observe_video(first.clone(), now);
+            let audio = std::thread::Builder::new()
+                .name(AUDIO_PUBLISHER.into())
+                .spawn({
+                    let (registry, sink) = (Arc::clone(&registry), Arc::clone(&sink));
+                    move || {
+                        let config = MonitorConfig {
+                            video: false,
+                            ..MonitorConfig::default()
+                        };
+                        publish_ready(&registry, sink.as_ref(), &config, now);
+                        let _ = step.send(Step::Returned);
+                    }
+                })
+                .unwrap();
+            assert!(
+                matches!(
+                    steps.recv_timeout(Duration::from_secs(5)),
+                    Ok(Step::Parked | Step::Returned)
+                ),
+                "{case}: the audio publisher neither returned nor held an event"
+            );
+            match &next {
+                None => lock_recover(&registry).observe_removed("/dev/video0", now),
+                Some(row) => lock_recover(&registry).observe_video(row.clone(), now),
+            }
+            DeviceRegistry::flush_shared(&registry, now, DeviceKind::Video);
+            let _ = release.send(());
+            audio.join().unwrap();
+
+            let mut shown = std::collections::BTreeMap::new();
+            for event in sink.seen.lock().unwrap().drain(..) {
+                match event {
+                    DeviceEvent::DeviceAdded(row) => {
+                        shown.insert(row.id.clone(), row);
+                    }
+                    DeviceEvent::DeviceRemoved(row) => {
+                        shown.remove(&row.id);
+                    }
+                    DeviceEvent::SourceLost(_) => {}
+                }
+            }
+            let listed: std::collections::BTreeMap<_, _> = lock_recover(&registry)
+                .list()
+                .into_iter()
+                .map(|row| (row.id.clone(), row.clone()))
+                .collect();
+            assert_eq!(
+                shown, listed,
+                "{case}: a subscriber applying events by ID disagrees with list-devices"
+            );
+        }
     }
 
     /// The RK3588 SoC HDMI-RX node exactly as `v4l2deviceprovider` publishes it

@@ -203,6 +203,39 @@ fn rk3588_live_hardware_preview_attaches_only_after_preflight() {
     }
 }
 
+#[test]
+fn rk3588_late_encoder_property_refusal_leaves_program_without_preview() {
+    let platform = HardwareKind::Rk3588;
+    let engine = engine_with_publisher(platform, PreviewEncodeMode::Hardware);
+    gst::ElementFactory::make("x264enc")
+        .build()
+        .expect("the fixture factory must construct");
+    let mut refused = super::super::preview_encode::preview_capability(platform).unwrap();
+    refused.element = "x264enc";
+    refused.static_properties = &[("no-such-preview-property", "1")];
+    *engine.preview_capability_override.lock() = Some(refused);
+    let mut observer = engine.preview_publisher.get().unwrap().subscribe();
+    let mut tail = test_tail(platform, "h265");
+    let unspliced = render_launch_string(&tail);
+    let (publisher, resolution) = engine.prepare_preview_tail(&mut tail).unwrap();
+
+    assert_eq!(
+        resolution.encode,
+        Err(PreviewEncodeFallback::PropertyFailure {
+            property: "no-such-preview-property".into(),
+        })
+    );
+    assert!(publisher.is_none());
+    assert!(resolution.realized().is_none());
+    assert_eq!(render_launch_string(&tail), unspliced);
+    assert!(matches!(
+        observer.try_recv(),
+        Ok(PreviewEvent::SourceFailed(
+            PreviewSourceFailure::PipelineFailed
+        ))
+    ));
+}
+
 /// A hardware preview encoder that constructs and then refuses a declared
 /// property leaves the preview out and says so; software never stands in.
 #[test]

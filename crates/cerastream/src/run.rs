@@ -74,7 +74,6 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let history_path = stream_history::path();
-    let previous_stream = history_path.clone().and_then(stream_history::start_read);
     let cfg = match Config::load(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -87,13 +86,16 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         }
     };
 
-    if let Err(e) = gstreamer::init() {
-        cerastream_core::jlog!(Error, "error: GStreamer init failed: {e}");
-        return ExitCode::FAILURE;
-    }
-
     let probes = HardwareProbes::real();
     let platform = resolve_hardware_kind(&cfg, &probes);
+    let _plugin_view = match crate::gst_startup::initialize(platform) {
+        Ok(view) => view,
+        Err(error) => {
+            cerastream_core::jlog!(Error, "GStreamer startup failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let previous_stream = history_path.clone().and_then(stream_history::start_read);
     cerastream_core::jlog!(Info, "hardware platform: {platform:?}");
     if let Some(warning) = hardware_override_warning(&cfg, &probes) {
         cerastream_core::jlog!(Warning, "{warning}");
@@ -107,13 +109,14 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     };
     let engine = Arc::new(Engine::with_board(cfg, platform, resolve_board(&probes)));
 
-    // Feed the engine's device registry from a live GstDeviceMonitor so
-    // `list-devices` reflects real capture hardware (video + ALSA audio). Without
-    // this the registry is never populated and `list-devices` always returns empty.
-    // A start failure (no device provider in this environment) degrades to an empty
-    // list and never blocks READY=1; the handle is held for the process lifetime and
-    // its worker thread is stopped when it drops at shutdown.
     let enumeration_started = Instant::now();
+    let video_discovery = match crate::engine::video_discovery::VideoDiscovery::start(&engine) {
+        Ok(discovery) => discovery,
+        Err(error) => {
+            cerastream_core::jlog!(Error, "V4L2 discovery unavailable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let device_enumeration = match engine.start_device_monitor() {
         Ok(settled) => Some(settled),
         Err(e) => {
@@ -230,10 +233,13 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         .ok()
         .and_then(|v| v.parse().ok());
 
-    // READY=1 is the only signal an orchestrator gets that this engine may be
-    // driven, so it must not fire while `list-devices` is still empty — a restart
-    // restoration that enumerates on that edge would see no hardware at all.
-    if let Some(settled) = device_enumeration {
+    // Give device enumeration a bounded head start for restart restoration.
+    // READY=1 signals control-plane readiness even if the inventory is incomplete.
+    let video_settled = video_discovery.wait_initial(
+        cerastream_core::sources::INITIAL_ENUMERATION_BOUND
+            .saturating_sub(enumeration_started.elapsed()),
+    );
+    if let Some(settled) = device_enumeration.map(|audio| audio && video_settled) {
         if settled {
             cerastream_core::jlog!(
                 Info,
@@ -251,10 +257,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     }
 
     let _ = notifier.notify(State::Ready);
-    cerastream_core::jlog!(
-        Info,
-        "READY=1 (control plane up, device enumeration settled)"
-    );
+    cerastream_core::jlog!(Info, "READY=1 (control plane up)");
     // The number a `change-config` caller must size its own timeout from. Logged
     // at boot so it is discoverable on any device without reading the source.
     cerastream_core::jlog!(
@@ -330,6 +333,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     // The preview server closes after release or quarantine. If shutdown stalls,
     // the independent signal thread requests process exit without joining it.
     serve.abort();
+    drop(video_discovery);
     // Drop aborts queued maintenance; an already-running native call cannot be
     // cancelled and remains covered by the existing runtime shutdown timeout.
     drop(allocator_maintenance);

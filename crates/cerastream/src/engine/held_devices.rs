@@ -108,7 +108,7 @@ impl Engine {
         let present = self.present_devices();
         let held: Vec<String> = present
             .iter()
-            .filter(|device| self.camera_held(device))
+            .filter(|device| self.camera_retained(device, super::mic_routes::RELEASE_WAIT))
             .map(|device| device.id.clone())
             .collect();
         ListDevicesResult {
@@ -124,6 +124,21 @@ impl Engine {
     /// or on a row this session knows by its stable identity, is not confirmed
     /// closed. Every camera open asks this first.
     pub(super) fn camera_held(&self, device: &DiscoveredDevice) -> bool {
+        self.kept_capture.holds(&self.release_keys(device))
+    }
+
+    /// For discovery admission and `list-devices`: the release owner still keeps
+    /// `device` without a verified release. Waits at most `wait`, so a retained
+    /// camera whose native state cannot be read never stalls either of them.
+    pub(super) fn camera_retained(
+        &self,
+        device: &DiscoveredDevice,
+        wait: std::time::Duration,
+    ) -> bool {
+        self.kept_capture.retains(&self.release_keys(device), wait)
+    }
+
+    fn release_keys(&self, device: &DiscoveredDevice) -> Vec<String> {
         let mut ids = vec![device.id.clone()];
         if let Some(identity) = stable_identity(device) {
             let inner = self.inner.lock();
@@ -140,7 +155,7 @@ impl Engine {
                 );
             }
         }
-        self.kept_capture.holds(&ids)
+        ids
     }
 
     /// Why a camera open is refused at its entry: busy while an earlier close
