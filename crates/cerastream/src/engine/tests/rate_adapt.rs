@@ -241,6 +241,53 @@ async fn a_reload_switches_the_policy_live() {
 }
 
 #[tokio::test]
+async fn keep_output_reload_withdraws_queued_adaptation() {
+    let engine = Arc::new(engine_with_backup(Some(FailoverRatePolicy::Adapt)));
+    let failover = fail_over(&engine);
+    engine.rate_adapt_tick_at(failover + Duration::from_millis(ADAPT_DWELL_MS));
+    assert_eq!(
+        engine.inner.lock().intent.pending.as_ref().unwrap().kind,
+        TransitionKind::Adapt
+    );
+
+    let ack = engine
+        .reload_config(ReloadConfigParams {
+            failover_rate_policy: Some(FailoverRatePolicy::Retime),
+            ..Default::default()
+        })
+        .await
+        .expect("keep output acknowledged");
+    assert_eq!(
+        ack.applied.failover_rate_policy,
+        Some(FailoverRatePolicy::Retime)
+    );
+    assert!(
+        !engine.internal_transition_tick(&tokio::runtime::Handle::current()),
+        "supervision admitted a stale adaptation after keep output was acknowledged"
+    );
+}
+
+#[tokio::test]
+async fn keep_output_reload_preserves_queued_safe_harbor_and_restore() {
+    for kind in [TransitionKind::SafeHarbor, TransitionKind::Restore] {
+        let engine = Arc::new(engine_with_backup(Some(FailoverRatePolicy::Adapt)));
+        Engine::request_internal_transition(&mut engine.inner.lock(), kind, params(None));
+
+        engine
+            .reload_config(ReloadConfigParams {
+                failover_rate_policy: Some(FailoverRatePolicy::Retime),
+                ..Default::default()
+            })
+            .await
+            .expect("keep output acknowledged");
+        assert_eq!(
+            engine.inner.lock().intent.pending.as_ref().unwrap().kind,
+            kind
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_operator_switch_to_a_slower_camera_is_never_adapted() {
     let engine = engine_with_backup(Some(FailoverRatePolicy::Adapt));
     let failover = fail_over(&engine);

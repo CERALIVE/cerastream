@@ -1097,7 +1097,16 @@ intent is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session retains the missing intended camera's stable identity and rejoin
 route (`preserve_intended_route`) so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
-`reload-config` changes the policy immediately, including while idle;
+`reload-config` changes the policy immediately, including while idle.
+Selecting `retime` withdraws a queued quality adaptation, including one already
+taken but still waiting for teardown admission. Once teardown is admitted,
+Keep Output no longer cancels that rebuild. If it succeeds, the lower mode can
+still take effect. The reload does not discard a queued restore or safe-harbor
+transition, or the one-shot backup recovery already queued after a failed
+restore. If Keep Output takes effect before that recovery is queued and the
+restore fails into camera-free safe harbor, the stream can remain on black
+standby until the operator switches back to Adapt or stops and starts the
+stream. That existing behavior is unchanged.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.

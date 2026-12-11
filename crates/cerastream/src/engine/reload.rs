@@ -428,6 +428,9 @@ fn signed_delay(clamped: u32) -> Result<i32, EngineError> {
 }
 
 fn commit_policy(inner: &mut Inner, policy: FailoverRatePolicy) {
+    if policy == FailoverRatePolicy::Retime {
+        inner.withdraw_rate_adaptation();
+    }
     inner.failover_rate_policy = policy;
     if let Some(session) = inner.session.as_mut() {
         session.failover_rate_policy = policy;

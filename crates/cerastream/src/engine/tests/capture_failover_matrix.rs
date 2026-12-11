@@ -18,8 +18,8 @@ use cerastream_ipc::events::{
     CaptureState, Event, EventEnvelope, FailoverRatePolicy, TransitionKind,
 };
 use cerastream_ipc::messages::{
-    CompositionConfig, CompositionLayout, InputMode, StartParams, StreamState, SwitchInputParams,
-    VideoPassthrough,
+    CompositionConfig, CompositionLayout, InputMode, ReloadConfigParams, StartParams, StreamState,
+    SwitchInputParams, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
@@ -80,7 +80,15 @@ struct Matrix {
 impl Matrix {
     fn streaming(devices: Vec<DiscoveredDevice>, selected: &str) -> Self {
         gst::init().expect("GStreamer");
-        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+        Self::streaming_with(
+            Engine::new(Config::default(), HardwareKind::Generic),
+            devices,
+            selected,
+        )
+    }
+
+    fn streaming_with(engine: Engine, devices: Vec<DiscoveredDevice>, selected: &str) -> Self {
+        let engine = Arc::new(engine);
         let output_caps = Arc::new(Mutex::new(
             "video/x-raw,format=I420,width=852,height=480,framerate=30/1".to_string(),
         ));
@@ -1028,6 +1036,225 @@ fn failover_policy(matrix: &Matrix, policy: FailoverRatePolicy) {
         .as_mut()
         .expect("session")
         .failover_rate_policy = policy;
+}
+
+fn queue_slower_backup(
+    fixture: &super::mic_routes::tests::Fixture,
+) -> (Matrix, DiscoveredDevice, DiscoveredDevice) {
+    gst::init().expect("GStreamer");
+    let primary = camera("a-cam", "image/jpeg");
+    let backup = DiscoveredDevice::video("b-cam", "b-cam").with_caps_entries(vec![CapsEntry::new(
+        "image/jpeg",
+    )
+    .dims(852, 480)
+    .framerate("25/1")]);
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(
+        &mut engine,
+        Arc::new(MatrixTransport {
+            links_up: true,
+            stop_delay: Duration::ZERO,
+        }),
+    );
+    let mut matrix = Matrix::streaming_with(engine, vec![primary.clone(), backup.clone()], "a-cam");
+    failover_policy(&matrix, FailoverRatePolicy::Adapt);
+    matrix.registry(vec![backup.clone()]);
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    let since = matrix
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .automatic_failover
+        .as_ref()
+        .unwrap()
+        .since;
+    matrix
+        .engine
+        .rate_adapt_tick_at(since + Duration::from_millis(5_000));
+    *matrix.output_caps.lock().unwrap() =
+        "video/x-raw,format=I420,width=852,height=480,framerate=25/1".into();
+    (matrix, primary, backup)
+}
+
+async fn keep_output(matrix: &Matrix) {
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        matrix.engine.reload_config(ReloadConfigParams {
+            failover_rate_policy: Some(FailoverRatePolicy::Retime),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("keep output reply before releasing install")
+    .expect("keep output acknowledged");
+    assert_eq!(
+        reply.applied.failover_rate_policy,
+        Some(FailoverRatePolicy::Retime)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_keep_output_reload_after_teardown_keeps_adapted_picture_and_rejoin() {
+    let fixture = super::mic_routes::tests::Fixture::new();
+    let (mut matrix, primary, _) = queue_slower_backup(&fixture);
+
+    // Real graph build and install: only transport and camera sources are fixtures.
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *matrix.engine.start_commit_barrier.lock() = Some((entered, held));
+    assert!(matrix
+        .engine
+        .internal_transition_tick(&tokio::runtime::Handle::current()));
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("lower-mode graph reached the install boundary")
+        .expect("install barrier reached");
+    keep_output(&matrix).await;
+    resume.send(()).expect("resume install");
+    matrix.await_transition().await;
+
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    {
+        let inner = matrix.engine.inner.lock();
+        assert_eq!(inner.current_params.as_ref().unwrap().framerate, Some(25.0));
+        assert_eq!(
+            inner.session.as_ref().unwrap().failover_rate_policy,
+            FailoverRatePolicy::Retime
+        );
+    }
+    matrix.registry(vec![]);
+    matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam", "b-cam"]);
+    matrix.registry(vec![primary]);
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    matrix.engine.stop(None).await.expect("cleanup");
+}
+
+#[derive(Clone, Copy)]
+enum KeepDuring {
+    RestoreQueued,
+    BackupQueued,
+    BackupWaiting,
+}
+
+fn primary_rejoin_time(engine: &Engine) -> Instant {
+    engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .rebind
+        .as_ref()
+        .unwrap()
+        .committed_at["a-cam"]
+}
+
+async fn check_failed_restore_recovery(when: KeepDuring) {
+    let fixture = super::mic_routes::tests::Fixture::new();
+    let (mut matrix, primary, backup) = queue_slower_backup(&fixture);
+    let handle = tokio::runtime::Handle::current();
+    assert!(matrix.engine.internal_transition_tick(&handle));
+    matrix.await_transition().await;
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+
+    matrix.registry(vec![primary.clone(), backup.clone()]);
+    let stable = primary_rejoin_time(&matrix.engine) + Duration::from_secs(3);
+    matrix.engine.rate_adapt_tick_at(stable);
+    assert_eq!(
+        matrix
+            .engine
+            .inner
+            .lock()
+            .intent
+            .pending
+            .as_ref()
+            .unwrap()
+            .kind,
+        TransitionKind::Restore
+    );
+    if matches!(when, KeepDuring::RestoreQueued) {
+        keep_output(&matrix).await;
+    }
+    // It returned long enough to queue Restore, then vanished before the
+    // explicit intended-camera rebuild. Leave the real backup available.
+    *matrix.engine.device_registry.lock().unwrap() = registry(vec![backup.clone()]);
+    assert!(matrix.engine.internal_transition_tick(&handle));
+    matrix.await_transition().await;
+    matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
+
+    if matches!(when, KeepDuring::RestoreQueued) {
+        matrix.registry(vec![primary, backup]);
+        matrix.engine.rate_adapt_tick_at(stable);
+        assert!(
+            !matrix.engine.internal_transition_tick(&handle),
+            "Keep Output must not schedule teardown of safe harbor"
+        );
+        matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
+        matrix.engine.stop(None).await.expect("cleanup");
+        return;
+    }
+
+    let engine = Arc::clone(&matrix.engine);
+    let lifecycle = if matches!(when, KeepDuring::BackupWaiting) {
+        Some(engine.lifecycle.lock().await)
+    } else {
+        None
+    };
+    engine.rate_adapt_tick_at(stable);
+    if matches!(when, KeepDuring::BackupQueued) {
+        assert_eq!(
+            engine.inner.lock().intent.pending.as_ref().unwrap().kind,
+            TransitionKind::Adapt
+        );
+        keep_output(&matrix).await;
+    }
+    let scheduled = engine.internal_transition_tick(&handle);
+    if lifecycle.is_some() {
+        assert!(
+            scheduled,
+            "backup recovery must be scheduled to test its waiting phase"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !engine.inner.lock().change_in_flight {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("backup recovery took the request and is waiting");
+        keep_output(&matrix).await;
+    }
+    drop(lifecycle);
+    matrix.await_transition().await;
+
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    matrix.registry(vec![]);
+    matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam", "b-cam"]);
+    matrix.registry(vec![primary]);
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    engine.rate_adapt_tick_at(primary_rejoin_time(&engine) + Duration::from_secs(3));
+    assert!(
+        !engine.internal_transition_tick(&handle),
+        "Keep Output must not start another Restore"
+    );
+    engine.stop(None).await.expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_keep_output_reload_before_failed_restore_does_not_start_backup_recovery() {
+    check_failed_restore_recovery(KeepDuring::RestoreQueued).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_keep_output_reload_preserves_queued_backup_recovery() {
+    check_failed_restore_recovery(KeepDuring::BackupQueued).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_keep_output_reload_preserves_waiting_backup_recovery() {
+    check_failed_restore_recovery(KeepDuring::BackupWaiting).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

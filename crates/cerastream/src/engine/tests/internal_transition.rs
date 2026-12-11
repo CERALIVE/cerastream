@@ -8,8 +8,12 @@ use cerastream_core::sources::{CapsEntry, DeviceRegistry, DiscoveredDevice, Null
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::ProcessErrorCode;
-use cerastream_ipc::events::{Event, EventEnvelope, SuspensionKind, TransitionKind};
-use cerastream_ipc::messages::{ChangeConfigParams, ConfigChangePhase, StartParams, StreamState};
+use cerastream_ipc::events::{
+    Event, EventEnvelope, FailoverRatePolicy, SuspensionKind, TransitionKind,
+};
+use cerastream_ipc::messages::{
+    ChangeConfigParams, ConfigChangePhase, ReloadConfigParams, StartParams, StreamState,
+};
 use cerastream_ipc::EventBus;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gstreamer::prelude::*;
@@ -196,6 +200,59 @@ async fn transition(engine: &Arc<Engine>, counts: &Counts, kind: TransitionKind,
 fn request(engine: &Engine, kind: TransitionKind, projection: StartParams) {
     let mut inner = engine.inner.lock();
     Engine::request_internal_transition(&mut inner, kind, projection);
+}
+
+async fn acknowledge_rate_policy(engine: &Engine, policy: FailoverRatePolicy) {
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.reload_config(ReloadConfigParams {
+            failover_rate_policy: Some(policy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("reload reply")
+    .expect("rate policy acknowledged");
+    assert_eq!(reply.applied.failover_rate_policy, Some(policy));
+}
+
+fn request_lower_mode(engine: &Arc<Engine>) {
+    let mut lower = params();
+    lower.resolution = Some("1280x720".into());
+    lower.failover_rate_policy = Some(FailoverRatePolicy::Adapt);
+    request(engine, TransitionKind::Adapt, lower);
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+}
+
+async fn wait_for_recovery_job(engine: &Engine) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.lifecycle_jobs.has_work() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("internal transition finished");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_output_reload_revokes_taken_adaptation_even_if_adapt_is_reenabled() {
+    let (engine, counts, _) = streaming(vec![Plan::healthy()]).await;
+    acknowledge_rate_policy(&engine, FailoverRatePolicy::Adapt).await;
+    let lifecycle = engine.lifecycle.lock().await;
+    request_lower_mode(&engine);
+    claimed(&engine).await;
+
+    acknowledge_rate_policy(&engine, FailoverRatePolicy::Retime).await;
+    acknowledge_rate_policy(&engine, FailoverRatePolicy::Adapt).await;
+    drop(lifecycle);
+    wait_for_recovery_job(&engine).await;
+
+    assert_eq!(
+        counts.builds.load(Ordering::SeqCst),
+        1,
+        "the taken request rebuilt the stream"
+    );
+    engine.stop(None).await.expect("cleanup");
 }
 
 #[tokio::test(flavor = "multi_thread")]

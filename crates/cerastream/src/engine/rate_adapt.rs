@@ -73,12 +73,14 @@ fn rate_adapt_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
                     inner.intent.resume_attempts += 1;
                     let exhausted = inner.intent.resume_attempts == MAX_RESUME_ATTEMPTS;
                     inner.rate_adapt_restore_pending = false;
-                    if let Some(projection) = inner.rate_adapt_projection.clone() {
-                        Engine::request_internal_transition(
-                            inner,
-                            TransitionKind::Adapt,
-                            projection,
-                        );
+                    if let Some(projection) = inner
+                        .rate_adapt_projection
+                        .clone()
+                        .filter(|_| !inner.operator_stop_matched())
+                    {
+                        inner
+                            .intent
+                            .set_pending_backup_recovery(projection, inner.counter);
                     }
                     exhausted.then_some(Event::Error {
                         seq: 0,
