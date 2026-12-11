@@ -8,17 +8,16 @@
 //! the generic preview/config/IPC modules structurally incapable of hardcoding a
 //! board. `cerastream-hal/tests/preview_selection_layout.rs` guards that.
 //!
-//! ## The fallback taxonomy
+//! ## The outcome taxonomy
 //!
-//! Four outcomes, deliberately distinguished — collapsing them would leave an
-//! operator staring at "software" with no way to tell a board that cannot do
-//! this from a board whose plugin package is wrong:
+//! Four outcomes, deliberately distinguished. A refused hardware encoder is never
+//! replaced by software: the preview is unavailable instead, and says why.
 //!
 //! | # | Situation | Result | Reported as |
 //! |---|-----------|--------|-------------|
-//! | a | the platform publishes no preview capability | software | nothing — the toggle is never offered, so nothing fell back |
-//! | b | capability published, factory not installed | software | `factory-missing` |
-//! | c | factory installed, but it refuses a declared property | software | `property-failure` + the property |
+//! | a | the platform publishes no preview capability | software | nothing — the toggle is never offered, so nothing was refused |
+//! | b | capability published, factory not installed | no preview encoder | `pipeline-failed` preview; journal names `FactoryMissing` |
+//! | c | factory installed, but it refuses a declared property | no preview encoder | `pipeline-failed` preview; journal names the property |
 //! | d | built fine, then failed a state transition | the existing preview error path | unchanged by this module |
 //!
 //! (d) is deliberately absent from the code below: once the graph is built the
@@ -49,12 +48,11 @@ use super::Engine;
 pub(crate) struct PreviewEncodeResolution {
     /// What the operator asked for.
     pub requested: PreviewEncodeMode,
-    /// The encoder the session graph is actually built with.
-    pub encode: PreviewEncode,
+    /// The encoder the session graph is built with, or why a hardware request
+    /// has none. There is deliberately no software encoder on the `Err` side.
+    pub encode: Result<PreviewEncode, PreviewEncodeFallback>,
     /// Scaler paired with the selected preview encoder.
     pub scaler: &'static str,
-    /// Set only when a `hardware` request could not be honoured.
-    pub fallback: Option<PreviewEncodeFallback>,
     /// The element this platform's HAL descriptor publishes for preview, or
     /// `None` where the platform publishes none — in which case the toggle should
     /// never be offered here.
@@ -75,7 +73,7 @@ impl Default for PreviewEncodeResolution {
 impl PreviewEncodeResolution {
     /// Whether the session is genuinely encoding preview in hardware.
     pub(crate) fn is_hardware(&self) -> bool {
-        matches!(self.encode, PreviewEncode::Hardware { .. })
+        matches!(self.encode, Ok(PreviewEncode::Hardware { .. }))
     }
 
     /// Record whether the session graph actually got a preview branch. Consumed
@@ -90,73 +88,62 @@ impl PreviewEncodeResolution {
     /// no branch was spliced — a session without a preview graph has no realized
     /// preview encoder, and saying "software" there would be an invention.
     pub(crate) fn realized(&self) -> Option<PreviewEncoderRealized> {
-        self.spliced.then(|| PreviewEncoderRealized {
+        let encode = self.encode.as_ref().ok().filter(|_| self.spliced)?;
+        Some(PreviewEncoderRealized {
             selected_element: self.selected.map(str::to_string),
-            realized_element: self.encode.factory().to_string(),
+            realized_element: encode.factory().to_string(),
             mode: if self.is_hardware() {
                 PreviewEncodeMode::Hardware
             } else {
                 PreviewEncodeMode::Software
             },
-            fallback_reason: self.fallback.clone(),
+            // A refused encoder is never spliced, so nothing ever falls back.
+            fallback_reason: None,
         })
     }
 
-    /// The encoder is the ONLY preview-leg parameter this resolution decides.
-    pub(crate) fn leg_spec(&self, platform: HardwareKind) -> PreviewLegSpec {
-        PreviewLegSpec {
-            encode: self.encode.clone(),
+    /// The encoder is the ONLY preview-leg parameter this resolution decides;
+    /// `None` when a hardware request was refused and there is no encoder.
+    pub(crate) fn leg_spec(&self, platform: HardwareKind) -> Option<PreviewLegSpec> {
+        let encode = self.encode.as_ref().ok()?;
+        Some(PreviewLegSpec {
+            encode: encode.clone(),
             scaler: self.scaler,
             program_input_is_encoder_native: cerastream_hal::profile(platform)
                 .capture_normalization()
                 .feeds_encoder_natively(),
             ..PreviewLegSpec::default()
-        }
+        })
     }
 
-    /// Say once, at build time, which encoder the preview branch got. A silent
-    /// fallback is the failure mode this whole taxonomy exists to prevent, so a
-    /// board that quietly lost hardware preview must still be diagnosable from
-    /// the engine log alone — before any of it reaches an operator's screen.
+    /// Say once, at build time, when the preview branch encodes in hardware. A
+    /// refusal is journaled where the branch is left out (`prepare_preview_tail`).
     pub(crate) fn report(&self) {
-        if !self.spliced {
-            return;
-        }
-        match &self.fallback {
-            Some(reason) => cerastream_core::jlog!(
-                Info,
-                "preview: hardware encode requested but unavailable ({reason:?}); \
-                 the preview branch is encoding in software"
-            ),
-            None if self.is_hardware() => {
-                cerastream_core::jlog!(Info, "preview: the preview branch is encoding in hardware");
-            }
-            None => {}
+        if self.spliced && self.is_hardware() {
+            cerastream_core::jlog!(Info, "preview: the preview branch is encoding in hardware");
         }
     }
 
     fn software(requested: PreviewEncodeMode, selected: Option<&'static str>) -> Self {
         Self {
             requested,
-            encode: PreviewEncode::default(),
+            encode: Ok(PreviewEncode::default()),
             scaler: "videoscale",
-            fallback: None,
             selected,
             spliced: false,
         }
     }
 
-    fn fell_back(
+    fn refused(
         requested: PreviewEncodeMode,
-        selected: &'static str,
-        fallback: PreviewEncodeFallback,
+        spec: &PreviewEncoderSpec,
+        refusal: PreviewEncodeFallback,
     ) -> Self {
         Self {
             requested,
-            encode: PreviewEncode::default(),
-            scaler: "videoscale",
-            fallback: Some(fallback),
-            selected: Some(selected),
+            encode: Err(refusal),
+            scaler: spec.scaler,
+            selected: Some(spec.element),
             spliced: false,
         }
     }
@@ -184,36 +171,34 @@ pub(crate) fn resolve_preview_encode(
     let element = hardware_element_spec(&spec, key_int_max);
     // (b) + (c) are both answered by one real preflight against the installed
     // factory: it reports a missing factory and a refused property separately,
-    // and tears its probe down either way, so nothing half-built survives into
-    // the software rebuild below.
+    // and tears its probe down either way, so nothing half-built survives.
     match preflight_element(&element) {
         Ok(()) => PreviewEncodeResolution {
             requested,
-            encode: PreviewEncode::Hardware {
+            encode: Ok(PreviewEncode::Hardware {
                 factory: spec.element.to_string(),
                 properties: element.props,
-            },
+            }),
             scaler: spec.scaler,
-            fallback: None,
             selected: Some(spec.element),
             spliced: false,
         },
-        Err(GraphError::MissingElement(_)) => PreviewEncodeResolution::fell_back(
+        Err(GraphError::MissingElement(_)) => PreviewEncodeResolution::refused(
             requested,
-            spec.element,
+            &spec,
             PreviewEncodeFallback::FactoryMissing,
         ),
-        Err(GraphError::Property { property, .. }) => PreviewEncodeResolution::fell_back(
+        Err(GraphError::Property { property, .. }) => PreviewEncodeResolution::refused(
             requested,
-            spec.element,
+            &spec,
             PreviewEncodeFallback::PropertyFailure { property },
         ),
         // Any other realize-time failure is still a hardware encoder we cannot
         // configure; report it as the property-failure it functionally is rather
         // than build an element we know is wrong.
-        Err(_) => PreviewEncodeResolution::fell_back(
+        Err(_) => PreviewEncodeResolution::refused(
             requested,
-            spec.element,
+            &spec,
             PreviewEncodeFallback::PropertyFailure {
                 property: spec.bitrate.property.to_string(),
             },

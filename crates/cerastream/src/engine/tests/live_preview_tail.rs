@@ -202,3 +202,48 @@ fn rk3588_live_hardware_preview_attaches_only_after_preflight() {
         );
     }
 }
+
+/// A hardware preview encoder that constructs and then refuses a declared
+/// property leaves the preview out and says so; software never stands in.
+#[test]
+fn a_refused_hardware_preview_encoder_is_never_replaced_by_software() {
+    let platform = HardwareKind::Generic;
+    let mut tail = test_tail(platform, "h264");
+    let engine = engine_with_publisher(platform, PreviewEncodeMode::Hardware);
+    // `x264enc` constructs on this host and refuses RK3588's declared `rc-mode`.
+    *engine.preview_capability_override.lock() = Some(cerastream_hal::PreviewEncoderSpec {
+        element: "x264enc",
+        ..crate::engine::preview_encode::preview_capability(HardwareKind::Rk3588)
+            .expect("RK3588 preview descriptor")
+    });
+    let mut events = engine
+        .preview_publisher
+        .get()
+        .expect("publisher")
+        .subscribe();
+    engine
+        .preview_leg
+        .enter_session()
+        .expect("release idle preview");
+
+    let (publisher, resolution) = engine
+        .prepare_preview_tail(&mut tail)
+        .expect("a refused preview encoder must not veto the program");
+
+    assert!(publisher.is_none());
+    assert!(resolution.realized().is_none());
+    assert_eq!(
+        render_launch_string(&tail),
+        render_launch_string(&test_tail(platform, "h264"))
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(PreviewEvent::SourceFailed(
+            PreviewSourceFailure::PipelineFailed
+        ))
+    ));
+    assert_eq!(
+        engine.preview_leg_control().session_failure(),
+        Some(PreviewSourceFailure::PipelineFailed)
+    );
+}
