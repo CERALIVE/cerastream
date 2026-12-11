@@ -163,8 +163,14 @@ impl Engine {
                 "change-config requires at least one field to change".to_string(),
             ));
         }
-        // Declared first so it drops last: the claim's fallback announcement goes
-        // out before the lifecycle release kicks the runner (r18 B2.5).
+        // Declared first so a permit still held at exit drops after `claim`: the
+        // claim's fallback announcement goes out before the lifecycle release
+        // kicks the runner (r18 B2.5). A live camera swap releases the permit
+        // earlier, once its splice is staged (`camera_swap.rs`), so a Stop can
+        // retire the session while the claim is still held. A Stop accepted on
+        // this change's stream and path before the install decides `stopped` and
+        // announces it in its accepting section; the swap then rolls back its
+        // capture leg and returns that verdict without writing the layout back.
         let mut lifecycle;
         let claim = Arc::new(ChangeClaim {
             inner: Arc::clone(&self.inner),
