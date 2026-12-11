@@ -116,3 +116,10 @@ events. It checks optional input, preclaim ordering, byte-identical fallback, li
 notes, and the UTF-8 size boundary. It requires Python 3.11 or newer and PyYAML,
 and runs through `workflow-cache-contract.sh`. The mutation harness runs that shell
 entry point and the container contract and treats rejection by either as a pass.
+
+`ci-summary-contract.py` runs the parsed `CI summary` step of `ci.yml` for each
+gated job and result under both change-detection verdicts. A failed or cancelled
+dependency is red. A skipped one is red when `changes` reported code and green on a
+documentation-only change. It also pins `if: always()`, a `needs:` list naming every
+other job, and the step's two inputs. It needs PyYAML, runs through
+`workflow-cache-contract.sh`, and the mutation harness copies it into every case.

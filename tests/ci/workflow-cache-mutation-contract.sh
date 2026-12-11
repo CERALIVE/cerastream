@@ -22,6 +22,7 @@ assert_mutation_fails() {
   cp "$root/tests/ci/actions-cache-quota-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/release-integrity-contract.sh" "$case_dir/tests/ci/"
   cp "$root/tests/ci/release-notes-contract.py" "$case_dir/tests/ci/"
+  cp "$root/tests/ci/ci-summary-contract.py" "$case_dir/tests/ci/"
   cp "$root/tests/ci/fake-gh-cache.sh" "$case_dir/tests/ci/"
   cp "$root/ci/check-release-integrity.sh" "$case_dir/ci/"
   cp "$root/crates/cerastream/build.rs" "$case_dir/crates/cerastream/"

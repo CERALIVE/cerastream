@@ -509,7 +509,9 @@ jobs:
   # The one check a branch-protection rule can require. It runs on every event,
   # including a docs-only pull request where every gate above skipped, and goes
   # red whenever a dependency failed or was cancelled. A SKIPPED dependency is a
-  # pass — that is the whole point of the gating above.
+  # pass only when `changes` reported no code: once it reports code every gate
+  # had to run, so a skip there means a gate vanished and the check goes red.
+  # tests/ci/ci-summary-contract.py runs this step against every outcome.
   ci-summary:
     name: CI summary
     if: always()
@@ -525,9 +527,10 @@ jobs:
       - supply-chain
     runs-on: ubuntu-latest
     steps:
-      - name: Fail if any dependency failed or was cancelled
+      - name: Fail on failed, cancelled or unexpectedly skipped dependencies
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
         run: |
           set -euo pipefail
           echo "dependency results: ${RESULTS}"
@@ -537,6 +540,12 @@ jobs:
                 echo "::error::a required job reported '${result}'"
                 exit 1
                 ;;
+              skipped)
+                if [ "${CODE_CHANGED}" = true ]; then
+                  echo "::error::a required code job was skipped"
+                  exit 1
+                fi
+                ;;
             esac
           done
-          echo "every dependency succeeded or was skipped"
+          echo "every dependency succeeded or had a docs-only skip"
