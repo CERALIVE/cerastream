@@ -63,6 +63,38 @@ fn other(backend: AudioBackend) -> AudioBackend {
     }
 }
 
+#[test]
+fn audio_backend_reload_keeps_committed_and_pending_video() {
+    use cerastream_core::sources::{DiscoveredDevice, NullSink};
+
+    let debounce = Duration::from_millis(10);
+    let registry = Arc::new(std::sync::Mutex::new(DeviceRegistry::with_debounce(
+        debounce,
+        Arc::new(NullSink),
+    )));
+    let factory = Arc::new(Recording::default());
+    let mut monitor = crate::engine::audio_backend::AudioMonitorController::new(
+        Arc::clone(&registry),
+        factory.clone(),
+    );
+    monitor.start_initial(AudioBackend::Alsa).unwrap();
+    let first = DiscoveredDevice::video("already listed", "/dev/video0");
+    let pending = DiscoveredDevice::video("not yet listed", "/dev/video1");
+    let now = std::time::Instant::now();
+    {
+        let mut rows = registry.lock().unwrap();
+        rows.observe_added(first.clone(), now);
+        rows.flush(now + debounce);
+        rows.observe_added(pending.clone(), now + debounce);
+    }
+    monitor.apply(AudioBackend::Pipewire).unwrap();
+    let mut rows = registry.lock().unwrap();
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(rows.list(), [&first]);
+    rows.flush(now + debounce * 2);
+    assert_eq!(rows.list(), [&first, &pending]);
+}
+
 fn wire(backend: AudioBackend) -> Value {
     serde_json::to_value(backend).unwrap()
 }

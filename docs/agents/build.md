@@ -124,3 +124,7 @@ cargo build  -p cerastream            --features rist          # links librist i
 cargo clippy -p cerastream-transport  --features rist --all-targets -- -D warnings
 cargo test   -p cerastream-transport  --features rist          # sender↔receiver loopback round-trip
 ```
+
+Stock camera discovery requires the target suite's unmodified
+`gstreamer1.0-plugins-good`. See [camera discovery](video-discovery.md) for
+startup, worker bounds, and qualification limits.

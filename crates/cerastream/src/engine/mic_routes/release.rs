@@ -39,6 +39,18 @@ impl Drop for CaptureJob {
 struct Retained {
     element: gst::Element,
     cameras: Vec<String>,
+    // A retiring camera is not reopened in place; a new retention starts unset.
+    last_closed: Option<bool>,
+    check: Option<NullCheck>,
+}
+
+/// One native NULL check of a retained element, run on its own thread.
+type NullCheck = Arc<(Mutex<Option<bool>>, Condvar)>;
+
+impl Retained {
+    fn opened_any(&self, ids: &[String]) -> bool {
+        self.cameras.iter().any(|camera| ids.contains(camera))
+    }
 }
 
 #[derive(Debug)]
@@ -135,11 +147,23 @@ impl CaptureRelease {
 
     pub(in crate::engine) fn retain(&self, element: &impl IsA<gst::Element>) {
         let element = element.upcast_ref();
+        if self
+            .elements
+            .lock()
+            .iter()
+            .any(|held| &held.element == element)
+        {
+            return;
+        }
+        // Read before locking: the camera keys are never held across a native call.
+        let cameras = opened_on(element);
         let mut elements = self.elements.lock();
         if !elements.iter().any(|held| &held.element == element) {
             elements.push(Retained {
                 element: element.clone(),
-                cameras: opened_on(element),
+                cameras,
+                last_closed: None,
+                check: None,
             });
         }
     }
@@ -291,9 +315,27 @@ impl CaptureRelease {
     }
 
     fn forget_closed(&self, root: &gst::Element) {
+        let closed: Vec<gst::Element> = self
+            .retained_elements()
+            .into_iter()
+            .filter(|element| element == root || element.has_as_ancestor(root))
+            .collect();
+        self.forget(&closed);
+    }
+
+    fn retained_elements(&self) -> Vec<gst::Element> {
         self.elements
             .lock()
-            .retain(|held| held.element != *root && !held.element.has_as_ancestor(root));
+            .iter()
+            .map(|held| held.element.clone())
+            .collect()
+    }
+
+    /// `released` keeps the last references, so none is dropped under the lock.
+    fn forget(&self, released: &[gst::Element]) {
+        self.elements
+            .lock()
+            .retain(|held| !released.contains(&held.element));
     }
 
     pub(in crate::engine) fn retain_unconfirmed_close(&self, element: &gst::Element) {
@@ -313,8 +355,67 @@ impl CaptureRelease {
     /// Whether an element this owner has not confirmed closed was opened on one
     /// of `ids`. Every unconfirmed close stays retained until it reaches NULL.
     pub(in crate::engine) fn holds(&self, ids: &[String]) -> bool {
-        self.elements.lock().iter().any(|held| {
-            held.cameras.iter().any(|camera| ids.contains(camera)) && !at_null(&held.element)
+        let opened: Vec<gst::Element> = self
+            .elements
+            .lock()
+            .iter()
+            .filter(|held| held.opened_any(ids))
+            .map(|held| held.element.clone())
+            .collect();
+        opened.iter().any(|element| !at_null(element))
+    }
+
+    /// Whether an element opened on one of `ids` is not verified at NULL. The
+    /// caller never reads native state: one check per element runs on its own
+    /// thread and a parked one is never repeated. With no `wait` this answers
+    /// from the last finished check; otherwise only a fresh one releases.
+    pub(in crate::engine) fn retains(&self, ids: &[String], wait: Duration) -> bool {
+        let mut checks = Vec::new();
+        let mut start = Vec::new();
+        for held in self
+            .elements
+            .lock()
+            .iter_mut()
+            .filter(|held| held.opened_any(ids))
+        {
+            if let Some(check) = &held.check {
+                let verdict = *check.0.lock();
+                if let Some(closed) = verdict {
+                    held.last_closed = Some(closed);
+                } else {
+                    checks.push((held.last_closed, Arc::clone(check)));
+                    continue;
+                }
+            }
+            let check = NullCheck::default();
+            start.push((held.element.clone(), Arc::clone(&check)));
+            checks.push((held.last_closed, Arc::clone(&check)));
+            held.check = Some(check);
+        }
+        for (element, check) in start {
+            let verdict = Arc::clone(&check);
+            let started = std::thread::Builder::new()
+                .name("capture-null-check".into())
+                .spawn(move || {
+                    *verdict.0.lock() = Some(at_null(&element));
+                    verdict.1.notify_all();
+                });
+            if started.is_err() {
+                *check.0.lock() = Some(false);
+            }
+        }
+        let until = Instant::now() + wait;
+        checks.into_iter().any(|(finished, check)| {
+            let mut verdict = check.0.lock();
+            check
+                .1
+                .wait_while_until(&mut verdict, |verdict| verdict.is_none(), until);
+            let verdict = if wait.is_zero() {
+                verdict.or(finished)
+            } else {
+                *verdict
+            };
+            verdict != Some(true)
         })
     }
 
@@ -427,22 +528,21 @@ impl CaptureRelease {
         let _closing = self.closing.lock();
         let workers_released = self.join_native();
         // Closed in place, so `holds` sees each until it is confirmed NULL.
-        let elements: Vec<gst::Element> = self
-            .elements
-            .lock()
-            .iter()
-            .map(|held| held.element.clone())
-            .collect();
+        let elements = self.retained_elements();
         // Parents were retained after their leaves; close from the outside in.
         for element in elements.iter().rev() {
             if !at_null(element) {
                 request_null(element);
             }
         }
-        let mut elements = self.elements.lock();
         // An unstarted parent can already be NULL while its READY leaf is not.
-        elements.retain(|held| !at_null(&held.element));
-        elements.is_empty() && workers_released
+        let released: Vec<gst::Element> = self
+            .retained_elements()
+            .into_iter()
+            .filter(at_null)
+            .collect();
+        self.forget(&released);
+        self.elements.lock().is_empty() && workers_released
     }
 
     pub(in crate::engine) fn join_native(&self) -> bool {

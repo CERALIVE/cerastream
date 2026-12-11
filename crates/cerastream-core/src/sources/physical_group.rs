@@ -57,7 +57,7 @@ pub struct PhysicalIdentity {
     /// `usb:<topology-token>` when the device sits behind a USB device
     /// directory; `None` for every source that does not (see the module doc).
     pub group_id: Option<String>,
-    /// The USB `serial` attribute — DIAGNOSTIC ONLY. Never part of
+    /// The raw sysfs USB serial. DIAGNOSTIC ONLY. Never part of
     /// [`group_id`](Self::group_id), never read for matching or selection.
     pub hardware_serial: Option<String>,
 }
@@ -85,10 +85,37 @@ pub fn physical_identity(device: &DiscoveredDevice) -> PhysicalIdentity {
 /// held-device snapshot carries this cached value through instead.
 #[must_use]
 pub fn attach_physical_identity(mut device: DiscoveredDevice) -> DiscoveredDevice {
-    let identity = physical_identity(&device);
-    device.physical_group_id = identity.group_id;
-    device.hardware_serial = identity.hardware_serial;
+    let root = Path::new(REAL_ROOT);
+    if let Some(dir) = usb_device_dir_under_root(root, &device) {
+        device.physical_group_id = usb_group_key(&dir);
+        device.portable_serial = cached_usb_serial(root, &dir).ok().flatten();
+        if device.kind != DeviceKind::Video {
+            device.hardware_serial = raw_usb_serial(&dir);
+        }
+        device.usb_attachment = super::usb_attachment::UsbAttachment::read(&dir);
+    }
     device
+}
+
+/// Called by the video probe worker, never by inventory or the supervisor.
+pub fn read_video_hardware_serial(device: &mut DiscoveredDevice) {
+    let root = Path::new(REAL_ROOT);
+    device.hardware_serial = usb_device_dir_under_root(root, device).and_then(|dir| {
+        let expected = device.usb_attachment.as_ref()?;
+        if super::usb_attachment::UsbAttachment::read(&dir).as_ref() != Some(expected) {
+            return None;
+        }
+        let value = raw_usb_serial(&dir);
+        (super::usb_attachment::UsbAttachment::for_node(root, device).as_ref() == Some(expected))
+            .then_some(value)
+            .flatten()
+    });
+}
+
+fn raw_usb_serial(dir: &Path) -> Option<String> {
+    let serial = std::fs::read_to_string(dir.join("serial")).ok()?;
+    let trimmed = serial.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Whether two group keys name the SAME physical device.
@@ -131,7 +158,7 @@ pub fn carry_physical_identity(fresh: &mut DiscoveredDevice, previous: &Discover
 /// seam a synthetic sysfs tree drives in unit tests.
 #[must_use]
 pub(super) fn group_id_under_root(root: &Path, device: &DiscoveredDevice) -> Option<String> {
-    identity_under_root(root, device).group_id
+    usb_group_key(&usb_device_dir_under_root(root, device)?)
 }
 
 /// The USB **device** directory `device`'s class entry hangs off, or `None` when
@@ -158,7 +185,7 @@ pub(super) fn identity_under_root(root: &Path, device: &DiscoveredDevice) -> Phy
     };
     PhysicalIdentity {
         group_id: usb_group_key(&usb_dir),
-        hardware_serial: hardware_serial(&usb_dir),
+        hardware_serial: raw_usb_serial(&usb_dir),
     }
 }
 
@@ -198,16 +225,26 @@ fn ascend_to_usb_device(start: &Path) -> Option<PathBuf> {
 ///
 /// The topology token is lowercased and NOTHING else is normalized: no trimming
 /// of digits, no re-ordering, no vendor-specific rewriting.
-fn usb_group_key(usb_dir: &Path) -> Option<String> {
+pub(super) fn usb_group_key(usb_dir: &Path) -> Option<String> {
     let token = usb_dir.file_name()?.to_str()?.trim().to_ascii_lowercase();
     (!token.is_empty()).then(|| format!("usb:{token}"))
 }
 
-/// The USB device's `serial` attribute, for support triage only.
-fn hardware_serial(usb_dir: &Path) -> Option<String> {
-    let serial = std::fs::read_to_string(usb_dir.join("serial")).ok()?;
-    let serial = serial.trim();
-    (!serial.is_empty()).then(|| serial.to_string())
+/// Discovery can observe a stuck device even after the engine rejects it.
+/// Read the cached diagnostic rather than taking the USB device's kernel lock.
+pub(super) fn cached_usb_serial(root: &Path, usb_dir: &Path) -> std::io::Result<Option<String>> {
+    let dev = std::fs::read_to_string(usb_dir.join("dev"))?;
+    let parse_error =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid USB dev number");
+    let (major, minor) = dev.trim().split_once(':').ok_or_else(parse_error)?;
+    let major = major.parse::<u32>().map_err(|_| parse_error())?;
+    let minor = minor.parse::<u32>().map_err(|_| parse_error())?;
+    let data = std::fs::read_to_string(root.join(format!("run/udev/data/c{major}:{minor}")))?;
+    Ok(data
+        .lines()
+        .find_map(|line| line.strip_prefix("E:ID_SERIAL_SHORT="))
+        .filter(|serial| !serial.is_empty())
+        .map(str::to_owned))
 }
 
 /// `/dev/video1` → `video1`. Anything that is not a `/dev/videoN` node yields
@@ -323,7 +360,18 @@ mod tests {
             fs::write(device_dir.join("idVendor"), "2ca3\n").expect("idVendor");
             fs::write(device_dir.join("idProduct"), "0023\n").expect("idProduct");
             if let Some(serial) = serial {
-                fs::write(device_dir.join("serial"), format!("{serial}\n")).expect("serial");
+                let minor = port.bytes().fold(0_u32, |key, byte| {
+                    key.wrapping_mul(31).wrapping_add(u32::from(byte))
+                });
+                let data = self.root.join("run/udev/data");
+                fs::create_dir_all(&data).expect("udev database");
+                fs::write(device_dir.join("dev"), format!("189:{minor}\n")).expect("dev");
+                fs::write(device_dir.join("serial"), format!("{serial}\n")).expect("live serial");
+                fs::write(
+                    data.join(format!("c189:{minor}")),
+                    format!("E:ID_SERIAL_SHORT={serial}\n"),
+                )
+                .expect("cached serial");
             }
             interface_dir
         }
@@ -603,6 +651,25 @@ mod tests {
     }
 
     // === the serial, and the Item C rule ====================================
+
+    #[test]
+    fn raw_hardware_serial_is_not_replaced_by_a_different_or_missing_udev_hint() {
+        let tree = SysfsTree::new("serial-provenance");
+        let interface = tree.usb_interface("5-1", "5-1:1.0", Some("cached-id"));
+        tree.video_node("video1", &interface);
+        let usb = interface.parent().unwrap();
+        let row = DiscoveredDevice::video("USB", "/dev/video1");
+        fs::write(usb.join("serial"), "raw-id\n").unwrap();
+        assert_eq!(
+            tree.identity_of(&row).hardware_serial.as_deref(),
+            Some("raw-id")
+        );
+        fs::remove_file(usb.join("dev")).unwrap();
+        assert_eq!(
+            tree.identity_of(&row).hardware_serial.as_deref(),
+            Some("raw-id")
+        );
+    }
 
     #[test]
     fn the_hardware_serial_is_read_but_never_enters_the_key() {
