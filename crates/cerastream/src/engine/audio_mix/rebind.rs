@@ -390,7 +390,11 @@ impl Rebind {
             return Err(invalid("audio-mix-inactive"));
         }
         // Where the audio sat tells a stalled encoder (tail full) from a stalled mixer (leg
-        // queue full) or audio that passed the encoder inputs unmatched (neither).
+        // queue full) or audio that passed the encoder inputs unmatched (neither). `ended`
+        // tells the last apart from a stream whose end already passed an encoder input.
+        let ended = taps
+            .iter()
+            .any(|(input, _)| input.pad_flags().contains(gst::PadFlags::EOS));
         let held: Vec<_> = queues
             .iter()
             .map(|queue| {
@@ -399,13 +403,14 @@ impl Rebind {
             })
             .collect();
         let (leg, held) = (&self.leg, held.join(" "));
-        let running = pipeline
-            .current_running_time()
-            .map(gst::ClockTime::nseconds);
+        let running = pipeline.current_running_time().map_or_else(
+            || "unknown".to_string(),
+            |time| format!("{}ns", time.nseconds()),
+        );
         cerastream_core::jlog!(
             Warning,
-            "audio-mix re-bind of {leg} refused after {limit:?}: encoder inputs reached={reached}, \
-             old audio ends at {out_end}ns, running time {running:?}ns, queued {held}"
+            "audio-mix re-bind of {leg} refused after {limit:?}: encoder inputs reached={reached} \
+             ended={ended}, old audio ends at {out_end}ns, running time {running}, queued {held}"
         );
         Err(drain_timeout(limit))
     }
