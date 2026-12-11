@@ -30,7 +30,8 @@ fi
 src_dir="${GST_PLUGINS_RS_SRC_DIR:-/tmp/gst-plugins-rs}"
 target_dir="${GST_PLUGINS_RS_TARGET_DIR:-/tmp/gst-plugins-rs-target}"
 
-# The build cache does not contain the checkout, so even a warm runner can hit GitLab's HTTP 500.
+# The build cache does not contain the checkout, so even a warm runner can hit a transient
+# GitLab 500, 502, 503 or 504. Every other failure (4xx, auth, DNS, missing tag) fails at once.
 for attempt in 1 2 3; do
   if clone_log="$(LC_ALL=C git clone --depth 1 --branch "${GST_PLUGINS_RS_REV}" \
     https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs.git "${src_dir}" 2>&1)"; then
@@ -40,11 +41,12 @@ for attempt in 1 2 3; do
     clone_status=$?
   fi
   printf '%s\n' "$clone_log" >&2
-  if [[ "$attempt" == 3 || ! "$clone_log" =~ The\ requested\ URL\ returned\ error:\ 500($|[[:space:]]) ]]; then
+  if [[ "$attempt" == 3 || ! "$clone_log" =~ The\ requested\ URL\ returned\ error:\ (500|502|503|504)($|[[:space:]]) ]]; then
     exit "$clone_status"
   fi
   delay=$((attempt * 2))
-  printf 'Retrying gst-plugins-rs clone in %s s after HTTP 500 (attempt %s/3 failed)\n' "$delay" "$attempt" >&2
+  printf 'Retrying gst-plugins-rs clone in %s s after HTTP %s (attempt %s/3 failed)\n' \
+    "$delay" "${BASH_REMATCH[1]}" "$attempt" >&2
   sleep "$delay"
 done
 actual_commit="$(git -C "${src_dir}" rev-parse HEAD)"

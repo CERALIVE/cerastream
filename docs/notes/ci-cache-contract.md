@@ -16,9 +16,9 @@ can make a restored artifact unsafe or stale.
 
 The CI plugin cache speeds up compilation but does not cache the source checkout.
 The Rust and generic boot jobs still clone from the authoritative upstream. The
-shared build script retries an HTTP 500 twice (after 2 and 4 seconds); exhausted
-retries, other clone errors, a mismatched pin, and an unloadable plugin all fail
-the job. `bash tests/ci/fallbackswitch-fetch-contract.sh` exercises the clone
+shared build script retries an HTTP 500, 502, 503 or 504 twice (after 2 and 4
+seconds); exhausted retries, other clone errors (including every 4xx), a mismatched
+pin, and an unloadable plugin all fail the job. `bash tests/ci/fallbackswitch-fetch-contract.sh` exercises the clone
 failure paths without depending on upstream availability.
 
 The release matrix runs inside `debian:${TARGET_SUITE}-slim`, so the cache paths
