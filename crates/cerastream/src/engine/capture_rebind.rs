@@ -87,9 +87,12 @@ pub(super) static REJOIN_SPEC: parking_lot::Mutex<
     Vec<(gst::Pipeline, cerastream_core::graph::GraphSpec)>,
 > = parking_lot::Mutex::new(Vec::new());
 
+mod edits;
 mod rejoin;
 mod secondary;
+pub(in crate::engine) use edits::CameraEdits;
 use rejoin::RebindJob;
+pub(in crate::engine) use secondary::PreparedSecondary;
 #[cfg(test)]
 pub(super) use secondary::PUSH_HELD;
 const REBIND_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -103,7 +106,8 @@ pub(super) enum ProbedCaptureLeg {
 /// re-splice a returned device's leg with the same parameters the start used, plus
 /// the per-device recovery lane that bounds the rebind loop.
 pub(crate) struct CaptureRebindCtx {
-    pub source_changes: BTreeMap<String, super::capture::hdmirx::node::SourceChanges>,
+    pub source_changes:
+        BTreeMap<String, std::sync::Arc<super::capture::hdmirx::node::SourceChanges>>,
     pub builds: BTreeMap<String, OwnedCaptureLegBuild>,
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
@@ -187,11 +191,18 @@ impl Session {
     /// (`engine::capture_bus_error`). Recording the id is what hands the leg to
     /// `plan_rejoins`, so a leg that skips this is unrecoverable for the session.
     /// Idempotent: a leg both reconcilers reach is recorded once.
-    pub(super) fn degrade_capture_leg(&mut self, id: &str) {
-        self.teardown_capture_leg(id);
+    fn plan_degrade(&mut self, id: &str, edits: &mut CameraEdits) {
+        edits.remove(self, id, true);
         if !self.degraded_inputs.iter().any(|d| d == id) {
             self.degraded_inputs.push(id.to_string());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn degrade_capture_leg(&mut self, id: &str) {
+        let mut edits = CameraEdits::default();
+        self.plan_degrade(id, &mut edits);
+        edits.run(None);
     }
 
     /// The `LossDisposition::EnterStandby` handler (Todo 7): the last real
@@ -202,9 +213,14 @@ impl Session {
     /// going dark, and the bitrate floor clamps down so the SRT stream survives
     /// on a non-zero feed. Publishes exactly ONE notice, reusing the existing
     /// `capture_video_error` code.
-    pub(super) fn enter_standby(&mut self, id: &str, cause: Option<CaptureCause>) -> Event {
-        self.degrade_capture_leg(id);
-        self.set_active_leg(STANDBY_LEG_ID);
+    fn plan_standby(
+        &mut self,
+        id: &str,
+        cause: Option<CaptureCause>,
+        edits: &mut CameraEdits,
+    ) -> Event {
+        self.plan_degrade(id, edits);
+        self.set_active_leg(STANDBY_LEG_ID, edits);
         self.standby_since = Some(std::time::SystemTime::now());
         if let Some(cause) = cause {
             if let Some(ctx) = self.rebind.as_mut() {
@@ -225,6 +241,14 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn enter_standby(&mut self, id: &str, cause: Option<CaptureCause>) -> Event {
+        let mut edits = CameraEdits::default();
+        let notice = self.plan_standby(id, cause, &mut edits);
+        edits.run(None);
+        notice
+    }
+
     /// Record a composition fault — the compositor refused a frame, or its
     /// PRIMARY leg failed — as ONE event against the input that actually broke.
     ///
@@ -243,12 +267,12 @@ impl Session {
     /// or an internal suspend to the secondary alone) is
     /// `engine/composition_suspend.rs`'s job, keyed off `mark_down`'s
     /// timestamp — see that module's doc comment.
-    fn fault_composition(&mut self, reason: &str) -> Option<Event> {
+    fn fault_composition(&mut self, reason: &str, edits: &mut CameraEdits) -> Option<Event> {
         let primary = self.composition.as_mut().map(|composition| {
             composition.mark_down();
             composition.primary_input_id.clone()
         })?;
-        self.degrade_capture_leg(&primary);
+        self.plan_degrade(&primary, edits);
         Some(capture_degraded_notice(
             &primary,
             &format!("composition primary lost: {reason}"),
@@ -265,7 +289,7 @@ impl Session {
     /// task already stopped on that flow return, so without a rebuild the
     /// composition re-refuses the very next frame. It is degraded SILENTLY: this
     /// is part of the primary's recovery, not an independent capture failure.
-    fn resume_composition(&mut self, rejoined: &str) {
+    fn resume_composition(&mut self, rejoined: &str, edits: &mut CameraEdits) {
         let secondary = match self.composition.as_mut() {
             Some(composition)
                 if composition.is_down() && composition.primary_input_id == rejoined =>
@@ -276,50 +300,10 @@ impl Session {
             _ => return,
         };
         if self.legs.iter().any(|leg| leg.id == secondary) {
-            self.degrade_capture_leg(&secondary);
+            self.plan_degrade(&secondary, edits);
             if let Some(ctx) = self.rebind.as_mut() {
                 ctx.lanes.entry(secondary).or_default().reset();
             }
-        }
-    }
-
-    /// Tear one capture leg's source subtree down: unlink and release its
-    /// `fallbackswitch` pad, bring its elements to NULL, drop them from the
-    /// pipeline, and forget the leg. Best-effort — a vanished device's elements
-    /// may already be in an error state.
-    fn teardown_capture_leg(&mut self, id: &str) {
-        self.remove_capture_leg(id, true, None);
-    }
-
-    fn remove_capture_leg(&mut self, id: &str, release_pad: bool, kept: Option<&CaptureRelease>) {
-        let Some(pos) = self.legs.iter().position(|l| l.id == id) else {
-            return;
-        };
-        let leg = self.legs.remove(pos);
-        if release_pad {
-            if let Some(peer) = leg.sink_pad.peer() {
-                let _ = peer.unlink(&leg.sink_pad);
-            }
-            if let Some(target) = self.capture_targets.get(id) {
-                target.release_pad(&leg.sink_pad);
-            }
-        }
-        // Tail first, as a bin orders it: a push parked in a full tail queue returns
-        // once that queue flushes; unlinking waits for all, so no push hits an unlinked pad.
-        for element in leg.elements.iter().rev() {
-            if let Some(kept) = kept {
-                kept.close(element);
-            } else {
-                let _ = element.set_state(gst::State::Null);
-            }
-        }
-        for element in &leg.elements {
-            let _ = self.pipeline.remove(element);
-        }
-        let _ = self.switch_engine.source_lost(id);
-        if let Some(ctx) = self.rebind.as_mut() {
-            ctx.record_self_release(id);
-            ctx.committed_at.remove(id);
         }
     }
 }
@@ -543,7 +527,10 @@ impl Engine {
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
 
-        let (mut notices, work) = self.plan_rebind_tick(registry);
+        let source_events = self.poll_source_changes();
+        let mut edits = CameraEdits::default();
+        let (mut notices, work) = self.plan_rebind_tick(registry, source_events, &mut edits);
+        edits.run(Some(&self.kept_capture));
         for job in work {
             // Custody of the job on its exact graph: refused once a matched Stop
             // cuts into camera work, and that graph's teardown waits for it.
@@ -573,7 +560,12 @@ impl Engine {
 
     /// The locked half of the tick: teardowns, the rejoin plan, and a SNAPSHOT of
     /// everything each rejoin's probe will need. Returns with the lock released.
-    fn plan_rebind_tick(&self, registry: Vec<DiscoveredDevice>) -> (Vec<Event>, Vec<RebindJob>) {
+    fn plan_rebind_tick(
+        &self,
+        registry: Vec<DiscoveredDevice>,
+        source_events: Option<source_change::SourceEvents>,
+        edits: &mut CameraEdits,
+    ) -> (Vec<Event>, Vec<RebindJob>) {
         let mut notices: Vec<Event> = Vec::new();
         let mut work: Vec<RebindJob> = Vec::new();
         {
@@ -593,7 +585,9 @@ impl Engine {
                 .as_ref()
                 .map(CaptureRebindCtx::now)
                 .unwrap_or_else(Instant::now);
-            notices.extend(session.reconcile_source_changes());
+            if let Some(events) = source_events {
+                notices.extend(events.apply_to(session, edits));
+            }
 
             if let Some(ctx) = session.rebind.as_mut() {
                 ctx.observe_present(&registry, now);
@@ -631,13 +625,15 @@ impl Engine {
                     &session.degraded_inputs,
                 );
                 if disposition == LossDisposition::EnterStandby {
-                    notices.push(session.enter_standby(id, None));
+                    notices.push(session.plan_standby(id, None, edits));
                 } else if disposition == LossDisposition::CompositionPrimaryLost {
-                    if let Some(event) = session.fault_composition("device vanished mid-stream") {
+                    if let Some(event) =
+                        session.fault_composition("device vanished mid-stream", edits)
+                    {
                         notices.push(event);
                     }
                 } else {
-                    session.degrade_capture_leg(id);
+                    session.plan_degrade(id, edits);
                     notices.push(capture_degraded_notice(
                         id,
                         "device vanished mid-stream",
@@ -649,7 +645,7 @@ impl Engine {
                 && session.active != STANDBY_LEG_ID
                 && actions.teardown.iter().any(|id| id == &session.active)
             {
-                session.repoint_active_to_first_leg();
+                session.plan_failover(edits);
             }
 
             let present_identity: Vec<(String, Option<String>)> = present
@@ -657,7 +653,7 @@ impl Engine {
                 .map(|d| (d.id.clone(), stable_identity(d)))
                 .collect();
             for device in &present {
-                if session.maybe_promote_operator_active(device, now) {
+                if session.maybe_promote_operator_active(device, now, edits) {
                     notices.push(capture_promoted_notice(&device.id));
                     break;
                 }
@@ -728,7 +724,7 @@ impl Session {
     /// Prefer a ranked capture input; fall over to the passive standby leg when
     /// none remains (Todo 7 closes the gap todo 6 deliberately left open — before
     /// standby existed this second tier was `legs.first()`, i.e. synthetic `a`).
-    pub(super) fn repoint_active_to_first_leg(&mut self) {
+    fn plan_failover(&mut self, edits: &mut CameraEdits) {
         let Some(first) = self.select_failover_leg().or_else(|| {
             self.legs
                 .iter()
@@ -737,12 +733,19 @@ impl Session {
         }) else {
             return;
         };
-        self.set_active_leg(&first);
+        self.set_active_leg(&first, edits);
+    }
+
+    #[cfg(test)]
+    pub(super) fn repoint_active_to_first_leg(&mut self) {
+        let mut edits = CameraEdits::default();
+        self.plan_failover(&mut edits);
+        edits.run(None);
     }
 
     /// The single active-pad actuator both the degrade fail-over and the
     /// operator-source re-promotion route through.
-    fn set_active_leg(&mut self, id: &str) -> bool {
+    fn set_active_leg(&mut self, id: &str, edits: &mut CameraEdits) -> bool {
         let pad = self.leg_pad(id).cloned();
         let (Some(switch), Some(pad)) = (&self.switch, pad) else {
             return false;
@@ -752,8 +755,7 @@ impl Session {
             cerastream_core::jlog!(Error, "capture automatic switch refused '{id}': {error}");
             return false;
         }
-        if let Err(error) = switch.set_property_checked("active-pad", &pad) {
-            cerastream_core::jlog!(Error, "capture automatic switch refused '{id}': {error}");
+        if !edits.select(self, switch, pad) {
             return false;
         }
         self.switch_engine = next_switch;
@@ -779,7 +781,12 @@ impl Session {
 
     /// Re-promote a rejoined `device` to active when it is the operator's intended
     /// source (matched by stable identity); no-op if already active or switched away.
-    fn maybe_promote_operator_active(&mut self, device: &DiscoveredDevice, now: Instant) -> bool {
+    fn maybe_promote_operator_active(
+        &mut self,
+        device: &DiscoveredDevice,
+        now: Instant,
+        edits: &mut CameraEdits,
+    ) -> bool {
         let Some(intent) = self.rebind.as_ref().and_then(|c| c.operator_active.clone()) else {
             return false;
         };
@@ -795,7 +802,7 @@ impl Session {
         {
             return false;
         }
-        if !self.set_active_leg(&device.id) {
+        if !self.set_active_leg(&device.id, edits) {
             return false;
         }
         if let Some(ctx) = self.rebind.as_mut() {

@@ -5,6 +5,31 @@
 use super::*;
 
 impl Engine {
+    /// Expiry never takes lifecycle or waits for a native receipt.
+    pub(super) fn expire_slot(&self, owner: &Arc<()>) {
+        let mut inner = self.inner.lock();
+        let matches = |slot: &SessionRetirement| Arc::ptr_eq(&slot.deadline_owner, owner);
+        if !inner.retiring.as_ref().is_some_and(matches) {
+            return;
+        }
+        self.expire_matched_slot(&mut inner);
+    }
+
+    pub(in crate::engine) fn expire_matched_slot(&self, inner: &mut Inner) {
+        self.reap_session_retirement(inner);
+        if let Some(slot) = inner.retiring.as_mut() {
+            let current = slot.retained_id().is_none() && slot.idle_reload.is_none();
+            if !slot.failed() {
+                slot.fail(RetirementFailure::Deadline);
+            }
+            self.reap_session_retirement(inner);
+            if current {
+                self.quarantine_current(inner);
+            }
+        }
+        self.runner.changed.notify_waiters();
+    }
+
     /// The tick's reap: it never blocks on `inner`, and it leaves an accepted
     /// current identity's reap and exit to the runner, in one hold.
     pub(in crate::engine) fn poll_session_retirement(&self) -> bool {
@@ -20,7 +45,13 @@ impl Engine {
     pub(in crate::engine) fn reap_session_retirement(&self, inner: &mut Inner) -> bool {
         let reaped = self.reap_slot(inner);
         // Vacancy and the recorded end change here without a lifecycle edge.
-        self.publish_authority(inner);
+        if !inner
+            .retiring
+            .as_ref()
+            .is_some_and(|slot| slot.quiet_shutdown)
+        {
+            self.publish_authority(inner);
+        }
         reaped
     }
 
@@ -36,6 +67,7 @@ impl Engine {
             }
             let identity = retiring.identity();
             let stop_pending = retiring.stop_pending;
+            let quiet_shutdown = std::mem::take(&mut retiring.quiet_shutdown);
             let dropped = match (&retiring.failure, retiring.idle_reload.as_mut()) {
                 (Some(failure), Some(reload)) => {
                     let (error, agreement) = match failure {
@@ -54,6 +86,8 @@ impl Engine {
             };
             // Quarantine is final for the process: the slot keeps the identity.
             if let Some(identity) = identity {
+                let entering = inner.state != StreamState::Stopping;
+                inner.write_state(StreamState::Stopping);
                 let id = identity.0.id.clone();
                 self.end_identity(
                     inner,
@@ -62,10 +96,10 @@ impl Engine {
                     stop_pending,
                     Holder::KeptSlot,
                     |_, settlement| {
-                        settlement.map(|settlement| {
+                        (entering || settlement.is_some() || quiet_shutdown).then(|| {
                             Event::status(StreamState::Stopping, false, None)
-                                .with_attempt(Some(id))
-                                .with_stop_settlement(Some(settlement))
+                                .with_attempt(settlement.as_ref().map(|_| id))
+                                .with_stop_settlement(settlement)
                         })
                     },
                 );

@@ -121,32 +121,65 @@ impl Engine {
 }
 
 impl PreparedSecondary {
-    /// Enrol the replacement in the old secondary's place, then `write_layout`.
-    /// A failure says what it left of the old camera's link: never moved,
-    /// relinked, or not relinked.
-    pub(in crate::engine) fn commit(
-        self,
-        session: &mut Session,
-        kept: &crate::engine::mic_routes::CaptureRelease,
-        write_layout: impl FnOnce(&mut Session) -> Result<(), EngineError>,
-    ) -> Result<Vec<Event>, ChangeFailure> {
-        let Self { job, leg } = self;
-        if session.session_id != job.session_id {
+    pub(in crate::engine) fn plan(self, session: &Session) -> Result<SecondarySwap, ChangeFailure> {
+        if session.session_id != self.job.session_id || session.pipeline != self.job.pipeline {
             return Err(EngineError::NotStreaming.into());
         }
-        let mut switch = prepare_switch(session, &job)
+        let admitted = session
+            .native
+            .steps()
+            .open()
+            .ok_or(EngineError::StartCancelled)?;
+        let switch = prepare_switch(session, &self.job)
             .map_err(|e| EngineError::Internal(format!("composition secondary refused: {e}")))?;
         let old_pad = session
             .legs
             .iter()
-            .find(|leg| leg.id == job.route_id)
+            .find(|leg| leg.id == self.job.route_id)
             .map(|leg| leg.sink_pad.clone());
+        Ok(SecondarySwap {
+            prepared: self,
+            admitted,
+            switch,
+            old_pad,
+        })
+    }
+}
+
+pub(in crate::engine) struct SecondarySwap {
+    prepared: PreparedSecondary,
+    admitted: crate::engine::audio_mix::Opening,
+    switch: cerastream_core::switching::SwitchEngine,
+    old_pad: Option<gstreamer::Pad>,
+}
+
+pub(in crate::engine) struct StagedSecondary {
+    job: RebindJob,
+    admitted: crate::engine::audio_mix::Opening,
+    switch: cerastream_core::switching::SwitchEngine,
+    leg: super::RealizedCaptureLeg,
+    old_stream: Option<HeldPush>,
+    old_peer: Option<gstreamer::Pad>,
+    reused: bool,
+}
+
+impl SecondarySwap {
+    pub(in crate::engine) fn stage(
+        self,
+        kept: &crate::engine::mic_routes::CaptureRelease,
+    ) -> Result<StagedSecondary, ChangeFailure> {
+        let Self {
+            prepared: PreparedSecondary { job, leg },
+            admitted,
+            switch,
+            old_pad,
+        } = self;
         let old_peer = old_pad.as_ref().and_then(gstreamer::Pad::peer);
         let reused = old_pad.is_some();
         // An unlinked push would stop the old camera's streaming task before
         // rollback had a chance to restore the peer. That task owns its pad's
         // stream lock while it runs, so its next push is held at the pad
-        // instead: nothing here waits on the camera under `inner`.
+        // instead, while the graph permit prevents concurrent retirement.
         let old_stream = old_peer.as_ref().map(HeldPush::at);
         let mut relinked = Restoration::NeverChanged;
         let attached = if let Some(pad) = &old_pad {
@@ -170,43 +203,74 @@ impl PreparedSecondary {
             reason: error.to_string(),
             restoration: relinked,
         })?;
-        let started = leg
-            .elements
-            .iter()
-            .rev()
-            .try_for_each(|element| {
-                element
-                    .sync_state_with_parent()
-                    .map_err(|e| EngineError::Internal(format!("start composition secondary: {e}")))
-            })
-            .and_then(|()| write_layout(session));
-        if let Err(error) = started {
-            if let Some(peer) = leg.sink_pad.peer() {
-                let _ = peer.unlink(&leg.sink_pad);
-            }
-            if !reused {
-                job.target.release_pad(&leg.sink_pad);
-            }
-            let restoration = relink(old_peer.as_ref(), &leg.sink_pad);
-            drop(old_stream);
-            for element in &leg.elements {
-                kept.close(element);
-                let _ = job.pipeline.remove(element);
-            }
+        let staged = StagedSecondary {
+            job,
+            admitted,
+            switch,
+            leg,
+            old_stream,
+            old_peer,
+            reused,
+        };
+        if let Err(error) = staged.leg.elements.iter().rev().try_for_each(|element| {
+            element
+                .sync_state_with_parent()
+                .map_err(|e| EngineError::Internal(format!("start composition secondary: {e}")))
+        }) {
             return Err(ChangeFailure {
                 reason: error.to_string(),
-                restoration,
+                restoration: staged.rollback(kept),
             });
         }
-        session.remove_capture_leg(&job.route_id, !reused, Some(kept));
-        if let Some(held) = old_stream {
+        Ok(staged)
+    }
+}
+
+impl StagedSecondary {
+    pub(in crate::engine) fn matches(&self, session: &Session) -> bool {
+        session.session_id == self.job.session_id
+            && session.pipeline == self.job.pipeline
+            && session.composition.is_some()
+            && session
+                .legs
+                .iter()
+                .find(|leg| leg.id == self.job.route_id)
+                .map(|leg| &leg.sink_pad)
+                == self.reused.then_some(&self.leg.sink_pad)
+    }
+
+    pub(in crate::engine) fn rollback(
+        self,
+        kept: &crate::engine::mic_routes::CaptureRelease,
+    ) -> Restoration {
+        if let Some(peer) = self.leg.sink_pad.peer() {
+            let _ = peer.unlink(&self.leg.sink_pad);
+        }
+        if !self.reused {
+            self.job.target.release_pad(&self.leg.sink_pad);
+        }
+        let restoration = relink(self.old_peer.as_ref(), &self.leg.sink_pad);
+        drop(self.old_stream);
+        let mut edits = super::CameraEdits::default();
+        edits.discard(self.admitted, self.job.pipeline, self.leg.elements);
+        edits.run(Some(kept));
+        restoration
+    }
+
+    pub(in crate::engine) fn install(
+        mut self,
+        session: &mut Session,
+        edits: &mut super::CameraEdits,
+    ) -> Vec<Event> {
+        edits.remove(session, &self.job.route_id, !self.reused);
+        if let Some(held) = self.old_stream.take() {
             held.until_closed();
         }
-        let _ = switch.source_lost(&job.route_id);
-        session.switch_engine = switch;
+        let _ = self.switch.source_lost(&self.job.route_id);
+        session.switch_engine = self.switch;
         let mut notices = Vec::new();
-        record_attached(&mut notices, session, &job, leg);
-        Ok(notices)
+        record_attached(&mut notices, session, &self.job, self.leg, edits);
+        notices
     }
 }
 

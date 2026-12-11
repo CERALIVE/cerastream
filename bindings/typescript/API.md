@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export                | Kind  | Value / Type                                                 |
 | --------------------- | ----- | ------------------------------------------------------------ |
 | `PROTOCOL_VERSION`    | const | `"cerastream-ipc/1"`                                         |
-| `SCHEMA_VERSION`      | const | `"0.18.0"` (package `2026.9.6`)                              |
+| `SCHEMA_VERSION`      | const | `"0.31.0"`; additive within `cerastream-ipc/1`               |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR`     | const | `"/run/cerastream"`                                          |
 | `IPC_DIR_ENV`         | const | `"CERASTREAM_IPC_DIR"`                                       |
@@ -161,8 +161,12 @@ Also additive (`change-receipt`): the `changeConfigParamsSchema` `receipt` flag,
 `ChangeReceipt` and `ackChangeReceiptResultSchema` / `AckChangeReceiptResult`
 for `get-change-receipt` and `ack-change-receipt`, plus the
 `CHANGE_RECEIPT_CAPACITY`, `CHANGE_RECEIPT_KEY_REQUIRED` and
-`CHANGE_RECEIPT_DUPLICATE` tokens. Only a `settled` receipt is a verdict. Kept
-out of `V1_METHODS`.
+`CHANGE_RECEIPT_DUPLICATE` tokens. Only a `settled` receipt is a verdict. A full
+receipt table refuses `change-config` with `cerastream.state.change_receipt_capacity`
+(`-32011`), not the Start reservation code. Older receipt-capable engines use
+`cerastream.state.attempt_capacity` (`-32009`); both carry
+`data.reason: "change-receipt-capacity"`. Acknowledge settled receipts before
+retrying. Kept out of `V1_METHODS`.
 
 ## `events.ts` — the nine event payloads
 
@@ -230,6 +234,20 @@ what `client.start()` accepts.
 `getCapabilities`, `changeConfig`, `subscribeEvents`, `previewSession`, `close`,
 and the optional `getChangeReceipt` and `ackChangeReceipt` (gate on
 `CHANGE_RECEIPT_FEATURE`).
+
+### Stop quarantine
+
+The client returns the targeted `stop` outcome without translating
+`quarantined` into an exception. A matching quarantine, including one
+observed later in authority `last_end` or `stop_settlement`, means the
+engine could not verify release and will keep Start blocked in that
+instance. A Stop retry cannot clear it. After the streaming service
+restarts, require a fresh authority snapshot with `vacant: true` from
+the replacement instance before offering Start. Treat `previous_stream`
+as history, not readiness or success of the old Stop. Finish client-owned
+cleanup before offering Start. A reply or a final status may be missing;
+`retiring`, a disconnect, or an ordinary status heartbeat is not release
+proof. See the [Stop and shutdown limits](../../docs/notes/session-retirement.md#known-stop-and-shutdown-limits).
 
 ### `onDisconnect` contract
 

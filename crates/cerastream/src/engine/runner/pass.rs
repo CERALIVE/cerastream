@@ -12,7 +12,7 @@ impl crate::engine::Inner {
             || self
                 .retiring
                 .as_ref()
-                .is_some_and(|slot| slot.retained_id().is_none())
+                .is_some_and(|slot| slot.ready_to_reap())
     }
 
     pub(super) fn pass_mark(&self) -> PassMark {

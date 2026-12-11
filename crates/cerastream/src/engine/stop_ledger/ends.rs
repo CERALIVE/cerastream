@@ -59,7 +59,7 @@ impl Engine {
                 {
                     self.project(inner, StreamState::Idle, Step::Ending);
                 }
-                Holder::ReleasedSlot | Holder::KeptSlot => {}
+                Holder::ReleasedSlot | Holder::KeptSlot | Holder::KeptCurrent => {}
             }
             inner.last_end = Some(StreamEnd {
                 stream_id: record.id.clone(),
@@ -98,6 +98,7 @@ impl Engine {
         inner
             .stop_ledger
             .mark_published(&pending.record, pending.claim.token);
+        pending.record.deadline.lock().take();
         inner.stop_ledger.pending = None;
         pending.record.changed.notify_waiters();
     }
@@ -106,7 +107,14 @@ impl Engine {
     /// it and the caller's `edge` is published as before; with no slot, the end is
     /// claimed now and `edge` is the frame that publishes it.
     pub(in crate::engine) fn end_current(&self, inner: &mut Inner, edge: Option<Event>) {
+        let quarantined = inner.quarantined();
+        if quarantined && inner.retiring.is_none() {
+            return;
+        }
         if let Some(slot) = inner.retiring.as_mut() {
+            if quarantined {
+                slot.keep_quarantined();
+            }
             if let Some(owner) = inner.attempt_owner.take() {
                 slot.track_attempt(owner);
             }

@@ -253,7 +253,7 @@ pub struct ChangeConfigResult {
     pub reason: Option<String>,
 }
 
-/// `error.data.reason` beside `cerastream.state.attempt_capacity`: the receipt
+/// `error.data.reason` beside `cerastream.state.change_receipt_capacity`: the receipt
 /// table is full, so a receipt-keeping change was refused before it started.
 pub const CHANGE_RECEIPT_CAPACITY: &str = "change-receipt-capacity";
 /// `cerastream.params.invalid` prefix: `receipt` without `stream_id` and `attempt_id`.

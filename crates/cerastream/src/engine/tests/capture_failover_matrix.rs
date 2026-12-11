@@ -604,7 +604,7 @@ fn matrix_source_change_last_hdmi() {
         .source_changes
         .insert(
             "hdmi".into(),
-            super::capture::hdmirx::node::SourceChanges::Mock(AtomicBool::new(true)),
+            super::capture::hdmirx::node::SourceChanges::Mock(AtomicBool::new(true)).into(),
         );
     matrix.engine.capture_rebind_tick();
     matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["hdmi"]);

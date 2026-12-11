@@ -38,7 +38,7 @@ use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
-use super::{teardown_off_worker, Engine, Inner, Session};
+use super::{Engine, Inner, Session};
 
 mod failed_launch;
 mod projection;
@@ -155,22 +155,6 @@ async fn play_graph(
     })
     .await
     .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
-}
-
-// Preserve the legacy partial-Start unwind. Scoped graphs use retained release.
-async fn unwind_legacy_start(inner: &parking_lot::Mutex<Inner>, session: &mut Session) {
-    inner.lock().assembling = None;
-    let pipeline = session.pipeline.clone();
-    let transport = Arc::clone(&session.transport);
-    let router = session.allocation_router.take();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(router) = router {
-            router.close();
-        }
-        let _ = pipeline.set_state(gst::State::Null);
-        transport.stop();
-    })
-    .await;
 }
 
 impl Engine {
@@ -514,7 +498,7 @@ impl Engine {
             )
             .await
         {
-            return Err(self.fail_built(e, session, false, launch).await);
+            return Err(self.fail_built(e, session, launch).await);
         }
         if cancelled() {
             self.retire_failed_start(session, launch);
@@ -529,7 +513,7 @@ impl Engine {
         )
         .await
         {
-            return Err(self.fail_built(e, session, true, launch).await);
+            return Err(self.fail_built(e, session, launch).await);
         }
         if cancelled() {
             self.retire_failed_start(session, launch);
@@ -547,13 +531,13 @@ impl Engine {
         // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
         // while status still reports the requested input.
         if let Err(error) = session.reassert_active_pad() {
-            return Err(self.fail_built(error, session, true, launch).await);
+            return Err(self.fail_built(error, session, launch).await);
         }
 
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
                 let error = EngineError::ParamsInvalid(error.to_string());
-                return Err(self.fail_built(error, session, true, launch).await);
+                return Err(self.fail_built(error, session, launch).await);
             }
         }
 
@@ -749,7 +733,8 @@ impl Engine {
             // The bus thread's only reach into engine state, and it degrades a leg
             // under the SAME lock the run-loop ticks take — so a bus-error degrade
             // and a hotplug degrade can never double-process one leg.
-            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner), gst_bus.clone());
+            let capture_errors = CaptureErrorRouter::new(Arc::clone(&self.inner), gst_bus.clone())
+                .with_kept(Arc::clone(&self.kept_capture));
             let stop = Arc::clone(&session.bus_stop);
             session.bus_thread = Some(thread::spawn(move || {
                 bus_loop(gst_bus, bus, levels, capture_errors, stop);

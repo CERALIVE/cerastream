@@ -104,3 +104,47 @@ async fn stop_cut_in_failed_live_send_does_not_spool_or_reconnect() {
 async fn stop_cut_in_failed_replay_does_not_request_reconnect() {
     failure_after_match(true).await;
 }
+
+#[test]
+fn a_send_returning_after_quarantine_does_not_announce_resume() {
+    gst::init().unwrap();
+    let mut h = Harness::new(true, None, None);
+    let mut stream = LegacyStream::new().unwrap();
+    stream.mark_committed();
+    h.engine.inner.lock().legacy_stream = Some(stream);
+    let worker = EgressWorker {
+        ctx: h.engine.egress_ctx(),
+        ..h.worker()
+    };
+    let payload = ts_chunk(1);
+    let mut resume_pending = true;
+    assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
+    worker.on_ring_sent(&mut resume_pending);
+    assert!(matches!(
+        h.drain_events().as_slice(),
+        [Event::Status {
+            streaming: true,
+            ..
+        }]
+    ));
+
+    // This callback runs after admission but before send returns successfully.
+    let engine = Arc::clone(&h.engine);
+    *h.link.on_send.lock() = Some(Box::new(move || {
+        let mut inner = engine.inner.lock();
+        inner.record_untargeted_stop();
+        engine.quarantine_current(&mut inner);
+        assert!(inner.quarantined());
+        true
+    }));
+    h.down.store(true, Ordering::Release);
+    resume_pending = true;
+    assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
+    h.drain_events();
+    worker.on_ring_sent(&mut resume_pending);
+    let events = h.drain_events();
+    assert!(
+        events.is_empty(),
+        "a send announced resume after terminal quarantine: {events:?}"
+    );
+}

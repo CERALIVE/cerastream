@@ -41,6 +41,7 @@ use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StreamState;
 use cerastream_ipc::EventBus;
 
+use super::CameraEdits;
 use crate::engine::capture::{capture_leg_spec, CaptureLegBuild, CaptureLegSpecError};
 use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::capture_resilience::loss_policy::{
@@ -243,6 +244,14 @@ pub(crate) struct CaptureErrorRouter {
     inner: Option<Arc<Mutex<Inner>>>,
     /// The bus of the one graph whose errors this router acts on.
     graph: Option<gst::Bus>,
+    kept: Option<Arc<crate::engine::mic_routes::CaptureRelease>>,
+}
+
+struct Cause {
+    leg: Option<String>,
+    egress: bool,
+    composition: bool,
+    source_changed: bool,
 }
 
 impl CaptureErrorRouter {
@@ -250,7 +259,16 @@ impl CaptureErrorRouter {
         Self {
             inner: Some(inner),
             graph: Some(graph),
+            kept: None,
         }
+    }
+
+    pub(in crate::engine) fn with_kept(
+        mut self,
+        kept: Arc<crate::engine::mic_routes::CaptureRelease>,
+    ) -> Self {
+        self.kept = Some(kept);
+        self
     }
 
     /// Test entry: the router of the live session's own graph.
@@ -264,6 +282,7 @@ impl CaptureErrorRouter {
         Self {
             inner: Some(inner),
             graph,
+            kept: None,
         }
     }
 
@@ -296,34 +315,81 @@ impl CaptureErrorRouter {
             return Some(raw_capture_error(reason));
         };
         let leg = attribute_bus_error(src);
-        let egress_origin = leg.is_none() && names_egress_leg(src);
-        // The lock covers the decision + teardown + bookkeeping only; the caller
-        // publishes after it is released, matching the run-loop ticks' shape.
+        let (pipeline, generation, composition, watch) = {
+            let guard = inner.lock();
+            let Some(session) = guard.session.as_ref() else {
+                return Some(raw_capture_error(reason));
+            };
+            (
+                session.pipeline.clone(),
+                session.session_id.clone(),
+                session
+                    .composition
+                    .as_ref()
+                    .map(|comp| comp.element.clone()),
+                session
+                    .rebind
+                    .as_ref()
+                    .and_then(|ctx| ctx.source_changes.get(leg.as_ref()?))
+                    .cloned(),
+            )
+        };
+        if pipeline.bus() != self.graph {
+            return None;
+        }
+        let cause = Cause {
+            egress: leg.is_none() && names_egress_leg(src),
+            composition: composition
+                .as_ref()
+                .is_some_and(|element| names_element(src, element)),
+            source_changed: watch.is_some_and(|watch| watch.take_changed().unwrap_or(false)),
+            leg,
+        };
         let mut guard = inner.lock();
+        if guard
+            .session
+            .as_ref()
+            .is_none_or(|session| session.session_id != generation || session.pipeline != pipeline)
+        {
+            return None;
+        }
+        let mut edits = CameraEdits::default();
+        let event = Self::plan_error(&mut guard, reason, cause, &mut edits);
+        drop(guard);
+        edits.run(self.kept.as_deref());
+        event
+    }
+
+    fn plan_error(
+        guard: &mut Inner,
+        reason: &str,
+        cause: Cause,
+        edits: &mut CameraEdits,
+    ) -> Option<Event> {
+        let Cause {
+            leg,
+            egress,
+            composition,
+            source_changed,
+        } = cause;
         let stopped = guard.operator_stop_matched();
         let Some(session) = guard.session.as_mut() else {
             return Some(raw_capture_error(reason));
         };
-        // Only the live graph's own errors act on the live session's legs.
-        if session.pipeline.bus() != self.graph {
-            return None;
-        }
-        if leg.is_none() && (egress_origin || session.egress.down.load(atomic::Ordering::Acquire)) {
+        if leg.is_none() && (egress || session.egress.down.load(atomic::Ordering::Acquire)) {
             return Some(egress_transport_error(reason));
         }
-        let composition_origin = session
-            .composition
-            .as_ref()
-            .is_some_and(|composition| names_element(src, &composition.element));
         // A matched Stop leaves this graph's cameras to its retirement.
-        if stopped && (leg.is_some() || composition_origin) {
+        if stopped && (leg.is_some() || composition) {
             return None;
         }
-        if let Some(event) = leg
-            .as_deref()
-            .and_then(|id| session.source_change_before_bus_error(id))
-        {
-            return Some(event);
+        if let Some(id) = leg.as_ref().filter(|_| source_changed) {
+            if let Some(event) = session
+                .apply_source_changes(std::slice::from_ref(id), edits)
+                .pop()
+            {
+                return Some(event);
+            }
         }
         let live = if session.mode == SessionMode::Passthrough {
             vec![session.active.clone()]
@@ -340,7 +406,7 @@ impl CaptureErrorRouter {
                 .composition
                 .as_ref()
                 .is_some_and(|composition| composition.is_down()),
-            composition_origin,
+            composition_origin: composition,
             leg: leg.as_deref(),
             live_capture_ids: &live,
             degraded_ids: &session.degraded_inputs,
@@ -352,9 +418,7 @@ impl CaptureErrorRouter {
                 };
                 if guard.intent.pending.is_some()
                     || guard.change_in_flight
-                    || super::super::passthrough_suspend::request_passthrough_suspend(
-                        &mut guard, &id,
-                    )
+                    || super::super::passthrough_suspend::request_passthrough_suspend(guard, &id)
                 {
                     None
                 } else {
@@ -362,7 +426,7 @@ impl CaptureErrorRouter {
                 }
             }
             BusErrorDisposition::CompositionFault => session
-                .fault_composition(reason)
+                .fault_composition(reason, edits)
                 .or_else(|| Some(raw_capture_error(reason))),
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
@@ -370,15 +434,15 @@ impl CaptureErrorRouter {
                 let Some(id) = leg else {
                     return Some(raw_capture_error(reason));
                 };
-                Some(session.enter_standby(&id, None))
+                Some(session.plan_standby(&id, None, edits))
             }
             BusErrorDisposition::Degrade => {
                 let Some(id) = leg else {
                     return Some(raw_capture_error(reason));
                 };
-                session.degrade_capture_leg(&id);
+                session.plan_degrade(&id, edits);
                 if session.active == id {
-                    session.repoint_active_to_first_leg();
+                    session.plan_failover(edits);
                 }
                 Some(capture_degraded_notice(
                     &id,

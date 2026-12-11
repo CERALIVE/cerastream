@@ -2,6 +2,53 @@ use cerastream_ipc::events::TransitionKind;
 
 use super::*;
 
+#[tokio::test]
+async fn recovery_publishes_quarantine_while_the_meter_is_held() {
+    let pending = PendingStop::hold(false).await;
+    let (mut observer, _) = lifecycle_authority::observe(&pending.server).await;
+    pending.engine.set_change_deadlines(ChangeDeadlines {
+        teardown_ms: 0,
+        ..ChangeDeadlines::PRODUCTION
+    });
+    *pending.engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    let (locked, entered) = oneshot::channel();
+    let (unlock, held) = oneshot::channel::<()>();
+    let meter = Arc::clone(&pending.engine.audio_meter);
+    let holder = std::thread::spawn(move || {
+        let _guard = meter.lock();
+        locked.send(()).unwrap();
+        let _ = held.blocking_recv();
+    });
+    entered.await.unwrap();
+    let (mut stopping, _) = crate::engine::meter_bridge::seam::arm(&pending.engine.audio_meter);
+    lifecycle_authority::request_transition(&pending.engine, TransitionKind::Suspend);
+    timeout(Duration::from_secs(3), stopping.recv())
+        .await
+        .expect("recovery reached the meter")
+        .expect("the meter entry signal");
+    let retained = {
+        let inner = pending.engine.inner.lock();
+        inner.session.is_none() && inner.retiring.is_some()
+    };
+    let end = timeout(
+        Duration::from_secs(3),
+        lifecycle_authority::until(&mut observer, |frame| {
+            frame["last_end"]["stream_id"] == pending.id
+        }),
+    )
+    .await;
+    drop(unlock);
+    holder.join().unwrap();
+    assert!(
+        retained,
+        "the meter blocked recovery before the retirement slot"
+    );
+    pending.release.send(()).expect("release the old graph");
+    let end = end.expect("recovery stored a failure but did not publish quarantine");
+    lifecycle_authority::assert_end(&end, &pending.id, "quarantined", "engine");
+    lifecycle_authority::assert_view(&end, "stopping", Some(&pending.id), false);
+}
+
 pub(super) async fn change_config_timeout(quarantine: bool) -> PendingStop {
     let mut pending = PendingStop::hold(quarantine).await;
     let mut config_events = Peer::connect(&pending.server).await;
