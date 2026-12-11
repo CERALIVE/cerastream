@@ -24,7 +24,7 @@ file is the F1 audit reference.
 | Export                | Kind  | Value / Type                                                 |
 | --------------------- | ----- | ------------------------------------------------------------ |
 | `PROTOCOL_VERSION`    | const | `"cerastream-ipc/1"`                                         |
-| `SCHEMA_VERSION`      | const | `"0.18.0"` (package `2026.9.6`)                              |
+| `SCHEMA_VERSION`      | const | `"0.31.0"`; additive within `cerastream-ipc/1`               |
 | `COMPOSITION_FEATURE` | const | `"composition"` (catalog token; gate on the engine response) |
 | `DEFAULT_IPC_DIR`     | const | `"/run/cerastream"`                                          |
 | `IPC_DIR_ENV`         | const | `"CERASTREAM_IPC_DIR"`                                       |
@@ -161,8 +161,12 @@ Also additive (`change-receipt`): the `changeConfigParamsSchema` `receipt` flag,
 `ChangeReceipt` and `ackChangeReceiptResultSchema` / `AckChangeReceiptResult`
 for `get-change-receipt` and `ack-change-receipt`, plus the
 `CHANGE_RECEIPT_CAPACITY`, `CHANGE_RECEIPT_KEY_REQUIRED` and
-`CHANGE_RECEIPT_DUPLICATE` tokens. Only a `settled` receipt is a verdict. Kept
-out of `V1_METHODS`.
+`CHANGE_RECEIPT_DUPLICATE` tokens. Only a `settled` receipt is a verdict. A full
+receipt table refuses `change-config` with `cerastream.state.change_receipt_capacity`
+(`-32011`), not the Start reservation code. Older receipt-capable engines use
+`cerastream.state.attempt_capacity` (`-32009`); both carry
+`data.reason: "change-receipt-capacity"`. Acknowledge settled receipts before
+retrying. Kept out of `V1_METHODS`.
 
 ## `events.ts` — the nine event payloads
 

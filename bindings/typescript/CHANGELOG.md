@@ -31,6 +31,14 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
+## [Unreleased] - schema 0.31.0
+
+- A full change receipt table (32) refuses a receipt-keeping `change-config`
+  with `cerastream.state.change_receipt_capacity` (`-32011`) instead of
+  `cerastream.state.attempt_capacity` (`-32009`), which stays the Start
+  reservation code. `data.reason` is still `change-receipt-capacity`; match it
+  to handle schema 0.30.0 engines too.
+
 ## [2026.12.1] - schema 0.30.0 (unreleased)
 
 - Change receipts (`change-receipt`): a `change-config` with `receipt: true`,

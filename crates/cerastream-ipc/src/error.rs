@@ -5,7 +5,7 @@
 //! * **Tier 1** — synchronous RPC errors ([`RpcErrorCode`]). A stable string
 //!   `error.data.code` namespaced `cerastream.<domain>.<reason>` plus a numeric
 //!   JSON-RPC `error.code`. These mirror `rpcErrorCodeSchema` in the TS bindings;
-//!   the eight-member enum is **frozen** (additive-only within the protocol major).
+//!   the enum is additive-only within the protocol major.
 //! * **Tier 2** — asynchronous runtime `error` events ([`ProcessErrorCode`]),
 //!   which map 1:1 onto CeraUI's `PROCESS_ERROR_CODES` (the transitional stderr
 //!   table), so Task 32 is a table swap rather than a rewrite.
@@ -45,6 +45,8 @@ pub enum RpcErrorCode {
     StateAttemptCapacity,
     #[serde(rename = "cerastream.state.stop_retiring")]
     StateStopRetiring,
+    #[serde(rename = "cerastream.state.change_receipt_capacity")]
+    StateChangeReceiptCapacity,
     #[serde(rename = "cerastream.device.not_found")]
     DeviceNotFound,
     #[serde(rename = "cerastream.audio.device_not_found")]
@@ -70,6 +72,7 @@ impl RpcErrorCode {
             Self::StateStartCancelled => "cerastream.state.start_cancelled",
             Self::StateAttemptCapacity => "cerastream.state.attempt_capacity",
             Self::StateStopRetiring => "cerastream.state.stop_retiring",
+            Self::StateChangeReceiptCapacity => "cerastream.state.change_receipt_capacity",
             Self::DeviceNotFound => "cerastream.device.not_found",
             Self::AudioDeviceNotFound => "cerastream.audio.device_not_found",
             Self::BitrateOutOfRange => "cerastream.bitrate.out_of_range",
@@ -93,6 +96,7 @@ impl RpcErrorCode {
             Self::StateStartCancelled => -32008,
             Self::StateAttemptCapacity => -32009,
             Self::StateStopRetiring => -32010,
+            Self::StateChangeReceiptCapacity => -32011,
             Self::DeviceNotFound => -32003,
             Self::AudioDeviceNotFound => -32006,
             Self::BitrateOutOfRange => -32004,
@@ -102,7 +106,7 @@ impl RpcErrorCode {
     }
 
     /// The Tier-1 codes, in schema.md order (count-assertion source).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ProtocolUnsupportedVersion,
         Self::ParamsInvalid,
         Self::StateNotStreaming,
@@ -111,6 +115,7 @@ impl RpcErrorCode {
         Self::StateStartCancelled,
         Self::StateAttemptCapacity,
         Self::StateStopRetiring,
+        Self::StateChangeReceiptCapacity,
         Self::DeviceNotFound,
         Self::AudioDeviceNotFound,
         Self::BitrateOutOfRange,
@@ -335,9 +340,8 @@ impl EngineError {
             Self::AlreadyStreaming => RpcErrorCode::StateAlreadyStreaming,
             Self::NotOwner => RpcErrorCode::StateNotOwner,
             Self::StartCancelled => RpcErrorCode::StateStartCancelled,
-            Self::AttemptCapacity | Self::ChangeReceiptCapacity => {
-                RpcErrorCode::StateAttemptCapacity
-            }
+            Self::AttemptCapacity => RpcErrorCode::StateAttemptCapacity,
+            Self::ChangeReceiptCapacity => RpcErrorCode::StateChangeReceiptCapacity,
             Self::StopRetiring(_) => RpcErrorCode::StateStopRetiring,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
             Self::CaptureUnavailable { .. } => RpcErrorCode::ParamsInvalid,
@@ -409,6 +413,7 @@ mod tests {
         assert_eq!(RpcErrorCode::StateNotOwner.numeric(), -32007);
         assert_eq!(RpcErrorCode::StateStartCancelled.numeric(), -32008);
         assert_eq!(RpcErrorCode::StateAttemptCapacity.numeric(), -32009);
+        assert_eq!(RpcErrorCode::StateChangeReceiptCapacity.numeric(), -32011);
         assert_eq!(RpcErrorCode::DeviceNotFound.numeric(), -32003);
         assert_eq!(RpcErrorCode::AudioDeviceNotFound.numeric(), -32006);
         assert_eq!(RpcErrorCode::BitrateOutOfRange.numeric(), -32004);
