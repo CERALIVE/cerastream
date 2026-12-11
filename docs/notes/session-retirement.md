@@ -98,6 +98,11 @@ under the engine lock; the pad, close, and remove work runs outside it.
 Live secondary-camera preparation admits spec resolution (including HDMI
 timings) and the PLAYING probe separately on that graph. A matched operator
 Stop refuses the next step; a step already admitted can finish.
+After a live swap stages its splice, the graph's native registration protects
+the held pad without keeping the lifecycle permit. Stop can take the exact
+session into retirement before that pad is unparked. Each child close in the
+old-leg removal or swap discard must renew admission. If retirement wins,
+the unadmitted children stay in the parent pipeline for its NULL transition.
 
 The read-only `list-devices` DV-timings query and native NULL share a gate on
 the same node. Close waits at most 25 ms for a read already admitted, then

@@ -2,6 +2,18 @@
 
 use super::*;
 use crate::engine::audio_mix::Opening;
+use crate::engine::composition::admit_edit_step;
+use crate::engine::Inner;
+
+type Gate<'a> = (&'a parking_lot::Mutex<Inner>, CutIn);
+
+fn admit_step(
+    gate: Option<Gate<'_>>,
+    pipeline: &gst::Pipeline,
+) -> Result<Option<Opening>, EngineError> {
+    gate.map(|(inner, path)| admit_edit_step(&inner.lock(), pipeline, path))
+        .transpose()
+}
 
 #[derive(Default)]
 pub(in crate::engine) struct CameraEdits(Vec<Edit>);
@@ -21,13 +33,14 @@ enum Edit {
     },
     Select {
         _admitted: Opening,
+        pipeline: gst::Pipeline,
         switch: gst::Element,
         pad: gst::Pad,
     },
 }
 
 impl CameraEdits {
-    pub(in crate::engine) fn run(self, kept: Option<&CaptureRelease>) {
+    pub(in crate::engine) fn run(self, kept: Option<&CaptureRelease>, gate: Option<Gate<'_>>) {
         for edit in self.0 {
             match edit {
                 Edit::Discard {
@@ -36,6 +49,10 @@ impl CameraEdits {
                     elements,
                 } => {
                     for element in elements.iter().rev() {
+                        let Ok(_close) = admit_step(gate, &pipeline) else {
+                            // The exact parent still holds every unadmitted child.
+                            break;
+                        };
                         if let Some(kept) = kept {
                             kept.close(element);
                             let _ = pipeline.remove(element);
@@ -61,7 +78,12 @@ impl CameraEdits {
                     }
                     // Do not remove an element whose close has not been proved
                     // unless the retained capture owner has taken custody of it.
+                    let mut admitted = 0;
                     for element in leg.elements.iter().rev() {
+                        let Ok(_close) = admit_step(gate, &pipeline) else {
+                            break;
+                        };
+                        admitted += 1;
                         if let Some(kept) = kept {
                             kept.close(element);
                         } else if element.set_state(gst::State::Null).is_err() {
@@ -71,7 +93,7 @@ impl CameraEdits {
                             continue;
                         }
                     }
-                    for element in &leg.elements {
+                    for element in leg.elements.iter().rev().take(admitted).rev() {
                         let (_, state, _) = element.state(gst::ClockTime::ZERO);
                         if state == gst::State::Null || kept.is_some() {
                             let _ = pipeline.remove(element);
@@ -80,9 +102,13 @@ impl CameraEdits {
                 }
                 Edit::Select {
                     _admitted,
+                    pipeline,
                     switch,
                     pad,
                 } => {
+                    let Ok(_select) = admit_step(gate, &pipeline) else {
+                        continue;
+                    };
                     if let Err(error) = switch.set_property_checked("active-pad", &pad) {
                         cerastream_core::jlog!(Error, "capture automatic switch refused: {error}");
                     }
@@ -136,6 +162,7 @@ impl CameraEdits {
         };
         self.0.push(Edit::Select {
             _admitted: admitted,
+            pipeline: session.pipeline.clone(),
             switch: switch.clone(),
             pad,
         });

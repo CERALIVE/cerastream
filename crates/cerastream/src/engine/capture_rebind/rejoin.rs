@@ -123,7 +123,10 @@ impl Engine {
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
                 drop(inner);
-                edits.run(Some(&self.kept_capture));
+                edits.run(
+                    Some(&self.kept_capture),
+                    Some((&self.inner, crate::engine::authority::CutIn::Camera)),
+                );
             }
             Err(leg) => {
                 drop(inner);

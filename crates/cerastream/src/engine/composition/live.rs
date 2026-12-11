@@ -11,15 +11,21 @@ use super::compensation::ChangeFailure;
 use crate::engine::authority::CutIn;
 use crate::engine::capture::CaptureLegTarget;
 use crate::engine::config_change::ChangeClaim;
+use crate::engine::runner::LifecycleGuard;
 use crate::engine::stop_ledger::verdict::Terminal;
 use crate::engine::{Engine, Inner};
 
-/// The secondary camera swap, under `inner` as at base (r18 B4.4).
+/// The secondary camera swap, with native custody during the splice.
 mod camera_swap;
 /// The layout-only change, its setters outside `inner` (r18 B4.2).
 mod layout_only;
 #[cfg(test)]
 pub(in crate::engine) use layout_only::INSTALLED_HELD;
+
+type LiveOwner<'a, 'engine> = (
+    &'a Arc<ChangeClaim>,
+    &'a mut Option<LifecycleGuard<'engine>>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum CompositionProperty {
@@ -77,10 +83,10 @@ impl Engine {
         merged: StartParams,
         intended: StartParams,
         composition: CompositionConfig,
-        claim: Option<&Arc<ChangeClaim>>,
+        owner: Option<LiveOwner<'_, '_>>,
     ) -> ChangeConfigResult {
         let terminal =
-            match self.apply_live_composition(attempt_id, composition, merged, intended, claim) {
+            match self.apply_live_composition(attempt_id, composition, merged, intended, owner) {
                 Ok(terminal) => terminal,
                 Err(failure) => self.settle_failure(attempt_id, failure),
             };
@@ -95,7 +101,7 @@ impl Engine {
         next: CompositionConfig,
         params: StartParams,
         intended: StartParams,
-        claim: Option<&Arc<ChangeClaim>>,
+        owner: Option<LiveOwner<'_, '_>>,
     ) -> Result<Terminal, ChangeFailure> {
         super::validate_geometry_support(&next)?;
         let overrides = crate::engine::session::resolve_overrides(&params)?;
@@ -113,7 +119,8 @@ impl Engine {
             .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
         let mut secondary = None;
         let forward = layout_writes(&current, &next, frame, |input_id, alpha| {
-            secondary = self.prepare_composition_secondary(input_id, alpha, claim.cloned())?;
+            let claim = owner.as_ref().map(|(claim, _)| Arc::clone(claim));
+            secondary = self.prepare_composition_secondary(input_id, alpha, claim)?;
             Ok(())
         })?;
         let undo = layout_writes(&next, &current, frame, |_, _| Ok(()))?;
@@ -124,8 +131,16 @@ impl Engine {
             frame,
         };
         match secondary {
-            Some(secondary) => self.swap_secondary(attempt, &forward, &undo, install, secondary),
-            None => self.write_layout(attempt, &forward, &undo, install, claim),
+            Some(secondary) => {
+                self.swap_secondary(attempt, &forward, &undo, install, (secondary, owner))
+            }
+            None => self.write_layout(
+                attempt,
+                &forward,
+                &undo,
+                install,
+                owner.as_ref().map(|(claim, _)| *claim),
+            ),
         }
     }
 }

@@ -202,7 +202,7 @@ impl Session {
     pub(super) fn degrade_capture_leg(&mut self, id: &str) {
         let mut edits = CameraEdits::default();
         self.plan_degrade(id, &mut edits);
-        edits.run(None);
+        edits.run(None, None);
     }
 
     /// The `LossDisposition::EnterStandby` handler (Todo 7): the last real
@@ -245,7 +245,7 @@ impl Session {
     pub(super) fn enter_standby(&mut self, id: &str, cause: Option<CaptureCause>) -> Event {
         let mut edits = CameraEdits::default();
         let notice = self.plan_standby(id, cause, &mut edits);
-        edits.run(None);
+        edits.run(None, None);
         notice
     }
 
@@ -530,7 +530,7 @@ impl Engine {
         let source_events = self.poll_source_changes();
         let mut edits = CameraEdits::default();
         let (mut notices, work) = self.plan_rebind_tick(registry, source_events, &mut edits);
-        edits.run(Some(&self.kept_capture));
+        edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {
             // Custody of the job on its exact graph: refused once a matched Stop
             // cuts into camera work, and that graph's teardown waits for it.
@@ -740,7 +740,7 @@ impl Session {
     pub(super) fn repoint_active_to_first_leg(&mut self) {
         let mut edits = CameraEdits::default();
         self.plan_failover(&mut edits);
-        edits.run(None);
+        edits.run(None, None);
     }
 
     /// The single active-pad actuator both the degrade fail-over and the

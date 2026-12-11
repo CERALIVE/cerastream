@@ -165,7 +165,7 @@ impl Engine {
         }
         // Declared first so it drops last: the claim's fallback announcement goes
         // out before the lifecycle release kicks the runner (r18 B2.5).
-        let _lifecycle;
+        let mut lifecycle;
         let claim = Arc::new(ChangeClaim {
             inner: Arc::clone(&self.inner),
             bus: Arc::clone(&self.bus),
@@ -276,7 +276,7 @@ impl Engine {
         }
 
         let deadlines = *self.change_deadlines.lock();
-        _lifecycle = self.lifecycle.lock().await;
+        lifecycle = Some(self.lifecycle.lock().await);
         self.lifecycle_jobs.check_open()?;
         // A `stop` may have won the lifecycle race while we waited for it: its
         // verdict refuses `applying`, which otherwise goes out in this section.
@@ -298,8 +298,15 @@ impl Engine {
         let live = delta.composition.filter(|_| live_composition).flatten();
         let work = async {
             if let Some(composition) = live {
-                let live =
-                    || self.live_change(&attempt_id, projection, merged, composition, Some(&claim));
+                let live = || {
+                    self.live_change(
+                        &attempt_id,
+                        projection,
+                        merged,
+                        composition,
+                        Some((&claim, &mut lifecycle)),
+                    )
+                };
                 return if tokio::runtime::Handle::current().runtime_flavor()
                     == tokio::runtime::RuntimeFlavor::MultiThread
                 {

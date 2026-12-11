@@ -39,6 +39,8 @@ const BOUND: Duration = Duration::from_secs(10);
 
 #[path = "stop_camera/inventory_close.rs"]
 mod inventory_close;
+#[path = "stop_camera/retirement_handoff.rs"]
+mod retirement_handoff;
 
 /// What the graph saw: a pad request or an added element, with whether the
 /// Stop was already accepted when it happened.
@@ -1028,6 +1030,36 @@ async fn camera_swap_does_not_hold_the_engine_mutex_during_the_layout_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_swap_parks_a_full_queue_tail_until_its_close() {
     let cameras = Cameras::new(false, source());
+    let (old, tail, tail_src) = queued_secondary(&cameras);
+    let eos_in = play_live(&cameras, &tail_src).await;
+    let (parked, full) = watch_queue_tail(&tail, &tail_src);
+    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &tail).await;
+    let parked = timeout(BOUND, parked).await.is_ok_and(|sent| sent.is_ok());
+    let full = timeout(BOUND, full).await.is_ok_and(|sent| sent.is_ok());
+    let depth = tail.property::<u32>("current-level-buffers");
+    let held = (tail_src.peer(), tail_src.is_blocked());
+    resume.send(()).unwrap();
+    let applied = apply.next_with_timeout(BOUND).await;
+    assert_eq!(
+        (parked, full, depth, held),
+        (true, true, 2, (None, true)),
+        "the queue's next buffer did not park at the held old pad behind a full queue"
+    );
+    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
+    let deferred = cameras.engine.kept_capture.unconfirmed();
+    assert!(
+        deferred.is_empty(),
+        "the swap left the old camera's close deferred: {deferred:?}"
+    );
+    let not_linked = bus_errors_from(&cameras, &old);
+    assert!(
+        not_linked.is_empty(),
+        "the old camera pushed into its unlinked pad: {not_linked:?}"
+    );
+    ends_released_by_operator_stop(&cameras, &mut observer, &eos_in).await;
+}
+
+fn queued_secondary(cameras: &Cameras) -> (Vec<gst::Element>, gst::Element, gst::Pad) {
     let mut spec = GraphSpec::new();
     let camera = spec.push(ElementSpec::new("videotestsrc"));
     let queue = spec.push(
@@ -1061,7 +1093,13 @@ async fn a_live_swap_parks_a_full_queue_tail_until_its_close() {
     };
     let tail = old[queue].clone();
     let tail_src = tail.static_pad("src").unwrap();
-    let eos_in = play_live(&cameras, &tail_src).await;
+    (old, tail, tail_src)
+}
+
+fn watch_queue_tail(
+    tail: &gst::Element,
+    tail_src: &gst::Pad,
+) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
     let (parks, parked) = oneshot::channel();
     PUSH_HELD.lock().push((tail_src.clone(), parks));
     let (fills, full) = oneshot::channel();
@@ -1073,30 +1111,7 @@ async fn a_live_swap_parks_a_full_queue_tail_until_its_close() {
         }
         None
     });
-    let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &tail).await;
-    let parked = timeout(BOUND, parked).await.is_ok_and(|sent| sent.is_ok());
-    let full = timeout(BOUND, full).await.is_ok_and(|sent| sent.is_ok());
-    let depth = tail.property::<u32>("current-level-buffers");
-    let held = (tail_src.peer(), tail_src.is_blocked());
-    resume.send(()).unwrap();
-    let applied = apply.next_with_timeout(BOUND).await;
-    assert_eq!(
-        (parked, full, depth, held),
-        (true, true, 2, (None, true)),
-        "the queue's next buffer did not park at the held old pad behind a full queue"
-    );
-    assert_eq!(applied["result"]["phase"], "applied", "{applied}");
-    let deferred = cameras.engine.kept_capture.unconfirmed();
-    assert!(
-        deferred.is_empty(),
-        "the swap left the old camera's close deferred: {deferred:?}"
-    );
-    let not_linked = bus_errors_from(&cameras, &old);
-    assert!(
-        not_linked.is_empty(),
-        "the old camera pushed into its unlinked pad: {not_linked:?}"
-    );
-    ends_released_by_operator_stop(&cameras, &mut observer, &eos_in).await;
+    (parked, full)
 }
 
 /// Todo 53, inventory: `list-devices` reads no camera the release owner still
@@ -1381,6 +1396,7 @@ mod held_null {
     #[derive(Default)]
     pub struct HeldNull {
         pub(super) hold: parking_lot::Mutex<Option<Hold>>,
+        pub(super) closing: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         pub(super) closed: parking_lot::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
         /// Closes still to refuse.
         pub(super) refusals: std::sync::atomic::AtomicUsize,
@@ -1425,6 +1441,12 @@ mod held_null {
                     let _ = entered.send(());
                     let _ = resume.recv_timeout(BOUND);
                 }
+            }
+            let closing = (step == gst::StateChange::ReadyToNull)
+                .then(|| self.closing.lock().take())
+                .flatten();
+            if let Some(closing) = closing {
+                closing();
             }
             let hold = (step == gst::StateChange::ReadyToNull)
                 .then(|| self.hold.lock().take())
