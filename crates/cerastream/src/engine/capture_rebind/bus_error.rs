@@ -356,7 +356,10 @@ impl CaptureErrorRouter {
         let mut edits = CameraEdits::default();
         let event = Self::plan_error(&mut guard, reason, cause, &mut edits);
         drop(guard);
-        edits.run(self.kept.as_deref());
+        edits.run(
+            self.kept.as_deref(),
+            Some((inner, crate::engine::authority::CutIn::Camera)),
+        );
         event
     }
 

@@ -123,14 +123,7 @@ impl Graph {
     /// Refused once an accepted Stop cuts into this job's path, once this graph
     /// is no longer the live one, or once its teardown retired it.
     fn register(&self, inner: &Inner) -> Result<Opening, EngineError> {
-        if inner.stop_cuts_in(self.path) {
-            return Err(EngineError::StartCancelled);
-        }
-        inner
-            .session
-            .as_ref()
-            .filter(|session| session.pipeline == self.pipeline)
-            .ok_or(EngineError::NotStreaming)?;
+        live_session(inner, &self.pipeline, self.path)?;
         self.steps.open().ok_or(EngineError::StartCancelled)
     }
 
@@ -150,6 +143,34 @@ impl Graph {
             op: PhantomData,
         })
     }
+}
+
+fn live_session<'a>(
+    inner: &'a Inner,
+    pipeline: &gst::Pipeline,
+    path: CutIn,
+) -> Result<&'a crate::engine::Session, EngineError> {
+    if inner.stop_cuts_in(path) {
+        return Err(EngineError::StartCancelled);
+    }
+    inner
+        .session
+        .as_ref()
+        .filter(|session| session.pipeline == *pipeline)
+        .ok_or(EngineError::NotStreaming)
+}
+
+/// Admit one step for a staged edit, already registered with the graph owner.
+pub(in crate::engine) fn admit_edit_step(
+    inner: &Inner,
+    pipeline: &gst::Pipeline,
+    path: CutIn,
+) -> Result<Opening, EngineError> {
+    live_session(inner, pipeline, path)?
+        .native
+        .steps()
+        .open()
+        .ok_or(EngineError::StartCancelled)
 }
 
 impl JobCustody {

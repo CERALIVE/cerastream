@@ -4,7 +4,8 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::ConfigChangePhase;
 
 use super::super::compensation::{write_back, ChangeFailure, Restoration};
-use super::{CompositionProperty, Install};
+use super::{CompositionProperty, Install, LiveOwner};
+use crate::engine::authority::CutIn;
 use crate::engine::capture_rebind::{CameraEdits, PreparedSecondary};
 use crate::engine::stop_ledger::verdict::{Terminal, REASON_INTERNAL_ERROR};
 use crate::engine::Engine;
@@ -16,8 +17,9 @@ impl Engine {
         forward: &[CompositionProperty],
         undo: &[CompositionProperty],
         install: Install,
-        secondary: PreparedSecondary,
+        swap: (PreparedSecondary, Option<LiveOwner<'_, '_>>),
     ) -> Result<Terminal, ChangeFailure> {
+        let (secondary, owner) = swap;
         let (swap, writer) = {
             let inner = self.inner.lock();
             if !inner.stop_ledger.change.is_open(attempt) || inner.quarantined() {
@@ -30,7 +32,10 @@ impl Engine {
                 .ok_or(EngineError::NotStreaming)?;
             (secondary.plan(session)?, composition.writer())
         };
-        let staged = swap.stage(&self.kept_capture)?;
+        let staged = swap.stage(self)?;
+        // The staged graph's native registration now holds it for teardown.
+        // Let the Stop runner take lifecycle without waiting for the old pad.
+        drop(owner.and_then(|(_, lifecycle)| lifecycle.take()));
         let applied = Terminal {
             phase: ConfigChangePhase::Applied,
             reason: None,
@@ -61,7 +66,7 @@ impl Engine {
                             );
                             install.apply(&mut inner);
                             drop(inner);
-                            edits.run(Some(&self.kept_capture));
+                            edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Layout)));
                             for notice in notices {
                                 self.publish(notice);
                             }
@@ -69,7 +74,7 @@ impl Engine {
                         }
                         Err(decided) => {
                             drop(inner);
-                            staged.rollback(&self.kept_capture);
+                            staged.rollback(self);
                             return Ok(decided);
                         }
                     }
@@ -79,8 +84,13 @@ impl Engine {
             Ok(Err(error)) => error.to_string(),
             Err(_) => REASON_INTERNAL_ERROR.into(),
         };
+        let settled = self.inner.lock().stop_ledger.change.settled(attempt);
+        if let Some(terminal) = settled {
+            staged.rollback(self);
+            return Ok(terminal);
+        }
         let restoration = Restoration::of_layout(write_back(&writer, undo));
-        let capture = staged.rollback(&self.kept_capture);
+        let capture = staged.rollback(self);
         let restoration = if matches!(capture, Restoration::NotRestored(_)) {
             capture
         } else {

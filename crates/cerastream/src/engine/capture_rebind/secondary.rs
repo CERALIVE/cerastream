@@ -179,7 +179,7 @@ pub(in crate::engine) struct StagedSecondary {
 impl SecondarySwap {
     pub(in crate::engine) fn stage(
         self,
-        kept: &crate::engine::mic_routes::CaptureRelease,
+        engine: &Engine,
     ) -> Result<StagedSecondary, ChangeFailure> {
         let Self {
             prepared: PreparedSecondary { job, leg },
@@ -232,7 +232,7 @@ impl SecondarySwap {
         }) {
             return Err(ChangeFailure {
                 reason: error.to_string(),
-                restoration: staged.rollback(kept),
+                restoration: staged.rollback(engine),
             });
         }
         Ok(staged)
@@ -252,10 +252,7 @@ impl StagedSecondary {
                 == self.reused.then_some(&self.leg.sink_pad)
     }
 
-    pub(in crate::engine) fn rollback(
-        self,
-        kept: &crate::engine::mic_routes::CaptureRelease,
-    ) -> Restoration {
+    pub(in crate::engine) fn rollback(self, engine: &Engine) -> Restoration {
         if let Some(peer) = self.leg.sink_pad.peer() {
             let _ = peer.unlink(&self.leg.sink_pad);
         }
@@ -266,7 +263,10 @@ impl StagedSecondary {
         drop(self.old_stream);
         let mut edits = super::CameraEdits::default();
         edits.discard(self.admitted, self.job.pipeline, self.leg.elements);
-        edits.run(Some(kept));
+        edits.run(
+            Some(&engine.kept_capture),
+            Some((&engine.inner, CutIn::Layout)),
+        );
         restoration
     }
 
