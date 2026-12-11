@@ -89,6 +89,7 @@ pub(crate) struct InternalRequest {
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
     backup_recovery: bool,
+    pub(super) restore_camera: Option<super::rate_adapt::RestoreCamera>,
 }
 
 impl InternalRequest {
@@ -246,6 +247,7 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: false,
+            restore_camera: None,
         });
     }
 
@@ -256,6 +258,22 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: true,
+            restore_camera: None,
+        });
+    }
+
+    pub(super) fn set_pending_rate_restore(
+        &mut self,
+        projection: StartParams,
+        generation: u64,
+        camera: super::rate_adapt::RestoreCamera,
+    ) {
+        self.pending = Some(InternalRequest {
+            kind: TransitionKind::Restore,
+            projection,
+            generation,
+            backup_recovery: false,
+            restore_camera: Some(camera),
         });
     }
 

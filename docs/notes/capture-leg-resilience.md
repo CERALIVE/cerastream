@@ -1097,16 +1097,24 @@ intent is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session retains the missing intended camera's stable identity and rejoin
 route (`preserve_intended_route`) so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
+The producer and teardown admission use only loss already observed in rebind
+state or committed discovery. The check never waits for discovery or opens
+a camera. A missing node is not evidence against a live libuvc leg that
+hides its own node, and an omitted serial does not prove replacement. The
+request names the camera it was queued for, and a manual switch supersedes
+it. Dropping a stale request does not retire the graph, spend a restore
+attempt, or clear the rejoin roster.
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws a queued quality adaptation, including one already
 taken but still waiting for teardown admission. Once teardown is admitted,
 Keep Output no longer cancels that rebuild. If it succeeds, the lower mode can
 still take effect. The reload does not discard a queued restore or safe-harbor
 transition, or the one-shot backup recovery already queued after a failed
-restore. If Keep Output takes effect before that recovery is queued and the
-restore fails into camera-free safe harbor, the stream can remain on black
-standby until the operator switches back to Adapt or stops and starts the
-stream. That existing behavior is unchanged.
+restore. A Restore that fails after teardown admission still follows the
+existing fallback. If Keep Output takes effect before the backup recovery is
+queued and Restore fails into camera-free safe harbor, the stream can remain
+on black standby until the operator switches back to Adapt or stops and
+starts the stream.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.

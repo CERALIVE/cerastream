@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use cerastream_core::graph::config_mapping::framerate_to_wire;
+use cerastream_core::sources::{DeviceKind, DeviceRegistry, DiscoveredDevice};
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, FailoverRatePolicy, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState};
@@ -34,6 +35,59 @@ pub(super) struct AdaptDwell {
     since: Instant,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RestoreCamera {
+    id: String,
+    serial: Option<String>,
+}
+
+impl RestoreCamera {
+    pub(super) fn is_stale(&self, engine: &Engine, inner: &Inner, session: &Session) -> bool {
+        // A manual switch clears the suspension even if it selects this camera.
+        if inner.intent.suspension.is_none() {
+            return true;
+        }
+        let discovery = engine.device_registry.try_lock().ok();
+        if capture_loss_observed(session, &self.id, discovery.as_deref()) {
+            return true;
+        }
+        let serial = discovery
+            .as_ref()
+            .and_then(|registry| registry.get(&self.id))
+            .and_then(serial);
+        self.serial
+            .as_deref()
+            .zip(serial)
+            .is_some_and(|(queued, current)| queued != current)
+    }
+}
+
+fn serial(device: &DiscoveredDevice) -> Option<&str> {
+    device
+        .serial
+        .as_deref()
+        .map(str::trim)
+        .filter(|serial| !serial.is_empty())
+}
+
+fn capture_loss_observed(session: &Session, id: &str, discovery: Option<&DeviceRegistry>) -> bool {
+    if session.degraded_inputs.iter().any(|lost| lost == id) {
+        return true;
+    }
+    let Some(discovery) = discovery else {
+        return false;
+    };
+    match discovery.get(id) {
+        Some(row) => row.kind != DeviceKind::Video,
+        // A live libuvc leg hides its own V4L2 node.
+        None => session
+            .legs
+            .iter()
+            .find(|leg| leg.is_capture && leg.id == id)
+            .is_some_and(|leg| leg.held_device.is_none()),
+    }
+}
+
 impl Engine {
     pub(crate) fn rate_adapt_tick(&self) {
         self.rate_adapt_tick_at(Instant::now());
@@ -41,7 +95,7 @@ impl Engine {
 
     pub(super) fn rate_adapt_tick_at(&self, now: Instant) {
         let mut inner = self.inner.lock();
-        let notice = rate_adapt_tick_locked(&mut inner, now);
+        let notice = rate_adapt_tick_locked(self, &mut inner, now);
         drop(inner);
         if let Some(notice) = notice {
             self.publish(notice);
@@ -49,7 +103,7 @@ impl Engine {
     }
 }
 
-fn rate_adapt_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
+fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> Option<Event> {
     if inner.failover_rate_policy != FailoverRatePolicy::Adapt {
         inner.rate_adapt_dwell = None;
         return None;
@@ -98,19 +152,33 @@ fn rate_adapt_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
                         return None;
                     }
                     let intended = inner.intent.intended.as_ref()?;
-                    let intended_id = intended
+                    let id = intended
                         .input_id
                         .as_ref()
                         .or(inner.intent.suspended_input_id.as_ref())?;
-                    let committed = session.rebind.as_ref()?.committed_at.get(intended_id)?;
+                    let committed = session.rebind.as_ref()?.committed_at.get(id)?;
                     if now.saturating_duration_since(*committed)
                         >= Duration::from_millis(RESUME_STABLE_DWELL_MS)
+                        && !inner.operator_stop_matched()
                     {
+                        // ALSA discovery can hold this mutex across a native probe.
+                        // Contention is not evidence of capture loss.
+                        let registry = engine.device_registry.try_lock().ok();
+                        if capture_loss_observed(session, id, registry.as_deref()) {
+                            return None;
+                        }
+                        let serial = registry
+                            .as_ref()
+                            .and_then(|registry| registry.get(id))
+                            .and_then(serial);
                         inner.rate_adapt_restore_pending = true;
-                        Engine::request_internal_transition(
-                            inner,
-                            TransitionKind::Restore,
+                        inner.intent.set_pending_rate_restore(
                             intended.clone(),
+                            inner.counter,
+                            RestoreCamera {
+                                id: id.clone(),
+                                serial: serial.map(str::to_owned),
+                            },
                         );
                     }
                     None

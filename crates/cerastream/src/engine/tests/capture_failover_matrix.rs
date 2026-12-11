@@ -1178,10 +1178,18 @@ async fn check_failed_restore_recovery(when: KeepDuring) {
     if matches!(when, KeepDuring::RestoreQueued) {
         keep_output(&matrix).await;
     }
-    // It returned long enough to queue Restore, then vanished before the
-    // explicit intended-camera rebuild. Leave the real backup available.
-    *matrix.engine.device_registry.lock().unwrap() = registry(vec![backup.clone()]);
+    // Keep the camera visible through teardown admission. This row exercises
+    // loss too late to withdraw Restore, not a stale queued request.
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *matrix.engine.runner.seams.before_admission.lock() = Some((entered, held));
     assert!(matrix.engine.internal_transition_tick(&handle));
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("Restore reached launch after retirement")
+        .expect("Restore launch barrier reached");
+    *matrix.engine.device_registry.lock().unwrap() = registry(vec![backup.clone()]);
+    resume.send(()).expect("resume Restore launch");
     matrix.await_transition().await;
     matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
 
@@ -1726,3 +1734,5 @@ async fn matrix_passthrough_force_source_loss_and_return() {
 
 #[path = "capture_rebind_start.rs"]
 mod rebind_start;
+#[path = "restore_admission.rs"]
+mod restore_admission;
