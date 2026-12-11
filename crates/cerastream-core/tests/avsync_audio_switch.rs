@@ -10,10 +10,11 @@
 //!      streams. The harness then asserts two things across the 10 s window
 //!      *after* the switch. First, no inter-packet audio gap exceeds one frame
 //!      period — pinned to `AUDIO_GAP_MAX_MS` = 40 ms (covers MP3 1152/48k =
-//!      24 ms and AAC 1024/48k = 21.3 ms with jitter headroom). Second,
-//!      `|audio_pts − video_pts|` stays under `AV_PTS_DELTA_MAX_MS` = 80 ms for
-//!      corresponding points, paired by ordinal fraction through the window so a
-//!      uniform PTS skew is *not* hidden (see [`analyze_window`]). Any violation
+//!      24 ms and AAC 1024/48k = 21.3 ms with jitter headroom). Second, the A/V
+//!      skew stays under `AV_PTS_DELTA_MAX_MS` = 80 ms: each stream's first muxed
+//!      PTS is measured from the PTS that same buffer carried leaving its live
+//!      source, so a uniform PTS skew is *not* hidden and a late or dropped
+//!      start is not mistaken for one (see [`analyze_window`]). Any violation
 //!      makes the test panic (a non-zero exit) naming the exact threshold;
 //!      evidence is written to `target/task-21-avsync.txt`.
 //!
@@ -52,12 +53,13 @@
 
 #![cfg(feature = "gst")]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cerastream_core::switching::audio_graph::{AudioSwitchGraph, DEFAULT_AUDIO_CAPS};
@@ -72,8 +74,8 @@ use gstreamer::prelude::*;
 /// 21.3 ms, the on-target codec) with jitter headroom.
 const AUDIO_GAP_MAX_MS: f64 = 40.0;
 
-/// The A/V alignment — `|audio_pts − video_pts|` at the shared stream origin —
-/// must stay under this.
+/// The A/V skew — each stream's first muxed PTS measured from the PTS that
+/// buffer carried leaving its source (see [`analyze_window`]) — must stay under this.
 const AV_PTS_DELTA_MAX_MS: f64 = 80.0;
 
 /// No inter-packet video gap may exceed two frame periods (2 × 33.3 ms @30fps),
@@ -180,6 +182,28 @@ struct MuxHarness {
     /// When set, the audio buffers downstream of the switch are PTS-shifted by
     /// `desync_offset_ns` (the deliberate-desync hook).
     desync_armed: Arc<AtomicBool>,
+    video_src: gst::Element,
+    /// The source of the initially active audio leg.
+    active_audio_src: gst::Element,
+    origins: Arc<OriginProbes>,
+}
+
+/// Where each stream's first muxed buffer came from, recorded by pad probes as
+/// the PTS it carried leaving its live source.
+#[derive(Default)]
+struct OriginProbes {
+    video_first: OnceLock<u64>,
+    /// Every PTS an audio source produced before the switch output its first buffer.
+    audio_produced: Mutex<HashSet<u64>>,
+    audio_switched_first: OnceLock<u64>,
+}
+
+/// Source PTS (seconds) of each stream's first muxed buffer. `None` when no
+/// source produced that buffer's PTS, so its skew cannot be measured.
+#[derive(Clone, Copy, Debug)]
+struct Origins {
+    audio_s: Option<f64>,
+    video_s: Option<f64>,
 }
 
 /// The realized audio branch handles the harness needs back from
@@ -188,9 +212,74 @@ struct AudioBranch {
     switch: gst::Element,
     leg_pads: Vec<(String, gst::Pad)>,
     desync_armed: Arc<AtomicBool>,
+    active_src: gst::Element,
+    sources: Vec<gst::Element>,
+}
+
+/// Probe the PTS each first muxed buffer carried at its source. The video path
+/// has no element that drops frames, so its first source buffer is its first
+/// muxed one; the audio switch may drop late buffers, so its first OUTPUT buffer
+/// is looked up among the PTS the audio sources produced.
+fn record_origins(
+    video_src: &gst::Element,
+    audio: &AudioBranch,
+    origins: &Arc<OriginProbes>,
+) -> Result<(), String> {
+    let src_pad = |element: &gst::Element| {
+        element
+            .static_pad("src")
+            .ok_or_else(|| format!("{} has no src pad", element.name()))
+    };
+    let first = |slot: fn(&OriginProbes) -> &OnceLock<u64>| {
+        let origins = Arc::clone(origins);
+        move |_: &gst::Pad, info: &mut gst::PadProbeInfo| match info.buffer().and_then(|b| b.pts())
+        {
+            Some(pts) => {
+                let _ = slot(&origins).set(pts.nseconds());
+                gst::PadProbeReturn::Remove
+            }
+            None => gst::PadProbeReturn::Ok,
+        }
+    };
+    src_pad(video_src)?.add_probe(gst::PadProbeType::BUFFER, first(|o| &o.video_first));
+    src_pad(&audio.switch)?.add_probe(
+        gst::PadProbeType::BUFFER,
+        first(|o| &o.audio_switched_first),
+    );
+    for source in &audio.sources {
+        let origins = Arc::clone(origins);
+        src_pad(source)?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if origins.audio_switched_first.get().is_some() {
+                return gst::PadProbeReturn::Remove;
+            }
+            if let (Some(pts), Ok(mut produced)) = (
+                info.buffer().and_then(|b| b.pts()),
+                origins.audio_produced.lock(),
+            ) {
+                produced.insert(pts.nseconds());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    Ok(())
+}
+
+/// What a capture deliberately does wrong, if anything.
+#[derive(Clone, Copy)]
+enum Fault {
+    None,
+    /// A +150 ms PTS step on the audio, armed mid-stream after the switch.
+    Desync,
+    /// The active audio leg's first buffer, already stamped by its live source,
+    /// reaches the switch only after the video has produced `LATE_AUDIO_FRAMES`:
+    /// a starved audio thread at startup, made deterministic.
+    LateAudio,
 }
 
 const DESYNC_OFFSET_NS: u64 = 150_000_000; // +150 ms — a clear > 80 ms A/V step.
+/// Nine 30 fps frames (300 ms): past the switch's 200 ms timeout, after which it
+/// drops the audio that is already late instead of delivering it.
+const LATE_AUDIO_FRAMES: u32 = 9;
 const VIDEO_CAPS: &str = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
 
 fn mk(factory: &str) -> Result<gst::Element, String> {
@@ -234,18 +323,45 @@ impl MuxHarness {
         add_all(&pipeline, &[&mux, &sink])?;
         lnk(&mux, &sink)?;
 
-        Self::build_video_branch(&pipeline, &mux)?;
+        let video_src = Self::build_video_branch(&pipeline, &mux)?;
         let audio = Self::build_audio_branch(&pipeline, &mux)?;
+        let origins = Arc::new(OriginProbes::default());
+        record_origins(&video_src, &audio, &origins)?;
 
         Ok(Self {
             pipeline,
             switch: audio.switch,
             leg_pads: audio.leg_pads,
             desync_armed: audio.desync_armed,
+            video_src,
+            active_audio_src: audio.active_src,
+            origins,
         })
     }
 
-    fn build_video_branch(pipeline: &gst::Pipeline, mux: &gst::Element) -> Result<(), String> {
+    fn origins(&self) -> Origins {
+        let seconds = |ns: u64| ns as f64 / 1e9;
+        let produced = self
+            .origins
+            .audio_produced
+            .lock()
+            .map(|set| set.clone())
+            .unwrap_or_default();
+        Origins {
+            audio_s: self
+                .origins
+                .audio_switched_first
+                .get()
+                .filter(|pts| produced.contains(pts))
+                .map(|pts| seconds(*pts)),
+            video_s: self.origins.video_first.get().map(|pts| seconds(*pts)),
+        }
+    }
+
+    fn build_video_branch(
+        pipeline: &gst::Pipeline,
+        mux: &gst::Element,
+    ) -> Result<gst::Element, String> {
         let src = mk("videotestsrc")?;
         src.set_property("is-live", true);
         src.set_property_from_str("pattern", "ball");
@@ -274,7 +390,7 @@ impl MuxHarness {
         lnk(&enc, &parse)?;
         lnk(&parse, &oqueue)?;
         link_to_mux(&oqueue, mux)?;
-        Ok(())
+        Ok(src)
     }
 
     fn build_audio_branch(
@@ -288,10 +404,12 @@ impl MuxHarness {
 
         let caps = gst::Caps::from_str(DEFAULT_AUDIO_CAPS).map_err(|e| e.to_string())?;
         let mut leg_pads = Vec::new();
+        let mut sources = Vec::new();
         for (index, (id, wave)) in [("a", "sine"), ("b", "ticks")].iter().enumerate() {
             let src = mk("audiotestsrc")?;
             src.set_property("is-live", true);
             src.set_property_from_str("wave", wave);
+            sources.push(src.clone());
             let convert = mk("audioconvert")?;
             let resample = mk("audioresample")?;
             let capsfilter = mk("capsfilter")?;
@@ -351,6 +469,8 @@ impl MuxHarness {
             switch,
             leg_pads,
             desync_armed: armed,
+            active_src: sources[0].clone(),
+            sources,
         })
     }
 
@@ -380,6 +500,36 @@ impl MuxHarness {
         self.desync_armed.store(true, Ordering::Relaxed);
     }
 
+    /// Hold the active audio leg's first stamped buffer on its source pad until
+    /// the video has produced `LATE_AUDIO_FRAMES`. Install before PLAYING.
+    fn hold_active_audio(&self) -> Result<(), String> {
+        let (produced, flowing) = mpsc::sync_channel(1);
+        let seen = AtomicU32::new(0);
+        self.video_src
+            .static_pad("src")
+            .ok_or("video source has no src pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if seen.fetch_add(1, Ordering::Relaxed) + 1 < LATE_AUDIO_FRAMES {
+                    return gst::PadProbeReturn::Ok;
+                }
+                let _ = produced.try_send(());
+                gst::PadProbeReturn::Remove
+            });
+        let flowing = std::sync::Mutex::new(flowing);
+        self.active_audio_src
+            .static_pad("src")
+            .ok_or("audio source has no src pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                // Bounded so a pipeline that never produces video cannot wedge
+                // the audio thread; the analysis then reports the capture.
+                let _ = flowing
+                    .lock()
+                    .map(|flowing| flowing.recv_timeout(Duration::from_secs(5)));
+                gst::PadProbeReturn::Remove
+            });
+        Ok(())
+    }
+
     /// Send EOS and wait for it to flush through to the filesink, then go NULL —
     /// this is what makes the captured TS complete and ffprobe-clean.
     fn finish(&self) {
@@ -406,17 +556,20 @@ impl MuxHarness {
     }
 }
 
-/// Capture a switched A/V stream to `out_ts`. Switches the active audio leg
-/// after `WARMUP_S`; if `desync` is set, arms the PTS-discontinuity hook
-/// `0.5 s` later (a mid-stream discontinuity). Records for `window_secs()`
+/// Capture a switched A/V stream to `out_ts`, with `fault` injected. Switches
+/// the active audio leg after `WARMUP_S`; a `Desync` arms the PTS-discontinuity
+/// hook `0.5 s` later (a mid-stream discontinuity). Records for `window_secs()`
 /// after the switch, then flushes EOS.
-fn capture_switched(out_ts: &Path, desync: bool) -> Result<(), String> {
+fn capture_switched(out_ts: &Path, fault: Fault) -> Result<Origins, String> {
     let harness = MuxHarness::build(out_ts)?;
+    if let Fault::LateAudio = fault {
+        harness.hold_active_audio()?;
+    }
     harness.play(Duration::from_secs(5))?;
 
     std::thread::sleep(Duration::from_secs_f64(WARMUP_S));
     harness.set_active("b")?;
-    if desync {
+    if let Fault::Desync = fault {
         std::thread::sleep(Duration::from_secs_f64(0.5));
         harness.arm_desync();
     }
@@ -427,7 +580,7 @@ fn capture_switched(out_ts: &Path, desync: bool) -> Result<(), String> {
     if !errors.is_empty() {
         return Err(format!("bus errors during capture: {errors:?}"));
     }
-    Ok(())
+    Ok(harness.origins())
 }
 
 // ---- ffprobe PTS extraction + A/V analysis ---------------------------------
@@ -462,7 +615,11 @@ struct Analysis {
     video_in_window: usize,
     max_audio_gap_ms: f64,
     max_video_gap_ms: f64,
-    av_origin_offset_ms: f64,
+    /// How far the first audio packet trails the first video packet: a late or
+    /// dropped start shows here. Informational, never a violation.
+    first_packet_offset_ms: f64,
+    /// `None` when a stream's first muxed buffer has no source origin.
+    av_skew_ms: Option<f64>,
     /// Each violation names the exact threshold it crossed. Empty ⇒ A/V-sync OK.
     violations: Vec<String>,
 }
@@ -474,7 +631,8 @@ impl Analysis {
              video_packets_in_window = {}\n\
              max_audio_gap_ms        = {:.2}  (threshold {:.0})\n\
              max_video_gap_ms        = {:.2}  (threshold {:.0})\n\
-             av_origin_offset_ms     = {:.2}  (threshold {:.0})\n\
+             first_packet_offset_ms  = {:.2}  (informational)\n\
+             av_skew_ms              = {}  (threshold {:.0})\n\
              violations              = {}",
             self.audio_in_window,
             self.video_in_window,
@@ -482,7 +640,9 @@ impl Analysis {
             AUDIO_GAP_MAX_MS,
             self.max_video_gap_ms,
             VIDEO_GAP_MAX_MS,
-            self.av_origin_offset_ms,
+            self.first_packet_offset_ms,
+            self.av_skew_ms
+                .map_or_else(|| "unmeasurable".to_string(), |ms| format!("{ms:.2}")),
             AV_PTS_DELTA_MAX_MS,
             if self.violations.is_empty() {
                 "none".to_string()
@@ -508,13 +668,19 @@ fn max_consecutive_gap_ms(pts: &[f64]) -> f64 {
 /// Two independent, low-noise signals are what single-file PTS can reliably
 /// expose, so those are exactly what is asserted:
 ///
-///   * **A/V alignment** — `av_origin_offset` = `|a_pts[0] − v_pts[0]|` over the
-///     *full* streams (both normalized by the shared origin `t0`, so the
-///     audio↔video offset is preserved). Because audio and video are captured
-///     live off the *same* pipeline clock started together, their first packets
-///     share an origin; a uniform PTS skew shifts this offset directly. It is
-///     measured un-windowed on purpose: filtering by the (already-skewed) PTS
-///     would re-anchor the window start and hide a uniform skew.
+///   * **A/V skew** — `|(a_pts[0] − audio_origin) − (v_pts[0] − video_origin)|`
+///     over the *full* streams, where each origin is the PTS that stream's first
+///     muxed buffer carried leaving its live source. Both live sources stamp
+///     from the same pipeline clock and the mux maps both through one constant,
+///     so a uniform PTS skew added anywhere between source and mux shifts this
+///     directly. Comparing the first packets alone did not measure skew: a live
+///     source stamps its first buffer when its thread first runs, and the live
+///     switch drops audio that reaches it past its timeout, so CPU starvation at
+///     startup moved the first audio packet with no skew at all. The first
+///     audio buffer out of the switch must carry a PTS a source produced, or the
+///     skew is unmeasurable and that is a violation too. It is measured
+///     un-windowed on purpose: filtering by the (already-skewed) PTS would
+///     re-anchor the window start and hide a uniform skew.
 ///   * **Continuity** — the largest inter-packet gap for each stream *within the
 ///     window*, asserted for the whole post-switch duration. A switch glitch,
 ///     dropout, or PTS *discontinuity* (a step) shows up here as an oversized
@@ -522,19 +688,27 @@ fn max_consecutive_gap_ms(pts: &[f64]) -> f64 {
 ///
 /// A nearest-/fractional-PTS A/V pairing was rejected: it is either blind to a
 /// uniform skew (there is always a packet near any time) or polluted by the
-/// per-stream packetization non-uniformity near stream start. Origin offset plus
-/// per-stream continuity is both robust and faithful to "A/V-sync holds across
-/// the window".
-fn analyze_window(a_pts: &[f64], v_pts: &[f64], win_start: f64, win_end: f64) -> Analysis {
+/// per-stream packetization non-uniformity near stream start. Source-anchored
+/// skew plus per-stream continuity is both robust and faithful to "A/V-sync
+/// holds across the window".
+fn analyze_window(capture: &Capture, win_start: f64, win_end: f64) -> Analysis {
+    let (a_pts, v_pts) = (&capture.audio, &capture.video);
     let t0 = a_pts
         .iter()
         .chain(v_pts.iter())
         .copied()
         .fold(f64::INFINITY, f64::min);
 
-    let av_origin_offset_ms = match (a_pts.first(), v_pts.first()) {
-        (Some(a0), Some(v0)) => (a0 - v0).abs() * 1000.0,
-        _ => f64::INFINITY,
+    let (first_packet_offset_ms, av_skew_ms) = match (a_pts.first(), v_pts.first()) {
+        (Some(a0), Some(v0)) => (
+            (a0 - v0) * 1000.0,
+            capture
+                .origins
+                .audio_s
+                .zip(capture.origins.video_s)
+                .map(|(audio, video)| ((a0 - audio) - (v0 - video)).abs() * 1000.0),
+        ),
+        _ => (f64::NAN, None),
     };
 
     let in_win = |t: &f64| *t >= win_start && *t <= win_end;
@@ -575,10 +749,16 @@ fn analyze_window(a_pts: &[f64], v_pts: &[f64], win_start: f64, win_end: f64) ->
             "video gap {max_video_gap_ms:.2} ms exceeds the {VIDEO_GAP_MAX_MS:.0} ms two-frame continuity budget"
         ));
     }
-    if av_origin_offset_ms > AV_PTS_DELTA_MAX_MS {
-        violations.push(format!(
-            "A/V PTS delta {av_origin_offset_ms:.2} ms exceeds the {AV_PTS_DELTA_MAX_MS:.0} ms sync budget"
-        ));
+    match av_skew_ms {
+        None => violations.push(format!(
+            "A/V PTS delta unmeasurable: a stream's first muxed buffer carries a PTS no \
+             source produced (origins {:?})",
+            capture.origins
+        )),
+        Some(skew) if skew > AV_PTS_DELTA_MAX_MS => violations.push(format!(
+            "A/V PTS delta {skew:.2} ms exceeds the {AV_PTS_DELTA_MAX_MS:.0} ms sync budget"
+        )),
+        Some(_) => {}
     }
 
     Analysis {
@@ -586,18 +766,29 @@ fn analyze_window(a_pts: &[f64], v_pts: &[f64], win_start: f64, win_end: f64) ->
         video_in_window: v.len(),
         max_audio_gap_ms,
         max_video_gap_ms,
-        av_origin_offset_ms,
+        first_packet_offset_ms,
+        av_skew_ms,
         violations,
     }
 }
 
+/// One capture's per-packet PTS (seconds, file order) and its sources' origins.
+struct Capture {
+    audio: Vec<f64>,
+    video: Vec<f64>,
+    origins: Origins,
+}
+
 /// Run ffprobe on `path` and analyze the post-switch window.
-fn analyze_capture(path: &Path) -> Analysis {
-    let a_pts = probe_pts(path, "a");
-    let v_pts = probe_pts(path, "v");
+fn analyze_capture(path: &Path, origins: Origins) -> Analysis {
+    let capture = Capture {
+        audio: probe_pts(path, "a"),
+        video: probe_pts(path, "v"),
+        origins,
+    };
     let win = window_secs();
     // The switch happens at ~WARMUP_S; analyze the window that starts there.
-    analyze_window(&a_pts, &v_pts, WARMUP_S, WARMUP_S + win)
+    analyze_window(&capture, WARMUP_S, WARMUP_S + win)
 }
 
 // ---- Task 17 AudioSwitchGraph gap-meter check ------------------------------
@@ -661,36 +852,17 @@ fn wait_until(budget: Duration, cond: impl Fn() -> bool) -> bool {
 /// meter, writing evidence to `target/task-21-avsync.txt`.
 #[test]
 fn avsync_holds_across_audio_switch() {
-    if gst::init().is_err() {
-        eprintln!("SKIP avsync: gstreamer init failed");
-        return;
-    }
-    if !ffprobe_present() {
-        eprintln!("SKIP avsync: ffprobe not available");
-        return;
-    }
-    if let Some(missing) = elements_present(&[
-        "videotestsrc",
-        "audiotestsrc",
-        "fallbackswitch",
-        "x264enc",
-        "h264parse",
-        "lamemp3enc",
-        "mpegaudioparse",
-        "mpegtsmux",
-        "filesink",
-    ]) {
-        eprintln!("SKIP avsync: missing GStreamer element {missing}");
+    if let Some(reason) = capture_unavailable() {
+        eprintln!("SKIP avsync: {reason}");
         return;
     }
 
     let out_ts = target_dir().join("task-21-avsync.ts");
     let _ = fs::remove_file(&out_ts);
-    if let Err(e) = capture_switched(&out_ts, false) {
-        panic!("capture failed: {e}");
-    }
+    let origins =
+        capture_switched(&out_ts, Fault::None).unwrap_or_else(|e| panic!("capture failed: {e}"));
 
-    let analysis = analyze_capture(&out_ts);
+    let analysis = analyze_capture(&out_ts, origins);
     let gap_meter = measure_switch_gap_meter();
 
     let mut body = String::new();
@@ -734,36 +906,17 @@ fn avsync_holds_across_audio_switch() {
 /// `target/task-21-desync-fail.txt`.
 #[test]
 fn desync_is_detected_and_names_threshold() {
-    if gst::init().is_err() {
-        eprintln!("SKIP desync: gstreamer init failed");
-        return;
-    }
-    if !ffprobe_present() {
-        eprintln!("SKIP desync: ffprobe not available");
-        return;
-    }
-    if let Some(missing) = elements_present(&[
-        "videotestsrc",
-        "audiotestsrc",
-        "fallbackswitch",
-        "x264enc",
-        "h264parse",
-        "lamemp3enc",
-        "mpegaudioparse",
-        "mpegtsmux",
-        "filesink",
-    ]) {
-        eprintln!("SKIP desync: missing GStreamer element {missing}");
+    if let Some(reason) = capture_unavailable() {
+        eprintln!("SKIP desync: {reason}");
         return;
     }
 
     let out_ts = target_dir().join("task-21-desync.ts");
     let _ = fs::remove_file(&out_ts);
-    if let Err(e) = capture_switched(&out_ts, true) {
-        panic!("desync capture failed: {e}");
-    }
+    let origins = capture_switched(&out_ts, Fault::Desync)
+        .unwrap_or_else(|e| panic!("desync capture failed: {e}"));
 
-    let analysis = analyze_capture(&out_ts);
+    let analysis = analyze_capture(&out_ts, origins);
 
     let mut body = String::new();
     body.push_str("Task 21 — deliberate A/V desync detection (FAIL path, expected)\n");
@@ -807,6 +960,58 @@ fn desync_is_detected_and_names_threshold() {
     );
 }
 
+/// The gate's 86.53 ms failure, made deterministic: a starved audio thread at
+/// startup. Its late buffers are dropped by the live switch, so the first audio
+/// packet is muxed well after the first video packet, yet every packet keeps the
+/// capture time its source stamped. That is a late start, not a desync.
+#[test]
+fn avsync_holds_when_late_startup_audio_is_dropped() {
+    if let Some(reason) = capture_unavailable() {
+        eprintln!("SKIP late audio: {reason}");
+        return;
+    }
+    let out_ts = target_dir().join("task-21-late-audio.ts");
+    let _ = fs::remove_file(&out_ts);
+    let origins = capture_switched(&out_ts, Fault::LateAudio)
+        .unwrap_or_else(|e| panic!("late-audio capture failed: {e}"));
+    let analysis = analyze_capture(&out_ts, origins);
+    eprintln!("origins {origins:?}\n{}", analysis.summary());
+    // The fault really reached the mux in the gate's shape, so a pass is not vacuous.
+    assert!(
+        analysis.first_packet_offset_ms > AV_PTS_DELTA_MAX_MS,
+        "the late startup audio was not dropped:\n{}",
+        analysis.summary()
+    );
+    assert!(
+        analysis.violations.is_empty(),
+        "dropped startup audio is not a desync:\n  - {}",
+        analysis.violations.join("\n  - ")
+    );
+}
+
+/// Why this host cannot run a live capture, if it cannot: a missing tool or
+/// element skips the capture tests, never fails them spuriously.
+fn capture_unavailable() -> Option<String> {
+    if gst::init().is_err() {
+        return Some("gstreamer init failed".to_string());
+    }
+    if !ffprobe_present() {
+        return Some("ffprobe not available".to_string());
+    }
+    elements_present(&[
+        "videotestsrc",
+        "audiotestsrc",
+        "fallbackswitch",
+        "x264enc",
+        "h264parse",
+        "lamemp3enc",
+        "mpegaudioparse",
+        "mpegtsmux",
+        "filesink",
+    ])
+    .map(|missing| format!("missing GStreamer element {missing}"))
+}
+
 fn file_len(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
@@ -822,9 +1027,21 @@ fn analysis_detectors_fire_on_the_faults_they_own() {
     const VIDEO_DT: f64 = 1.0 / 30.0;
     let video: Vec<f64> = (0..400).map(|i| BASE + i as f64 * VIDEO_DT).collect();
     let synced_audio: Vec<f64> = (0..520).map(|i| BASE + i as f64 * AUDIO_DT).collect();
+    let together = Origins {
+        audio_s: Some(0.0),
+        video_s: Some(0.0),
+    };
+    let capture = |audio: &[f64], video: &[f64], origins| Capture {
+        audio: audio.to_vec(),
+        video: video.to_vec(),
+        origins,
+    };
+    let analyze = |audio: &[f64], video: &[f64], origins| {
+        analyze_window(&capture(audio, video, origins), 1.0, 11.0)
+    };
 
     // Clean stream: no violations.
-    let clean = analyze_window(&synced_audio, &video, 1.0, 11.0);
+    let clean = analyze(&synced_audio, &video, together);
     assert!(
         clean.violations.is_empty(),
         "synced synthetic stream should pass, got: {:?}",
@@ -833,7 +1050,7 @@ fn analysis_detectors_fire_on_the_faults_they_own() {
 
     // Uniform +150 ms audio skew: the A/V-offset (80 ms) detector must fire.
     let skewed: Vec<f64> = synced_audio.iter().map(|t| t + 0.150).collect();
-    let skew = analyze_window(&skewed, &video, 1.0, 11.0);
+    let skew = analyze(&skewed, &video, together);
     assert!(
         skew.violations
             .iter()
@@ -850,12 +1067,67 @@ fn analysis_detectors_fire_on_the_faults_they_own() {
         .enumerate()
         .map(|(i, t)| if i >= 250 { t + 0.200 } else { *t })
         .collect();
-    let step = analyze_window(&stepped, &video, 1.0, 11.0);
+    let step = analyze(&stepped, &video, together);
     assert!(
         step.violations
             .iter()
             .any(|v| v.contains("audio gap") && v.contains(&format!("{AUDIO_GAP_MAX_MS:.0} ms"))),
         "mid-stream step must name the {AUDIO_GAP_MAX_MS:.0} ms gap threshold, got: {:?}",
         step.violations
+    );
+
+    // Startup audio the live switch dropped (232 ms of it): the first audio
+    // packet is late, but it carries the PTS its source stamped, so no skew.
+    let dropped: Vec<f64> = synced_audio.iter().map(|t| t + 0.232).collect();
+    let late_origin = Origins {
+        audio_s: Some(0.232),
+        video_s: Some(0.0),
+    };
+    let late = analyze(&dropped, &video, late_origin);
+    assert!(
+        late.violations.is_empty(),
+        "a dropped or late start is not a skew, got: {:?}",
+        late.violations
+    );
+    // A video source whose thread first ran 86 ms late stamped from there.
+    let late_video: Vec<f64> = video.iter().map(|t| t + 0.086).collect();
+    let started_late = Origins {
+        audio_s: Some(0.0),
+        video_s: Some(0.086),
+    };
+    let late = analyze(&synced_audio, &late_video, started_late);
+    assert!(
+        late.violations.is_empty(),
+        "a late source start is not a skew, got: {:?}",
+        late.violations
+    );
+    // A dropped start cannot mask a uniform skew on the audio that remains.
+    let dropped_and_skewed: Vec<f64> = dropped.iter().map(|t| t + 0.150).collect();
+    let masked = analyze(&dropped_and_skewed, &video, late_origin);
+    assert!(
+        masked
+            .violations
+            .iter()
+            .any(|v| v.contains("A/V PTS delta")
+                && v.contains(&format!("{AV_PTS_DELTA_MAX_MS:.0} ms"))),
+        "a skew after a dropped start must still name the {AV_PTS_DELTA_MAX_MS:.0} ms threshold, got: {:?}",
+        masked.violations
+    );
+    // A first switched buffer no source produced has no origin: never a pass.
+    let unknown = analyze(
+        &synced_audio,
+        &video,
+        Origins {
+            audio_s: None,
+            video_s: Some(0.0),
+        },
+    );
+    assert!(
+        unknown
+            .violations
+            .iter()
+            .any(|v| v.contains("A/V PTS delta unmeasurable")),
+        "an unanchored first audio buffer must fail, got: {:?}",
+        unknown.violations
     );
 }
