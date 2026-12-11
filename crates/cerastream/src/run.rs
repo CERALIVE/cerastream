@@ -233,9 +233,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         .ok()
         .and_then(|v| v.parse().ok());
 
-    // READY=1 is the only signal an orchestrator gets that this engine may be
-    // driven, so it must not fire while `list-devices` is still empty — a restart
-    // restoration that enumerates on that edge would see no hardware at all.
+    // Give device enumeration a bounded head start for restart restoration.
+    // READY=1 signals control-plane readiness even if the inventory is incomplete.
     let video_settled = video_discovery.wait_initial(
         cerastream_core::sources::INITIAL_ENUMERATION_BOUND
             .saturating_sub(enumeration_started.elapsed()),
@@ -258,10 +257,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     }
 
     let _ = notifier.notify(State::Ready);
-    cerastream_core::jlog!(
-        Info,
-        "READY=1 (control plane up, device enumeration settled)"
-    );
+    cerastream_core::jlog!(Info, "READY=1 (control plane up)");
     // The number a `change-config` caller must size its own timeout from. Logged
     // at boot so it is discoverable on any device without reading the source.
     cerastream_core::jlog!(

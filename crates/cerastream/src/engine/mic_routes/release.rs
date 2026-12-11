@@ -39,6 +39,8 @@ impl Drop for CaptureJob {
 struct Retained {
     element: gst::Element,
     cameras: Vec<String>,
+    // A retiring camera is not reopened in place; a new retention starts unset.
+    last_closed: Option<bool>,
     check: Option<NullCheck>,
 }
 
@@ -160,6 +162,7 @@ impl CaptureRelease {
             elements.push(Retained {
                 element: element.clone(),
                 cameras,
+                last_closed: None,
                 check: None,
             });
         }
@@ -375,14 +378,18 @@ impl CaptureRelease {
             .iter_mut()
             .filter(|held| held.opened_any(ids))
         {
-            let finished = held.check.as_ref().and_then(|check| *check.0.lock());
-            if held.check.is_some() && finished.is_none() {
-                checks.push((None, held.check.clone()));
-                continue;
+            if let Some(check) = &held.check {
+                let verdict = *check.0.lock();
+                if let Some(closed) = verdict {
+                    held.last_closed = Some(closed);
+                } else {
+                    checks.push((held.last_closed, Arc::clone(check)));
+                    continue;
+                }
             }
             let check = NullCheck::default();
             start.push((held.element.clone(), Arc::clone(&check)));
-            checks.push((finished, Some(Arc::clone(&check))));
+            checks.push((held.last_closed, Arc::clone(&check)));
             held.check = Some(check);
         }
         for (element, check) in start {
@@ -399,7 +406,6 @@ impl CaptureRelease {
         }
         let until = Instant::now() + wait;
         checks.into_iter().any(|(finished, check)| {
-            let Some(check) = check else { return true };
             let mut verdict = check.0.lock();
             check
                 .1

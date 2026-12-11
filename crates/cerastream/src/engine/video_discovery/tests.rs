@@ -593,3 +593,82 @@ fn a_retained_camera_parked_in_native_verification_never_stalls_inventory() {
     drop(parked);
     coordinator.join().unwrap();
 }
+
+#[test]
+fn a_released_camera_gets_modes_while_its_close_is_rechecked() {
+    gst::init().unwrap();
+    let engine = Arc::new(Engine::new(
+        cerastream_core::config::Config::default(),
+        cerastream_hal::HardwareKind::Generic,
+    ));
+    let id = "/dev/video0";
+    let retained = gst::ElementFactory::make("fakesrc")
+        .name(crate::engine::capture_rebind::bus_error::capture_leg_element_name(id, 0))
+        .build()
+        .unwrap();
+    retained.set_state(gst::State::Ready).unwrap();
+    engine.kept_capture.retain_unconfirmed_close(&retained);
+    let (events, published) = mpsc::channel();
+    let registry = engine.device_registry();
+    *registry.lock().unwrap() = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(events));
+    let now = Instant::now();
+    let mut discovery = Discovery {
+        clock: Some(now),
+        ..Discovery::default()
+    };
+    let inventory = nodes(&["0"]);
+    let row = inventory[id].row.clone();
+    discovery.reconcile(inventory);
+    let stop: Stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let refuse = admission(&engine, &stop);
+
+    let parked = retained.object_lock();
+    discovery.dispatch(&registry, now, &refuse, |_, _, _| {
+        panic!("a camera without a close verdict must not be probed")
+    });
+    assert!(discovery.workers.is_empty());
+    DeviceRegistry::flush_shared(&registry, now, DeviceKind::Video);
+    let DeviceEvent::DeviceAdded(provisional) = published.recv_timeout(TEST_BOUND).unwrap() else {
+        panic!("expected the withheld camera to be listed")
+    };
+    assert_eq!(provisional.id, id);
+    assert!(provisional.caps_entries.is_empty());
+    drop(parked);
+    assert!(engine.camera_retained(&row, TEST_BOUND));
+
+    // The native close finishes without the release owner forgetting this element.
+    retained.set_state(gst::State::Null).unwrap();
+    assert!(!engine.camera_retained(&row, TEST_BOUND));
+    let recheck = retained.object_lock();
+    discovery.dispatch(&registry, now, &refuse, |job, _, entry| {
+        let Job::Caps(mut row) = job else {
+            panic!("the returning camera needs its first caps probe")
+        };
+        assert!(entry.begin());
+        row.dv_timings = Some(DvProbe::Unsupported);
+        row.caps_entries.push(
+            CapsEntry::new("image/jpeg")
+                .dims(1280, 720)
+                .framerate("30/1"),
+        );
+        Answer::Caps(Some(row))
+    });
+    receive_worker(&mut discovery, id);
+    assert!(
+        discovery.collect(&registry, now).0,
+        "the worker refused the released camera while its NULL recheck was parked"
+    );
+    DeviceRegistry::flush_shared(&registry, now, DeviceKind::Video);
+    let DeviceEvent::DeviceAdded(qualified) = published.recv_timeout(TEST_BOUND).unwrap() else {
+        panic!("expected a qualified upsert")
+    };
+    assert_eq!(qualified.id, id);
+    assert!(!qualified.caps_entries.is_empty());
+    let listed = engine.list_devices_result();
+    assert!(
+        listed.devices.iter().any(|device| device.device_path == id
+            && device.modes.as_ref().is_some_and(|modes| !modes.is_empty())),
+        "list-devices lacked the returning camera's modes: {listed:?}"
+    );
+    drop(recheck);
+}
