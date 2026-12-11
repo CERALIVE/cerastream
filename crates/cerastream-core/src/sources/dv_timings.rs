@@ -254,7 +254,9 @@ mod ioctl {
     //! sd-notify path already follow, so this still cross-compiles to the
     //! aarch64 device image without pulling a v4l2 wrapper crate in.
 
-    use std::ffi::CString;
+    use std::fs::OpenOptions;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     use super::{BtTimings, DvMode, DvProbe};
 
@@ -305,29 +307,29 @@ mod ioctl {
     const _: () = assert!(std::mem::size_of::<V4l2DvTimings>() == 132);
 
     pub(super) fn probe(device_path: &str) -> DvProbe {
-        let Ok(path) = CString::new(device_path) else {
+        let Ok(node) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(device_path)
+        else {
             return DvProbe::Unsupported;
         };
-        // Non-blocking so a device mid-signal-change can never wedge a
-        // capability query, and read-only so probing never disturbs a capture
-        // already streaming from the same node.
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
-        if fd < 0 {
-            return DvProbe::Unsupported;
-        }
+        super::probe_dv_timings_fd(node.as_fd())
+    }
 
+    pub(super) fn probe_fd(fd: std::os::fd::BorrowedFd<'_>) -> DvProbe {
+        use std::os::fd::AsRawFd;
         // All-zero is the documented "ask the driver" input for this ioctl, and
         // the struct is plain POD with no niches.
         let mut timings: V4l2DvTimings = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::ioctl(
-                fd,
+                fd.as_raw_fd(),
                 VIDIOC_QUERY_DV_TIMINGS,
                 std::ptr::from_mut(&mut timings),
             )
         };
         let err = std::io::Error::last_os_error();
-        unsafe { libc::close(fd) };
 
         if rc < 0 {
             return match err.raw_os_error() {
@@ -357,6 +359,13 @@ mod ioctl {
         };
         super::mode_from_bt(&bt).map_or(DvProbe::NoSignal, |m: DvMode| DvProbe::Locked(m))
     }
+}
+
+/// Sample timings on an already-open source instead of opening the node again.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn probe_dv_timings_fd(fd: std::os::fd::BorrowedFd<'_>) -> DvProbe {
+    ioctl::probe_fd(fd)
 }
 
 /// Ask `device_path` what signal it is carrying right now.

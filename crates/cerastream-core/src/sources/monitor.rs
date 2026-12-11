@@ -193,11 +193,15 @@ fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
     gst::init().map_err(|e| format!("gst init: {e}"))?;
     let monitor = gst::DeviceMonitor::new();
     monitor.set_show_all_devices(true);
+    let mut matching = false;
     if config.video {
-        monitor.add_filter(Some("Video/Source"), None);
+        matching |= monitor.add_filter(Some("Video/Source"), None).is_some();
     }
     if config.audio {
-        monitor.add_filter(Some("Audio/Source"), None);
+        matching |= monitor.add_filter(Some("Audio/Source"), None).is_some();
+    }
+    if !matching {
+        return Err("no device provider matches the configured filters".into());
     }
     monitor
         .start()
@@ -300,7 +304,10 @@ pub(super) fn to_discovered(
 ) -> Option<DiscoveredDevice> {
     let kind = device_kind(device)?;
     let props = device.properties();
-    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+    if match kind {
+        DeviceKind::Video => !config.video,
+        DeviceKind::Audio => !config.audio || !config.accepts_audio_provider(props.as_ref()),
+    } {
         return None;
     }
 
@@ -353,10 +360,13 @@ pub(super) fn to_discovered(
         serial,
         caps_summary,
         caps_entries,
+        dv_timings: None,
         platform_hints: platform_hints(props.as_ref(), kind, object_path),
         alsa_card_id,
         physical_group_id: None,
         hardware_serial: None,
+        portable_serial: None,
+        usb_attachment: None,
         device_address: device_address(props.as_ref()),
         pipewire_node,
     }))
@@ -367,7 +377,10 @@ fn device_id(device: &gst::Device, config: &MonitorConfig) -> Option<String> {
     let props = device.properties();
     let display_name = device.display_name().to_string();
     let kind = device_kind(device)?;
-    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+    if match kind {
+        DeviceKind::Video => !config.video,
+        DeviceKind::Audio => !config.audio || !config.accepts_audio_provider(props.as_ref()),
+    } {
         return None;
     }
     let pipewire_node = pipewire_node_identity(props.as_ref());
@@ -397,7 +410,10 @@ struct RemovalIdentity {
 fn removal_identity(device: &gst::Device, config: &MonitorConfig) -> Option<RemovalIdentity> {
     let props = device.properties();
     let kind = device_kind(device)?;
-    if kind == DeviceKind::Audio && !config.accepts_audio_provider(props.as_ref()) {
+    if match kind {
+        DeviceKind::Video => !config.video,
+        DeviceKind::Audio => !config.audio || !config.accepts_audio_provider(props.as_ref()),
+    } {
         return None;
     }
     let node_address = pipewire_node_identity(props.as_ref())
@@ -437,7 +453,7 @@ pub fn summarize_caps(caps: &gst::Caps) -> CapsSummary {
 }
 
 /// Flatten a `GstCaps` into one [`CapsEntry`] per structure.
-pub(crate) fn caps_to_entries(caps: &gst::Caps) -> Vec<CapsEntry> {
+pub fn caps_to_entries(caps: &gst::Caps) -> Vec<CapsEntry> {
     caps.iter()
         .map(|s| CapsEntry {
             media_type: s.name().to_string(),

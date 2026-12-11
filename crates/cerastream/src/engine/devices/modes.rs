@@ -53,5 +53,6 @@ fn dv_refined_modes(device: &DiscoveredDevice, probe: impl Fn(&str) -> DvProbe) 
     let Some(path) = device.path.as_deref() else {
         return device.caps_entries.clone();
     };
-    refine_entries(&device.caps_entries, &probe(path))
+    let sample = device.dv_timings.clone().unwrap_or_else(|| probe(path));
+    refine_entries(&device.caps_entries, &sample)
 }

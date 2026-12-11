@@ -30,6 +30,7 @@ pub mod pw_identity;
 pub mod reconnect;
 pub mod registry;
 pub mod spec;
+pub mod usb_attachment;
 pub mod uvc_selector;
 
 #[cfg(feature = "gst")]

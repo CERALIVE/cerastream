@@ -53,6 +53,18 @@ fn main() -> Result<(), String> {
     };
 
     println!("cargo:rustc-env=CERASTREAM_GIT_SHA={sha}");
+    let plugins = Command::new("pkg-config")
+        .args(["--variable=pluginsdir", "gstreamer-1.0"])
+        .output()
+        .map_err(|error| format!("locate GStreamer plugins: {error}"))?;
+    let directory = String::from_utf8(plugins.stdout).map_err(|error| error.to_string())?;
+    if !plugins.status.success() || !std::path::Path::new(directory.trim()).is_absolute() {
+        return Err("pkg-config did not return the target GStreamer plugin directory".into());
+    }
+    println!(
+        "cargo:rustc-env=CERASTREAM_GST_PLUGINS_DIR={}",
+        directory.trim()
+    );
 
     for path in ["../../.git/HEAD", "../../.git/index"] {
         if std::path::Path::new(path).exists() {

@@ -198,6 +198,7 @@ pub struct DiscoveredDevice {
     /// resolution/framerate-collapsing [`caps_summary`](Self::caps_summary)
     /// cannot reconstruct. Empty when the device advertised no probeable caps.
     pub caps_entries: Vec<CapsEntry>,
+    pub dv_timings: Option<super::dv_timings::DvProbe>,
     pub platform_hints: PlatformHints,
     /// ALSA card id for audio devices only, carried through to the IPC
     /// `CaptureDevice`; `None` on video devices. Distinct from `display_name`.
@@ -211,6 +212,10 @@ pub struct DiscoveredDevice {
     /// DIAGNOSTIC ONLY — never matched or selected on. Distinct from
     /// [`serial`](Self::serial), GStreamer's udev-style `ID_SERIAL`.
     pub hardware_serial: Option<String>,
+    /// Udev's cached serial hint, not the raw serial projected onto IPC.
+    pub portable_serial: Option<String>,
+    /// Verified whole USB attachment, never projected onto IPC.
+    pub usb_attachment: Option<super::usb_attachment::UsbAttachment>,
     /// The device address the provider advertises for this node
     /// ([`props::device_address`](super::props)), carried verbatim. The engine
     /// never parses it, never classifies a device by it, and never selects on
@@ -244,10 +249,13 @@ impl DiscoveredDevice {
             serial,
             caps_summary: CapsSummary::default(),
             caps_entries: Vec::new(),
+            dv_timings: None,
             platform_hints: PlatformHints::default(),
             alsa_card_id: None,
             physical_group_id: None,
             hardware_serial: None,
+            portable_serial: None,
+            usb_attachment: None,
             device_address: None,
             pipewire_node: None,
         }

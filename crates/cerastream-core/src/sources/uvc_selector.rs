@@ -97,6 +97,21 @@ pub fn resolve_uvc_selector(device: &DiscoveredDevice) -> Option<String> {
     selector
 }
 
+pub(super) fn usb_port_dir(root: &Path, group: &str) -> Option<PathBuf> {
+    let port = group.strip_prefix("usb:")?;
+    if !port.contains('-')
+        || !port
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+    {
+        return None;
+    }
+    root.join("sys/bus/usb/devices")
+        .join(port)
+        .canonicalize()
+        .ok()
+}
+
 /// [`resolve_uvc_selector`] with an injectable filesystem root — the seam a
 /// synthetic sysfs tree drives in unit tests with no capture hardware present.
 #[must_use]

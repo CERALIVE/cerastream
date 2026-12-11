@@ -147,6 +147,7 @@ mod state;
 mod stop_ledger;
 mod teardown;
 mod types;
+pub(crate) mod video_discovery;
 pub(crate) use self::preview_leg::SharedPreviewLeg;
 #[cfg(test)]
 pub(crate) use self::preview_leg::{IdleBuildOutcome, IdlePreviewBuilder};

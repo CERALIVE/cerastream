@@ -54,6 +54,7 @@ impl AudioMonitorFactory for GstAudioMonitorFactory {
             registry,
             MonitorConfig {
                 audio_backend: backend,
+                video: false,
                 ..MonitorConfig::default()
             },
         )
@@ -111,18 +112,12 @@ impl AudioMonitorController {
         if let Some(mut running) = self.running.take() {
             running.handle.stop();
         }
-        self.registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        DeviceRegistry::clear_shared_audio(&self.registry);
         let handle = match self.factory.start(Arc::clone(&self.registry), backend) {
             Ok(handle) => handle,
             Err(error) => {
                 if let Some(previous) = previous_backend {
-                    self.registry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clear();
+                    DeviceRegistry::clear_shared_audio(&self.registry);
                     if let Ok(handle) = self.factory.start(Arc::clone(&self.registry), previous) {
                         let enumerated = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
                         self.running = Some(RunningMonitor {

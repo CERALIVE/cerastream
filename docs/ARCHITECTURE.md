@@ -25,7 +25,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `cerastream-core` | lib | Pipeline orchestration: builds the GStreamer graph programmatically (no `gst_parse_launch`), owns the reusable source-leg builders used by the default `fallbackswitch` path and RK3588 `rgacompositor` mode, the `sources` module (`GstDeviceMonitor` hotplug discovery), and the appsink callback. |
+| `cerastream-core` | lib | Pipeline orchestration, reusable source-leg builders, shared source registry, and the appsink callback. |
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`mpph265enc`, `nvv4l2h265enc`, `qsvh265enc`, `x264enc`, …) from static layers chosen by one `match`; no runtime registration, no dynamic plugin loading, no capability negotiation. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
@@ -231,7 +231,7 @@ stateDiagram-v2
     FAILING  --> STANDBY  : health restored after failover\n(another source took ACTIVE)
     FAILING  --> DEAD     : grace period exhausted\nor device removed
 
-    DEAD     --> PRE_ROLL : device re-attached\n(GstDeviceMonitor hotplug)
+    DEAD     --> PRE_ROLL : device re-attached\n(video inventory update)
 
     note right of ACTIVE
         Switch contract: fallbackswitch
@@ -244,12 +244,12 @@ stateDiagram-v2
 
 Manual switches (`switch-input` IPC request) and automatic failover both go through
 `fallbackswitch`. The switcher holds a pre-rolled buffer from the standby source so
-the transition is seamless. `GstDeviceMonitor` drives the `DEAD → PRE_ROLL`
-re-attach path without restarting the pipeline.
+the transition is seamless. The engine's [camera coordinator](agents/video-discovery.md)
+feeds the `DEAD → PRE_ROLL` re-attach path without restarting the pipeline.
 
 Capture-family intent is resolved per device before pre-roll. An explicit
 `start.pipeline` family applies to the effective selected device; every
-non-selected fallback leg resolves from its own `GstDeviceMonitor` caps. The same
+non-selected fallback leg resolves from its own qualified caps. The same
 selected ID is retained by the hotplug rebind context, so a returned fallback
 cannot inherit the selected device's format. Selected-device construction or
 resolution errors are fatal, while an incompatible non-selected fallback can be

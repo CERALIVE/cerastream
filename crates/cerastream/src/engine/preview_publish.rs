@@ -353,6 +353,9 @@ fn plan_idle_preview(
         cerastream_ipc::messages::PreviewEncodeMode::Hardware,
         IdlePreviewSpec::default().key_int_max,
     );
+    if plan.sealed() && !resolution.is_hardware() {
+        return Err(PreviewSourceFailure::PipelineFailed);
+    }
     let options = IdlePreviewSpec {
         encode: resolution.encode,
         ..IdlePreviewSpec::default()

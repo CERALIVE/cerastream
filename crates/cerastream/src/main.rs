@@ -15,6 +15,7 @@
 mod audio;
 mod dump_pipeline;
 mod engine;
+mod gst_startup;
 mod journal_level;
 mod memory_policy;
 mod notify;
@@ -157,6 +158,15 @@ fn check_config(path: &Path) -> ExitCode {
 
 fn main() -> ExitCode {
     journal_level::initialize();
+    if gst_startup::is_registry_builder() {
+        return match gst_startup::build_registry() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                cerastream_core::jlog!(Error, "GStreamer registry builder: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match memory_policy::initialize() {
         Ok(memory_policy::Policy::System) => {}
         Ok(policy) => cerastream_core::jlog!(Info, "allocator policy enabled: {policy:?}"),
