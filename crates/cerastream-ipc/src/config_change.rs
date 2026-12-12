@@ -5,7 +5,9 @@
 //! one field without re-sending (and possibly re-deriving) the rest. The engine
 //! merges the delta onto the params of the live session and runs the whole
 //! stop → rebuild → connect → play → outcome-gate → commit sequence under the
-//! SAME lifecycle mutex `start`/`stop` hold.
+//! SAME lifecycle mutex `start`/`stop` hold. A composition-only delta on a running
+//! composition edits the live graph instead, and a camera swap there releases
+//! that mutex once its splice is staged.
 //!
 //! The transaction reports through the additive `config-change` event
 //! ([`crate::events::Event::ConfigChange`]), one per [`ConfigChangePhase`]; the

@@ -1760,8 +1760,8 @@ client closes its side: while a request is running the server reads nothing, so
 it sees the close only once that request's reply is queued. A request still
 running when the connection closes gets no reply. It still runs to its own
 outcome if it is a `stop`, or a `start`, `start-verified`, `cancel-start` or
-`change-config` sent after the handshake: each runs in its own task, the latter
-four holding a lifecycle permit. The server closes at once, without sending what it owes, while an
+`change-config` sent after the handshake: each runs in its own task, and each
+one sent after the handshake holds a lifecycle permit. The server closes at once, without sending what it owes, while an
 attempt-scoped Start is pending (so its connection-scoped cleanup runs), when
 writing to the client fails, on a read or framing error (for example an input
 line over 1 MiB), and when a client pipelines too much input during a scoped
