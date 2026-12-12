@@ -32,8 +32,8 @@ boundary and either recent accepted transport sends or bounded reconnect progres
 Production and accepted sends are separate evidence; buffering and a handshake alone
 do not record a send. The startup grace for the first output is still finite. Idle is
 healthy unless a session retirement is outstanding. In any state, pings are withheld
-while the lifecycle lock's current holder (a Start, Stop, change or internal capture
-transition) has made no progress, or a change's READY trial before that lock has run,
+while the lifecycle lock's current holder (for example a Start, Stop, Cancel, change or
+internal capture transition) has made no progress, or a change's READY trial before that lock has run,
 for more than twice the published change bound (130 s). Progress is taking the lock,
 entering transport connect, resolving the SRT host, returning from a failed SRT dial, or
 returning from an inline audio-backend restore pass. Waiting for the lock does not count.

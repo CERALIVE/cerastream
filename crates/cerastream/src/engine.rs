@@ -761,11 +761,15 @@ pub struct Engine {
     /// Monotonic ms of the last periodic liveness `Status` heartbeat, owned by
     /// [`Engine::liveness_status_tick`]. `0` until the first heartbeat fires.
     liveness_heartbeat_ms: AtomicU64,
-    /// Serializes `start`/`stop`/`shutdown`, each held across its ENTIRE body, so
-    /// a teardown can never interleave with an in-flight build (the C2 race) and
-    /// the offloaded blocking sections of one lifecycle call cannot overlap the
-    /// next (C4). The short `inner` critical sections still nest INSIDE this lock
-    /// and are never held across an `.await` or the blocking build/teardown.
+    /// Serializes graph-changing work, so a teardown can never interleave with an
+    /// in-flight build (the C2 race) and the offloaded blocking sections of one
+    /// lifecycle call cannot overlap the next (C4). A legacy `start` holds it for
+    /// its whole call; a scoped Start, an untargeted `stop` and `shutdown` take it
+    /// after their first steps and hold it until they return; `cancel-start` holds
+    /// it only to retire and tear down. A targeted Stop never takes it: the runner
+    /// retires its stream under it. The short `inner` critical sections still nest
+    /// INSIDE this lock and are never held across an `.await` or the blocking
+    /// build/teardown.
     /// `tokio::sync::Mutex` (not `std`) keeps the guard `Send` and legal to hold
     /// across the `spawn_blocking().await` offloads. The responsive controls
     /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
