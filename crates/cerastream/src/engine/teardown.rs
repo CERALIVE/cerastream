@@ -177,8 +177,8 @@ pub(crate) fn drain_pipeline_eos(
     let _worker = thread::Builder::new()
         .name("program-eos".into())
         .spawn(move || {
-            let drain = super::capture_eos::Drain::begin(&pipeline);
-            let outcome = dispatch_eos(&pipeline, &appsink)
+            let mut drain = super::capture_eos::Drain::begin(&pipeline);
+            let outcome = dispatch_eos(&pipeline, &appsink, &mut drain)
                 .unwrap_or_else(|| observe_eos(&appsink, deadline));
             drop(drain);
             drop((pipeline, appsink));
@@ -214,12 +214,17 @@ fn observe_eos(appsink: &gst_app::AppSink, deadline: Instant) -> DrainOutcome {
     DrainOutcome::TimedOut
 }
 
-fn dispatch_eos(pipeline: &gst::Pipeline, appsink: &gst_app::AppSink) -> Option<DrainOutcome> {
+fn dispatch_eos(
+    pipeline: &gst::Pipeline,
+    appsink: &gst_app::AppSink,
+    drain: &mut super::capture_eos::Drain<'_>,
+) -> Option<DrainOutcome> {
     if appsink.is_eos() {
         return Some(DrainOutcome::Skipped("program sink already at EOS"));
     }
-    (!pipeline.send_event(gst::event::Eos::new()))
-        .then_some(DrainOutcome::Skipped("pipeline refused the EOS event"))
+    let sent = pipeline.send_event(gst::event::Eos::new());
+    let replayed = drain.replay();
+    (!(sent || replayed)).then_some(DrainOutcome::Skipped("pipeline refused the EOS event"))
 }
 
 /// Stage 2 — let the egress worker send the chunks the EOS flush just produced,

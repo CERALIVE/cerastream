@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::events::CaptureState;
@@ -7,7 +8,7 @@ use gstreamer as gst;
 
 use crate::engine::{network, platform_plan::PlatformPlan, Leg};
 
-use super::{wait_for_output, STANDBY_LEG_ID};
+use super::{wait_for_output, BOUND, STANDBY_LEG_ID};
 
 #[test]
 fn live_eos_from_rtmp_keeps_program_live() {
@@ -84,9 +85,13 @@ fn ingest_eos(fatal_read: bool) {
     } else {
         assert!(source.send_event(gst::event::Eos::new()));
     }
+    let notice_deadline = Instant::now() + BOUND;
+    let remaining = || {
+        gst::ClockTime::try_from(notice_deadline.saturating_duration_since(Instant::now())).unwrap()
+    };
     let message = bus
         .timed_pop_filtered(
-            gst::ClockTime::from_seconds(3),
+            remaining(),
             &[gst::MessageType::Element, gst::MessageType::Eos],
         )
         .unwrap_or_else(|| {
@@ -102,9 +107,24 @@ fn ingest_eos(fatal_read: bool) {
         appsink.is_eos()
     );
     assert_eq!(message.src(), Some(input_pad.upcast_ref()));
+    // Posting the notice happens inside the probe, before its verdict takes
+    // effect. Let the serialized EOS finish at the switch before selecting standby.
+    drop(input_pad.stream_lock());
+    let selector_output = switch.static_pad("src").unwrap();
+    // If EOS crossed the selector, let the downstream queues finish delivering
+    // it before a standby STREAM_START can clear EOS. No wait for a contained EOS.
+    let before_standby = selector_output.sticky_event::<gst::event::Eos>(0).map(|_| {
+        bus.timed_pop_filtered(remaining(), &[gst::MessageType::Eos])
+            .expect("selector forwarded ingest EOS but the program bus did not settle")
+    });
     let router = super::super::CaptureErrorRouter::live(Arc::clone(&matrix.engine.inner));
     assert!(router.route_ingest_end(message.src()).is_some());
     assert_ne!(switch.property::<gst::Pad>("active-pad"), input_pad);
     wait_for_output(&program);
+    let after_standby = bus.pop_filtered(&[gst::MessageType::Eos]);
+    assert!(
+        before_standby.or(after_standby).is_none(),
+        "ingest EOS leaked to the program bus"
+    );
     matrix.assert_capture(CaptureState::Standby, STANDBY_LEG_ID, &[]);
 }

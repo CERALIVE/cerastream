@@ -96,6 +96,9 @@ ALSA and mixed embedded audio keep their existing silence companions available
 without ending the audio encoder. PipeWire carries samples across a separate
 pipeline and does not relay capture EOS. Program retirement still drains the
 exact graph it owns, before `NULL`; a different graph cannot borrow that drain.
+If a source pad already stored a contained EOS, retirement sends that EOS to
+the receiving pad on the same link. Replaced or restarted inputs do not replay
+the old EOS.
 
 ### Live rebind startup order (2026-11-13) [EXISTS]
 
