@@ -45,6 +45,8 @@ impl Engine {
                 .iter()
                 .try_for_each(|property| writer.write(*property))
         }));
+        #[cfg(test)]
+        super::layout_only::reach_layout_barrier(&writer, &super::layout_only::SWAP_WRITTEN_HELD);
         let failure = match write {
             Ok(Ok(())) => {
                 let mut inner = self.inner.lock();
@@ -66,6 +68,11 @@ impl Engine {
                             );
                             install.apply(&mut inner);
                             drop(inner);
+                            #[cfg(test)]
+                            super::layout_only::reach_layout_barrier(
+                                &writer,
+                                &super::layout_only::INSTALLED_HELD,
+                            );
                             edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Layout)));
                             for notice in notices {
                                 self.publish(notice);

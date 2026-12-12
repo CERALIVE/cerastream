@@ -296,6 +296,9 @@ impl Engine {
                     .current_record()
                     .is_some_and(|current| Arc::ptr_eq(current, &record))
                 {
+                    if !record.accepted() && record.published().is_none() {
+                        engine.settle_legacy_stop_change(&mut inner);
+                    }
                     engine.quarantine_current(&mut inner);
                 } else if inner
                     .retiring

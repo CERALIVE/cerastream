@@ -401,7 +401,7 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &owner));
             if still_current {
-                self.retire_scoped_stream();
+                self.retire_current_stream(super::lifecycle::RetireFor::LegacyStop);
             }
             let retiring_this_attempt = self
                 .inner

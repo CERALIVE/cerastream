@@ -69,7 +69,7 @@ impl Engine {
         if target.is_none() || runner.closing() {
             return;
         }
-        self.retire_current_stream(false);
+        self.retire_current_stream(crate::engine::lifecycle::RetireFor::TargetedStop);
         let mut inner = self.inner.lock();
         self.reap_session_retirement(&mut inner);
     }
