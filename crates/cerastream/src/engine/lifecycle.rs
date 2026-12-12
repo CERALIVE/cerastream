@@ -45,6 +45,7 @@ mod projection;
 mod stream_exit;
 
 pub(super) use projection::{LiveProof, Proofs, Step};
+pub(super) use stream_exit::RetireFor;
 
 pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
     match error {

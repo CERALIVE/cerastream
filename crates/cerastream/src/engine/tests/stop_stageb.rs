@@ -21,6 +21,9 @@ use crate::engine::stop_ledger::{receipt::CAPACITY, verdict::Terminal};
 
 const BOUND: Duration = Duration::from_secs(10);
 
+#[path = "stop_stageb/legacy_swap_stop.rs"]
+mod legacy_swap_stop;
+
 /// A committed legacy stream whose live session composes two registered
 /// cameras through a compositor that records its writes.
 struct LiveLayout {

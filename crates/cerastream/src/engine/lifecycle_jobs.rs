@@ -104,7 +104,7 @@ impl Engine {
             inner.session.is_some() || inner.current_record().is_some()
         };
         if retire {
-            self.retire_current_stream(true);
+            self.retire_current_stream(super::lifecycle::RetireFor::Shutdown);
         }
         self.await_session_retirement().await;
     }

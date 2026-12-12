@@ -165,11 +165,21 @@ impl ChangeSlot {
         let Found::Held { record, .. } = found else {
             return false;
         };
+        self.stop_on(&record.id, |path| record.cuts_in(path))
+    }
+
+    /// A legacy Stop is taking this exact stream out of service. It does not
+    /// grant targeted Stop's separate media or runner cut-in rights.
+    pub(in crate::engine) fn legacy_stop_retiring(&mut self, stream: &StartAttemptId) -> bool {
+        self.stop_on(stream, |_| true)
+    }
+
+    fn stop_on(&mut self, stream: &StartAttemptId, cuts_in: impl FnOnce(CutIn) -> bool) -> bool {
         match self.verdict.as_mut() {
             Some(verdict)
                 if matches!(verdict.state, State::Admitted)
-                    && verdict.stream.as_ref() == Some(&record.id)
-                    && record.cuts_in(verdict.path) =>
+                    && verdict.stream.as_ref() == Some(stream)
+                    && cuts_in(verdict.path) =>
             {
                 verdict.state = State::Decided(Terminal::stopped());
                 self.keep_final();

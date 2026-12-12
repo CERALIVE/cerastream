@@ -276,7 +276,7 @@ impl Engine {
             }));
             (terminal, announced)
         };
-        self.retire_current_stream(false);
+        self.retire_current_stream(crate::engine::lifecycle::RetireFor::ChangeFailed);
         if let Err(unwound) = announced {
             std::panic::resume_unwind(unwound);
         }

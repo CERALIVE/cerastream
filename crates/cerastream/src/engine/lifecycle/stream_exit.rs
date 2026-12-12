@@ -4,6 +4,13 @@
 use super::*;
 use crate::engine::retirement::ReleaseAudio;
 
+pub(in crate::engine) enum RetireFor {
+    LegacyStop,
+    TargetedStop,
+    ChangeFailed,
+    Shutdown,
+}
+
 impl Engine {
     pub(in crate::engine) async fn stop_untargeted(&self) -> Result<StopResult, EngineError> {
         let target = {
@@ -69,7 +76,7 @@ impl Engine {
         crate::engine::meter_bridge::seam::yielded(&self.audio_meter).await;
         if let Some(owner) = owner {
             if active {
-                self.retire_scoped_stream();
+                self.retire_current_stream(RetireFor::LegacyStop);
             }
             self.settle_scoped_stop(&owner, active).await?;
             return Ok(StopResult::idle());
@@ -77,16 +84,29 @@ impl Engine {
         self.stop_locked().await
     }
 
-    /// Called with lifecycle held, after comparing the logical owner for scoped Cancel.
-    pub(in crate::engine) fn retire_scoped_stream(&self) {
-        self.retire_current_stream(false);
+    /// Once retirement or quarantine has won the engine lock, settle the Apply
+    /// before publishing the exit. Recording the legacy cause alone does not win.
+    pub(in crate::engine) fn settle_legacy_stop_change(&self, inner: &mut Inner) {
+        if let Some(record) = inner.current_record().cloned() {
+            if inner.stop_ledger.change.legacy_stop_retiring(&record.id) {
+                self.announce_owed_locked(inner);
+            }
+        }
     }
 
-    /// Only shutdown's own retirement (not an accepted job or retained end)
-    /// may mark the exact no-cause owner for omission from restart history.
-    pub(in crate::engine) fn retire_current_stream(&self, shutdown: bool) {
+    /// Retire the current owner. Only shutdown may omit a no-cause owner from
+    /// restart history; only a legacy Stop can still owe an Apply verdict here.
+    pub(in crate::engine) fn retire_current_stream(&self, reason: RetireFor) {
         {
             let mut inner = self.inner.lock();
+            let shutdown = match reason {
+                RetireFor::LegacyStop => {
+                    self.settle_legacy_stop_change(&mut inner);
+                    false
+                }
+                RetireFor::TargetedStop | RetireFor::ChangeFailed => false,
+                RetireFor::Shutdown => true,
+            };
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
             let quiet_shutdown = shutdown
@@ -179,7 +199,7 @@ impl Engine {
                         .and_then(|slot| slot.retained_legacy_id().cloned())
                 })
         };
-        self.retire_scoped_stream();
+        self.retire_current_stream(RetireFor::LegacyStop);
         if let Some(target) = legacy {
             return self.settle_legacy_stop(target).await;
         }

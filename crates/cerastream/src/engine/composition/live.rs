@@ -20,7 +20,7 @@ mod camera_swap;
 /// The layout-only change, its setters outside `inner` (r18 B4.2).
 mod layout_only;
 #[cfg(test)]
-pub(in crate::engine) use layout_only::INSTALLED_HELD;
+pub(in crate::engine) use layout_only::{INSTALLED_HELD, SWAP_WRITTEN_HELD};
 
 type LiveOwner<'a, 'engine> = (
     &'a Arc<ChangeClaim>,

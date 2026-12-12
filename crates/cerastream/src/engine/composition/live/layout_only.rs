@@ -85,7 +85,7 @@ impl Engine {
         }));
         #[cfg(test)]
         if staged.as_ref().is_ok_and(Result::is_ok) {
-            reach_installed(&writer);
+            reach_layout_barrier(&writer, &INSTALLED_HELD);
         }
         match staged {
             Ok(Ok(terminal) | Err(Failure::Stopped(terminal))) => Ok(terminal),
@@ -131,20 +131,26 @@ impl Engine {
     }
 }
 
-/// Test seam: hold a layout-only change once it installed, before its terminal
-/// is announced, keyed by its compositor.
 #[cfg(test)]
-pub(in crate::engine) static INSTALLED_HELD: parking_lot::Mutex<
+type LayoutBarrier = parking_lot::Mutex<
     Vec<(
         gstreamer::Element,
         crate::engine::internal_transition::RecoveryClearBarrier,
     )>,
-> = parking_lot::Mutex::new(Vec::new());
+>;
+
+/// Hold a live change after install but before its reply.
+#[cfg(test)]
+pub(in crate::engine) static INSTALLED_HELD: LayoutBarrier = parking_lot::Mutex::new(Vec::new());
+
+/// Hold a camera swap after its forward writes but before its verdict.
+#[cfg(test)]
+pub(in crate::engine) static SWAP_WRITTEN_HELD: LayoutBarrier = parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn reach_installed(writer: &LayoutWriter) {
+pub(super) fn reach_layout_barrier(writer: &LayoutWriter, barrier: &LayoutBarrier) {
     let held = {
-        let mut held = INSTALLED_HELD.lock();
+        let mut held = barrier.lock();
         held.iter()
             .position(|(element, _)| writer.is_for(element))
             .map(|index| held.remove(index).1)

@@ -1105,6 +1105,15 @@ only the Stop's settlement with outcome `released` does (a `quarantined`
 settlement does not). A consumer maps reason `stopped` to no failure toast and
 no failed-change row.
 
+An untargeted `stop` or `cancel-start` on a live attempt uses the same `stopped`
+verdict if it takes the stream into retirement before the Apply decides its
+outcome. In particular, a staged camera swap can give up lifecycle custody
+before it installs the change. The verdict is decided before the retirement
+edge, not when an untargeted `stop` first records its cause while waiting for
+custody. If that Stop instead quarantines the current owner at its deadline,
+the quarantine section decides any still-open verdict. A completed verdict
+stands even if the Stop lands before the Apply reply.
+
 | phase | ms | bounded by | dominates |
 |-------|---:|------------|-----------|
 | `teardown` | 5 000 | explicit timeout on the ordered unwind | previously UNBOUNDED |
@@ -1787,8 +1796,8 @@ and a fresh `attempt_id`. The receipt key is `{instance_id, stream_id,
 attempt_id}`, where `instance_id` is that engine's `hello.instance_id`. The
 engine writes the change's terminal into its receipt in the section that
 decides it: the install of `applied` or `reverted`, a decided
-`rollback_failed`, or a targeted Stop of any cause that cuts into the change
-(`rollback_failed` with reason `stopped`). The receipt carries the same phase
+`rollback_failed`, or a Stop that wins the change (`rollback_failed` with
+reason `stopped`). The receipt carries the same phase
 and reason as the reply and the one terminal event, and is never rewritten. It
 does not depend on the change's connection, its claim, its stream's Stop record,
 later streams or any subscriber.
