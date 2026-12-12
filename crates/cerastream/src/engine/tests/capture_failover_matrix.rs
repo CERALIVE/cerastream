@@ -34,6 +34,9 @@ use super::composition::CompositionSession;
 use super::intent::standby_only_projection;
 use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
 
+#[path = "capture_failover_progress.rs"]
+mod progress;
+
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 
 fn camera(id: &str, media: &str) -> DiscoveredDevice {
@@ -68,6 +71,7 @@ struct Matrix {
     states: Vec<CaptureState>,
     last_produced: u64,
     last_session_id: String,
+    loss_trace: Option<progress::LossTrace>,
     output_caps: Arc<Mutex<String>>,
     /// The compositor's own primary sink pad, recorded by `composition()` at
     /// the moment it is requested — `error()`'s b-cam branch re-selects it by
@@ -132,6 +136,7 @@ impl Matrix {
             states: Vec::new(),
             last_produced: 0,
             last_session_id: String::new(),
+            loss_trace: None,
             output_caps,
             compositor_primary_pad: None,
         }
@@ -186,53 +191,6 @@ impl Matrix {
                 }
             }
         }
-    }
-
-    fn checkpoint(&mut self, state: CaptureState, active: &str, degraded: &[&str]) {
-        let (observed, input, mut lost, produced, session_id) = {
-            let inner = self.engine.inner.lock();
-            let session = inner.session.as_ref().expect("session stays streaming");
-            let capture = session.active_encode().capture.expect("capture status");
-            (
-                capture.state,
-                session.active.clone(),
-                capture
-                    .degraded_inputs
-                    .iter()
-                    .map(|item| item.input_id.clone())
-                    .collect::<Vec<_>>(),
-                Arc::clone(&session.produced),
-                session.session_id.clone(),
-            )
-        };
-        if self.last_session_id != session_id {
-            self.last_session_id = session_id;
-            self.last_produced = 0;
-        }
-        let deadline = Instant::now() + Duration::from_millis(750);
-        while produced.load(Ordering::Acquire) <= self.last_produced && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        let now = produced.load(Ordering::Acquire);
-        assert!(
-            now > self.last_produced,
-            "checkpoint {}: program froze at {active}: {now} <= {}",
-            self.states.len(),
-            self.last_produced
-        );
-        self.last_produced = now;
-        lost.sort();
-        let mut expected: Vec<_> = degraded.iter().map(|id| (*id).to_string()).collect();
-        expected.sort();
-        assert_eq!(observed, state);
-        assert_eq!(input, active);
-        assert_eq!(lost, expected);
-        assert!(
-            self.engine.watchdog_healthy(),
-            "watchdog unhealthy on {active}"
-        );
-        self.states.push(observed);
-        self.assert_no_config_change();
     }
 
     /// A state-only check for the window while the composition primary is
@@ -910,9 +868,13 @@ fn matrix_budget_exhausted_then_real_replug() {
             super::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
                 .map(Some)
         }));
+    matrix.watch_loss();
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
+    matrix.mark_loss("before a-cam error");
     matrix.error("a-cam");
+    matrix.mark_loss("after a-cam error");
     matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    matrix.loss_trace = None;
     for _ in 0..5 {
         matrix.tick_at(start, &clock, 0);
     }
