@@ -976,7 +976,7 @@ export const configChangePhaseSchema = z.enum([
 export const changeConfigResultSchema = z.object({
   attempt_id: z.string(),                 // correlates with every config-change event
   phase: configChangePhaseSchema,         // the TERMINAL phase reached
-  state: streamStateSchema,               // streaming for applied/reverted, idle for rollback_failed
+  state: streamStateSchema,               // engine state at the reply: streaming after applied/reverted, idle after rollback_failed; stopping or idle once a Stop retired the stream
   reason: z.string().optional(),          // machine-stable cause on a non-applied phase
 });
 ```

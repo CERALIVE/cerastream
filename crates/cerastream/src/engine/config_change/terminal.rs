@@ -108,17 +108,13 @@ pub(super) fn release_change(
     }
 }
 
-/// The reply a final verdict gives: the stream stays live after `applied` and
-/// `reverted`, and is wherever the engine projects it otherwise.
+/// The reply a final verdict gives, with the state the engine projects: a Stop
+/// that retired the stream after `applied` or `reverted` reads stopping or idle.
 fn change_result(attempt: &str, terminal: Terminal, inner: &Inner) -> ChangeConfigResult {
-    let state = match terminal.phase {
-        ConfigChangePhase::Applied | ConfigChangePhase::Reverted => StreamState::Streaming,
-        _ => inner.state,
-    };
     ChangeConfigResult {
         attempt_id: attempt.to_string(),
         phase: terminal.phase,
-        state,
+        state: inner.state,
         reason: terminal.reason,
     }
 }

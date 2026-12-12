@@ -247,8 +247,9 @@ pub struct ChangeConfigResult {
     pub attempt_id: String,
     /// The terminal phase the transaction reached.
     pub phase: ConfigChangePhase,
-    /// Engine stream state after the transaction (`streaming` for
-    /// applied/reverted, `idle` for `rollback_failed`).
+    /// Engine stream state at the reply: `streaming` after applied/reverted,
+    /// `idle` after `rollback_failed`; `stopping` or `idle` once a Stop retired
+    /// the stream.
     pub state: StreamState,
     /// Machine-stable failure reason for a non-`applied` phase; absent on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
