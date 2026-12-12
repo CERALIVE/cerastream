@@ -414,6 +414,7 @@ impl PreparedCaptureLeg {
         let tail_src = tail
             .static_pad("src")
             .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
+        super::capture_eos::contain_camera(&tail_src);
         let attached = (|| {
             for element in &elements {
                 pipeline

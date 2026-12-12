@@ -69,8 +69,6 @@ struct Matrix {
     engine: Arc<Engine>,
     rx: Rx,
     states: Vec<CaptureState>,
-    last_produced: u64,
-    last_session_id: String,
     loss_trace: Option<progress::LossTrace>,
     output_caps: Arc<Mutex<String>>,
     /// The compositor's own primary sink pad, recorded by `composition()` at
@@ -134,8 +132,6 @@ impl Matrix {
             engine,
             rx,
             states: Vec::new(),
-            last_produced: 0,
-            last_session_id: String::new(),
             loss_trace: None,
             output_caps,
             compositor_primary_pad: None,
@@ -874,7 +870,6 @@ fn matrix_budget_exhausted_then_real_replug() {
     matrix.error("a-cam");
     matrix.mark_loss("after a-cam error");
     matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
-    matrix.loss_trace = None;
     for _ in 0..5 {
         matrix.tick_at(start, &clock, 0);
     }
@@ -904,8 +899,10 @@ fn matrix_budget_exhausted_then_real_replug() {
     matrix.tick_at(start, &clock, 4000);
     available.store(true, Ordering::Release);
     matrix.tick_at(start, &clock, 4001);
+    matrix.mark_loss("after a-cam rejoin");
     matrix.checkpoint(CaptureState::Normal, "b-cam", &[]);
     matrix.tick_at(start, &clock, 7001);
+    matrix.mark_loss("after a-cam promotion");
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     matrix.sequence(&[
         CaptureState::Normal,
@@ -1551,7 +1548,7 @@ fn encoded_passthrough_session() -> Session {
 }
 
 fn passthrough_matrix(mode: VideoPassthrough) -> Matrix {
-    let mut matrix = two_cameras("a-cam");
+    let matrix = two_cameras("a-cam");
     let old = matrix.engine.inner.lock().session.take();
     if let Some(mut old) = old {
         old.pipeline.set_state(gst::State::Null).unwrap();
@@ -1574,8 +1571,6 @@ fn passthrough_matrix(mode: VideoPassthrough) -> Matrix {
         inner.current_params = Some(params);
         inner.session = Some(session);
     }
-    matrix.last_produced = 0;
-    matrix.last_session_id.clear();
     matrix
 }
 
@@ -1694,6 +1689,8 @@ async fn matrix_passthrough_force_source_loss_and_return() {
     passthrough_loss_and_return(VideoPassthrough::Force).await;
 }
 
+#[path = "capture_live_eos.rs"]
+mod live_eos;
 #[path = "capture_rebind_start.rs"]
 mod rebind_start;
 #[path = "restore_admission.rs"]

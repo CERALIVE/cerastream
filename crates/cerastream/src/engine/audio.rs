@@ -885,6 +885,13 @@ pub(super) fn build_device_audio_source(
         .add(&source)
         .map_err(|e| EngineError::Internal(format!("add audio source: {e}")))?;
     let (device_head, device_pad) = build_audio_leg_chain(container, &switch, 0)?;
+    if device.backend() == AudioBackend::Alsa {
+        // Rebuild replaces the source, not this converter and its queue.
+        let input = device_head
+            .static_pad("sink")
+            .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
+        super::capture_eos::contain(&input, |_| {});
+    }
     let delivered_buffers = watch_audio_delivery(&device_head)?;
     link(&source, &device_head)?;
 

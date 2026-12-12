@@ -756,7 +756,9 @@ fn build_embedded_switch(pipeline: &gst::Pipeline) -> Result<gst::Element, Engin
     pipeline
         .add(&switch)
         .map_err(|e| EngineError::Internal(e.to_string()))?;
-    build_audio_leg_chain_named(pipeline, &switch, 0, Some("a_in_embedded_head"))?;
+    let (_, embedded_pad) =
+        build_audio_leg_chain_named(pipeline, &switch, 0, Some("a_in_embedded_head"))?;
+    super::capture_eos::contain(&embedded_pad, |_| {});
     let silence = make_silence_source(pipeline)?;
     pipeline
         .add(&silence)

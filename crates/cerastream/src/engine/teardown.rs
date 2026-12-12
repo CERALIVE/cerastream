@@ -177,8 +177,10 @@ pub(crate) fn drain_pipeline_eos(
     let _worker = thread::Builder::new()
         .name("program-eos".into())
         .spawn(move || {
+            let drain = super::capture_eos::Drain::begin(&pipeline);
             let outcome = dispatch_eos(&pipeline, &appsink)
                 .unwrap_or_else(|| observe_eos(&appsink, deadline));
+            drop(drain);
             drop((pipeline, appsink));
             let _retirement = complete.send(outcome);
         })?;

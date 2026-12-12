@@ -491,6 +491,9 @@ impl Engine {
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("passthrough graph has no program mux".to_string())
         })?;
+        for video in mux.sink_pads().iter().filter_map(|pad| pad.peer()) {
+            super::capture_eos::contain_camera(&video);
+        }
         let audio = self.attach_program_audio(&pipeline, &mux, params, resolved, origin)?;
 
         Ok(Session {

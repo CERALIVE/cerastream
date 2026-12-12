@@ -485,6 +485,7 @@ impl Harness {
     }
 
     pub fn finish_capture(&self) -> Capture {
+        let _drain = crate::engine::capture_eos::Drain::begin(&self.pipeline);
         self.pipeline.send_event(gst::event::Eos::new());
         let message = self
             .pipeline

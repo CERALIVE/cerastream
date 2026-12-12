@@ -253,39 +253,24 @@ pub(super) fn realize_fake_playable(
     leg_id: &str,
     index: usize,
 ) -> Result<RealizedCaptureLeg, EngineError> {
-    let src = gst::ElementFactory::make("videotestsrc")
-        .property("is-live", true)
-        .build()
-        .map_err(|e| EngineError::Internal(format!("videotestsrc: {e}")))?;
-    let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
-    let scale = gst::ElementFactory::make("videoscale").build().unwrap();
-    let rate = gst::ElementFactory::make("videorate").build().unwrap();
-    let capsfilter = gst::ElementFactory::make("capsfilter")
-        .property("caps", gst::Caps::from_str(OUTPUT_CAPS).unwrap())
-        .build()
-        .unwrap();
-    let queue = gst::ElementFactory::make("queue").build().unwrap();
-    let elements = vec![src, convert, scale, rate, capsfilter, queue];
-    for (slot, element) in elements.iter().enumerate() {
-        element.set_property("name", capture_leg_element_name(leg_id, slot));
+    use graph::{ElementSpec, GraphSpec};
+
+    let mut spec = GraphSpec::new();
+    for element in [
+        ElementSpec::new("videotestsrc").prop("is-live", "true"),
+        ElementSpec::new("videoconvert"),
+        ElementSpec::new("videoscale"),
+        ElementSpec::new("videorate"),
+        ElementSpec::caps(OUTPUT_CAPS),
+        ElementSpec::new("queue"),
+    ] {
+        let index = spec.push(element);
+        if index > 0 {
+            spec.link(index - 1, index);
+        }
     }
-    pipeline
-        .add_many(elements.iter())
-        .map_err(|e| EngineError::Internal(format!("add fake leg: {e}")))?;
-    gst::Element::link_many(elements.iter())
-        .map_err(|e| EngineError::Internal(format!("link fake leg: {e}")))?;
-    let sink_pad = switch
-        .request_pad_simple("sink_%u")
-        .ok_or_else(|| EngineError::Internal("switch denied a sink pad".to_string()))?;
-    sink_pad.set_property("priority", u32::try_from(index).unwrap_or(u32::MAX));
-    elements
-        .last()
-        .unwrap()
-        .static_pad("src")
-        .unwrap()
-        .link(&sink_pad)
-        .map_err(|e| EngineError::Internal(format!("link fake leg into switch: {e}")))?;
-    Ok(RealizedCaptureLeg { sink_pad, elements })
+    name_capture_leg_elements(&mut spec, leg_id);
+    realize_capture_leg(pipeline, switch, &spec, index)
 }
 
 /// A leg-realizer keyed by device id: ids in `signal_less` return `Ok(None)`

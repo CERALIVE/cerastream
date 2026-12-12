@@ -27,6 +27,7 @@ use super::AUDIO_DELAY_ELEMENT;
 mod declared;
 
 type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
+pub(super) const INGEST_ENDED: &str = "cerastream-ingest-ended";
 
 fn decode_path(
     plan: PlatformPlan,
@@ -224,6 +225,14 @@ pub(crate) fn build_network_video_branch(
     queue_src
         .link(&sink_pad)
         .map_err(|e| EngineError::Internal(format!("link network video into switch: {e}")))?;
+    super::capture_eos::contain(&sink_pad, |pad| {
+        if let Some(switch) = pad.parent_element() {
+            let message = gst::message::Element::builder(gst::Structure::new_empty(INGEST_ENDED))
+                .src(pad)
+                .build();
+            let _result = switch.post_message(message);
+        }
+    });
 
     let head_sink = chain[0]
         .static_pad("sink")

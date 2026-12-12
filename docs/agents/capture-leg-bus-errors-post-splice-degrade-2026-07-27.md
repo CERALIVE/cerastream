@@ -81,6 +81,22 @@ registry never changing. Each link fails red when its half of the fix is removed
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md) §6.
 
+### Live source EOS [EXISTS]
+
+After a fatal read, `GstBaseSrc` can push EOS immediately after posting the
+error. The bus worker need not have detached the failed input yet. A selected
+`fallbackswitch` pad can forward that EOS to the encoder and mux before the
+replacement is selected; changing `active-pad` cannot revive the ended tail.
+
+`engine/capture_eos.rs` contains that event at the live capture boundary. An EOS
+without an accompanying camera error takes the same attributed degrade path.
+Ingest video EOF selects black standby if that input was active; a terminal
+ingest leg is no longer selectable, unlike an SRT caller still reconnecting.
+ALSA and mixed embedded audio keep their existing silence companions available
+without ending the audio encoder. PipeWire carries samples across a separate
+pipeline and does not relay capture EOS. Program retirement still drains the
+exact graph it owns, before `NULL`; a different graph cannot borrow that drain.
+
 ### Live rebind startup order (2026-11-13) [EXISTS]
 
 `realize_rebind_job_result` synchronizes a returned capture chain from its tail
