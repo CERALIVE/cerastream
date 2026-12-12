@@ -283,9 +283,14 @@ impl Engine {
         }
         resolved.safety.admit()?;
         match self.resolve_passthrough_decision(params, &resolved)? {
-            PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
-                self.build_passthrough_session(params, &resolved, kind, gop_probe_ms, origin)
-            }
+            PassthroughDecision::Passthrough { kind, gop_probe_ms } => self
+                .build_passthrough_session(
+                    params,
+                    &resolved,
+                    &SourceSpec::build(kind),
+                    gop_probe_ms,
+                    origin,
+                ),
             PassthroughDecision::Transcode {
                 gop_probe_outcome,
                 gop_probe_ms,
@@ -428,24 +433,22 @@ impl Engine {
     /// as a typed session error, never a silent pattern switch. Streaming preview is
     /// unavailable here (no encoder to tap) — the preview server reports
     /// `passthrough-active`.
-    fn build_passthrough_session(
+    pub(super) fn build_passthrough_session(
         &self,
         params: &StartParams,
         resolved: &ResolvedEncode,
-        kind: InputKind,
+        source: &SourceSpec,
         gop_probe_ms: u64,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let video = resolved.video;
         let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.overrides);
         let encode_codec = video_codec_label(video).to_string();
-        let input_token = capture_input_codec_token(&kind);
-
-        let source = SourceSpec::build(kind.clone());
-        let mut spec = graph::build_passthrough(&source).ok_or_else(|| {
+        let input_token = capture_input_codec_token(&source.kind);
+        let mut spec = graph::build_passthrough(source).ok_or_else(|| {
             EngineError::Internal(format!(
                 "passthrough graph builder rejected {} (not a compressed capture)",
-                kind.tag()
+                source.kind.tag()
             ))
         })?;
         let active = self
@@ -491,6 +494,9 @@ impl Engine {
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("passthrough graph has no program mux".to_string())
         })?;
+        for video in mux.sink_pads().iter().filter_map(|pad| pad.peer()) {
+            super::capture_eos::contain_camera(&video);
+        }
         let audio = self.attach_program_audio(&pipeline, &mux, params, resolved, origin)?;
 
         Ok(Session {

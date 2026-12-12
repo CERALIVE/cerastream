@@ -304,6 +304,35 @@ impl CaptureErrorRouter {
         bus.publish(Event::status(StreamState::Idle, false, None));
     }
 
+    pub(in crate::engine) fn route_ingest_end(&self, src: Option<&gst::Object>) -> Option<Event> {
+        let pad = src?.downcast_ref::<gst::Pad>()?;
+        let inner = self.inner.as_ref()?;
+        let mut guard = inner.lock();
+        if guard.operator_stop_matched() {
+            return None;
+        }
+        let session = guard.session.as_mut()?;
+        if session.pipeline.bus() != self.graph {
+            return None;
+        }
+        let id = session
+            .legs
+            .iter()
+            .find(|leg| &leg.sink_pad == pad)?
+            .id
+            .clone();
+        let mut edits = CameraEdits::default();
+        // Ingest has no camera rejoin lane. Leave the ended branch owned by
+        // the graph until Stop, but retire it from the selectable roster.
+        edits.remove(session, &id, false);
+        if session.active == id && session.set_active_leg(super::STANDBY_LEG_ID, &mut edits) {
+            session.standby_since = Some(std::time::SystemTime::now());
+        }
+        drop(guard);
+        edits.run(None, Some((inner, crate::engine::authority::CutIn::Camera)));
+        Some(raw_capture_error("network ingest ended"))
+    }
+
     /// The event the bus watch should publish for one pipeline `Error`, or `None`
     /// for none. A degradable capture-leg error is TORN DOWN AND RECORDED by this
     /// call before its calm notice is returned, so the leg is handed to the

@@ -440,10 +440,8 @@ pub(crate) fn bus_loop(
                     bus.publish(event);
                 }
             }
-            // End-of-stream: the active source ended (capture unplugged, ingest
-            // drained, upstream EOS). Surface it as a terminal status so subscribers
-            // stop waiting on a feed that produces no further frames. Emit-only —
-            // teardown/reconnect stays the supervisor's call (ADR-0002).
+            // A program EOS that was not contained by a capture boundary is
+            // terminal. Ignore it if the graph has already lost authority.
             gst::MessageView::Eos(_) => {
                 cerastream_core::jlog!(Info, "pipeline EOS");
                 if let Some(bus) = &bus {
@@ -453,7 +451,17 @@ pub(crate) fn bus_loop(
             // The program-audio `level` tap (ADR-0007 §4's `Active` meter source).
             // This loop already owns the session bus, so it is the only place those
             // element messages can be read without a second, competing popper.
-            gst::MessageView::Element(_) => {
+            gst::MessageView::Element(message) => {
+                if message
+                    .structure()
+                    .is_some_and(|s| s.has_name(super::network::INGEST_ENDED))
+                {
+                    if let Some(event) = capture_errors.route_ingest_end(msg.src()) {
+                        if let Some(bus) = &bus {
+                            bus.publish(event);
+                        }
+                    }
+                }
                 levels.note_message(&msg);
             }
             _ => {}

@@ -207,6 +207,7 @@ async fn audio_mix_pipeline_never_waits_for_a_capture_that_waits_for_it() {
             for (_, branch) in branches {
                 drop(branch.lock());
             }
+            let _drain = crate::engine::capture_eos::Drain::begin(&pipeline);
             pipeline.send_event(gst::event::Eos::new());
             let _ = pipeline.set_state(gst::State::Null);
             if moment == "stopping" {

@@ -84,9 +84,21 @@ async fn take_restore(engine: &Engine) {
     .expect("Restore claimed the request and is waiting for lifecycle");
 }
 
+fn session_id(matrix: &Matrix) -> String {
+    matrix
+        .engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .session_id
+        .clone()
+}
+
 async fn drop_stale_restore(keep_output: bool) -> (Matrix, DiscoveredDevice, DiscoveredDevice) {
     let (mut matrix, primary, backup) = adapted_backup().await;
-    let outgoing = matrix.last_session_id.clone();
+    let outgoing = session_id(&matrix);
     matrix.registry(vec![primary.clone(), backup.clone()]);
     let stable = queue_restore(&matrix);
     let engine = Arc::clone(&matrix.engine);
@@ -214,7 +226,7 @@ async fn matrix_restore_review_manual_switch_supersedes_taken_restore() {
     matrix.registry(vec![primary, backup]);
     queue_restore(&matrix);
     plan_successful_restore(&matrix);
-    let outgoing = matrix.last_session_id.clone();
+    let outgoing = session_id(&matrix);
 
     let engine = Arc::clone(&matrix.engine);
     let lifecycle = engine.lifecycle.lock().await;

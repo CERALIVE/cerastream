@@ -11,7 +11,7 @@ use super::Matrix;
 
 impl Matrix {
     pub(super) fn checkpoint(&mut self, state: CaptureState, active: &str, degraded: &[&str]) {
-        let (observed, input, mut lost, produced, session_id) = {
+        let (observed, input, mut lost, produced) = {
             let inner = self.engine.inner.lock();
             let session = inner.session.as_ref().expect("session stays streaming");
             let capture = session.active_encode().capture.expect("capture status");
@@ -24,28 +24,24 @@ impl Matrix {
                     .map(|item| item.input_id.clone())
                     .collect::<Vec<_>>(),
                 Arc::clone(&session.produced),
-                session.session_id.clone(),
             )
         };
-        if self.last_session_id != session_id {
-            self.last_session_id = session_id;
-            self.last_produced = 0;
-        }
+        // The caller's graph edit has returned. Output counted before this
+        // checkpoint cannot attest to progress after the switch.
+        let baseline = produced.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_millis(750);
-        while produced.load(Ordering::Acquire) <= self.last_produced && Instant::now() < deadline {
+        while produced.load(Ordering::Acquire) <= baseline && Instant::now() < deadline {
             std::thread::yield_now();
         }
         let now = produced.load(Ordering::Acquire);
         assert!(
-            now > self.last_produced,
-            "checkpoint {}: program froze at {active}: {now} <= {}{}",
+            now > baseline,
+            "checkpoint {}: program froze at {active}: {now} <= {baseline}{}",
             self.states.len(),
-            self.last_produced,
             self.loss_trace
                 .as_ref()
                 .map_or_else(String::new, |trace| trace.failure(&input))
         );
-        self.last_produced = now;
         lost.sort();
         let mut expected: Vec<_> = degraded.iter().map(|id| (*id).to_string()).collect();
         expected.sort();

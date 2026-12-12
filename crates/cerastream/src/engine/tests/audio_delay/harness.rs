@@ -409,6 +409,7 @@ pub(super) fn capture(delay: i32, live_delay: Option<u32>) -> Capture {
     )
     .unwrap();
     let engine = super::engine_for_pipeline(&pipeline, super::params("test", delay));
+    let _drain = crate::engine::capture_eos::Drain::begin(&pipeline);
     pipeline.set_state(gst::State::Playing).unwrap();
     if let Some(delay) = live_delay {
         change_rx
