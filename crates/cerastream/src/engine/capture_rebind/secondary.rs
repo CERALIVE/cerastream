@@ -192,7 +192,8 @@ impl SecondarySwap {
         // An unlinked push would stop the old camera's streaming task before
         // rollback had a chance to restore the peer. That task owns its pad's
         // stream lock while it runs, so its next push is held at the pad
-        // instead, while the graph permit prevents concurrent retirement.
+        // instead. A Stop may retire the session meanwhile, but the graph's
+        // teardown waits for the graph permit.
         let old_stream = old_peer.as_ref().map(HeldPush::at);
         let mut relinked = Restoration::NeverChanged;
         let attached = if let Some(pad) = &old_pad {
