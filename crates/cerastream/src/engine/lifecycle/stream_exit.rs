@@ -25,7 +25,7 @@ impl Engine {
             self.publish_authority(&inner);
             target
         };
-        // Serialize against an in-flight start() for this whole call so we never
+        // Serialize against an in-flight start() for the rest of this call so we never
         // no-op on the transient Starting/session:None state and orphan the late
         // start's session (C2). Held until stop returns. A config change holds the
         // SAME mutex until it returns, except that a live camera swap releases it
