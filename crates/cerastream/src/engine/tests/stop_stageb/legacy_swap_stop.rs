@@ -1,4 +1,5 @@
-//! Drive both legacy exit RPCs while Apply is held at the layout/commit boundary.
+//! Drive each exit RPC (legacy `stop`, `cancel-start`, targeted `stop`) while
+//! Apply is held at the layout/commit boundary.
 
 use super::*;
 use crate::engine::composition::{SWAP_WRITTEN_HELD, WRITE_PANIC};
@@ -8,6 +9,7 @@ use std::sync::atomic::Ordering;
 enum Exit {
     Stop,
     CancelStart,
+    TargetedStop,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +84,11 @@ async fn swap_interleaved_with_exit(exit: Exit, at: At) {
             let params = json!({"attempt_id":swap.stream});
             ("cancel-start", params.clone(), params)
         }
+        Exit::TargetedStop => (
+            "stop",
+            json!({"attempt_id":swap.stream,"cause":"operator"}),
+            json!({"state":"idle","attempt_id":swap.stream,"outcome":"released"}),
+        ),
     };
     let mut status = watch(&swap.server).await;
     let mut apply = Peer::connect(&swap.server).await;
@@ -123,11 +130,13 @@ async fn swap_interleaved_with_exit(exit: Exit, at: At) {
         )
     };
     assert_terminal(&reply["result"], phase, reason);
+    // The stream was retired before the reply, installed or not: the reply
+    // reads the engine's state, never a stale `streaming`.
+    assert!(
+        matches!(reply["result"]["state"].as_str(), Some("stopping" | "idle")),
+        "{reply}"
+    );
     if !installed {
-        assert!(
-            matches!(reply["result"]["state"].as_str(), Some("stopping" | "idle")),
-            "{reply}"
-        );
         assert!(!written(&swap.writes).0.contains(&swap.current.layout));
     }
     assert_eq!(ended["result"], stop_result, "{ended}");
@@ -178,6 +187,30 @@ async fn untargeted_stop_after_install_preserves_the_swap_verdict() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_start_after_install_preserves_the_swap_verdict() {
     swap_interleaved_with_exit(Exit::CancelStart, At::Installed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_stop_after_install_preserves_the_swap_verdict() {
+    swap_interleaved_with_exit(Exit::TargetedStop, At::Installed).await;
+}
+
+/// Control for the installed cases: the same held install with no exit still
+/// replies `streaming`, the state the engine keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_swap_installed_without_an_exit_replies_streaming() {
+    let swap = CameraSwap::new(true);
+    let mut apply = Peer::connect(&swap.server).await;
+    let resume = start_swap_at(&swap, &mut apply, At::Installed).await;
+    resume.send(()).unwrap();
+    let reply = apply.next_with_timeout(BOUND).await;
+    let key = receipt_key(&swap.stream, "swap");
+    let receipt = afresh(&swap.server, "get-change-receipt", key).await;
+
+    assert_terminal(&reply["result"], "applied", None);
+    assert_eq!(reply["result"]["state"], "streaming", "{reply}");
+    assert_eq!(swap.engine.inner.lock().state, StreamState::Streaming);
+    let settled = json!({"status":"settled","phase":"applied"});
+    assert_eq!(receipt["result"], settled, "{receipt}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
