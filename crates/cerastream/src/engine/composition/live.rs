@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use cerastream_core::graph::Resolution;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{
     ChangeConfigResult, CompositionConfig, CompositionLayout, StartParams,
@@ -104,17 +103,18 @@ impl Engine {
         owner: Option<LiveOwner<'_, '_>>,
     ) -> Result<Terminal, ChangeFailure> {
         super::validate_geometry_support(&next)?;
-        let overrides = crate::engine::session::resolve_overrides(&params)?;
-        let frame = overrides.resolution.map_or((640, 480), Resolution::dims);
-        let current = self
+        let (current, frame) = self
             .inner
             .lock()
             .session
             .as_ref()
-            .and_then(|session| session.composition.as_ref())
-            .map(|composition| {
+            .and_then(|session| Some((session.composition.as_ref()?, session)))
+            .map(|(composition, session)| {
                 composition.check_properties_writable()?;
-                Ok::<_, EngineError>(composition.config().clone())
+                Ok::<_, EngineError>((
+                    composition.config().clone(),
+                    encoded_frame(&session.encode_resolution)?,
+                ))
             })
             .ok_or_else(|| EngineError::ParamsInvalid("composition is not active".to_string()))??;
         let mut secondary = None;
@@ -143,6 +143,19 @@ impl Engine {
             ),
         }
     }
+}
+
+/// The frame the session encodes, from its `"WxH"` report: a Start without a
+/// resolution encodes its source's default, which the request does not carry.
+fn encoded_frame(resolution: &str) -> Result<(u32, u32), EngineError> {
+    resolution
+        .split_once('x')
+        .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
+        .ok_or_else(|| {
+            EngineError::Internal(format!(
+                "session reports an unparseable encode resolution '{resolution}'"
+            ))
+        })
 }
 
 /// The compositor properties that move `current` to `next`, in write order.

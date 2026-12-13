@@ -498,7 +498,15 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         ));
         return;
     };
-    let harbor_params = standby_only_projection(&intended);
+    let source_default = match engine.source_default_resolution(&intended) {
+        Ok(source_default) => source_default,
+        Err(error) => {
+            finish_terminal(&engine, Some(teardown_end)).await;
+            engine.publish(internal_transition_failed_error(&error.to_string()));
+            return;
+        }
+    };
+    let harbor_params = standby_only_projection(&intended, source_default);
     let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
 
     if handover(&engine) {

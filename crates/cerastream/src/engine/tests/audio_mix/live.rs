@@ -228,7 +228,7 @@ async fn audio_mix_live_applied_values_survive_reconnect_and_rebuild() {
             ..Default::default()
         },
     );
-    let reconnect_params = super::super::intent::project(&intended, None);
+    let reconnect_params = super::super::intent::project(&intended, None, None);
     for saved in [rebuilt_params, reconnect_params] {
         let h = Harness::new(serde_json::to_value(saved.audio.unwrap()).unwrap());
         h.play();

@@ -67,11 +67,8 @@ fn explicit_geometry_wins_over_the_network_default() {
 }
 
 #[test]
-fn capture_sources_and_unoffered_network_sources_keep_the_fallback() {
+fn test_pattern_and_unoffered_network_sources_keep_the_fallback() {
     for (platform, pipeline) in [
-        (HardwareKind::Rk3588, "hdmi"),
-        (HardwareKind::Rk3588, "usb_mjpeg"),
-        (HardwareKind::Rk3588, "libuvch264"),
         (HardwareKind::Rk3588, "test"),
         (HardwareKind::Generic, "rtmp"),
         (HardwareKind::N100, "srt"),

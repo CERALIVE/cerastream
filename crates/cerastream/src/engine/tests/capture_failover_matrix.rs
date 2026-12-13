@@ -1374,7 +1374,7 @@ async fn matrix_safe_harbor_after_failed_internal_start() {
     let mut matrix = two_cameras("a-cam");
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     let intended = request("a-cam");
-    let harbor = standby_only_projection(&intended);
+    let harbor = standby_only_projection(&intended, None);
     {
         let mut inner = matrix.engine.inner.lock();
         inner.intent.on_operator_start(intended.clone());

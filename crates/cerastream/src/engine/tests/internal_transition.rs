@@ -140,6 +140,10 @@ pub(super) fn standby_recovery_factory() -> Arc<SessionFactory> {
 
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 async fn streaming(plans: Vec<Plan>) -> (Arc<Engine>, Arc<Counts>, Rx) {
+    streaming_with(plans, params()).await
+}
+
+async fn streaming_with(plans: Vec<Plan>, start: StartParams) -> (Arc<Engine>, Arc<Counts>, Rx) {
     gstreamer::init().expect("GStreamer");
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
     let bus = EventBus::new();
@@ -154,7 +158,7 @@ async fn streaming(plans: Vec<Plan>) -> (Arc<Engine>, Arc<Counts>, Rx) {
     });
     let (factory, counts) = planned_factory(plans);
     engine.set_test_session_factory(factory);
-    engine.start(params()).await.expect("operator start");
+    engine.start(start).await.expect("operator start");
     (engine, counts, rx)
 }
 
@@ -472,6 +476,44 @@ async fn a_failed_internal_start_lands_in_the_standby_safe_harbor() {
     );
 }
 
+/// Safe harbor runs the test pattern, which has no default size of its own: a
+/// camera stream that encoded its source default must keep that size on black
+/// standby rather than drop to the test pattern's 640x480.
+#[tokio::test(flavor = "multi_thread")]
+async fn safe_harbor_keeps_the_size_the_camera_stream_encoded() {
+    let mut camera_stream = params();
+    camera_stream.pipeline = "v4l_mjpeg".into();
+    camera_stream.input_id = Some("camera".into());
+    let (engine, counts, _) = streaming_with(
+        vec![Plan::healthy(), Plan::failed(), Plan::healthy()],
+        camera_stream.clone(),
+    )
+    .await;
+    let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = Instant::now();
+    registry.observe_added(
+        DiscoveredDevice::video("camera", "camera").with_caps_entries(
+            [(1280, 720), (640, 480)]
+                .map(|(width, height)| {
+                    CapsEntry::new("image/jpeg")
+                        .dims(width, height)
+                        .framerate("30/1")
+                })
+                .to_vec(),
+        ),
+        now,
+    );
+    registry.flush(now);
+    *engine.device_registry.lock().expect("registry") = registry;
+    request(&engine, TransitionKind::Suspend, camera_stream);
+    engine.internal_transition_tick(&tokio::runtime::Handle::current());
+    settled(&engine, &counts, 3).await;
+    let inner = engine.inner.lock();
+    let harbor = inner.current_params.as_ref().expect("safe harbor params");
+    assert_eq!(harbor.input_id.as_deref(), Some(STANDBY_LEG_ID));
+    assert_eq!(harbor.resolution.as_deref(), Some("1280x720"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_safe_harbor_or_teardown_timeout_ends_idle_with_a_typed_notice() {
     for (case, plans) in [
@@ -570,7 +612,7 @@ fn an_internal_start_with_no_playable_camera_streams_standby() {
     assert_eq!(session.bounds.get().max_kbps, 500);
     let harbor = engine
         .build_session_with_origin(
-            &standby_only_projection(&requested),
+            &standby_only_projection(&requested, None),
             AudioBackend::Alsa,
             StartOrigin::Internal,
         )
