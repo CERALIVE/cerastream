@@ -37,7 +37,7 @@ use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
 use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
-use super::hardware::{platform_profile, resolve_video_codec};
+use super::hardware::{platform_profile, resolve_video_codec, source_kind_from_pipeline};
 use super::mic_routes::BoundAudio;
 use super::pipeline::attach_appsink;
 use super::probe::probe_gop;
@@ -88,6 +88,9 @@ pub(crate) struct ResolvedEncode {
     pub(crate) profile: PlatformProfile,
     pub(crate) video: VideoCodec,
     pub(crate) overrides: Overrides,
+    /// The request's own geometry, before a network source's advertised default
+    /// resolution fills it: the CONFIGURED geometry the idle preview records.
+    pub(crate) requested: Overrides,
     pub(crate) base: GraphSpec,
     pub(crate) intent: CaptureIntent,
     pub(crate) audio_backend: AudioBackend,
@@ -126,7 +129,8 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     let profile = platform_profile(platform);
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile)?;
-    let overrides = resolve_overrides(params)?;
+    let requested = resolve_overrides(params)?;
+    let overrides = network_default_resolution(platform, intent, &requested)?;
     let base = graph::build_with_audio_backend(
         profile,
         SourceKind::TestPattern,
@@ -139,11 +143,46 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         profile,
         video,
         overrides,
+        requested,
         base,
         intent,
         audio_backend,
         bound_audio: None,
         safety: super::audio::AudioSafety::default(),
+    })
+}
+
+/// A network ingest takes no resolution override, so when the request leaves the
+/// resolution unset it encodes the resolution its platform advertises for it in
+/// `get-capabilities` (what CeraUI shows). The frame rate keeps the leg-caps
+/// fallback (30 fps) on every source, which is what CeraUI shows even where the
+/// advertised default differs. Capture sources, and a network source the
+/// platform does not offer, keep the resolution fallback too.
+fn network_default_resolution(
+    platform: HardwareKind,
+    intent: CaptureIntent,
+    requested: &Overrides,
+) -> Result<Overrides, EngineError> {
+    let Some((kind, _)) = network_leg(intent) else {
+        return Ok(requested.clone());
+    };
+    let advertised = cerastream_hal::profile(platform).supported_source_kinds();
+    let Some(source) = advertised
+        .iter()
+        .find(|source| source_kind_from_pipeline(source.id).is_ok_and(|id| id == kind))
+    else {
+        return Ok(requested.clone());
+    };
+    let resolution =
+        config_mapping::resolution_from_label(source.default_resolution).ok_or_else(|| {
+            EngineError::Internal(format!(
+                "source '{}' advertises an unrealizable default resolution '{}'",
+                source.id, source.default_resolution
+            ))
+        })?;
+    Ok(Overrides {
+        resolution: requested.resolution.or(Some(resolution)),
+        ..requested.clone()
     })
 }
 
@@ -255,7 +294,7 @@ impl Engine {
         if origin == StartOrigin::Operator && !self.inner.lock().change_in_flight {
             self.preview_leg
                 .capture_geometry()
-                .record(&resolved.overrides);
+                .record(&resolved.requested);
         }
         #[cfg(test)]
         super::composition::reach_ready_trial(self);

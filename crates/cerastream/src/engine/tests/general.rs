@@ -226,6 +226,8 @@ fn race_start_params() -> StartParams {
 
 #[path = "attempt_start.rs"]
 mod attempt_start;
+#[path = "network_default_geometry.rs"]
+mod network_default_geometry;
 
 #[tokio::test]
 async fn cancel_unknown_attempt_cannot_stop_a_live_legacy_stream() {

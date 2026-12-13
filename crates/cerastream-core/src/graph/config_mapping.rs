@@ -11,7 +11,9 @@
 //!
 //! This module is pure (no gst, no I/O) and is the ONLY place wire ↔ graph
 //! resolution/framerate conversion happens — the field-driven `build_session`
-//! rewrite consumes it rather than re-deriving the mapping.
+//! rewrite consumes it rather than re-deriving the mapping. The one UI token the
+//! engine reads is a capability descriptor's `default_resolution` label
+//! (`"1080p"`), through [`resolution_from_label`].
 
 use super::spec::{Framerate, Resolution};
 
@@ -70,6 +72,14 @@ pub fn resolution_from_wire(wire: &str) -> Result<Resolution, ParamsInvalid> {
 pub fn resolution_to_wire(resolution: Resolution) -> String {
     let (w, h) = resolution.dims();
     format!("{w}x{h}")
+}
+
+/// Map a capability descriptor's `default_resolution` label (`"1080p"`) onto the
+/// [`Resolution`] preset with that many lines; `None` for any other spelling.
+#[must_use]
+pub fn resolution_from_label(label: &str) -> Option<Resolution> {
+    let lines = label.strip_suffix('p')?.parse::<u32>().ok()?;
+    RESOLUTIONS.into_iter().find(|r| r.dims().1 == lines)
 }
 
 /// Map a wire `f64` framerate onto a [`Framerate`] preset. A value outside
@@ -135,6 +145,18 @@ mod tests {
             resolution_from_wire("x"),
             Err(ParamsInvalid::Resolution(_))
         ));
+    }
+
+    #[test]
+    fn resolution_label_maps_by_line_count() {
+        assert_eq!(resolution_from_label("480p"), Some(Resolution::P480));
+        assert_eq!(resolution_from_label("720p"), Some(Resolution::P720));
+        assert_eq!(resolution_from_label("1080p"), Some(Resolution::P1080));
+        assert_eq!(resolution_from_label("1440p"), Some(Resolution::P1440));
+        assert_eq!(resolution_from_label("2160p"), Some(Resolution::P2160));
+        for label in ["1080", "1080i", "1920x1080", "p", "4k", ""] {
+            assert_eq!(resolution_from_label(label), None, "{label:?}");
+        }
     }
 
     #[test]
