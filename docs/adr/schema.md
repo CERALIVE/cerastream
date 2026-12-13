@@ -290,6 +290,11 @@ plans that receiver's source mode.
 The additive (0.4.0) `codec` / `resolution` / `framerate` fields carry the
 operator's egress-encode picks; all three are absent on a legacy caller (the
 engine keeps its own default — H.265 on hardware profiles, H.264 generic).
+An absent `resolution` or `framerate` on a network ingest (`rtmp`, `srt`) takes
+that source's advertised `get-capabilities` `sources[].default_resolution` /
+`default_framerate` (1080p at 30 fps on RK3588); every other source, and a
+network source its platform does not advertise, encodes 640x480 at 30 fps.
+`status.active_encode` reports the geometry actually encoded.
 `resolution` is the pixel form `"WxH"` (e.g. `"1920x1080"`), never a UI token
 like `"1080p"`; `framerate` is a number (e.g. `29.97`). Both are constrained to
 the graph's realizable surface: a value the engine cannot realize is rejected

@@ -41,8 +41,10 @@ pub(super) const VIDEO_COMPOSITOR_CAPS_NAME: &str = "video_compositor_caps";
 
 /// The switch-normalized caps every leg is reconciled to. All legs share one caps
 /// so a switch never renegotiates the encoder (the ≤2-frame switch contract).
-/// Resolution/framerate come from the [`config_mapping`] conversion; absent
-/// fields keep the historical `640x480 @ 30/1` defaults.
+/// Resolution/framerate come from the [`config_mapping`] conversion. A network
+/// ingest's absent fields already hold its advertised source default
+/// (`session::resolve_session_encode`); any other absent field keeps the
+/// historical `640x480 @ 30/1` default.
 ///
 /// The pixel format is the PLATFORM's, not a constant: handing a hardware
 /// encoder anything but its native input makes the encoder convert every frame
