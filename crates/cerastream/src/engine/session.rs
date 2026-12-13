@@ -89,7 +89,7 @@ pub(crate) struct ResolvedEncode {
     pub(crate) video: VideoCodec,
     pub(crate) overrides: Overrides,
     /// The request's own geometry, before a network source's advertised default
-    /// fills it: the CONFIGURED geometry the idle preview records.
+    /// resolution fills it: the CONFIGURED geometry the idle preview records.
     pub(crate) requested: Overrides,
     pub(crate) base: GraphSpec,
     pub(crate) intent: CaptureIntent,
@@ -130,7 +130,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile)?;
     let requested = resolve_overrides(params)?;
-    let overrides = network_source_default(platform, intent, &requested)?;
+    let overrides = network_default_resolution(platform, intent, &requested)?;
     let base = graph::build_with_audio_backend(
         profile,
         SourceKind::TestPattern,
@@ -152,11 +152,13 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     })
 }
 
-/// A network ingest takes no resolution override, so wherever the request leaves
-/// a field unset it encodes the geometry its platform advertises for it in
-/// `get-capabilities` (what CeraUI shows). Capture sources, and a network source
-/// the platform does not offer, keep the leg-caps fallback.
-fn network_source_default(
+/// A network ingest takes no resolution override, so when the request leaves the
+/// resolution unset it encodes the resolution its platform advertises for it in
+/// `get-capabilities` (what CeraUI shows). The frame rate keeps the leg-caps
+/// fallback (30 fps) on every source, which is what CeraUI shows even where the
+/// advertised default differs. Capture sources, and a network source the
+/// platform does not offer, keep the resolution fallback too.
+fn network_default_resolution(
     platform: HardwareKind,
     intent: CaptureIntent,
     requested: &Overrides,
@@ -171,18 +173,15 @@ fn network_source_default(
     else {
         return Ok(requested.clone());
     };
-    let (Some(resolution), Ok(framerate)) = (
-        config_mapping::resolution_from_label(source.default_resolution),
-        config_mapping::framerate_from_wire(f64::from(source.default_framerate)),
-    ) else {
-        return Err(EngineError::Internal(format!(
-            "source '{}' advertises an unrealizable default {} at {} fps",
-            source.id, source.default_resolution, source.default_framerate
-        )));
-    };
+    let resolution =
+        config_mapping::resolution_from_label(source.default_resolution).ok_or_else(|| {
+            EngineError::Internal(format!(
+                "source '{}' advertises an unrealizable default resolution '{}'",
+                source.id, source.default_resolution
+            ))
+        })?;
     Ok(Overrides {
         resolution: requested.resolution.or(Some(resolution)),
-        framerate: requested.framerate.or(Some(framerate)),
         ..requested.clone()
     })
 }

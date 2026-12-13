@@ -1,7 +1,9 @@
 //! A network ingest (RTMP/SRT) takes no resolution override, so a Start that
-//! carries no geometry must encode the geometry its platform advertises for that
-//! source in `get-capabilities` (what CeraUI shows), not the 640x480 leg-caps
+//! carries no resolution must encode the resolution its platform advertises for
+//! that source in `get-capabilities` (what CeraUI shows), not the 640x480 leg-caps
 //! fallback. Rock 5B+, 2026-12-12: an RTMP Start with no geometry went out 640x480.
+//! The frame rate keeps its 30 fps fallback: CeraUI shows 30 for Jetson RTMP even
+//! though that source advertises 25.
 
 use super::*;
 
@@ -26,47 +28,22 @@ fn program_caps_and_report(
 }
 
 #[test]
-fn network_input_without_geometry_encodes_the_advertised_default() {
-    for (platform, pipeline, caps, fps) in [
-        (
-            HardwareKind::Rk3588,
-            "rtmp",
-            "width=1920,height=1080,framerate=30/1",
-            30.0,
-        ),
-        (
-            HardwareKind::Rk3588,
-            "srt",
-            "width=1920,height=1080,framerate=30/1",
-            30.0,
-        ),
-        (
-            HardwareKind::Jetson,
-            "rtmp",
-            "width=1920,height=1080,framerate=25/1",
-            25.0,
-        ),
-        (
-            HardwareKind::Jetson,
-            "srt",
-            "width=1920,height=1080,framerate=30/1",
-            30.0,
-        ),
-        (
-            HardwareKind::N100,
-            "rtmp",
-            "width=1920,height=1080,framerate=30/1",
-            30.0,
-        ),
+fn network_input_without_geometry_encodes_the_advertised_resolution_at_30_fps() {
+    for (platform, pipeline) in [
+        (HardwareKind::Rk3588, "rtmp"),
+        (HardwareKind::Rk3588, "srt"),
+        (HardwareKind::Jetson, "rtmp"),
+        (HardwareKind::Jetson, "srt"),
+        (HardwareKind::N100, "rtmp"),
     ] {
         let (out_caps, reported) = program_caps_and_report(platform, &start(pipeline, None, None));
         assert!(
-            out_caps.ends_with(caps),
+            out_caps.ends_with("width=1920,height=1080,framerate=30/1"),
             "{platform:?} {pipeline} encodes {out_caps}"
         );
         assert_eq!(
             reported,
-            ("1920x1080".to_string(), fps),
+            ("1920x1080".to_string(), 30.0),
             "{platform:?} {pipeline} reports what it encodes"
         );
     }
