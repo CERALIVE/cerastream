@@ -3,8 +3,10 @@
 //! against a real pipeline —
 //!   1. **Idle cost**: with no session the preview encoder is *not* PLAYING, and
 //!      it returns to idle when the session stops.
-//!   2. **Program-leg isolation**: the program appsink's buffer cadence is
-//!      statistically unchanged whether the preview leg is active or idle.
+//!   2. **Program-leg isolation**: the program encoder's frame cadence is
+//!      statistically unchanged whether the preview leg is active or idle. The
+//!      appsink's MPEG-TS packets follow the encoded byte rate, not the frame
+//!      rate, so they only prove the program kept delivering.
 //!
 //! It also validates the real `level`-element → [`AudioLevel`] adapter.
 //!
@@ -120,18 +122,24 @@ fn make_source_live(pipeline: &gst::Pipeline) {
 }
 
 struct Window {
-    buffers: usize,
+    frames: usize,
+    packets: usize,
     cpu_core_pct: f64,
 }
 
-fn measure(program: &AtomicUsize, secs: u64) -> Window {
-    let c0 = program.load(Ordering::Relaxed);
+fn measure(frames: &AtomicUsize, packets: &AtomicUsize, secs: u64) -> Window {
+    let (f0, p0) = (
+        frames.load(Ordering::Relaxed),
+        packets.load(Ordering::Relaxed),
+    );
     let t0 = cpu_ticks();
     std::thread::sleep(Duration::from_secs(secs));
-    let buffers = program.load(Ordering::Relaxed) - c0;
+    let frames = frames.load(Ordering::Relaxed) - f0;
+    let packets = packets.load(Ordering::Relaxed) - p0;
     let ticks = cpu_ticks() - t0;
     Window {
-        buffers,
+        frames,
+        packets,
         cpu_core_pct: (ticks as f64) / (secs as f64) * (100.0 / USER_HZ as f64),
     }
 }
@@ -219,7 +227,23 @@ fn preview_idle_return_and_program_isolation() {
     let pipeline = realized.pipeline();
     make_source_live(pipeline);
 
-    // Count program appsink buffers (the transport's drain point).
+    // Count encoded program frames (the cadence) and program appsink packets
+    // (the transport's drain point, proof of delivery).
+    let program_frames = Arc::new(AtomicUsize::new(0));
+    {
+        let c = Arc::clone(&program_frames);
+        realized
+            .encoder()
+            .expect("program encoder")
+            .element()
+            .static_pad("src")
+            .expect("program encoder src pad")
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                c.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .expect("program frame probe");
+    }
     let program_count = Arc::new(AtomicUsize::new(0));
     let program_sink = realized
         .program_sink()
@@ -279,7 +303,7 @@ fn preview_idle_return_and_program_isolation() {
     // Let the program reach steady state, then sample the idle window.
     std::thread::sleep(Duration::from_secs(1));
     let idle_state = leg.encoder_state();
-    let off = measure(&program_count, secs);
+    let off = measure(&program_frames, &program_count, secs);
     assert_ne!(
         idle_state,
         gst::State::Playing,
@@ -295,7 +319,7 @@ fn preview_idle_return_and_program_isolation() {
     leg.activate().expect("writable preview valve");
     std::thread::sleep(Duration::from_millis(700));
     let active_state = leg.encoder_state();
-    let on = measure(&program_count, secs);
+    let on = measure(&program_frames, &program_count, secs);
     let preview_aus = preview_count.load(Ordering::Relaxed);
     assert_eq!(
         active_state,
@@ -320,10 +344,11 @@ fn preview_idle_return_and_program_isolation() {
 
     let _ = pipeline.set_state(gst::State::Null);
 
-    // Program isolation: buffer cadence with preview off vs on.
-    assert!(off.buffers > 0 && on.buffers > 0, "program kept delivering");
-    let rate_off = off.buffers as f64 / secs as f64;
-    let rate_on = on.buffers as f64 / secs as f64;
+    // Program isolation: frame cadence with preview off vs on.
+    assert!(off.packets > 0 && on.packets > 0, "program kept delivering");
+    assert!(off.frames > 0 && on.frames > 0, "program kept encoding");
+    let rate_off = off.frames as f64 / secs as f64;
+    let rate_on = on.frames as f64 / secs as f64;
     let deviation = (rate_on - rate_off).abs() / rate_off;
     let cpu_added = on.cpu_core_pct - off.cpu_core_pct;
     let cpu_added_ratio = if off.cpu_core_pct > 0.0 {
@@ -334,7 +359,7 @@ fn preview_idle_return_and_program_isolation() {
 
     assert!(
         deviation < dev_tolerance,
-        "program cadence deviation {:.4} exceeds tolerance {:.4} (off={:.2}/s on={:.2}/s)",
+        "program frame cadence deviation {:.4} exceeds tolerance {:.4} (off={:.2} frames/s on={:.2} frames/s)",
         deviation,
         dev_tolerance,
         rate_off,
@@ -372,8 +397,9 @@ fn preview_idle_return_and_program_isolation() {
          post-stop preview encoder state : {returned_state:?} (!= PLAYING ⇒ returned to idle)\n\
          preview access units (active)   : {preview_aus}\n\
          preview stream opens on keyframe: {}\n\
-         program buffers off / on        : {} / {}\n\
-         program rate off / on (buf/s)   : {:.2} / {:.2}\n\
+         program frames off / on         : {} / {}\n\
+         program mux packets off / on    : {} / {}\n\
+         program rate off / on (frame/s) : {:.2} / {:.2}\n\
          program cadence deviation       : {:.4} (tolerance {:.4})\n\
          CPU off / on (% of one core)    : {:.1} / {:.1}\n\
          CPU added by preview            : {:.1}% of one core\n\
@@ -383,8 +409,10 @@ fn preview_idle_return_and_program_isolation() {
          {audio_line}\n",
         if soak { "soak" } else { "ci" },
         first_is_keyframe.load(Ordering::Relaxed),
-        off.buffers,
-        on.buffers,
+        off.frames,
+        on.frames,
+        off.packets,
+        on.packets,
         rate_off,
         rate_on,
         deviation,
