@@ -2,10 +2,10 @@
 //!
 //! It replicates ceracoder's `src/net/srt_client.c` call sequence verbatim:
 //! `srt_startup` → `srt_create_socket` → `srt_setsockflag`(`SRTO_MAXBW`=0 /
-//! `SRTO_OHEADBW`=20 / `SRTO_LATENCY` / `SRTO_STREAMID` / `SRTO_RETRANSMITALGO`=1,
-//! plus our `SRTO_MININPUTBW` floor when configured) → `srt_connect`, plus the
-//! per-tick `srt_bstats(clear=1)` + `srt_getsockflag(SRTO_SNDDATA)` the 20 ms
-//! bitrate loop reads. The raw
+//! `SRTO_OHEADBW`=20 / `SRTO_LATENCY` / `SRTO_STREAMID` / `SRTO_RETRANSMITALGO`=1)
+//! → `srt_connect`, plus the per-tick `srt_bstats(clear=1)` +
+//! `srt_getsockflag(SRTO_SNDDATA)` the 20 ms bitrate loop reads. One addition is
+//! ours: the `SRTO_MININPUTBW` pacing floor, set on a connected socket. The raw
 //! `SRTSOCKET` (an `i32`) is handed back to [`SrtTransport`](crate::SrtTransport),
 //! which shares it lock-free across the send and stats threads exactly as the C
 //! does (libsrt locks internally).
@@ -31,6 +31,8 @@ const SRT_ERROR: c_int = -1;
 /// retries within the reconnect window instead of aborting.
 const ERR_STARTUP: i32 = -5;
 const ERR_ATEXIT: i32 = -6;
+/// Connect-path code for a socket option libsrt refused.
+pub(crate) const ERR_SOCKOPT: i32 = -4;
 
 /// Initialize libsrt exactly once per process, and register `srt_cleanup` to run
 /// at process exit. The cleanup is load-bearing: libsrt spawns a background GC
@@ -276,11 +278,6 @@ impl Candidate {
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MAXBW, &max_bw)?;
             let ohead: i32 = SRT_MAX_OHEAD;
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_OHEADBW, &ohead)?;
-            if let Some(kbps) = cfg.min_input_bw_kbps {
-                // libsrt takes the input-rate floor in bytes per second.
-                let floor: i64 = i64::from(kbps) * 1000 / 8;
-                set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW, &floor)?;
-            }
             set_latency_flag(cfg, |ms| set_flag(sock, ffi::SRT_SOCKOPT_SRTO_LATENCY, &ms))?;
             if let Some(stream_id) = &cfg.stream_id {
                 let bytes = stream_id.as_bytes();
@@ -317,7 +314,7 @@ impl Candidate {
             )?;
             Ok(())
         };
-        setup().map_err(|_: i32| TransportError::Connect(-4))
+        setup().map_err(|_: i32| TransportError::Connect(ERR_SOCKOPT))
     }
 
     fn dial(&self, addr: &SocketAddr) -> Result<(), TransportError> {
@@ -411,6 +408,20 @@ pub unsafe fn snd_data(sock: ffi::SRTSOCKET) -> Result<i32, i32> {
     } else {
         Err(rc)
     }
+}
+
+/// Floor libsrt's input-rate estimate (`SRTO_MININPUTBW`) at `kbps`. With
+/// `SRTO_MAXBW`=0 libsrt paces at max(floor, measured input) plus `SRTO_OHEADBW`,
+/// and a connected socket re-derives that pace as soon as it takes the option.
+/// Returns the libsrt error code on refusal (a closed or broken socket).
+///
+/// # Safety
+/// `sock` must be an SRT socket handle.
+pub unsafe fn set_input_rate_floor(sock: ffi::SRTSOCKET, kbps: u32) -> Result<(), i32> {
+    // libsrt takes the floor in bytes per second.
+    let floor = i64::from(kbps) * 1000 / 8;
+    set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW, &floor)
+        .map_err(|_| ffi::srt_getlasterror(std::ptr::null_mut()))
 }
 
 /// Close an SRT socket. Safe to call on an already-closed / invalid handle.

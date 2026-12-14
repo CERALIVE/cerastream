@@ -292,12 +292,8 @@ impl EgressCtx {
 // === IMPL ENGINE (methods) ===
 impl Engine {
     pub(crate) fn transport_config(&self, params: &StartParams) -> TransportConfig {
-        // Pace SRT at no less than the ceiling: libsrt paces at its measured input
-        // rate, which reads low when a Start sends little at first (HDMI), and the
-        // frames that queue behind that estimate drop the adaptive target to its floor.
         let mut cfg = TransportConfig::new(params.srt.host.clone(), params.srt.port)
-            .with_latency_ms(params.srt.latency_ms as i32)
-            .with_min_input_bw_kbps(params.bitrate.max_bitrate);
+            .with_latency_ms(params.srt.latency_ms as i32);
         if let Some(max) = params.srt.latency_max_ms {
             cfg = cfg.with_latency_max_ms(max);
         }
@@ -360,23 +356,75 @@ impl Engine {
 mod tests {
     use cerastream_core::config::Config;
     use cerastream_hal::HardwareKind;
+    use cerastream_ipc::engine::EngineControl;
+    use cerastream_transport::TransportStats;
+    use parking_lot::Mutex;
 
+    use super::super::Session;
     use super::*;
 
-    /// The Start's ceiling is SRT's input-rate floor, so a Start whose first
-    /// libsrt sample sees little data cannot leave its frames queued behind it.
-    #[test]
-    fn the_start_ceiling_is_the_srt_input_rate_floor() {
-        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    /// What a Start asked of its transport, in order.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Floor(u32),
+        Connect,
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<Call>>);
+
+    impl Transport for Recorder {
+        fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+            self.0.lock().push(Call::Connect);
+            Ok(())
+        }
+        fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+            Ok(payload.len())
+        }
+        fn stats(&self) -> Result<TransportStats, TransportError> {
+            // Err every tick keeps the bitrate loop off the fake (`identity`)
+            // encoder, so the Start's own calls are the only ones recorded.
+            Err(TransportError::NotConnected)
+        }
+        fn set_input_rate_floor(&self, kbps: u32) -> Result<(), TransportError> {
+            self.0.lock().push(Call::Floor(kbps));
+            Ok(())
+        }
+        fn stop(&self) {}
+    }
+
+    /// A transcode Start floors SRT's pacing at the session's ceiling (where the
+    /// adaptive target begins) before it connects, so a dark first second cannot
+    /// queue the frames behind libsrt's low first estimate: the Rock HDMI fault.
+    /// Passthrough has no target to follow and keeps libsrt's measured pacing.
+    #[tokio::test]
+    async fn a_transcode_start_floors_srt_pacing_at_its_ceiling_before_connecting() {
+        gstreamer::init().unwrap();
         let params: StartParams = serde_json::from_value(serde_json::json!({
-            "pipeline": "hdmi",
+            "pipeline": "generic_test_pattern",
             "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 2000},
-            "bitrate": {"min_bitrate": 300, "max_bitrate": 5000}
+            "bitrate": {"min_bitrate": 500, "max_bitrate": 6000}
         }))
         .unwrap();
-        assert_eq!(
-            engine.transport_config(&params).min_input_bw_kbps,
-            Some(5000)
-        );
+        for (passthrough, expected) in [
+            (false, vec![Call::Floor(6_000), Call::Connect]),
+            (true, vec![Call::Connect]),
+        ] {
+            let engine = Engine::new(Config::default(), HardwareKind::Generic);
+            let transport = Arc::new(Recorder::default());
+            let session_transport = Arc::clone(&transport);
+            engine.set_test_session_factory(Arc::new(move || {
+                let transport: Arc<dyn Transport> = session_transport.clone();
+                Ok(if passthrough {
+                    Session::fake_passthrough(transport)
+                } else {
+                    Session::fake(transport)
+                })
+            }));
+            engine.start(params.clone()).await.unwrap();
+            let calls = std::mem::take(&mut *transport.0.lock());
+            engine.stop(None).await.unwrap();
+            assert_eq!(calls, expected, "passthrough={passthrough}");
+        }
     }
 }

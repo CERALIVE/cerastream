@@ -192,6 +192,17 @@ impl SrtHandle {
             }),
         }
     }
+
+    /// Floor this socket's send pacing at `kbps`; the libsrt code on refusal.
+    fn set_input_rate_floor(&self, kbps: u32) -> Result<(), i32> {
+        match self {
+            // SAFETY: as for `send`, the caller's owning reference keeps the
+            // socket open for the whole call.
+            Self::Live { socket, .. } => unsafe { srt::set_input_rate_floor(*socket, kbps) },
+            #[cfg(test)]
+            Self::Test(_) => Ok(()),
+        }
+    }
 }
 
 impl Drop for SrtHandle {
@@ -273,6 +284,10 @@ fn reap_loop(rx: &mpsc::Receiver<Arc<SrtHandle>>) {
 pub struct SrtTransport {
     role: SrtRole,
     state: RwLock<Option<Arc<SrtHandle>>>,
+    /// The pacing floor (kbps) every new socket gets before it is published, so a
+    /// reconnect paces at the latest target, not the Start's. `0` leaves libsrt's
+    /// default untouched, as ceracoder did.
+    input_floor_kbps: Mutex<u32>,
     reaper: Reaper,
 }
 
@@ -291,6 +306,7 @@ impl SrtTransport {
         Ok(Self {
             role,
             state: RwLock::new(None),
+            input_floor_kbps: Mutex::new(0),
             reaper: Reaper::new()?,
         })
     }
@@ -337,6 +353,13 @@ impl SrtTransport {
         cancel: Option<&ReconnectCancel>,
     ) -> Result<(), TransportError> {
         let handle = Arc::new(build()?);
+        // Held until the swap: a floor set meanwhile waits and then reaches this
+        // socket, instead of slipping in between applying the floor and publishing.
+        let floor = self.input_floor_kbps.lock();
+        if *floor > 0 && handle.set_input_rate_floor(*floor).is_err() {
+            self.reaper.retire(handle);
+            return Err(TransportError::Connect(srt::ERR_SOCKOPT));
+        }
         let old = match cancel {
             Some(cancel) => {
                 match cancel.while_active(|| self.state.write().replace(Arc::clone(&handle))) {
@@ -431,6 +454,20 @@ impl Transport for SrtTransport {
             }
         };
         handle.stats()
+    }
+
+    fn set_input_rate_floor(&self, kbps: u32) -> Result<(), TransportError> {
+        let mut floor = self.input_floor_kbps.lock();
+        *floor = kbps;
+        // Without a live socket the next connect applies it.
+        let Some(handle) = self.state.read().clone() else {
+            return Ok(());
+        };
+        handle.set_input_rate_floor(kbps).map_err(|code| {
+            TransportError::Property(format!(
+                "SRTO_MININPUTBW {kbps} kbps refused (libsrt {code})"
+            ))
+        })
     }
 
     fn stop(&self) {
@@ -647,20 +684,22 @@ mod connect_timeout_tests {
     }
 
     /// The input-rate floor reaches the live socket as `SRTO_MININPUTBW` in bytes
-    /// per second; a config without one keeps libsrt's 0. On Rock, HDMI Starts
+    /// per second; a transport without one keeps libsrt's 0. On Rock, HDMI Starts
     /// queued 36-46 packets in the first second at a 10 ms RTT because libsrt
     /// paced at its low first estimate, and that backlog sent the adaptive target
-    /// to its floor. Before the fix the floored config also read 0.
+    /// to its floor. Before the fix the floored transport also read 0.
     #[test]
     fn the_input_rate_floor_reaches_the_live_socket() {
         for (floor_kbps, expected) in [(None, 0_i64), (Some(5_000), 625_000)] {
             let applied = {
                 let listener = Listener::bind();
                 let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
-                let mut cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
                 if let Some(kbps) = floor_kbps {
-                    cfg = cfg.with_min_input_bw_kbps(kbps);
+                    transport
+                        .set_input_rate_floor(kbps)
+                        .expect("a transport without a connection keeps the floor");
                 }
+                let cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
                 transport
                     .start(&cfg)
                     .expect("connect to in-process listener");
@@ -677,6 +716,92 @@ mod connect_timeout_tests {
                 "a {floor_kbps:?} kbps floor connected with SRTO_MININPUTBW={applied} B/s"
             );
         }
+    }
+
+    /// The floor follows live updates on the connected socket across the range the
+    /// engine admits (1 to 100 000 kbps), and a reconnect applies the latest one,
+    /// not the one the session started with. Before the fix a live update never
+    /// reached the socket, and a reconnect paced at the Start's ceiling for good.
+    #[test]
+    fn live_floor_updates_reach_the_socket_and_the_next_connect() {
+        // Declared before the transport, so an unwinding failure closes the
+        // sender first and the listeners' drain threads can finish.
+        let listeners = [Listener::bind(), Listener::bind()];
+        let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+        let cfg =
+            |listener: &Listener| TransportConfig::loopback(listener.port).with_latency_ms(200);
+        let floor = || {
+            let sock = transport.live_socket().expect("a live socket");
+            read_flag::<i64>(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW)
+                .expect("SRTO_MININPUTBW is readable on a live socket")
+        };
+
+        transport
+            .set_input_rate_floor(5_000)
+            .expect("a transport without a connection keeps the floor");
+        transport
+            .start(&cfg(&listeners[0]))
+            .expect("connect to the first listener");
+        let mut readings = vec![floor()];
+        for kbps in [1, 100_000, 1_500] {
+            transport
+                .set_input_rate_floor(kbps)
+                .expect("a live socket takes a new floor");
+            readings.push(floor());
+        }
+        transport
+            .reconnect(&cfg(&listeners[1]), &ReconnectCancel::default())
+            .expect("reconnect to the second listener");
+        readings.push(floor());
+        drop(transport);
+        drop(listeners);
+
+        assert_eq!(
+            readings,
+            [625_000, 125, 12_500_000, 187_500, 187_500],
+            "SRTO_MININPUTBW (B/s) after Start at 5000 kbps, live 1, 100000 and 1500 kbps, \
+             then a reconnect"
+        );
+    }
+
+    /// A live floor the socket refuses comes back as an error instead of
+    /// vanishing, and the transport still keeps it for the reconnect that replaces
+    /// the broken socket. Closing the socket under the slot stands in for a link
+    /// that broke between two bitrate ticks.
+    #[test]
+    fn a_refused_live_floor_is_reported_and_applied_by_the_next_connect() {
+        let listeners = [Listener::bind(), Listener::bind()];
+        let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+        let cfg =
+            |listener: &Listener| TransportConfig::loopback(listener.port).with_latency_ms(200);
+
+        transport
+            .start(&cfg(&listeners[0]))
+            .expect("connect to the first listener");
+        let sock = transport.live_socket().expect("a live socket after start");
+        // SAFETY: the test owns this socket; the slot's own close later tolerates
+        // an already-closed handle.
+        unsafe { srt::close(sock) }.expect("close the live socket under the slot");
+        let refused = transport.set_input_rate_floor(2_000);
+        transport
+            .reconnect(&cfg(&listeners[1]), &ReconnectCancel::default())
+            .expect("reconnect to the second listener");
+        let sock = transport
+            .live_socket()
+            .expect("a live socket after reconnect");
+        let applied = read_flag::<i64>(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW)
+            .expect("SRTO_MININPUTBW is readable on a live socket");
+        drop(transport);
+        drop(listeners);
+
+        assert!(
+            matches!(refused, Err(TransportError::Property(_))),
+            "a floor set on a closed socket returned {refused:?}"
+        );
+        assert_eq!(
+            applied, 250_000,
+            "the reconnect applied SRTO_MININPUTBW={applied} B/s, not the refused 2000 kbps"
+        );
     }
 }
 

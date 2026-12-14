@@ -34,7 +34,7 @@ use super::egress::{egress_loop, EgressWorker};
 use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::mic_routes::BoundAudio;
-use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, set_pacing_floor};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
@@ -485,6 +485,15 @@ impl Engine {
         if cancelled() {
             self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
+        }
+
+        // SRT paces at no less than where the bitrate loop's target begins, the
+        // ceiling: libsrt's first rate estimate measures what a Start sends first,
+        // and a dark HDMI second measured low enough to queue the frames behind
+        // it. The loop then moves the floor with the target. Passthrough has no
+        // target, so libsrt keeps pacing at its measured rate.
+        if session.encoder.is_some() {
+            set_pacing_floor(session.transport.as_ref(), session.bounds.get().max_kbps);
         }
 
         // Offload the transport connect off the async worker: the SRT/SRTLA

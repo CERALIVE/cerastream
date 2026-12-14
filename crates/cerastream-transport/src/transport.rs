@@ -79,11 +79,6 @@ pub struct TransportConfig {
     /// receiver risks a hard `SRT_REJ_FILTER` reject — FEC is therefore gated on
     /// this capability flag (G2). Default `false`.
     pub receiver_supports_fec: bool,
-    /// Floor for libsrt's input-rate estimate (`SRTO_MININPUTBW`), in kbps. libsrt
-    /// paces a live sender at its measured input rate plus overhead, so a Start
-    /// that begins with little to send is measured low and the burst after it
-    /// waits in the send buffer. `None` ⇒ libsrt's default 0 (measurement only).
-    pub min_input_bw_kbps: Option<u32>,
 }
 
 impl TransportConfig {
@@ -100,7 +95,6 @@ impl TransportConfig {
             payload_size: PAYLOAD_FULL,
             fec: None,
             receiver_supports_fec: false,
-            min_input_bw_kbps: None,
         }
     }
 
@@ -130,13 +124,6 @@ impl TransportConfig {
     #[must_use]
     pub fn with_latency_max_ms(mut self, max_ms: u32) -> Self {
         self.latency_max_ms = Some(max_ms);
-        self
-    }
-
-    /// Never let libsrt pace below `kbps`; see [`Self::min_input_bw_kbps`].
-    #[must_use]
-    pub fn with_min_input_bw_kbps(mut self, kbps: u32) -> Self {
-        self.min_input_bw_kbps = Some(kbps);
         self
     }
 
@@ -322,6 +309,16 @@ pub trait Transport: Send + Sync {
     /// Snapshot congestion signals for the controller. Cheap + non-blocking.
     /// Called every 20 ms; `Err` means "skip this tick".
     fn stats(&self) -> Result<TransportStats, TransportError>;
+
+    /// Floor the send pacing at `kbps` from now on: on the live connection and on
+    /// every later connect, a reconnect included. A transport without a send
+    /// pacer ignores it.
+    ///
+    /// # Errors
+    /// The live connection refused the floor; the next connect still applies it.
+    fn set_input_rate_floor(&self, _kbps: u32) -> Result<(), TransportError> {
+        Ok(())
+    }
 
     /// Tear down the egress. Safe from any state.
     fn stop(&self);
