@@ -230,6 +230,8 @@ mod attempt_start;
 mod capture_default_geometry;
 #[path = "network_default_geometry.rs"]
 mod network_default_geometry;
+#[path = "passthrough_start.rs"]
+mod passthrough_start;
 
 #[tokio::test]
 async fn cancel_unknown_attempt_cannot_stop_a_live_legacy_stream() {
@@ -3232,7 +3234,10 @@ fn static_eligibility_rejects_overlay_cross_codec_caps_and_non_compressed() {
 
 // (C) The full mode × adaptive × static × GOP-probe consequence matrix.
 fn eligible_probe() -> GopProbe {
-    GopProbe::Eligible { duration_ms: 1200 }
+    GopProbe::Eligible {
+        duration_ms: 1200,
+        mode: Some((1920, 1080, 30.0)),
+    }
 }
 fn ineligible_probe() -> GopProbe {
     GopProbe::Ineligible { duration_ms: 900 }
@@ -3387,9 +3392,14 @@ fn matrix_eligible_probe_enters_passthrough_with_the_matched_kind() {
     )
     .unwrap();
     match d {
-        PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
+        PassthroughDecision::Passthrough {
+            kind,
+            gop_probe_ms,
+            mode,
+        } => {
             assert!(matches!(kind, InputKind::UvcH265 { .. }));
             assert_eq!(gop_probe_ms, 1200);
+            assert_eq!(mode, Some((1920, 1080, 30.0)), "the probe's measured mode");
         }
         other => panic!("{other:?}"),
     }
@@ -3399,22 +3409,30 @@ fn matrix_eligible_probe_enters_passthrough_with_the_matched_kind() {
 fn classify_gop_thresholds() {
     // ≤2s widest gap between ≥2 keyframes ⇒ eligible.
     assert!(matches!(
-        classify_gop(&[0, 1_000_000_000, 2_000_000_000], true, 2500),
-        GopProbe::Eligible { .. }
+        classify_gop(
+            &[0, 1_000_000_000, 2_000_000_000],
+            true,
+            2500,
+            Some((1280, 720, 30.0))
+        ),
+        GopProbe::Eligible {
+            mode: Some((1280, 720, _)),
+            ..
+        }
     ));
     // >2s gap ⇒ ineligible.
     assert!(matches!(
-        classify_gop(&[0, 3_000_000_000], true, 3100),
+        classify_gop(&[0, 3_000_000_000], true, 3100, None),
         GopProbe::Ineligible { .. }
     ));
     // frames seen but no cadence within the full window ⇒ ineligible (too long).
     assert!(matches!(
-        classify_gop(&[], true, GOP_PROBE_MAX.as_millis() as u64),
+        classify_gop(&[], true, GOP_PROBE_MAX.as_millis() as u64, None),
         GopProbe::Ineligible { .. }
     ));
     // nothing observed ⇒ unknown.
     assert!(matches!(
-        classify_gop(&[], false, 40),
+        classify_gop(&[], false, 40, None),
         GopProbe::Unknown { .. }
     ));
 }

@@ -362,14 +362,17 @@ impl Engine {
         }
         resolved.safety.admit()?;
         match self.resolve_passthrough_decision(params, &resolved)? {
-            PassthroughDecision::Passthrough { kind, gop_probe_ms } => self
-                .build_passthrough_session(
-                    params,
-                    &resolved,
-                    &SourceSpec::build(kind),
-                    gop_probe_ms,
-                    origin,
-                ),
+            PassthroughDecision::Passthrough {
+                kind,
+                gop_probe_ms,
+                mode,
+            } => self.build_passthrough_session(
+                params,
+                &resolved,
+                &SourceSpec::build(kind),
+                (gop_probe_ms, mode),
+                origin,
+            ),
             PassthroughDecision::Transcode {
                 gop_probe_outcome,
                 gop_probe_ms,
@@ -426,7 +429,9 @@ impl Engine {
                 log_reason: "passthrough-off",
             });
         }
-        let overlay = resolved.overrides.bitrate_overlay.unwrap_or(true);
+        // No Start carries an overlay, and the transcode graph's default one draws no
+        // text: only an explicit request has a picture for passthrough to lose.
+        let overlay = resolved.overrides.bitrate_overlay.unwrap_or(false);
         let active = self.resolve_active_capture(params, resolved);
         let static_result = static_passthrough_eligibility(
             active.as_ref().map(|(_, k)| k),
@@ -539,12 +544,16 @@ impl Engine {
         params: &StartParams,
         resolved: &ResolvedEncode,
         source: &SourceSpec,
-        gop_probe_ms: u64,
+        (gop_probe_ms, mode): (u64, Option<(u32, u32, f64)>),
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let video = resolved.video;
-        // Nothing is encoded here: report the request, as before any default.
-        let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.requested);
+        // Nothing is encoded here: report the mode the GOP probe measured the camera
+        // sending, which an unset size leaves to the camera.
+        let (encode_resolution, encode_framerate) = mode.map_or_else(
+            || resolved_encode_wire(&resolved.requested),
+            |(width, height, fps)| (format!("{width}x{height}"), fps),
+        );
         let encode_codec = video_codec_label(video).to_string();
         let input_token = capture_input_codec_token(&source.kind);
         let mut spec = graph::build_passthrough(source).ok_or_else(|| {

@@ -139,7 +139,10 @@ fn route_reason_matrix_reaches_active_encode_without_changing_probe_telemetry() 
         framerate: None,
         profile_high: false,
     };
-    let eligible = GopProbe::Eligible { duration_ms: 1200 };
+    let eligible = GopProbe::Eligible {
+        duration_ms: 1200,
+        mode: None,
+    };
     let mut cases = vec![
         (
             VideoPassthrough::Off,

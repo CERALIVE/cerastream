@@ -97,11 +97,12 @@ pub(super) fn observe_gop(
         .map_or(local, |end| end.min(local));
     let observed = run_video_probe(pipeline, owner, move |pipeline| {
         if pipeline.set_state(gst::State::Playing).is_err() {
-            return (Vec::new(), false);
+            return (Vec::new(), false, None);
         }
 
         let mut keyframe_ns: Vec<u64> = Vec::new();
         let mut seen_any = false;
+        let mut mode = None;
         while Instant::now() < until {
             let remaining = until
                 .saturating_duration_since(Instant::now())
@@ -112,6 +113,7 @@ pub(super) fn observe_gop(
             match appsink.try_pull_sample(timeout) {
                 Some(sample) => {
                     seen_any = true;
+                    mode = mode.or_else(|| sample.caps().and_then(caps_mode));
                     if let Some(buffer) = sample.buffer() {
                         let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                         if is_keyframe {
@@ -131,12 +133,13 @@ pub(super) fn observe_gop(
                 }
             }
         }
-        (keyframe_ns, seen_any)
+        (keyframe_ns, seen_any, mode)
     })?;
     Ok(classify_gop(
         &observed.0,
         observed.1,
         started.elapsed().as_millis() as u64,
+        observed.2,
     ))
 }
 
@@ -181,7 +184,12 @@ pub(super) fn run_video_probe<T: Send + 'static>(
 /// Classify observed keyframe timestamps into a [`GopProbe`] (pure, so the cadence
 /// decision is unit-testable without a live pipeline). Needs ≥2 keyframes to
 /// measure an interval; the widest gap decides eligible (≤2 s) vs `gop-too-long`.
-pub(crate) fn classify_gop(keyframe_ns: &[u64], seen_any: bool, duration_ms: u64) -> GopProbe {
+pub(crate) fn classify_gop(
+    keyframe_ns: &[u64],
+    seen_any: bool,
+    duration_ms: u64,
+    mode: Option<(u32, u32, f64)>,
+) -> GopProbe {
     if keyframe_ns.len() < 2 {
         // Fewer than two keyframes: if we observed frames but no cadence within the
         // window, the GOP is longer than the probe (too long); if we saw nothing at
@@ -198,10 +206,24 @@ pub(crate) fn classify_gop(keyframe_ns: &[u64], seen_any: bool, duration_ms: u64
         widest_gap_ms = widest_gap_ms.max(u128::from(gap_ns) / 1_000_000);
     }
     if widest_gap_ms <= GOP_ELIGIBLE_MAX_INTERVAL_MS {
-        GopProbe::Eligible { duration_ms }
+        GopProbe::Eligible { duration_ms, mode }
     } else {
         GopProbe::Ineligible { duration_ms }
     }
+}
+
+/// The width, height and frame rate fixed caps carry, or `None` unless all three
+/// are present and positive.
+pub(crate) fn caps_mode(caps: &gst::CapsRef) -> Option<(u32, u32, f64)> {
+    if !caps.is_fixed() {
+        return None;
+    }
+    let caps = caps.structure(0)?;
+    let width = u32::try_from(caps.get::<i32>("width").ok()?).ok()?;
+    let height = u32::try_from(caps.get::<i32>("height").ok()?).ok()?;
+    let rate = caps.get::<gst::Fraction>("framerate").ok()?;
+    let fps = f64::from(rate.numer()) / f64::from(rate.denom());
+    (width > 0 && height > 0 && fps > 0.0).then_some((width, height, fps))
 }
 
 /// The clean incoming-codec token for a network leg's PRE-DECODE caps — the

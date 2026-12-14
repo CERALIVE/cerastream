@@ -85,7 +85,13 @@ fn live_eos_stop_drains_passthrough_built_with_an_encoded_camera() {
     source.links = encoded.links;
     let session = LivePassthrough(
         engine
-            .build_passthrough_session(&params, &resolved, &source, 0, StartOrigin::Operator)
+            .build_passthrough_session(
+                &params,
+                &resolved,
+                &source,
+                (0, None),
+                StartOrigin::Operator,
+            )
             .unwrap(),
     );
     let pipeline = &session.0.pipeline;

@@ -323,12 +323,15 @@ bitrate active it resolves to a same-codec transcode (codec-matched capture stil
 applies); `"force"` uses passthrough whenever eligible and FAILS TYPED
 (`cerastream.params.invalid`, naming the reason) otherwise, never a silent
 transcode; `"off"` always transcodes. Passthrough eligibility additionally requires
-a compressed UVC capture, no overlay, requested caps ⊆ device caps, and a MEASURED,
+a compressed UVC capture, no overlay (`start` has no overlay field, so only an
+engine-internal request counts), requested caps ⊆ device caps, and a MEASURED,
 fail-closed keyframe-cadence preflight (≤2 s GOP). A passthrough graph muxes the
 capture stream straight through (`source → h26xparse(config-interval=-1) → queue →
 mpegtsmux`) with no decoder/encoder, so `set-bitrate`/`reload-config` bitrate
 changes and `switch-input` are unavailable (see their result contracts), and it
-reports `active_encode.passthrough = true`. Absent ⇒ `"auto"`; a legacy engine that
+reports `active_encode.passthrough = true` with `active_encode.resolution` and
+`framerate` set to the mode the preflight read from the capture's caps: the
+camera's own when `start` carries no size. Absent ⇒ `"auto"`; a legacy engine that
 predates the feature ignores the field, so CeraUI sends it only when
 `get-capabilities.features` lists `"video-passthrough"`.
 

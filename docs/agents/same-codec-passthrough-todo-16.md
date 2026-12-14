@@ -39,13 +39,19 @@ Two coordinated layers plus a schema contract:
   `force` = passthrough whenever eligible, else the stream start FAILS TYPED
   (`cerastream.params.invalid` naming the reason) — never a silent transcode. `off` =
   always transcode. Eligibility gates (`static_passthrough_eligibility` + the
-  `decide_passthrough` matrix): same codec, overlay off, requested caps ⊆ device caps,
+  `decide_passthrough` matrix): same codec, overlay off (an explicit request only:
+  `start` has no overlay field and the transcode graph's default `textoverlay` draws
+  no text; until 2026-12-14 the gate read an absent overlay as on, so no Start ever
+  reached passthrough), requested caps ⊆ device caps,
   compressed UVC kind, AND a MEASURED keyframe-cadence preflight — static caps cannot
   authorize passthrough, so `probe_gop` runs a bounded (≤4 s) parse-only capture and
   classifies ELIGIBLE (keyframe interval ≤ 2 s) / INELIGIBLE (`gop-too-long`) /
   UNKNOWN (`gop-unknown`), fail-closed. `auto` × {ineligible,unknown} ⇒ transcode
   (logged); `force` × {ineligible,unknown} ⇒ typed start failure naming the reason;
-  `off` ⇒ probe not run. Probe duration + outcome are reported in `active_encode`.
+  `off` ⇒ probe not run. Probe duration + outcome are reported in `active_encode`;
+  a passthrough session's `active_encode.resolution`/`framerate` are the mode the
+  probe read from the capture's fixed caps (`probe::caps_mode`, the camera's own
+  when no size was requested), never the request's `640x480` fallback.
 - **Schema (additive, 0.5.0)** — `start.video_passthrough`; `active_encode.passthrough`
   + `gop_probe_outcome` + `gop_probe_ms`; `set-bitrate`/`reload-config` result
   `bitrate_control` + `reason`; `get-capabilities.features` (fail-closed negotiation —

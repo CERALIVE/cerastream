@@ -59,10 +59,14 @@ impl PassthroughIneligible {
 
 /// The outcome of the bounded GOP preflight probe. `duration_ms` is the wall-clock
 /// the probe spent observing the capture, recorded in `active_encode.gop_probe_ms`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum GopProbe {
     /// Observed keyframe interval ≤ 2 s with in-band parameter sets — passthrough OK.
-    Eligible { duration_ms: u64 },
+    /// `mode` is the width, height and frame rate the capture's caps carried.
+    Eligible {
+        duration_ms: u64,
+        mode: Option<(u32, u32, f64)>,
+    },
     /// Observed keyframe interval > 2 s (`gop-too-long`).
     Ineligible { duration_ms: u64 },
     /// Could not observe a cadence (build/timeout/error) — `gop-unknown`, fail-closed.
@@ -74,11 +78,12 @@ pub(crate) enum GopProbe {
 /// the GOP-probe telemetry (`active_encode.gop_probe_outcome` / `gop_probe_ms`) and
 /// a human `log_reason` the engine prints. A `force`-ineligible case is NOT here —
 /// it is an `Err(PassthroughIneligible)` from [`decide_passthrough`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PassthroughDecision {
     Passthrough {
         kind: InputKind,
         gop_probe_ms: u64,
+        mode: Option<(u32, u32, f64)>,
     },
     Transcode {
         gop_probe_outcome: &'static str,
@@ -118,9 +123,10 @@ pub(crate) fn decide_passthrough(
             Err(reason) => transcode("skipped", None, reason.reason()),
             Ok(_) if adaptive_active => transcode("skipped", None, "adaptive-active"),
             Ok(kind) => match probe() {
-                GopProbe::Eligible { duration_ms } => Ok(PassthroughDecision::Passthrough {
+                GopProbe::Eligible { duration_ms, mode } => Ok(PassthroughDecision::Passthrough {
                     kind,
                     gop_probe_ms: duration_ms,
+                    mode,
                 }),
                 GopProbe::Ineligible { duration_ms } => {
                     transcode("ineligible", Some(duration_ms), "gop-too-long")
@@ -133,9 +139,10 @@ pub(crate) fn decide_passthrough(
         VideoPassthrough::Force => {
             let kind = static_result?;
             match probe() {
-                GopProbe::Eligible { duration_ms } => Ok(PassthroughDecision::Passthrough {
+                GopProbe::Eligible { duration_ms, mode } => Ok(PassthroughDecision::Passthrough {
                     kind,
                     gop_probe_ms: duration_ms,
+                    mode,
                 }),
                 GopProbe::Ineligible { .. } => Err(PassthroughIneligible::GopTooLong),
                 GopProbe::Unknown { .. } => Err(PassthroughIneligible::GopUnknown),

@@ -10,20 +10,13 @@ use gstreamer::prelude::*;
 
 use super::capture::source_mode::SourceModeClass;
 use super::capture_resilience::recovery_lanes::{rank_failover_candidates, FailoverCandidate};
+use super::probe::caps_mode;
 use super::{Leg, Session, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 fn negotiated_capture_mode(leg: &Leg) -> Option<(u32, u32, f64)> {
     // Read the source's sticky caps before decode, scaling and retiming, not the capture plan.
     let caps = leg.elements.first()?.static_pad("src")?.current_caps()?;
-    if !caps.is_fixed() {
-        return None;
-    }
-    let caps = caps.structure(0)?;
-    let width = u32::try_from(caps.get::<i32>("width").ok()?).ok()?;
-    let height = u32::try_from(caps.get::<i32>("height").ok()?).ok()?;
-    let rate = caps.get::<gst::Fraction>("framerate").ok()?;
-    let fps = f64::from(rate.numer()) / f64::from(rate.denom());
-    (width > 0 && height > 0 && fps > 0.0).then_some((width, height, fps))
+    caps_mode(&caps)
 }
 
 impl Session {
