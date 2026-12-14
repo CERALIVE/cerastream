@@ -16,6 +16,7 @@
 //! `srt_send`/`srt_bstats` — closing the send-vs-close use-after-free the previous
 //! lock-free `AtomicI32` sharing left open.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{JoinHandle, ThreadId};
@@ -123,6 +124,9 @@ enum SrtHandle {
         socket: ffi::SRTSOCKET,
         /// Chunk size for `srt_send` framing (1316 full / 1128 reduced).
         payload_size: usize,
+        /// The pacing floor (kbps) this socket was last given; `0` is libsrt's own
+        /// default, no floor.
+        floor_kbps: AtomicU32,
     },
     #[cfg(test)]
     Test(Arc<TestSock>),
@@ -137,6 +141,7 @@ impl SrtHandle {
             Self::Live {
                 socket,
                 payload_size,
+                ..
             } => {
                 let chunk = (*payload_size).max(1);
                 let mut sent = 0usize;
@@ -193,14 +198,33 @@ impl SrtHandle {
         }
     }
 
-    /// Floor this socket's send pacing at `kbps`; the libsrt code on refusal.
-    fn set_input_rate_floor(&self, kbps: u32) -> Result<(), i32> {
-        match self {
+    /// Give this socket the `kbps` pacing floor unless it already has it. Only the
+    /// thread that sends on the socket may call this, or whoever still owns it
+    /// unpublished (see [`srt::set_input_rate_floor`]). A refusal is logged and
+    /// never costs the stream: the socket keeps its previous pacing, and one that
+    /// is really broken fails the next send.
+    fn apply_input_rate_floor(&self, kbps: u32) {
+        let applied = match self {
+            Self::Live { floor_kbps, .. } => floor_kbps,
+            #[cfg(test)]
+            Self::Test(ctx) => &ctx.floor_kbps,
+        };
+        if applied.load(Ordering::Relaxed) == kbps {
+            return;
+        }
+        applied.store(kbps, Ordering::Relaxed);
+        let result = match self {
             // SAFETY: as for `send`, the caller's owning reference keeps the
-            // socket open for the whole call.
+            // socket open, and no other thread can be sending on it.
             Self::Live { socket, .. } => unsafe { srt::set_input_rate_floor(*socket, kbps) },
             #[cfg(test)]
-            Self::Test(_) => Ok(()),
+            Self::Test(ctx) => ctx.record_floor(kbps),
+        };
+        if let Err(code) = result {
+            cerastream_core::jlog!(
+                Warning,
+                "SRT pacing floor of {kbps} kbps not applied (libsrt {code})"
+            );
         }
     }
 }
@@ -284,10 +308,11 @@ fn reap_loop(rx: &mpsc::Receiver<Arc<SrtHandle>>) {
 pub struct SrtTransport {
     role: SrtRole,
     state: RwLock<Option<Arc<SrtHandle>>>,
-    /// The pacing floor (kbps) every new socket gets before it is published, so a
+    /// The latest pacing floor (kbps) the engine asked for. `send` brings the live
+    /// socket to it, and every new socket gets it before it is published, so a
     /// reconnect paces at the latest target, not the Start's. `0` leaves libsrt's
     /// default untouched, as ceracoder did.
-    input_floor_kbps: Mutex<u32>,
+    input_floor_kbps: AtomicU32,
     reaper: Reaper,
 }
 
@@ -306,7 +331,7 @@ impl SrtTransport {
         Ok(Self {
             role,
             state: RwLock::new(None),
-            input_floor_kbps: Mutex::new(0),
+            input_floor_kbps: AtomicU32::new(0),
             reaper: Reaper::new()?,
         })
     }
@@ -353,13 +378,8 @@ impl SrtTransport {
         cancel: Option<&ReconnectCancel>,
     ) -> Result<(), TransportError> {
         let handle = Arc::new(build()?);
-        // Held until the swap: a floor set meanwhile waits and then reaches this
-        // socket, instead of slipping in between applying the floor and publishing.
-        let floor = self.input_floor_kbps.lock();
-        if *floor > 0 && handle.set_input_rate_floor(*floor).is_err() {
-            self.reaper.retire(handle);
-            return Err(TransportError::Connect(srt::ERR_SOCKOPT));
-        }
+        // Before the swap, so no packet leaves unfloored.
+        handle.apply_input_rate_floor(self.input_floor_kbps.load(Ordering::Relaxed));
         let old = match cancel {
             Some(cancel) => {
                 match cancel.while_active(|| self.state.write().replace(Arc::clone(&handle))) {
@@ -400,6 +420,7 @@ impl Transport for SrtTransport {
                 Ok(SrtHandle::Live {
                     socket,
                     payload_size,
+                    floor_kbps: AtomicU32::new(0),
                 })
             },
             None,
@@ -422,6 +443,7 @@ impl Transport for SrtTransport {
                 Ok(SrtHandle::Live {
                     socket,
                     payload_size: cfg.effective_payload_size(),
+                    floor_kbps: AtomicU32::new(0),
                 })
             },
             Some(cancel),
@@ -439,6 +461,7 @@ impl Transport for SrtTransport {
                 None => return Err(TransportError::NotConnected),
             }
         };
+        handle.apply_input_rate_floor(self.input_floor_kbps.load(Ordering::Relaxed));
         handle.send(payload)
     }
 
@@ -456,18 +479,8 @@ impl Transport for SrtTransport {
         handle.stats()
     }
 
-    fn set_input_rate_floor(&self, kbps: u32) -> Result<(), TransportError> {
-        let mut floor = self.input_floor_kbps.lock();
-        *floor = kbps;
-        // Without a live socket the next connect applies it.
-        let Some(handle) = self.state.read().clone() else {
-            return Ok(());
-        };
-        handle.set_input_rate_floor(kbps).map_err(|code| {
-            TransportError::Property(format!(
-                "SRTO_MININPUTBW {kbps} kbps refused (libsrt {code})"
-            ))
-        })
+    fn set_input_rate_floor(&self, kbps: u32) {
+        self.input_floor_kbps.store(kbps, Ordering::Relaxed);
     }
 
     fn stop(&self) {
@@ -506,6 +519,9 @@ pub(crate) struct TestSock {
     sends_after_destroy: std::sync::atomic::AtomicUsize,
     destroy_thread: Mutex<Option<ThreadId>>,
     on_first_send: Mutex<Option<SendGate>>,
+    floor_kbps: AtomicU32,
+    floors: Mutex<Vec<u32>>,
+    refuses_floors: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -516,7 +532,18 @@ impl TestSock {
             sends_after_destroy: std::sync::atomic::AtomicUsize::new(0),
             destroy_thread: Mutex::new(None),
             on_first_send: Mutex::new(None),
+            floor_kbps: AtomicU32::new(0),
+            floors: Mutex::default(),
+            refuses_floors: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn record_floor(&self, kbps: u32) -> Result<(), i32> {
+        self.floors.lock().push(kbps);
+        if self.refuses_floors.load(Ordering::Relaxed) {
+            return Err(-1);
+        }
+        Ok(())
     }
 
     fn set_send_gate(&self, gate: SendGate) {
@@ -681,127 +708,6 @@ mod connect_timeout_tests {
                 role.connect_timeout_ms()
             );
         }
-    }
-
-    /// The input-rate floor reaches the live socket as `SRTO_MININPUTBW` in bytes
-    /// per second; a transport without one keeps libsrt's 0. On Rock, HDMI Starts
-    /// queued 36-46 packets in the first second at a 10 ms RTT because libsrt
-    /// paced at its low first estimate, and that backlog sent the adaptive target
-    /// to its floor. Before the fix the floored transport also read 0.
-    #[test]
-    fn the_input_rate_floor_reaches_the_live_socket() {
-        for (floor_kbps, expected) in [(None, 0_i64), (Some(5_000), 625_000)] {
-            let applied = {
-                let listener = Listener::bind();
-                let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
-                if let Some(kbps) = floor_kbps {
-                    transport
-                        .set_input_rate_floor(kbps)
-                        .expect("a transport without a connection keeps the floor");
-                }
-                let cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
-                transport
-                    .start(&cfg)
-                    .expect("connect to in-process listener");
-                let sock = transport.live_socket().expect("a live socket after start");
-                let applied = read_flag::<i64>(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW)
-                    .expect("SRTO_MININPUTBW is readable on a live socket");
-                drop(transport);
-                drop(listener);
-                applied
-            };
-
-            assert_eq!(
-                applied, expected,
-                "a {floor_kbps:?} kbps floor connected with SRTO_MININPUTBW={applied} B/s"
-            );
-        }
-    }
-
-    /// The floor follows live updates on the connected socket across the range the
-    /// engine admits (1 to 100 000 kbps), and a reconnect applies the latest one,
-    /// not the one the session started with. Before the fix a live update never
-    /// reached the socket, and a reconnect paced at the Start's ceiling for good.
-    #[test]
-    fn live_floor_updates_reach_the_socket_and_the_next_connect() {
-        // Declared before the transport, so an unwinding failure closes the
-        // sender first and the listeners' drain threads can finish.
-        let listeners = [Listener::bind(), Listener::bind()];
-        let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
-        let cfg =
-            |listener: &Listener| TransportConfig::loopback(listener.port).with_latency_ms(200);
-        let floor = || {
-            let sock = transport.live_socket().expect("a live socket");
-            read_flag::<i64>(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW)
-                .expect("SRTO_MININPUTBW is readable on a live socket")
-        };
-
-        transport
-            .set_input_rate_floor(5_000)
-            .expect("a transport without a connection keeps the floor");
-        transport
-            .start(&cfg(&listeners[0]))
-            .expect("connect to the first listener");
-        let mut readings = vec![floor()];
-        for kbps in [1, 100_000, 1_500] {
-            transport
-                .set_input_rate_floor(kbps)
-                .expect("a live socket takes a new floor");
-            readings.push(floor());
-        }
-        transport
-            .reconnect(&cfg(&listeners[1]), &ReconnectCancel::default())
-            .expect("reconnect to the second listener");
-        readings.push(floor());
-        drop(transport);
-        drop(listeners);
-
-        assert_eq!(
-            readings,
-            [625_000, 125, 12_500_000, 187_500, 187_500],
-            "SRTO_MININPUTBW (B/s) after Start at 5000 kbps, live 1, 100000 and 1500 kbps, \
-             then a reconnect"
-        );
-    }
-
-    /// A live floor the socket refuses comes back as an error instead of
-    /// vanishing, and the transport still keeps it for the reconnect that replaces
-    /// the broken socket. Closing the socket under the slot stands in for a link
-    /// that broke between two bitrate ticks.
-    #[test]
-    fn a_refused_live_floor_is_reported_and_applied_by_the_next_connect() {
-        let listeners = [Listener::bind(), Listener::bind()];
-        let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
-        let cfg =
-            |listener: &Listener| TransportConfig::loopback(listener.port).with_latency_ms(200);
-
-        transport
-            .start(&cfg(&listeners[0]))
-            .expect("connect to the first listener");
-        let sock = transport.live_socket().expect("a live socket after start");
-        // SAFETY: the test owns this socket; the slot's own close later tolerates
-        // an already-closed handle.
-        unsafe { srt::close(sock) }.expect("close the live socket under the slot");
-        let refused = transport.set_input_rate_floor(2_000);
-        transport
-            .reconnect(&cfg(&listeners[1]), &ReconnectCancel::default())
-            .expect("reconnect to the second listener");
-        let sock = transport
-            .live_socket()
-            .expect("a live socket after reconnect");
-        let applied = read_flag::<i64>(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW)
-            .expect("SRTO_MININPUTBW is readable on a live socket");
-        drop(transport);
-        drop(listeners);
-
-        assert!(
-            matches!(refused, Err(TransportError::Property(_))),
-            "a floor set on a closed socket returned {refused:?}"
-        );
-        assert_eq!(
-            applied, 250_000,
-            "the reconnect applied SRTO_MININPUTBW={applied} B/s, not the refused 2000 kbps"
-        );
     }
 }
 
@@ -1089,4 +995,9 @@ mod loopback_tests {
         );
         assert!(p99 <= 25.0, "p99 {p99:.3} ms exceeds 25 ms gate");
     }
+}
+
+#[cfg(test)]
+mod tests {
+    mod pacing_floor;
 }

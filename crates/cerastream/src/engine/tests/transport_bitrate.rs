@@ -9,8 +9,6 @@ use cerastream_transport::{TransportConfig, TransportError, TransportStats, PAYL
 struct SimulatedTransport {
     stats: Mutex<TransportStats>,
     floors: Mutex<Vec<u32>>,
-    /// Refuse every floor, as a socket that broke under a live update does.
-    refuses_floors: bool,
 }
 
 impl SimulatedTransport {
@@ -18,7 +16,6 @@ impl SimulatedTransport {
         Self {
             stats: Mutex::new(stats),
             floors: Mutex::default(),
-            refuses_floors: false,
         }
     }
 }
@@ -46,20 +43,16 @@ impl Transport for SimulatedTransport {
         Ok(self.stats.lock().clone())
     }
 
-    fn set_input_rate_floor(&self, kbps: u32) -> Result<(), TransportError> {
+    fn set_input_rate_floor(&self, kbps: u32) {
         self.floors.lock().push(kbps);
-        if self.refuses_floors {
-            return Err(TransportError::Property("socket closed".to_string()));
-        }
-        Ok(())
     }
 
     fn stop(&self) {}
 }
 
-/// The distinct consecutive targets: what a floor that follows the target gets.
-fn target_changes(applied: &[u32]) -> Vec<u32> {
-    let mut changes = applied.to_vec();
+/// The distinct consecutive values.
+fn changes(ticks: &[u32]) -> Vec<u32> {
+    let mut changes = ticks.to_vec();
     changes.dedup();
     changes
 }
@@ -174,11 +167,12 @@ fn srt_pacing_floor_follows_the_adaptive_target_down() {
         |values| values.len() == 100,
     );
 
-    // Then: the floor took every step with the target. After the cut libsrt paces
-    // at 1.2 x the cut target, as it did before the floor existed, not at 1.2 x
-    // the Start's ceiling with the difference left to retransmission bursts.
+    // Then: the floor took every step in the target's own tick. After the cut
+    // libsrt paces at 1.2 x the cut target, as it did before the floor existed, not
+    // at 1.2 x the Start's ceiling with the difference left to retransmission
+    // bursts.
     let floors = transport.floors.lock().clone();
-    assert_eq!(floors, target_changes(&applied));
+    assert_eq!(floors, applied);
     assert!(
         *floors.last().unwrap() < 6_000,
         "the floor never followed the controller's cut: {floors:?}"
@@ -209,36 +203,8 @@ fn srt_pacing_floor_tracks_the_ceiling_and_standby_with_adaptive_off() {
     );
 
     // Then: the floor is the ceiling at Live and moves only with the target.
-    assert_eq!(target_changes(&applied), [6_000, 4_000, 300, 6_000]);
-    assert_eq!(*transport.floors.lock(), [6_000, 4_000, 300, 6_000]);
-}
-
-#[test]
-fn a_refused_srt_pacing_floor_never_stops_bitrate_control() {
-    // Given: a socket that refuses every live floor update.
-    let transport = Arc::new(SimulatedTransport {
-        refuses_floors: true,
-        ..SimulatedTransport::new(pressure())
-    });
-    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000)));
-
-    // When: pressure keeps the controller moving for 100 ticks.
-    let applied = run_loop(
-        BalancerAlgorithm::Adaptive,
-        Arc::clone(&transport),
-        bounds,
-        |values| values.len() == 100,
-    );
-
-    // Then: every tick still drove the encoder down, and each refused target was
-    // offered once (the transport keeps it for its next connect), not every 20 ms.
-    assert_eq!(
-        applied.len(),
-        100,
-        "a refused floor stopped bitrate control"
-    );
-    assert!(*applied.last().unwrap() < 6_000);
-    assert_eq!(*transport.floors.lock(), target_changes(&applied));
+    assert_eq!(changes(&applied), [6_000, 4_000, 300, 6_000]);
+    assert_eq!(*transport.floors.lock(), applied);
 }
 
 /// Production's loop with the real runner and an `x264enc`, both started at the

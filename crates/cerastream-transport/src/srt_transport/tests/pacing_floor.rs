@@ -1,0 +1,279 @@
+//! The SRT pacing floor (`SRTO_MININPUTBW`), on real libsrt sockets except where a
+//! healthy one cannot be made to refuse it.
+
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use super::super::*;
+use crate::srt::read_flag;
+use crate::srt::test_listener::Listener;
+use crate::transport::PAYLOAD_FULL;
+
+/// libsrt's default send buffer, in packets. The send after it blocks.
+const SEND_BUFFER_PKTS: usize = 8_192;
+
+/// Bounds every wait. A passing run never gets near it.
+const BOUND: Duration = Duration::from_secs(5);
+
+/// `SRTO_MININPUTBW` (B/s) on the transport's live socket.
+fn live_floor(transport: &SrtTransport) -> i64 {
+    let sock = transport.live_socket().expect("a live socket");
+    read_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW).expect("SRTO_MININPUTBW is readable")
+}
+
+/// Turn a frozen `srt_send` into an error after `BOUND`. Without this an unfixed
+/// build hangs the test process, because even `srt_close` waits on the freeze.
+fn limit_blocked_sends(transport: &SrtTransport) {
+    let sock = transport.live_socket().expect("a live socket");
+    let timeout_ms = BOUND.as_millis() as i32;
+    // SAFETY: `sock` is live and SRTO_SNDTIMEO takes an `int`.
+    let rc = unsafe {
+        ffi::srt_setsockflag(
+            sock,
+            ffi::SRT_SOCKOPT_SRTO_SNDTIMEO,
+            std::ptr::from_ref(&timeout_ms).cast(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    assert_eq!(rc, 0, "SRTO_SNDTIMEO is settable on a live socket");
+}
+
+/// A UDP hop in front of a receiver. While a test holds `acks`, nothing the
+/// receiver answers reaches the sender, so no send-buffer space is freed.
+struct AckGate {
+    port: u16,
+    acks: Arc<Mutex<()>>,
+}
+
+impl AckGate {
+    fn before(receiver: u16) -> Self {
+        let bind = || {
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("bind a relay socket");
+            // Only ends the relay threads once the test has closed both ends.
+            socket.set_read_timeout(Some(BOUND)).unwrap();
+            Arc::new(socket)
+        };
+        let (front, back) = (bind(), bind());
+        back.connect(("127.0.0.1", receiver)).unwrap();
+        let port = front.local_addr().unwrap().port();
+        let sender = Arc::new(OnceLock::new());
+        let acks = Arc::new(Mutex::new(()));
+        {
+            let (front, back, sender) = (front.clone(), back.clone(), sender.clone());
+            std::thread::spawn(move || {
+                let mut packet = [0; 2_048];
+                while let Ok((len, from)) = front.recv_from(&mut packet) {
+                    sender.get_or_init(|| from);
+                    let _ = back.send(&packet[..len]);
+                }
+            });
+        }
+        let gate = Arc::clone(&acks);
+        std::thread::spawn(move || {
+            let mut packet = [0; 2_048];
+            while let Ok(len) = back.recv(&mut packet) {
+                let _open = gate.lock();
+                let _ = front.send_to(&packet[..len], sender.get().unwrap());
+            }
+        });
+        Self { port, acks }
+    }
+}
+
+/// Return once the kernel reports the thread at `task` asleep.
+fn wait_until_asleep(task: &Path) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let stat = std::fs::read_to_string(task.join("stat")).expect("the thread is alive");
+        // `tid (name) state ...`
+        if stat.rsplit(") ").next().unwrap().starts_with('S') {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the thread never slept: {stat}");
+        std::thread::yield_now();
+    }
+}
+
+/// After an outage the replay fills libsrt's send buffer, and `srt_send` keeps the
+/// socket's send lock while it waits for an ACK to free space. Setting an option
+/// takes the connection lock and then waits for that send lock, and libsrt needs
+/// the connection lock to process the ACK. A floor change made from the bitrate
+/// thread at that moment therefore froze the stream for good, and Stop with it.
+#[test]
+fn a_floor_change_during_a_blocked_send_never_freezes_the_stream() {
+    // Given: a sender blocked inside `srt_send` on a full send buffer.
+    let listener = Listener::bind();
+    let link = AckGate::before(listener.port);
+    let transport = Arc::new(SrtTransport::srtla_feed().expect("reaper thread must spawn"));
+    transport.set_input_rate_floor(5_000);
+    transport
+        .start(&TransportConfig::loopback(link.port))
+        .expect("connect to in-process listener");
+    limit_blocked_sends(&transport);
+    let acks_held = link.acks.lock();
+    let (full, buffer_full) = mpsc::channel();
+    let sender = {
+        let transport = Arc::clone(&transport);
+        std::thread::spawn(move || {
+            let packet = [0x47; PAYLOAD_FULL];
+            for _ in 0..SEND_BUFFER_PKTS {
+                transport.send(&packet).expect("the send buffer has room");
+            }
+            let task = std::fs::read_link("/proc/thread-self").expect("this thread's /proc entry");
+            full.send(Path::new("/proc").join(task)).unwrap();
+            [transport.send(&packet), transport.send(&packet)]
+        })
+    };
+    wait_until_asleep(&buffer_full.recv_timeout(BOUND).expect("the buffer fills"));
+
+    // When: the bitrate thread changes the floor, and then the ACKs arrive.
+    let (changed, change_returned) = mpsc::channel();
+    let controller = {
+        let transport = Arc::clone(&transport);
+        std::thread::spawn(move || {
+            transport.set_input_rate_floor(1_500);
+            let _ = changed.send(());
+        })
+    };
+    let change_returned = change_returned.recv_timeout(BOUND / 2);
+    drop(acks_held);
+    let sent = sender.join().expect("sender thread joins");
+    controller.join().expect("controller thread joins");
+    let floor = live_floor(&transport);
+    drop(transport);
+    drop(listener);
+
+    // Then: the stream went on, and its next send took the new floor.
+    assert_eq!(
+        sent,
+        [Ok(PAYLOAD_FULL), Ok(PAYLOAD_FULL)],
+        "the blocked send never saw the ACKs"
+    );
+    assert_eq!(
+        change_returned,
+        Ok(()),
+        "the floor change waited for the blocked send"
+    );
+    assert_eq!(floor, 187_500);
+}
+
+/// The floor is on the socket before any packet is sent, in bytes per second; a
+/// transport without one keeps libsrt's 0. On Rock, HDMI Starts queued 36-46
+/// packets in the first second at a 10 ms RTT because libsrt paced at its low
+/// first estimate, and that backlog sent the adaptive target to its floor.
+#[test]
+fn the_input_rate_floor_is_on_the_socket_before_the_first_packet() {
+    for (floor_kbps, expected) in [(None, 0), (Some(5_000), 625_000)] {
+        let listener = Listener::bind();
+        let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+        if let Some(kbps) = floor_kbps {
+            transport.set_input_rate_floor(kbps);
+        }
+        transport
+            .start(&TransportConfig::loopback(listener.port).with_latency_ms(200))
+            .expect("connect to in-process listener");
+        let applied = live_floor(&transport);
+        drop(transport);
+        drop(listener);
+        assert_eq!(applied, expected, "a {floor_kbps:?} kbps floor, in B/s");
+    }
+}
+
+/// Across the range the engine admits (1 to 100 000 kbps), a live change waits for
+/// the next send and reaches the socket with it. A reconnect applies the latest
+/// value, here one no send ever carried, and not the Start's.
+#[test]
+fn a_live_floor_reaches_the_socket_with_the_next_send_and_the_next_connect() {
+    let listeners = [Listener::bind(), Listener::bind()];
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    let cfg = |listener: &Listener| TransportConfig::loopback(listener.port).with_latency_ms(200);
+
+    transport.set_input_rate_floor(5_000);
+    transport
+        .start(&cfg(&listeners[0]))
+        .expect("connect to the first listener");
+    let mut readings = vec![live_floor(&transport)];
+    for kbps in [1, 100_000, 1_500] {
+        transport.set_input_rate_floor(kbps);
+        readings.push(live_floor(&transport));
+        assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+        readings.push(live_floor(&transport));
+    }
+    transport.set_input_rate_floor(2_000);
+    transport
+        .reconnect(&cfg(&listeners[1]), &ReconnectCancel::default())
+        .expect("reconnect to the second listener");
+    readings.push(live_floor(&transport));
+    drop(transport);
+    drop(listeners);
+
+    assert_eq!(
+        readings,
+        [
+            625_000, // Start at 5000 kbps
+            625_000, 125, // 1 kbps: recorded, then sent
+            125, 12_500_000, // 100 000 kbps
+            12_500_000, 187_500, // 1500 kbps
+            250_000, // 2000 kbps, then a reconnect
+        ],
+        "SRTO_MININPUTBW in B/s"
+    );
+}
+
+/// Closing the socket under the slot stands in for a link that broke between two
+/// sends: the send reports it, as it would without a floor change, and the
+/// reconnect that replaces the socket applies the floor the broken one refused.
+#[test]
+fn a_floor_a_broken_socket_refused_reaches_the_next_connect() {
+    let listeners = [Listener::bind(), Listener::bind()];
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    let cfg = |listener: &Listener| TransportConfig::loopback(listener.port).with_latency_ms(200);
+
+    transport
+        .start(&cfg(&listeners[0]))
+        .expect("connect to the first listener");
+    let sock = transport.live_socket().expect("a live socket after start");
+    // SAFETY: the test owns this socket; the slot's own close later tolerates an
+    // already-closed handle.
+    unsafe { srt::close(sock) }.expect("close the live socket under the slot");
+    transport.set_input_rate_floor(2_000);
+    let sent = transport.send(&[0x47; 188]);
+    transport
+        .reconnect(&cfg(&listeners[1]), &ReconnectCancel::default())
+        .expect("reconnect to the second listener");
+    let applied = live_floor(&transport);
+    drop(transport);
+    drop(listeners);
+
+    assert!(
+        matches!(sent, Err(TransportError::Send(_))),
+        "a send on a closed socket returned {sent:?}"
+    );
+    assert_eq!(applied, 250_000);
+}
+
+/// A floor the socket refuses costs neither the connect nor any send. Each target
+/// is offered once, not again with every packet, and the next socket gets it.
+#[test]
+fn a_refused_floor_never_stops_the_stream() {
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    let (refusing, next) = (TestSock::new(), TestSock::new());
+    refusing.refuses_floors.store(true, Ordering::Relaxed);
+
+    transport.set_input_rate_floor(5_000);
+    let connected = transport.start_blocking(Arc::clone(&refusing), || {});
+    transport.set_input_rate_floor(1_500);
+    let sends: Vec<_> = (0..3).map(|_| transport.send(&[0x47; 188])).collect();
+    transport
+        .start_blocking(Arc::clone(&next), || {})
+        .expect("the next connect");
+
+    assert_eq!(connected, Ok(()));
+    assert_eq!(sends, [Ok(188), Ok(188), Ok(188)]);
+    assert_eq!(*refusing.floors.lock(), [5_000, 1_500]);
+    assert_eq!(*next.floors.lock(), [1_500]);
+}

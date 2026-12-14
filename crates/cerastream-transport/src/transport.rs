@@ -310,15 +310,11 @@ pub trait Transport: Send + Sync {
     /// Called every 20 ms; `Err` means "skip this tick".
     fn stats(&self) -> Result<TransportStats, TransportError>;
 
-    /// Floor the send pacing at `kbps` from now on: on the live connection and on
-    /// every later connect, a reconnect included. A transport without a send
-    /// pacer ignores it.
-    ///
-    /// # Errors
-    /// The live connection refused the floor; the next connect still applies it.
-    fn set_input_rate_floor(&self, _kbps: u32) -> Result<(), TransportError> {
-        Ok(())
-    }
+    /// Floor the send pacing at `kbps` from now on. This only records the value, so
+    /// it returns at once from any thread, even while a `send` is blocked: the next
+    /// `send` applies it to the live connection, and so does every later connect, a
+    /// reconnect included. A transport without a send pacer ignores it.
+    fn set_input_rate_floor(&self, _kbps: u32) {}
 
     /// Tear down the egress. Safe from any state.
     fn stop(&self);

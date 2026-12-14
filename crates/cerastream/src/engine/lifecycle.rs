@@ -34,7 +34,7 @@ use super::egress::{egress_loop, EgressWorker};
 use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::mic_routes::BoundAudio;
-use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, set_pacing_floor};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
@@ -493,7 +493,9 @@ impl Engine {
         // it. The loop then moves the floor with the target. Passthrough has no
         // target, so libsrt keeps pacing at its measured rate.
         if session.encoder.is_some() {
-            set_pacing_floor(session.transport.as_ref(), session.bounds.get().max_kbps);
+            session
+                .transport
+                .set_input_rate_floor(session.bounds.get().max_kbps);
         }
 
         // Offload the transport connect off the async worker: the SRT/SRTLA

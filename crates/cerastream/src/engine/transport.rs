@@ -386,9 +386,8 @@ mod tests {
             // encoder, so the Start's own calls are the only ones recorded.
             Err(TransportError::NotConnected)
         }
-        fn set_input_rate_floor(&self, kbps: u32) -> Result<(), TransportError> {
+        fn set_input_rate_floor(&self, kbps: u32) {
             self.0.lock().push(Call::Floor(kbps));
-            Ok(())
         }
         fn stop(&self) {}
     }

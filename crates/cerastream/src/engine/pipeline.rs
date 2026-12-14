@@ -356,8 +356,6 @@ pub(crate) fn bitrate_loop(
     // reload used to update the session and never reach the running balancer,
     // because the floor was copied in once at spawn time (see `bitrate_bounds`).
     let mut live = bounds.get();
-    // The last target handed to SRT as its pacing floor.
-    let mut floor_kbps = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -392,10 +390,9 @@ pub(crate) fn bitrate_loop(
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }
-        if floor_kbps != Some(target_kbps) {
-            set_pacing_floor(transport.as_ref(), target_kbps);
-            floor_kbps = Some(target_kbps);
-        }
+        // SRT paces at 1.2 x max(floor, measured input). Following the target down
+        // keeps a weak bond's retransmissions within what the controller allows.
+        transport.set_input_rate_floor(target_kbps);
 
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
             last_pub = now;
@@ -413,21 +410,6 @@ pub(crate) fn bitrate_loop(
                 });
             }
         }
-    }
-}
-
-/// Floor SRT's send pacing at the encoder's bitrate target. libsrt paces at
-/// 1.2 x max(floor, measured input): the floor keeps a Start that sends little at
-/// first from queueing behind a low first estimate, and following the target
-/// down keeps a weak bond's retransmissions within what the controller allows.
-/// A refusal never stops the stream: it is logged, and the transport applies the
-/// floor on its next connect.
-pub(crate) fn set_pacing_floor(transport: &dyn Transport, kbps: u32) {
-    if let Err(error) = transport.set_input_rate_floor(kbps) {
-        cerastream_core::jlog!(
-            Warning,
-            "SRT pacing floor of {kbps} kbps not applied: {error}"
-        );
     }
 }
 

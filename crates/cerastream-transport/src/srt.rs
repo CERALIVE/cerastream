@@ -31,8 +31,6 @@ const SRT_ERROR: c_int = -1;
 /// retries within the reconnect window instead of aborting.
 const ERR_STARTUP: i32 = -5;
 const ERR_ATEXIT: i32 = -6;
-/// Connect-path code for a socket option libsrt refused.
-pub(crate) const ERR_SOCKOPT: i32 = -4;
 
 /// Initialize libsrt exactly once per process, and register `srt_cleanup` to run
 /// at process exit. The cleanup is load-bearing: libsrt spawns a background GC
@@ -314,7 +312,7 @@ impl Candidate {
             )?;
             Ok(())
         };
-        setup().map_err(|_: i32| TransportError::Connect(ERR_SOCKOPT))
+        setup().map_err(|_: i32| TransportError::Connect(-4))
     }
 
     fn dial(&self, addr: &SocketAddr) -> Result<(), TransportError> {
@@ -414,6 +412,11 @@ pub unsafe fn snd_data(sock: ffi::SRTSOCKET) -> Result<i32, i32> {
 /// `SRTO_MAXBW`=0 libsrt paces at max(floor, measured input) plus `SRTO_OHEADBW`,
 /// and a connected socket re-derives that pace as soon as it takes the option.
 /// Returns the libsrt error code on refusal (a closed or broken socket).
+///
+/// Never call this while another thread can be in `srt_send` on `sock`. libsrt
+/// takes the connection lock and then waits for the send lock, which an `srt_send`
+/// on a full buffer keeps until an ACK frees space, and processing that ACK needs
+/// the connection lock: neither call ever returns, and the stream stops for good.
 ///
 /// # Safety
 /// `sock` must be an SRT socket handle.
