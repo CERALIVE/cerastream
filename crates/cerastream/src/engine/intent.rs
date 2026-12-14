@@ -25,6 +25,7 @@
 //! nothing were suspended", and [`Self::suspension`] (when `Some`) is the honest
 //! record of why the RUNNING session currently differs from that.
 
+use cerastream_core::graph::{config_mapping, Resolution};
 use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 use std::sync::Arc;
@@ -312,10 +313,14 @@ pub(super) fn copy_live_controls(from: &StartParams, to: &mut StartParams) {
 }
 
 #[must_use]
-pub(crate) fn project(intended: &StartParams, suspension: Option<Suspension>) -> StartParams {
+pub(crate) fn project(
+    intended: &StartParams,
+    suspension: Option<Suspension>,
+    source_default: Option<Resolution>,
+) -> StartParams {
     match suspension.map(|s| s.kind) {
         None | Some(TransitionKind::Resume | TransitionKind::Restore) => intended.clone(),
-        Some(TransitionKind::SafeHarbor) => standby_only_projection(intended),
+        Some(TransitionKind::SafeHarbor) => standby_only_projection(intended, source_default),
         Some(TransitionKind::Suspend) => {
             let mut projection = intended.clone();
             projection.composition = None;
@@ -334,13 +339,24 @@ pub(crate) fn project(intended: &StartParams, suspension: Option<Suspension>) ->
 /// requirement" — the test-pattern pipeline id keeps `capture_intent_from_pipeline`
 /// from ever attempting a real device, and `plan_initial_active` resolves an
 /// explicit, present `input_id` straight to that leg.
+///
+/// `source_default` is the resolution `intended` encodes when it carries none.
+/// The test pattern has no default of its own, so the projection pins it and the
+/// standby keeps the stream's size; pinning opens no camera, as nothing here does.
 #[must_use]
-pub(crate) fn standby_only_projection(intended: &StartParams) -> StartParams {
+pub(crate) fn standby_only_projection(
+    intended: &StartParams,
+    source_default: Option<Resolution>,
+) -> StartParams {
     let mut projection = intended.clone();
     projection.pipeline = super::hardware::TEST_PATTERN_ALIASES[2].to_string();
     projection.input_id = Some(super::STANDBY_LEG_ID.to_string());
     projection.composition = None;
     projection.input_mode = None;
+    projection.resolution = intended
+        .resolution
+        .clone()
+        .or_else(|| source_default.map(config_mapping::resolution_to_wire));
     projection
 }
 
@@ -464,7 +480,7 @@ mod tests {
         intended.input_id = Some("video0".to_string());
         intended.resolution = Some("1920x1080".to_string());
 
-        let projection = standby_only_projection(&intended);
+        let projection = standby_only_projection(&intended, None);
 
         assert_eq!(projection.pipeline, "test_pattern");
         assert_eq!(

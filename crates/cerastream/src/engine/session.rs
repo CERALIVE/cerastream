@@ -23,11 +23,14 @@ use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
-use cerastream_ipc::messages::{BalancerAlgorithm, StartParams, VideoPassthrough};
+use cerastream_ipc::messages::{
+    BalancerAlgorithm, CaptureDeviceKind, StartParams, VideoPassthrough,
+};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
 use super::audio::initial_audio_delay_ms;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
+use super::capture::default_resolution::capture_default_resolution;
 use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
     CaptureIntent,
@@ -88,8 +91,9 @@ pub(crate) struct ResolvedEncode {
     pub(crate) profile: PlatformProfile,
     pub(crate) video: VideoCodec,
     pub(crate) overrides: Overrides,
-    /// The request's own geometry, before a network source's advertised default
-    /// resolution fills it: the CONFIGURED geometry the idle preview records.
+    /// The request's own geometry, before a default resolution fills it: the
+    /// CONFIGURED geometry the idle preview records, and the one every capture
+    /// leg and the passthrough gate are built from (a default is encode-only).
     pub(crate) requested: Overrides,
     pub(crate) base: GraphSpec,
     pub(crate) intent: CaptureIntent,
@@ -118,19 +122,29 @@ pub(crate) fn resolve_session_encode(
     platform: HardwareKind,
     params: &StartParams,
 ) -> Result<ResolvedEncode, EngineError> {
-    resolve_session_encode_with_audio_backend(platform, params, AudioBackend::Alsa)
+    resolve_session_encode_with_audio_backend(platform, params, AudioBackend::Alsa, None)
 }
 
+/// `capture` is the camera the Start selects, whose modes bound a capture
+/// source's default resolution; `None` when no camera is known.
 pub(crate) fn resolve_session_encode_with_audio_backend(
     platform: HardwareKind,
     params: &StartParams,
     audio_backend: AudioBackend,
+    capture: Option<&DiscoveredDevice>,
 ) -> Result<ResolvedEncode, EngineError> {
     let profile = platform_profile(platform);
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile)?;
     let requested = resolve_overrides(params)?;
-    let overrides = network_default_resolution(platform, intent, &requested)?;
+    let resolution = match requested.resolution {
+        Some(resolution) => Some(resolution),
+        None => default_resolution(platform, intent, capture, params.input_mode)?,
+    };
+    let overrides = Overrides {
+        resolution,
+        ..requested.clone()
+    };
     let base = graph::build_with_audio_backend(
         profile,
         SourceKind::TestPattern,
@@ -152,38 +166,59 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     })
 }
 
-/// A network ingest takes no resolution override, so when the request leaves the
-/// resolution unset it encodes the resolution its platform advertises for it in
-/// `get-capabilities` (what CeraUI shows). The frame rate keeps the leg-caps
-/// fallback (30 fps) on every source, which is what CeraUI shows even where the
-/// advertised default differs. Capture sources, and a network source the
-/// platform does not offer, keep the resolution fallback too.
-fn network_default_resolution(
+/// The resolution a Start that carries none encodes: what CeraUI shows for its
+/// source. A network ingest takes no size override, so it encodes the resolution
+/// its platform advertises for it in `get-capabilities`; a capture source encodes
+/// its encoder dialog's default for `capture` ([`capture_default_resolution`]).
+/// The test pattern, and a network source the platform does not offer, keep the
+/// leg-caps fallback. The frame rate is never filled: it keeps the 30 fps
+/// fallback on every source, which is what CeraUI shows even where a source
+/// advertises another default.
+fn default_resolution(
     platform: HardwareKind,
     intent: CaptureIntent,
-    requested: &Overrides,
-) -> Result<Overrides, EngineError> {
-    let Some((kind, _)) = network_leg(intent) else {
-        return Ok(requested.clone());
+    capture: Option<&DiscoveredDevice>,
+    input_mode: Option<CaptureDeviceKind>,
+) -> Result<Option<Resolution>, EngineError> {
+    let advertised = |kind: SourceKind| {
+        cerastream_hal::profile(platform)
+            .supported_source_kinds()
+            .iter()
+            .find(|source| source_kind_from_pipeline(source.id).is_ok_and(|id| id == kind))
     };
-    let advertised = cerastream_hal::profile(platform).supported_source_kinds();
-    let Some(source) = advertised
-        .iter()
-        .find(|source| source_kind_from_pipeline(source.id).is_ok_and(|id| id == kind))
-    else {
-        return Ok(requested.clone());
+    let kind = match intent {
+        CaptureIntent::TestPattern => return Ok(None),
+        CaptureIntent::Auto => {
+            return Ok(Some(capture_default_resolution(
+                platform, None, capture, input_mode,
+            )))
+        }
+        CaptureIntent::Explicit(kind) => kind,
     };
-    let resolution =
-        config_mapping::resolution_from_label(source.default_resolution).ok_or_else(|| {
-            EngineError::Internal(format!(
-                "source '{}' advertises an unrealizable default resolution '{}'",
-                source.id, source.default_resolution
-            ))
-        })?;
-    Ok(Overrides {
-        resolution: requested.resolution.or(Some(resolution)),
-        ..requested.clone()
-    })
+    match kind {
+        SourceKind::RtmpLocalhost | SourceKind::SrtPort4000 => advertised(kind)
+            .map(|source| {
+                config_mapping::resolution_from_label(source.default_resolution).ok_or_else(|| {
+                    EngineError::Internal(format!(
+                        "source '{}' advertises an unrealizable default resolution '{}'",
+                        source.id, source.default_resolution
+                    ))
+                })
+            })
+            .transpose(),
+        SourceKind::Hdmi
+        | SourceKind::Camlink
+        | SourceKind::V4lMjpeg
+        | SourceKind::UsbMjpeg
+        | SourceKind::LibuvcH264
+        | SourceKind::UvcH265 => Ok(Some(capture_default_resolution(
+            platform,
+            advertised(kind),
+            capture,
+            input_mode,
+        ))),
+        SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => Ok(None),
+    }
 }
 
 // === IMPL ENGINE (methods) ===
@@ -270,8 +305,13 @@ impl Engine {
         bound_audio: Option<Arc<BoundAudio>>,
         safety: super::audio::AudioSafety,
     ) -> Result<Session, EngineError> {
-        let mut resolved =
-            resolve_session_encode_with_audio_backend(self.platform, params, audio_backend)?;
+        let capture = self.selected_capture_device(params);
+        let mut resolved = resolve_session_encode_with_audio_backend(
+            self.platform,
+            params,
+            audio_backend,
+            capture.as_ref(),
+        )?;
         resolved.bound_audio = bound_audio;
         resolved.safety = safety;
         let preflight_encoder = || {
@@ -393,7 +433,7 @@ impl Engine {
             active.as_ref().map(|(d, _)| d),
             resolved.video,
             overlay,
-            &resolved.overrides,
+            &resolved.requested,
         );
         let adaptive_active = params.bitrate.balancer != BalancerAlgorithm::Fixed;
         let probe_kind = static_result.as_ref().ok().cloned();
@@ -449,20 +489,42 @@ impl Engine {
         {
             return None;
         }
-        let devices = capture_video_devices(&self.device_registry_guard());
-        let selected = params.input_id.as_deref();
-        let device = selected
-            .and_then(|id| devices.iter().find(|d| d.id == id))
-            .or_else(|| devices.first())?
-            .clone();
+        let device = self.selected_capture_device(params)?;
         let kind = resolve_input_kind(
             resolved.intent,
             &device,
-            &resolved.overrides,
+            &resolved.requested,
             resolved.video,
         )
         .ok()?;
         Some((device, kind))
+    }
+
+    /// The capture device a Start selects: its `input_id`, else the first
+    /// discovered one.
+    fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
+        let devices = capture_video_devices(&self.device_registry_guard());
+        params
+            .input_id
+            .as_deref()
+            .and_then(|id| devices.iter().find(|d| d.id == id))
+            .or_else(|| devices.first())
+            .cloned()
+    }
+
+    /// The resolution `params` encodes when it carries none, for a projection
+    /// that swaps its source for the test pattern, which has no default.
+    pub(super) fn source_default_resolution(
+        &self,
+        params: &StartParams,
+    ) -> Result<Option<Resolution>, EngineError> {
+        let capture = self.selected_capture_device(params);
+        default_resolution(
+            self.platform,
+            capture_intent_from_pipeline(&params.pipeline)?,
+            capture.as_ref(),
+            params.input_mode,
+        )
     }
 
     /// Build a same-codec PASSTHROUGH session: the compressed capture muxed straight
@@ -481,7 +543,8 @@ impl Engine {
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let video = resolved.video;
-        let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.overrides);
+        // Nothing is encoded here: report the request, as before any default.
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.requested);
         let encode_codec = video_codec_label(video).to_string();
         let input_token = capture_input_codec_token(&source.kind);
         let mut spec = graph::build_passthrough(source).ok_or_else(|| {

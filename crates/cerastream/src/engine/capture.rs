@@ -31,10 +31,11 @@ mod allocation_tests;
 #[cfg(test)]
 #[path = "capture/tests/audit_tests.rs"]
 mod capture_source_audit_tests;
-pub(crate) mod hdmirx;
-mod probe_caps;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
 /// output codec and an explicit capture-MODE family.
+pub(crate) mod default_resolution;
+pub(crate) mod hdmirx;
+mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
 use source_mode::{resolve_source_mode, SourceMode, SourceModeClass};

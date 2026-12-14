@@ -226,6 +226,8 @@ fn race_start_params() -> StartParams {
 
 #[path = "attempt_start.rs"]
 mod attempt_start;
+#[path = "capture_default_geometry.rs"]
+mod capture_default_geometry;
 #[path = "network_default_geometry.rs"]
 mod network_default_geometry;
 

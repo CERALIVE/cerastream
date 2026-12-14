@@ -247,7 +247,11 @@ impl Engine {
         terminal::reach_claimed(self).await;
 
         let merged = merge_delta(&base, &delta);
-        let projection = super::intent::project(&merged, suspension);
+        let projection = super::intent::project(
+            &merged,
+            suspension,
+            self.source_default_resolution(&merged)?,
+        );
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.

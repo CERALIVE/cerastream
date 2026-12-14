@@ -18,7 +18,7 @@ const RESOLUTIONS_DESCENDING: [Resolution; 5] = [
     Resolution::P480,
 ];
 
-fn rate_value(fraction: &str) -> Option<f64> {
+pub(crate) fn rate_value(fraction: &str) -> Option<f64> {
     let (num, den) = fraction.split_once('/').unwrap_or((fraction, "1"));
     let num: f64 = num.trim().parse().ok()?;
     let den: f64 = den.trim().parse().ok()?;

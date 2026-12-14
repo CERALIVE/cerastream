@@ -41,8 +41,12 @@ fn params(codec: &str) -> StartParams {
 }
 
 fn tail(platform: HardwareKind, codec: &str) -> Result<GraphSpec, cerastream_ipc::EngineError> {
-    let resolved =
-        resolve_session_encode_with_audio_backend(platform, &params(codec), AudioBackend::Alsa)?;
+    let resolved = resolve_session_encode_with_audio_backend(
+        platform,
+        &params(codec),
+        AudioBackend::Alsa,
+        None,
+    )?;
     build_encode_tail_spec(&resolved.base, resolved.video)
 }
 
@@ -93,6 +97,7 @@ fn assembly_freeze_composition_tails() {
         HardwareKind::Rk3588,
         &params("h265"),
         AudioBackend::Alsa,
+        None,
     )
     .expect("RK3588 encode inputs");
     for layout in [
@@ -191,6 +196,7 @@ fn assembly_freeze_custom_composition_tail() {
         HardwareKind::Rk3588,
         &params("h265"),
         AudioBackend::Alsa,
+        None,
     )
     .expect("RK3588 encode inputs");
     let tail = build_composition_tail_spec(

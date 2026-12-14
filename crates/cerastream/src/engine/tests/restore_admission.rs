@@ -106,7 +106,7 @@ async fn drop_stale_restore(keep_output: bool) -> (Matrix, DiscoveredDevice, Dis
     let intended = engine.inner.lock().intent.intended.clone().unwrap();
     let builds = Arc::new(Mutex::new(vec![
         Err(EngineError::Internal("intended camera is gone".into())),
-        Ok(standby_only_projection(&intended)),
+        Ok(standby_only_projection(&intended, None)),
     ]));
     matrix.internal_factory(Arc::clone(&builds));
 

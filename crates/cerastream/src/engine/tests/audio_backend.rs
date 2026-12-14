@@ -150,7 +150,7 @@ fn per_start_override_restarts_monitor_reseeds_registry_and_matches_graph() {
         .apply(backend)
         .expect("override monitor reconfiguration applies");
     let resolved =
-        resolve_session_encode_with_audio_backend(HardwareKind::Generic, &params, backend)
+        resolve_session_encode_with_audio_backend(HardwareKind::Generic, &params, backend, None)
             .expect("effective graph resolves");
 
     assert_eq!(controller.active_backend(), Some(AudioBackend::Alsa));
@@ -174,7 +174,7 @@ fn absent_wire_backend_uses_persisted_toml_backend() {
     let params = start_params(None);
     let backend = effective_audio_backend(AudioBackend::Alsa, params.audio.as_ref());
     let resolved =
-        resolve_session_encode_with_audio_backend(HardwareKind::Generic, &params, backend)
+        resolve_session_encode_with_audio_backend(HardwareKind::Generic, &params, backend, None)
             .expect("persisted backend graph resolves");
 
     assert_eq!(backend, AudioBackend::Alsa);
@@ -222,8 +222,9 @@ async fn idle_reload_persists_backend_restarts_monitor_and_reports_next_session(
 
     let next = start_params(None);
     let backend = effective_audio_backend(engine.cfg.lock().audio.backend, next.audio.as_ref());
-    let resolved = resolve_session_encode_with_audio_backend(HardwareKind::Generic, &next, backend)
-        .expect("the next graph reads the persisted reload");
+    let resolved =
+        resolve_session_encode_with_audio_backend(HardwareKind::Generic, &next, backend, None)
+            .expect("the next graph reads the persisted reload");
     assert_eq!(resolved.audio_backend, engine.monitor_backend().unwrap());
 }
 

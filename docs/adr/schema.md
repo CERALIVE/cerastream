@@ -292,8 +292,19 @@ operator's egress-encode picks; all three are absent on a legacy caller (the
 engine keeps its own default — H.265 on hardware profiles, H.264 generic).
 An absent `resolution` on a network ingest (`rtmp`, `srt`) takes that source's
 advertised `get-capabilities` `sources[].default_resolution` (1080p on every
-platform that offers one); every other source, and a network source its
-platform does not advertise, encodes 640x480. An absent `framerate` encodes
+platform that offers one). An absent `resolution` on a capture source takes the
+size CeraUI's encoder dialog shows for the selected device: 1080p when the
+device offers it, else the nearest size it offers below, else above. The offer
+is the platform's ladder up to `platform.max_resolution` (only
+`sources[].default_resolution` for a source without
+`supports_resolution_override`), narrowed by the device's `list-devices` modes
+in the format it is captured in: one reported mode (an HDMI receiver's signal)
+caps the ladder, several modes are an exact menu, and a device with no known
+modes encodes 1080p. That default sets the encode size only: the camera is
+opened as with no `resolution`, so it never turns passthrough off and never
+selects a camera mode. Safe harbor's black standby keeps that size. The test
+pattern, and a network source its platform does not advertise, encode
+640x480. An absent `framerate` encodes
 30 fps on every source; `sources[].default_framerate` does not change it.
 `status.active_encode` reports the geometry actually encoded.
 `resolution` is the pixel form `"WxH"` (e.g. `"1920x1080"`), never a UI token

@@ -94,9 +94,20 @@ fn recorded_change(
     current: CompositionConfig,
     next: CompositionConfig,
 ) -> Vec<CompositionProperty> {
+    recorded_change_from(Some("1920x1080"), current, next)
+}
+
+/// A live change on a session that encodes 1920x1080, started from a request
+/// that named that size or, with `None`, left it to the source default.
+fn recorded_change_from(
+    resolution: Option<&str>,
+    current: CompositionConfig,
+    next: CompositionConfig,
+) -> Vec<CompositionProperty> {
     gstreamer::init().expect("GStreamer");
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mut session = Session::fake(Arc::new(StubTransport));
+    session.encode_resolution = "1920x1080".into();
     let pipeline = session.pipeline.clone();
     session.mode = SessionMode::Composition;
     session.switch = None;
@@ -109,14 +120,16 @@ fn recorded_change(
         Arc::clone(&writes),
     ));
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
-    let params: StartParams = serde_json::from_value(serde_json::json!({
+    let mut request = serde_json::json!({
         "pipeline": "hdmi",
-        "resolution": "1920x1080",
         "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
         "bitrate": {"min_bitrate": 500, "max_bitrate": 6000, "balancer": "fixed"},
         "composition": current
-    }))
-    .expect("start params");
+    });
+    if let Some(resolution) = resolution {
+        request["resolution"] = resolution.into();
+    }
+    let params: StartParams = serde_json::from_value(request).expect("start params");
     {
         let mut inner = engine.inner.lock();
         inner.state = StreamState::Streaming;
@@ -285,6 +298,23 @@ fn composition_geometry_preset_to_custom_pins_both_pads_before_layout() {
             CompositionProperty::Alpha(_) => panic!("unchanged alpha"),
         }
     }
+}
+
+#[test]
+fn composition_geometry_live_edit_places_pads_in_the_encoded_frame_without_a_requested_size() {
+    let next = custom(Some(rect(0.333, 0.125, 0.5, 0.5)));
+    let current = CompositionConfig {
+        layout: CompositionLayout::PbpLeftRight,
+        rect: None,
+        ..next.clone()
+    };
+    let mut pads = [[0; 4]; 2];
+    for write in recorded_change_from(None, current, next) {
+        if let CompositionProperty::Rect { pad, .. } = write {
+            apply_write(&mut pads[usize::try_from(pad).unwrap()], &write);
+        }
+    }
+    assert_eq!(pads, [[0, 0, 1920, 1080], [638, 134, 960, 540]]);
 }
 
 #[test]

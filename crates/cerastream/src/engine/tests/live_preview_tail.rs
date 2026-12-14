@@ -16,8 +16,9 @@ fn test_tail(platform: HardwareKind, codec: &str) -> GraphSpec {
         "bitrate": { "min_bitrate": 500, "max_bitrate": 6000, "balancer": "adaptive" }
     }))
     .expect("Test Pattern start params");
-    let resolved = resolve_session_encode_with_audio_backend(platform, &params, AudioBackend::Alsa)
-        .expect("resolve Test Pattern encode");
+    let resolved =
+        resolve_session_encode_with_audio_backend(platform, &params, AudioBackend::Alsa, None)
+            .expect("resolve Test Pattern encode");
     build_encode_tail_spec(&resolved.base, resolved.video).expect("assemble program tail")
 }
 

@@ -43,13 +43,13 @@ impl Engine {
             out_caps: &primary_caps,
             intent: resolved.intent,
             selected: Some(&selection.primary.id),
-            overrides: &resolved.overrides,
+            overrides: &resolved.requested,
             plan: self.plan,
             video: resolved.video,
             input_mode,
         };
         let secondary_overrides =
-            secondary_source_overrides(&selection.secondary, &resolved.overrides, resolved.video);
+            secondary_source_overrides(&selection.secondary, &resolved.requested, resolved.video);
         let secondary_build = CaptureLegBuild {
             out_caps: &secondary_caps,
             intent: CaptureIntent::Auto,
