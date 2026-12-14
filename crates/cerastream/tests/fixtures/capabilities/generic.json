@@ -36,7 +36,8 @@
     "status-snapshot",
     "audio-idle-input-meters",
     "lifecycle-authority",
-    "change-receipt"
+    "change-receipt",
+    "video-passthrough-on"
   ],
   "fec_capable": true,
   "latency_range": {

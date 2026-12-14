@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
 /// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
-pub const SCHEMA_VERSION: &str = "0.31.0";
+pub const SCHEMA_VERSION: &str = "0.32.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -31,7 +31,7 @@ pub const CAPTURE_SELECTION_CLEAR_FEATURE: &str = "capture-selection-clear";
 
 /// Known session route reasons. Output strings stay open for newer engines.
 /// Mirrored by `ROUTE_REASONS` in the TypeScript bindings.
-pub const ROUTE_REASONS: [&str; 11] = [
+pub const ROUTE_REASONS: [&str; 12] = [
     "passthrough",
     "passthrough-off",
     "adaptive-active",
@@ -43,6 +43,7 @@ pub const ROUTE_REASONS: [&str; 11] = [
     "caps-change",
     "composition",
     "passthrough-suspended",
+    "camera-close-slow",
 ];
 
 /// Internal recovery bound: 3 × teardown + 2 × (build + connect + play + gate)
@@ -150,6 +151,10 @@ pub const LIFECYCLE_AUTHORITY_FEATURE: &str = "lifecycle-authority";
 /// terminal by exact key and `ack-change-receipt` retires it.
 pub const CHANGE_RECEIPT_FEATURE: &str = "change-receipt";
 
+/// The engine honors `start.video_passthrough: "on"`, the only value that can
+/// send a camera's own stream untouched.
+pub const VIDEO_PASSTHROUGH_ON_FEATURE: &str = "video-passthrough-on";
+
 /// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
 pub const AUDIO_SILENCE_INPUT_ID: &str = "silence";
 /// Reserved Start input id of the Source leg; its `device` names what it captures.
@@ -166,7 +171,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 17] = [
+pub const ENGINE_FEATURES: [&str; 18] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -184,6 +189,7 @@ pub const ENGINE_FEATURES: [&str; 17] = [
     MIC_ROUTE_CHECK_FEATURE,
     LIFECYCLE_AUTHORITY_FEATURE,
     CHANGE_RECEIPT_FEATURE,
+    VIDEO_PASSTHROUGH_ON_FEATURE,
 ];
 
 #[cfg(test)]

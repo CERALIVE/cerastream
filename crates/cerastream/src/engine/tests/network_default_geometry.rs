@@ -87,20 +87,18 @@ fn test_pattern_and_unoffered_network_sources_keep_the_fallback() {
 }
 
 /// The idle preview follows the CONFIGURED geometry, so a network default must not
-/// be recorded or a camera previewed afterwards would inherit it. A forced
-/// passthrough is refused right after the record, before any GStreamer work.
+/// be recorded or a camera previewed afterwards would inherit it. The record is
+/// made before anything in the build can fail, so the build's own outcome on this
+/// host does not matter here.
 #[test]
 fn network_default_is_not_recorded_as_the_configured_preview_geometry() {
+    gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
-    let mut params = start("rtmp", None, Some(60.0));
-    params.video_passthrough = Some(VideoPassthrough::Force);
-    let Err(refusal) = engine.build_session(&params) else {
-        panic!("a network ingest is never passthrough-eligible");
-    };
-    assert!(
-        matches!(&refusal, EngineError::ParamsInvalid(message) if message.contains("video_passthrough=force is not eligible")),
-        "{refusal:?}"
-    );
+    let params = start("rtmp", None, Some(60.0));
+    if let Ok(mut session) = engine.build_session(&params) {
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+    }
     assert_eq!(
         engine.preview_leg.capture_geometry().current(),
         Overrides {

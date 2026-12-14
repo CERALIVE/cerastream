@@ -13,7 +13,7 @@ export const PROTOCOL_VERSION = 'cerastream-ipc/1' as const;
  * additive-only within protocol major `cerastream-ipc/1` (ADR-0002 §4); this value
  * only moves when the wire schema itself does, in lockstep across both languages.
  */
-export const SCHEMA_VERSION = '0.31.0' as const;
+export const SCHEMA_VERSION = '0.32.0' as const;
 
 /** Known session route reasons; the wire schema accepts future strings too. */
 export const ROUTE_REASONS = [
@@ -28,6 +28,7 @@ export const ROUTE_REASONS = [
 	'caps-change',
 	'composition',
 	'passthrough-suspended',
+	'camera-close-slow',
 ] as const;
 
 /** Mirrors the Rust bound derived from 3 × teardown + 2 × (build + connect + play + gate). */
@@ -161,6 +162,12 @@ export const LIFECYCLE_AUTHORITY_FEATURE = 'lifecycle-authority' as const;
 export const CHANGE_RECEIPT_FEATURE = 'change-receipt' as const;
 
 /**
+ * The engine honors `start.video_passthrough: "on"`, the only value that can send
+ * a camera's own stream untouched. Mirrors the Rust `VIDEO_PASSTHROUGH_ON_FEATURE`.
+ */
+export const VIDEO_PASSTHROUGH_ON_FEATURE = 'video-passthrough-on' as const;
+
+/**
  * Named engine features `get-capabilities` advertises in `features`. This is the
  * fail-closed negotiation contract: CeraUI sends a new out-of-schema field ONLY
  * when its feature is listed, so an engine that predates a feature (and silently
@@ -189,6 +196,7 @@ export const ENGINE_FEATURES = [
 	MIC_ROUTE_CHECK_FEATURE,
 	LIFECYCLE_AUTHORITY_FEATURE,
 	CHANGE_RECEIPT_FEATURE,
+	VIDEO_PASSTHROUGH_ON_FEATURE,
 ] as const;
 
 /** Engine binary name (systemd-owned; CeraUI never spawns it — ADR-0005). */

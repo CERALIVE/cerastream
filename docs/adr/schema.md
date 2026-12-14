@@ -317,12 +317,16 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 `7013/234`, 59.94 → `60000/1001`).
 
 The additive (0.5.0) `video_passthrough` selects the same-codec passthrough policy
-(Todo 16): `"auto"` (default) uses passthrough ONLY when adaptive bonded bitrate is
-inactive (a fixed-bitrate session) and every eligibility gate holds — with adaptive
-bitrate active it resolves to a same-codec transcode (codec-matched capture still
-applies); `"force"` uses passthrough whenever eligible and FAILS TYPED
-(`cerastream.params.invalid`, naming the reason) otherwise, never a silent
-transcode; `"off"` always transcodes. Passthrough eligibility additionally requires
+(Todo 16). Since 0.32.0 only `"on"` (feature `video-passthrough-on`) passes the
+camera's own stream through: the operator turned it on knowing the camera sets the
+bitrate. It does so ONLY when adaptive bonded bitrate is inactive (a fixed-bitrate
+session) and every eligibility gate holds; otherwise it transcodes and
+`route_reason` names why. `"auto"` (default), `"force"` and `"off"` always
+transcode, and `"off"` skips the gates. No value fails a Start. CeraUI up to
+2026.11.7 sends `"auto"` on every Start and a saved `"force"` as it is, and no
+engine before 0.32.0 ever passed either through (an absent overlay read as on, so
+`"auto"` transcoded and `"force"` refused every Start), so their 0.32.0 meaning
+matches every released engine and needs no protocol major. Passthrough eligibility additionally requires
 a compressed UVC capture, no overlay (`start` has no overlay field, so only an
 engine-internal request counts), requested caps ⊆ device caps, and a MEASURED,
 fail-closed keyframe-cadence preflight (≤2 s GOP). A passthrough graph muxes the
@@ -333,7 +337,11 @@ reports `active_encode.passthrough = true` with `active_encode.resolution` and
 `framerate` set to the mode the preflight read from the capture's caps: the
 camera's own when `start` carries no size. Absent ⇒ `"auto"`; a legacy engine that
 predates the feature ignores the field, so CeraUI sends it only when
-`get-capabilities.features` lists `"video-passthrough"`.
+`get-capabilities.features` lists `"video-passthrough"`, and sends `"on"` only when
+it lists `"video-passthrough-on"`. A camera that does not confirm its close within
+250 ms after the preflight transcodes (`camera-close-slow`) once the close lands,
+waiting up to 4 s more and never past the build budget; one still open after
+that fails the Start, since nothing can open it.
 
 The additive (0.6.0) `audio.mode` discriminator selects how the program's audio
 track is sourced, replacing the old "guess from `device`" inference so a
@@ -2082,7 +2090,7 @@ RK3588. It does not change the offered codec list or rewrite saved settings.
 `status.active_encode.route_reason?: string` records why the session chose its
 route: `passthrough`, `passthrough-off`, `adaptive-active`, `gop-too-long`,
 `gop-unknown`, `not-compressed`, `cross-codec`, `overlay-enabled`, `caps-change`,
-`composition`, or `passthrough-suspended`. Ordinary transcode reuses the existing
+`composition`, `passthrough-suspended`, or (0.32.0) `camera-close-slow`. Ordinary transcode reuses the existing
 passthrough decision's reason; composition and the suspended passthrough transcode
 session have their own tokens. Network codec announcements preserve the reason; a retired or failed build
 announces nothing.
@@ -2262,7 +2270,8 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 | `0.28.0` (unreleased) | Scoped ordinary Stop pending error and optional terminal `status.stop_settlement` receipt. |
 | `0.29.0` (unreleased) | Optional process identity in `hello`. |
 | `0.30.0` (bindings `2026.12.1`) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. `change-receipt`: a `change-config` `receipt` kept under its exact key, read by `get-change-receipt` and retired by `ack-change-receipt`. |
-| `0.31.0` (bindings `2026.12.2`, unreleased) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
+| `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
+| `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

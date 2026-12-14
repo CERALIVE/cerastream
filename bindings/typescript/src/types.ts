@@ -53,11 +53,11 @@ export type PreviewEncodeFallback = z.infer<typeof previewEncodeFallbackSchema>;
 export const videoCodecSchema = z.enum(['h264', 'h265', 'av1']);
 export type VideoCodec = z.infer<typeof videoCodecSchema>;
 
-// Same-codec passthrough policy (0.5.0, additive). Absent ⇒ "auto". "auto" =
-// passthrough only when adaptive bitrate is inactive and eligibility holds;
-// "force" = passthrough whenever eligible (typed start failure otherwise);
-// "off" = always transcode. See schema.md and the engine's layer-C matrix.
-export const videoPassthroughSchema = z.enum(['auto', 'force', 'off']);
+// Same-codec passthrough policy (0.5.0; "on" 0.32.0, feature
+// `video-passthrough-on`). Absent ⇒ "auto". Only "on" can pass through: when
+// adaptive bitrate is inactive and eligibility holds, else it transcodes and says
+// why. "auto", "force" and "off" always transcode. See schema.md.
+export const videoPassthroughSchema = z.enum(['auto', 'force', 'off', 'on']);
 export type VideoPassthrough = z.infer<typeof videoPassthroughSchema>;
 
 /** Composition presets and free geometry, gated by engine capability. */
@@ -247,7 +247,7 @@ export const cerastreamConfigSchema = z.object({
 	resolution: z.string().optional(), // additive (0.4.0): "WxH" pixel form (never a UI token)
 	framerate: z.number().optional(), // additive (0.4.0): fps as a number, e.g. 29.97
 	audio: audioConfigSchema.optional(), // additive (0.4.0): audio device/codec/signed delay
-	video_passthrough: videoPassthroughSchema.optional(), // additive (0.5.0): auto|force|off; absent ⇒ auto
+	video_passthrough: videoPassthroughSchema.optional(), // additive (0.5.0; on 0.32.0): only on passes through; absent ⇒ auto
 	input_mode: captureDeviceKindSchema.optional(), // additive (0.11.0): which MODE family of the selected device to capture in, naming a list-devices modes[].pipeline_kind. Absent ⇒ the engine's precedence pick (h265 → h264 → mjpeg → raw). The ONLY way to reach the non-precedence family of a dual-format camera; a family the device does not expose is a typed cerastream.params.invalid, never a silent fallback
 	composition: compositionConfigSchema.optional(),
 	failover_rate_policy: failoverRatePolicyInputSchema.optional(),

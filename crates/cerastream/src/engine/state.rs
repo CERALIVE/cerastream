@@ -24,8 +24,8 @@ impl SessionMode {
 }
 
 /// A static (pre-probe) passthrough ineligibility reason. Each maps to a
-/// machine-stable token the `force` typed start failure names, and the `auto` path
-/// logs before resolving to transcode.
+/// machine-stable token the `on` path reports as its route reason before it
+/// resolves to transcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassthroughIneligible {
     /// The source is not a compressed UVC capture (raw / MJPEG / network / test).
@@ -37,10 +37,6 @@ pub(crate) enum PassthroughIneligible {
     OverlayEnabled,
     /// A forced scale/rate change (requested caps ⊄ the device's advertised caps).
     CapsChange,
-    /// The MEASURED keyframe cadence exceeds 2 s (`gop-too-long`).
-    GopTooLong,
-    /// The GOP preflight could not be run/observed (`gop-unknown`).
-    GopUnknown,
 }
 
 impl PassthroughIneligible {
@@ -51,8 +47,6 @@ impl PassthroughIneligible {
             PassthroughIneligible::CrossCodec => "cross-codec",
             PassthroughIneligible::OverlayEnabled => "overlay-enabled",
             PassthroughIneligible::CapsChange => "caps-change",
-            PassthroughIneligible::GopTooLong => "gop-too-long",
-            PassthroughIneligible::GopUnknown => "gop-unknown",
         }
     }
 }
@@ -71,13 +65,15 @@ pub(crate) enum GopProbe {
     Ineligible { duration_ms: u64 },
     /// Could not observe a cadence (build/timeout/error) — `gop-unknown`, fail-closed.
     Unknown { duration_ms: u64 },
+    /// The camera confirmed its close only after `RELEASE_WAIT` — `camera-close-slow`:
+    /// it re-encodes, as a Start did before the probe existed.
+    ReleaseLate { duration_ms: u64 },
 }
 
 /// The resolved passthrough decision (layer C). Either build a passthrough graph
 /// for the compressed capture `kind`, or build today's transcode graph — carrying
 /// the GOP-probe telemetry (`active_encode.gop_probe_outcome` / `gop_probe_ms`) and
-/// a human `log_reason` the engine prints. A `force`-ineligible case is NOT here —
-/// it is an `Err(PassthroughIneligible)` from [`decide_passthrough`].
+/// the `log_reason` the engine prints and reports as `route_reason`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PassthroughDecision {
     Passthrough {
@@ -97,57 +93,49 @@ pub(crate) enum PassthroughDecision {
 /// gates) and a `probe` closure (run only when a probe could change the outcome), so
 /// the whole matrix is unit-testable without hardware.
 ///
-/// - `off` ⇒ transcode, probe NOT run.
-/// - `auto`: static-ineligible ⇒ transcode (logged); adaptive active ⇒ transcode
-///   (probe NOT run); else probe — eligible ⇒ passthrough, ineligible/unknown ⇒
-///   transcode (logged with the GOP outcome).
-/// - `force`: static-ineligible ⇒ `Err(reason)` (typed start failure); else probe —
-///   eligible ⇒ passthrough, ineligible ⇒ `Err(GopTooLong)`, unknown ⇒
-///   `Err(GopUnknown)`. `force` NEVER silently transcodes.
+/// - `off` ⇒ transcode, probe NOT run (`passthrough-off`).
+/// - every other mode: static-ineligible ⇒ transcode (logged); adaptive active ⇒
+///   transcode (probe NOT run). Then `auto` and `force` transcode without a probe
+///   (`passthrough-off`): released CeraUI sends `auto` on every Start and a saved
+///   `force` as it is, so neither may stream the camera's own bitrate. Only `on`
+///   probes — eligible ⇒ passthrough, anything else ⇒ transcode (logged with the
+///   GOP outcome). No mode refuses a Start.
 pub(crate) fn decide_passthrough(
     mode: VideoPassthrough,
     adaptive_active: bool,
     static_result: Result<InputKind, PassthroughIneligible>,
     probe: impl FnOnce() -> GopProbe,
-) -> Result<PassthroughDecision, PassthroughIneligible> {
+) -> PassthroughDecision {
     let transcode = |outcome: &'static str, ms: Option<u64>, why: &'static str| {
-        Ok(PassthroughDecision::Transcode {
+        PassthroughDecision::Transcode {
             gop_probe_outcome: outcome,
             gop_probe_ms: ms,
             log_reason: why,
-        })
-    };
-    match mode {
-        VideoPassthrough::Off => transcode("skipped", None, "passthrough-off"),
-        VideoPassthrough::Auto => match static_result {
-            Err(reason) => transcode("skipped", None, reason.reason()),
-            Ok(_) if adaptive_active => transcode("skipped", None, "adaptive-active"),
-            Ok(kind) => match probe() {
-                GopProbe::Eligible { duration_ms, mode } => Ok(PassthroughDecision::Passthrough {
-                    kind,
-                    gop_probe_ms: duration_ms,
-                    mode,
-                }),
-                GopProbe::Ineligible { duration_ms } => {
-                    transcode("ineligible", Some(duration_ms), "gop-too-long")
-                }
-                GopProbe::Unknown { duration_ms } => {
-                    transcode("unknown", Some(duration_ms), "gop-unknown")
-                }
-            },
-        },
-        VideoPassthrough::Force => {
-            let kind = static_result?;
-            match probe() {
-                GopProbe::Eligible { duration_ms, mode } => Ok(PassthroughDecision::Passthrough {
-                    kind,
-                    gop_probe_ms: duration_ms,
-                    mode,
-                }),
-                GopProbe::Ineligible { .. } => Err(PassthroughIneligible::GopTooLong),
-                GopProbe::Unknown { .. } => Err(PassthroughIneligible::GopUnknown),
-            }
         }
+    };
+    if mode == VideoPassthrough::Off {
+        return transcode("skipped", None, "passthrough-off");
+    }
+    match static_result {
+        Err(reason) => transcode("skipped", None, reason.reason()),
+        Ok(_) if adaptive_active => transcode("skipped", None, "adaptive-active"),
+        Ok(_) if mode != VideoPassthrough::On => transcode("skipped", None, "passthrough-off"),
+        Ok(kind) => match probe() {
+            GopProbe::Eligible { duration_ms, mode } => PassthroughDecision::Passthrough {
+                kind,
+                gop_probe_ms: duration_ms,
+                mode,
+            },
+            GopProbe::Ineligible { duration_ms } => {
+                transcode("ineligible", Some(duration_ms), "gop-too-long")
+            }
+            GopProbe::Unknown { duration_ms } => {
+                transcode("unknown", Some(duration_ms), "gop-unknown")
+            }
+            GopProbe::ReleaseLate { duration_ms } => {
+                transcode("unknown", Some(duration_ms), "camera-close-slow")
+            }
+        },
     }
 }
 

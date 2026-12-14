@@ -176,26 +176,28 @@ fn a_returned_stable_source_resumes_passthrough() {
 
 #[test]
 fn a_resume_that_fails_passthrough_eligibility_three_times_stays_suspended() {
-    // The same decision the production builder consumes: auto can answer Transcode
-    // even when start succeeds; force returns its existing typed GOP refusal.
+    // The same decision the production builder consumes: `on` answers Transcode
+    // for a camera that cannot pass through, even when start succeeds; no mode
+    // refuses.
     let kind = uvc_kind();
     assert!(matches!(
-        decide_passthrough(VideoPassthrough::Auto, false, Ok(kind.clone()), || {
+        decide_passthrough(VideoPassthrough::On, false, Ok(kind.clone()), || {
             GopProbe::Unknown { duration_ms: 4000 }
         }),
-        Ok(PassthroughDecision::Transcode {
+        PassthroughDecision::Transcode {
             log_reason: "gop-unknown",
             ..
-        })
+        }
     ));
-    assert_eq!(
-        decide_passthrough(VideoPassthrough::Force, false, Ok(kind), || {
+    assert!(matches!(
+        decide_passthrough(VideoPassthrough::On, false, Ok(kind), || {
             GopProbe::Ineligible { duration_ms: 4000 }
-        })
-        .expect_err("GOP refused")
-        .reason(),
-        "gop-too-long"
-    );
+        }),
+        PassthroughDecision::Transcode {
+            log_reason: "gop-too-long",
+            ..
+        }
+    ));
     let engine = engine_with(suspended(None), VideoPassthrough::Auto);
     let bus = EventBus::new();
     let mut rx = bus.subscribe();

@@ -1,7 +1,7 @@
 //! Guarded capture transitions that can outlive their bounded caller.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ pub(in crate::engine) struct CaptureRelease {
     jobs: Mutex<usize>,
     jobs_changed: Condvar,
     cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+    #[cfg(test)]
+    settling: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 pub(in crate::engine) struct CaptureJob(Arc<CaptureRelease>);
@@ -65,19 +67,48 @@ struct Pending {
 
 #[derive(Debug)]
 struct NativeWorker {
-    done: Arc<OnceLock<()>>,
+    done: Arc<Exited>,
     join: JoinHandle<()>,
+}
+
+/// Set once when a native worker's run ends, however it ends.
+#[derive(Debug, Default)]
+struct Exited {
+    set: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Exited {
+    fn set(&self) {
+        *self.set.lock() = true;
+        self.changed.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.set.lock()
+    }
+
+    fn wait(&self) {
+        let mut set = self.set.lock();
+        self.changed.wait_while(&mut set, |set| !*set);
+    }
+
+    fn wait_until(&self, until: Instant) -> bool {
+        let mut set = self.set.lock();
+        self.changed.wait_while_until(&mut set, |set| !*set, until);
+        *set
+    }
 }
 
 impl NativeWorker {
     fn spawn(run: impl FnOnce() + Send + 'static) -> Self {
-        struct Notify(Arc<OnceLock<()>>);
+        struct Notify(Arc<Exited>);
         impl Drop for Notify {
             fn drop(&mut self) {
-                self.0.get_or_init(|| ());
+                self.0.set();
             }
         }
-        let done = Arc::new(OnceLock::new());
+        let done = Arc::new(Exited::default());
         let notify = Notify(Arc::clone(&done));
         let join = std::thread::spawn(move || {
             let _notify = notify;
@@ -444,6 +475,31 @@ impl CaptureRelease {
         })
     }
 
+    /// Wait until `until` at most for the closes this owner still runs, then
+    /// whether a camera may be opened again.
+    pub(in crate::engine) fn settle(&self, until: Instant) -> bool {
+        #[cfg(test)]
+        {
+            let settling = self.settling.lock().take();
+            if let Some(settling) = settling {
+                let _ = settling.send(());
+            }
+        }
+        let running: Vec<Arc<Exited>> = self
+            .pending
+            .lock()
+            .iter()
+            .filter_map(|job| job.worker.as_ref().map(|worker| Arc::clone(&worker.done)))
+            .collect();
+        running.iter().all(|done| done.wait_until(until)) && self.can_open()
+    }
+
+    /// Test seam: signalled when [`Self::settle`] starts waiting.
+    #[cfg(test)]
+    pub(in crate::engine) fn on_settle(&self, settling: mpsc::Sender<()>) {
+        *self.settling.lock() = Some(settling);
+    }
+
     pub(in crate::engine) fn can_open(&self) -> bool {
         let mut jobs = self.pending.lock();
         if jobs.iter().any(|job| {
@@ -488,7 +544,7 @@ impl CaptureRelease {
             let idle = job
                 .worker
                 .as_ref()
-                .is_none_or(|worker| worker.done.get().is_some());
+                .is_none_or(|worker| worker.done.is_set());
             match &job.element {
                 Some(element) if idle && !at_null(element) => {
                     stuck.push((element.clone(), job.worker.take()));

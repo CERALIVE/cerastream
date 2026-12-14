@@ -286,7 +286,7 @@ fn a_filled_default_never_closes_the_passthrough_gate() {
     let mut params = start("libuvch264");
     params.input_id = Some(uvc.id);
     params.codec = Some(WireVideoCodec::H264);
-    params.video_passthrough = Some(VideoPassthrough::Auto);
+    params.video_passthrough = Some(VideoPassthrough::On);
     params.bitrate.balancer = BalancerAlgorithm::Adaptive;
     let mut resolved =
         resolve_session_encode(HardwareKind::Rk3588, &params).expect("start resolves");
@@ -294,7 +294,7 @@ fn a_filled_default_never_closes_the_passthrough_gate() {
     assert_eq!(
         engine
             .resolve_passthrough_decision(&params, &resolved)
-            .expect("auto never refuses"),
+            .expect("on never refuses"),
         PassthroughDecision::Transcode {
             gop_probe_outcome: "skipped",
             gop_probe_ms: None,

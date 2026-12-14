@@ -344,11 +344,6 @@ impl Engine {
             params.composition.as_ref(),
             |_| gate.admit(&self.inner.lock()),
         )? {
-            if params.video_passthrough == Some(VideoPassthrough::Force) {
-                return Err(EngineError::ParamsInvalid(
-                    "video_passthrough=force cannot be combined with composition".to_string(),
-                ));
-            }
             preflight_encoder()?;
             resolved.safety.admit()?;
             return self.build_transcode_session(
@@ -414,8 +409,8 @@ impl Engine {
 
     /// Resolve whether this `start` builds a passthrough or transcode session (layer
     /// C). Resolves the active capture device + codec-matched kind, applies the
-    /// static gates, then the mode × adaptive × GOP-probe matrix. A `force`
-    /// ineligibility is surfaced as a typed `params.invalid` naming the reason.
+    /// static gates, then the mode × adaptive × GOP-probe matrix. An error is the
+    /// camera itself being unavailable, never an ineligibility.
     pub(super) fn resolve_passthrough_decision(
         &self,
         params: &StartParams,
@@ -469,15 +464,7 @@ impl Engine {
             }
             GopProbe::Unknown { duration_ms: 0 }
         });
-        if let Some(error) = probe_failure {
-            return Err(error);
-        }
-        decision.map_err(|reason| {
-            EngineError::ParamsInvalid(format!(
-                "video_passthrough=force is not eligible: {}",
-                reason.reason()
-            ))
-        })
+        probe_failure.map_or(Ok(decision), Err)
     }
 
     /// Resolve the active capture device and its codec-matched [`InputKind`] (layer

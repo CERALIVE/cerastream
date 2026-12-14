@@ -1268,7 +1268,7 @@ async fn the_gop_probe_never_opens_a_held_camera() {
     params.pipeline = "libuvch264".into();
     params.input_id = Some(camera.id.clone());
     params.bitrate.balancer = BalancerAlgorithm::Fixed;
-    params.video_passthrough = Some(VideoPassthrough::Force);
+    params.video_passthrough = Some(VideoPassthrough::On);
     let mut value = serde_json::to_value(&params).unwrap();
     value["codec"] = json!("h264");
     let params: StartParams = serde_json::from_value(value).unwrap();
