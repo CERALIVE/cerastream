@@ -128,18 +128,24 @@ pub fn find_by_identity<'a>(
 /// Wait, bounded, for the released device to re-publish a v4l2 node, and report
 /// the fresh path.
 ///
+/// `port` is the `physical_group_id` it was released on, when it is known. Vendors
+/// ship one serial on every unit of a model, so the identity alone can also name
+/// another camera, whose node never left.
+///
 /// The caller MUST have released the libuvc hold before calling this; the barrier
 /// only observes, it never releases anything itself.
 pub fn await_v4l2_node<C: Clock>(
     root: &Path,
     identity: &UsbIdentity,
+    port: Option<&str>,
     bound: Duration,
     clock: &C,
 ) -> BarrierOutcome {
     let deadline = Instant::now() + bound;
     let mut last = BarrierOutcome::Timeout;
     loop {
-        let scanned = scan_usb_video(root);
+        let mut scanned = scan_usb_video(root);
+        scanned.retain(|device| port.is_none_or(|port| device.physical_group_id() == port));
         if let Some(outcome) = classify_barrier(identity, find_by_identity(&scanned, identity)) {
             if matches!(outcome, BarrierOutcome::Resolved { .. }) {
                 return outcome;
@@ -238,7 +244,13 @@ mod tests {
         sysfs.add_device("9-1", "2ca3", "0023", "123456789ABCDEF");
         sysfs.add_interface("9-1", "1.0", &["video7"]);
 
-        let outcome = await_v4l2_node(&sysfs.root, &osmo(), DEFAULT_MODE_BARRIER_BOUND, &NoSleep);
+        let outcome = await_v4l2_node(
+            &sysfs.root,
+            &osmo(),
+            None,
+            DEFAULT_MODE_BARRIER_BOUND,
+            &NoSleep,
+        );
         assert_eq!(
             outcome,
             BarrierOutcome::Resolved {
@@ -258,7 +270,13 @@ mod tests {
         sysfs.add_device("9-1", "2ca3", "0023", "123456789ABCDEF");
         sysfs.add_interface("9-1", "1.0", &[]);
 
-        let outcome = await_v4l2_node(&sysfs.root, &osmo(), Duration::from_millis(1), &NoSleep);
+        let outcome = await_v4l2_node(
+            &sysfs.root,
+            &osmo(),
+            None,
+            Duration::from_millis(1),
+            &NoSleep,
+        );
         assert_eq!(outcome, BarrierOutcome::Timeout);
         assert_eq!(outcome.node(), None, "a timeout authorizes no open");
         assert_eq!(outcome.reason(), Some(REASON_MODE_BARRIER_TIMEOUT));
@@ -267,8 +285,34 @@ mod tests {
     #[test]
     fn an_empty_bus_times_out_rather_than_resolving() {
         let sysfs = FakeSysfs::new("empty");
-        let outcome = await_v4l2_node(&sysfs.root, &osmo(), Duration::from_millis(1), &NoSleep);
+        let outcome = await_v4l2_node(
+            &sysfs.root,
+            &osmo(),
+            None,
+            Duration::from_millis(1),
+            &NoSleep,
+        );
         assert_eq!(outcome, BarrierOutcome::Timeout);
+    }
+
+    /// Both units report the model's placeholder serial. The other one never left,
+    /// so its node is there first and must not stand in for the released one.
+    #[test]
+    fn another_unit_of_the_model_never_satisfies_the_barrier() {
+        let sysfs = FakeSysfs::new("twins");
+        for (port, nodes) in [("9-1", &["video1"][..]), ("9-2", &[][..])] {
+            sysfs.add_device(port, "2ca3", "0023", "123456789ABCDEF");
+            sysfs.add_interface(port, "1.0", nodes);
+        }
+        let released =
+            |bound| await_v4l2_node(&sysfs.root, &osmo(), Some("usb:9-2"), bound, &NoSleep);
+        assert_eq!(released(Duration::ZERO), BarrierOutcome::Timeout);
+
+        sysfs.add_interface("9-2", "1.0", &["video3"]);
+        assert_eq!(
+            released(DEFAULT_MODE_BARRIER_BOUND).node(),
+            Some("/dev/video3")
+        );
     }
 
     /// The identity guard: the operator swapped cameras during the switch. Matching

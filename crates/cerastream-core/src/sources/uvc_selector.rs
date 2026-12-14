@@ -129,6 +129,11 @@ pub(super) fn resolve_under_root(root: &Path, device: &DiscoveredDevice) -> Opti
 /// The device's USB directory, but ONLY when the hardware standing there is the
 /// hardware the record describes.
 ///
+/// The port discovery recorded comes first. It stays while the camera is plugged
+/// in, but every open through libuvc takes the node away, and the close gives the
+/// camera the lowest free number back. The node this record names is then gone, or
+/// is now that of another camera of the same model.
+///
 /// A `/dev/videoN` index is reorder-fragile: between the enumeration that
 /// produced this record and this open, the node can have been renumbered onto
 /// DIFFERENT hardware. The walk would then land on the wrong unit and every
@@ -142,10 +147,16 @@ fn verified_usb_dir(
     vendor_product: Option<&str>,
 ) -> Option<PathBuf> {
     let expected = vendor_product?;
-    let usb_dir = usb_device_dir_under_root(root, device)?;
-    let vid = normalize_hex_id(read_attr(&usb_dir, "idVendor").as_deref())?;
-    let pid = normalize_hex_id(read_attr(&usb_dir, "idProduct").as_deref())?;
-    (format!("{vid}:{pid}") == expected).then_some(usb_dir)
+    let described = |usb_dir: &PathBuf| {
+        let id = |attr| normalize_hex_id(read_attr(usb_dir, attr).as_deref());
+        matches!((id("idVendor"), id("idProduct")), (Some(vid), Some(pid)) if format!("{vid}:{pid}") == expected)
+    };
+    device
+        .physical_group_id
+        .as_deref()
+        .and_then(|port| usb_port_dir(root, port))
+        .filter(described)
+        .or_else(|| usb_device_dir_under_root(root, device).filter(described))
 }
 
 /// The USB `serial` of `usb_dir`, but only when it is plausible AND no other
@@ -386,6 +397,38 @@ mod tests {
         assert_eq!(a.as_deref(), Some("bus:9:4"));
         assert_eq!(b.as_deref(), Some("bus:9:7"));
         assert_ne!(a, b, "an ambiguous selector opens the wrong camera");
+    }
+
+    /// Every open of a Start names the picked one of two identical cameras. Its first
+    /// open takes the camera's node away, and the close gives it the lowest free number
+    /// back, so a record made before that open can name no node, or the other camera's.
+    #[test]
+    fn an_identical_camera_keeps_its_unit_when_its_node_is_renumbered() {
+        // The nodes after the first open and close, as [first camera, second camera].
+        for (case, after) in [
+            ("same numbers", ["video2", "video3"]),
+            ("the first took a lower free number", ["video1", "video3"]),
+            ("the second took a lower free number", ["video2", "video1"]),
+            ("both closed and swapped numbers", ["video3", "video2"]),
+        ] {
+            let tree = SysfsTree::new("renumbered");
+            let units = [("9-1", "4"), ("9-2", "7")].map(|(port, devnum)| {
+                tree.usb_device(&osmo(port, Some(PLACEHOLDER_SERIAL), "9", devnum))
+            });
+            let records = [("/dev/video2", "usb:9-1"), ("/dev/video3", "usb:9-2")]
+                .map(|(node, port)| camera(node, "2ca3", "0023").with_physical_group_id(port));
+            let expected = [Some("bus:9:4".to_string()), Some("bus:9:7".to_string())];
+            let resolve = || [&records[0], &records[1]].map(|record| tree.selector_for(record));
+
+            tree.video_node("video2", &units[0]);
+            tree.video_node("video3", &units[1]);
+            assert_eq!(resolve(), expected, "{case}, first open");
+            fs::remove_dir_all(tree.root.join("sys/class/video4linux")).expect("both open");
+            assert_eq!(resolve(), expected, "{case}, no node listed yet");
+            tree.video_node(after[0], &units[0]);
+            tree.video_node(after[1], &units[1]);
+            assert_eq!(resolve(), expected, "{case}, next open");
+        }
     }
 
     /// The measured DJI placeholder is rejected as a serial, so the resolver

@@ -421,6 +421,56 @@ fn change_config_layout_path_keeps_the_live_pipeline_instance() {
     );
 }
 
+/// A layout edit checks its cameras against discovery, which lists none that the
+/// stream itself drives through libuvc.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layout_edit_finds_the_camera_its_own_stream_holds_open() {
+    use cerastream_ipc::engine::EngineControl;
+
+    gstreamer::init().expect("GStreamer initializes");
+    let current = composition("/dev/video1", CompositionLayout::PipTopRight);
+    let next = CompositionConfig {
+        layout: CompositionLayout::PbpTopBottom,
+        ..current.clone()
+    };
+    let camera = video("/dev/video1", "video/x-h264");
+    let mut session = super::Session::fake(Arc::new(StubTransport));
+    session.mode = super::SessionMode::Composition;
+    session.switch = None;
+    session.composition = Some(super::composition::CompositionSession::fake(
+        gstreamer::ElementFactory::make("identity")
+            .build()
+            .expect("identity element"),
+        "/dev/video0".to_string(),
+        current.clone(),
+        Arc::default(),
+    ));
+    session.legs.push(super::Leg {
+        id: camera.id.clone(),
+        sink_pad: gstreamer::Pad::builder(gstreamer::PadDirection::Sink).build(),
+        elements: vec![],
+        is_capture: true,
+        held_device: Some(Box::new(camera)),
+        source_mode: None,
+    });
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    seed_inventory(&engine, vec![video("/dev/video0", "video/x-raw")]);
+    {
+        let mut inner = engine.inner.lock();
+        inner.state = StreamState::Streaming;
+        inner.current_params = Some(start_params(current));
+        inner.session = Some(session);
+    }
+
+    let edit = cerastream_ipc::messages::ChangeConfigParams {
+        composition: Some(Some(next)),
+        ..Default::default()
+    };
+    let result = engine.change_config(edit).await.expect("the edit runs");
+
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+}
+
 #[test]
 fn secondary_change_routes_through_the_capture_rebind_seam() {
     // Given a composition delta selecting a different secondary device,

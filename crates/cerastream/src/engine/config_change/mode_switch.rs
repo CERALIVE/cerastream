@@ -124,10 +124,11 @@ fn normalize_usb_id(raw: &str) -> String {
 ///
 /// The caller MUST have completed the teardown that releases the libuvc hold — the
 /// barrier only observes.
-pub(crate) fn await_mode_switch_node(identity: &UsbIdentity) -> BarrierOutcome {
+pub(crate) fn await_mode_switch_node(identity: &UsbIdentity, port: Option<&str>) -> BarrierOutcome {
     await_mode_switch_node_with(
         std::path::Path::new(cerastream_core::sources::node_loss::SYSFS_ROOT),
         identity,
+        port,
         DEFAULT_MODE_BARRIER_BOUND,
         &RealClock,
     )
@@ -138,10 +139,11 @@ pub(crate) fn await_mode_switch_node(identity: &UsbIdentity) -> BarrierOutcome {
 pub(crate) fn await_mode_switch_node_with<C: Clock>(
     root: &std::path::Path,
     identity: &UsbIdentity,
+    port: Option<&str>,
     bound: std::time::Duration,
     clock: &C,
 ) -> BarrierOutcome {
-    await_v4l2_node(root, identity, bound, clock)
+    await_v4l2_node(root, identity, port, bound, clock)
 }
 
 #[cfg(test)]

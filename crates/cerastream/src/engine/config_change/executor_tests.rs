@@ -346,3 +346,103 @@ async fn failed_candidate_rolls_back_the_confirmed_physical_camera_at_its_fresh_
 async fn unrelated_confirmed_camera_with_the_same_old_path_is_not_relocated() {
     assert_confirmed_rollback("camera-B", "/dev/video1").await;
 }
+
+/// Which graph opened which node, looking cameras up as a real build does. Discovery
+/// lists none of them, and the graph of `refused` fails its outcome gate.
+fn rebuilds(
+    engine: &Engine,
+    cameras: Vec<DiscoveredDevice>,
+    refused: &'static str,
+) -> Arc<Mutex<Vec<(String, String)>>> {
+    *engine.device_registry_guard() =
+        DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    engine.inner.lock().rebuild_cameras = cameras;
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let original = engine.test_change_io.lock().clone().unwrap();
+    let recorded = Arc::clone(&opened);
+    *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo {
+        retire: false,
+        barrier: original.barrier.clone(),
+        outcome: original.outcome.clone(),
+        start: Box::new(move |engine, params| {
+            let cameras = engine.build_cameras();
+            let camera = cameras
+                .iter()
+                .find(|camera| Some(&camera.id) == params.input_id.as_ref())
+                .ok_or_else(|| "the camera is not here".to_string())?;
+            let node = camera.path.clone().unwrap();
+            recorded.lock().push((params.pipeline.clone(), node));
+            if params.pipeline == refused {
+                return Err("injected candidate outcome-gate failure".into());
+            }
+            let mut inner = engine.inner.lock();
+            inner.current_params = Some(params.clone());
+            inner.state = StreamState::Streaming;
+            Ok(())
+        }),
+    }));
+    opened
+}
+
+async fn apply(engine: &Engine, params: StartParams) -> ConfigChangePhase {
+    let change = PreparedChange {
+        intended: params.clone(),
+        projection: params,
+        claimed: None,
+    };
+    engine
+        .run_change("rebuild", change, ChangeDeadlines::PRODUCTION)
+        .await
+        .phase
+}
+
+/// The refused H.264 graph held the camera through libuvc, so the MJPEG graph before
+/// it opens the node only once it is back, where it is back, and does not wait for
+/// discovery to list it there.
+#[tokio::test]
+async fn a_refused_libuvc_mode_rolls_back_to_the_v4l2_one_at_the_returned_node() {
+    let node = "/dev/video7".to_string();
+    let (engine, _) = fixture("/dev/video1", BarrierOutcome::Resolved { node });
+    engine.force_known_good(request());
+    let here = vec![camera("camera-A", "/dev/video1")];
+    let opened = rebuilds(&engine, here, "libuvch264");
+
+    let phase = apply(&engine, current_params()).await;
+
+    assert_eq!(phase, ConfigChangePhase::Reverted);
+    assert_eq!(
+        *opened.lock(),
+        [
+            ("libuvch264".to_string(), "/dev/video1".to_string()),
+            ("usb_mjpeg".to_string(), "/dev/video7".to_string()),
+        ]
+    );
+    let mut restored = request();
+    restored.input_id = Some("/dev/video7".into());
+    assert_eq!(engine.known_good.lock().confirmed(), Some(restored));
+}
+
+/// Two units of one model report one identity. The one the Apply moved to came back
+/// under a new number; the proven one it left did not.
+#[tokio::test]
+async fn a_refused_switch_to_an_identical_camera_rolls_back_to_the_first_one() {
+    let node = "/dev/video7".to_string();
+    let (engine, _) = fixture("/dev/video1", BarrierOutcome::Resolved { node });
+    engine.force_known_good(current_params());
+    let here = ["/dev/video1", "/dev/video2"].map(|node| camera("camera-A", node));
+    let opened = rebuilds(&engine, here.to_vec(), "usb_mjpeg");
+    let mut other = request();
+    other.input_id = Some("/dev/video2".into());
+
+    let phase = apply(&engine, other).await;
+
+    assert_eq!(phase, ConfigChangePhase::Reverted);
+    assert_eq!(
+        *opened.lock(),
+        [
+            ("usb_mjpeg".to_string(), "/dev/video7".to_string()),
+            ("libuvch264".to_string(), "/dev/video1".to_string()),
+        ]
+    );
+    assert_eq!(engine.known_good.lock().confirmed(), Some(current_params()));
+}

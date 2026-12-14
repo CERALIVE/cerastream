@@ -74,6 +74,13 @@ node since discovery. `idVendor`/`idProduct` are re-read off the directory the
 walk reached and must match the record; a mismatch degrades to tier 3 rather than
 emitting a precise selector for the wrong camera.
 
+**The walk starts from the recorded USB port, then from the node.** Opening a
+camera through libuvc takes its node away, and closing it gives the camera the
+LOWEST free `videoN` back. A second open can therefore find no node under the
+recorded name, or, after two cameras of one model closed in the other order, the
+other camera's. `DiscoveredDevice::physical_group_id` (`usb:5-1`) names the port
+and outlasts both, and the same `idVendor`/`idProduct` check applies to it.
+
 **Nothing is cached, and that is the point.** `devnum` is re-assigned on every
 enumeration, so a cached address names a DIFFERENT unit after a replug.
 Resolution runs at open time, off the live `/sys`, and is never written back to

@@ -36,7 +36,6 @@ use super::capture::{
     CaptureIntent,
 };
 use super::capture_resilience::StartOrigin;
-use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
 use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
@@ -495,7 +494,7 @@ impl Engine {
     /// The capture device a Start selects: its `input_id`, else the first
     /// discovered one.
     fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
-        let devices = capture_video_devices(&self.device_registry_guard());
+        let devices = self.build_cameras();
         params
             .input_id
             .as_deref()
