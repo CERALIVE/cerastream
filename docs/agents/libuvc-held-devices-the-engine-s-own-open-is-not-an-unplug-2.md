@@ -45,6 +45,11 @@ of "is this device present" union that set over the registry snapshot.
 - **Nothing is held while idle.** No live leg ⇒ empty set ⇒ a real unplug between
   sessions reports lost exactly as before.
 
+A passthrough session has no leg, so it records its camera itself
+(`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
+holds nothing once it closes, but its row is still missing then:
+`Engine::start_cameras` adds that one camera back for the rest of that Start only.
+
 `held_for` is best-effort on purpose: a device whose `InputKind` cannot be
 resolved holds nothing, because claiming to hold a device whose leg then fails to
 build would keep a genuinely absent device listed for the whole session — the

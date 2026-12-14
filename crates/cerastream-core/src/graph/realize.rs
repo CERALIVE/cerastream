@@ -150,7 +150,11 @@ impl RealizedGraph {
             .elements
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| infer_role(&e.factory, e.name.as_deref()).map(|r| (r, i)))
+            .filter_map(|(i, e)| {
+                e.role
+                    .or_else(|| infer_role(&e.factory, e.name.as_deref()))
+                    .map(|r| (r, i))
+            })
             .collect();
 
         Ok(Self {
@@ -517,6 +521,21 @@ mod tests {
             }
             Err(other) => panic!("expected InvalidLinkIndex, got {other:?}"),
         }
+    }
+
+    /// A declared role finds its element whatever that element is called: a name
+    /// nobody recognized once hid the GOP probe's own sink from it.
+    #[test]
+    fn realize_finds_an_element_by_the_role_it_declares() {
+        gstreamer::init().expect("gst init");
+
+        let mut spec = GraphSpec::new();
+        spec.push(ElementSpec::new("identity").named("not_the_sink", Role::Encoder));
+        spec.push(ElementSpec::new("identity").named("any_name", Role::ProgramSink));
+
+        let realized = RealizedGraph::realize(&spec).expect("the graph realizes");
+        let sink = realized.program_sink().expect("the declared program sink");
+        assert_eq!(sink.element().name(), "any_name");
     }
 
     /// A property the element does not take must be a typed error, not the panic

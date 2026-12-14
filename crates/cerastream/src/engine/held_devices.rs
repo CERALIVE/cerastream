@@ -32,7 +32,7 @@ use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
 
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
-use super::devices::map_devices_except;
+use super::devices::{capture_video_devices, map_devices_except};
 use super::{Engine, Leg, Session};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
@@ -83,11 +83,14 @@ pub(crate) fn held_for(
 
 impl Session {
     /// Every device this session currently holds open through libuvc. Derived
-    /// from the live legs, so it can never outlive them.
+    /// from the live legs, or the passthrough session itself, so it can never
+    /// outlive them.
     pub(super) fn held_devices(&self) -> Vec<DiscoveredDevice> {
         self.legs
             .iter()
-            .filter_map(|leg: &Leg| leg.held_device.as_deref().cloned())
+            .filter_map(|leg: &Leg| leg.held_device.as_deref())
+            .chain(self.passthrough_camera.as_deref())
+            .cloned()
             .collect()
     }
 }
@@ -183,6 +186,16 @@ impl Engine {
         self.device_registry_guard()
             .get(&device.id)
             .is_some_and(|row| stable_identity(row) == stable_identity(device))
+    }
+
+    /// The cameras a Start builds its legs from, in discovery's order: its rows,
+    /// plus the camera this Start's own GOP probe just opened and closed. Only
+    /// opening that one again can tell whether it is still there.
+    pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+        let present = capture_video_devices(&self.device_registry_guard());
+        let mut cameras = merge_held(present, probed.map_or(&[], std::slice::from_ref));
+        cameras.sort_by(|left, right| left.id.cmp(&right.id));
+        cameras
     }
 
     /// Shared presence snapshot, before current-signal/capability projection.

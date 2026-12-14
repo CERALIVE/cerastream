@@ -108,9 +108,8 @@ pub fn build_idle_preview_spec(
         "video/x-h264,stream-format=byte-stream,alignment=au",
     ));
     g.link(parse, annexb);
-    // Named `appsink` so `RealizedGraph::program_sink()` (which keys off the
-    // inferred ProgramSink role) recovers it — the idle pipeline reuses the same
-    // realizer as the program graph.
+    // Declared `ProgramSink` so `RealizedGraph::program_sink()` recovers it — the
+    // idle pipeline reuses the same realizer as the program graph.
     let sink = g.push(
         ElementSpec::new("appsink")
             .named("appsink", Role::ProgramSink)

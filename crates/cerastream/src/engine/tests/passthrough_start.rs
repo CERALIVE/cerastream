@@ -22,7 +22,11 @@ use crate::engine::probe::observe_gop;
 const BOUND: Duration = Duration::from_secs(5);
 
 /// A UVC Start exactly as CeraUI sends one: the wire has no overlay field.
-fn uvc_start(camera: &DiscoveredDevice, balancer: &str, passthrough: Option<&str>) -> StartParams {
+pub(super) fn uvc_start(
+    camera: &DiscoveredDevice,
+    balancer: &str,
+    passthrough: Option<&str>,
+) -> StartParams {
     let mut start = serde_json::json!({
         "pipeline": "libuvch264",
         "codec": "h264",
@@ -81,6 +85,29 @@ fn a_start_without_an_overlay_field_passes_the_static_passthrough_gates() {
             log_reason: "adaptive-active",
         },
         "every static gate passed, so only adaptive bitrate kept it from passthrough"
+    );
+}
+
+/// The capture legs open the family the operator picked, so the probe must too:
+/// opening this camera's H.264 side would also take away the node MJPEG needs.
+#[test]
+fn a_start_in_mjpeg_mode_never_probes_the_cameras_h264() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let camera = dual_codec_device();
+    *engine.device_registry_guard() = registry_with(camera.clone());
+    let mut params = uvc_start(&camera, "fixed", Some("on"));
+    params.input_mode = Some(CaptureDeviceKind::Mjpeg);
+    let resolved = resolve_session_encode(HardwareKind::Rk3588, &params).expect("start resolves");
+    assert_eq!(
+        engine
+            .resolve_passthrough_decision(&params, &resolved)
+            .expect("on never refuses"),
+        PassthroughDecision::Transcode {
+            gop_probe_outcome: "skipped",
+            gop_probe_ms: None,
+            log_reason: "not-compressed",
+        }
     );
 }
 
@@ -220,6 +247,7 @@ fn a_passthrough_session_reports_the_mode_its_camera_sends() {
         "nothing saved: the camera picks its mode"
     );
     let resolved = resolve_session_encode(HardwareKind::Generic, &params).unwrap();
+    resolved.probed.set(camera).unwrap();
     // No libuvch264src on a test host: an encoder stands in for the camera.
     let mut encoded = GraphSpec::new();
     encoded.push(

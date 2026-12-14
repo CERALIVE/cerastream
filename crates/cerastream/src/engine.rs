@@ -377,6 +377,9 @@ pub(crate) struct Session {
     /// actually exposes independently of its value unit.
     bitrate_property: &'static str,
     legs: Vec<Leg>,
+    /// The camera a passthrough session holds open through libuvc: it has no
+    /// [`Leg`] to record it on. `None` in every other mode. See [`held_devices`].
+    passthrough_camera: Option<Box<DiscoveredDevice>>,
     capture_targets: BTreeMap<String, capture::CaptureLegTarget>,
     transport: Arc<dyn Transport>,
     /// The connect parameters the appsink negotiated, kept so an in-process
@@ -546,6 +549,7 @@ impl Session {
             // (or wrongly-typed) GObject property.
             bitrate_property: "sleep-time",
             legs: Vec::new(),
+            passthrough_camera: None,
             capture_targets: BTreeMap::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),

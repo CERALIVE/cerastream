@@ -47,7 +47,6 @@ use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::capture_start_policy::plan_initial_active;
 use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSelection;
-use super::devices::capture_video_devices;
 use super::egress::EgressHandles;
 use super::encode::{
     build_composition_tail_spec, build_encode_tail_spec, encoder_bitrate_property,
@@ -414,7 +413,7 @@ impl Engine {
                     ),
                 }
             } else if !matches!(intent, CaptureIntent::TestPattern) {
-                let devices = capture_video_devices(&self.device_registry_guard());
+                let devices = self.start_cameras(resolved.probed.get());
                 let selected = params
                     .input_id
                     .as_deref()
@@ -554,6 +553,7 @@ impl Engine {
             bitrate_unit,
             bitrate_property,
             legs,
+            passthrough_camera: None,
             capture_targets,
             transport,
             transport_cfg: self.transport_config(params),

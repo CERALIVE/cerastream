@@ -62,6 +62,10 @@ fn live_eos_stop_drains_passthrough_built_with_an_encoded_camera() {
     *engine.device_registry.lock().unwrap() = registry(vec![camera("camera:one", "video/x-h264")]);
     let params = request("camera:one");
     let resolved = session::resolve_session_encode(HardwareKind::Generic, &params).unwrap();
+    resolved
+        .probed
+        .set(camera("camera:one", "video/x-h264"))
+        .unwrap();
     let mut encoded = GraphSpec::new();
     encoded.push(
         ElementSpec::new("videotestsrc")
