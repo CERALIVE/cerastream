@@ -62,7 +62,9 @@ use cerastream_ipc::messages::{
 use cerastream_core::sources::mode_barrier::{
     REASON_MODE_BARRIER_IDENTITY, REASON_MODE_BARRIER_TIMEOUT,
 };
-use cerastream_core::sources::{BarrierOutcome, DeviceKind, InputKind, UsbIdentity};
+use cerastream_core::sources::{
+    BarrierOutcome, DeviceKind, DiscoveredDevice, InputKind, UsbIdentity,
+};
 
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
@@ -140,6 +142,19 @@ pub(in crate::engine) struct ChangeClaim {
     attempt: std::sync::OnceLock<String>,
 }
 
+/// The camera a barrier waits for. Every unit of a model can share its `identity`, so
+/// the input picked decides between them.
+fn released_camera<'a>(
+    cameras: &'a mut [DiscoveredDevice],
+    identity: &UsbIdentity,
+    input_id: Option<&str>,
+) -> Option<&'a mut DiscoveredDevice> {
+    cameras.iter_mut().find(|camera| {
+        input_id.is_none_or(|id| id == camera.id)
+            && usb_identity_of(camera).as_ref() == Some(identity)
+    })
+}
+
 impl Drop for ChangeClaim {
     fn drop(&mut self) {
         let Some(attempt) = self.attempt.get() else {
@@ -148,6 +163,7 @@ impl Drop for ChangeClaim {
         let mut inner = self.inner.lock();
         terminal::release_change(&self.bus, &mut inner, attempt);
         inner.change_in_flight = false;
+        inner.rebuild_cameras = Vec::new();
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -245,6 +261,9 @@ impl Engine {
         };
         #[cfg(test)]
         terminal::reach_claimed(self).await;
+        let mut cameras = self.present_devices();
+        cameras.retain(|device| device.kind == DeviceKind::Video);
+        self.inner.lock().rebuild_cameras = cameras;
 
         let merged = merge_delta(&base, &delta);
         let projection = super::intent::project(
@@ -272,7 +291,7 @@ impl Engine {
                     self.plan,
                     primary_input_id.as_deref(),
                     config,
-                    &super::devices::capture_video_devices(&self.device_registry_guard()),
+                    &self.build_cameras(),
                     true, // the existing live compositor already passed READY
                 )?;
             }
@@ -404,24 +423,15 @@ impl Engine {
         // v4l2 leg must not open ANYTHING until the device is proven back.
         if let Some(identity) = barrier {
             let outcome = self
-                .await_change_barrier(attempt_id, identity.clone())
+                .await_change_barrier(attempt_id, &identity, projection.input_id.as_deref())
                 .await;
             if let Some(stopped) = self.change_stopped(attempt_id) {
                 return stopped;
             }
             match outcome {
                 BarrierOutcome::Resolved { node } => {
-                    // Use discovery's node -> id owner; never alias the stale path.
-                    let input_id = cerastream_core::sources::DiscoveredDevice::new(
-                        DeviceKind::Video,
-                        "",
-                        Some(node),
-                        None,
-                    )
-                    .id;
-                    self.known_good
-                        .lock()
-                        .relocate_confirmed_input(&identity, &input_id);
+                    let input_id =
+                        self.follow_camera(&identity, projection.input_id.as_deref(), node);
                     if intended.input_id.is_some() && intended.input_id == projection.input_id {
                         intended.input_id = Some(input_id.clone());
                     }
@@ -508,6 +518,12 @@ impl Engine {
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
+        // The refused graph can hold, through libuvc, the node the old one opens.
+        let proven = self.known_good.lock().confirmed_target();
+        let barrier = proven.and_then(|good| {
+            let identity = self.pending_mode_barrier(&good.params)?;
+            Some((identity, good.params.input_id))
+        });
         let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
             return self
                 .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
@@ -515,6 +531,18 @@ impl Engine {
         };
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
+        }
+        if let Some((identity, input_id)) = barrier {
+            let outcome = self
+                .await_change_barrier(attempt_id, &identity, input_id.as_deref())
+                .await;
+            if let Some(stopped) = self.change_stopped(attempt_id) {
+                return stopped;
+            }
+            // Without the node the old graph's own open fails, and says why.
+            if let BarrierOutcome::Resolved { node } = outcome {
+                self.follow_camera(&identity, input_id.as_deref(), node);
+            }
         }
         let confirmed = self.known_good.lock().confirmed_target();
         let Some(mut good) = confirmed else {
@@ -651,7 +679,8 @@ impl Engine {
     fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
         #[cfg(test)]
         if let Some(io) = self.test_change_io.lock().as_ref() {
-            return io.barrier.clone();
+            let v4l2 = merged.pipeline == "usb_mjpeg";
+            return io.barrier.clone().filter(|_| v4l2);
         }
         let resolved = resolve_session_encode(self.platform, merged).ok()?;
         if matches!(resolved.intent, CaptureIntent::TestPattern)
@@ -723,12 +752,42 @@ impl Engine {
         usb_identity_of(&device)
     }
 
-    async fn await_change_barrier(&self, attempt: &str, identity: UsbIdentity) -> BarrierOutcome {
+    /// The camera is proven back at `node`, which can be another number than it left:
+    /// what is built next, and the rollback target, follow it there.
+    fn follow_camera(
+        &self,
+        identity: &UsbIdentity,
+        input_id: Option<&str>,
+        node: String,
+    ) -> String {
+        // Use discovery's node -> id owner; never alias the stale path.
+        let fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
+        self.known_good
+            .lock()
+            .relocate_confirmed_input(identity, input_id, &fresh.id);
+        let mut inner = self.inner.lock();
+        if let Some(camera) = released_camera(&mut inner.rebuild_cameras, identity, input_id) {
+            camera.id.clone_from(&fresh.id);
+            camera.path = fresh.path;
+        }
+        fresh.id
+    }
+
+    async fn await_change_barrier(
+        &self,
+        attempt: &str,
+        identity: &UsbIdentity,
+        input_id: Option<&str>,
+    ) -> BarrierOutcome {
         #[cfg(test)]
         if let Some(io) = self.test_change_io.lock().as_ref() {
             return io.outcome.clone();
         }
-        let mut wait = tokio::task::spawn_blocking(move || await_mode_switch_node(&identity));
+        let port = released_camera(&mut self.inner.lock().rebuild_cameras, identity, input_id)
+            .and_then(|camera| camera.physical_group_id.clone());
+        let identity = identity.clone();
+        let mut wait =
+            tokio::task::spawn_blocking(move || await_mode_switch_node(&identity, port.as_deref()));
         loop {
             tokio::select! {
                 outcome = &mut wait => return outcome.unwrap_or(BarrierOutcome::Timeout),

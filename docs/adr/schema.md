@@ -2009,8 +2009,12 @@ the same owner discovery uses, then passes that ID to the actual start path.
 Only after the start/outcome gate succeeds do the new candidate configuration and
 accepted explicit operator selection become confirmed, before `applied`. An omitted automatic
 operator selection remains omitted while the running projection binds the
-identity-matched target. A fresh target absent from discovery fails through the
+identity-matched target. Discovery lists the returned camera later than the barrier
+proves it, so the Apply carries its own record of that camera to the fresh node. A
+fresh target that neither knows fails through the
 existing selected-input refusal instead of opening a camera at the reused node.
+A rollback whose proven mode needs a node that the refused graph held through
+libuvc waits for it at the same barrier.
 Timeout and identity-change outcomes retain the existing failure/rollback reasons.
 The pure executor regression replaces only native I/O and exercises the real
 transaction, real capture resolver and real acceptance writers.

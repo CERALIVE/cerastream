@@ -235,10 +235,21 @@ impl KnownGood {
         self.confirmed.clone()
     }
 
-    /// A proven physical relocation changes the address, not the proven config.
-    pub(crate) fn relocate_confirmed_input(&mut self, identity: &UsbIdentity, input_id: &str) {
+    /// A proven physical relocation changes the address, not the proven config. Every
+    /// unit of a model can share its `identity`, so a target on another input than
+    /// `from` is another camera.
+    pub(crate) fn relocate_confirmed_input(
+        &mut self,
+        identity: &UsbIdentity,
+        from: Option<&str>,
+        input_id: &str,
+    ) {
         if let Some(target) = self.confirmed.as_mut() {
-            if target.input_identity.as_ref() == Some(identity) {
+            let picked = target.params.input_id.as_deref();
+            let other = from
+                .zip(picked)
+                .is_some_and(|(from, picked)| from != picked);
+            if !other && target.input_identity.as_ref() == Some(identity) {
                 target.params.input_id = Some(input_id.to_owned());
             }
         }

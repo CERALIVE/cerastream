@@ -675,6 +675,10 @@ pub(crate) struct Inner {
     proofs: lifecycle::Proofs,
     /// The in-flight launch's cancel, and the path kind a Stop must cut to cancel it.
     rebuild_cancel: Option<(Arc<cerastream_transport::ReconnectCancel>, authority::CutIn)>,
+    /// Cameras that were here when the change in flight claimed the stream, at least
+    /// those the old graph held through libuvc. Discovery lists one of these again
+    /// only after the new graph has looked for it. Empty when no change is in flight.
+    rebuild_cameras: Vec<DiscoveredDevice>,
     stop_ledger: stop_ledger::StopLedger,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
@@ -867,6 +871,7 @@ impl Engine {
                 settled_encode_generation: 0,
                 proofs: lifecycle::Proofs::default(),
                 rebuild_cancel: None,
+                rebuild_cameras: Vec::new(),
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
                 change_counter: 0,

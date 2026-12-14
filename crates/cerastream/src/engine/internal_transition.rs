@@ -166,6 +166,7 @@ impl Drop for InternalClaim<'_> {
         }
         inner.capture_transition = None;
         inner.change_in_flight = false;
+        inner.rebuild_cameras = Vec::new();
         super::authority::publish_authority(&self.bus, &inner);
         #[cfg(test)]
         {
@@ -383,6 +384,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             inner.rate_adapt_restore_pending = false;
             return;
         }
+        let held = session.held_devices();
         // Admit teardown under the same lock as reload. Once admitted, the
         // transaction must finish normally rather than discard its replacement.
         let adaptation = inner
@@ -392,6 +394,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         if adaptation == Some(WaitingAdaptation::Withdrawn) {
             return;
         }
+        // Every other camera is still in discovery, which must not delay the teardown.
+        inner.rebuild_cameras = held;
     }
     let deadlines = *engine.change_deadlines.lock();
     let since_ms = engine.now_ms();
