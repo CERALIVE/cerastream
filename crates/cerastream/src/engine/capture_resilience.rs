@@ -402,6 +402,10 @@ impl CaptureRebindCtx {
         self.builds.insert(device.id.clone(), build);
         self.identities
             .insert(device.id.clone(), stable_identity(device));
+        // It is still the source the operator picked.
+        if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == old_id) {
+            intent.id.clone_from(&device.id);
+        }
     }
 }
 

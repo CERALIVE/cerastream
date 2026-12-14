@@ -42,9 +42,10 @@ use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::resolve::active_capture_kind;
 use super::capture::{
     capture_input_codec_token, network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild,
+    CaptureLegTarget,
 };
 use super::capture_rebind::CaptureRebindCtx;
-use super::capture_resilience::capture_start_policy::plan_initial_active;
+use super::capture_resilience::capture_start_policy::{plan_initial_active, InitialActive};
 use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSelection;
 use super::egress::EgressHandles;
@@ -63,6 +64,7 @@ use super::platform_plan::PlatformPlan;
 use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
+use super::session_switch::failover_leg;
 use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 type SingleProgramAudio = (Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>);
@@ -129,31 +131,25 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
     Ok(engine)
 }
 
+/// An operator's Start holds the placeholder when the camera it picked cannot play.
+/// An automatic rebuild is already live, so it goes on as after any camera loss: on
+/// the ranked backup, else on standby.
 fn initial_leg_for_origin(
     origin: StartOrigin,
     has_capture_context: bool,
     legs: &[Leg],
-    planned: Option<String>,
+    planned: &InitialActive,
 ) -> String {
     if origin == StartOrigin::Internal
         && has_capture_context
-        && !legs.iter().any(|leg| leg.is_capture)
+        && (planned.degraded_selected.is_some() || !legs.iter().any(|leg| leg.is_capture))
     {
-        STANDBY_LEG_ID.to_string()
+        failover_leg(legs, None).unwrap_or_else(|| STANDBY_LEG_ID.to_string())
     } else {
-        planned.unwrap_or_else(|| LEG_A.0.to_string())
-    }
-}
-
-fn degraded_selected_for_origin(
-    origin: StartOrigin,
-    has_playable_capture: bool,
-    selected: Option<String>,
-) -> Option<String> {
-    if origin == StartOrigin::Internal && !has_playable_capture {
-        None
-    } else {
-        selected
+        planned
+            .active
+            .clone()
+            .unwrap_or_else(|| LEG_A.0.to_string())
     }
 }
 
@@ -413,11 +409,12 @@ impl Engine {
                     ),
                 }
             } else if !matches!(intent, CaptureIntent::TestPattern) {
-                let devices = self.build_cameras();
+                let cameras = self.start_cameras(resolved.probed.get());
                 let selected = params
                     .input_id
                     .as_deref()
-                    .or_else(|| devices.first().map(|device| device.id.as_str()));
+                    .or_else(|| cameras.first().map(|device| device.id.as_str()));
+                let (lost, devices) = self.split_lost(origin, &cameras);
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
                     intent,
@@ -444,6 +441,10 @@ impl Engine {
                 if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
                     *input_codec.lock() = capture_input_codec_token(&kind);
                 }
+                if let Some(id) = lost {
+                    capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
+                    degraded.push(id);
+                }
                 rebind = Some(CaptureRebindCtx::for_start(
                     out_caps.clone(),
                     intent,
@@ -452,7 +453,7 @@ impl Engine {
                     self.plan,
                     video,
                     input_mode,
-                    &devices,
+                    &cameras,
                     params.input_id.as_deref(),
                     &degraded,
                     degraded_causes
@@ -479,15 +480,12 @@ impl Engine {
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
             let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
+            let initial = initial_leg_for_origin(origin, rebind.is_some(), &legs, &initial_active);
             if let Some(ctx) = rebind.as_mut() {
-                ctx.degraded_selected = degraded_selected_for_origin(
-                    origin,
-                    legs.iter().any(|leg| leg.is_capture),
-                    initial_active.degraded_selected,
-                );
+                ctx.degraded_selected = initial_active
+                    .degraded_selected
+                    .filter(|_| origin == StartOrigin::Operator);
             }
-            let initial =
-                initial_leg_for_origin(origin, rebind.is_some(), &legs, initial_active.active);
             select_initial_pad(&switch, &legs, &initial)?;
             let switch_engine = initial_switch_engine(&legs, &initial)?;
             (
@@ -553,6 +551,7 @@ impl Engine {
             bitrate_unit,
             bitrate_property,
             legs,
+            passthrough_camera: None,
             capture_targets,
             transport,
             transport_cfg: self.transport_config(params),

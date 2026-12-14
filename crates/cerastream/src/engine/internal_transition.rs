@@ -457,6 +457,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         inner.settle_claimed();
         if request.kind == TransitionKind::Resume {
             inner.intent.suspended_input_id = None;
+            inner.intent.suspended_camera = None;
         }
         inner.intent.suspension =
             suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());

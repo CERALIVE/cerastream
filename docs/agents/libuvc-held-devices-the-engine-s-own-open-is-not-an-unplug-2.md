@@ -59,6 +59,14 @@ port with the same product is that camera under a new number, so it is dropped, 
 the build keeps the ID it was asked for. Only opening such a camera again can tell
 whether it is still there. A Start that replaces no live graph asks discovery alone.
 
+A passthrough session has no leg, so it records its camera itself
+(`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
+holds nothing once it closes, but its row is still missing then:
+`Engine::start_cameras` adds that one camera back for the rest of that Start only.
+By then discovery may list it again under a lower free number: a row on the same
+USB port with the same product is that camera, so it is dropped, and the Start
+builds one leg under the ID it was picked by.
+
 `held_for` is best-effort on purpose: a device whose `InputKind` cannot be
 resolved holds nothing, because claiming to hold a device whose leg then fails to
 build would keep a genuinely absent device listed for the whole session — the

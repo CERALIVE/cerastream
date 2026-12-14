@@ -26,6 +26,7 @@
 //! record of why the RUNNING session currently differs from that.
 
 use cerastream_core::graph::{config_mapping, Resolution};
+use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 use std::sync::Arc;
@@ -142,6 +143,9 @@ pub(crate) struct IntentState {
     /// The actual device selected when `intended.input_id` was absent. An
     /// internal rebuild must not silently choose a different auto candidate.
     pub(crate) suspended_input_id: Option<String>,
+    /// The camera whose loss suspended passthrough, as last seen. Discovery lists it
+    /// neither while it is unplugged nor just after the stand-in stream closes it.
+    pub(super) suspended_camera: Option<Box<DiscoveredDevice>>,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
@@ -158,6 +162,7 @@ impl IntentState {
         self.suspension = None;
         self.resume_attempts = 0;
         self.suspended_input_id = None;
+        self.suspended_camera = None;
         self.projection_diverged = false;
     }
 
@@ -169,6 +174,7 @@ impl IntentState {
         self.pending = None;
         self.suspension = None;
         self.suspended_input_id = None;
+        self.suspended_camera = None;
     }
 
     /// Operator `switch-input`: clears the transaction (as every operator action

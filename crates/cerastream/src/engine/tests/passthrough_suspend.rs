@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
 use cerastream_core::graph::{self, Framerate, Resolution};
-use cerastream_core::sources::{InputKind, SourceSpec};
+use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::ProcessErrorCode;
@@ -17,6 +17,7 @@ use gstreamer as gst;
 
 use super::capture_rebind::bus_error::{attribute_bus_error, CaptureErrorRouter};
 use super::capture_rebind::CaptureRebindCtx;
+use super::capture_resilience::ActiveIntent;
 use super::intent::suspension_after_success;
 use super::intent::Suspension;
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
@@ -437,4 +438,47 @@ async fn wait_for_build(engine: &Engine, builds: &AtomicUsize, count: usize) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// The engine can end a suspended stream without an operator Stop. What that stream
+/// was waiting for is no camera of the next Start.
+#[test]
+fn a_lost_camera_is_known_to_the_rebuilds_of_its_own_stream_only() {
+    let engine = engine_with(suspended(None), VideoPassthrough::On);
+    let lost = DiscoveredDevice::video("camera", "camera:one");
+    engine.inner.lock().intent.suspended_camera = Some(Box::new(lost));
+    for (rebuilding, expected) in [(true, vec!["camera:one"]), (false, vec![])] {
+        engine.inner.lock().change_in_flight = rebuilding;
+        let cameras = engine.start_cameras(None);
+        let ids: Vec<_> = cameras.iter().map(|camera| camera.id.as_str()).collect();
+        assert_eq!(ids, expected, "rebuilding: {rebuilding}");
+    }
+}
+
+/// Every unit of a model can report one identity, so it does not tell whether the
+/// camera that rejoined the stand-in stream is the one passthrough waits for.
+#[test]
+fn another_unit_of_the_model_rejoining_does_not_resume_passthrough() {
+    let now = Instant::now();
+    let engine = engine_with(suspended(None), VideoPassthrough::On);
+    {
+        let mut inner = engine.inner.lock();
+        inner.intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::PassthroughSourceAbsent,
+            since_ms: 1,
+        });
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        let identity = Some("usb:2ca3:0023:123456789ABCDEF".to_string());
+        ctx.operator_active = Some(ActiveIntent {
+            id: "camera:one".into(),
+            stable_id: identity.clone(),
+        });
+        for id in ["camera:one", "camera:two"] {
+            ctx.identities.insert(id.into(), identity.clone());
+        }
+        ctx.committed_at.insert("camera:two".into(), now);
+    }
+    engine.passthrough_suspend_tick_at(now + Duration::from_millis(RESUME_STABLE_DWELL_MS));
+    assert!(engine.inner.lock().intent.pending.is_none());
 }

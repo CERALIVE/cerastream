@@ -32,8 +32,8 @@ use super::audio::initial_audio_delay_ms;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::default_resolution::capture_default_resolution;
 use super::capture::{
-    capture_input_codec_token, capture_intent_from_pipeline, network_leg, resolve_input_kind,
-    CaptureIntent,
+    capture_input_codec_token, capture_intent_from_pipeline, network_leg, requested_capture_mode,
+    resolve_input_kind_in_mode, CaptureIntent,
 };
 use super::capture_resilience::StartOrigin;
 use super::egress::EgressHandles;
@@ -99,6 +99,9 @@ pub(crate) struct ResolvedEncode {
     pub(crate) audio_backend: AudioBackend,
     pub(super) bound_audio: Option<Arc<BoundAudio>>,
     pub(super) safety: super::audio::AudioSafety,
+    /// The camera the GOP probe opened. That open took its row out of discovery for
+    /// longer than the rest of the build takes (see [`super::held_devices`]).
+    pub(super) probed: std::cell::OnceCell<DiscoveredDevice>,
 }
 
 impl ResolvedEncode {
@@ -162,6 +165,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         audio_backend,
         bound_audio: None,
         safety: super::audio::AudioSafety::default(),
+        probed: std::cell::OnceCell::new(),
     })
 }
 
@@ -439,22 +443,22 @@ impl Engine {
         let mut probe_failure = None;
         let decision = decide_passthrough(mode, adaptive_active, static_result, || {
             if let Some(kind) = &probe_kind {
-                // The probe opens the camera: never one the release owner still holds.
-                if let Some((device, _)) = active
-                    .as_ref()
-                    .filter(|(device, _)| self.camera_held(device))
-                {
-                    probe_failure = Some(EngineError::CaptureUnavailable {
-                        message: format!(
-                            "capture-source-unavailable: '{}' is still held by an unconfirmed release",
-                            device.id
-                        ),
-                        capture_causes: vec![CaptureCauseEntry {
-                            device: device.id.clone(),
-                            cause: CaptureCause::DeviceBusy,
-                        }],
-                    });
-                    return GopProbe::Unknown { duration_ms: 0 };
+                if let Some((device, _)) = &active {
+                    // The probe opens the camera: never one the release owner still holds.
+                    if self.camera_held(device) {
+                        probe_failure = Some(EngineError::CaptureUnavailable {
+                            message: format!(
+                                "capture-source-unavailable: '{}' is still held by an unconfirmed release",
+                                device.id
+                            ),
+                            capture_causes: vec![CaptureCauseEntry {
+                                device: device.id.clone(),
+                                cause: CaptureCause::DeviceBusy,
+                            }],
+                        });
+                        return GopProbe::Unknown { duration_ms: 0 };
+                    }
+                    resolved.probed.get_or_init(|| device.clone());
                 }
                 match probe_gop(kind, resolved.capture_release()) {
                     Ok(gop) => return gop,
@@ -467,9 +471,10 @@ impl Engine {
     }
 
     /// Resolve the active capture device and its codec-matched [`InputKind`] (layer
-    /// A) for a capture `start`: the caller's `input_id`, else the first discovered
-    /// device. `None` for a test-pattern / network intent, an empty registry, or a
-    /// device whose kind cannot be resolved (never a passthrough candidate).
+    /// A) for a capture `start`: the caller's `input_id`, or the first discovered
+    /// device when it names none. `None` for a test-pattern / network intent, an
+    /// unlisted `input_id`, an empty registry, or a device whose kind cannot be
+    /// resolved (never a passthrough candidate).
     fn resolve_active_capture(
         &self,
         params: &StartParams,
@@ -480,12 +485,15 @@ impl Engine {
         {
             return None;
         }
-        let device = self.selected_capture_device(params)?;
-        let kind = resolve_input_kind(
+        let device = self
+            .selected_capture_device(params)
+            .filter(|device| params.input_id.as_ref().is_none_or(|id| *id == device.id))?;
+        let kind = resolve_input_kind_in_mode(
             resolved.intent,
             &device,
             &resolved.requested,
             resolved.video,
+            requested_capture_mode(params.input_mode).ok()?,
         )
         .ok()?;
         Some((device, kind))
@@ -494,7 +502,7 @@ impl Engine {
     /// The capture device a Start selects: its `input_id`, else the first
     /// discovered one.
     fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
-        let devices = self.build_cameras();
+        let devices = self.start_cameras(None);
         params
             .input_id
             .as_deref()
@@ -548,11 +556,10 @@ impl Engine {
                 source.kind.tag()
             ))
         })?;
-        let active = self
-            .resolve_active_capture(params, resolved)
-            .map(|(device, _)| device.id)
-            .ok_or_else(|| EngineError::Internal("passthrough source disappeared".into()))?;
-        name_passthrough_source_elements(&mut spec, &active);
+        let camera = resolved.probed.get().ok_or_else(|| {
+            EngineError::Internal("passthrough camera was never probed".to_string())
+        })?;
+        name_passthrough_source_elements(&mut spec, &camera.id);
         let realized = RealizedGraph::realize(&spec)
             .map_err(|e| map_graph_error(e, resolved.profile, video))?;
         let pipeline = realized.pipeline().clone();
@@ -614,6 +621,7 @@ impl Engine {
             bitrate_unit: BitrateUnit::BitsPerSecond,
             bitrate_property: "bitrate",
             legs: Vec::new(),
+            passthrough_camera: Some(Box::new(camera.clone())),
             capture_targets: std::collections::BTreeMap::new(),
             transport,
             transport_cfg,
@@ -644,7 +652,7 @@ impl Engine {
             bus_stop: Arc::new(AtomicBool::new(false)),
             bus_thread: None,
             session_id: String::new(),
-            active,
+            active: camera.id.clone(),
             active_profile: params.pipeline.clone(),
             encode_codec,
             encode_resolution,

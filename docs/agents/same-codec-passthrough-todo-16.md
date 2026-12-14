@@ -22,6 +22,7 @@ Two coordinated layers plus a schema contract:
   attributed failure of the session's own input runs an internal transition to a
   transcode session with `video_passthrough` off whose zero-playable start admits
   the black standby leg, `capture.suspension.kind = passthrough_source_absent`,
+  with the lost camera degraded in it, so the ordinary rejoin brings it back,
   and the same input committed and stable for 3 s resumes passthrough; a resume
   whose realized mode is transcode is a FAILED resume, three failures leave the
   transcode session suspended with one notice; an unattributable error still
@@ -32,6 +33,9 @@ Two coordinated layers plus a schema contract:
   bitrate-bearing `reload-config` return the typed non-applied result
   (`bitrate_control: "source-fixed"` + `reason: "passthrough"`), and streaming preview
   is unavailable (no encoder to tap) — the preview server reports `passthrough-active`.
+  With no `Leg` to record it on, the session holds its camera as
+  `Session::passthrough_camera`, so `list-devices` keeps it while its own open hides
+  the v4l2 node.
 - **(C) Passthrough↔adaptive-bitrate policy** — config `video_passthrough:
   "auto"|"force"|"off"|"on"` on `start` (additive; absent ⇒ `auto`). Only `on`
   (0.32.0, feature `video-passthrough-on`; the operator's explicit opt-in, owner
@@ -48,7 +52,11 @@ Two coordinated layers plus a schema contract:
   compressed UVC kind, AND a MEASURED keyframe-cadence preflight — static caps cannot
   authorize passthrough, so `probe_gop` runs a bounded (≤4 s) parse-only capture and
   classifies ELIGIBLE (keyframe interval ≤ 2 s) / INELIGIBLE (`gop-too-long`) /
-  UNKNOWN (`gop-unknown`), fail-closed. `on` × {ineligible,unknown} ⇒ transcode
+  UNKNOWN (`gop-unknown`), fail-closed. It opens only what a capture leg would: the
+  listed `input_id`, in the `input_mode` family. That open also takes the camera's row
+  out of discovery until well after the close, so the rest of the Start never asks
+  discovery alone for it: passthrough streams `ResolvedEncode::probed`, and a transcode
+  builds its legs from `Engine::start_cameras`. `on` × {ineligible,unknown} ⇒ transcode
   (logged); `off`/`auto`/`force` ⇒ probe not run. A probe whose camera does not
   confirm its close within `RELEASE_WAIT` (250 ms) waits for that close
   (`CaptureRelease::settle`, at most `GOP_PROBE_MAX` more and never past the build
