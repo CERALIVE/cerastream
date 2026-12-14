@@ -86,24 +86,28 @@ pub enum BalancerAlgorithm {
 /// (0.5.0): selects whether the engine muxes a compressed capture straight into
 /// the program (no decode/re-encode) or always transcodes. Absent ⇒ `auto`.
 ///
-/// - `auto` (default): passthrough ONLY when the session is not under adaptive
-///   bonded bitrate control (a fixed-bitrate session) AND every eligibility gate
-///   holds; with adaptive bitrate active (the product norm) `auto` resolves to
-///   transcode — codec-matched capture still applies, so the transcode is
-///   same-codec decode→encode, never cross-codec.
-/// - `force`: passthrough whenever eligibility holds, regardless of the adaptive
-///   mode; if eligibility fails, `start` FAILS TYPED (never a silent transcode).
-/// - `off`: always transcode (the legacy graph); the GOP preflight is not run.
+/// - `on` (0.32.0, feature `video-passthrough-on`): the operator turned
+///   passthrough on knowing the camera sets the bitrate. Passthrough ONLY when
+///   the session is not under adaptive bonded bitrate control (a fixed-bitrate
+///   session) AND every eligibility gate holds; anything else transcodes,
+///   naming why in `route_reason`. Never a start failure.
+/// - `auto` (default), `force` and `off`: always transcode; the GOP preflight is
+///   not run. CeraUI up to 2026.11.7 sends `auto` on every Start and a saved
+///   `force` as it is, and no engine before 0.32.0 ever passed either through,
+///   so neither may stream the camera's own bitrate. Codec-matched capture still
+///   applies, so the transcode is same-codec decode→encode, never cross-codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoPassthrough {
-    /// Passthrough only when adaptive bitrate is inactive and eligibility holds.
+    /// Always transcode (the pre-0.32.0 behavior of every engine).
     #[default]
     Auto,
-    /// Passthrough whenever eligibility holds; typed start failure otherwise.
+    /// Always transcode, like `auto`.
     Force,
     /// Always transcode (never passthrough).
     Off,
+    /// Passthrough when adaptive bitrate is inactive and eligibility holds.
+    On,
 }
 
 /// Hardware-compositor layout preset (`compositionLayoutSchema`). The wire
@@ -403,10 +407,9 @@ pub struct StartParams {
     /// absent ⇒ engine audio defaults (test-tone fallback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioConfig>,
-    /// Additive (0.5.0): same-codec passthrough policy (auto / force / off);
-    /// absent ⇒ [`VideoPassthrough::Auto`]. An engine that predates the feature
-    /// ignores it and always transcodes (fail-closed feature negotiation lives in
-    /// CeraUI, gated on `get-capabilities.features`).
+    /// Additive (0.5.0; `on` 0.32.0): same-codec passthrough policy; absent ⇒
+    /// [`VideoPassthrough::Auto`]. Only `on` can pass through, and CeraUI sends it
+    /// only when `get-capabilities.features` lists `"video-passthrough-on"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_passthrough: Option<VideoPassthrough>,
     /// Additive (0.11.0): which MODE family of the selected device to capture in,
@@ -1492,6 +1495,7 @@ mod tests {
             (VideoPassthrough::Auto, "auto"),
             (VideoPassthrough::Force, "force"),
             (VideoPassthrough::Off, "off"),
+            (VideoPassthrough::On, "on"),
         ] {
             let mut p = legacy.clone();
             p.video_passthrough = Some(variant);

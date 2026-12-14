@@ -71,7 +71,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.31.0");
+    assert_eq!(SCHEMA_VERSION, "0.32.0");
 }
 
 struct Emitter {

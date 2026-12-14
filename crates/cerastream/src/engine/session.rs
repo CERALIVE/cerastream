@@ -344,11 +344,6 @@ impl Engine {
             params.composition.as_ref(),
             |_| gate.admit(&self.inner.lock()),
         )? {
-            if params.video_passthrough == Some(VideoPassthrough::Force) {
-                return Err(EngineError::ParamsInvalid(
-                    "video_passthrough=force cannot be combined with composition".to_string(),
-                ));
-            }
             preflight_encoder()?;
             resolved.safety.admit()?;
             return self.build_transcode_session(
@@ -362,14 +357,17 @@ impl Engine {
         }
         resolved.safety.admit()?;
         match self.resolve_passthrough_decision(params, &resolved)? {
-            PassthroughDecision::Passthrough { kind, gop_probe_ms } => self
-                .build_passthrough_session(
-                    params,
-                    &resolved,
-                    &SourceSpec::build(kind),
-                    gop_probe_ms,
-                    origin,
-                ),
+            PassthroughDecision::Passthrough {
+                kind,
+                gop_probe_ms,
+                mode,
+            } => self.build_passthrough_session(
+                params,
+                &resolved,
+                &SourceSpec::build(kind),
+                (gop_probe_ms, mode),
+                origin,
+            ),
             PassthroughDecision::Transcode {
                 gop_probe_outcome,
                 gop_probe_ms,
@@ -411,8 +409,8 @@ impl Engine {
 
     /// Resolve whether this `start` builds a passthrough or transcode session (layer
     /// C). Resolves the active capture device + codec-matched kind, applies the
-    /// static gates, then the mode × adaptive × GOP-probe matrix. A `force`
-    /// ineligibility is surfaced as a typed `params.invalid` naming the reason.
+    /// static gates, then the mode × adaptive × GOP-probe matrix. An error is the
+    /// camera itself being unavailable, never an ineligibility.
     pub(super) fn resolve_passthrough_decision(
         &self,
         params: &StartParams,
@@ -426,7 +424,9 @@ impl Engine {
                 log_reason: "passthrough-off",
             });
         }
-        let overlay = resolved.overrides.bitrate_overlay.unwrap_or(true);
+        // No Start carries an overlay, and the transcode graph's default one draws no
+        // text: only an explicit request has a picture for passthrough to lose.
+        let overlay = resolved.overrides.bitrate_overlay.unwrap_or(false);
         let active = self.resolve_active_capture(params, resolved);
         let static_result = static_passthrough_eligibility(
             active.as_ref().map(|(_, k)| k),
@@ -464,15 +464,7 @@ impl Engine {
             }
             GopProbe::Unknown { duration_ms: 0 }
         });
-        if let Some(error) = probe_failure {
-            return Err(error);
-        }
-        decision.map_err(|reason| {
-            EngineError::ParamsInvalid(format!(
-                "video_passthrough=force is not eligible: {}",
-                reason.reason()
-            ))
-        })
+        probe_failure.map_or(Ok(decision), Err)
     }
 
     /// Resolve the active capture device and its codec-matched [`InputKind`] (layer
@@ -539,12 +531,16 @@ impl Engine {
         params: &StartParams,
         resolved: &ResolvedEncode,
         source: &SourceSpec,
-        gop_probe_ms: u64,
+        (gop_probe_ms, mode): (u64, Option<(u32, u32, f64)>),
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
         let video = resolved.video;
-        // Nothing is encoded here: report the request, as before any default.
-        let (encode_resolution, encode_framerate) = resolved_encode_wire(&resolved.requested);
+        // Nothing is encoded here: report the mode the GOP probe measured the camera
+        // sending, which an unset size leaves to the camera.
+        let (encode_resolution, encode_framerate) = mode.map_or_else(
+            || resolved_encode_wire(&resolved.requested),
+            |(width, height, fps)| (format!("{width}x{height}"), fps),
+        );
         let encode_codec = video_codec_label(video).to_string();
         let input_token = capture_input_codec_token(&source.kind);
         let mut spec = graph::build_passthrough(source).ok_or_else(|| {

@@ -139,7 +139,10 @@ fn route_reason_matrix_reaches_active_encode_without_changing_probe_telemetry() 
         framerate: None,
         profile_high: false,
     };
-    let eligible = GopProbe::Eligible { duration_ms: 1200 };
+    let eligible = GopProbe::Eligible {
+        duration_ms: 1200,
+        mode: None,
+    };
     let mut cases = vec![
         (
             VideoPassthrough::Off,
@@ -149,25 +152,32 @@ fn route_reason_matrix_reaches_active_encode_without_changing_probe_telemetry() 
             "passthrough-off",
         ),
         (
-            VideoPassthrough::Auto,
+            VideoPassthrough::On,
             true,
             Ok(compressed.clone()),
             eligible,
             "adaptive-active",
         ),
         (
-            VideoPassthrough::Auto,
+            VideoPassthrough::On,
             false,
             Ok(compressed.clone()),
             GopProbe::Ineligible { duration_ms: 900 },
             "gop-too-long",
         ),
         (
-            VideoPassthrough::Auto,
+            VideoPassthrough::On,
             false,
-            Ok(compressed),
+            Ok(compressed.clone()),
             GopProbe::Unknown { duration_ms: 50 },
             "gop-unknown",
+        ),
+        (
+            VideoPassthrough::On,
+            false,
+            Ok(compressed),
+            GopProbe::ReleaseLate { duration_ms: 1300 },
+            "camera-close-slow",
         ),
     ];
     for (gate, expected) in [
@@ -176,10 +186,10 @@ fn route_reason_matrix_reaches_active_encode_without_changing_probe_telemetry() 
         (PassthroughIneligible::OverlayEnabled, "overlay-enabled"),
         (PassthroughIneligible::CapsChange, "caps-change"),
     ] {
-        cases.push((VideoPassthrough::Auto, false, Err(gate), eligible, expected));
+        cases.push((VideoPassthrough::On, false, Err(gate), eligible, expected));
     }
     for (mode, adaptive, static_result, probe, expected) in cases {
-        let decision = decide_passthrough(mode, adaptive, static_result, || probe).unwrap();
+        let decision = decide_passthrough(mode, adaptive, static_result, || probe);
         let PassthroughDecision::Transcode {
             gop_probe_outcome,
             gop_probe_ms,

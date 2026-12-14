@@ -24,6 +24,7 @@ test('route reason catalog preserves every engine wire token', () => {
 		'caps-change',
 		'composition',
 		'passthrough-suspended',
+		'camera-close-slow',
 	]);
 });
 

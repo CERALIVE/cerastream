@@ -1,7 +1,7 @@
 //! Guarded capture transitions that can outlive their bounded caller.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ pub(in crate::engine) struct CaptureRelease {
     jobs: Mutex<usize>,
     jobs_changed: Condvar,
     cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+    #[cfg(test)]
+    settling: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 pub(in crate::engine) struct CaptureJob(Arc<CaptureRelease>);
@@ -65,19 +67,53 @@ struct Pending {
 
 #[derive(Debug)]
 struct NativeWorker {
-    done: Arc<OnceLock<()>>,
+    done: Arc<Exited>,
     join: JoinHandle<()>,
+}
+
+/// Set once when a native worker's run ends, however it ends, with whether it
+/// panicked: the run can end a moment before its thread exits.
+#[derive(Debug, Default)]
+struct Exited {
+    set: Mutex<bool>,
+    changed: Condvar,
+    panicked: AtomicBool,
+}
+
+impl Exited {
+    fn set(&self) {
+        *self.set.lock() = true;
+        self.changed.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.set.lock()
+    }
+
+    fn wait(&self) {
+        let mut set = self.set.lock();
+        self.changed.wait_while(&mut set, |set| !*set);
+    }
+
+    fn wait_until(&self, until: Instant) -> bool {
+        let mut set = self.set.lock();
+        self.changed.wait_while_until(&mut set, |set| !*set, until);
+        *set
+    }
 }
 
 impl NativeWorker {
     fn spawn(run: impl FnOnce() + Send + 'static) -> Self {
-        struct Notify(Arc<OnceLock<()>>);
+        struct Notify(Arc<Exited>);
         impl Drop for Notify {
             fn drop(&mut self) {
-                self.0.get_or_init(|| ());
+                if std::thread::panicking() {
+                    self.0.panicked.store(true, Ordering::Release);
+                }
+                self.0.set();
             }
         }
-        let done = Arc::new(OnceLock::new());
+        let done = Arc::new(Exited::default());
         let notify = Notify(Arc::clone(&done));
         let join = std::thread::spawn(move || {
             let _notify = notify;
@@ -444,12 +480,37 @@ impl CaptureRelease {
         })
     }
 
+    /// Wait until `until` at most for the closes this owner still runs, then
+    /// whether a camera may be opened again.
+    pub(in crate::engine) fn settle(&self, until: Instant) -> bool {
+        #[cfg(test)]
+        {
+            let settling = self.settling.lock().take();
+            if let Some(settling) = settling {
+                let _ = settling.send(());
+            }
+        }
+        let running: Vec<Arc<Exited>> = self
+            .pending
+            .lock()
+            .iter()
+            .filter_map(|job| job.worker.as_ref().map(|worker| Arc::clone(&worker.done)))
+            .collect();
+        running.iter().all(|done| done.wait_until(until)) && self.can_open()
+    }
+
+    /// Test seam: signalled when [`Self::settle`] starts waiting.
+    #[cfg(test)]
+    pub(in crate::engine) fn on_settle(&self, settling: mpsc::Sender<()>) {
+        *self.settling.lock() = Some(settling);
+    }
+
     pub(in crate::engine) fn can_open(&self) -> bool {
         let mut jobs = self.pending.lock();
         if jobs.iter().any(|job| {
             job.worker
                 .as_ref()
-                .is_some_and(|worker| !worker.join.is_finished())
+                .is_some_and(|worker| !worker.done.is_set())
         }) {
             return false;
         }
@@ -458,7 +519,7 @@ impl CaptureRelease {
             if job
                 .worker
                 .take()
-                .is_some_and(|worker| worker.join.join().is_err())
+                .is_some_and(|worker| worker.done.panicked.load(Ordering::Acquire))
             {
                 self.quarantined.store(true, Ordering::Release);
             }
@@ -488,7 +549,7 @@ impl CaptureRelease {
             let idle = job
                 .worker
                 .as_ref()
-                .is_none_or(|worker| worker.done.get().is_some());
+                .is_none_or(|worker| worker.done.is_set());
             match &job.element {
                 Some(element) if idle && !at_null(element) => {
                     stuck.push((element.clone(), job.worker.take()));
@@ -647,4 +708,48 @@ fn opened_on(element: &gst::Element) -> Vec<String> {
 
 pub(in crate::engine) fn request_null(element: &gst::Element) -> bool {
     element.set_state(gst::State::Null).is_ok() && at_null(element)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A close's run ends a moment before its thread exits. The camera is free
+    /// once the run has ended, so settling a slow close never reads that gap as
+    /// an unconfirmed release.
+    #[test]
+    fn a_close_whose_run_has_ended_frees_the_camera_before_its_thread_exits() {
+        let owner = CaptureRelease::default();
+        let (exit, exiting) = mpsc::channel::<()>();
+        let done = Arc::new(Exited::default());
+        done.set();
+        let join = std::thread::spawn(move || {
+            let _ = exiting.recv();
+        });
+        owner.pending.lock().push(Pending {
+            element: None,
+            worker: Some(NativeWorker { done, join }),
+        });
+
+        assert!(owner.settle(Instant::now()), "the release is confirmed");
+        exit.send(()).unwrap();
+    }
+
+    /// A close that panicked keeps the camera quarantined.
+    #[test]
+    fn a_close_that_panicked_keeps_the_camera_quarantined() {
+        let owner = CaptureRelease::default();
+        let worker = NativeWorker::spawn(|| panic!("injected close failure"));
+        worker.done.wait();
+        owner.pending.lock().push(Pending {
+            element: None,
+            worker: Some(worker),
+        });
+
+        assert!(
+            !owner.settle(Instant::now()),
+            "a panicked close is not confirmed"
+        );
+        assert!(!owner.can_open(), "the camera stays quarantined");
+    }
 }

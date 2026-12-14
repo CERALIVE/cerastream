@@ -15,7 +15,7 @@ use cerastream_core::sources::{
     DvProbe, NullSink, PlatformHints,
 };
 use cerastream_hal::{BitrateUnit, HardwareKind, VideoSourceDescriptor};
-use cerastream_ipc::constants::PIPEWIRE_CAPTURE_FEATURE;
+use cerastream_ipc::constants::{PIPEWIRE_CAPTURE_FEATURE, VIDEO_PASSTHROUGH_ON_FEATURE};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::DeviceChange;
@@ -230,6 +230,8 @@ mod attempt_start;
 mod capture_default_geometry;
 #[path = "network_default_geometry.rs"]
 mod network_default_geometry;
+#[path = "passthrough_start.rs"]
+mod passthrough_start;
 
 #[tokio::test]
 async fn cancel_unknown_attempt_cannot_stop_a_live_legacy_stream() {
@@ -1624,6 +1626,12 @@ fn the_features_array_is_gated_by_the_configured_audio_backend() {
         !alsa.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
         "the ALSA arm must not advertise PipeWire capture: {alsa:?}"
     );
+    for both in [alsa, pipewire] {
+        assert!(
+            both.contains(&VIDEO_PASSTHROUGH_ON_FEATURE.to_string()),
+            "`video_passthrough: on` needs no build or backend: {both:?}"
+        );
+    }
     for legacy in ["video-passthrough", "input-mode", "audio-pcm-spec"] {
         assert!(alsa.contains(&legacy.to_string()), "{legacy} is unchanged");
         assert!(
@@ -3232,7 +3240,10 @@ fn static_eligibility_rejects_overlay_cross_codec_caps_and_non_compressed() {
 
 // (C) The full mode × adaptive × static × GOP-probe consequence matrix.
 fn eligible_probe() -> GopProbe {
-    GopProbe::Eligible { duration_ms: 1200 }
+    GopProbe::Eligible {
+        duration_ms: 1200,
+        mode: Some((1920, 1080, 30.0)),
+    }
 }
 fn ineligible_probe() -> GopProbe {
     GopProbe::Ineligible { duration_ms: 900 }
@@ -3240,26 +3251,27 @@ fn ineligible_probe() -> GopProbe {
 fn unknown_probe() -> GopProbe {
     GopProbe::Unknown { duration_ms: 50 }
 }
+fn release_late_probe() -> GopProbe {
+    GopProbe::ReleaseLate { duration_ms: 1300 }
+}
 
 #[test]
 fn matrix_same_codec_overlay_resolves_to_transcode() {
-    // Overlay makes static ineligible; auto ⇒ transcode (no probe run).
+    // Overlay makes static ineligible; on ⇒ transcode (no probe run).
     let d = decide_passthrough(
-        VideoPassthrough::Auto,
+        VideoPassthrough::On,
         false,
         Err(PassthroughIneligible::OverlayEnabled),
-        || panic!("probe must NOT run when static-ineligible under auto"),
-    )
-    .unwrap();
+        || panic!("probe must NOT run when static-ineligible under on"),
+    );
     assert!(matches!(d, PassthroughDecision::Transcode { .. }));
 }
 
 #[test]
-fn matrix_adaptive_active_auto_transcodes_without_probe() {
-    let d = decide_passthrough(VideoPassthrough::Auto, true, Ok(uvc_h264()), || {
-        panic!("adaptive-active auto must NOT probe")
-    })
-    .unwrap();
+fn matrix_adaptive_active_on_transcodes_without_probe() {
+    let d = decide_passthrough(VideoPassthrough::On, true, Ok(uvc_h264()), || {
+        panic!("adaptive-active on must NOT probe")
+    });
     match d {
         PassthroughDecision::Transcode { log_reason, .. } => {
             assert_eq!(log_reason, "adaptive-active")
@@ -3268,35 +3280,55 @@ fn matrix_adaptive_active_auto_transcodes_without_probe() {
     }
 }
 
+/// Released CeraUI sends `auto` on every Start and a saved `force` as it is, so
+/// neither, nor `off`, may stream the camera's own bitrate: only `on` can.
 #[test]
-fn matrix_adaptive_active_force_passes_through() {
-    let d = decide_passthrough(
+fn matrix_only_on_can_pass_through() {
+    for mode in [
+        VideoPassthrough::Auto,
         VideoPassthrough::Force,
-        true,
-        Ok(uvc_h264()),
-        eligible_probe,
-    )
-    .unwrap();
-    assert!(matches!(d, PassthroughDecision::Passthrough { .. }));
+        VideoPassthrough::Off,
+    ] {
+        for (adaptive, reason) in [(false, "passthrough-off"), (true, "adaptive-active")] {
+            let reason = if mode == VideoPassthrough::Off {
+                "passthrough-off"
+            } else {
+                reason
+            };
+            assert_eq!(
+                decide_passthrough(mode, adaptive, Ok(uvc_h264()), || {
+                    panic!("{mode:?} must NOT probe")
+                }),
+                PassthroughDecision::Transcode {
+                    gop_probe_outcome: "skipped",
+                    gop_probe_ms: None,
+                    log_reason: reason,
+                },
+                "{mode:?} adaptive={adaptive}"
+            );
+        }
+    }
+    assert!(matches!(
+        decide_passthrough(VideoPassthrough::On, false, Ok(uvc_h264()), eligible_probe),
+        PassthroughDecision::Passthrough { .. }
+    ));
 }
 
 #[test]
-fn matrix_auto_gop_too_long_and_unknown_transcode() {
+fn matrix_on_gop_too_long_and_unknown_transcode() {
     let long = decide_passthrough(
-        VideoPassthrough::Auto,
+        VideoPassthrough::On,
         false,
         Ok(uvc_h264()),
         ineligible_probe,
-    )
-    .unwrap();
+    );
     match long {
         PassthroughDecision::Transcode {
             gop_probe_outcome, ..
         } => assert_eq!(gop_probe_outcome, "ineligible"),
         other => panic!("{other:?}"),
     }
-    let unknown =
-        decide_passthrough(VideoPassthrough::Auto, false, Ok(uvc_h264()), unknown_probe).unwrap();
+    let unknown = decide_passthrough(VideoPassthrough::On, false, Ok(uvc_h264()), unknown_probe);
     match unknown {
         PassthroughDecision::Transcode {
             gop_probe_outcome, ..
@@ -3305,64 +3337,37 @@ fn matrix_auto_gop_too_long_and_unknown_transcode() {
     }
 }
 
+/// A camera that cannot pass through re-encodes, naming why; no Start is refused.
 #[test]
-fn matrix_force_ineligible_is_typed_failure_naming_the_reason() {
-    // static overlay
-    assert_eq!(
-        decide_passthrough(
-            VideoPassthrough::Force,
-            false,
+fn matrix_on_never_refuses_a_start() {
+    let cases = [
+        (
             Err(PassthroughIneligible::OverlayEnabled),
-            eligible_probe
-        )
-        .unwrap_err()
-        .reason(),
-        "overlay-enabled"
-    );
-    // static caps
-    assert_eq!(
-        decide_passthrough(
-            VideoPassthrough::Force,
-            false,
+            eligible_probe as fn() -> GopProbe,
+            "overlay-enabled",
+        ),
+        (
             Err(PassthroughIneligible::CapsChange),
-            eligible_probe
-        )
-        .unwrap_err()
-        .reason(),
-        "caps-change"
-    );
-    // probe gop-too-long
-    assert_eq!(
-        decide_passthrough(
-            VideoPassthrough::Force,
-            false,
-            Ok(uvc_h264()),
-            ineligible_probe
-        )
-        .unwrap_err()
-        .reason(),
-        "gop-too-long"
-    );
-    // probe gop-unknown
-    assert_eq!(
-        decide_passthrough(
-            VideoPassthrough::Force,
-            false,
-            Ok(uvc_h264()),
-            unknown_probe
-        )
-        .unwrap_err()
-        .reason(),
-        "gop-unknown"
-    );
+            eligible_probe,
+            "caps-change",
+        ),
+        (Ok(uvc_h264()), ineligible_probe, "gop-too-long"),
+        (Ok(uvc_h264()), unknown_probe, "gop-unknown"),
+        (Ok(uvc_h264()), release_late_probe, "camera-close-slow"),
+    ];
+    for (static_result, probe, reason) in cases {
+        match decide_passthrough(VideoPassthrough::On, false, static_result, probe) {
+            PassthroughDecision::Transcode { log_reason, .. } => assert_eq!(log_reason, reason),
+            other => panic!("{reason}: expected transcode, got {other:?}"),
+        }
+    }
 }
 
 #[test]
 fn matrix_passthrough_off_transcodes_without_probe() {
     let d = decide_passthrough(VideoPassthrough::Off, false, Ok(uvc_h265()), || {
         panic!("off must NOT probe")
-    })
-    .unwrap();
+    });
     match d {
         PassthroughDecision::Transcode {
             gop_probe_outcome,
@@ -3379,17 +3384,16 @@ fn matrix_passthrough_off_transcodes_without_probe() {
 
 #[test]
 fn matrix_eligible_probe_enters_passthrough_with_the_matched_kind() {
-    let d = decide_passthrough(
-        VideoPassthrough::Auto,
-        false,
-        Ok(uvc_h265()),
-        eligible_probe,
-    )
-    .unwrap();
+    let d = decide_passthrough(VideoPassthrough::On, false, Ok(uvc_h265()), eligible_probe);
     match d {
-        PassthroughDecision::Passthrough { kind, gop_probe_ms } => {
+        PassthroughDecision::Passthrough {
+            kind,
+            gop_probe_ms,
+            mode,
+        } => {
             assert!(matches!(kind, InputKind::UvcH265 { .. }));
             assert_eq!(gop_probe_ms, 1200);
+            assert_eq!(mode, Some((1920, 1080, 30.0)), "the probe's measured mode");
         }
         other => panic!("{other:?}"),
     }
@@ -3399,22 +3403,30 @@ fn matrix_eligible_probe_enters_passthrough_with_the_matched_kind() {
 fn classify_gop_thresholds() {
     // ≤2s widest gap between ≥2 keyframes ⇒ eligible.
     assert!(matches!(
-        classify_gop(&[0, 1_000_000_000, 2_000_000_000], true, 2500),
-        GopProbe::Eligible { .. }
+        classify_gop(
+            &[0, 1_000_000_000, 2_000_000_000],
+            true,
+            2500,
+            Some((1280, 720, 30.0))
+        ),
+        GopProbe::Eligible {
+            mode: Some((1280, 720, _)),
+            ..
+        }
     ));
     // >2s gap ⇒ ineligible.
     assert!(matches!(
-        classify_gop(&[0, 3_000_000_000], true, 3100),
+        classify_gop(&[0, 3_000_000_000], true, 3100, None),
         GopProbe::Ineligible { .. }
     ));
     // frames seen but no cadence within the full window ⇒ ineligible (too long).
     assert!(matches!(
-        classify_gop(&[], true, GOP_PROBE_MAX.as_millis() as u64),
+        classify_gop(&[], true, GOP_PROBE_MAX.as_millis() as u64, None),
         GopProbe::Ineligible { .. }
     ));
     // nothing observed ⇒ unknown.
     assert!(matches!(
-        classify_gop(&[], false, 40),
+        classify_gop(&[], false, 40, None),
         GopProbe::Unknown { .. }
     ));
 }

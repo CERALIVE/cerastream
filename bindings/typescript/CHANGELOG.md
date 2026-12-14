@@ -31,7 +31,21 @@ disabled while the source repository is private. Manual `workflow_dispatch`
 defaults to `dry_run=true`; explicitly setting it to `false` publishes through
 the same gates without the tag-push-only CeraUI refresh notification.
 
-## [2026.12.2] - schema 0.31.0 (unreleased)
+## [2026.12.3] - schema 0.32.0 (unreleased)
+
+- `video_passthrough` accepts `"on"`, and `get-capabilities.features` lists
+  `VIDEO_PASSTHROUGH_ON_FEATURE` (`video-passthrough-on`) on engines that honor
+  it. Only `"on"` sends a camera's own stream untouched, and only with a fixed
+  bitrate; the camera then sets the bitrate. Send it only when the operator
+  turned passthrough on and the engine lists the feature.
+- `"auto"`, `"force"` and `"off"` always re-encode, as every released engine
+  did, and no value fails a Start any more. A camera that cannot pass through
+  re-encodes and `active_encode.route_reason` says why.
+- New route reason `camera-close-slow` in `ROUTE_REASONS`: the camera did not
+  confirm its close in time after the passthrough check, so the stream
+  re-encodes.
+
+## [2026.12.2] - schema 0.31.0 (published 2026-12-11)
 
 - When all 32 change receipt slots are occupied, the engine rejects a
   `change-config` request with `receipt: true` and returns

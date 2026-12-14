@@ -101,7 +101,7 @@ test('the client reads and acknowledges a receipt by its exact key', async () =>
 						payload = {
 							result: {
 								protocol: 'cerastream-ipc/1',
-								schema_version: '0.31.0',
+								schema_version: '0.32.0',
 								engine_version: 'test',
 								instance_id: key.instance_id,
 							},

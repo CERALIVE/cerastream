@@ -33,19 +33,31 @@ Two coordinated layers plus a schema contract:
   (`bitrate_control: "source-fixed"` + `reason: "passthrough"`), and streaming preview
   is unavailable (no encoder to tap) — the preview server reports `passthrough-active`.
 - **(C) Passthrough↔adaptive-bitrate policy** — config `video_passthrough:
-  "auto"|"force"|"off"` on `start` (additive; absent ⇒ `auto`). `auto` = passthrough
-  ONLY when adaptive bonded bitrate is inactive (fixed-bitrate session) AND eligibility
-  holds; with adaptive active it RESOLVES TO TRANSCODE (codec-matched, same-codec).
-  `force` = passthrough whenever eligible, else the stream start FAILS TYPED
-  (`cerastream.params.invalid` naming the reason) — never a silent transcode. `off` =
-  always transcode. Eligibility gates (`static_passthrough_eligibility` + the
-  `decide_passthrough` matrix): same codec, overlay off, requested caps ⊆ device caps,
+  "auto"|"force"|"off"|"on"` on `start` (additive; absent ⇒ `auto`). Only `on`
+  (0.32.0, feature `video-passthrough-on`; the operator's explicit opt-in, owner
+  decision 2026-12-14) passes through: ONLY when adaptive bonded bitrate is inactive
+  (fixed-bitrate session) AND eligibility holds, else it RESOLVES TO TRANSCODE
+  (codec-matched, same-codec) naming why. `auto` and `force` evaluate the static and
+  adaptive gates for their reason, never probe, and transcode (`passthrough-off`):
+  released CeraUI sends `auto` on every Start and a saved `force` as it is. `off` =
+  always transcode, no gates. No value fails a Start. Eligibility gates (`static_passthrough_eligibility` + the
+  `decide_passthrough` matrix): same codec, overlay off (an explicit request only:
+  `start` has no overlay field and the transcode graph's default `textoverlay` draws
+  no text; until 2026-12-14 the gate read an absent overlay as on, so no Start ever
+  reached passthrough), requested caps ⊆ device caps,
   compressed UVC kind, AND a MEASURED keyframe-cadence preflight — static caps cannot
   authorize passthrough, so `probe_gop` runs a bounded (≤4 s) parse-only capture and
   classifies ELIGIBLE (keyframe interval ≤ 2 s) / INELIGIBLE (`gop-too-long`) /
-  UNKNOWN (`gop-unknown`), fail-closed. `auto` × {ineligible,unknown} ⇒ transcode
-  (logged); `force` × {ineligible,unknown} ⇒ typed start failure naming the reason;
-  `off` ⇒ probe not run. Probe duration + outcome are reported in `active_encode`.
+  UNKNOWN (`gop-unknown`), fail-closed. `on` × {ineligible,unknown} ⇒ transcode
+  (logged); `off`/`auto`/`force` ⇒ probe not run. A probe whose camera does not
+  confirm its close within `RELEASE_WAIT` (250 ms) waits for that close
+  (`CaptureRelease::settle`, at most `GOP_PROBE_MAX` more and never past the build
+  budget) and transcodes
+  (`camera-close-slow`), as a Start did before the probe; a camera still open after
+  that is the Start's real failure. Probe duration + outcome are reported in `active_encode`;
+  a passthrough session's `active_encode.resolution`/`framerate` are the mode the
+  probe read from the capture's fixed caps (`probe::caps_mode`, the camera's own
+  when no size was requested), never the request's `640x480` fallback.
 - **Schema (additive, 0.5.0)** — `start.video_passthrough`; `active_encode.passthrough`
   + `gop_probe_outcome` + `gop_probe_ms`; `set-bitrate`/`reload-config` result
   `bitrate_control` + `reason`; `get-capabilities.features` (fail-closed negotiation —
@@ -59,8 +71,9 @@ Two coordinated layers plus a schema contract:
   first reached the registry in `2026.7.3` (published 2026-07-22, schema `0.8.0`).
 
 Anti-patterns: never passthrough with overlay on or a forced scale/rate change; never
-let the adaptive-bitrate loop silently think it adapted during passthrough; never let
-`force` silently transcode; never add elements to the MJPEG/raw graphs; do not
+let the adaptive-bitrate loop silently think it adapted during passthrough; never pass
+through on any value but `on`; never fail a Start because a camera cannot pass
+through; never add elements to the MJPEG/raw graphs; do not
 implement UVC XU bitrate control (the documented future unlock for adaptive passthrough
 — gstlibuvch264src has no bitrate property today).
 
