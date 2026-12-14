@@ -105,8 +105,12 @@ generated bindings live in the private `ffi` module; only `src/srt.rs` wraps the
 
 `SrtTransport::start` replicates ceracoder's `srt_client.c`: `SRTO_CONNTIMEO`,
 `SRTO_MAXBW=0`, `SRTO_OHEADBW=20`, `SRTO_LATENCY`, `SRTO_STREAMID` (when set),
-`SRTO_RETRANSMITALGO=1`, then `srt_connect`. `send` segments the payload into
-`srt_send` chunks (1316 full / 1128 reduced — ceracoder's `-r`). `stats` reads
+`SRTO_RETRANSMITALGO=1`, then `srt_connect`. One addition: `SRTO_MININPUTBW`
+(`TransportConfig::min_input_bw_kbps`, which the engine sets to the Start's bitrate
+ceiling). With `SRTO_MAXBW=0` libsrt paces at its measured input rate plus
+overhead; the floor keeps a low first measurement from queueing the frames that
+follow, a backlog the adaptive balancer reads as congestion. `send` segments the
+payload into `srt_send` chunks (1316 full / 1128 reduced — ceracoder's `-r`). `stats` reads
 `srt_bstats(clear=1)` + the `SRTO_SNDDATA` send-buffer depth into [`TransportStats`].
 It also carries cumulative received ACK + NAK packets as internal peer-feedback
 metadata. Advancing feedback distinguishes active loss recovery from a silent peer;

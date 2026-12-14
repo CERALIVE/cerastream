@@ -2,9 +2,10 @@
 //!
 //! It replicates ceracoder's `src/net/srt_client.c` call sequence verbatim:
 //! `srt_startup` → `srt_create_socket` → `srt_setsockflag`(`SRTO_MAXBW`=0 /
-//! `SRTO_OHEADBW`=20 / `SRTO_LATENCY` / `SRTO_STREAMID` / `SRTO_RETRANSMITALGO`=1)
-//! → `srt_connect`, plus the per-tick `srt_bstats(clear=1)` +
-//! `srt_getsockflag(SRTO_SNDDATA)` the 20 ms bitrate loop reads. The raw
+//! `SRTO_OHEADBW`=20 / `SRTO_LATENCY` / `SRTO_STREAMID` / `SRTO_RETRANSMITALGO`=1,
+//! plus our `SRTO_MININPUTBW` floor when configured) → `srt_connect`, plus the
+//! per-tick `srt_bstats(clear=1)` + `srt_getsockflag(SRTO_SNDDATA)` the 20 ms
+//! bitrate loop reads. The raw
 //! `SRTSOCKET` (an `i32`) is handed back to [`SrtTransport`](crate::SrtTransport),
 //! which shares it lock-free across the send and stats threads exactly as the C
 //! does (libsrt locks internally).
@@ -275,6 +276,11 @@ impl Candidate {
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MAXBW, &max_bw)?;
             let ohead: i32 = SRT_MAX_OHEAD;
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_OHEADBW, &ohead)?;
+            if let Some(kbps) = cfg.min_input_bw_kbps {
+                // libsrt takes the input-rate floor in bytes per second.
+                let floor: i64 = i64::from(kbps) * 1000 / 8;
+                set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW, &floor)?;
+            }
             set_latency_flag(cfg, |ms| set_flag(sock, ffi::SRT_SOCKOPT_SRTO_LATENCY, &ms))?;
             if let Some(stream_id) = &cfg.stream_id {
                 let bytes = stream_id.as_bytes();
@@ -662,11 +668,11 @@ mod fec_tests {
 /// [`connect`] actually applied rather than what it was asked to apply. Test-gated
 /// and next to the FFI it wraps — production reads only `SRTO_SNDDATA`.
 #[cfg(test)]
-pub(crate) fn read_i32_flag(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Result<i32, i32> {
-    let mut val: c_int = 0;
-    let mut len = std::mem::size_of::<c_int>() as c_int;
-    // SAFETY: `sock` is a live SRT socket and `val` is the `int` width every
-    // scalar SRTO_* option this helper is used with expects.
+pub(crate) fn read_flag<T: Default>(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Result<T, i32> {
+    let mut val = T::default();
+    let mut len = std::mem::size_of::<T>() as c_int;
+    // SAFETY: `sock` is a live SRT socket and the caller picks `T` to match the
+    // option's scalar width (`int`, or `int64_t` for the bandwidth options).
     let rc = unsafe {
         ffi::srt_getsockflag(
             sock,

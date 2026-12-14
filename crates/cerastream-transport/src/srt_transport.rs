@@ -566,7 +566,7 @@ impl SrtTransport {
 #[cfg(test)]
 mod connect_timeout_tests {
     use super::*;
-    use crate::srt::read_i32_flag;
+    use crate::srt::read_flag;
     use crate::srt::test_listener::Listener;
     use crate::transport::TransportConfig;
 
@@ -629,7 +629,7 @@ mod connect_timeout_tests {
                     .start(&cfg)
                     .expect("connect to in-process listener");
                 let sock = transport.live_socket().expect("a live socket after start");
-                let applied = read_i32_flag(sock, ffi::SRT_SOCKOPT_SRTO_CONNTIMEO)
+                let applied = read_flag::<i32>(sock, ffi::SRT_SOCKOPT_SRTO_CONNTIMEO)
                     .expect("SRTO_CONNTIMEO is readable on a live socket");
                 drop(transport);
                 drop(listener);
@@ -642,6 +642,39 @@ mod connect_timeout_tests {
                 "{} connected with SRTO_CONNTIMEO={applied} ms, not its {} ms budget",
                 role.name(),
                 role.connect_timeout_ms()
+            );
+        }
+    }
+
+    /// The input-rate floor reaches the live socket as `SRTO_MININPUTBW` in bytes
+    /// per second; a config without one keeps libsrt's 0. On Rock, HDMI Starts
+    /// queued 36-46 packets in the first second at a 10 ms RTT because libsrt
+    /// paced at its low first estimate, and that backlog sent the adaptive target
+    /// to its floor. Before the fix the floored config also read 0.
+    #[test]
+    fn the_input_rate_floor_reaches_the_live_socket() {
+        for (floor_kbps, expected) in [(None, 0_i64), (Some(5_000), 625_000)] {
+            let applied = {
+                let listener = Listener::bind();
+                let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+                let mut cfg = TransportConfig::loopback(listener.port).with_latency_ms(200);
+                if let Some(kbps) = floor_kbps {
+                    cfg = cfg.with_min_input_bw_kbps(kbps);
+                }
+                transport
+                    .start(&cfg)
+                    .expect("connect to in-process listener");
+                let sock = transport.live_socket().expect("a live socket after start");
+                let applied = read_flag::<i64>(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW)
+                    .expect("SRTO_MININPUTBW is readable on a live socket");
+                drop(transport);
+                drop(listener);
+                applied
+            };
+
+            assert_eq!(
+                applied, expected,
+                "a {floor_kbps:?} kbps floor connected with SRTO_MININPUTBW={applied} B/s"
             );
         }
     }

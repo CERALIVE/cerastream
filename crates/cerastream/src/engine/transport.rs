@@ -292,8 +292,12 @@ impl EgressCtx {
 // === IMPL ENGINE (methods) ===
 impl Engine {
     pub(crate) fn transport_config(&self, params: &StartParams) -> TransportConfig {
+        // Pace SRT at no less than the ceiling: libsrt paces at its measured input
+        // rate, which reads low when a Start sends little at first (HDMI), and the
+        // frames that queue behind that estimate drop the adaptive target to its floor.
         let mut cfg = TransportConfig::new(params.srt.host.clone(), params.srt.port)
-            .with_latency_ms(params.srt.latency_ms as i32);
+            .with_latency_ms(params.srt.latency_ms as i32)
+            .with_min_input_bw_kbps(params.bitrate.max_bitrate);
         if let Some(max) = params.srt.latency_max_ms {
             cfg = cfg.with_latency_max_ms(max);
         }
@@ -349,5 +353,30 @@ impl Engine {
             Some(EgressReconnectOutcome::Finished(outcome)) => Some(outcome),
             Some(EgressReconnectOutcome::Recovered) | None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cerastream_core::config::Config;
+    use cerastream_hal::HardwareKind;
+
+    use super::*;
+
+    /// The Start's ceiling is SRT's input-rate floor, so a Start whose first
+    /// libsrt sample sees little data cannot leave its frames queued behind it.
+    #[test]
+    fn the_start_ceiling_is_the_srt_input_rate_floor() {
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let params: StartParams = serde_json::from_value(serde_json::json!({
+            "pipeline": "hdmi",
+            "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 2000},
+            "bitrate": {"min_bitrate": 300, "max_bitrate": 5000}
+        }))
+        .unwrap();
+        assert_eq!(
+            engine.transport_config(&params).min_input_bw_kbps,
+            Some(5000)
+        );
     }
 }
