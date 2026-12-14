@@ -483,7 +483,7 @@ impl Engine {
             return Ok(None);
         };
         let ready = available_admitted_with(self.plan, &self.ready_trial_spec(), admit)?;
-        let devices = super::devices::capture_video_devices(&self.device_registry_guard());
+        let devices = self.build_cameras();
         validate_request_with(self.plan, primary_input_id, config, &devices, ready).map(Some)
     }
 }

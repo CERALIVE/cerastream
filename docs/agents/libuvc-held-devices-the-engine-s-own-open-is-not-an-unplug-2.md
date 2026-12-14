@@ -45,6 +45,20 @@ of "is this device present" union that set over the registry snapshot.
 - **Nothing is held while idle.** No live leg ⇒ empty set ⇒ a real unplug between
   sessions reports lost exactly as before.
 
+**The gap outlasts the hold.** Discovery lists a camera again only about half a
+second after libuvc closes it. An Apply rebuilds the stream at once, and so does
+its rollback, so each looked for the cameras the old graph had just closed, found
+none, and the stream ended. An automatic rebuild (`internal_transition.rs`) did the
+same and stayed on standby, waiting for no camera.
+
+`Inner::rebuild_cameras` therefore keeps the cameras that were present when the
+change claimed the stream, until that claim ends, and `Engine::build_cameras` puts
+them back for every graph it builds. An automatic rebuild keeps only the held ones:
+it must not wait for the discovery lock before its teardown. A row on the same USB
+port with the same product is that camera under a new number, so it is dropped, and
+the build keeps the ID it was asked for. Only opening such a camera again can tell
+whether it is still there. A Start that replaces no live graph asks discovery alone.
+
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
 holds nothing once it closes, but its row is still missing then:

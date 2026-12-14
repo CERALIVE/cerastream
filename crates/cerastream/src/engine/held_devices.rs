@@ -190,12 +190,20 @@ impl Engine {
             .is_some_and(|row| stable_identity(row) == stable_identity(device))
     }
 
-    /// The cameras a Start builds its legs from, in discovery's order: its rows,
+    /// The cameras a graph can be built from, in discovery's order: its rows, plus,
+    /// when the graph replaces a live one, those that were here before. Only opening
+    /// one again can tell whether it is still there.
+    pub(super) fn build_cameras(&self) -> Vec<DiscoveredDevice> {
+        let present = capture_video_devices(&self.device_registry_guard());
+        put_back(present, &self.inner.lock().rebuild_cameras)
+    }
+
+    /// The cameras a Start builds its legs from, in discovery's order: [`Self::build_cameras`],
     /// plus the camera this Start's own GOP probe just opened and closed, or, when a
     /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
     /// one again can tell whether it is still there.
     pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
-        let present = capture_video_devices(&self.device_registry_guard());
+        let present = self.build_cameras();
         let suspended = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_deref().cloned();
@@ -470,6 +478,61 @@ mod tests {
             by_type("video/x-h264"),
             vec![dual_format_entries()[1].clone()],
             "an unanswered media type is still carried, not erased",
+        );
+    }
+
+    /// A camera as discovery lists it: its ID, its USB port and its product.
+    fn plugged(id: &str, port: &str, product: &str) -> DiscoveredDevice {
+        let mut camera = DiscoveredDevice::video(product, id).with_physical_group_id(port);
+        camera.platform_hints.vendor_id = Some("2ca3".into());
+        camera.platform_hints.product_id = Some(product.into());
+        camera
+    }
+
+    #[test]
+    fn a_camera_put_back_keeps_its_id_and_is_there_once() {
+        let known = [
+            plugged("/dev/video2", "usb:5-1", "0023"),
+            plugged("/dev/video3", "usb:6-1", "0023"),
+        ];
+        for (case, listed) in [
+            ("not listed yet", vec![]),
+            ("listed as before", known.to_vec()),
+            (
+                "listed under a lower number",
+                vec![plugged("/dev/video1", "usb:6-1", "0023"), known[0].clone()],
+            ),
+            (
+                "two of one model swapped numbers",
+                vec![
+                    plugged("/dev/video2", "usb:6-1", "0023"),
+                    plugged("/dev/video3", "usb:5-1", "0023"),
+                ],
+            ),
+        ] {
+            assert_eq!(put_back(listed, &known), known, "{case}");
+        }
+    }
+
+    #[test]
+    fn only_a_camera_that_was_here_is_put_back() {
+        let a = plugged("/dev/video2", "usb:5-1", "0023");
+        // Another model on its port, its model on another port, and no USB at all.
+        for new in [
+            plugged("/dev/video1", "usb:5-1", "0044"),
+            plugged("/dev/video1", "usb:7-1", "0023"),
+            DiscoveredDevice::video("HDMI", "/dev/video0"),
+        ] {
+            assert_eq!(
+                put_back(vec![new.clone()], std::slice::from_ref(&a)),
+                [new, a.clone()]
+            );
+        }
+        let nodes = [a, plugged("/dev/video3", "usb:5-1", "0023")];
+        assert_eq!(
+            put_back(nodes.to_vec(), &nodes),
+            nodes,
+            "two nodes of one camera"
         );
     }
 }

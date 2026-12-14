@@ -228,6 +228,8 @@ fn race_start_params() -> StartParams {
 mod attempt_start;
 #[path = "capture_default_geometry.rs"]
 mod capture_default_geometry;
+#[path = "live_apply_camera_return.rs"]
+mod live_apply_camera_return;
 #[path = "network_default_geometry.rs"]
 mod network_default_geometry;
 #[path = "passthrough_probe.rs"]
