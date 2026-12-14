@@ -66,6 +66,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
 | Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
+| Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
 | RK3588 normalization | [RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
 | Composition graph | [RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |

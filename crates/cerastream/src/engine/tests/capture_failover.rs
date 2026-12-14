@@ -285,14 +285,21 @@ fn no_capture_candidate_keeps_the_existing_last_resort() {
 
 #[test]
 fn the_switch_roster_reports_each_capture_target_source_mode() {
-    let engine = fake_engine(
-        vec![
-            camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001"),
-            camera("backup", "image/jpeg", Resolution::P1080, "30/1"),
-        ],
-        None,
-    );
+    let engine = mode_test_engine(vec![
+        camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001"),
+        camera("backup", "image/jpeg", Resolution::P1080, "30/1"),
+    ]);
     let session = built_session(&engine, "chosen");
+    set_capture_caps(
+        &session,
+        "chosen",
+        "image/jpeg,width=3840,height=2160,framerate=60000/1001",
+    );
+    set_capture_caps(
+        &session,
+        "backup",
+        "image/jpeg,width=1920,height=1080,framerate=30/1",
+    );
     let targets = session.switch_targets();
     let chosen = targets
         .iter()
@@ -308,7 +315,7 @@ fn the_switch_roster_reports_each_capture_target_source_mode() {
             chosen.source_height,
             chosen.source_framerate
         ),
-        (Some(3840), Some(2160), Some(59.94))
+        (Some(3840), Some(2160), Some(60_000.0 / 1001.0))
     );
     assert_eq!(
         (
@@ -322,6 +329,96 @@ fn the_switch_roster_reports_each_capture_target_source_mode() {
         .iter()
         .filter(|target| target.input_id == "a" || target.input_id == "b")
         .all(|target| target.source_width.is_none()));
+}
+
+fn mode_test_engine(devices: Vec<DiscoveredDevice>) -> Engine {
+    use cerastream_core::graph::{ElementSpec, GraphSpec};
+
+    let engine = fake_engine(devices, None);
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, _, index| {
+        // A passive head accepts a sticky CAPS event without starting a source task.
+        let mut spec = GraphSpec::new();
+        spec.push(ElementSpec::new("identity"));
+        spec.push(ElementSpec::new("queue"));
+        spec.link(0, 1);
+        super::capture::realize_capture_leg(pipeline, switch, &spec, index).map(Some)
+    }));
+    engine
+}
+
+fn set_capture_caps(session: &Session, id: &str, caps: &str) {
+    let leg = session.legs.iter().find(|leg| leg.id == id).unwrap();
+    let pad = leg.elements[0].static_pad("src").unwrap();
+    pad.set_active(true).unwrap();
+    pad.store_sticky_event(&gstreamer::event::StreamStart::new(id))
+        .unwrap();
+    pad.store_sticky_event(&gstreamer::event::Caps::new(&caps.parse().unwrap()))
+        .unwrap();
+}
+
+fn unsaved_hdmi_session() -> Session {
+    let engine = mode_test_engine(vec![camera(
+        "hdmi",
+        "video/x-raw",
+        Resolution::P720,
+        "30/1",
+    )]);
+    let mut start = request("hdmi");
+    start.pipeline = "hdmi".into();
+    start.resolution = None;
+    start.framerate = None;
+    engine.build_session(&start).expect("fake HDMI session")
+}
+
+#[test]
+fn the_switch_roster_reports_negotiated_hdmi_with_no_saved_resolution() {
+    let session = unsaved_hdmi_session();
+    set_capture_caps(
+        &session,
+        "hdmi",
+        "video/x-raw,width=1920,height=1080,framerate=60000/1001",
+    );
+
+    let targets = session.list_switch_targets().switch_targets;
+    let encode = session.active_encode();
+    assert_eq!(encode.framerate, 30.0);
+    assert_eq!(encode.switch_targets, Some(targets.clone()));
+    let target = targets
+        .iter()
+        .find(|target| target.input_id == "hdmi")
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(target).unwrap(),
+        serde_json::json!({
+            "input_id": "hdmi", "kind": "capture",
+            "source_width": 1920, "source_height": 1080,
+            "source_framerate": 60_000.0 / 1001.0
+        })
+    );
+}
+
+#[test]
+fn the_switch_roster_omits_unknown_hdmi_mode() {
+    let session = unsaved_hdmi_session();
+    for caps in [
+        None,
+        Some("video/x-raw,width=1920,height=1080,framerate=0/1"),
+    ] {
+        if let Some(caps) = caps {
+            set_capture_caps(&session, "hdmi", caps);
+        }
+
+        let targets = session.list_switch_targets().switch_targets;
+        let target = targets
+            .iter()
+            .find(|target| target.input_id == "hdmi")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(target).unwrap(),
+            serde_json::json!({ "input_id": "hdmi", "kind": "capture" }),
+            "{caps:?}",
+        );
+    }
 }
 
 #[test]

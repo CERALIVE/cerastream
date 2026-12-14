@@ -40,18 +40,15 @@ this producer candidate.
 Two additions from the capture-failover-resilience effort, both additive and
 both host-verified only:
 
-**`source_width`, `source_height`, `source_framerate`.** Each capture target may
-carry the REAL mode its camera is opened at, separate from the program encode
-geometry and rate. They are filled from `Leg.source_mode` through
-`framerate_to_wire()` (`session_switch.rs`), which is the verdict of
-`capture/source_mode.rs::resolve_source_mode` for a non-selected backup leg (the
-highest advertised rate and geometry no larger than the session's) and the
-session mode for the selected leg when its ladder can reach it. Synthetic and
-network targets carry none of the three. Absence means unknown, never native: a
-0.20.0 binding strips the fields and keeps the roster. The same verdict feeds
-`active_encode.capture.active_source` and the ranked failover selector, so a
-consumer can tell a 1080p30 backup apart from the 2160p59.94 program it is
-being retimed into. See
+**`source_width`, `source_height`, `source_framerate`.** The roster reports the
+capture leg's negotiated source caps before decode, scaling and retiming, not the
+encoder mode or the device's advertised ladder. All three fields are omitted
+until fixed caps provide positive dimensions and frame rate. Synthetic and
+network targets omit them as before. Absence means unknown, never native: a
+0.20.0 binding strips the fields and keeps the roster. Reading the source pad's
+current caps does not open the device or renegotiate the graph. The capture
+plan's `Leg.source_mode` verdict still feeds failover ranking and
+`active_encode.capture.active_source`; it is not evidence for a roster label. See
 [`capture-leg-resilience.md` §12](capture-leg-resilience.md#12-backup-source-modes-and-retime-reporting).
 
 **The standby leg is never a target.** A transcode switching session now always
