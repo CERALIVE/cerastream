@@ -4,7 +4,8 @@
 //! `srt_startup` → `srt_create_socket` → `srt_setsockflag`(`SRTO_MAXBW`=0 /
 //! `SRTO_OHEADBW`=20 / `SRTO_LATENCY` / `SRTO_STREAMID` / `SRTO_RETRANSMITALGO`=1)
 //! → `srt_connect`, plus the per-tick `srt_bstats(clear=1)` +
-//! `srt_getsockflag(SRTO_SNDDATA)` the 20 ms bitrate loop reads. The raw
+//! `srt_getsockflag(SRTO_SNDDATA)` the 20 ms bitrate loop reads. One addition is
+//! ours: the `SRTO_MININPUTBW` pacing floor, set on a connected socket. The raw
 //! `SRTSOCKET` (an `i32`) is handed back to [`SrtTransport`](crate::SrtTransport),
 //! which shares it lock-free across the send and stats threads exactly as the C
 //! does (libsrt locks internally).
@@ -407,6 +408,25 @@ pub unsafe fn snd_data(sock: ffi::SRTSOCKET) -> Result<i32, i32> {
     }
 }
 
+/// Floor libsrt's input-rate estimate (`SRTO_MININPUTBW`) at `kbps`. With
+/// `SRTO_MAXBW`=0 libsrt paces at max(floor, measured input) plus `SRTO_OHEADBW`,
+/// and a connected socket re-derives that pace as soon as it takes the option.
+/// Returns the libsrt error code on refusal (a closed or broken socket).
+///
+/// Never call this while another thread can be in `srt_send` on `sock`. libsrt
+/// takes the connection lock and then waits for the send lock, which an `srt_send`
+/// on a full buffer keeps until an ACK frees space, and processing that ACK needs
+/// the connection lock: neither call ever returns, and the stream stops for good.
+///
+/// # Safety
+/// `sock` must be an SRT socket handle.
+pub unsafe fn set_input_rate_floor(sock: ffi::SRTSOCKET, kbps: u32) -> Result<(), i32> {
+    // libsrt takes the floor in bytes per second.
+    let floor = i64::from(kbps) * 1000 / 8;
+    set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW, &floor)
+        .map_err(|_| ffi::srt_getlasterror(std::ptr::null_mut()))
+}
+
 /// Close an SRT socket. Safe to call on an already-closed / invalid handle.
 /// Returns the libsrt error code (also logged) if `srt_close` reports non-zero;
 /// `Ok(())` when the handle was already invalid or the close succeeded.
@@ -662,11 +682,11 @@ mod fec_tests {
 /// [`connect`] actually applied rather than what it was asked to apply. Test-gated
 /// and next to the FFI it wraps — production reads only `SRTO_SNDDATA`.
 #[cfg(test)]
-pub(crate) fn read_i32_flag(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Result<i32, i32> {
-    let mut val: c_int = 0;
-    let mut len = std::mem::size_of::<c_int>() as c_int;
-    // SAFETY: `sock` is a live SRT socket and `val` is the `int` width every
-    // scalar SRTO_* option this helper is used with expects.
+pub(crate) fn read_flag<T: Default>(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Result<T, i32> {
+    let mut val = T::default();
+    let mut len = std::mem::size_of::<T>() as c_int;
+    // SAFETY: `sock` is a live SRT socket and the caller picks `T` to match the
+    // option's scalar width (`int`, or `int64_t` for the bandwidth options).
     let rc = unsafe {
         ffi::srt_getsockflag(
             sock,

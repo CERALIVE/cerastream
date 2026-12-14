@@ -275,6 +275,13 @@ all socket options, but the FFI layer wraps the same `srt_setsockflag` calls. Th
 the stream format or `ingest-proxy` behavior — it affects retransmission scheduling
 on the sender side only.
 
+cerastream also sets `SRTO_MININPUTBW`, which ceracoder left at 0, to the adaptive
+controller's current bitrate target (in bytes per second): the ceiling at Start,
+then every target change (applied by the sending thread with its next packet), and
+again on each reconnect. It floors libsrt's input-rate estimate, so sender pacing
+never falls below the target. Passthrough sessions leave it at 0. Like
+`SRTO_OHEADBW` it is sender-side pacing only and never reaches the receiver.
+
 ### Analysis
 
 The socket option set is functionally identical. `irl-srt-server` (the receiver) and
@@ -312,7 +319,7 @@ These are additive constraints on the Task 24 transport implementation, not bloc
 
 2. **Reconnect observable behavior:** The Rust reconnect controller MUST preserve: bounded exponential backoff, stable `SRTO_STREAMID` across reconnects (same value from `TransportConfig`), permanent vs transient SRT reject classification, and systemd escalation on exhaustion. Deviating risks false `DISCONNECTED` events in `ingest-proxy` and premature stream-loss timer firing.
 
-3. **SRT socket option parity:** Task 24's `SrtDirect` and `SrtlaFeed` impls MUST set `SRTO_LATENCY`, `SRTO_STREAMID` (when `Some`), `SRTO_RETRANSMITALGO = 1`, and `SRTO_MAXBW = 0` — matching the ceracoder socket option set.
+3. **SRT socket option parity:** Task 24's `SrtDirect` and `SrtlaFeed` impls MUST set `SRTO_LATENCY`, `SRTO_STREAMID` (when `Some`), `SRTO_RETRANSMITALGO = 1`, and `SRTO_MAXBW = 0` — matching the ceracoder socket option set. The one addition, `SRTO_MININPUTBW` at the encoder's bitrate target, is sender pacing only.
 
 ---
 

@@ -487,6 +487,17 @@ impl Engine {
             return Err(EngineError::StartCancelled);
         }
 
+        // SRT paces at no less than where the bitrate loop's target begins, the
+        // ceiling: libsrt's first rate estimate measures what a Start sends first,
+        // and a dark HDMI second measured low enough to queue the frames behind
+        // it. The loop then moves the floor with the target. Passthrough has no
+        // target, so libsrt keeps pacing at its measured rate.
+        if session.encoder.is_some() {
+            session
+                .transport
+                .set_input_rate_floor(session.bounds.get().max_kbps);
+        }
+
         // Offload the transport connect off the async worker: the SRT/SRTLA
         // handshake can block for seconds on a flaky link, and every other IPC
         // call (and the watchdog ping) must stay answerable meanwhile. The

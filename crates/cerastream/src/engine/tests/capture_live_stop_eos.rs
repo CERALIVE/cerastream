@@ -97,6 +97,13 @@ fn live_eos_stop_drains_passthrough_built_with_an_encoded_camera() {
     let pipeline = &session.0.pipeline;
     let program = &session.0.program_sink;
     pipeline.set_state(gst::State::Playing).unwrap();
+    // The first program buffer arrives while the appsink is still prerolling. A
+    // camera ending then posts its error into the pending state change, which
+    // GStreamer abandons: the appsink never plays, so no EOS can drain.
+    assert_eq!(
+        pipeline.state(gst::ClockTime::try_from(BOUND).unwrap()).1,
+        gst::State::Playing
+    );
     wait_for_output(&program.static_pad("sink").unwrap());
     let source = pipeline
         .iterate_elements()

@@ -390,6 +390,9 @@ pub(crate) fn bitrate_loop(
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }
+        // SRT paces at 1.2 x max(floor, measured input). Following the target down
+        // keeps a weak bond's retransmissions within what the controller allows.
+        transport.set_input_rate_floor(target_kbps);
 
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
             last_pub = now;
