@@ -740,6 +740,8 @@ session legs, independently of capture discovery and idle capabilities. Passthro
 and composition explicitly report no program-switch targets. A rebuilt capture
 completes its recovery FSM transition before returning to the roster; automatic
 promotion never changes the pad or reports a selection the FSM refused.
+A capture row reports the negotiated source dimensions and frame rate before
+scaling or retiming. If the source mode is unknown, the mode fields are omitted.
 The release pair is engine **2026.9.3** / bindings **2026.9.6**, carrying schema
 **0.18.0**; consumers must install the published registry artifact, never a local
 link. Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
