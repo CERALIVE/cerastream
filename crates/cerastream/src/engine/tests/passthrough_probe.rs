@@ -10,9 +10,12 @@ use super::*;
 use gstreamer::glib;
 use gstreamer::subclass::prelude::*;
 
+use crate::engine::capture_rebind::bus_error::CaptureErrorRouter;
 use crate::engine::capture_resilience_tests::realize_fake_playable;
 use crate::engine::mic_routes::{tests::Fixture, CaptureRelease};
+use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 use crate::engine::probe::probe_gop;
+use crate::engine::STANDBY_LEG_ID;
 
 /// What the next `libuvch264src` delivers, always 640x360 at 30 fps.
 struct Stand {
@@ -21,6 +24,10 @@ struct Stand {
     live: bool,
     /// The discovery row its open removes.
     row: Option<(Arc<std::sync::Mutex<DeviceRegistry>>, String)>,
+    /// The row discovery lists once it is closed again.
+    returns_as: Option<DiscoveredDevice>,
+    /// It is unplugged: opening it fails.
+    gone: bool,
 }
 
 static CAMERA: parking_lot::Mutex<Option<Stand>> = parking_lot::Mutex::new(None);
@@ -38,6 +45,17 @@ mod camera {
         type ParentType = gst::Bin;
     }
     impl ObjectImpl for Camera {
+        /// The selector of a camera with USB IDs. One stand-in answers to them all.
+        fn properties() -> &'static [glib::ParamSpec] {
+            static PROPERTIES: std::sync::OnceLock<Vec<glib::ParamSpec>> =
+                std::sync::OnceLock::new();
+            PROPERTIES.get_or_init(|| vec![glib::ParamSpecString::builder("index").build()])
+        }
+        fn set_property(&self, _: usize, _: &glib::Value, _: &glib::ParamSpec) {}
+        fn property(&self, _: usize, _: &glib::ParamSpec) -> glib::Value {
+            None::<String>.to_value()
+        }
+
         fn constructed(&self) {
             self.parent_constructed();
             let stand = CAMERA.lock();
@@ -93,14 +111,30 @@ mod camera {
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if step == gst::StateChange::ReadyToPaused {
-                if let Some((registry, id)) = &CAMERA.lock().as_ref().unwrap().row {
+                let stand = CAMERA.lock();
+                let stand = stand.as_ref().unwrap();
+                if stand.gone {
+                    return Err(gst::StateChangeError);
+                }
+                if let Some((registry, id)) = &stand.row {
                     let mut registry = registry.lock().unwrap();
                     let now = Instant::now();
                     registry.observe_removed(id, now);
                     registry.flush(now);
                 }
             }
-            self.parent_change_state(step)
+            let done = self.parent_change_state(step);
+            if step == gst::StateChange::PausedToReady {
+                let stand = CAMERA.lock();
+                let stand = stand.as_ref().unwrap();
+                if let (Some((registry, _)), Some(row)) = (&stand.row, &stand.returns_as) {
+                    let mut registry = registry.lock().unwrap();
+                    let now = Instant::now();
+                    registry.observe_video(row.clone(), now);
+                    registry.flush(now);
+                }
+            }
+            done
         }
     }
     impl BinImpl for Camera {}
@@ -156,6 +190,8 @@ fn the_probe_measures_the_keyframe_interval_of_the_camera_it_opens() {
                     keyframe_every,
                     live: false,
                     row: None,
+                    returns_as: None,
+                    gone: false,
                 });
                 let probe = probe_gop(&kind, owner).expect("the probe runs");
                 let case = format!("{encoder}, a keyframe every {keyframe_every} frames");
@@ -187,6 +223,8 @@ fn two_cameras(fixture: &Fixture, opened: &str, keyframe_every: u32, live: bool)
         keyframe_every,
         live,
         row: Some((engine.device_registry(), opened.into())),
+        returns_as: None,
+        gone: false,
     });
     engine
 }
@@ -288,4 +326,222 @@ async fn a_camera_with_sparse_keyframes_is_re_encoded_not_swapped_for_another() 
         );
         assert_eq!(encode.active_input.as_deref(), Some(camera));
     }
+}
+
+/// A camera of the one model these tests use, as discovery lists it.
+fn unit(id: &str, port: &str) -> DiscoveredDevice {
+    let mut camera = DiscoveredDevice {
+        id: id.into(),
+        ..dual_codec_device()
+    }
+    .with_physical_group_id(port);
+    camera.platform_hints.vendor_id = Some("2ca3".into());
+    camera.platform_hints.product_id = Some("0023".into());
+    camera
+}
+
+/// Discovery can list the closed camera again before the legs are built, under the
+/// lowest free number. That is one camera, and the Start keeps the ID it was picked by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probed_camera_listed_again_under_another_number_gets_one_leg() {
+    if !in_own_process("a_probed_camera_listed_again_under_another_number_gets_one_leg") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = two_cameras(&fixture, "rear", 90, false);
+    *engine.device_registry_guard() =
+        registry_with_devices(vec![unit("front", "usb:5-1"), unit("rear", "usb:6-1")]);
+    CAMERA.lock().as_mut().unwrap().returns_as = Some(unit("a-lower-number", "usb:6-1"));
+    let legs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    engine.set_test_leg_realizer(Arc::new({
+        let legs = Arc::clone(&legs);
+        move |pipeline, switch, id, index| {
+            legs.lock().push(id.to_string());
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
+        }
+    }));
+    engine
+        .start(start_params(Some("rear")))
+        .await
+        .expect("the Start re-encodes");
+    let encode = started(&engine);
+    engine.stop(None).await.expect("the stream stops");
+    assert_eq!(encode.route_reason.as_deref(), Some("gop-too-long"));
+    assert_eq!(*legs.lock(), ["front", "rear"]);
+    assert_eq!(encode.active_input.as_deref(), Some("rear"));
+}
+
+/// The rear camera of two, or the only one, passing through.
+async fn passing_through(fixture: &Fixture, alone: bool) -> Arc<Engine> {
+    let engine = two_cameras(fixture, "rear", 10, true);
+    let mut rear = unit("rear", "usb:6-1");
+    rear.serial = Some("rear".into());
+    let mut cameras = vec![rear];
+    if !alone {
+        cameras.push(unit("front", "usb:5-1"));
+    }
+    *engine.device_registry_guard() = registry_with_devices(cameras);
+    // A re-encoding leg opens its camera through libuvc too.
+    engine.set_test_leg_realizer(Arc::new({
+        let registry = engine.device_registry();
+        move |pipeline, switch, id, index| {
+            {
+                let mut registry = registry.lock().unwrap();
+                let now = Instant::now();
+                registry.observe_removed(id, now);
+                registry.flush(now);
+            }
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
+        }
+    }));
+    engine
+        .start(start_params(Some("rear")))
+        .await
+        .expect("the Start passes through");
+    assert_eq!(started(&engine).passthrough, Some(true));
+    Arc::new(engine)
+}
+
+/// The cable is pulled: the source posts its error, as libuvc's read does.
+fn unplug(engine: &Engine) {
+    CAMERA.lock().as_mut().unwrap().gone = true;
+    let source = {
+        let inner = engine.inner.lock();
+        let pipeline = &inner.session.as_ref().unwrap().pipeline;
+        pipeline
+            .children()
+            .into_iter()
+            .find(|element| element.name().starts_with("passthrough:rear:"))
+            .expect("the source names its camera")
+    };
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
+    assert!(router
+        .route(Some(source.upcast_ref()), "unplugged")
+        .is_none());
+}
+
+/// The cable is back and discovery lists the camera, on a port and number of its own.
+fn replug(engine: &Engine, id: &str, port: &str) {
+    CAMERA.lock().as_mut().unwrap().gone = false;
+    let mut camera = unit(id, port);
+    camera.serial = Some("rear".into());
+    {
+        let mut registry = engine.device_registry_guard();
+        let now = Instant::now();
+        registry.observe_video(camera, now);
+        registry.flush(now);
+    }
+    engine.capture_rebind_tick();
+}
+
+/// Run the one transition that is queued, to its end.
+async fn transition(engine: &Arc<Engine>) {
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    *engine.recovery_clear_barrier.lock() = Some((ended, held));
+    assert!(
+        engine.internal_transition_tick(&tokio::runtime::Handle::current()),
+        "a transition is queued"
+    );
+    tokio::time::timeout(GOP_PROBE_MAX * 4, end)
+        .await
+        .expect("the transition ends")
+        .unwrap();
+    resume.send(()).unwrap();
+}
+
+/// The camera has been back for the dwell that a resume asks for.
+fn after_the_dwell() -> Instant {
+    Instant::now() + Duration::from_millis(RESUME_STABLE_DWELL_MS)
+}
+
+fn waiting_for(engine: &Engine) -> Vec<String> {
+    let inner = engine.inner.lock();
+    inner.session.as_ref().unwrap().degraded_inputs.clone()
+}
+
+/// Every other camera loss is followed by a rejoin. The stream that stands in for
+/// passthrough was built without the lost camera, so nothing waited for this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replugged_camera_returns_to_the_stream_and_passes_through_again() {
+    if !in_own_process("a_replugged_camera_returns_to_the_stream_and_passes_through_again") {
+        return;
+    }
+    for (alone, id, port) in [
+        (true, "rear", "usb:6-1"),
+        (false, "rear", "usb:6-1"),
+        (true, "another-number", "usb:6-1"),
+        (true, "another-number", "usb:7-1"),
+    ] {
+        let case = format!("alone={alone}, back as {id} on {port}");
+        let fixture = Fixture::new();
+        let engine = passing_through(&fixture, alone).await;
+        unplug(&engine);
+        transition(&engine).await;
+        let stand_in = started(&engine);
+        assert_eq!(stand_in.passthrough, Some(false), "{case}");
+        assert_eq!(
+            stand_in.active_input.as_deref(),
+            Some(if alone { STANDBY_LEG_ID } else { "front" }),
+            "{case}"
+        );
+        assert_eq!(waiting_for(&engine), ["rear"], "{case}");
+
+        replug(&engine, id, port);
+        assert!(waiting_for(&engine).is_empty(), "{case}");
+        if alone {
+            let back = started(&engine);
+            assert_eq!(back.active_input.as_deref(), Some(id), "{case}");
+        }
+        // An Apply can rebuild the stand-in before the dwell is over.
+        engine.passthrough_suspend_tick();
+        let record = engine.inner.lock().intent.suspended_camera.clone().unwrap();
+        assert_eq!(
+            (record.id.as_str(), record.physical_group_id.as_deref()),
+            ("rear", Some(port)),
+            "{case}"
+        );
+
+        engine.passthrough_suspend_tick_at(after_the_dwell());
+        transition(&engine).await;
+        let resumed = started(&engine);
+        engine.stop(None).await.expect("the stream stops");
+        assert_eq!(
+            (resumed.passthrough, resumed.active_input.as_deref()),
+            (Some(true), Some("rear")),
+            "{case}: {resumed:?}"
+        );
+    }
+}
+
+/// A camera lost again while passthrough resumes leaves the safe harbor, which has
+/// no camera at all, to build the next stand-in from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_lost_during_its_resume_is_still_waited_for() {
+    if !in_own_process("a_camera_lost_during_its_resume_is_still_waited_for") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through(&fixture, true).await;
+    unplug(&engine);
+    transition(&engine).await;
+    replug(&engine, "rear", "usb:6-1");
+    engine.passthrough_suspend_tick_at(after_the_dwell());
+    CAMERA.lock().as_mut().unwrap().gone = true;
+    transition(&engine).await;
+    assert!(
+        waiting_for(&engine).is_empty(),
+        "the safe harbor has no camera"
+    );
+
+    engine.passthrough_suspend_tick();
+    transition(&engine).await;
+    assert_eq!(waiting_for(&engine), ["rear"]);
+    replug(&engine, "rear", "usb:6-1");
+    assert_eq!(started(&engine).active_input.as_deref(), Some("rear"));
+    engine.passthrough_suspend_tick_at(after_the_dwell());
+    transition(&engine).await;
+    let resumed = started(&engine);
+    engine.stop(None).await.expect("the stream stops");
+    assert_eq!(resumed.passthrough, Some(true), "{resumed:?}");
 }

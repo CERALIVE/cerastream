@@ -26,12 +26,14 @@
 //! surfaces immediately.
 
 use cerastream_core::sources::{
-    carry_mode_ladders, carry_physical_identity, stable_identity, DiscoveredDevice, InputKind,
+    carry_mode_ladders, carry_physical_identity, same_physical_group, stable_identity,
+    uvc_device_selector, DiscoveredDevice, InputKind,
 };
 use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
 
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
+use super::capture_resilience::StartOrigin;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::{Engine, Leg, Session};
 
@@ -189,13 +191,42 @@ impl Engine {
     }
 
     /// The cameras a Start builds its legs from, in discovery's order: its rows,
-    /// plus the camera this Start's own GOP probe just opened and closed. Only
-    /// opening that one again can tell whether it is still there.
+    /// plus the camera this Start's own GOP probe just opened and closed, or, when a
+    /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
+    /// one again can tell whether it is still there.
     pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
         let present = capture_video_devices(&self.device_registry_guard());
-        let mut cameras = merge_held(present, probed.map_or(&[], std::slice::from_ref));
-        cameras.sort_by(|left, right| left.id.cmp(&right.id));
-        cameras
+        let suspended = {
+            let inner = self.inner.lock();
+            let camera = inner.intent.suspended_camera.as_deref().cloned();
+            // A new Start knows nothing of a camera that an ended stream had lost.
+            camera.filter(|_| inner.change_in_flight)
+        };
+        let known = probed.cloned().or(suspended);
+        put_back(present, known.as_slice())
+    }
+
+    /// `cameras` as the ID of the lost one and the ones to open. The camera whose loss
+    /// suspended passthrough is not opened before discovery lists it: the stream that
+    /// stands in starts with it degraded, and the ordinary rejoin brings it back.
+    pub(super) fn split_lost(
+        &self,
+        origin: StartOrigin,
+        cameras: &[DiscoveredDevice],
+    ) -> (Option<String>, Vec<DiscoveredDevice>) {
+        let suspended = {
+            let inner = self.inner.lock();
+            let camera = inner.intent.suspended_camera.as_ref();
+            camera.map(|camera| camera.id.clone())
+        };
+        let lost = cameras
+            .iter()
+            .filter(|_| origin == StartOrigin::Internal)
+            .find(|camera| Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera))
+            .map(|camera| camera.id.clone());
+        let mut open = cameras.to_vec();
+        open.retain(|camera| Some(&camera.id) != lost.as_ref());
+        (lost, open)
     }
 
     /// Shared presence snapshot, before current-signal/capability projection.
@@ -247,6 +278,29 @@ pub(crate) fn merge_held(
         }
     }
     present
+}
+
+/// `present` with the cameras in `known` put back. This engine had them open a moment
+/// ago, and discovery lists a camera again only about half a second after its close.
+/// A row that is one of them under a new number is that same camera: it goes, so the
+/// camera is built once, under the ID the build was asked for.
+fn put_back(
+    mut present: Vec<DiscoveredDevice>,
+    known: &[DiscoveredDevice],
+) -> Vec<DiscoveredDevice> {
+    present.retain(|row| {
+        !known.iter().any(|camera| {
+            row.id != camera.id
+                && same_physical_group(
+                    row.physical_group_id.as_deref(),
+                    camera.physical_group_id.as_deref(),
+                )
+                && uvc_device_selector(row) == uvc_device_selector(camera)
+        })
+    });
+    let mut cameras = merge_held(present, known);
+    cameras.sort_by(|left, right| left.id.cmp(&right.id));
+    cameras
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ Two coordinated layers plus a schema contract:
   attributed failure of the session's own input runs an internal transition to a
   transcode session with `video_passthrough` off whose zero-playable start admits
   the black standby leg, `capture.suspension.kind = passthrough_source_absent`,
+  with the lost camera degraded in it, so the ordinary rejoin brings it back,
   and the same input committed and stable for 3 s resumes passthrough; a resume
   whose realized mode is transcode is a FAILED resume, three failures leave the
   transcode session suspended with one notice; an unattributable error still

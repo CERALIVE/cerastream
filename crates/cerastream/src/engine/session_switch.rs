@@ -19,31 +19,36 @@ fn negotiated_capture_mode(leg: &Leg) -> Option<(u32, u32, f64)> {
     caps_mode(&caps)
 }
 
+/// The camera leg a lost camera hands the program to, best first. `None` when there
+/// is no camera left.
+pub(super) fn failover_leg(legs: &[Leg], intent: Option<&str>) -> Option<String> {
+    let candidates: Vec<_> = legs
+        .iter()
+        .enumerate()
+        .map(|(discovery_index, leg)| FailoverCandidate {
+            id: leg.id.clone(),
+            is_intent: intent == Some(leg.id.as_str()),
+            is_capture: leg.is_capture,
+            is_standby: false,
+            class: leg
+                .source_mode
+                .map_or(SourceModeClass::Unusable, |mode| mode.class),
+            source_fps: leg
+                .source_mode
+                .map_or(0.0, |mode| framerate_to_wire(mode.framerate)),
+            discovery_index,
+        })
+        .collect();
+    rank_failover_candidates(&candidates).into_iter().next()
+}
+
 impl Session {
     pub(crate) fn select_failover_leg(&self) -> Option<String> {
         let intent = self
             .rebind
             .as_ref()
             .and_then(|ctx| ctx.operator_active.as_ref());
-        let candidates: Vec<_> = self
-            .legs
-            .iter()
-            .enumerate()
-            .map(|(discovery_index, leg)| FailoverCandidate {
-                id: leg.id.clone(),
-                is_intent: intent.is_some_and(|active| active.id == leg.id),
-                is_capture: leg.is_capture,
-                is_standby: false,
-                class: leg
-                    .source_mode
-                    .map_or(SourceModeClass::Unusable, |mode| mode.class),
-                source_fps: leg
-                    .source_mode
-                    .map_or(0.0, |mode| framerate_to_wire(mode.framerate)),
-                discovery_index,
-            })
-            .collect();
-        rank_failover_candidates(&candidates).into_iter().next()
+        failover_leg(&self.legs, intent.map(|active| active.id.as_str()))
     }
 
     fn switchable_leg(&self, leg: &Leg) -> bool {

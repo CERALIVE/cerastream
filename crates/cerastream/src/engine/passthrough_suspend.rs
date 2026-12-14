@@ -3,11 +3,12 @@
 
 use std::time::{Duration, Instant};
 
+use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StreamState, VideoPassthrough};
 
-use super::{Engine, Inner, SessionMode};
+use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const RESUME_STABLE_DWELL_MS: u64 =
     super::capture_resilience::recovery_lanes::REPROMOTE_DWELL_MS;
@@ -32,6 +33,14 @@ pub(super) fn request_passthrough_suspend(inner: &mut Inner, input_id: &str) -> 
     projection.input_id = Some(input_id.to_string());
     projection.video_passthrough = Some(VideoPassthrough::Off);
     inner.intent.suspended_input_id = Some(input_id.to_string());
+    // A retry after a failed resume leaves the safe harbor, which has no camera.
+    if let Some(camera) = inner
+        .session
+        .as_ref()
+        .and_then(|session| session.passthrough_camera.clone())
+    {
+        inner.intent.suspended_camera = Some(camera);
+    }
     Engine::request_internal_transition(inner, TransitionKind::Suspend, projection);
     true
 }
@@ -49,6 +58,22 @@ impl Engine {
             self.publish(notice);
         }
     }
+}
+
+/// When the lost camera rejoined the stand-in stream, and its record as it is now:
+/// possibly on another port, or under another number, which the rejoin moved the
+/// operator's pick to. The record keeps the ID that was picked.
+fn rejoined(session: &Session, input_id: &str) -> Option<(Instant, Option<Box<DiscoveredDevice>>)> {
+    let ctx = session.rebind.as_ref()?;
+    let picked = ctx.operator_active.as_ref();
+    let id = picked.map_or(input_id, |active| active.id.as_str());
+    let committed = *ctx.committed_at.get(id)?;
+    let leg = session.legs.iter().find(|leg| leg.id == id);
+    let camera = leg.and_then(|leg| leg.held_device.clone()).map(|mut held| {
+        held.id = input_id.to_string();
+        held
+    });
+    Some((committed, camera))
 }
 
 fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
@@ -91,8 +116,11 @@ fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
             if inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS {
                 return None;
             }
-            let committed = session.rebind.as_ref()?.committed_at.get(&input_id)?;
-            if now.saturating_duration_since(*committed)
+            let (committed, camera) = rejoined(session, &input_id)?;
+            if camera.is_some() {
+                inner.intent.suspended_camera = camera;
+            }
+            if now.saturating_duration_since(committed)
                 < Duration::from_millis(RESUME_STABLE_DWELL_MS)
             {
                 return None;

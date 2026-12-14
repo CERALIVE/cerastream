@@ -155,7 +155,11 @@ The three producers:
   reachable. `Suspend`'s projection keeps codec, geometry, rate, audio and
   transport, sets `video_passthrough` off, and materializes the real input id if
   the operator chose Auto; that start's zero-playable path admits the standby leg
-  (`StartOrigin::Internal`). The SAME input committed and stable for the dwell
+  (`StartOrigin::Internal`). Discovery does not list the lost camera, so that
+  session takes it from `IntentState::suspended_camera`: it starts out degraded,
+  unopened, and the ordinary rejoin returns it, on another port or under another
+  number too. Meanwhile the program is on the ranked backup camera, else on
+  standby. The SAME input committed and stable for the dwell
   requests `Resume` with the original policy; a resume is judged on the REALIZED
   mode after `start_locked` and before the outcome gate, so an Auto request that
   resolves to transcode is a successful start but a FAILED resume, like a
