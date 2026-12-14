@@ -71,11 +71,13 @@ struct NativeWorker {
     join: JoinHandle<()>,
 }
 
-/// Set once when a native worker's run ends, however it ends.
+/// Set once when a native worker's run ends, however it ends, with whether it
+/// panicked: the run can end a moment before its thread exits.
 #[derive(Debug, Default)]
 struct Exited {
     set: Mutex<bool>,
     changed: Condvar,
+    panicked: AtomicBool,
 }
 
 impl Exited {
@@ -105,6 +107,9 @@ impl NativeWorker {
         struct Notify(Arc<Exited>);
         impl Drop for Notify {
             fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.panicked.store(true, Ordering::Release);
+                }
                 self.0.set();
             }
         }
@@ -505,7 +510,7 @@ impl CaptureRelease {
         if jobs.iter().any(|job| {
             job.worker
                 .as_ref()
-                .is_some_and(|worker| !worker.join.is_finished())
+                .is_some_and(|worker| !worker.done.is_set())
         }) {
             return false;
         }
@@ -514,7 +519,7 @@ impl CaptureRelease {
             if job
                 .worker
                 .take()
-                .is_some_and(|worker| worker.join.join().is_err())
+                .is_some_and(|worker| worker.done.panicked.load(Ordering::Acquire))
             {
                 self.quarantined.store(true, Ordering::Release);
             }
@@ -703,4 +708,48 @@ fn opened_on(element: &gst::Element) -> Vec<String> {
 
 pub(in crate::engine) fn request_null(element: &gst::Element) -> bool {
     element.set_state(gst::State::Null).is_ok() && at_null(element)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A close's run ends a moment before its thread exits. The camera is free
+    /// once the run has ended, so settling a slow close never reads that gap as
+    /// an unconfirmed release.
+    #[test]
+    fn a_close_whose_run_has_ended_frees_the_camera_before_its_thread_exits() {
+        let owner = CaptureRelease::default();
+        let (exit, exiting) = mpsc::channel::<()>();
+        let done = Arc::new(Exited::default());
+        done.set();
+        let join = std::thread::spawn(move || {
+            let _ = exiting.recv();
+        });
+        owner.pending.lock().push(Pending {
+            element: None,
+            worker: Some(NativeWorker { done, join }),
+        });
+
+        assert!(owner.settle(Instant::now()), "the release is confirmed");
+        exit.send(()).unwrap();
+    }
+
+    /// A close that panicked keeps the camera quarantined.
+    #[test]
+    fn a_close_that_panicked_keeps_the_camera_quarantined() {
+        let owner = CaptureRelease::default();
+        let worker = NativeWorker::spawn(|| panic!("injected close failure"));
+        worker.done.wait();
+        owner.pending.lock().push(Pending {
+            element: None,
+            worker: Some(worker),
+        });
+
+        assert!(
+            !owner.settle(Instant::now()),
+            "a panicked close is not confirmed"
+        );
+        assert!(!owner.can_open(), "the camera stays quarantined");
+    }
 }
