@@ -1,22 +1,25 @@
 //! The preview WebSocket server (ADR-0002 §5, Task 27). cerastream serves the
 //! WebCodecs/MSE preview channel directly: a client connects, sends a `start`
 //! request naming its tier, then receives a single `codec-config` message
-//! followed by a **keyframe-first** access-unit stream (binary) interleaved with
-//! `audio-level` JSON events.
+//! followed by a **keyframe-first** access-unit stream (binary). Production
+//! audio levels travel over IPC.
 //!
 //! Many clients share one [`broadcast`] of [`PreviewEvent`]s — one encode leg,
 //! N consumers. The first consumer activates the leg via [`LegControl`]; the last
 //! to leave returns it to idle (zero idle cost).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex as SyncMutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Mutex};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
+use tokio_tungstenite::tungstenite::{http::StatusCode, Error as WsError, Message};
 
 use super::config_cache::ConfigCache;
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
@@ -27,21 +30,40 @@ use super::teardown::{PreviewShared, PreviewTimings};
 #[cfg(feature = "webrtc")]
 use super::webrtc::ws::{self, SessionEnd};
 use super::webrtc::{RemoteSessionManager, StunConfig};
-#[cfg(feature = "webrtc")]
 use futures_util::stream::{SplitSink, SplitStream};
-#[cfg(feature = "webrtc")]
 use tokio_tungstenite::WebSocketStream;
 
-/// The split halves of one accepted preview WebSocket, threaded into the WebRTC
-/// signaling driver ([`super::webrtc::ws`], feature `webrtc`).
-#[cfg(feature = "webrtc")]
+/// The split halves of one accepted preview WebSocket, shared by all tiers.
 pub(crate) type WsWrite<S> = SplitSink<WebSocketStream<S>, Message>;
-#[cfg(feature = "webrtc")]
 pub(crate) type WsRead<S> = SplitStream<WebSocketStream<S>>;
+
+/// A timed-out sink may hold a partial frame. Drop it without further writes.
+pub(super) async fn write_with_deadline(
+    write: impl std::future::Future<Output = Result<(), WsError>>,
+) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), write).await,
+        Ok(Ok(()))
+    )
+}
 
 /// Default fan-out buffer. A consumer that falls this far behind is lagged and
 /// silently skipped — preview tolerates dropped frames (leaky semantics).
 const BROADCAST_CAPACITY: usize = 256;
+
+/// The authenticated proxy makes a fresh server-side dial, never a browser upgrade.
+struct ProxyHandshake;
+
+impl Callback for ProxyHandshake {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        if request.headers().contains_key("origin") {
+            let mut refused = ErrorResponse::new(None);
+            *refused.status_mut() = StatusCode::FORBIDDEN;
+            return Err(refused);
+        }
+        Ok(response)
+    }
+}
 
 struct MseConsumer(Arc<dyn LegControl>);
 
@@ -164,10 +186,11 @@ impl PreviewServer {
         self.tx.clone()
     }
 
-    /// Accept connections until the listener errors fatally. Each connection runs
-    /// independently on the shared event bus.
+    /// Keep the bound listener until shutdown. An accept failure does not
+    /// unbind it, and the engine publishes the bind result only once.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
-        while let Ok((stream, _peer)) = listener.accept().await {
+        loop {
+            let (stream, _peer) = accept_next(|| listener.accept()).await;
             let server = Arc::clone(&self);
             tokio::spawn(async move {
                 let _ = server.handle_conn(stream).await;
@@ -179,7 +202,7 @@ impl PreviewServer {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let ws = tokio_tungstenite::accept_async(stream)
+        let ws = tokio_tungstenite::accept_hdr_async(stream, ProxyHandshake)
             .await
             .map_err(|_| ())?;
         let (mut write, mut read) = ws.split();
@@ -194,7 +217,7 @@ impl PreviewServer {
         if tier == PreviewTier::Webrtc {
             let frame =
                 super::webrtc::failed_frame(None, super::webrtc::PreviewFailureReason::Unsupported);
-            let _ = write.send(Message::text(frame)).await;
+            write_with_deadline(write.send(Message::text(frame))).await;
             return Ok(());
         }
 
@@ -255,18 +278,34 @@ impl PreviewServer {
             return Ok(());
         }
 
+        self.serve_media(write, read, rx, tier, opened).await;
+        self.finish_session(&session_id).await;
+        Ok(())
+    }
+
+    async fn serve_media<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut write: WsWrite<S>,
+        mut read: WsRead<S>,
+        mut rx: broadcast::Receiver<PreviewEvent>,
+        tier: PreviewTier,
+        opened: Result<Option<CodecConfig>, PreviewSourceFailure>,
+    ) {
         let (mut sent_config, mut reported) = match opened {
             Ok(Some(cfg)) => {
-                let _ = write.send(Message::text(cfg.to_json())).await;
+                if !write_with_deadline(write.send(Message::text(cfg.to_json()))).await {
+                    return;
+                }
                 (true, false)
             }
             Err(reason) => {
-                let _ = write.send(Message::text(reason.to_json())).await;
+                if !write_with_deadline(write.send(Message::text(reason.to_json()))).await {
+                    return;
+                }
                 (false, true)
             }
             Ok(None) => (false, false),
         };
-        let mut rx = rx;
         let mut seen_keyframe = false;
         let mut level_seq = 0u64;
 
@@ -290,19 +329,21 @@ impl PreviewServer {
                                 &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq,
                             );
                             for msg in outgoing {
-                                if write.send(msg).await.is_err() {
-                                    break;
+                                if !write_with_deadline(write.send(msg)).await {
+                                    return;
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => seen_keyframe = false,
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Ping(p))) => {
-                            let _ = write.send(Message::Pong(p)).await;
+                            if !write_with_deadline(write.send(Message::Pong(p))).await {
+                                break;
+                            }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             last_pong = Instant::now();
@@ -317,24 +358,20 @@ impl PreviewServer {
                 _ = &mut init_deadline, if !sent_config && !reported => {
                     reported = true;
                     let frame = PreviewSourceFailure::PipelineFailed.to_json();
-                    let _ = write.send(Message::text(frame)).await;
+                    if !write_with_deadline(write.send(Message::text(frame))).await {
+                        break;
+                    }
                 }
                 _ = ping.tick() => {
                     ping_seq += 1;
                     if last_pong.elapsed() > self.timings.pong_deadline
-                        || write
-                            .send(Message::Ping(ping_seq.to_be_bytes().to_vec().into()))
-                            .await
-                            .is_err()
+                        || !write_with_deadline(write.send(Message::Ping(ping_seq.to_be_bytes().to_vec().into()))).await
                     {
                         break;
                     }
                 }
             }
         }
-
-        self.finish_session(&session_id).await;
-        Ok(())
     }
 
     /// Bring up the leg and return any decoder init to replay or a typed source
@@ -420,15 +457,15 @@ impl PreviewServer {
         match end {
             SessionEnd::SourceFailed(reason) => {
                 // A bare close masks a typed source failure as a generic reconnect.
-                if ws::write_with_deadline(write.send(Message::text(reason.to_json()))).await {
+                if write_with_deadline(write.send(Message::text(reason.to_json()))).await {
                     ws::drive_failed_control(write, read, self.timings).await;
                 }
             }
             SessionEnd::NotifyAndDisconnect(message) => {
-                ws::write_with_deadline(write.send(message)).await;
+                write_with_deadline(write.send(message)).await;
             }
             SessionEnd::Close => {
-                ws::write_with_deadline(write.close()).await;
+                write_with_deadline(write.close()).await;
             }
             SessionEnd::Disconnected => {}
         }
@@ -548,6 +585,25 @@ impl PreviewServer {
         }
         out.push(Message::binary(encode_au_frame(au)));
         out
+    }
+}
+
+async fn accept_next<T, F: std::future::Future<Output = std::io::Result<T>>>(
+    mut accept: impl FnMut() -> F,
+) -> T {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                crate::jlog!(
+                    Warning,
+                    "preview accept failed: {error}; retrying in {delay:?}"
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
     }
 }
 

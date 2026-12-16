@@ -30,7 +30,7 @@ WebCodecs-only and unattended sessions create no `mp4mux` sidecar. The preview l
 encodes at `key-int-max = 15` (≈0.5 s) for a fast first-frame —
 the program encoder is untouched (byte-frozen fixture). Two delivery tiers (ADR-0002 §5):
 
-- **device/LAN — WebCodecs over WebSocket**: encoded access units + audio levels,
+- **device/LAN — WebCodecs over WebSocket**: encoded video access units,
   bridged to the browser by CeraUI.
 - **remote — WebRTC attach-on-demand** (`preview/webrtc/`, feature `webrtc`): a
   `webrtcbin` consumer taps the **same** access-unit stream
@@ -49,6 +49,20 @@ the program encoder is untouched (byte-frozen fixture). Two delivery tiers (ADR-
   public IP. The `webrtc` feature ships **on** in the release `.deb`. See
   [`docs/adr/ADR-0006-webrtc-preview.md`](adr/ADR-0006-webrtc-preview.md) and
   [`docs/notes/webrtc-remote-preview.md`](notes/webrtc-remote-preview.md).
+
+For audio meters, subscribe to `audio-level` on the engine's IPC event bus.
+The production preview publisher does not send levels over WebSocket. The
+WebSocket tests inject synthetic levels to check framing only.
+
+Browsers connect to CeraUI's authenticated `/preview` proxy. The backend opens
+a separate loopback WebSocket without `Origin`. The engine rejects any upgrade
+carrying that header, including `Origin: null`, with HTTP 403. This is not
+authentication for local processes.
+
+After a broadcast overrun, WebCodecs waits for a new keyframe before forwarding
+deltas. A failed WebRTC media enqueue releases media demand and reports
+`preview-error` with reason `pipeline-failed`. All tiers disconnect on a failed
+write or a write stalled for five seconds.
 
 RK3588 runs a silicon-only video policy. Planned graphs and elements added later
 by GStreamer bins are checked against the RK3588 factory allow-list; software

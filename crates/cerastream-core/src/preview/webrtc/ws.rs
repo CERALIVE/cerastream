@@ -8,7 +8,6 @@
 //! the FSM validates ordering. All teardown funnels through the caller's
 //! idempotent `close(id)` (the driver only detaches its consumer here).
 
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,28 +16,15 @@ use parking_lot::Mutex as SyncMutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::apply::OfferFailure;
 use super::ice::{IceCandidate, IceConnState, StunConfig, WebrtcConsumer};
 use super::session::{RemoteSessionManager, ICE_FAILURE_TIMEOUT_MS};
 use super::signaling::{PreviewFailureReason, SignalingAction, SignalingInput};
 use crate::preview::leg_control::PreviewSourceFailure;
-use crate::preview::server::{PreviewEvent, WsRead, WsWrite};
+use crate::preview::server::{write_with_deadline, PreviewEvent, WsRead, WsWrite};
 use crate::preview::teardown::PreviewTimings;
-
-const WRITE_DEADLINE: Duration = Duration::from_secs(5);
-
-pub(in crate::preview) async fn write_with_deadline(
-    write: impl Future<Output = Result<(), WsError>>,
-) -> bool {
-    // After a timeout the sink may hold a partial frame. Callers must drop it,
-    // not try another send or Close on this connection.
-    matches!(
-        tokio::time::timeout(WRITE_DEADLINE, write).await,
-        Ok(Ok(()))
-    )
-}
 
 pub(in crate::preview) enum SessionEnd {
     SourceFailed(PreviewSourceFailure),
@@ -89,15 +75,20 @@ where
             ));
         }
     };
-    let end = drive_session(
-        write,
-        read,
-        &session_id,
-        event_rx,
-        Arc::clone(&manager),
-        stun,
-    )
-    .await;
+    let end = match WebrtcConsumer::attach(&stun) {
+        Ok(consumer) => {
+            drive_attached(
+                write,
+                read,
+                &session_id,
+                event_rx,
+                Arc::clone(&manager),
+                consumer,
+            )
+            .await
+        }
+        Err(_) => signaling_failed(&session_id, PreviewFailureReason::IceFailed),
+    };
     manager.lock().close(&session_id);
     end
 }
@@ -105,24 +96,14 @@ where
 /// Run one WebRTC session for the lifetime of this WS connection. The caller has
 /// already reserved the session slot (cap check) and closes it (idempotent) when
 /// this returns.
-async fn drive_session<S>(
+pub(in crate::preview) async fn drive_attached<S: AsyncRead + AsyncWrite + Unpin>(
     write: &mut WsWrite<S>,
     read: &mut WsRead<S>,
     session_id: &str,
     event_rx: &mut broadcast::Receiver<PreviewEvent>,
     manager: Arc<SyncMutex<RemoteSessionManager>>,
-    stun: StunConfig,
-) -> SessionEnd
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let consumer = match WebrtcConsumer::attach(&stun) {
-        Ok(consumer) => consumer,
-        Err(_) => {
-            return signaling_failed(session_id, PreviewFailureReason::IceFailed);
-        }
-    };
-
+    consumer: WebrtcConsumer,
+) -> SessionEnd {
     let (bin_tx, mut bin_rx) = mpsc::unbounded_channel::<FromBin>();
     install_bin_bridges(&consumer, &bin_tx);
 
@@ -185,7 +166,11 @@ where
             event = event_rx.recv() => {
                 match event {
                     Ok(PreviewEvent::Au(au)) => {
-                        let _ = consumer.push_au(&au);
+                        // Normal stop leaves this loop before detach. An enqueue
+                        // failure while we still own the active graph is terminal.
+                        if consumer.push_au(&au).is_err() {
+                            break SessionEnd::SourceFailed(PreviewSourceFailure::PipelineFailed);
+                        }
                         request_offer(&consumer, &bin_tx, &mut offer_requested);
                     }
                     Ok(PreviewEvent::SourceFailed(reason)) => break SessionEnd::SourceFailed(reason),
