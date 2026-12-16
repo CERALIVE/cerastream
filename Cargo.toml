@@ -16,7 +16,8 @@ version = "2026.12.0"
 edition = "2021"
 # 1.92 is the floor required by the latest stable gstreamer-rs (0.25).
 rust-version = "1.92"
-license = "LicenseRef-Proprietary"
+license = "GPL-3.0-or-later"
+publish = false
 repository = "https://github.com/CERALIVE/cerastream"
 authors = ["CeraLive"]
 

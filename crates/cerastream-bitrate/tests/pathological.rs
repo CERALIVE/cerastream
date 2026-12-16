@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Pathological transport readings must not panic the bitrate loop. The conversion
 //! repairs the input (saturated buffer, missing/non-finite signals), reports the repair
 //! via typed [`StatsWarning`]s, and the balancer output stays clamped and 100 Kbps-rounded.

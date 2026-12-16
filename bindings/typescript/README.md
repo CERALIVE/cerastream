@@ -180,4 +180,4 @@ surface; release candidates use `-rc.N` (npm `next` dist-tag).
 
 ## License
 
-GPL-3.0
+GPL-3.0-or-later

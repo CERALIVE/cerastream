@@ -1,11 +1,25 @@
 # cargo-deny configuration for cerastream.
-# Enforces supply-chain security: RUSTSEC advisories + crate source integrity.
-# Parity with srtla-send-rs/deny.toml (advisories + sources only — no licenses/bans
-# gate yet, to avoid failing the existing dependency tree). See
-# https://embarkstudios.github.io/cargo-deny/
-#
-# The CI `supply-chain` job runs `cargo deny check advisories sources` (and
-# `cargo audit` for a second, independent RUSTSEC pass).
+# CI checks advisories, registry sources and dependency licenses with cargo-deny.
+# cargo audit provides an independent RUSTSEC pass.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "LGPL-2.1-or-later",
+    "MPL-2.0",
+    "GPL-3.0-or-later",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
 
 [advisories]
 db-path = "~/.cargo/advisory-db"

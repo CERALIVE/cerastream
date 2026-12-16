@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! AIMD balancer: port of ceracoder `balancer_aimd.c`. Additive increase,
 //! multiplicative decrease, with an RTT-baseline congestion signal.
 

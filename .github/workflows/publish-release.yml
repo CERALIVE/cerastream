@@ -354,8 +354,12 @@ jobs:
           VERSION: ${{ needs.calculate-version.outputs.version }}
           ARCH: ${{ matrix.arch }}
           GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
+          GST_PLUGINS_RS_REV: ${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}
+          GST_PLUGINS_RS_COMMIT: ${{ needs.resolve-suite.outputs.gst_plugins_rs_commit }}
         run: |
           mkdir -p dist
+          sed -i -e "s/@GST_PLUGINS_RS_REV@/${GST_PLUGINS_RS_REV:?}/" \
+            -e "s/@GST_PLUGINS_RS_COMMIT@/${GST_PLUGINS_RS_COMMIT:?}/" packaging/copyright
 
           # Protocol-major virtual package: the .deb Provides cerastream-ipc-<major>
           # so CeraUI's .deb can Depends on it and apt refuses a cross-major skew
@@ -402,7 +406,7 @@ jobs:
             --description "Rust SRT video encoder with dynamic bitrate control (CeraLive)" \
             --maintainer "CERALIVE <contact@ceralive.com>" \
             --url "https://github.com/CERALIVE/cerastream" \
-            --license "LicenseRef-Proprietary" \
+            --license "GPL-3.0-or-later" \
             --depends "libc6 (>= ${GLIBC_FLOOR})" \
             --depends "gstreamer1.0-libuvcsrc" \
             --depends "libsrt1.5-ceralive" \
@@ -420,11 +424,14 @@ jobs:
             build-output/usr/=/usr/ \
             packaging/systemd/cerastream.service=/usr/lib/systemd/system/cerastream.service \
             packaging/mic-ucm/=/usr/share/cerastream/mic-ucm/ \
+            packaging/copyright=/usr/share/doc/cerastream/copyright \
             packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example
 
           # Binary archive (parity with ceracoder release assets).
           mkdir -p "tarball/cerastream-${VERSION}"
           cp -r build-output/usr/* "tarball/cerastream-${VERSION}/"
+          cp LICENSE NOTICE "tarball/cerastream-${VERSION}/"
+          sed 's|^Files: usr/lib/|Files: lib/|' packaging/copyright > "tarball/cerastream-${VERSION}/copyright"
           ( cd tarball && tar -czvf "../dist/cerastream_${VERSION}_${ARCH}.tar.gz" "cerastream-${VERSION}" )
 
           cd dist
@@ -440,6 +447,8 @@ jobs:
           GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
         run: |
           deb="dist/cerastream_${VERSION}_${ARCH}.deb"
+          bash tests/ci/release-notices-contract.sh "${deb}" \
+            "dist/cerastream_${VERSION}_${ARCH}.tar.gz" "${VERSION}" "${{ matrix.triple }}"
           dpkg-deb -I "${deb}"
           depends="$(dpkg-deb -f "${deb}" Depends)"
           case "${depends}" in

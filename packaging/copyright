@@ -1,0 +1,31 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: cerastream
+Source: https://github.com/CERALIVE/cerastream
+
+Files: *
+Copyright: 2026 CERALIVE
+License: GPL-3.0-or-later
+
+Files: crates/cerastream-bitrate/*
+Copyright: 2020 BELABOX project
+           2026 CERALIVE
+License: GPL-3.0-or-later
+
+Files: usr/lib/*/gstreamer-1.0/libgstfallbackswitch.so
+Copyright: gst-plugins-rs contributors
+License: MPL-2.0
+Source: https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs @GST_PLUGINS_RS_REV@ @GST_PLUGINS_RS_COMMIT@
+
+License: GPL-3.0-or-later
+ You may redistribute and modify cerastream under the GNU General Public
+ License as published by the Free Software Foundation, either version 3
+ or (at your option) any later version. There is no warranty, including
+ any implied warranty of merchantability or fitness for a particular purpose.
+ .
+ See /usr/share/common-licenses/GPL-3 on Debian systems or LICENSE in
+ the binary archive for the full terms.
+
+License: MPL-2.0
+ The fallbackswitch plugin is subject to the Mozilla Public License,
+ version 2.0. You can obtain a copy of the license at
+ https://www.mozilla.org/en-US/MPL/2.0/.

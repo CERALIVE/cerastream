@@ -495,13 +495,12 @@ jobs:
           tool: cargo-audit,cargo-deny
 
       # Two independent RUSTSEC passes: cargo-audit scans Cargo.lock against the
-      # advisory DB; cargo-deny re-checks advisories AND crate-source integrity
-      # (every crate must come from crates.io — config in deny.toml).
+      # advisory DB; cargo-deny also checks crates.io provenance and licenses.
       - name: cargo audit
         run: cargo audit
 
-      - name: cargo deny (advisories + sources)
-        run: cargo deny check advisories sources
+      - name: cargo deny (advisories + sources + licenses)
+        run: cargo deny check advisories sources licenses
 
   # npm publish moved to its own tag-driven workflow (.github/workflows/publish-bindings.yml):
   # build + test (incl. live engine) + tarball guard + `npm publish --provenance` on a

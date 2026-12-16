@@ -17,6 +17,10 @@ grep -q "install -D -m 0644 \"\\\$CERASTREAM_DEFAULT_CONFIG\" \"\\\$CERASTREAM_T
 grep -q 'packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example' "${workflow}"
 grep -Fxq 'Environment=ALSA_CONFIG_UCM2=/usr/share/cerastream/mic-ucm' "${unit}"
 grep -Fq 'packaging/mic-ucm/=/usr/share/cerastream/mic-ucm/' "${workflow}"
+grep -Fq -- '--license "GPL-3.0-or-later"' "${workflow}"
+grep -Fq 'packaging/copyright=/usr/share/doc/cerastream/copyright' "${workflow}"
+grep -Fq "cp LICENSE NOTICE \"tarball/cerastream-\${VERSION}/\"" "${workflow}"
+grep -Fq "packaging/copyright > \"tarball/cerastream-\${VERSION}/copyright\"" "${workflow}"
 grep -q 'relay_protocol = "srtla"' "${config}"
 grep -Fq -- '--depends "gstreamer1.0-libuvcsrc"' "${workflow}"
 grep -Fq 'dpkg --ignore-depends=libsrt1.5-ceralive,gstreamer1.0-libuvcsrc -i' \

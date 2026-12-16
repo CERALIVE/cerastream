@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! cerastream-bitrate — the 20 ms bitrate-control loop.
 //!
 //! A bit-for-bit port of ceracoder's C bitrate controller: the `adaptive`, `fixed`, and

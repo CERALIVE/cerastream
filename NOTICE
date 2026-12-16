@@ -1,0 +1,20 @@
+cerastream
+Copyright (C) 2026 CERALIVE
+License: GPL-3.0-or-later (see LICENSE)
+Source: https://github.com/CERALIVE/cerastream
+
+Earlier cerastream releases, including packages labelled LicenseRef-Proprietary, are also available under GPL-3.0-or-later.
+
+crates/cerastream-bitrate ports the bitrate controller from ceracoder
+(https://github.com/CERALIVE/ceracoder), derived from BELABOX belacoder.
+Copyright (C) 2020 BELABOX project
+Copyright (C) 2026 CERALIVE
+License: GPL-3.0-or-later
+
+Release packages bundle the fallbackswitch GStreamer plugin from gst-plugins-rs
+under MPL-2.0. Source: https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs
+at the tag and commit pinned as GST_PLUGINS_RS_REV and GST_PLUGINS_RS_COMMIT
+in ci/cross/target-suite.env. Each package lists both in its copyright file.
+
+cerastream depends on the CeraLive SRT fork (https://github.com/CERALIVE/srt),
+also under MPL-2.0. License text: https://www.mozilla.org/en-US/MPL/2.0/
