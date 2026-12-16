@@ -59,6 +59,11 @@ a separate loopback WebSocket without `Origin`. The engine rejects any upgrade
 carrying that header, including `Origin: null`, with HTTP 403. This is not
 authentication for local processes.
 
+The WebSocket upgrade and first `start` share a five-second deadline.
+Incoming frames and complete messages are limited to 256 KiB, including
+WebRTC answers and ICE candidates. This does not limit outgoing decoder
+configuration or media.
+
 After a broadcast overrun, WebCodecs waits for a new keyframe before forwarding
 deltas. A failed WebRTC media enqueue releases media demand and reports
 `preview-error` with reason `pipeline-failed`. All tiers disconnect on a failed

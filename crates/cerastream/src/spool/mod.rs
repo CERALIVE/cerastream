@@ -323,6 +323,32 @@ mod tests {
     }
 
     #[test]
+    fn capture_guard_spool_is_private_on_creation_and_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spool");
+        for existing in [true, false] {
+            if existing {
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut ring = Ring::open(dir.clone(), 5).unwrap();
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o7777, 0o700);
+            ring.append(b"a", false).unwrap();
+            ring.append(b"b", false).unwrap();
+            assert_eq!(ring.segment_count(), 2);
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                assert_eq!(
+                    entry.unwrap().metadata().unwrap().permissions().mode() & 0o7777,
+                    0o600
+                );
+            }
+            drop(ring);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn writes_and_reads_segment_files_under_dir() {
         let dir = temp_dir("rw");
         let sp = spool(

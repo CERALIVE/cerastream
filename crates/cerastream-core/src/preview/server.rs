@@ -51,6 +51,10 @@ pub(super) async fn write_with_deadline(
 /// silently skipped — preview tolerates dropped frames (leaky semantics).
 const BROADCAST_CAPACITY: usize = 256;
 
+// Inbound traffic is start JSON, SDP answers and trickled ICE. Codec config
+// and encoded media travel in the opposite direction.
+const MAX_CLIENT_MESSAGE: usize = 256 * 1024;
+
 /// The authenticated proxy makes a fresh server-side dial, never a browser upgrade.
 struct ProxyHandshake;
 
@@ -202,12 +206,22 @@ impl PreviewServer {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let ws = tokio_tungstenite::accept_hdr_async(stream, ProxyHandshake)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_CLIENT_MESSAGE))
+            .max_frame_size(Some(MAX_CLIENT_MESSAGE));
+        let upgrade =
+            tokio_tungstenite::accept_hdr_async_with_config(stream, ProxyHandshake, Some(config));
+        let ws = tokio::time::timeout_at(deadline, upgrade)
             .await
+            .map_err(|_| ())?
             .map_err(|_| ())?;
         let (mut write, mut read) = ws.split();
 
-        let (tier, input_id) = read_start(&mut read).await.ok_or(())?;
+        let (tier, input_id) = tokio::time::timeout_at(deadline, read_start(&mut read))
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
 
         // A build without the `webrtc` feature cannot serve the WebRTC tier. SAY
         // SO before closing: a bare close is indistinguishable from a dropped
@@ -668,6 +682,53 @@ mod webrtc_tests;
 #[cfg(test)]
 mod tests {
     use super::{parse_start, preview_bind_port, PreviewTier, StartFrame};
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_guard_bounds_upgrade_and_start() {
+        for upgrade in [false, true] {
+            let (client, stream) = tokio::io::duplex(4096);
+            let server = super::Arc::new(super::PreviewServer::new(640, 480));
+            let task = tokio::spawn(server.handle_conn(stream));
+            let _socket = if upgrade {
+                Some(
+                    tokio_tungstenite::client_async("ws://localhost/", client)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            assert_eq!(
+                tokio::time::timeout(super::Duration::from_secs(6), task)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Err(())
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_guard_rejects_oversized_preview_messages() {
+        use futures_util::SinkExt;
+        let (client, stream) = tokio::io::duplex(512 * 1024);
+        let server = super::Arc::new(super::PreviewServer::new(640, 480));
+        let task = tokio::spawn(server.handle_conn(stream));
+        let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/", client)
+            .await
+            .unwrap();
+        let message = serde_json::json!({"action":"hello","padding":"x".repeat(256 * 1024)});
+        ws.send(super::Message::text(message.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(super::Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(())
+        );
+    }
 
     #[test]
     fn enabled_with_port_binds_that_port() {

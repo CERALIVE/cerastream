@@ -24,6 +24,9 @@ use crate::messages::{
 use crate::protocol::{ErrorResponse, RequestId};
 use crate::stream_history::PreviousStream;
 
+mod capture_device;
+use capture_device::validate_device;
+
 /// Static handshake reply values the server presents on `hello`.
 #[derive(Debug, Clone)]
 pub struct HandshakeConfig {
@@ -119,6 +122,9 @@ fn invalid_params(e: impl std::fmt::Display) -> DispatchError {
 /// before the engine is touched. A zero SRT port never connects; a zero or
 /// inverted (`min > max`) bitrate range cannot drive the balancer.
 fn validate_start_params(p: &StartParams) -> Result<(), DispatchError> {
+    if let Some(audio) = &p.audio {
+        capture_device::validate_audio(audio)?;
+    }
     if p.srt.port == 0 {
         return Err(invalid_params("srt.port must be in 1..=65535"));
     }
@@ -145,6 +151,9 @@ fn validate_start_params(p: &StartParams) -> Result<(), DispatchError> {
 /// only against the bounds the live session is under, which this layer cannot
 /// see — the engine resolves and rejects that pair before it mutates anything.
 fn validate_reload_config(p: &ReloadConfigParams) -> Result<(), DispatchError> {
+    if let Some(Some(device)) = p.audio.as_ref().and_then(|a| a.meter_device.as_ref()) {
+        validate_device(device)?;
+    }
     if p.live_only == Some(true) && p.stream_id.is_none() {
         return Err(invalid_params("live_only requires stream_id"));
     }
@@ -187,6 +196,7 @@ fn validate_meter_targets(p: &SetMeterTargetsParams) -> Result<(), DispatchError
         )));
     }
     for (i, target) in p.targets.iter().enumerate() {
+        validate_device(&target.device)?;
         if p.targets[..i].iter().any(|t| t.input_id == target.input_id) {
             return Err(invalid_params(format!(
                 "meter-targets-duplicate-input: input_id {:?} is listed twice",
@@ -294,6 +304,7 @@ pub(crate) async fn handle_connected_method(
         "check-mic-routes" => {
             let p: crate::mic_routes::CheckMicRoutesParams =
                 required(params).map_err(|_| invalid_params("mic-route-request-invalid"))?;
+            capture_device::validate_audio(&p.audio)?;
             if p.operation.expected().is_some_and(|proofs| {
                 proofs.len() > usize::from(crate::constants::AUDIO_MIX_MAX_INPUTS)
                     || proofs
@@ -428,6 +439,7 @@ pub(crate) async fn handle_connected_method(
         }
         "switch-audio" => {
             let p: SwitchAudioParams = required(params)?;
+            validate_device(&p.audio_input_id)?;
             engine
                 .switch_audio(p)
                 .await
@@ -1136,6 +1148,54 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn capture_guard_rejects_non_devices_before_dispatch() {
+        let eng = MockEngine::default();
+        let start = |audio: Value| {
+            json!({
+                "pipeline": "h264_camlink_1080p",
+                "srt": {"host":"relay","port":8890,"latency_ms":2000},
+                "bitrate": {"min_bitrate":500,"max_bitrate":6000},
+                "audio":audio
+            })
+        };
+        for (method, params) in [
+            ("start", start(json!({"device":"file:example"}))),
+            (
+                "start",
+                start(json!({"inputs":[{"input_id":"tee:example","tracks":[1]}]})),
+            ),
+            (
+                "start",
+                start(
+                    json!({"inputs":[{"input_id":"source","device":"plug:{invalid}","tracks":[1]}]}),
+                ),
+            ),
+            (
+                "switch-audio",
+                json!({"audio_input_id":"hw:'bad'","input_id":"source"}),
+            ),
+            (
+                "reload-config",
+                json!({"audio":{"meter_device":"hw:1,DEV={bad}"}}),
+            ),
+            (
+                "set-meter-targets",
+                json!({"targets":[{"device":"tee","input_id":"mic"}]}),
+            ),
+        ] {
+            let error = handle_method(&eng, &cfg(), true, method, Some(params))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                application_error(error).0,
+                RpcErrorCode::AudioDeviceNotFound,
+                "{method}"
+            );
+        }
+        assert_eq!(eng.starts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

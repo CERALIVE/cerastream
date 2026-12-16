@@ -358,7 +358,20 @@ health actuator drives: a starved device fails over to silence, and recovers on
 replug). Absent ⇒ the legacy inference (a present `device` ⇒ `device`; a network
 source ⇒ `default`/embedded; otherwise `default`).
 
-`audio.device` may also carry an opaque ALSA plugin PCM address. Engines advertising
+Control requests use capture identifiers, not arbitrary ALSA configuration.
+Start (including verified start), microphone checks, mix inputs (including the
+`input_id` fallback), live audio switches and both meter controls share this
+check. An invalid selection returns `cerastream.audio.device_not_found` before
+the request changes state.
+
+Use a card ID, `default`, a PipeWire node name or live serial, or `hw:` /
+`plughw:` followed by a card ID or index. Card, device and subdevice fields
+also accept `CARD=`, `DEV=` and `SUBDEV=` respectively. Device and subdevice
+indices are decimal. Names retain letters, digits, dots, underscores, hyphens
+and internal spaces, including legacy PCM aliases.
+
+`audio.device` may also carry an opaque `bluealsa:DEV=<MAC>,PROFILE=sco`
+or `PROFILE=a2dp` capture address. Engines advertising
 the `get-capabilities.features` token `"audio-pcm-spec"` preserve that string
 verbatim, bypass physical-card discovery/presence checks, and apply the same
 program-open, meter-lease, silence-failover, and rebuild semantics as a card-backed

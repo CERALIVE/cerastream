@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const LEN_PREFIX: u64 = 4;
@@ -56,7 +57,22 @@ impl Ring {
     /// previous session crashed and left behind — the spool is a live
     /// store-and-forward buffer, never a cross-restart archive.
     pub(super) fn open(dir: PathBuf, segment_bytes: u64) -> io::Result<Self> {
-        fs::create_dir_all(&dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        // Tighten older installations before cleaning or writing any media.
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)?;
+        if directory.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "spool directory must belong to the engine user",
+            ));
+        }
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) == Some("seg") {
@@ -120,9 +136,9 @@ impl Ring {
             self.next_seq += 1;
             let path = self.dir.join(format!("{seq:020}.seg"));
             let file = OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
+                .mode(0o600)
                 .open(&path)?;
             self.segments.push_back(Segment {
                 seq,

@@ -1,3 +1,9 @@
+## RIST relay address
+
+Supply a DNS hostname, IPv4 address or IPv6 address. The RIST transport
+adds brackets around IPv6 if needed. Supply the port separately. SRT
+continues to use its own address resolver.
+
 ## Egress spool ring (Task 29)
 
 A disk-backed bounded **spool ring** sits beside the `appsink → transport` path
@@ -15,6 +21,10 @@ max_bytes = 1073741824       # 1 GiB ring budget
 data_reserve_bytes = 536870912  # 512 MiB /data floor the ring never crosses
 dir = "/data/ceralive/spool"
 ```
+
+Use a dedicated directory owned by the engine account under a trusted parent.
+The engine sets it to `0700` on every open and creates segments with `0600`.
+It refuses a symlink or a directory owned by another user.
 
 The effective ring budget is `min(max_bytes, free(/data) − data_reserve_bytes)`.
 The appsink pushes encoded chunks into the bounded RAM ring. The egress worker
