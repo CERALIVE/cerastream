@@ -1,0 +1,11 @@
+/.github/ @andrescera
+/ci/ @andrescera
+/tests/ci/ @andrescera
+/packaging/ @andrescera
+/scripts/ @andrescera
+/tests/boot-parity.sh @andrescera
+/tests/hw-smoke.sh @andrescera
+/deny.toml @andrescera
+/.config/nextest.toml @andrescera
+/clippy.toml @andrescera
+/legacy-loc-debt.txt @andrescera
