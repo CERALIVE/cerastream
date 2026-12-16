@@ -1,6 +1,7 @@
 use super::watchdog_reconnect::Manager;
 use super::*;
 use crate::engine::buffering::drain_step;
+use crate::engine::egress::drain_spool;
 use cerastream_transport::reconnect::ReconnectOutcome;
 
 fn reconnect(h: &Harness, now: u64) {
@@ -24,6 +25,99 @@ fn replay_chunk(seed: u8) -> Vec<u8> {
         packet[4..6].copy_from_slice(&[1, 0]);
     }
     chunk
+}
+
+#[test]
+fn sliced_retry_marks_unread_eviction_after_the_retry_send() {
+    check_sliced_eviction(true, true);
+}
+
+#[test]
+fn sliced_retry_retires_a_consumed_segment_without_a_gap() {
+    check_sliced_eviction(true, false);
+}
+
+#[test]
+fn sliced_regular_replay_marks_unread_eviction_after_a_split_record() {
+    check_sliced_eviction(false, true);
+}
+
+#[test]
+fn sliced_regular_replay_retires_a_consumed_segment_without_a_gap() {
+    check_sliced_eviction(false, false);
+}
+
+fn check_sliced_eviction(retry: bool, unread: bool) {
+    gst::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let budget = if unread { 2640 } else { 1320 };
+    let spool = Arc::new(open_spool(dir.path().to_path_buf(), budget));
+    let h = Harness::new(true, Some(spool.clone()), None);
+    {
+        let mut inner = h.engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.transport_cfg = TransportConfig::default().reduced_packet_size();
+    }
+    let mut worker = h.worker();
+    let clock = Arc::new(AtomicU64::new(0));
+    worker.ctx.clock = Some(clock.clone());
+    let head = ts_chunk(0);
+    spool.set_engaged(true);
+    spool.write_chunk(&head).unwrap();
+    if unread {
+        spool.write_chunk(&ts_chunk(7)).unwrap();
+    }
+    h.reconnect_request.store(true, Ordering::Release);
+    reconnect(&h, 0);
+    let mut buf = Vec::new();
+    if retry {
+        let mut calls = 0;
+        *h.link.on_send.lock() = Some(Box::new(move || {
+            calls += 1;
+            calls <= 2 // Accept the marker and six packets, then fail CC 6.
+        }));
+        drain_spool(&worker, &mut buf);
+        assert!(spool.is_engaged());
+        reconnect(&h, 2_000);
+    }
+
+    // The final send of A succeeds but exhausts this slice. Only the
+    // worker's next RAM handoff can move the new chunk to disk.
+    let survivor = ts_chunk(if unread { 14 } else { 7 });
+    let incoming = survivor.clone();
+    let ring = h.ring.clone();
+    let last_send = if retry { 2 } else { 3 };
+    let mut calls = 0;
+    *h.link.on_send.lock() = Some(Box::new(move || {
+        calls += 1;
+        if calls == last_send {
+            ring.push(&incoming, 51);
+            clock.store(51, Ordering::Relaxed);
+        }
+        true
+    }));
+    drain_spool(&worker, &mut buf);
+    assert!(!spool.is_engaged());
+    assert_eq!(h.ring.stats().backlog_chunks, 0);
+    assert_eq!(h.liveness.count(), 4);
+    let sent = h.link.sent();
+    let mut expected = vec![marker(15), head[..1128].to_vec()];
+    if retry {
+        expected.push(marker(5));
+    }
+    expected.push(head[1128..].to_vec());
+    if unread {
+        expected.push(marker(13));
+    }
+    expected.extend([survivor[..1128].to_vec(), survivor[1128..].to_vec()]);
+    assert_eq!(sent.len(), expected.len());
+    assert_eq!(sent, expected);
+}
+
+fn marker(cc: u8) -> Vec<u8> {
+    let mut packet = vec![0xff; TS_PACKET_LEN];
+    packet[..6].copy_from_slice(&[0x47, 0, 0x21, 0x20 | cc, 183, 0x80]);
+    packet
 }
 
 #[test]

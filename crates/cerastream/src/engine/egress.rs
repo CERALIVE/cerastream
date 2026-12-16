@@ -533,7 +533,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
 /// unsent in the RAM ring, ageing past `window_secs` — so skip-to-live would then
 /// correctly, and uselessly, throw it away. An operator who opted into the disk
 /// tier chose completeness over liveness; the tail hand-off is how they get it.
-fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
+pub(super) fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
     let Some(spool) = worker.spool.as_ref() else {
         return;
     };

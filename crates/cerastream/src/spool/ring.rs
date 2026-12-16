@@ -23,6 +23,15 @@ struct Segment {
     gaps: VecDeque<u64>,
 }
 
+/// The first record is marked by the worker. After that, an unread
+/// eviction needs its own marker, even across a slice or a failed send.
+#[derive(PartialEq, Eq)]
+enum DrainBoundary {
+    BeforeFirst,
+    Continuous,
+    Gap,
+}
+
 /// FIFO ring of segment files: front is the drain head, back is the write tail.
 /// `total_bytes` tracks bytes physically on disk (a drained record is freed only
 /// when its whole sealed segment is deleted), so the budget layer bounds real
@@ -36,8 +45,7 @@ pub(super) struct Ring {
     writer: Option<File>,
     read_offset: u64,
     reader: Option<(u64, File)>,
-    /// Follows the pending retry, so only a disk record can consume it.
-    gap_after_retry: bool,
+    boundary: DrainBoundary,
     /// The exclusive worker can have at most one partially sent record.
     /// Keep it independent of segment eviction while the link is down.
     pub(super) retry: Option<Vec<u8>>,
@@ -64,7 +72,7 @@ impl Ring {
             writer: None,
             read_offset: 0,
             reader: None,
-            gap_after_retry: false,
+            boundary: DrainBoundary::BeforeFirst,
             retry: None,
         })
     }
@@ -130,37 +138,38 @@ impl Ring {
     /// Pop the oldest still-undrained chunk (FIFO). `None` when the ring has
     /// caught up to the live writer or is empty.
     pub(super) fn drain(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+        // A retry belongs to the preceding read. It must neither consume
+        // a gap ahead of the next disk record nor end the current drain.
         if let Some(chunk) = self.retry.take() {
             return Ok(Some((chunk, true)));
         }
-        loop {
-            let (front_seq, front_bytes, front_path) = match self.segments.front() {
-                Some(s) => (s.seq, s.bytes, s.path.clone()),
-                None => return Ok(None),
-            };
+        while let Some(front) = self.segments.front() {
             let active = self.segments.len() == 1 && self.writer.is_some();
-            if self.read_offset >= front_bytes {
+            if self.read_offset >= front.bytes {
                 if active {
-                    return Ok(None);
+                    break;
                 }
                 self.delete_front();
                 continue;
             }
             let offset = self.read_offset;
-            let chunk = self.read_record(front_seq, &front_path)?;
+            let chunk = self.read_record(front.seq, &front.path.clone())?;
             let gaps = &mut self.segments[0].gaps;
             let gap = gaps.front() == Some(&offset);
             if gap {
                 gaps.pop_front();
             }
-            let after_eviction = std::mem::take(&mut self.gap_after_retry);
+            let after_eviction = self.boundary == DrainBoundary::Gap;
+            self.boundary = DrainBoundary::Continuous;
             return Ok(Some((chunk, gap || after_eviction)));
         }
+        self.boundary = DrainBoundary::BeforeFirst;
+        Ok(None)
     }
 
     pub(super) fn discard(&mut self) {
         self.retry = None;
-        self.gap_after_retry = false;
+        self.boundary = DrainBoundary::BeforeFirst;
         self.writer = None;
         self.reader = None;
         while !self.segments.is_empty() {
@@ -193,8 +202,9 @@ impl Ring {
         let Some(front) = self.segments.front() else {
             return Ok(false);
         };
-        // Without a retry, the first disk record is already the replay head.
-        self.gap_after_retry |= self.retry.is_some() && self.read_offset < front.bytes;
+        if self.boundary != DrainBoundary::BeforeFirst && self.read_offset < front.bytes {
+            self.boundary = DrainBoundary::Gap;
+        }
         if self.segments.len() == 1 && self.writer.is_some() {
             self.writer = None;
         }

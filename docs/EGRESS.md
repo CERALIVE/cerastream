@@ -41,9 +41,9 @@ between records, not during a blocking send. There is no chunk quota.
 On a failed or short write, the worker retains one unsent record suffix in
 memory and retries it before reading the next record. A disk read error
 instead discards the entire queue before live output resumes.
-If eviction drops unread records behind the retry, the first surviving disk
-record gets its own discontinuity marker. Retiring a fully consumed segment
-does not introduce a gap.
+Once replay starts, eviction of unread records marks the first surviving
+disk record, even if the worker yields after a retry or an ordinary send.
+Retiring a fully consumed segment does not introduce a gap.
 
 **Lossless discontinuity marking.** At a RAM rewind, gap or disk replay head,
 the worker sets bit 7 of an existing adaptation flags byte. If the first

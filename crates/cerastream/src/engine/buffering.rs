@@ -104,10 +104,17 @@ pub(crate) fn drain_step(
         )
     };
 
-    let deadline = slice.map(|slice| Instant::now() + slice);
+    let now = || {
+        #[cfg(test)]
+        if ctx.clock.is_some() {
+            return ctx.origin + Duration::from_millis(ctx.now_ms());
+        }
+        Instant::now()
+    };
+    let deadline = slice.map(|slice| now() + slice);
     let mut result = DrainBatch::More;
     while !stop.load(Ordering::Acquire) && !closed.load(Ordering::Acquire) {
-        if deadline.is_some_and(|at| Instant::now() >= at) {
+        if deadline.is_some_and(|at| now() >= at) {
             break;
         }
         match spool.drain_next() {

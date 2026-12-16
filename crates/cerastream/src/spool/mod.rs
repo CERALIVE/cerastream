@@ -356,6 +356,31 @@ mod tests {
     }
 
     #[test]
+    fn sliced_drain_marks_only_the_first_survivor_and_resets_on_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ring = Ring::open(dir.path().to_path_buf(), 192).unwrap();
+        for seed in 0..5 {
+            ring.append(&[seed; 188], false).unwrap();
+        }
+        assert_eq!(ring.drain().unwrap(), Some((vec![0; 188], false)));
+        ring.retry = Some(vec![0; 188]);
+        assert_eq!(ring.drain().unwrap(), Some((vec![0; 188], true)));
+        assert!(ring.evict_oldest().unwrap()); // Already read.
+        assert!(ring.evict_oldest().unwrap()); // Lose 1 and 2 before the next read.
+        assert!(ring.evict_oldest().unwrap());
+        assert_eq!(ring.drain().unwrap(), Some((vec![3; 188], true)));
+        assert_eq!(ring.drain().unwrap(), Some((vec![4; 188], false)));
+        assert_eq!(ring.drain().unwrap(), None);
+
+        // A new outage evicts an unread segment before its first drain.
+        ring.append(&[5; 188], false).unwrap();
+        ring.append(&[6; 188], false).unwrap();
+        assert!(ring.evict_oldest().unwrap());
+        assert!(ring.evict_oldest().unwrap());
+        assert_eq!(ring.drain().unwrap(), Some((vec![6; 188], false)));
+    }
+
+    #[test]
     fn rolls_into_multiple_segment_files() {
         let dir = temp_dir("roll");
         let ring = Ring::open(dir.clone(), 4096).unwrap();
