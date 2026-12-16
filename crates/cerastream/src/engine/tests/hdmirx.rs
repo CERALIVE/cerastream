@@ -27,6 +27,7 @@ enum FakeBehavior {
     WriteBusy,
     /// The write is accepted but the receiver reports different bytes.
     CorruptReadBack,
+    RestoreBusy,
 }
 
 struct FakeEdidWriter {
@@ -52,7 +53,11 @@ impl EdidWriter for FakeEdidWriter {
         if self.behavior == FakeBehavior::WriteBusy {
             return Err(EdidError::Busy);
         }
-        self.writes.lock().push(profile);
+        let mut writes = self.writes.lock();
+        writes.push(profile);
+        if self.behavior == FakeBehavior::RestoreBusy && writes.len() == 2 {
+            return Err(EdidError::Busy);
+        }
         Ok(())
     }
 
@@ -62,7 +67,10 @@ impl EdidWriter for FakeEdidWriter {
             .lock()
             .last()
             .ok_or_else(|| EdidError::Io("nothing has been written".to_string()))?;
-        if self.behavior == FakeBehavior::CorruptReadBack {
+        if matches!(
+            self.behavior,
+            FakeBehavior::CorruptReadBack | FakeBehavior::RestoreBusy
+        ) {
             let mut bytes = profile_blob(last);
             bytes[64] ^= 0xFF;
             return Ok(bytes);
@@ -287,6 +295,40 @@ async fn a_failed_byte_verify_restores_the_previous_profile_and_persists_nothing
         !path.with_extension("conf.tmp").exists(),
         "no temp file may survive a failed transaction"
     );
+}
+
+#[test]
+fn persist_regression_restore_reports_the_second_write() {
+    let path = scratch_dir("restore-outcome").join("hdmirx.conf");
+    seed_config(&path, EdidProfile::Full);
+    for (behavior, outcome) in [
+        (
+            FakeBehavior::RestoreBusy,
+            "restore write failed; active profile unknown",
+        ),
+        (
+            FakeBehavior::CorruptReadBack,
+            "restore write accepted; not verified",
+        ),
+    ] {
+        let writer = FakeEdidWriter::new(behavior);
+        let error = crate::engine::hdmirx::EdidTransaction {
+            writer: &writer,
+            config_path: &path,
+        }
+        .apply(EdidProfile::Robust4k60, false)
+        .unwrap_err();
+        let EngineError::Internal(message) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            writer.writes(),
+            [EdidProfile::Robust4k60, EdidProfile::Full]
+        );
+        assert!(message.starts_with("edid-verify-failed:"));
+        assert!(message.contains(outcome), "{message}");
+        assert_eq!(config::read_profile(&path), EdidProfile::Full);
+    }
 }
 
 #[tokio::test]

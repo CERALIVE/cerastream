@@ -493,9 +493,81 @@ pub fn config_bitrate_bps(kbps: u32) -> u64 {
 pub fn migrate_file(input: &Path, output: &Path) -> Result<Config, ConfigError> {
     let cfg = Config::load(input)?;
     let toml = cfg.to_toml_string()?;
-    std::fs::write(output, toml).map_err(|e| ConfigError::Io {
+    write_migration(output, |file| {
+        std::io::Write::write_all(file, toml.as_bytes())
+    })
+    .map_err(|e| ConfigError::Io {
         path: output.display().to_string(),
         source: e,
     })?;
     Ok(cfg)
+}
+
+fn write_migration(
+    output: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    // postinst seeds defaults only if the destination is still absent.
+    let mode = match fs::metadata(output) {
+        Ok(meta) => meta.permissions().mode() & 0o777,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o666,
+        Err(e) => return Err(e),
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = output.with_file_name(format!(".cerastream-{}-{nonce}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    let result = write(&mut file)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, output));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use std::fs;
+    use std::io::{self, Write};
+
+    #[test]
+    fn persist_regression_partial_migration_preserves_destination() {
+        let dir = std::env::temp_dir().join(format!("migration-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let output = dir.join("config.toml");
+        let fail = || {
+            let error = write_migration(&output, |file| {
+                file.write_all(b"[general")?;
+                Err(io::Error::other("injected short write"))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "injected short write");
+        };
+        fail();
+        let absent = !output.exists();
+        fs::write(&output, "[preview]\n").unwrap();
+        fail();
+        let previous = fs::read_to_string(&output).unwrap();
+        let entries = fs::read_dir(&dir).unwrap().count();
+        let input = dir.join("legacy.ini");
+        fs::write(&input, "[general]\nmin_bitrate=450\n").unwrap();
+        migrate_file(&input, &output).unwrap();
+        assert_eq!(Config::load(&output).unwrap().general.min_bitrate, 450);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            (absent, previous.as_str(), entries),
+            (true, "[preview]\n", 1)
+        );
+    }
 }

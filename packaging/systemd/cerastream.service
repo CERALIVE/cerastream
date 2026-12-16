@@ -20,7 +20,7 @@ Type=notify
 NotifyAccess=main
 
 # Control plane sockets (ADR-0002): RuntimeDirectory gives /run/cerastream (0750,
-# cerastream:cerastream) for control.sock + preview.sock.
+# root:root in the packaged unit) for control.sock + preview.sock.
 RuntimeDirectory=cerastream
 RuntimeDirectoryMode=0750
 

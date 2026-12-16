@@ -51,7 +51,7 @@ const STATE_FILE: &str = "capture-geometry.json";
 /// configuration instead of the camera's maximum mode.
 pub(crate) struct CaptureGeometryStore {
     current: Mutex<Geometry>,
-    writer: Mutex<()>,
+    persisted: Mutex<Overrides>,
     /// `None` disables persistence entirely (no writable state directory); the
     /// store still works, it just forgets on restart.
     path: Option<PathBuf>,
@@ -77,14 +77,17 @@ impl CaptureGeometryStore {
         if cfg!(test) {
             return Self::in_memory();
         }
-        let path = state_path();
+        Self::from_path(state_path())
+    }
+
+    fn from_path(path: Option<PathBuf>) -> Self {
         let current = path.as_ref().map(read_geometry).unwrap_or_default();
         Self {
+            persisted: Mutex::new(current.clone()),
             current: Mutex::new(Geometry {
                 value: current,
                 apply: None,
             }),
-            writer: Mutex::new(()),
             path,
         }
     }
@@ -92,11 +95,7 @@ impl CaptureGeometryStore {
     /// A store with no persistence, for tests and for an engine built without a
     /// state directory.
     pub(crate) fn in_memory() -> Self {
-        Self {
-            current: Mutex::default(),
-            writer: Mutex::new(()),
-            path: None,
-        }
+        Self::from_path(None)
     }
 
     /// The geometry the idle preview should constrain its capture to. An empty
@@ -111,11 +110,7 @@ impl CaptureGeometryStore {
     pub(crate) fn record(&self, resolved: &Overrides) {
         let mut current = self.current.lock();
         current.apply = None;
-        let value = geometry_only(resolved);
-        if current.value == value {
-            return;
-        }
-        current.value = value;
+        current.value = geometry_only(resolved);
         drop(current);
         self.persist();
     }
@@ -163,8 +158,11 @@ impl CaptureGeometryStore {
         if let Some(path) = &self.path {
             // Read the most recent value after taking the writer lane. A delayed
             // caller must not write its stale snapshot after a newer mutation.
-            let _writer = self.writer.lock();
-            write_geometry(path, &self.current());
+            let mut persisted = self.persisted.lock();
+            let snapshot = self.current();
+            if *persisted != snapshot && write_geometry(path, &snapshot) {
+                *persisted = snapshot;
+            }
         }
     }
 }
@@ -271,9 +269,9 @@ pub(crate) fn describe_geometry(geometry: &Overrides) -> String {
     }
 }
 
-/// Write the geometry through a temp file + rename so a power cut can never leave
-/// a half-written document behind.
-fn write_geometry(path: &PathBuf, geometry: &Overrides) {
+/// Rename a completed sibling file so readers never see a partial write.
+/// This preview hint is best effort, not durable across power loss.
+fn write_geometry(path: &PathBuf, geometry: &Overrides) -> bool {
     let doc = serde_json::json!({
         "resolution": geometry.resolution.map(config_mapping::resolution_to_wire),
         "framerate": geometry.framerate.map(config_mapping::framerate_to_wire),
@@ -288,7 +286,9 @@ fn write_geometry(path: &PathBuf, geometry: &Overrides) {
             "idle-preview geometry: cannot persist to {}: {e}; keeping it in memory only",
             path.display()
         );
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -300,14 +300,7 @@ mod tests {
 
     impl super::super::SharedPreviewLeg {
         pub(in crate::engine) fn use_geometry_file(&mut self, path: PathBuf) {
-            self.geometry = Arc::new(CaptureGeometryStore {
-                current: Mutex::new(Geometry {
-                    value: read_geometry(&path),
-                    apply: None,
-                }),
-                writer: Mutex::new(()),
-                path: Some(path),
-            });
+            self.geometry = Arc::new(CaptureGeometryStore::from_path(Some(path)));
         }
     }
 
@@ -317,6 +310,24 @@ mod tests {
             framerate: Some(Framerate::F30),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn persist_regression_identical_start_retries_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        let tmp = path.with_extension("json.tmp");
+        let mut leg = super::super::SharedPreviewLeg::new();
+        leg.use_geometry_file(path.clone());
+        let store = leg.capture_geometry();
+        std::fs::create_dir(&tmp).unwrap();
+        store.record(&configured());
+        assert_eq!(store.current(), configured());
+        assert!(!path.exists());
+        std::fs::remove_dir(tmp).unwrap();
+        store.record(&configured());
+        leg.use_geometry_file(path);
+        assert_eq!(leg.capture_geometry().current(), configured());
     }
 
     #[test]

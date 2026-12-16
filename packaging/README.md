@@ -20,12 +20,22 @@ consumed by `image-building-pipeline` (`v2/lib/fetch-debs.sh` `REPOS`).
 gone. libuvc's kernel-driver reattach helper is one of them: it double-forks and
 `setsid()`s (so it leaves the process group) but nothing moves it out of the
 cgroup, and killing it mid-repair leaves both UVC interfaces bound to no driver
-until the camera is physically replugged. The engine forks no child processes of
-its own — GStreamer is in-process threads, the SRTLA sender is a separate unit
-reached over a socket — so `process` gives up no cleanup this unit relied on.
+until the camera is physically replugged.
 Measured 0/15 repairs under `mixed` and 15/15 under `process`; reproduce with
 `tests/killmode-helper-survival/probe.sh`. `package-contract.sh` fails the build
 if the directive ever changes back.
+
+GStreamer runs in engine threads and the SRTLA sender runs in a separate unit.
+The engine can also start children. `KillMode=process` does not clean them up
+when the engine exits:
+
+- The engine supervises `probe-encoder` for five seconds or until the session
+  build deadline, whichever comes first. Only a running engine can enforce this
+  deadline and kill and reap the probe.
+- The audio card re-enumeration helper runs under `/usr/bin/timeout` with the
+  time left in the three-second audio preflight budget.
+- The microphone observer runs `pw-dump` under `/usr/bin/timeout` with the
+  time left before the observation deadline.
 
 ## What the `.deb` ships
 
@@ -163,10 +173,11 @@ not a replacement.
 
 On `configure`, if `/etc/ceracoder.conf` exists and `/etc/cerastream.toml` does
 not, the script runs `cerastream migrate-config --in /etc/ceracoder.conf --out
-/etc/cerastream.toml`. Otherwise it seeds `/etc/cerastream.toml` from the packaged
-native default. The legacy `ceracoder.conf` is **never** modified or removed. A failed
-migration is a warning; the package seeds the native default so the service still runs
-the real engine and exposes its control plane.
+/etc/cerastream.toml`. The installer leaves an existing native config alone.
+Migration writes a sibling file and renames it only after the full document is
+written. The legacy `ceracoder.conf` is **never** modified or removed. If migration
+fails, the installer warns and seeds the packaged default if the native file
+is still absent.
 
 ## Config template + `[platform]` hardware selector
 
