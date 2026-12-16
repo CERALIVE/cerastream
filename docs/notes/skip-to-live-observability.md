@@ -93,3 +93,12 @@ failed the `--features webrtc` build because its sysroot lacks
 `gstreamer-webrtc-1.0.pc`. A feature-reduced binary was not substituted for the
 release-feature candidate. This is a build-environment blocker, not a board result;
 real Rock C2 counter verification remains unclaimed. No restoration was necessary.
+
+## Summary from the former README
+
+Session status exposes `active_encode.skip_to_live`, the existing count of aged
+RAM backlogs discarded to return to live. It remains available after missed
+heartbeats without counting journal lines; it is not a count of outages or lost
+frames. Missing means unknown, and session replacement resets it. This is an
+additive diagnostics improvement, not an ADR-0009 recovery fix. See
+[the counter contract](skip-to-live-observability.md).

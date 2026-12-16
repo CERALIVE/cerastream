@@ -101,3 +101,15 @@ shared system monotonic clock and base time, caps the program queue at 100 ms,
 and drops samples older than 20 ms at its output. Weak receiver references keep
 capture teardown independent. The ALSA source, open budget, silence recovery
 and signed pad-offset delay are unchanged.
+
+## Summary from the former README
+
+The opt-in [real PipeWire audio characterization](audio-clock-characterization.md)
+records capture drivers and delayed program sample age in a private daemon pair.
+It runs with `CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipewire -- --nocapture`.
+The [ALSA drift characterization](alsa-drift.md) compares source-time
+PCM with an independent clock for four simulated hours at each required skew.
+Physical capture and listening qualification remain separate.
+Raw Cargo unit tests also serialize independent synthetic live-mix fixture
+lifetimes; the [audio test contract](../agents/audio-switching-phase-1-5.md)
+describes their resource admission and unchanged assertions.

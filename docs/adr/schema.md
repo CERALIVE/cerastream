@@ -2322,3 +2322,26 @@ hand — re-run `cargo test -p cerastream-ipc` to regenerate.
 CI also runs that generator followed by
 `git diff --exit-code bindings/typescript/fixtures/ipc/`, so a serde/Zod change
 whose committed fixtures are stale fails closed.
+
+## Summary from the former README
+
+Schema `0.25.0` adds [attempt-scoped Start and Cancel](schema.md#0250--attempt-scoped-start-and-cancel).
+The new client path can unwind a lost Start reply without a device-wide Stop.
+Legacy Start and deliberate Stop are unchanged.
+
+Schema `0.24.0` adds explicit capture-selector clears to `change-config`
+[EXISTS; contract tests only]. Omitted `input_mode`/`input_id` retain their live
+values; null clears them, and concrete values still replace them. A cleared mode
+uses the destination's existing pipeline/caps/output-codec defaults. Clients must
+require the running engine's `capture-selection-clear` feature before sending
+null; `input-mode` alone does not promise clears. START is unchanged. See the
+[selector contract](schema.md#0240--capture-selection-clears) for the
+release and ownership barrier rules. Bindings `2026.11.2`, published 2026-11-16, carry
+this schema.
+
+The [capture-failover wire contract](schema.md#0210--capture-standby-suspension-and-backup-source-modes)
+ships at schema `0.21.0` in npm bindings `2026.9.11` (published 2026-09-23): optional capture
+health/status, real switch-target source modes, and a sender-owned retime/adapt
+policy. The engine advertises the `capture-standby` and `failover-rate-policy`
+feature tokens at runtime; consumers need bindings `2026.9.11` or later before
+reading these fields.

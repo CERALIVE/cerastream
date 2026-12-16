@@ -57,3 +57,10 @@ enumeration does **not** prove a fresh colour-video stream; no capture was start
 
 **No physical Elgato Cam Link 4K was available.** Cam Link continuity rests on
 identity-based unit tests and the unchanged golden-fixture suite, not a hardware run.
+
+## Summary from the former README
+
+Raw-only capture nodes are no longer assumed to be Elgato hardware. The additive
+`raw_video` classification remains visible without promising a capture pipeline;
+`camlink` requires USB and card identity. See the
+[classification contract and rollout warning](uvc-raw-classification.md).

@@ -93,3 +93,18 @@ CI enforces the stderr macro policy with
 bitrate crates, including feature-gated code. It uses the shared Rust lexer
 and test classifier to exclude test/example paths and test-only modules.
 Physical-board ingestion and volume are not claimed.
+
+## Summary from the former README
+
+Engine stderr diagnostics carry journal severity prefixes when `JOURNAL_STREAM`
+matches stderr's device and inode. Errors use `<3>`, warnings use `<4>`, and
+informational lines stay unprefixed unless `<6>` is needed to protect
+priority-like message content.
+Payload bytes, including raw NUL, stay unchanged. Long UTF-8 payloads use 32 KiB
+chunks with one inserted LF at each boundary; small diagnostics remain one record.
+Stored text is checked against an unprefixed journal baseline. Forced cuts inside
+an over-budget whitespace run may change stored whitespace only; journald may
+also omit wholly whitespace records after a priority prefix. The default
+48 KiB journal line limit is supported; limits below the emitted chunk budget
+are unsupported. Terminal and stdout bytes stay unchanged. See the
+[journal severity contract](journal-severity.md).

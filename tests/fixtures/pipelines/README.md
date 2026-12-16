@@ -49,3 +49,21 @@ find . -type f -not -name 'fixtures.sha256' -not -name 'README.md' | sort \
   | xargs sha256sum > fixtures.sha256
 sha256sum -c fixtures.sha256        # must report all OK
 ```
+
+## Golden fixtures
+
+`tests/fixtures/pipelines/` holds 126 GStreamer pipeline fixtures, originally copied
+from `ceracoder@67c80fe`. Non-RK3588 files remain byte-frozen; the authorized island
+refresh regenerates changed RK3588 shapes from the builder. Integrity is
+enforced by `cargo test` via `crates/cerastream/tests/fixtures_guard.rs`. See
+[`tests/fixtures/pipelines/README.md`](README.md).
+
+The graph builder is held to this corpus by the equivalence test
+`crates/cerastream-core/tests/golden_fixtures.rs`: each fixture is parsed (in tests
+only) into a normalized graph signature and matched against the builder's output for
+the same inputs. **125/126 are reproduced exactly; 1 carries a documented waiver**
+([`tests/fixtures/WAIVERS.md`](../WAIVERS.md), cap 12). The signature
+checks element set, semantic roles, caps (resolution/framerate/format/profile),
+source identity, audio encoder + bitrate, and link topology (incl. demux/decode
+branches and the mux fan-in); it abstracts encoder rate-control tuning, which is not
+part of graph identity (see `crates/cerastream-core/src/graph/signature.rs`).

@@ -295,3 +295,16 @@ Where to look:
 | Audio switching tests | `crates/cerastream-core/tests/switching_audio.rs` |
 | Audio delay constant | `crates/cerastream-ipc/src/constants.rs` (`AUDIO_DELAY_MAX_MS`) |
 
+
+## Summary from the former README
+
+Schema `0.23.0` adds audio-input, track, per-input level and free-layout wire
+types [PARTIAL]. Optional audio inputs mix into up to four program tracks;
+gain, mute and delay change live without replacing the pipeline, and each input
+reports its own level. This is verified with synthetic live sources only; board
+and physical capture checks remain owed. See the
+[program audio contract](audio-switching-phase-1-5.md).
+Custom geometry works
+at start and live when the composition and geometry trials pass; clients gate it
+on `composition-geometry`. Bindings `2026.11.1` carry this earlier schema. See the
+[capability contract](capability-contract.md) before consumer use.

@@ -128,3 +128,122 @@ cargo test   -p cerastream-transport  --features rist          # sender↔receiv
 Stock camera discovery requires the target suite's unmodified
 `gstreamer1.0-plugins-good`. See [camera discovery](video-discovery.md) for
 startup, worker bounds, and qualification limits.
+
+## Build & test
+
+The `fixture_render_freeze` integration test [EXISTS] pins the byte-exact builder
+render for all 126 golden fixture inputs, including unsupported results. Run it
+with `cargo nextest run -p cerastream-core --test fixture_render_freeze --test golden_fixtures`.
+Its snapshots live in `crates/cerastream-core/tests/fixtures/render-freeze/`;
+`UPDATE_FIXTURES=1` deliberately rewrites them and is never set in CI.
+
+The [host memory-cycle gate](../notes/host-memory-cycles.md) checks creation/free
+balance after every synthetic stream stop and must reject planted retention.
+`python3 scripts/check_memory_cycles.py check <fresh-output-dir>` runs the CI
+contract; `measure` runs the historical fixed 20/320-cycle allocator comparison.
+Linux/glibc now defaults to periodic free-page reclamation, without changing arena
+counts or allocation thresholds; `CERASTREAM_ALLOCATOR_POLICY=system` opts out.
+See [allocator maintenance](../notes/allocator-maintenance.md) for the cadence,
+cost instrumentation, and outstanding OPi hardware gate. RSS is not ownership
+proof, and no board row or resident-byte budget is approved by the host check.
+
+The workspace Clippy table carries a bounded six-lint pedantic/nursery subset; it
+does not enable either group wholesale. The complete discovery list, selection
+rationale, production `unwrap`/`expect` audit, and dead-code/dependency sweep are in
+[`docs/notes/static-quality-audit.md`](../notes/static-quality-audit.md).
+
+RK3588's first-party `mpph264enc`/`mpph265enc` expose `bitrate` in bits/second;
+the HAL keeps that property name separate from the `venc_bps` lookup handle so
+runtime writes retain raw-bps scaling.
+
+Transport feedback already drives that write: the engine's 20 ms loop reads the
+local SRT socket through `Transport::stats()`, converts it to `LinkStats`, and
+steps the existing adaptive controller. Host seam tests verify that simulated
+send-buffer/RTT pressure lowers the real x264 encoder property and that it rises
+again after pressure clears, within the live atomic bitrate bounds. This is
+property-level host evidence, not board validation or measured network throughput.
+The [feedback verification note](../notes/transport-bitrate-feedback.md) records
+the existing wiring, ACK limitation, and mutation-RED evidence.
+
+The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
+cargo-nextest --locked`): it runs test binaries in parallel and is configured in
+[`.config/nextest.toml`](../../.config/nextest.toml). Timing-sensitive engine soaks and
+tests that enumerate or open real host ALSA capture PCMs share a single-threaded
+group; only the timing-sensitive soaks retry. `cargo test --all` is the documented
+fallback and the doctest path. Same run set in both — see `AGENTS.md` "BUILD".
+
+The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
+honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, release
+CI leaves it unset for the full 60 s soak. The env var only shortens deliberate soak
+sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
+
+The release `.deb` is built **inside `debian:${TARGET_SUITE}-slim`** on a native-arch
+runner, not on the runner's own Ubuntu: the device rootfs is trixie (glibc 2.41) and
+the runner's userland is its own, so a natively-linked engine can import symbols the
+board cannot resolve. The suite, its GLIBC floor and the ABI-matched `gst-plugins-rs`
+pin all live in [`ci/cross/target-suite.env`](../../ci/cross/target-suite.env) and reach the
+job's `container:` through a `resolve-suite` prepare job's outputs. After the build,
+[`ci/check-glibc-floor.sh`](../../ci/check-glibc-floor.sh) inspects both shipped ELFs and the
+`.deb` declares `libc6 (>= <floor>)`. A `workflow_dispatch` run with `publish: false`
+validates the whole path — build, gate, package, smoke — without tagging or releasing.
+See [`ci/cross/README.md`](../../ci/cross/README.md).
+
+The workflow cache contract is checked by `bash tests/ci/workflow-cache-contract.sh`
+in the Rust CI gate. Bun-installing jobs cache `~/.bun/install/cache` by the Bun lockfile;
+Rust jobs cache the Cargo registry, Cargo git checkout, and build targets. The release
+matrix caches only compressed Cargo dependency stores and reusable release dependency
+artifacts, capped together at 1 GB per lane. Serialized pre/post-release maintenance
+evicts least-recently-used caches to 7 GB, reserving the two-lane matrix below GitHub's
+10 GB repository quota. Entries remain separated by architecture, compiler fingerprint,
+the CeraLive SRT build contract, and the immutable `gst-plugins-rs` source commit. The
+aarch64 cross-build uses BuildKit's GHA layer cache. Release cache eviction remains
+dispatch-only and grants Actions write permission only to its two quota jobs.
+
+Release provenance is fail-closed too. The workflow accepts only canonical `main`,
+carries one validated full SHA through every build checkout and the binary's
+`CalVer+short-SHA` stamp, atomically claims a protected Git tag at that commit, and
+refuses any existing release before the claim and again before upload. The GitHub
+Release stays draft until tag identity and every downloaded asset byte match the build;
+after publication, immutable-release enforcement and a final tag check precede APT
+dispatch. Container lanes persist Git trust for exactly the mounted checkout after
+`actions/checkout` restores its temporary `HOME`, then reassert that `HEAD` equals the
+validated SHA before Cargo runs. A release build can no longer fall back to
+`+unknown`. The historical `v2026.8.6` mismatch, repository policy, failure cleanup,
+and positive/negative tests are documented in
+[`docs/notes/release-integrity.md`](../notes/release-integrity.md).
+
+The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
+test with the exact Bun **1.4.4** runtime declared in their `packageManager` field:
+
+```bash
+cd bindings/typescript
+bun install
+bun run lint
+bun run typecheck
+bun test
+bun run build
+```
+
+Audio backend selection is additive on the control contract. `start.audio.backend`
+can override persisted `[audio] backend` for one session; absence keeps the persisted
+value. `reload-config.audio.backend` records the next-session value and reports
+`applies: "next-session"`. While idle, the engine immediately restarts its owned
+backend-bound device monitor, clears and reseeds the registry, and waits for bounded
+initial enumeration before acknowledging. While live, the current graph and monitor
+stay untouched until the next session. `get-capabilities.audio_backends` reports the
+factory-supported values and effective active backend. An unavailable PipeWire
+selection still fails typed; no ALSA fallback is attempted.
+
+`get-capabilities.encoders[]` is the engine-owned per-codec encode ladder. Each
+entry states its maximum resolution/framerate, accepted normalized pixel formats,
+and the `4k60` qualification gate supplied by the HAL board module. On an
+identified Orange Pi 5 Plus, H.264 High
+and H.265 Main are `measured` for the item-28 31-minute Sony FX30 HDMI recordings:
+3840×2160 at 60000/1001, normalized NV12, 8-bit encode. Exact 60/1, Rock and other
+boards are not qualified; unknown board identities and other platforms remain
+`untested`. These are independent media-decode passes, not harness passes or a
+claim about the currently installed stack. See the
+[qualification evidence and limits](../notes/4k60-qualification.md).
+Unsupported codec and selected capture-format requests are
+ParamsInvalid refusals prefixed `codec-unsupported` or
+`input-format-unsupported` and name the rejected value.
