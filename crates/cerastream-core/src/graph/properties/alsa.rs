@@ -31,20 +31,68 @@ pub fn set_alsa_device(source: &gst::Element, device: AlsaDevice<'_>) -> Result<
 }
 
 fn capture_name(name: &str) -> bool {
-    // A slave can itself be a PCM, positional or named, at any depth.
-    // Match whole names, not substrings of card IDs such as "Profile".
-    !name.trim().is_empty()
-        && !private_name(name)
-        && !name.split([':', ',', '=']).any(writer_reference)
+    if name.trim().is_empty() || private_name(name) {
+        return false;
+    }
+    let padding = |c: char| c.is_whitespace() || matches!(c, '\'' | '"');
+    let mut plugin = "";
+    let mut literal = false;
+    for part in name.split_inclusive([':', ',', '=']) {
+        let token = part.trim_end_matches([':', ',', '=']).trim_matches(padding);
+        let pcm = token.trim_start_matches("pcm.").trim_matches(padding);
+        // Only an exact data value is exempt. A colon starts a new PCM's
+        // arguments, even inside a quoted slave of another plugin.
+        if matches!(pcm, "file" | "tee") && (!literal || token != pcm || part.ends_with(':')) {
+            return false;
+        }
+        literal = if part.ends_with(':') {
+            plugin = pcm;
+            first_argument_is_data(plugin)
+        } else if part.ends_with('=') {
+            matches!(
+                token,
+                "CARD" | "DEVICE" | "NODE" | "SERVER" | "ROLE" | "FORMAT" | "SOCKET" | "CONVERTER"
+            )
+        } else {
+            // These plugins take no positional PCM after their first argument.
+            matches!(plugin, "pipewire" | "samplerate" | "lavrate" | "speexrate")
+        };
+    }
+    true
 }
 
-fn writer_reference(part: &str) -> bool {
-    let padding = |c: char| c.is_whitespace() || matches!(c, '\'' | '"');
-    let token = part.trim_matches(padding);
+fn first_argument_is_data(plugin: &str) -> bool {
+    // Stock CARD-first definitions, then server, device and socket names.
+    // This classifies arguments; it does not restrict which plugins may open.
     matches!(
-        token.trim_start_matches("pcm.").trim_matches(padding),
-        "file" | "tee"
-    )
+        plugin,
+        "hw" | "plughw"
+            | "default"
+            | "sysdefault"
+            | "front"
+            | "rear"
+            | "center_lfe"
+            | "side"
+            | "surround21"
+            | "surround40"
+            | "surround41"
+            | "surround50"
+            | "surround51"
+            | "surround71"
+            | "iec958"
+            | "spdif"
+            | "hdmi"
+            | "dmix"
+            | "dsnoop"
+            | "modem"
+            | "phoneline"
+            | "usbstream"
+            | "a52"
+            | "pipewire"
+            | "pulse"
+            | "oss"
+            | "shm"
+    ) || (plugin.starts_with("cards.") && plugin.contains(".pcm."))
 }
 
 fn private_name(name: &str) -> bool {
@@ -89,7 +137,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&lookup.stderr)
         );
-        let cases: std::collections::BTreeMap<String, bool> =
+        let [cases, literals]: [std::collections::BTreeMap<String, bool>; 2] =
             serde_json::from_slice(&lookup.stdout).unwrap();
         for witness in [
             "file:sample",
@@ -114,6 +162,21 @@ mod tests {
             "{} generated PCM names, {writers} resolved writers",
             cases.len()
         );
+        use gst::prelude::*;
+        for witness in ["hw:CARD=file", "hw:tee,0", "plughw:CARD=tee,DEV=0"] {
+            assert!(!literals[witness], "{witness}");
+            let spec = super::super::ElementSpec::new("alsasrc").prop("device", witness);
+            super::super::apply_properties(&source, &spec)
+                .unwrap_or_else(|err| panic!("{witness}: {err}"));
+            assert_eq!(source.property::<String>("device"), witness);
+        }
+        for (name, writer) in &literals {
+            assert!(!writer, "unexpected writer in data controls: {name}");
+            set_alsa_device(&source, AlsaDevice::Selection(name))
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(source.property::<String>("device"), *name);
+        }
+        eprintln!("{} literal argument controls", literals.len());
     }
 
     #[test]
@@ -167,6 +230,11 @@ mod tests {
             "file",
             "tee",
             "file:example",
+            "plug:file",
+            "plug:SLAVE='tee'",
+            "shm:SOCKET=file,PCM=tee",
+            "a52:CARD=0,SLAVE=file:sample",
+            "plug:'a52:0,tee:null,sample'",
             "plug:SLAVE=\"pcm.file:sample\"",
             "pcm.plug:SLAVE=pcm.'file':sample",
             "upmix:SLAVE='plug:tee:null,sample'",
