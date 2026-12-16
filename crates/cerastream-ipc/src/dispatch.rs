@@ -1139,6 +1139,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_guard_leaves_device_interpretation_to_the_backend() {
+        let eng = MockEngine::default();
+        let start = |audio: Value| {
+            json!({
+                "pipeline": "h264_camlink_1080p",
+                "srt": {"host":"relay","port":8890,"latency_ms":2000},
+                "bitrate": {"min_bitrate":500,"max_bitrate":6000},
+                "audio":audio
+            })
+        };
+        for (method, params) in [
+            ("start", start(json!({"device":"file:example"}))),
+            (
+                "start",
+                start(json!({"inputs":[{"input_id":"tee:example","tracks":[1]}]})),
+            ),
+            (
+                "start",
+                start(
+                    json!({"inputs":[{"input_id":"source","device":"plug:{invalid}","tracks":[1]}]}),
+                ),
+            ),
+            (
+                "switch-audio",
+                json!({"audio_input_id":"hw:'bad'","input_id":"source"}),
+            ),
+            (
+                "reload-config",
+                json!({"audio":{"meter_device":"hw:1,DEV={bad}"}}),
+            ),
+            (
+                "set-meter-targets",
+                json!({"targets":[{"device":"tee","input_id":"mic"}]}),
+            ),
+        ] {
+            let reply = handle_method(&eng, &cfg(), true, method, Some(params.clone())).await;
+            // The mock never opens a device. The graph property tests check
+            // which of these spellings ALSA may receive.
+            match method {
+                "start" => {
+                    assert!(matches!(reply, Ok(Dispatch::Reply(v)) if v["state"] == "starting"))
+                }
+                "switch-audio" => assert!(
+                    matches!(reply, Ok(Dispatch::Reply(v)) if v["active_audio_input"] == params["audio_input_id"])
+                ),
+                "reload-config" => {
+                    assert!(matches!(reply, Ok(Dispatch::Reply(v)) if v["applied"] == params))
+                }
+                "set-meter-targets" => assert_eq!(
+                    application_error(reply.unwrap_err()).1,
+                    "internal engine error: set-meter-targets is not supported by this engine"
+                ),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(eng.starts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn unknown_audio_maps_to_audio_device_not_found() {
         let eng = MockEngine::default();
         let err = handle_method(

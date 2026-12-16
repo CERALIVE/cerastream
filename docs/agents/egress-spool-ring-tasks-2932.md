@@ -19,41 +19,35 @@ coordination**, **Task 32 the buffering `Status` event + disk-usage telemetry**
 - **Effective budget** = `min(max_bytes, free(dir) − data_reserve_bytes)`, read
   live via a `statvfs` free-space probe (injectable for tests). `0` ⇒ the
   reserve is breached (low-space).
-- **Producer seam** (`egress_chunk` in `crates/cerastream/src/engine/pipeline.rs`,
-  called by `attach_appsink`): the appsink hands every encoded chunk here. Online (or no
-  spool — `build_spool()` returns `None` when `!enabled`, so the path is
-  byte-identical to a build without it) it is one relaxed `is_engaged()` load then
-  the unchanged `transport.send()`. The callback NEVER blocks beyond a single
-  synchronous segment write (sub-ms for tens-of-KB chunks to eMMC; not threaded
-  off because the GStreamer streaming thread is the sole writer ⇒ ordering is
-  trivially correct).
-- **All-links-down detection** — when the live `transport.send()` fails (blocking
-  socket ⇒ a broken link, not backpressure), `egress_chunk` **engages** the ring
-  (`set_engaged(true)`), diverts THAT chunk to `/data`, signals the supervisor to
-  reconnect, and returns `Ok` so the pipeline stays alive. Subsequent chunks route
-  to disk via `DiskSpool::try_spool` (which re-checks engagement UNDER the ring
-  lock, closing the append-vs-drain-disengage race). With no spool configured the
-  legacy reconnect-and-error path is kept (return `Err`).
-- **Reconnect → bounded FIFO drain** — `reconnect_tick`'s
-  `ReconnectOutcome::Reconnected` arm opens a *drain session* (sets
-  `Session.draining`, does NOT disengage yet so the appsink keeps buffering to the
-  tail in order). The supervision loop's `drain_tick` then replays the ring FIFO
-  to the transport in **bounded batches** (`DRAIN_BATCH_CHUNKS` = 256 per run-loop
-  iteration) so a big flush never starves the watchdog ping or SIGTERM handling.
-  When the ring catches up, `DiskSpool::drain_next` disengages **atomically under
-  the ring lock** (`DrainStep::Done`) and live pass-through resumes. A mid-drain
-  send failure re-requests a reconnect and leaves the (still-engaged) ring
-  buffering; a disk read error drops the ring and resumes live.
-- **Watchdog** — while buffering, `egress_chunk` records a frame-liveness tick on
-  every spooled chunk, so `watchdog_healthy()` reads "alive, just buffering" and
-  the ping keeps flowing; only a true frame stall (no egress at all) lets liveness
-  lapse and withholds the ping (the systemd-watchdog liveness contract is intact).
+- **Producer**: `attach_appsink` in `engine/pipeline.rs` counts production and
+  pushes into `CatchUpRing`. Only the egress worker sends, reconnects and moves
+  data to disk. Without a spool, a failed send stays in the bounded RAM window.
+- **Engagement**: On a failed or short live send, `egress_chunk_guarded` sends
+  only the unaccepted suffix to the configured disk tier and requests reconnect.
+  `egress_loop` also engages it
+  when an unsent backlog ages out while down but not terminal. The early
+  detector needs elevated `SRTO_SNDDATA` and stale RTT. A falling queue or
+  advancing peer feedback resets the stale run. At the first retry deadline a
+  smaller valid queue can allow recovery on the original socket without rewind.
+- **FIFO replay**: `reconnect_step` opens a drain on recovery or replacement.
+  `drain_spool` runs `drain_step` on the worker in 50 ms slices, not fixed
+  batches. It transfers the RAM backlog to the disk tail between slices.
+  `drain_tick` is a test shim. `DiskSpool::drain_next` disengages under the
+  ring lock when caught up. A read error retires the whole queue before
+  returning to live. A failed send keeps the unaccepted suffix ahead of
+  later records for the next reconnect.
+- **Watchdog**: `EgressCtx::send_media` records positive transport acceptance
+  at completion, including replay. That is not proof of receiver delivery.
+  Buffering, drops and handshakes never advance that counter. After startup,
+  `Session::watchdog_healthy_at` requires recent production and either recent
+  acceptance or an unexpired reconnect allowance. Terminal reconnect fails it.
 - **Buffering `Status` event + disk-usage telemetry (Task 32)** — `buffering_tick`
-  (driven each run-loop iteration alongside `drain_tick`) publishes a `Status`
-  event over the IPC event bus on a spool state edge: engage (buffering starts) →
+  (driven by supervision) publishes a `Status` event over the IPC event bus.
+  A down link, unsent RAM backlog or engaged spool means
   `buffering: true` with `spooled_bytes` + `data_headroom_bytes`; drain/recover →
   `buffering: false`; plus a `disk_warning` flag once spool usage crosses
-  `SPOOL_WARN_PERCENT` (80%) of the effective budget. It is **rate-limited** — only
+  `SPOOL_WARN_PERCENT` (80%) of the effective disk budget. Byte totals combine
+  RAM and disk. It is **rate-limited** — only
   edges and a 1 s heartbeat while buffering reach the bus (the SRT-stats cadence),
   never every iteration (`BufferingState` holds the last-published snapshot). The
   IPC contract is **additive**: the four fields are new optional members of the
@@ -66,25 +60,23 @@ coordination**, **Task 32 the buffering `Status` event + disk-usage telemetry**
 - **Bounded ring / drop-oldest**: fixed-size segment files (`SEGMENT_BYTES` =
   4 MiB) with an in-memory index; at budget the oldest segment is evicted (ring
   overwrite, never blocks the producer). Each record is a `u32`-LE length prefix +
-  chunk, so a drained record replays buffer-for-buffer identical to the live
-  appsink output.
-- **Discontinuity flag on the replay seam (Task 30)** — `drain_tick` rewrites the
-  MPEG-TS adaptation-field `discontinuity_indicator` (ISO/IEC 13818-1: byte 3 AFC
-  bits, adaptation-field flags bit 7) on EXACTLY the first drained TS packet of a
-  session — by editing the packet bytes (`set_discontinuity_indicator` /
-  `mark_chunk_discontinuous`), never a GStreamer buffer flag. A payload-only
-  packet grows an adaptation field in place; a `Session.drain_first_packet` flag
-  (held across the multi-tick drain) guarantees every subsequent replayed packet,
-  and the steady-state live path, stays byte-for-byte unchanged.
+  chunk or its unsent suffix. Live and replay paths offer
+  at most one effective transport payload per send so
+  an error on a later part cannot hide acceptance of an earlier part.
+- **Discontinuity marking**: `Session.drain_first_packet` spans slices.
+  Preserve every payload byte on RAM rewinds, disk replay and gaps inside
+  a queue. Set an existing adaptation flags byte's high bit or send a separate
+  adaptation-only TS packet first. Its PID matches the following payload and
+  its counter precedes that payload's counter modulo 16. Never count a marker
+  as media progress, liveness or disk usage. `Segment.gaps` tracks offsets
+  until replay or eviction. See [egress](../EGRESS.md).
 - **Cannot fill `/data`**: 1 GiB ring + 512 MiB reserve against the 2048 MiB
   `/data` floor (`image-building-pipeline/docs/partition-contract.md`).
 - **`libc`** is added to the bin (`statvfs(3)` only, libc-only like `sd-notify`,
   so it still cross-compiles to the aarch64 image).
 
 Anti-patterns: don't put the spool in the GStreamer graph (it must never block
-upstream); don't spool to `/tmp` or memory (segments live on `/data`); don't let
-the flag-OFF/online path touch the disk; don't thread the appsink disk write off
-or block the streaming thread beyond one synchronous write; don't drain the whole
-ring inline in `reconnect_tick` (that would starve the watchdog — use the bounded
-`drain_tick`); don't disengage the ring before the drain catches up (FIFO order).
+upstream); keep segments on `/data`; never send or write segments from the
+appsink or supervision loop; never hold the engine or spool lock across a send;
+don't disengage before replay catches up unless abandoning an unreadable queue.
 

@@ -33,9 +33,7 @@ pub struct ReloadSrt {
     pub latency_ms: Option<u32>,
 }
 
-/// Audio fields of `reload-config` (all optional; Phase 1.5, additive). `delay_ms`
-/// is the A/V-sync delay applied to the `Role::AudioDelay` element, clamped to
-/// [`crate::constants::AUDIO_DELAY_MAX_MS`].
+/// Optional audio fields of `reload-config`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReloadAudioConfig {
     /// Additive: persist the audio-capture backend for subsequent starts. While
@@ -43,14 +41,15 @@ pub struct ReloadAudioConfig {
     /// untouched and the monitor follows at the next session boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<AudioBackendWire>,
-    /// A/V-sync delay in milliseconds, clamped to
-    /// [`crate::constants::AUDIO_DELAY_MAX_MS`]; unchanged when absent. The legacy
-    /// unsigned field — NEVER retyped (a 0.3.0 caller keeps sending it).
+    /// Legacy unsigned delay in milliseconds. Dispatch rejects values above
+    /// [`crate::constants::AUDIO_DELAY_MAX_MS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u32>,
-    /// Additive (0.4.0): the signed A/V-sync delay sibling of [`Self::delay_ms`]
-    /// (clamped to `±AUDIO_DELAY_MAX_MS`, negative = audio earlier). A 0.4.0
-    /// engine prefers this when present, else the legacy unsigned `delay_ms`.
+    /// Signed 32-bit milliseconds (negative means earlier). Without `live_only: true`
+    /// this is only echoed; only [`Self::delay_ms`] can change the live delay.
+    /// Check `lifecycle-authority`, target the current `stream_id` with `live_only: true`
+    /// and require `live: "applied"` for this field to take precedence. The engine
+    /// clamps the applied delay to `±AUDIO_DELAY_MAX_MS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms_signed: Option<i32>,
     /// Additive (0.9.0): the ALSA card the IDLE level meter should prefer. Nested
@@ -120,16 +119,15 @@ impl ReloadConfigParams {
     }
 }
 
-/// `reload-config` result (`reloadConfigResultSchema`) — the post-clamp values
-/// actually applied (same shape as the params).
+/// `reload-config` result (`reloadConfigResultSchema`).
 ///
 /// Additive (0.5.0): when the reload carries a bitrate change but a PASSTHROUGH
 /// graph is active, the bitrate is NOT applied — `bitrate_control` = `source-fixed`
-/// with `reason` = `"passthrough"` report that (the non-bitrate fields, e.g. audio
-/// delay, still apply and `applied` echoes them). Absent on a transcode reload.
+/// with `reason` = `"passthrough"` report that. Other settings are independent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReloadConfigResult {
-    /// The post-clamp values actually applied.
+    /// Unflagged replies can echo unapplied fields, notably
+    /// [`ReloadAudioConfig::delay_ms_signed`]. Check [`Self::live`] for targeted reloads.
     pub applied: ReloadConfigParams,
     /// Additive (0.5.0): bitrate ownership when the reload carried a bitrate change;
     /// absent when no bitrate change was requested or on legacy emitters.

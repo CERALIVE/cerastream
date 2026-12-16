@@ -11,7 +11,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use libloading::os::unix::Library;
 
-use cerastream_core::graph::properties::CheckedPropertyExt;
+use cerastream_core::graph::properties::{set_alsa_device, AlsaDevice};
 
 const PROFILE: &str = "/usr/share/cerastream/mic-ucm";
 const TOP: &str = include_str!("../../../../../packaging/mic-ucm/ucm.conf");
@@ -163,7 +163,7 @@ pub(super) fn configure(source: &gst::Element, card: u32, pcm: u32) -> Option<()
     }
     let manager = Manager::open()?;
     let device = manager.device(card, pcm)?;
-    source.set_property_checked("device", device).ok()?;
+    set_alsa_device(source, AlsaDevice::PrivateUcm(&device)).ok()?;
     // Keep the private configuration live for this element's open and close.
     source.add_weak_ref_notify(move || drop(manager));
     Some(())

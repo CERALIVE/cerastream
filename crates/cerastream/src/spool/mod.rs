@@ -54,8 +54,8 @@ pub enum WriteOutcome {
 /// One step of a bounded drain pass ([`DiskSpool::drain_next`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrainStep {
-    /// The next spooled chunk to replay through the transport (FIFO order).
-    Chunk(Vec<u8>),
+    /// The next spooled chunk and whether a gap precedes it.
+    Chunk(Vec<u8>, bool),
     /// The ring has caught up to the live writer: the spool atomically returned
     /// to live (disengaged) under the ring lock, so a concurrent
     /// [`DiskSpool::try_spool`] cannot strand a chunk past this point. The replay
@@ -139,12 +139,13 @@ impl DiskSpool {
         reason = "standalone spool integration tests use the unconditional writer"
     )]
     pub fn try_spool(&self, chunk: &[u8]) -> io::Result<Option<WriteOutcome>> {
-        self.try_spool_while(chunk, || true)
+        self.try_spool_while(chunk, false, || true)
     }
 
     pub(crate) fn try_spool_while(
         &self,
         chunk: &[u8],
+        gap: bool,
         admit: impl Fn() -> bool,
     ) -> io::Result<Option<WriteOutcome>> {
         let budget = self.effective_budget();
@@ -152,25 +153,35 @@ impl DiskSpool {
         if !self.engaged.load(Ordering::Acquire) || !admit() {
             return Ok(None);
         }
-        Self::append_while(&mut ring, chunk, budget, admit)
+        Self::append_while(&mut ring, chunk, budget, gap, admit)
     }
 
     /// Drain the next spooled chunk for replay (FIFO). When the ring has caught
-    /// up to the live writer, atomically disengage under the ring lock and report
-    /// [`DrainStep::Done`] — see [`DrainStep`] for why the disengage must hold the
-    /// lock.
+    /// up to the live writer, atomically disengage under the ring lock. The
+    /// second tuple member indicates a gap before this record.
     ///
     /// # Errors
-    /// I/O error reading the segment file.
+    /// A read error retires the whole queue before returning to live, so
+    /// another outage cannot replay stale media from this one.
     pub fn drain_next(&self) -> io::Result<DrainStep> {
         let mut ring = self.ring.lock();
-        match ring.drain()? {
-            Some(chunk) => Ok(DrainStep::Chunk(chunk)),
-            None => {
+        match ring.drain() {
+            Ok(Some((chunk, gap))) => Ok(DrainStep::Chunk(chunk, gap)),
+            Ok(None) => {
                 self.engaged.store(false, Ordering::Release);
                 Ok(DrainStep::Done)
             }
+            Err(error) => {
+                ring.discard();
+                self.engaged.store(false, Ordering::Release);
+                Err(error)
+            }
         }
+    }
+
+    /// Return the unsent suffix before the worker requests another reconnect.
+    pub(crate) fn retry_front(&self, chunk: Vec<u8>) {
+        self.ring.lock().retry = Some(chunk);
     }
 
     /// Append `chunk` to the ring tail, evicting the oldest segment(s) first to
@@ -181,6 +192,7 @@ impl DiskSpool {
         ring: &mut Ring,
         chunk: &[u8],
         budget: u64,
+        gap: bool,
         admit: impl Fn() -> bool,
     ) -> io::Result<Option<WriteOutcome>> {
         if budget == 0 {
@@ -201,7 +213,7 @@ impl DiskSpool {
         if !admit() {
             return Ok(None);
         }
-        ring.append(chunk)?;
+        ring.append(chunk, gap)?;
         Ok(Some(WriteOutcome::Accepted))
     }
 }
@@ -219,7 +231,7 @@ impl DiskSpool {
     pub fn write_chunk(&self, chunk: &[u8]) -> io::Result<WriteOutcome> {
         let budget = self.effective_budget();
         let mut ring = self.ring.lock();
-        Self::append_while(&mut ring, chunk, budget, || true)
+        Self::append_while(&mut ring, chunk, budget, false, || true)
             .map(|outcome| outcome.unwrap_or(WriteOutcome::DroppedLowSpace))
     }
 
@@ -229,7 +241,7 @@ impl DiskSpool {
     /// # Errors
     /// I/O error reading the segment file.
     pub fn read_chunk(&self) -> io::Result<Option<Vec<u8>>> {
-        self.ring.lock().drain()
+        Ok(self.ring.lock().drain()?.map(|(chunk, _)| chunk))
     }
 
     #[must_use]
@@ -311,6 +323,32 @@ mod tests {
     }
 
     #[test]
+    fn capture_guard_spool_is_private_on_creation_and_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("spool");
+        for existing in [true, false] {
+            if existing {
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut ring = Ring::open(dir.clone(), 5).unwrap();
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o7777, 0o700);
+            ring.append(b"a", false).unwrap();
+            ring.append(b"b", false).unwrap();
+            assert_eq!(ring.segment_count(), 2);
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                assert_eq!(
+                    entry.unwrap().metadata().unwrap().permissions().mode() & 0o7777,
+                    0o600
+                );
+            }
+            drop(ring);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn writes_and_reads_segment_files_under_dir() {
         let dir = temp_dir("rw");
         let sp = spool(
@@ -341,6 +379,31 @@ mod tests {
         }
         assert!(sp.read_chunk().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sliced_drain_marks_only_the_first_survivor_and_resets_on_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ring = Ring::open(dir.path().to_path_buf(), 192).unwrap();
+        for seed in 0..5 {
+            ring.append(&[seed; 188], false).unwrap();
+        }
+        assert_eq!(ring.drain().unwrap(), Some((vec![0; 188], false)));
+        ring.retry = Some(vec![0; 188]);
+        assert_eq!(ring.drain().unwrap(), Some((vec![0; 188], true)));
+        assert!(ring.evict_oldest().unwrap()); // Already read.
+        assert!(ring.evict_oldest().unwrap()); // Lose 1 and 2 before the next read.
+        assert!(ring.evict_oldest().unwrap());
+        assert_eq!(ring.drain().unwrap(), Some((vec![3; 188], true)));
+        assert_eq!(ring.drain().unwrap(), Some((vec![4; 188], false)));
+        assert_eq!(ring.drain().unwrap(), None);
+
+        // A new outage evicts an unread segment before its first drain.
+        ring.append(&[5; 188], false).unwrap();
+        ring.append(&[6; 188], false).unwrap();
+        assert!(ring.evict_oldest().unwrap());
+        assert!(ring.evict_oldest().unwrap());
+        assert_eq!(ring.drain().unwrap(), Some((vec![6; 188], false)));
     }
 
     #[test]

@@ -81,23 +81,37 @@ impl EgressCtx {
         self.origin.elapsed().as_millis() as u64
     }
 
-    /// Record positive transport acceptance at completion, not at write entry.
+    /// Return accepted media bytes only. A synthetic marker has its own
+    /// send so it never contributes to liveness or a retained byte offset.
     pub(super) fn send_media(
         &self,
         transport: &dyn Transport,
         liveness: &FrameLiveness,
         payload: &[u8],
+        payload_size: usize,
         closed: &AtomicBool,
-    ) -> bool {
-        if closed.load(Ordering::Acquire) {
-            return false;
+        marker: Option<&super::types::Marker>,
+    ) -> usize {
+        if let Some(marker) = marker {
+            if closed.load(Ordering::Acquire) || transport.send(marker) != Ok(marker.len()) {
+                return 0;
+            }
         }
-        if transport.send(payload).is_ok_and(|accepted| accepted > 0) {
-            liveness.record(self.now_ms());
-            true
-        } else {
-            false
+        let mut sent = 0;
+        for part in payload.chunks(payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)) {
+            if closed.load(Ordering::Acquire) {
+                break;
+            }
+            let accepted = transport.send(part).unwrap_or(0);
+            if accepted > 0 {
+                liveness.record(self.now_ms());
+                sent += accepted;
+            }
+            if accepted != part.len() {
+                break;
+            }
         }
+        sent
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -232,9 +246,15 @@ pub(crate) struct EgressWorker {
 }
 
 impl EgressWorker {
+    #[cfg(test)]
     pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
+        self.send_pending(payload, None)
+    }
+
+    fn send_pending(&self, payload: &[u8], marker: Option<&super::types::Marker>) -> EgressOutcome {
         egress_chunk_guarded(
             payload,
+            marker.is_some(),
             self.spool.as_deref(),
             &self.reconnect_request,
             &self.handles.sends_closed,
@@ -243,7 +263,9 @@ impl EgressWorker {
                     self.transport.as_ref(),
                     &self.liveness,
                     payload,
+                    self.payload_size,
                     &self.handles.sends_closed,
+                    marker,
                 )
             },
         )
@@ -463,10 +485,12 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         let Some(pending) = worker.handles.ring.next_unsent(&mut buf, idle) else {
             continue;
         };
-        if pending.discontinuous {
-            mark_chunk_discontinuous(&mut buf);
-        }
-        match worker.send_ring_chunk(&buf) {
+        let marker = if pending.discontinuous {
+            mark_chunk_discontinuous(&mut buf)
+        } else {
+            None
+        };
+        match worker.send_pending(&buf, marker.as_ref()) {
             EgressOutcome::Sent => {
                 worker.handles.ring.commit_sent(pending.seq);
                 log.note_up(now_ms);
@@ -474,9 +498,8 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 // §9.3 — a handshake alone never announces resumed delivery.
                 worker.on_ring_sent(&mut resume_pending);
             }
-            // Absorbed by the disk spool behind the ring: the chunk left the
-            // ring's responsibility, but nothing was delivered — so no liveness,
-            // and the worker keeps feeding that tier while the reconnect runs.
+            // Disk owns the unsent remainder. Any accepted prefix already
+            // counted for liveness, but the link still needs recovery.
             EgressOutcome::Absorbed => {
                 worker.handles.ring.commit_absorbed(pending.seq);
                 log.note_down(
@@ -486,7 +509,10 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 worker.handles.down.store(true, Ordering::Release);
                 reconnecting = true;
             }
-            EgressOutcome::Failed => {
+            failure @ (EgressOutcome::Failed | EgressOutcome::Partial(_)) => {
+                if let EgressOutcome::Partial(accepted) = failure {
+                    worker.handles.ring.commit_prefix(pending.seq, accepted);
+                }
                 log.note_down(now_ms, "transport send failed");
                 worker.handles.down.store(true, Ordering::Release);
                 reconnecting = true;
@@ -507,7 +533,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
 /// unsent in the RAM ring, ageing past `window_secs` — so skip-to-live would then
 /// correctly, and uselessly, throw it away. An operator who opted into the disk
 /// tier chose completeness over liveness; the tail hand-off is how they get it.
-fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
+pub(super) fn drain_spool(worker: &EgressWorker, buf: &mut Vec<u8>) {
     let Some(spool) = worker.spool.as_ref() else {
         return;
     };
@@ -536,10 +562,7 @@ fn absorb_into_spool_tail(worker: &EgressWorker, spool: &DiskSpool, buf: &mut Ve
         if !admit() {
             return false;
         }
-        if pending.discontinuous {
-            mark_chunk_discontinuous(buf);
-        }
-        let result = spool.try_spool_while(buf, admit);
+        let result = spool.try_spool_while(buf, pending.discontinuous, admit);
         if !admit() {
             return false;
         }

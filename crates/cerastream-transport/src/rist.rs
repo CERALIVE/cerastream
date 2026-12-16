@@ -177,7 +177,8 @@ mod imp {
         /// has completed before this returns.
         fn shutdown(&self) {
             drop(self.tx.lock().take());
-            if let Some(join) = self.join.lock().take() {
+            let join = self.join.lock().take();
+            if let Some(join) = join {
                 let _ = join.join();
             }
         }
@@ -344,6 +345,39 @@ mod imp {
         Listener,
     }
 
+    fn hostname(host: &str) -> bool {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        name.len() <= 253
+            && name.bytes().any(|b| b.is_ascii_alphabetic())
+            && name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+
+    fn peer_url(host: &str, port: u16, role: PeerRole) -> Result<CString, TransportError> {
+        let at = match role {
+            PeerRole::Caller => "",
+            PeerRole::Listener => "@",
+        };
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let url = if let Ok(ip) = literal.parse::<std::net::Ipv6Addr>() {
+            format!("rist://{at}[{ip}]:{port}")
+        } else if host.parse::<std::net::Ipv4Addr>().is_ok() || hostname(host) {
+            format!("rist://{at}{host}:{port}")
+        } else {
+            return Err(TransportError::Resolve(host.to_string()));
+        };
+        CString::new(url).map_err(|_| TransportError::Resolve(host.to_string()))
+    }
+
     /// Parse a `rist://[@]host:port` URL into a peer config and attach it to `ctx`.
     /// Going through `rist_parse_address2` (librist's own URL parser) populates the
     /// address family, port, and caller/listener flag correctly for IPv4, IPv6, and
@@ -357,12 +391,7 @@ mod imp {
         port: u16,
         role: PeerRole,
     ) -> Result<(), TransportError> {
-        let at = match role {
-            PeerRole::Caller => "",
-            PeerRole::Listener => "@",
-        };
-        let url = CString::new(format!("rist://{at}{host}:{port}"))
-            .map_err(|_| TransportError::Resolve(host.to_string()))?;
+        let url = peer_url(host, port, role)?;
 
         let mut pc: *mut rist_ffi::rist_peer_config = ptr::null_mut();
         if rist_ffi::rist_parse_address2(url.as_ptr(), &mut pc) < 0 || pc.is_null() {
@@ -702,6 +731,56 @@ mod imp {
                 0,
                 "payload must be whole 188-byte TS packets"
             );
+        }
+
+        #[test]
+        fn capture_guard_rist_formats_only_hosts_and_literals() {
+            for (host, expected) in [
+                ("relay-1.example.", "rist://relay-1.example.:5000"),
+                ("localhost", "rist://localhost:5000"),
+                ("192.0.2.1", "rist://192.0.2.1:5000"),
+                ("2001:db8::1", "rist://[2001:db8::1]:5000"),
+                ("[::1]", "rist://[::1]:5000"),
+            ] {
+                assert_eq!(
+                    peer_url(host, 5000, PeerRole::Caller)
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    expected
+                );
+            }
+            for host in [
+                "",
+                "relay?x",
+                "a#b",
+                "@name",
+                "host:123",
+                "a b",
+                "host/path",
+                "[example]",
+                "a..b",
+                "-name",
+                "name-",
+                "999.0.0.1",
+                "host\n",
+                "relay%20",
+                "[::1]:42",
+                &"a".repeat(64),
+                &"abc.".repeat(64),
+            ] {
+                assert!(peer_url(host, 5000, PeerRole::Caller).is_err(), "{host}");
+            }
+        }
+
+        #[test]
+        fn capture_guard_rist_requires_a_host() {
+            let tx = Rist::new().unwrap();
+            let host = "127.0.0.1/path";
+            assert!(matches!(
+                tx.start(&TransportConfig::new(host, 5000)),
+                Err(TransportError::Resolve(value)) if value == host
+            ));
         }
 
         #[test]

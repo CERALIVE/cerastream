@@ -29,12 +29,16 @@ use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV};
 use crate::dispatch::HandshakeConfig;
 use crate::engine::EngineControl;
 
-/// Resolve the control-plane socket path, honoring the `CERASTREAM_IPC_DIR`
-/// override (defaults to `/run/cerastream/control.sock` — ADR-0002 §3).
+/// Resolve the control socket under a nonempty `CERASTREAM_IPC_DIR` or
+/// default to `/run/cerastream/control.sock` (ADR-0002 §3).
 #[must_use]
 pub fn control_socket_path() -> PathBuf {
-    let dir = std::env::var(IPC_DIR_ENV).unwrap_or_else(|_| DEFAULT_IPC_DIR.to_owned());
-    Path::new(&dir).join(CONTROL_SOCKET_NAME)
+    control_socket_in(std::env::var(IPC_DIR_ENV).as_deref().ok())
+}
+
+fn control_socket_in(dir: Option<&str>) -> PathBuf {
+    let dir = dir.filter(|dir| !dir.is_empty()).unwrap_or(DEFAULT_IPC_DIR);
+    Path::new(dir).join(CONTROL_SOCKET_NAME)
 }
 
 /// Whether binding had to clear a leftover socket file at the target path.
@@ -167,6 +171,17 @@ mod tests {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
+
+    #[test]
+    fn control_socket_uses_only_nonempty_overrides() {
+        for (dir, expected) in [
+            (None, "/run/cerastream/control.sock"),
+            (Some(""), "/run/cerastream/control.sock"),
+            (Some("/run/custom"), "/run/custom/control.sock"),
+        ] {
+            assert_eq!(control_socket_in(dir), Path::new(expected), "dir={dir:?}");
+        }
+    }
 
     #[test]
     fn control_socket_path_honors_env_override() {

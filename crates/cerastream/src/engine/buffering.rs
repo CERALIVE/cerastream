@@ -82,7 +82,7 @@ pub(crate) fn drain_step(
     slice: Option<Duration>,
     ring: Option<&Arc<super::catchup::CatchUpRing>>,
 ) -> bool {
-    let (transport, liveness, spool, mut first_packet, generation, closed) = {
+    let (transport, liveness, spool, mut first_packet, generation, closed, payload_size) = {
         let inner = ctx.inner.lock();
         let Some(session) = inner.session.as_ref() else {
             return false;
@@ -100,22 +100,44 @@ pub(crate) fn drain_step(
             session.drain_first_packet,
             inner.counter,
             Arc::clone(&session.egress.sends_closed),
+            session.transport_cfg.effective_payload_size(),
         )
     };
 
-    let deadline = slice.map(|slice| Instant::now() + slice);
+    let now = || {
+        #[cfg(test)]
+        if ctx.clock.is_some() {
+            return ctx.origin + Duration::from_millis(ctx.now_ms());
+        }
+        Instant::now()
+    };
+    let deadline = slice.map(|slice| now() + slice);
     let mut result = DrainBatch::More;
     while !stop.load(Ordering::Acquire) && !closed.load(Ordering::Acquire) {
-        if deadline.is_some_and(|at| Instant::now() >= at) {
+        if deadline.is_some_and(|at| now() >= at) {
             break;
         }
         match spool.drain_next() {
-            Ok(DrainStep::Chunk(mut chunk)) => {
-                if first_packet {
-                    mark_chunk_discontinuous(&mut chunk);
-                    first_packet = false;
-                }
-                if !ctx.send_media(transport.as_ref(), &liveness, &chunk, &closed) {
+            Ok(DrainStep::Chunk(mut chunk, gap)) => {
+                let marker = if first_packet || gap {
+                    mark_chunk_discontinuous(&mut chunk)
+                } else {
+                    None
+                };
+                first_packet = false;
+                let sent = ctx.send_media(
+                    transport.as_ref(),
+                    &liveness,
+                    &chunk,
+                    payload_size,
+                    &closed,
+                    marker.as_ref(),
+                );
+                if sent < chunk.len() {
+                    if !closed.load(Ordering::Acquire) {
+                        chunk.drain(..sent);
+                        spool.retry_front(chunk);
+                    }
                     result = DrainBatch::SendFailed;
                     break;
                 }
@@ -140,9 +162,6 @@ pub(crate) fn drain_step(
                 && inner.state != cerastream_ipc::messages::StreamState::Streaming)
         {
             return false;
-        }
-        if matches!(result, DrainBatch::ReadFailed) {
-            spool.set_engaged(false);
         }
         let attempt_id = inner.attempt_id();
         if let Some(session) = inner.session.as_mut() {

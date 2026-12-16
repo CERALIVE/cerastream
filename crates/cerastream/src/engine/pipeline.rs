@@ -209,17 +209,18 @@ pub(crate) fn attach_appsink(
 /// What one chunk's trip through the egress seam actually achieved. The three
 /// concerns `egress_chunk` used to fuse into one `bool` are now distinct
 /// (ADR-0009 §5): survivability is unconditional, retention belongs to the ring,
-/// and ONLY [`EgressOutcome::Sent`] is liveness.
+/// and only bytes accepted by the transport count for liveness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EgressOutcome {
-    /// Delivered to the transport. The one outcome that records egress liveness.
+    /// The live send completed.
     Sent,
-    /// Absorbed by the disk spool sitting behind the RAM ring. The chunk left the
-    /// ring's responsibility, but no transport accepted it, so it is not egress liveness.
+    /// Disk took responsibility for the unsent bytes, possibly after a live prefix.
     Absorbed,
     /// Neither delivered nor absorbed: the chunk stays retained in the ring and is
     /// replayed once the reconnect lands.
     Failed,
+    /// No disk tier: keep the unaccepted suffix at the RAM cursor.
+    Partial(usize),
     /// Stop closed admission; this is not a link outage.
     Stopped,
 }
@@ -228,8 +229,7 @@ impl EgressOutcome {
     /// The historical boolean this function returned before ADR-0009 §5 split the
     /// three fused concerns apart: `true` iff the chunk left the ring's
     /// responsibility. The disk-spool coordination tests assert exactly the
-    /// property they always did through it; production reads the variant, because
-    /// only `Sent` is liveness.
+    /// property they always did through it; production reads the variant.
     #[cfg(test)]
     pub(crate) fn disposed(self) -> bool {
         matches!(self, Self::Sent | Self::Absorbed)
@@ -242,8 +242,7 @@ impl EgressOutcome {
 /// for the tens-of-KB chunks mpegtsmux emits to eMMC — and the worker is the only
 /// writer, so the ordering is trivially correct):
 ///
-///   * online (or no spool) — the common case, a single relaxed atomic load then
-///     the unchanged `transport.send`;
+///   * online: send live and track the accepted prefix for disk handoff;
 ///   * disk spool engaged (`is_engaged`) — divert the chunk to `/data` via
 ///     [`DiskSpool::try_spool`], the opt-in tier BEHIND the RAM ring;
 ///   * a live send that fails — engage that deeper tier if it exists, and signal
@@ -254,10 +253,11 @@ impl EgressOutcome {
 /// by any of the three.
 pub(crate) fn egress_chunk_guarded(
     chunk: &[u8],
+    gap: bool,
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
     closed: &AtomicBool,
-    send: impl FnOnce() -> bool,
+    send: impl FnOnce() -> usize,
 ) -> EgressOutcome {
     let admit = || !closed.load(Ordering::Acquire);
     if !admit() {
@@ -265,7 +265,7 @@ pub(crate) fn egress_chunk_guarded(
     }
     if let Some(s) = spool {
         if s.is_engaged() {
-            let stored = s.try_spool_while(chunk, admit);
+            let stored = s.try_spool_while(chunk, gap, admit);
             if !admit() {
                 return EgressOutcome::Stopped;
             }
@@ -284,13 +284,14 @@ pub(crate) fn egress_chunk_guarded(
     if !admit() {
         return EgressOutcome::Stopped;
     }
-    if !send() {
+    let sent = send();
+    if sent == 0 || sent < chunk.len() {
         if !admit() {
             return EgressOutcome::Stopped;
         }
         if let Some(s) = spool {
             s.set_engaged(true);
-            let result = s.try_spool_while(chunk, admit);
+            let result = s.try_spool_while(&chunk[sent..], gap, admit);
             if !admit() {
                 return EgressOutcome::Stopped;
             }
@@ -301,7 +302,11 @@ pub(crate) fn egress_chunk_guarded(
             return EgressOutcome::Absorbed;
         }
         reconnect_request.store(true, Ordering::Release);
-        return EgressOutcome::Failed;
+        return if sent == 0 {
+            EgressOutcome::Failed
+        } else {
+            EgressOutcome::Partial(sent)
+        };
     }
     EgressOutcome::Sent
 }
@@ -315,10 +320,11 @@ pub(crate) fn egress_chunk(
 ) -> EgressOutcome {
     egress_chunk_guarded(
         chunk,
+        false,
         spool,
         reconnect_request,
         &AtomicBool::new(false),
-        send,
+        || if send() { chunk.len() } else { 0 },
     )
 }
 /// Wait briefly for the post-switch buffer so the switch gap is measured before

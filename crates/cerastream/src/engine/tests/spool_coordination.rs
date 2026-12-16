@@ -149,9 +149,11 @@ fn ts_chunk(seed: u8) -> Vec<u8> {
 /// the first packet discontinuous, FIFO-send the rest — but unbounded.
 fn drain_to(spool: &DiskSpool, transport: &dyn Transport) {
     let mut first = true;
-    while let DrainStep::Chunk(mut chunk) = spool.drain_next().expect("drain read") {
-        if first {
-            mark_chunk_discontinuous(&mut chunk);
+    while let DrainStep::Chunk(mut chunk, gap) = spool.drain_next().expect("drain read") {
+        if first || gap {
+            if let Some(marker) = mark_chunk_discontinuous(&mut chunk) {
+                assert_eq!(transport.send(&marker), Ok(TS_PACKET_LEN));
+            }
             first = false;
         }
         if transport.send(&chunk).is_err() {
@@ -195,20 +197,20 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     let sent = transport.sent();
     assert_eq!(
         sent.len(),
-        50,
-        "every buffered chunk replayed in FIFO order"
+        51,
+        "marker followed by every buffered chunk in FIFO order"
     );
     assert_eq!(
         sent[0][3] & 0x30,
-        0x30,
-        "first replayed packet gained adaptation"
+        0x20,
+        "first replayed packet is adaptation only"
     );
     assert_eq!(
         sent[0][5] & TS_DISCONTINUITY_BIT,
         TS_DISCONTINUITY_BIT,
         "only the first replayed packet is marked discontinuous"
     );
-    for (i, (got, want)) in sent.iter().zip(chunks.iter()).enumerate().skip(1) {
+    for (i, (got, want)) in sent[1..].iter().zip(chunks.iter()).enumerate() {
         assert_eq!(got, want, "chunk {i} replayed byte-for-byte, in order");
     }
 
@@ -221,7 +223,7 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     );
     assert_eq!(
         transport.sent().len(),
-        51,
+        52,
         "the new chunk went straight to the transport"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -460,16 +462,17 @@ fn engine_reconnect_then_drain_tick_replays_and_resumes() {
         "drain_tick caught up → spool back to live"
     );
     let sent = link.sent();
-    assert_eq!(sent.len(), 10, "the whole ring replayed via drain_tick");
+    assert_eq!(
+        sent.len(),
+        11,
+        "one marker and the whole ring via drain_tick"
+    );
     assert_eq!(
         sent[0][5] & TS_DISCONTINUITY_BIT,
         TS_DISCONTINUITY_BIT,
         "drain_tick marked the first replayed packet discontinuous"
     );
-    assert_eq!(
-        sent[9], chunks[9],
-        "later replayed packets are byte-identical"
-    );
+    assert_eq!(sent[1..], chunks, "all replayed packets are byte-identical");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

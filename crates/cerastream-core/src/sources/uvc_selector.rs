@@ -165,8 +165,12 @@ fn verified_usb_dir(
 /// Unprovable uniqueness counts as NOT unique: an unreadable enumeration index
 /// yields no proof, and this tier is never taken on faith.
 fn unique_plausible_serial(root: &Path, usb_dir: &Path) -> Option<String> {
-    let serial = read_attr(usb_dir, "serial")?;
-    if !is_plausible_serial(&serial) {
+    // Only the final sysfs newline is not part of the USB descriptor.
+    let mut serial = std::fs::read_to_string(usb_dir.join("serial")).ok()?;
+    if serial.ends_with('\n') {
+        serial.pop();
+    }
+    if serial.trim() != serial || !is_plausible_serial(&serial) {
         return None;
     }
     (count_devices_reporting(root, &serial) == 1).then_some(serial)
@@ -181,6 +185,8 @@ fn count_devices_reporting(root: &Path, serial: &str) -> usize {
     let Ok(entries) = std::fs::read_dir(root.join("sys/bus/usb/devices")) else {
         return 0;
     };
+    // Keep counting trimmed collisions: a padded peer must not promote a
+    // working bus selector on an unpadded camera to a serial selector.
     entries
         .flatten()
         .filter(|entry| read_attr(&entry.path(), "serial").as_deref() == Some(serial))
@@ -380,6 +386,22 @@ mod tests {
     }
 
     // === the load-bearing property =========================================
+
+    #[test]
+    fn persist_regression_padded_serial_uses_address_without_changing_peers() {
+        let tree = SysfsTree::new("padded");
+        let dev = tree.usb_device(&osmo("9-1", Some("AC92Z "), "9", "4"));
+        tree.video_node("video1", &dev);
+        let first = camera("/dev/video1", "2ca3", "0023");
+        assert_eq!(tree.selector_for(&first).as_deref(), Some("bus:9:4"));
+        let peer = tree.usb_device(&osmo("9-2", Some("AC92Z"), "9", "7"));
+        tree.video_node("video2", &peer);
+        let second = camera("/dev/video2", "2ca3", "0023");
+        assert_eq!(tree.selector_for(&second).as_deref(), Some("bus:9:7"));
+        fs::write(dev.parent().unwrap().join("serial"), " ZZ19X\n").unwrap();
+        assert_eq!(tree.selector_for(&first).as_deref(), Some("bus:9:4"));
+        assert_eq!(tree.selector_for(&second).as_deref(), Some("serial:AC92Z"));
+    }
 
     /// TWO cameras of the SAME model on DISTINCT ports — the case `vid:pid`
     /// cannot express. Each must resolve to the unit the operator picked.

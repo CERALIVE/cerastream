@@ -9,7 +9,7 @@
 //!    lost race reads identically to the pre-check and no errno reaches the wire;
 //! 3. write, then read back and compare byte-for-byte;
 //! 4. persist atomically ONLY once that compare passes;
-//! 5. restore the previous profile and persist nothing when it fails;
+//! 5. attempt to restore the persisted profile and report the write outcome;
 //! 6. re-enumerate the device projection only after the link settles.
 
 use std::path::{Path, PathBuf};
@@ -89,29 +89,26 @@ impl EdidTransaction<'_> {
             // so the new bytes are on the receiver but unverified. Put the prior
             // profile back rather than leave an unproven advertisement standing.
             Err(EdidError::Busy) => {
-                self.restore(previous);
-                return Err(capture_active_refusal(
+                return Err(capture_active_refusal(&format!(
                     "VIDIOC_G_EDID was refused because the HDMI-RX driver is streaming, \
-                     so the write could not be verified and was rolled back",
-                ));
+                     so the write could not be verified; {}",
+                    self.restore(previous)
+                )));
             }
             Err(EdidError::Io(detail)) => {
-                self.restore(previous);
                 return Err(EngineError::Internal(format!(
-                    "edid-verify-failed: could not read the HDMI-RX EDID back ({detail}); \
-                     restored profile '{}'",
-                    previous.as_str()
+                    "edid-verify-failed: could not read the HDMI-RX EDID back ({detail}); {}",
+                    self.restore(previous)
                 )));
             }
         };
 
         if read_back != profile_blob(requested) {
-            self.restore(previous);
             return Err(EngineError::Internal(format!(
                 "edid-verify-failed: the HDMI-RX read back bytes that do not match profile \
-                 '{}'; restored profile '{}' and kept the persisted choice unchanged",
+                 '{}'; kept the persisted choice unchanged; {}",
                 requested.as_str(),
-                previous.as_str()
+                self.restore(previous)
             )));
         }
 
@@ -119,11 +116,10 @@ impl EdidTransaction<'_> {
             // Hardware and persisted state disagreeing is worse than not
             // switching at all: the next boot would re-assert the old profile
             // over a receiver already carrying the new one.
-            self.restore(previous);
             return Err(EngineError::Internal(format!(
-                "edid-persist-failed: cannot write {} ({error}); restored profile '{}'",
+                "edid-persist-failed: cannot write {} ({error}); {}",
                 self.config_path.display(),
-                previous.as_str()
+                self.restore(previous)
             )));
         }
 
@@ -144,14 +140,18 @@ impl EdidTransaction<'_> {
         }
     }
 
-    fn restore(&self, previous: EdidProfile) {
-        if let Err(error) = self.writer.write(previous) {
+    fn restore(&self, previous: EdidProfile) -> String {
+        let outcome = if let Err(error) = self.writer.write(previous) {
             cerastream_core::jlog!(
                 Error,
                 "hdmirx: cannot restore EDID profile '{}' after a failed switch: {error:?}",
                 previous.as_str()
             );
-        }
+            "restore write failed; active profile unknown"
+        } else {
+            "restore write accepted; not verified"
+        };
+        format!("profile '{}': {outcome}", previous.as_str())
     }
 }
 

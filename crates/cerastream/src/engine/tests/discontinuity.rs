@@ -15,9 +15,11 @@ use crate::spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget};
 /// the first packet, FIFO-send the rest), but unbounded — the test helper.
 fn replay_all(spool: &DiskSpool, transport: &dyn Transport) {
     let mut first = true;
-    while let DrainStep::Chunk(mut chunk) = spool.drain_next().expect("drain read") {
-        if first {
-            mark_chunk_discontinuous(&mut chunk);
+    while let DrainStep::Chunk(mut chunk, gap) = spool.drain_next().expect("drain read") {
+        if first || gap {
+            if let Some(marker) = mark_chunk_discontinuous(&mut chunk) {
+                assert_eq!(transport.send(&marker), Ok(TS_PACKET_LEN));
+            }
             first = false;
         }
         if transport.send(&chunk).is_err() {
@@ -65,9 +67,53 @@ fn ts_packet_with_adaptation(cc: u8, fill: u8) -> [u8; TS_PACKET_LEN] {
 }
 
 #[test]
+fn discontinuity_preserves_every_payload_byte_and_per_pid_counters() {
+    for (cc, previous, zero_length) in [(0, 15, false), (9, 8, true), (15, 14, false)] {
+        let mut head = ts_packet_payload_only(cc, 0);
+        head[1] = 0x55; // PID 0x1521 with payload-unit-start set.
+        for (i, byte) in head[4..].iter_mut().enumerate() {
+            *byte = u8::try_from(i).unwrap();
+        }
+        if zero_length {
+            head[3] |= 0x20;
+            head[4] = 0;
+        }
+        let mut next = head;
+        next[3] = (next[3] & 0xf0) | ((cc + 1) & 15);
+        let other = ts_packet_payload_only(11, 0xbb);
+        let original = [head, other, next].concat();
+        let dir = tempfile::tempdir().unwrap();
+        let spool = engaged_spool(dir.path().to_path_buf());
+        spool.write_chunk(&original).unwrap();
+        let transport = RecordingTransport {
+            sent: Mutex::new(Vec::new()),
+        };
+        replay_all(&spool, &transport);
+        let wire = transport.sent.lock().concat();
+        assert_eq!(wire.len(), original.len() + TS_PACKET_LEN);
+        assert_eq!(&wire[TS_PACKET_LEN..], original);
+        assert_eq!(&wire[..6], &[0x47, 0x15, 0x21, 0x20 | previous, 183, 0x80]);
+        assert_eq!(&wire[6..TS_PACKET_LEN], &[0xff; 182]);
+
+        // FFmpeg's per-PID continuity check after the discontinuity reset.
+        let mut counters = std::collections::BTreeMap::from([(0x21, 10)]);
+        for packet in wire.as_chunks::<TS_PACKET_LEN>().0 {
+            let pid = u16::from_be_bytes([packet[1] & 31, packet[2]]);
+            let actual = packet[3] & 15;
+            if let Some(last) = counters.insert(pid, actual) {
+                assert_eq!(actual, (last + ((packet[3] >> 4) & 1)) & 15);
+            }
+        }
+    }
+}
+
+#[test]
 fn sets_bit_in_existing_adaptation_field() {
     let mut p = ts_packet_with_adaptation(3, 0xab);
-    set_discontinuity_indicator(&mut p).unwrap();
+    let mut expected = p;
+    expected[5] = TS_DISCONTINUITY_BIT;
+    assert_eq!(set_discontinuity_indicator(&mut p), Ok(None));
+    assert_eq!(p, expected);
     assert_eq!(p[3] & 0x30, 0x30, "AFC stays adaptation+payload");
     assert_eq!(p[4], 1, "adaptation_field_length unchanged");
     assert_eq!(
@@ -79,19 +125,12 @@ fn sets_bit_in_existing_adaptation_field() {
 #[test]
 fn adds_adaptation_field_when_payload_only() {
     let mut p = ts_packet_payload_only(5, 0xcd);
-    let original_payload = p[4..TS_PACKET_LEN].to_vec();
-    set_discontinuity_indicator(&mut p).unwrap();
-    assert_eq!(p[3] & 0x30, 0x30, "AFC promoted to adaptation+payload");
-    assert_eq!(p[4], 1, "new adaptation_field_length = 1");
-    assert_eq!(
-        p[5], TS_DISCONTINUITY_BIT,
-        "new flags byte: only discontinuity set"
-    );
-    assert_eq!(
-        &p[6..TS_PACKET_LEN],
-        &original_payload[..TS_PACKET_LEN - 6],
-        "payload shifted right two bytes, head preserved"
-    );
+    let original = p;
+    let marker = set_discontinuity_indicator(&mut p).unwrap().unwrap();
+    assert_eq!(marker[3], 0x24, "adaptation only, previous counter");
+    assert_eq!(marker[4], 183);
+    assert_eq!(marker[5], TS_DISCONTINUITY_BIT);
+    assert_eq!(p, original, "all 184 payload bytes and the header survive");
 }
 
 #[test]
@@ -155,19 +194,16 @@ fn drain_marks_only_the_first_packet() {
 
     assert!(!spool.is_engaged(), "drain caught up and returned to live");
     let sent = transport.sent.lock();
-    assert_eq!(sent.len(), 2, "both chunks replayed in FIFO order");
-    assert_eq!(
-        sent[0][3] & 0x30,
-        0x30,
-        "first packet gained an adaptation field"
-    );
+    assert_eq!(sent.len(), 3, "marker followed by both chunks");
+    assert_eq!(sent[0][3] & 0x30, 0x20, "first packet is adaptation only");
     assert_eq!(
         sent[0][5] & TS_DISCONTINUITY_BIT,
         TS_DISCONTINUITY_BIT,
         "first drained packet is marked discontinuous"
     );
+    assert_eq!(sent[1], chunk0);
     assert_eq!(
-        sent[1],
+        sent[2],
         chunk1.to_vec(),
         "subsequent drained packet replays byte-for-byte unchanged"
     );

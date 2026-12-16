@@ -61,6 +61,14 @@ CeraUI drives the engine over JSON-RPC 2.0 framed as NDJSON on the Unix socket
 [bindings/typescript/fixtures/ipc](bindings/typescript/fixtures/ipc), and the
 TypeScript client lives in [bindings/typescript](bindings/typescript).
 
+Use the audio identifiers returned by `list-devices`. PipeWire names pass
+through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
+when it configures capture, not when it saves a preference. It accepts
+ordinary hardware and plugin names without a fixed list of models.
+For RIST, specify the
+relay name or IP address and port separately. If you enable disk buffering,
+give cerastream a dedicated directory owned by the service account.
+
 ## Versioning
 
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention

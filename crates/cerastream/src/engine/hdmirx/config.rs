@@ -79,9 +79,8 @@ fn unquote(value: &str) -> &str {
     }
 }
 
-/// Replace the persisted choice atomically: write a sibling temp file, then
-/// `rename` over the target, so a power cut leaves either the old document or
-/// the new one and never a half-written line.
+/// Rename a completed sibling file so readers never see a partial write.
+/// Neither the file nor the directory is synced for power-loss durability.
 pub(crate) fn write_profile(path: &Path, profile: EdidProfile) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

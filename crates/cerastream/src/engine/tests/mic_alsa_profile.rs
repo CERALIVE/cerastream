@@ -62,6 +62,9 @@ fn test_private_pcm_open() {
     };
     let manager = Manager::open().expect("package-owned virtual UCM");
     let private = manager.device(4242, 0).expect("exact type-hw profile");
+    assert!(set_alsa_device(&source, AlsaDevice::Selection(&private)).is_err());
+    set_alsa_device(&source, AlsaDevice::PrivateUcm(&private)).unwrap();
+    assert_eq!(source.property::<String>("device"), private);
     let unprefixed = private.split_once('.').unwrap().1;
     assert!(opens("hw:CARD=4242,DEV=0,SUBDEV=0"));
     assert!(opens(unprefixed), "the competing site alias must open");

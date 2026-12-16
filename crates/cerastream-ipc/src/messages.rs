@@ -674,10 +674,10 @@ pub enum EventTopic {
     /// Always-on audio level meter (ADR-0007). Additive (Todo 21): per-channel
     /// RMS/peak dBFS from the idle sidecar or the streaming audio leg, or an
     /// `unavailable` marker — independent of the preview-scoped `audio-level` WS
-    /// frame. A legacy subscriber that omits it simply never receives it.
+    /// frame. Included by default unless an explicit topic list excludes it.
     AudioLevel,
     /// Transactional live config change (Todo 9): one `applying` then exactly one
-    /// terminal phase per attempt. Additive — a legacy subscriber never gets it.
+    /// terminal phase per attempt. Included when `topics` is omitted.
     ConfigChange,
 }
 

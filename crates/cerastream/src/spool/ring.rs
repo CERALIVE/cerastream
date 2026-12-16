@@ -2,15 +2,15 @@
 //! mechanics (append / drain / roll / evict). Budget and free-space policy live
 //! one layer up in [`super::DiskSpool`]; this layer is pure file plumbing.
 //!
-//! Each record is a `u32`-LE length prefix followed by one encoded MPEG-TS chunk,
-//! so a drained record replays to the transport with the exact byte boundaries
-//! the live appsink produced (the re-egress is buffer-for-buffer identical to the
-//! online path). Segments roll at a fixed size cap; the oldest is evicted first
+//! Each record is a `u32`-LE length prefix followed by an encoded MPEG-TS chunk
+//! or the unaccepted suffix of a partially sent live chunk.
+//! Segments roll at a fixed size cap; the oldest is evicted first
 //! (ring overwrite) when the budget layer asks for room.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const LEN_PREFIX: u64 = 4;
@@ -19,6 +19,18 @@ struct Segment {
     seq: u64,
     path: PathBuf,
     bytes: u64,
+    /// Record offsets following a RAM gap. Synthetic TS markers are wire
+    /// overhead, not disk records, and must never evict a media record.
+    gaps: VecDeque<u64>,
+}
+
+/// The first record is marked by the worker. After that, an unread
+/// eviction needs its own marker, even across a slice or a failed send.
+#[derive(PartialEq, Eq)]
+enum DrainBoundary {
+    BeforeFirst,
+    Continuous,
+    Gap,
 }
 
 /// FIFO ring of segment files: front is the drain head, back is the write tail.
@@ -34,6 +46,10 @@ pub(super) struct Ring {
     writer: Option<File>,
     read_offset: u64,
     reader: Option<(u64, File)>,
+    boundary: DrainBoundary,
+    /// The exclusive worker can have at most one partially sent record.
+    /// Keep it independent of segment eviction while the link is down.
+    pub(super) retry: Option<Vec<u8>>,
 }
 
 impl Ring {
@@ -41,7 +57,22 @@ impl Ring {
     /// previous session crashed and left behind — the spool is a live
     /// store-and-forward buffer, never a cross-restart archive.
     pub(super) fn open(dir: PathBuf, segment_bytes: u64) -> io::Result<Self> {
-        fs::create_dir_all(&dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        // Tighten older installations before cleaning or writing any media.
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)?;
+        if directory.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "spool directory must belong to the engine user",
+            ));
+        }
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) == Some("seg") {
@@ -57,6 +88,8 @@ impl Ring {
             writer: None,
             read_offset: 0,
             reader: None,
+            boundary: DrainBoundary::BeforeFirst,
+            retry: None,
         })
     }
 
@@ -70,7 +103,7 @@ impl Ring {
 
     /// Append one chunk to the tail, rolling to a new segment file first when the
     /// active one reaches the size cap. The caller (budget layer) guarantees room.
-    pub(super) fn append(&mut self, payload: &[u8]) -> io::Result<()> {
+    pub(super) fn append(&mut self, payload: &[u8], gap: bool) -> io::Result<()> {
         self.ensure_writer()?;
         let writer = self.writer.as_mut().ok_or_else(|| {
             io::Error::other("spool writer missing after successful initialization")
@@ -81,12 +114,13 @@ impl Ring {
         writer.write_all(payload)?;
         writer.flush()?;
         let added = Self::record_len(payload);
-        self.segments
-            .back_mut()
-            .ok_or_else(|| {
-                io::Error::other("active spool segment missing after writer initialization")
-            })?
-            .bytes += added;
+        let segment = self.segments.back_mut().ok_or_else(|| {
+            io::Error::other("active spool segment missing after writer initialization")
+        })?;
+        if gap {
+            segment.gaps.push_back(segment.bytes);
+        }
+        segment.bytes += added;
         self.total_bytes += added;
         Ok(())
     }
@@ -102,14 +136,15 @@ impl Ring {
             self.next_seq += 1;
             let path = self.dir.join(format!("{seq:020}.seg"));
             let file = OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .write(true)
-                .truncate(true)
+                .mode(0o600)
                 .open(&path)?;
             self.segments.push_back(Segment {
                 seq,
                 path,
                 bytes: 0,
+                gaps: VecDeque::new(),
             });
             self.writer = Some(file);
         }
@@ -118,21 +153,43 @@ impl Ring {
 
     /// Pop the oldest still-undrained chunk (FIFO). `None` when the ring has
     /// caught up to the live writer or is empty.
-    pub(super) fn drain(&mut self) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            let (front_seq, front_bytes, front_path) = match self.segments.front() {
-                Some(s) => (s.seq, s.bytes, s.path.clone()),
-                None => return Ok(None),
-            };
+    pub(super) fn drain(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+        // A retry belongs to the preceding read. It must neither consume
+        // a gap ahead of the next disk record nor end the current drain.
+        if let Some(chunk) = self.retry.take() {
+            return Ok(Some((chunk, true)));
+        }
+        while let Some(front) = self.segments.front() {
             let active = self.segments.len() == 1 && self.writer.is_some();
-            if self.read_offset >= front_bytes {
+            if self.read_offset >= front.bytes {
                 if active {
-                    return Ok(None);
+                    break;
                 }
                 self.delete_front();
                 continue;
             }
-            return self.read_record(front_seq, &front_path).map(Some);
+            let offset = self.read_offset;
+            let chunk = self.read_record(front.seq, &front.path.clone())?;
+            let gaps = &mut self.segments[0].gaps;
+            let gap = gaps.front() == Some(&offset);
+            if gap {
+                gaps.pop_front();
+            }
+            let after_eviction = self.boundary == DrainBoundary::Gap;
+            self.boundary = DrainBoundary::Continuous;
+            return Ok(Some((chunk, gap || after_eviction)));
+        }
+        self.boundary = DrainBoundary::BeforeFirst;
+        Ok(None)
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.retry = None;
+        self.boundary = DrainBoundary::BeforeFirst;
+        self.writer = None;
+        self.reader = None;
+        while !self.segments.is_empty() {
+            self.delete_front();
         }
     }
 
@@ -158,8 +215,11 @@ impl Ring {
     /// when the ring is already empty. Discards any undrained records in that
     /// segment — the oldest video is what a bounded ring sheds under pressure.
     pub(super) fn evict_oldest(&mut self) -> io::Result<bool> {
-        if self.segments.is_empty() {
+        let Some(front) = self.segments.front() else {
             return Ok(false);
+        };
+        if self.boundary != DrainBoundary::BeforeFirst && self.read_offset < front.bytes {
+            self.boundary = DrainBoundary::Gap;
         }
         if self.segments.len() == 1 && self.writer.is_some() {
             self.writer = None;
