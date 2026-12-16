@@ -7,8 +7,7 @@
 //! `srt_getsockflag(SRTO_SNDDATA)` the 20 ms bitrate loop reads. One addition is
 //! ours: the `SRTO_MININPUTBW` pacing floor, set on a connected socket. The raw
 //! `SRTSOCKET` (an `i32`) is handed back to [`SrtTransport`](crate::SrtTransport),
-//! which shares it lock-free across the send and stats threads exactly as the C
-//! does (libsrt locks internally).
+//! which clones the owning handle under a read lock before send and stats calls.
 
 use std::ffi::c_void;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -725,11 +724,18 @@ pub(crate) mod test_listener {
     impl Listener {
         /// Bind an ephemeral port, listen, and spawn the accept/drain loop.
         pub fn bind() -> Self {
+            Self::bind_with(|sock, stop| std::thread::spawn(move || drain_loop(sock, &stop)))
+        }
+
+        fn bind_with(
+            spawn: impl FnOnce(ffi::SRTSOCKET, Arc<AtomicBool>) -> JoinHandle<u64>,
+        ) -> Self {
             ensure_startup().expect("srt_startup failed");
             // SAFETY: standard SRT listener setup with checked return codes.
             unsafe {
                 let sock = ffi::srt_create_socket();
                 assert!(sock != ffi::SRT_INVALID_SOCK, "srt_create_socket failed");
+                let candidate = Candidate(sock);
 
                 let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
                 let (storage, len) = to_sockaddr(&addr);
@@ -754,17 +760,46 @@ pub(crate) mod test_listener {
                 let port = u16::from_be((*sin).sin_port);
 
                 let stop = Arc::new(AtomicBool::new(false));
-                let stop_thread = Arc::clone(&stop);
-                let handle = std::thread::spawn(move || drain_loop(sock, &stop_thread));
+                let handle = spawn(sock, Arc::clone(&stop));
 
                 Listener {
                     port,
                     stop,
-                    sock,
+                    sock: candidate.into_raw(),
                     handle: Some(handle),
                 }
             }
         }
+    }
+
+    #[test]
+    fn listener_setup_unwind_closes_the_socket() {
+        let mut raw = ffi::SRT_INVALID_SOCK;
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Listener::bind_with(|sock, _| {
+                raw = sock;
+                panic!("drain thread could not start");
+            })
+        }));
+        assert!(unwind.is_err());
+        assert_ne!(raw, ffi::SRT_INVALID_SOCK);
+        // A closed listener can remain BROKEN until libsrt's GC collects it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let state = loop {
+            // SAFETY: the diagnostic accepts any ID, including a closed socket.
+            let state = unsafe { ffi::srt_getsockstate(raw) };
+            if state != ffi::SRT_SOCKSTATUS_SRTS_BROKEN || std::time::Instant::now() >= deadline {
+                break state;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            matches!(
+                state,
+                ffi::SRT_SOCKSTATUS_SRTS_CLOSED | ffi::SRT_SOCKSTATUS_SRTS_NONEXIST
+            ),
+            "socket state: {state}"
+        );
     }
 
     /// Accept one connection and read until the stop flag is set or the peer
@@ -797,7 +832,8 @@ pub(crate) mod test_listener {
     impl Drop for Listener {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            // SAFETY: closing the listen socket unblocks accept/recv.
+            // SAFETY: we own the listener. Closing it interrupts accept, not
+            // recv on an accepted socket. Drop the sender before joining here.
             unsafe {
                 ffi::srt_close(self.sock);
             }

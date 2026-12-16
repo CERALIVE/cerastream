@@ -21,9 +21,15 @@ Keep this table and that unit in lockstep.
 | `WatchdogSec` | `90` s | Time since the last accepted `WATCHDOG=1` notification before systemd kills the process (`Result=watchdog`) and `Restart=` respawns it. |
 | `StartLimitIntervalSec` | `60` s | Crash-loop measurement window. |
 | `StartLimitBurst` | `5` | ≥ 5 failures within `StartLimitIntervalSec` ⇒ systemd STOPS respawning and parks the unit `failed` — a terminal, operator-visible state. |
-| `RuntimeDirectory` | `cerastream` | `/run/cerastream` (0750) provisioned per-start; holds `control.sock` + `preview.sock`. |
-| `KillMode` | `process` | Only the main process is signalled. Deliberately NOT `mixed`: that SIGKILLs every remaining process in the unit cgroup, and libuvc's kernel-driver reattach helper lives there — killing it mid-repair leaves the UVC interfaces bound to no driver until a physical replug. The engine forks no children of its own, so nothing else is left behind. A helper that outlives one stop makes the next start log `Found left-over process … Ignoring` — a warning, not a failure (measured: restart `rc=0`, `0.04 s`; stop `0.01 s`). |
-| `TimeoutStopSec` | unset (90 s default) | SIGTERM→SIGKILL budget for a clean stop. The supervision loop observes SIGTERM between ticks, so a stop is sub-second; anything that blocks that loop turns `systemctl stop` into a 90 s timeout ending in SIGKILL (why reconnect backoff is a deadline, never a sleep — ADR-0005). |
+| `RuntimeDirectory` | `cerastream` | `/run/cerastream` (0750) holds `control.sock` and a fresh 0700 GStreamer plugin view and registry shared with encoder probes. systemd removes the directory on stop, including before restart. Preview uses loopback TCP. |
+| `KillMode` | `process` | Only the main process is signalled. This lets libuvc's kernel-driver reattach helper finish. A helper that outlives one stop can make the next start log `Found left-over process … Ignoring`. The registry builder and encoder probe are separate, time-limited children. |
+| `TimeoutStopSec` | unset (90 s default) | Service manager stop budget. The engine separately requests process exit 20 seconds after observing SIGTERM or SIGINT. See [shutdown limits](notes/session-retirement.md#known-stop-and-shutdown-limits). |
+
+For direct runs without systemd's `RUNTIME_DIRECTORY`, the engine uses
+`XDG_RUNTIME_DIR` or, if unset, `HOME`. The parent must belong to the
+effective user and not allow group or other writes. The engine never searches
+old views or uses `TMPDIR`. Normal shutdown drops its own view; after a crash,
+standalone runs may leave a private `cerastream-gst-*` directory behind.
 
 ## The READY contract (what "active" means)
 

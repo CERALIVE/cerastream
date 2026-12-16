@@ -191,6 +191,11 @@ There is no end-to-end deadline for Stop or graceful shutdown. The reply,
 native receipt, and transaction budgets cover particular waits, not every
 operation that precedes them.
 
+If retirement is still quarantined at the end of shutdown, the engine
+requests `_exit(1)` after the history drain and `STOPPING=1` notification.
+This keeps process exit hooks from cleaning up libraries a native worker may
+still be using. A clean shutdown still returns normally.
+
 | What the operator sees | Why it can happen and what can recover |
 | --- | --- |
 | Stop does not acknowledge, stays at `retiring`/Stopping, or returns an error with no matching end. | A native getter can hold the engine lock before Stop is matched or while the deadline is trying to publish. A deadline thread may also fail to start, or publication may stall. If the blocked work returns, the engine can make progress; otherwise use supported service recovery. Do not treat pending, generic failure, or silence as release. |

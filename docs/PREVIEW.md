@@ -59,6 +59,11 @@ a separate loopback WebSocket without `Origin`. The engine rejects any upgrade
 carrying that header, including `Origin: null`, with HTTP 403. This is not
 authentication for local processes.
 
+The engine accepts up to 16 concurrent connections on `127.0.0.1` (default
+port `9997`), including pending handshakes and all tiers. It closes extra
+connections before upgrade. This is separate from the WebRTC session cap.
+The v1 `preview.sock` descriptor is not a listening socket.
+
 The WebSocket upgrade and first `start` share a five-second deadline.
 Incoming frames and complete messages are limited to 256 KiB, including
 WebRTC answers and ICE candidates. This does not limit outgoing decoder

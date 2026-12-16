@@ -198,7 +198,7 @@ pub enum MediaClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewTier {
-    /// Device/LAN tier: encoded access units over the binary preview socket.
+    /// Device/LAN tier: encoded access units over the preview WebSocket.
     Webcodecs,
     /// Remote tier: WebRTC media path (attach-on-demand).
     Webrtc,
@@ -744,9 +744,9 @@ pub enum PreviewSessionParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum PreviewTransport {
-    /// Length-prefixed binary frames on the preview UDS (WebCodecs tier).
+    /// Legacy WebCodecs descriptor retained for v1 compatibility.
     UdsBinary {
-        /// Always the preview socket path (`/run/cerastream/preview.sock`).
+        /// Frozen path (`/run/cerastream/preview.sock`), never bound by the engine.
         socket: String,
     },
     /// WebRTC media path (remote tier); carries the answer SDP when available.

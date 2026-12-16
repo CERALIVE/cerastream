@@ -347,7 +347,16 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     runtime.shutdown_timeout(Duration::from_millis(500));
     let _ = std::fs::remove_file(&path);
 
+    finish_shutdown(&engine, notifier)
+}
+
+pub(crate) fn finish_shutdown(engine: &Engine, notifier: &impl Notifier) -> ExitCode {
     let _ = notifier.notify(State::Stopping);
+    if engine.retirement_failed() {
+        // A deadline ends the wait, not the native worker. Do not run libsrt
+        // cleanup or C++ destructors concurrently with its sends or stats.
+        signal_hook::low_level::exit(1);
+    }
     cerastream_core::jlog!(Info, "STOPPING=1 (service shutdown finished)");
     ExitCode::SUCCESS
 }

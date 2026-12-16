@@ -123,8 +123,7 @@ impl Engine {
                 })
             }
             PreviewTier::Webcodecs => Err(EngineError::PreviewUnsupportedTier(
-                "webcodecs preview is bridged by CeraUI over the preview UDS (ADR-0002 §5), \
-                 not the engine control plane"
+                "WebCodecs preview uses CeraUI's /preview WebSocket, not the control socket"
                     .to_string(),
             )),
         }

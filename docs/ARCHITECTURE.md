@@ -13,7 +13,7 @@ load-bearing boundary decisions, see the ADRs directly:
 - **[ADR-0001](adr/ADR-0001-transport-boundary.md)** — encoder ↔ transport boundary
   (`appsink → libsrt FFI`, `Transport` trait, rejection of `srtsink`)
 - **[ADR-0002](adr/ADR-0002-control-ipc.md)** — control-IPC wire format
-  (JSON-RPC 2.0 / NDJSON over Unix domain socket, preview binary socket)
+  (JSON-RPC 2.0 / NDJSON over Unix domain socket, separate loopback preview WebSocket)
 - **[ADR-0009](adr/ADR-0009-transport-survivability.md)** — transport survivability
   (drop-through, RAM catch-up ring, one egress worker, the measured recovery contract)
 
@@ -29,7 +29,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`mpph265enc`, `nvv4l2h265enc`, `qsvh265enc`, `x264enc`, …) from static layers chosen by one `match`; no runtime registration, no dynamic plugin loading, no capability negotiation. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
-| `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock` and the binary preview socket at `/run/cerastream/preview.sock`. Tokio async runtime lives here. See ADR-0002. |
+| `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`. See ADR-0002. |
 | `cerastream` | bin | Entry point: parses config, wires crates, starts `cerastream.service`. |
 
 ### Public contract vs private core
@@ -86,8 +86,8 @@ graph TD
 
         subgraph IPC["cerastream-ipc  [ADR-0002]"]
             CTRL_SOCK["control.sock\nJSON-RPC 2.0 / NDJSON"]
-            PREV_SOCK["preview.sock\nbinary frames"]
         end
+        PREV_SOCK["loopback preview WebSocket\n(cerastream-core)"]
     end
 
     subgraph Neighbors["Neighbors (separate processes)"]
@@ -128,7 +128,7 @@ Two legs branch at a `tee` after the encoder:
 - **Program leg** — the full-quality MPEG-TS stream handed to `cerastream-transport`
   via the appsink callback, then on to `srtla_send` (or a direct SRT ingest).
 - **Preview leg** — a lower-bitrate or keyframe-only branch fed to
-  `cerastream-ipc`'s preview socket, which CeraUI bridges to the browser.
+  `cerastream-core`'s loopback WebSocket, which CeraUI bridges to the browser.
 
 ```mermaid
 flowchart LR
@@ -152,7 +152,7 @@ flowchart LR
     subgraph PreviewLeg["Preview leg"]
         PREV_Q["preview queue\n(drop-on-full)"]
         PREV_SINK["preview appsink"]
-        PREV_SOCK["preview.sock\n(cerastream-ipc)"]
+        PREV_SOCK["loopback WebSocket\n(cerastream-core)"]
         BRIDGE["CeraUI Bun bridge\n→ browser WebSocket"]
     end
 
@@ -270,7 +270,7 @@ ADR-0001 §Context).
 | GStreamer streaming thread | GStreamer internal | Drives the pipeline; calls the appsink callback on each encoded buffer. |
 | appsink callback | GStreamer streaming thread | Calls `tx.send(payload)` — the only path bytes leave the encoder. Transport-blind. |
 | 20 ms bitrate loop | Rust `std::thread` | Absolute-deadline loop: calls `tx.stats()` (non-blocking), feeds `TransportStats` to the balancer, writes `bitrate` back to the encoder element. Shares the libsrt socket with the appsink thread; libsrt locks internally. |
-| IPC server | Tokio async runtime (in `cerastream-ipc`) | Accepts JSON-RPC connections on `control.sock`, dispatches commands to `cerastream-core` via channels, streams events back. Owns the preview socket relay. |
+| IPC server | Tokio async runtime (in `cerastream-ipc`) | Accepts JSON-RPC connections on `control.sock`, dispatches commands to `cerastream-core` via channels, streams events back. |
 
 The GStreamer bus is polled on a dedicated worker thread (no GLib main loop). This
 is the pattern PoC A validated: `gstreamer-rs` bus polling on a worker thread
@@ -321,7 +321,7 @@ flowchart TD
     subgraph Wave3["Wave 3 — scaffold + stubs"]
         T16["Task 16: cerastream/ Rust workspace\n(absorbs docs/adr/ seed)"]
         T17["Task 17: @ceralive/cerastream npm stub\n(schema frozen from this point)"]
-        T22["Task 22: IPC server skeleton\n(control.sock + preview.sock)"]
+        T22["Task 22: IPC server skeleton\n(control.sock)"]
     end
 
     subgraph Wave4["Wave 4 — engine features"]

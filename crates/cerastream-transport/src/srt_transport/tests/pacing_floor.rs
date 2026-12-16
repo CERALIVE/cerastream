@@ -256,8 +256,24 @@ fn a_floor_a_broken_socket_refused_reaches_the_next_connect() {
     assert_eq!(applied, 250_000);
 }
 
-/// A floor the socket refuses costs neither the connect nor any send. Each target
-/// is offered once, not again with every packet, and the next socket gets it.
+#[test]
+fn a_transient_floor_refusal_retries_the_same_target_then_stops() {
+    let transport = SrtTransport::srtla_feed().unwrap();
+    let socket = TestSock::new();
+    socket.refuses_floors.store(true, Ordering::Relaxed);
+    transport.set_input_rate_floor(5_000);
+    transport
+        .start_blocking(Arc::clone(&socket), || {})
+        .unwrap();
+    socket.refuses_floors.store(false, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    assert_eq!(*socket.floors.lock(), [5_000, 5_000]);
+}
+
+/// A floor the socket refuses costs neither the connect nor any send. A burst
+/// does not retry every packet, and the next socket gets the latest target.
 #[test]
 fn a_refused_floor_never_stops_the_stream() {
     let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");

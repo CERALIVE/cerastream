@@ -27,7 +27,7 @@ export function controlSocketPath(dir?: string): string {
 	return join(resolveIpcDir(dir), CONTROL_SOCKET_NAME);
 }
 
-/** Resolve the binary preview socket path within the (possibly overridden) IPC dir. */
+/** Resolve the legacy v1 path only. The engine does not bind this socket. */
 export function previewSocketPath(dir?: string): string {
 	return join(resolveIpcDir(dir), PREVIEW_SOCKET_NAME);
 }

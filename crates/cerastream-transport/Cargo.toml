@@ -14,8 +14,7 @@ authors.workspace = true
 # SONAME librist.so.4). NON-DEFAULT like cerastream-core's `webrtc`: librist is
 # absent from the default dev/CI environment, so binding it is opt-in. Enabling it
 # inhabits the `Rist` transport and flips the one `make_transport` rist arm from
-# `Err(NotImplemented)` to `Ok`. The device image builds `--features rist`
-# (librist-dev pinned in versions.yaml); the default gate stays green without it.
+# `Err(NotImplemented)` to `Ok`. The release package enables webrtc, not rist.
 rist = []
 
 [dependencies]

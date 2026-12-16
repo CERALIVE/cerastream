@@ -714,7 +714,8 @@ fn cases() -> Vec<Case> {
         )
         .with_engine(|e| {
             e.preview_err = Some(EngineError::PreviewUnsupportedTier(
-                "webcodecs preview is bridged by CeraUI over the preview UDS".to_string(),
+                "WebCodecs preview uses CeraUI's /preview WebSocket, not the control socket"
+                    .to_string(),
             ))
         }),
         // ---- hdmirx.setEdidProfile ----

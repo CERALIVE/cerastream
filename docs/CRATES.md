@@ -16,7 +16,7 @@ from the Task 2 PoC crate-boundary analysis — recorded permanently in
 | `cerastream-hal` | lib | Isolates hardware variance: `match`-only encoder selection, so no dynamic plugin loading leaks into the engine. |
 | `cerastream-transport` | lib | The `Transport` trait + libsrt/librist FFI boundary (ADR-0001); the single seam every egress (`SrtDirect`/`SrtlaFeed`/`Rtmp`, and `Rist` — librist simple profile behind the `rist` feature) lands behind. |
 | `cerastream-bitrate` | lib | The 20 ms control loop + ported balancers; separated so the bitrate invariant (≥300 Kbps floor, EC8) is testable without the pipeline or transport. |
-| `cerastream-ipc` | lib | The public control plane (ADR-0002): JSON-RPC/NDJSON + preview socket + Tokio runtime; the only crate whose schema is a public contract. |
+| `cerastream-ipc` | lib | The public control plane (ADR-0002): JSON-RPC/NDJSON + Tokio runtime; the only crate whose schema is a public contract. |
 | `cerastream` | bin | Entry point: parses config, wires the five libs, runs `cerastream.service`. The only crate that names every other. |
 
 ## Dependency direction
@@ -109,7 +109,7 @@ Six crates (the approved set — see [`docs/CRATES.md`](CRATES.md)):
 | `cerastream-hal` | lib | `match`-only encoder selection (no dynamic plugin loading) |
 | `cerastream-transport` | lib | `Transport` trait + libsrt FFI (ADR-0001) |
 | `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
-| `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane + preview socket (ADR-0002) |
+| `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane (ADR-0002) |
 | `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
 
 The HAL's static [platform layer model](adding-a-platform.md#staged-layer-model)

@@ -51,7 +51,7 @@ pub const ROUTE_REASONS: [&str; 12] = [
 /// A later engine todo asserts its derived bound equals this published constant.
 pub const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS: u64 = 65_000;
 
-/// Runtime dir holding both control + preview sockets. systemd provisions it via
+/// Runtime dir holding the control socket. systemd provisions it via
 /// `RuntimeDirectory=cerastream`. Mirrors `DEFAULT_IPC_DIR`.
 pub const DEFAULT_IPC_DIR: &str = "/run/cerastream";
 
@@ -62,13 +62,13 @@ pub const IPC_DIR_ENV: &str = "CERASTREAM_IPC_DIR";
 /// Control-plane socket basename (JSON-RPC 2.0 / NDJSON). Mirrors `CONTROL_SOCKET_NAME`.
 pub const CONTROL_SOCKET_NAME: &str = "control.sock";
 
-/// Preview socket basename (length-prefixed binary frames). Mirrors `PREVIEW_SOCKET_NAME`.
+/// Legacy v1 basename. The engine serves preview over loopback WebSocket instead.
 pub const PREVIEW_SOCKET_NAME: &str = "preview.sock";
 
 /// Default control-plane socket path. Mirrors `CONTROL_SOCKET_PATH`.
 pub const CONTROL_SOCKET_PATH: &str = "/run/cerastream/control.sock";
 
-/// Default binary preview socket path. Mirrors `PREVIEW_SOCKET_PATH`.
+/// Frozen v1 descriptor value, not a listening socket.
 pub const PREVIEW_SOCKET_PATH: &str = "/run/cerastream/preview.sock";
 
 /// Per-line framing cap (ADR-0002 §1): a line longer than this is a fatal framing
