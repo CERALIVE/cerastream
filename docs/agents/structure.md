@@ -13,6 +13,7 @@ cerastream/
 │   ├── cerastream-transport/        # Transport trait + libsrt FFI + RTMP(S) egress (ADR-0001)
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
+│   │   └── tests/fixtures/ipc/      # generated conformance corpus
 │   └── cerastream/                  # bin: wires crates → cerastream.service
 │       ├── src/engine.rs            # EngineControl impl — the ≤800-LOC coordinator/facade (delegates to engine/*)
 │       ├── src/engine/             # engine concern modules (one cohesive concern each; Todos 7-9 split)
@@ -42,7 +43,6 @@ cerastream/
 │   ├── postinst                     # fpm after-install: ceracoder.conf → cerastream.toml migration
 │   ├── tests/killmode-helper-survival/  # hardware-free systemd probe for the KillMode contract
 │   └── README.md                    # recipe doc (payload, Depends, migration contract)
-├── bindings/typescript/            # @ceralive/cerastream (Bun + Zod, npm-published)
 ├── docs/                            # ARCHITECTURE, CRATES, adr/, boot-parity, notes/
 └── tests/
     ├── boot-parity.sh              # cutover gate: 6 systemd-driven checks (Task 36; generic PASS recorded)

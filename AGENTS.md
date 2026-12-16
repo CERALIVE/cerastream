@@ -24,7 +24,7 @@ persist echoed requests or temporary standby clamps.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
-- `bindings/` — public TypeScript IPC package
+- `crates/cerastream-ipc/tests/fixtures/ipc/` (generated IPC corpus)
 - `ci/` — suite pins and cross-build tooling
 - `packaging/` — device package contracts
 - `scripts/` — ownership, LOC and template gates
@@ -35,22 +35,21 @@ persist echoed requests or temporary standby clamps.
 Gates, the CI definition and soak settings: [commands](docs/agents/commands.md).
 
 ## WHERE TO LOOK
-Before changing anything else here, open [docs/agents/README.md](docs/agents/README.md)
-and read the contract for the subsystem you touch. This index routes every preserved obligation.
+Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 
 | Code path or task | Contract |
 |---|---|
 | Journal severity, baseline comparison and forced cuts [EXISTS] | [Journal severity](docs/agents/journal-severity.md) |
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
 | Hardware identity detection [EXISTS] | [Identity detection](docs/adding-a-platform.md#identity-detection-exists) |
-| Static HAL layer model [PARTIAL; profiles, assembly slots, probe policy, bitrate properties and pixel-path reports delegate] | [Staged layer model](docs/adding-a-platform.md#staged-layer-model) |
-| Codec parser, media type and wire identity [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for codec mappings |
-| Preview splice scaler [EXISTS] | HAL `PreviewEncoderSpec.scaler` flows through `engine/preview_encode.rs` to core `PreviewLegSpec.scaler` |
-| Release packaging / suite | [THE RELEASE `.deb` IS BUILT IN THE TARGET SUITE [EXISTS]](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
-| LOC thresholds / legacy ceilings | [PURE-LOC GATE + LEGACY DEBT REGISTER (Todo 6)](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
+| Static HAL [PARTIAL] | [Delegated layers](docs/adding-a-platform.md#staged-layer-model) |
+| Codec parser, media type and wire ID [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for mappings |
+| Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
+| Release packaging [EXISTS] | [Target-suite .deb](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
+| LOC thresholds | [Gate and legacy ceilings](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | Golden fixture byte renders | [Builder freeze contracts](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
-| CI cache contracts | [CI CACHE CONTRACT](docs/agents/ci-cache-contract.md) |
-| Soak timing | [SOAK GATING (PR-fast vs release-full)](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
+| CI caches | [Contract](docs/agents/ci-cache-contract.md) |
+| Soaks | [PR vs release](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
 | Stock V4L2 startup and camera inventory | [Camera discovery](docs/agents/video-discovery.md) |
 | Private plugin view and preview admission | [Service runtime](docs/systemd-interplay.md), [preview bounds](docs/PREVIEW.md) |
@@ -68,8 +67,8 @@ and read the contract for the subsystem you touch. This index routes every prese
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
 | Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
-| RK3588 normalization | [RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
-| Composition graph | [RK3588 COMPOSITION IS A DISTINCT SESSION MODE [EXISTS]](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
+| RK3588 normalization [EXISTS] | [Island requirement](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
+| Composition graph [EXISTS] | [RK3588 session mode](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
 | Composition primary loss | [Primary-loss fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
 | Live capture loss / standby | [Standby, suspensions and transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
@@ -89,9 +88,10 @@ and read the contract for the subsystem you touch. This index routes every prese
 - Preview-error reasons must render honest CeraUI bands; rejected-limit is a ladder event, never endless Connecting.
 - Keep no-source-applied, source-unavailable, device-busy, pipeline-failed, passthrough-active and rejected-limit wire reasons.
 - webrtcbin + libnice are image dependencies; the engine .deb is built with --features webrtc.
-- Publish bindings before consumers use changed fields; consumers import producer types, never shadow wire types.
-- Keep IPC additive within its major; update Rust, schema.md and Zod together; regenerate fixtures, never hand-edit them.
-- CeraUI consumes public npm bindings, never sibling link: or file: dependencies.
+- Consumers import producer types and never shadow wire types; a CeraUI consumer of a new field merges only after the producer commit is on main.
+- Keep IPC additive within its major; update Rust and schema.md together and regenerate fixtures, never hand-edit them; CeraUI mirrors the schemas in Zod.
+- CeraUI owns its client in-repo (packages/cerastream); never reintroduce an npm bindings package.
+- Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager` (CeraUI's own pin), because it installs and tests CeraUI's lockfile.
 - No path above this checkout in tracked code, tests or docs; no sibling fixture symlinks.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.

@@ -1,17 +1,14 @@
 //! Wire/runtime constants for the cerastream control IPC.
 //!
-//! These mirror the public contract literals in the `@ceralive/cerastream`
-//! npm package (`bindings/typescript/src/constants.ts`). The JSON shape on the
-//! wire is the contract (ADR-0002), so these values MUST stay in lockstep with
-//! the TS package. The conformance fixtures (`tests/conformance.rs`) are the
-//! cross-language guard that they have not drifted.
+//! Contract: `docs/adr/schema.md`. CeraUI mirrors it in Zod:
+//! <https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream>.
+//! `tests/conformance.rs` generates the shared cross-language fixtures.
 
 /// JSON-RPC handshake protocol major. Bumped only on a breaking schema change
-/// (ADR-0002 §4). Mirrors `PROTOCOL_VERSION` in the TS bindings.
+/// (ADR-0002 §4). Mirrors `PROTOCOL_VERSION` in CeraUI's client.
 pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
-/// `@ceralive/cerastream` schema version (npm semver = schema source of truth,
-/// ADR-0002 §4). Mirrors `SCHEMA_VERSION` in the TS bindings (`package.json`).
+/// Wire schema version defined here and in `docs/adr/schema.md` (ADR-0002 §4).
 pub const SCHEMA_VERSION: &str = "0.32.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
@@ -30,7 +27,7 @@ pub const COMPOSITION_GEOMETRY_FEATURE: &str = "composition-geometry";
 pub const CAPTURE_SELECTION_CLEAR_FEATURE: &str = "capture-selection-clear";
 
 /// Known session route reasons. Output strings stay open for newer engines.
-/// Mirrored by `ROUTE_REASONS` in the TypeScript bindings.
+/// Mirrored by `ROUTE_REASONS` in CeraUI's client.
 pub const ROUTE_REASONS: [&str; 12] = [
     "passthrough",
     "passthrough-off",
@@ -76,7 +73,7 @@ pub const PREVIEW_SOCKET_PATH: &str = "/run/cerastream/preview.sock";
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Upper bound (ms) for `reload-config.audio.delay_ms`. Mirrors `AUDIO_DELAY_MAX_MS`
-/// in the TS bindings and CeraUI's `AUDIO_DELAY_MAX` (`streaming.schema.ts`).
+/// in CeraUI's client and CeraUI's `AUDIO_DELAY_MAX` (`streaming.schema.ts`).
 pub const AUDIO_DELAY_MAX_MS: u32 = 2000;
 
 /// SRT receive-latency capability range (ms) reported by `get-capabilities`
@@ -84,7 +81,7 @@ pub const AUDIO_DELAY_MAX_MS: u32 = 2000;
 /// `SRTO_LATENCY`, applied on (re)connect; CeraUI renders these as a slider's
 /// min / default / max. `MAX` is the device-side recommended ceiling — an actual
 /// receiver may advertise a lower cap, which clamps the applied value. Mirrors
-/// `LATENCY_MIN_MS` / `LATENCY_DEFAULT_MS` / `LATENCY_MAX_MS` in the TS bindings.
+/// `LATENCY_MIN_MS` / `LATENCY_DEFAULT_MS` / `LATENCY_MAX_MS` in CeraUI's client.
 pub const LATENCY_MIN_MS: u32 = 100;
 pub const LATENCY_DEFAULT_MS: u32 = 1500;
 pub const LATENCY_MAX_MS: u32 = 5000;
@@ -93,14 +90,14 @@ pub const LATENCY_MAX_MS: u32 = 5000;
 /// defines the complete matrix (staircase 10×10, ARQ on-request); a CeraLive
 /// receiver sets just `fec` and adopts it (one-sided negotiation). Set on the
 /// egress socket's `SRTO_PACKETFILTER` ONLY against a known FEC-capable receiver.
-/// Mirrors `DEFAULT_FEC_CONFIG` in the TS bindings.
+/// Mirrors `DEFAULT_FEC_CONFIG` in CeraUI's client.
 pub const DEFAULT_FEC_CONFIG: &str = "fec,layout:staircase,rows:10,cols:10,arq:onreq";
 
 /// The v1 SRT receive-profile catalog: the preset ids `get-capabilities`
 /// advertises in `supported_profiles`. A profile is a named preset CeraUI expands
 /// to an SRT/bitrate config; the resolver and the Stream Tuning card read this
 /// list to gate which presets the device offers. Mirrors `SUPPORTED_PROFILES` in
-/// the TS bindings.
+/// CeraUI's client.
 pub const SUPPORTED_PROFILES: [&str; 5] = [
     "balanced",
     "low-latency",
@@ -112,7 +109,7 @@ pub const SUPPORTED_PROFILES: [&str; 5] = [
 /// Version of the profile catalog [`SUPPORTED_PROFILES`] comes from (semver),
 /// echoed by `get-capabilities` as `profile_catalog_version`. Bumped when the
 /// preset set or any preset's meaning changes, so a consumer can detect a catalog
-/// it does not understand. Mirrors `PROFILE_CATALOG_VERSION` in the TS bindings.
+/// it does not understand. Mirrors `PROFILE_CATALOG_VERSION` in CeraUI's client.
 pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
 
 /// PipeWire-backed audio capture: the engine addresses capture nodes by
@@ -120,14 +117,14 @@ pub const PROFILE_CATALOG_VERSION: &str = "1.0.0";
 /// microphone is the first one — is selectable as an ordinary node. Unlike the
 /// other tokens this one describes the RUNNING configuration, so an engine
 /// configured for ALSA (or built against an image without `pipewiresrc`) omits it
-/// even though the constant lists it. Mirrors `PIPEWIRE_CAPTURE_FEATURE` in the TS
-/// bindings.
+/// even though the constant lists it. Mirrors `PIPEWIRE_CAPTURE_FEATURE` in CeraUI's
+/// client.
 pub const PIPEWIRE_CAPTURE_FEATURE: &str = "pipewire-capture";
 
 /// Two-leg RK3588 hardware composition through a READY-trialled
 /// `rgacompositor`. This is a catalog entry only; the engine filters it from the
 /// wire when the element's backend trial fails. Mirrors `COMPOSITION_FEATURE` in
-/// the TypeScript bindings.
+/// CeraUI's client.
 pub const COMPOSITION_FEATURE: &str = "composition";
 
 /// Same-connection preparation and attempt-scoped cancellation are supported.
@@ -166,7 +163,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// the fail-closed negotiation contract (todo 16/17): CeraUI sends a new
 /// out-of-schema field ONLY when its feature is listed here, so an engine that
 /// predates a feature (and would silently ignore the field) never applies a
-/// semantic the caller assumed. Mirrors `ENGINE_FEATURES` in the TS bindings.
+/// semantic the caller assumed. Mirrors `ENGINE_FEATURES` in CeraUI's client.
 ///
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;

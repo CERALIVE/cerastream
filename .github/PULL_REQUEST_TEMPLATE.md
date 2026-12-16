@@ -1,6 +1,6 @@
 <!-- No statistics dumps, no auto-generated changelogs, no diffstat blocks, no AI narration. -->
 
-**Affected repo & language:** cerastream / Rust (+ TypeScript bindings)
+**Affected repo & language:** cerastream / Rust
 
 ## What
 
@@ -13,8 +13,7 @@
 ## How to verify
 
 <!-- Concrete steps a reviewer can follow:
-     cargo test --all && cargo clippy --all-targets -- -D warnings && cargo fmt --check
-     cd bindings/typescript && bun install && bun test -->
+     cargo test --all && cargo clippy --all-targets -- -D warnings && cargo fmt --check -->
 
 ## Risks
 
@@ -30,4 +29,4 @@
 - [ ] Local orchestration scratch dir is referenced in no tracked file but `.gitignore` (Rule D); no `../`-escaping paths
 - [ ] Crate count still ≤ 6 — a 7th crate carries written justification here and updates `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1
 - [ ] `tests/fixtures/pipelines/` untouched (or an intentional refresh with regenerated `fixtures.sha256` + new origin SHA)
-- [ ] Full gate green: `cargo test --all`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `bun test` (bindings)
+- [ ] Full gate green: `cargo test --all`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`

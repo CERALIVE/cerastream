@@ -132,7 +132,7 @@ A healthy buffering episode is unaffected in practice — the reconnect lands, t
 - **Drain/recover**: `buffering: false`.
 - **Disk warning**: `disk_warning: true` once spool usage crosses `SPOOL_WARN_PERCENT` (80%) of the effective budget.
 
-Events are rate-limited: only edges and a 1 s heartbeat while buffering reach the IPC bus, never every iteration. The four fields are additive optional members of the existing `Status` event (`cerastream-ipc/src/events.rs`, mirrored in the `statusEventSchema` Zod in `bindings/typescript/src/events.ts`), so existing `@ceralive/cerastream` consumers are unaffected.
+Events are rate-limited: only edges and a 1 s heartbeat while buffering reach the IPC bus, never every iteration. The four fields are additive optional members of the existing `Status` event (`cerastream-ipc/src/events.rs`, documented in `docs/adr/schema.md` and mirrored by `statusEventSchema` in CeraUI `packages/cerastream`), so existing IPC consumers are unaffected.
 
 CeraUI reads these fields to drive the buffering indicator in the stream status panel (Task 34).
 
@@ -162,7 +162,7 @@ CeraUI reads these fields to drive the buffering indicator in the stream status 
 | `Session.draining`, `Session.drain_first_packet`, `Session.egress` | `crates/cerastream/src/engine.rs` |
 | `[spool]` config keys | `crates/cerastream-core/src/config/mod.rs` |
 | IPC `Status` event fields | `crates/cerastream-ipc/src/events.rs` |
-| Zod mirror | `bindings/typescript/src/events.ts` |
+| Zod mirror | CeraUI `packages/cerastream/src/events.ts` (contract: `docs/adr/schema.md`) |
 | End-to-end replay test | `crates/cerastream/tests/store_and_forward.rs` |
 | Partition contract (`/data` floor) | `image-building-pipeline/docs/partition-contract.md` |
 

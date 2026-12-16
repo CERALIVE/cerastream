@@ -51,8 +51,8 @@ Enabling by default requires a separate, board-proven commit.
 
 Typed surfacing: `ProcessErrorCode::CaptureUnrecoverable` +
 `CaptureUnrecoverableReason` (`crates/cerastream-ipc/src/error.rs`), mirrored in
-`bindings/typescript/src/errors.ts`. **Schema only — nothing publishes it yet**; the
-binding publish rides the next release. The core→wire mapping is pinned by
+CeraUI `packages/cerastream/src/errors.ts`. **Schema only:** a client update
+does not enable recovery. The core→wire mapping is pinned by
 `crates/cerastream/tests/capture_unrecoverable_contract.rs` (the two crates cannot
 see each other, so the bin is the only place it can be enforced).
 

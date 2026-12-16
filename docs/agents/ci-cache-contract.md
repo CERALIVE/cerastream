@@ -3,8 +3,8 @@
 ## CI CACHE CONTRACT
 
 `tests/ci/workflow-cache-contract.sh` is run by the Rust CI gate and must pass before
-the workflow is accepted. Every job that installs Bun caches `~/.bun/install/cache`
-with a key containing the runner OS and `bindings/typescript/bun.lock`. Rust build jobs
+the workflow is accepted. `ceraui-client-live` caches `~/.bun/install/cache`
+with a key containing the runner OS and `.ceraui-src/bun.lock`. Rust build jobs
 cache `~/.cargo/registry`, `~/.cargo/git`, and `target/` with a Cargo.lock-derived key.
 The release matrix additionally includes the **target suite**, architecture, the active
 Rust compiler fingerprint, the CeraLive SRT pin/installer inputs, and the gst-plugins-rs

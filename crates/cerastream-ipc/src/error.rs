@@ -4,7 +4,7 @@
 //!
 //! * **Tier 1** — synchronous RPC errors ([`RpcErrorCode`]). A stable string
 //!   `error.data.code` namespaced `cerastream.<domain>.<reason>` plus a numeric
-//!   JSON-RPC `error.code`. These mirror `rpcErrorCodeSchema` in the TS bindings;
+//!   JSON-RPC `error.code`. These mirror `rpcErrorCodeSchema` in CeraUI's client;
 //!   the enum is additive-only within the protocol major.
 //! * **Tier 2** — asynchronous runtime `error` events ([`ProcessErrorCode`]),
 //!   which map 1:1 onto CeraUI's `PROCESS_ERROR_CODES` (the transitional stderr
@@ -82,7 +82,7 @@ impl RpcErrorCode {
     }
 
     /// The numeric JSON-RPC `error.code` for this Tier-1 code. Mirrors
-    /// `RPC_ERROR_NUMERIC` in the TS bindings: `-32000…-32099` is the JSON-RPC
+    /// `RPC_ERROR_NUMERIC` in CeraUI's client: `-32000…-32099` is the JSON-RPC
     /// application range; `-32602` / `-32603` are the reserved invalid-params /
     /// internal-error codes (schema.md Error codes table).
     #[must_use]

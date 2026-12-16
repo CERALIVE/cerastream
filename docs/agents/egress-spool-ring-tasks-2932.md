@@ -53,7 +53,7 @@ coordination**, **Task 32 the buffering `Status` event + disk-usage telemetry**
   IPC contract is **additive**: the four fields are new optional members of the
   existing `Status` event (`Event::status`/`Event::buffering_status` in
   `cerastream-ipc`, mirrored in the `statusEventSchema` Zod), so existing
-  `@ceralive/cerastream` consumers are unaffected.
+  `@ceraui/cerastream` consumers are unaffected.
 - **LOW-SPACE** (`free(dir) < data_reserve_bytes` ⇒ budget `0`): `try_spool`
   returns `DroppedLowSpace` (drop incoming, producer never blocks); the ring keeps
   draining.

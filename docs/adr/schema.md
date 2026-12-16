@@ -11,11 +11,9 @@ format.
   Unix domain socket `/run/cerastream/control.sock` by default. A nonempty
   `CERASTREAM_IPC_DIR` overrides the directory. See ADR-0002 for socket
   paths, permissions, versioning, and reconnect semantics.
-- **Schema language: Zod-first.** These schemas are the source of truth in the
-  `@ceralive/cerastream` npm package (Task 17 stub → Task 31 impl), continuing the
-  existing bindings convention (`z.object` / `z.enum` / `z.infer`). The Rust
-  server's `serde` types mirror these; the **JSON shape on the wire is the
-  contract**, not any Rust type.
+- **Source of truth:** this document and the `serde` types in `crates/cerastream-ipc`.
+  The generated fixtures are the conformance corpus. CeraUI's `packages/cerastream`
+  mirrors the wire shapes in Zod. The JSON shape on the wire is the contract.
 - **Public contract.** Field names are domain-level (`max_bitrate`, `input_id`,
   `device_path`), never engine internals. snake_case, matching the ceracoder
   config convention.
@@ -145,7 +143,7 @@ export const helloParamsSchema = z.object({
 
 export const helloResultSchema = z.object({
   protocol: z.literal("cerastream-ipc/1"),
-  schema_version: z.string(),             // @ceralive/cerastream semver
+  schema_version: z.string(),             // SCHEMA_VERSION in cerastream-ipc
   engine_version: z.string(),             // cerastream CalVer build
   instance_id: z.uuidv4().optional(),     // lifetime of the engine process (0.29.0+)
   previous_stream: previousStreamSchema.optional().catch(undefined),
@@ -1008,7 +1006,7 @@ rollback as other graph changes; an acknowledgement alone never claims applied.
 This nullable binding correction shipped in package **2026.9.8** (published
 2026-09-17), with schema version 0.18.0 unchanged. Consumers import its exported
 `ChangeConfigParams` rather than shadowing it.
-The npm package does not ship the engine binary implementing the transaction.
+The client does not ship the engine binary implementing the transaction.
 
 ```ts
 export const changeConfigParamsSchema = z.object({
@@ -1409,7 +1407,7 @@ Framing/handshake faults reuse the JSON-RPC **reserved** numeric range with a
 descriptive `error.data.code` string. They are *not* members of `rpcErrorCodeSchema`
 (the envelope's `error.data.code` is any `z.string()`), so they validate against
 `rpcErrorSchema` without touching the frozen application enum or the contract-count
-guard. Adding one is additive — it never bumps the npm major.
+guard. Adding one never bumps the protocol major.
 
 | `data.code` | numeric | meaning |
 |-------------|--------:|---------|
@@ -2109,7 +2107,7 @@ A string `gain_db`, such as `"loud"`,
 fails parameter decoding with the same typed `cerastream.params.invalid`
 code (`-32602`). No field becomes required on an existing payload.
 Package `2026.11.0` carries schema `0.22.0`; schema `0.23.0` first shipped in
-published package `2026.11.1`, which consumers need before using these fields.
+published package `2026.11.1`. Consumers need schema `0.23.0` or later.
 
 ### 0.22.0 — automatic output codec and session route reason
 
@@ -2128,8 +2126,8 @@ announces nothing.
 accept plain strings so newer values remain readable by older consumers.
 Both fields default to absent and are omitted when unset. No feature token,
 existing field, method, event topic or passthrough policy changes.
-Bindings `2026.11.0` (published 2026-11-13) carry this schema; consumers need that
-version or later.
+Bindings `2026.11.0` (published 2026-11-13) carry this schema; consumers need
+schema `0.22.0` or later.
 
 ### 0.21.0 — capture standby, suspension and backup source modes
 
@@ -2172,7 +2170,7 @@ derived from `3 × teardown + 2 × (build + connect + play + gate)` of the decla
 production phase deadlines. Later engine work will assert the derived value.
 No `config-change` event field or phase, `V1_METHODS` entry, error code, existing
 field, or event topic changes. Bindings version: `2026.9.11`,
-published 2026-09-23; consumers need it or later before reading the new fields.
+published 2026-09-23; consumers need schema `0.21.0` or later to read the new fields.
 
 **Engine status, 2026-09-23.** The wire shape above is unchanged; two sentences
 in it describe a state that has since passed. The engine now implements standby,
@@ -2234,7 +2232,7 @@ investigation. See [skip-to-live reporting](../notes/skip-to-live-observability.
 
 No method, event topic, error code or existing field changes; `V1_METHODS` stays
 at 8 and `EVENT_TOPICS` at 9. npm version: `2026.9.10`, published
-2026-09-20. Consumers pin a registry version; a local link is not a substitute.
+2026-09-20. CeraUI mirrors these fields in `packages/cerastream`.
 
 ### 0.19.0 — identity-based raw video classification
 
@@ -2288,12 +2286,12 @@ cached roster on session change and handle refusal. Neither roster nor switch AC
 is proof of frame delivery or encoded VUI. See
 [`session switching and synthetic colour`](../notes/session-switch-targets.md).
 
-Bindings export the schemas and inferred `SessionSwitchTargetKind`,
+CeraUI clients export the schemas and inferred `SessionSwitchTargetKind`,
 `SessionSwitchTarget`, `ListSwitchTargetsParams`, `ListSwitchTargetsResult` through
-the package root and `dist/session-switch.js`; `client.listSwitchTargets()` parses
+the package root and `@ceraui/cerastream/session-switch`; `client.listSwitchTargets()` parses
 the response. Schema constants advance together from `0.17.0` to `0.18.0`.
 Package **`2026.9.6`** carries this schema; `2026.9.5` carries `0.17.0`.
-Release/publish must precede any consumer pin. No local link is a valid substitute.
+Merge the producer on main before updating the consumer pin. Never link a sibling checkout.
 
 | Version | Change |
 |---------|--------|
@@ -2336,18 +2334,16 @@ Release/publish must precede any consumer pin. No local link is a valid substitu
 
 ## Cross-language conformance fixtures
 
-The Rust IPC server (`crates/cerastream-ipc`) and these bindings agree on the exact
-wire bytes through a shared corpus. `crates/cerastream-ipc/tests/conformance.rs`
-serializes a canonical sample of every message (params + result), all nine events,
-and the three envelope shapes into `bindings/typescript/fixtures/ipc/` plus a
-`manifest.json` index, asserting each round-trips on the Rust side. The bindings test
-`tests/ipc-conformance.test.ts` then parses every fixture against the matching Zod
-schema — so a drift on either side fails CI in **both** languages over the **same**
-bytes. The fixtures are generated, deterministic, and committed; never edit them by
-hand — re-run `cargo test -p cerastream-ipc` to regenerate.
-CI also runs that generator followed by
-`git diff --exit-code bindings/typescript/fixtures/ipc/`, so a serde/Zod change
-whose committed fixtures are stale fails closed.
+`crates/cerastream-ipc/tests/conformance.rs` serializes canonical messages,
+events and envelopes into `crates/cerastream-ipc/tests/fixtures/ipc/` with a
+`manifest.json` index and checks that each round-trips. Never edit the fixtures
+by hand. CI regenerates them with `cargo test -p cerastream-ipc` and runs
+`git diff --exit-code crates/cerastream-ipc/tests/fixtures/ipc/` to catch drift.
+
+CeraUI's `packages/cerastream/scripts/sync-fixtures.ts` copies the corpus from
+a pinned producer commit. `tests/ipc-conformance.test.ts` in that package checks
+the Zod mirror against those bytes. Engine CI runs CeraUI's live client against
+the new server without requiring a consumer pin change for additive fields.
 
 ## Summary from the former README
 
@@ -2369,5 +2365,5 @@ The [capture-failover wire contract](schema.md#0210--capture-standby-suspension-
 ships at schema `0.21.0` in npm bindings `2026.9.11` (published 2026-09-23): optional capture
 health/status, real switch-target source modes, and a sender-owned retime/adapt
 policy. The engine advertises the `capture-standby` and `failover-rate-policy`
-feature tokens at runtime; consumers need bindings `2026.9.11` or later before
-reading these fields.
+feature tokens at runtime; consumers must check the running engine before
+using these fields.

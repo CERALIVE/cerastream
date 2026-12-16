@@ -42,8 +42,8 @@ testable (ARCHITECTURE §1) — `ipc` against a mock `EngineControl`.
 
 All crates share one CalVer version (`YYYY.MINOR.PATCH`) set in
 `[workspace.package]`, mirroring the CeraUI Debian package convention
-(`CeraUI/docs/APT_VERSION_CONTROL.md`). They are bumped together; the npm bindings
-package `@ceralive/cerastream` tracks the IPC schema version separately (ADR-0002 §4).
+(`CeraUI/docs/APT_VERSION_CONTROL.md`). They are bumped together; the IPC schema version
+is tracked separately by `SCHEMA_VERSION` in `cerastream-ipc` and `docs/adr/schema.md`.
 
 ## Audio switching (Phase 1.5)
 

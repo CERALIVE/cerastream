@@ -559,7 +559,7 @@ async fn audio_mix_rebind_payloads_of_the_ui_pass_the_dispatcher() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     let fixture = |name: &str| -> Value {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bindings/typescript/fixtures/ipc")
+            .join("../cerastream-ipc/tests/fixtures/ipc")
             .join(name);
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };

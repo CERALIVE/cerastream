@@ -1,4 +1,4 @@
-//! The single conversion site between the `@ceralive/cerastream` wire contract
+//! The single conversion site between the `docs/adr/schema.md` wire contract
 //! (`StartParams.resolution` / `StartParams.framerate`, 0.4.0 additive) and the
 //! graph's realizable [`Resolution`] / [`Framerate`] surface.
 //!

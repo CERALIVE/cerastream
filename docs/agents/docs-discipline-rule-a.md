@@ -5,7 +5,7 @@
 **Keyframe event routing [EXISTS].**
 Engine `2026.9.4` combines this fix (#169) with the canonical libuvcsrc
 dependency (#168). Bindings `2026.9.7` correct `applied` to a boolean; the older
-`2026.9.6` validator rejects `false`. Publish before consumer upgrades.
+`2026.9.6` validator rejects `false`. Merge producer changes before consumer upgrades.
 
 `request-keyframe` must send the upstream
 force-key-unit event **into the encoder src pad**. Pushing it from the encoder

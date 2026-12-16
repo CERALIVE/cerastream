@@ -34,8 +34,8 @@ The workspace contains at most six crates. Each owns a single, named concern.
 
 ### Public contract vs private core
 
-`cerastream-ipc` is the **public boundary**. Its JSON-RPC schema ships as the npm
-package `@ceralive/cerastream` (pure-JS + Zod, no native addon). Everything else is
+`cerastream-ipc` is the **public boundary**. Its `serde` types and `docs/adr/schema.md`
+define the JSON-RPC contract. CeraUI owns the Zod mirror. Everything else is
 private Rust — CeraUI never names a crate other than `cerastream-ipc`'s schema types.
 
 To keep that boundary clean, `cerastream-ipc` is **standalone** (no internal deps) and
@@ -47,9 +47,9 @@ and `cerastream-transport`, both of which depend on core; a core-side impl would
 dependency cycle, so ADR-0002 sanctions a bin-side adapter. Either way the
 public-contract crate carries no engine internals, and the IPC layer is unit-tested
 against a mock `EngineControl` with no pipeline. Runtime events are published through an
-`EventBus` the server fans out to every subscribed connection. The Rust `serde` types mirror the Zod schemas byte-for-
-byte, guarded by a shared conformance corpus (`tests/conformance.rs` emits the fixtures
-in `bindings/typescript/fixtures/ipc/`; the bindings' `bun test` parses them).
+`EventBus` the server fans out to every subscribed connection. `tests/conformance.rs` emits
+fixtures in `crates/cerastream-ipc/tests/fixtures/ipc/`. CeraUI syncs the corpus
+and tests its Zod mirror against the pinned bytes.
 
 The `Transport` trait in `cerastream-transport` is the **internal boundary** between
 the encoder and the egress path (ADR-0001). The appsink callback and the 20 ms bitrate
@@ -96,7 +96,7 @@ graph TD
     end
 
     subgraph CeraUI["CeraUI backend (Bun)"]
-        BACKEND["@ceralive/cerastream\n(npm, Zod schema — public contract)"]
+        BACKEND["@ceraui/cerastream\n(in-repo client and Zod mirror)"]
         WS["WebSocket bridge\n(preview → browser)"]
     end
 
@@ -109,7 +109,7 @@ graph TD
 
     CTRL_SOCK <-->|"Bun.connect unix"| BACKEND
     PREV_SOCK -->|"binary frames"| WS
-    BACKEND -.->|"npm package\n(public contract)"| CTRL_SOCK
+    BACKEND -.->|"JSON-RPC"| CTRL_SOCK
 
     SYSTEMD -->|"SIGTERM / restart"| SRTLA
     SYSTEMD -->|"SIGTERM / restart"| IPC
@@ -365,10 +365,8 @@ Until the gate is green, both encoders coexist in the image. After it passes,
 ceracoder is removed from `REPOS` and the SIGHUP shim is dropped in the next
 cerastream release (ADR-0002 §SIGHUP Disposition).
 
-The npm package `@ceralive/cerastream` is **not** a sibling `link:` dependency.
-It is a CI-published package consumed by CeraUI's backend the same way any other
-npm package is. This is a deliberate break from the `@ceralive/ceracoder` and
-`@ceralive/srtla` sibling-link pattern.
+CeraUI's backend uses its own `packages/cerastream` client. It does not link to
+this repository. New fields land in cerastream before the CeraUI consumer.
 
 ---
 

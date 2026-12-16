@@ -1194,8 +1194,7 @@ measurements used journal events, not this field. See
 [the session-count contract](../notes/skip-to-live-observability.md).
 
 **The implementation adds no field, method or event to the control IPC or to the
-`@ceralive/cerastream` bindings.** The publish boundary established by the wave-3
-binding work holds unchanged. Telemetry reuses the existing vocabulary:
+CeraUI client.** Telemetry reuses the existing vocabulary:
 
 | What the operator needs to know | Existing surface |
 |---|---|

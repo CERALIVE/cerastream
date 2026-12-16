@@ -195,7 +195,7 @@ jobs:
         run: python3 scripts/check_rk3588_templates.py
 
       - name: IPC conformance fixtures are current
-        run: cargo test -p cerastream-ipc && git diff --exit-code bindings/typescript/fixtures/ipc/
+        run: cargo test -p cerastream-ipc && git diff --exit-code crates/cerastream-ipc/tests/fixtures/ipc/
 
       # nextest does not run doctests; `cargo test --doc` keeps them in the gate so
       # no test is dropped (cerastream currently has none — the only doc fence is
@@ -257,50 +257,13 @@ jobs:
       - name: Pure-LOC gate (touched files only)
         run: python3 scripts/check_loc.py gate --base origin/main
 
-  bindings:
-    name: Bindings gate (@ceralive/cerastream)
+  ceraui-client-live:
+    name: CeraUI client live-engine E2E
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    defaults:
-      run:
-        working-directory: bindings/typescript
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.4.4"
-
-      - name: Cache Bun install
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-bindings-${{ hashFiles('bindings/typescript/bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-bun-bindings-
-
-      - name: Install
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint (Biome canon)
-        run: bun run lint
-
-      # Bun-only job: the live-engine test self-skips (no engine binary). The
-      # `bindings-live` job below builds the engine and runs the live path.
-      - name: Test
-        run: bun test
-
-  bindings-live:
-    name: Bindings live-engine E2E (@ceralive/cerastream)
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -325,23 +288,43 @@ jobs:
       - name: Build the live-engine example
         run: cargo build -p cerastream-ipc --example ipc-echo-server
 
+      - uses: actions/checkout@v7
+        with:
+          repository: CERALIVE/CeraUI
+          ref: main
+          path: .ceraui-src
+          persist-credentials: false
+
+      - name: Read CeraUI's Bun pin
+        id: bun
+        run: |
+          pin=$(jq -er '.packageManager' .ceraui-src/package.json)
+          [[ "$pin" =~ ^bun@[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=${pin#bun@}" >> "$GITHUB_OUTPUT"
+
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.4.4"
+          bun-version: ${{ steps.bun.outputs.version }}
 
       - name: Cache Bun install
         uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-bindings-live-${{ hashFiles('bindings/typescript/bun.lock') }}
+          key: ${{ runner.os }}-bun-ceraui-client-live-${{ hashFiles('.ceraui-src/bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-bindings-live-
+            ${{ runner.os }}-bun-ceraui-client-live-
 
-      - name: Install + test (live engine present)
-        working-directory: bindings/typescript
-        run: |
-          bun install --frozen-lockfile
-          bun test
+      - name: Install CeraUI dependencies
+        working-directory: .ceraui-src
+        run: bun install --frozen-lockfile
+
+      # CeraUI checks its pinned fixtures separately. Exercise only the live protocol here.
+      - name: Test CeraUI against this engine
+        working-directory: .ceraui-src/packages/cerastream
+        env:
+          CERASTREAM_REQUIRE_ENGINE: '1'
+          CERASTREAM_TEST_ENGINE: ${{ github.workspace }}/target/debug/examples/ipc-echo-server
+        run: bun test ./tests/client-live.test.ts
 
   cross-aarch64:
     name: Cross-build aarch64 (device target — GStreamer + libsrt sysroot)
@@ -519,10 +502,6 @@ jobs:
       - name: cargo deny (advisories + sources + licenses)
         run: cargo deny check advisories sources licenses
 
-  # npm publish moved to its own tag-driven workflow (.github/workflows/publish-bindings.yml):
-  # build + test (incl. live engine) + tarball guard + `npm publish --provenance` on a
-  # `bindings-v*` tag, with a registry dry-run fallback when no NPM_TOKEN is configured.
-
   # The one check a branch-protection rule can require. It runs on every event,
   # including a docs-only pull request where every gate above skipped, and goes
   # red whenever a dependency failed or was cancelled. A SKIPPED dependency is a
@@ -536,8 +515,7 @@ jobs:
       - changes
       - rust
       - loc-gate
-      - bindings
-      - bindings-live
+      - ceraui-client-live
       - cross-aarch64
       - boot-parity-generic
       - hw-smoke-generic

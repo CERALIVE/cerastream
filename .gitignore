@@ -2,9 +2,9 @@
 /target/
 **/*.rs.bk
 
-# Node / Bun (bindings)
+# CeraUI live client
 node_modules/
-bindings/typescript/dist/
+.ceraui-src/
 
 # Repo-local test artifacts (NEVER escape the repo root — docs/agents/anti-patterns.md Rule D)
 /test-results/

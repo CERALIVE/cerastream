@@ -27,7 +27,7 @@ TS token strings
 are open and malformed blocks fall back to absent without losing the event; input
 policy is closed. `INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000` mirrors TS.
 See [`schema.md` 0.21.0](../adr/schema.md#0210--capture-standby-suspension-and-backup-source-modes).
-Publish bindings before CeraUI consumes new fields; never shadow wire types.
+Merge the producer on main before CeraUI consumes new fields; never shadow wire types.
 
 **Program-session retirement is retained [EXISTS].** A `change-config` teardown
 deadline is not a capture-release receipt. `engine/retirement.rs` owns one retained

@@ -1,6 +1,6 @@
 [package]
 name = "cerastream-ipc"
-description = "JSON-RPC 2.0 / NDJSON control server over /run/cerastream/control.sock. Public contract = @ceralive/cerastream. See ADR-0002."
+description = "JSON-RPC 2.0 / NDJSON control server over /run/cerastream/control.sock. Public contract = docs/adr/schema.md. See ADR-0002."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

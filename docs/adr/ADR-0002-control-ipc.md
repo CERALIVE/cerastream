@@ -9,6 +9,8 @@
 > the CeraUI backend cutover (Task 32) all derive from this record. The concrete
 > v1 message inventory lives in [`schema.md`](./schema.md).
 
+> **Consumer:** CeraUI owns [its TypeScript client](https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream) and Zod mirror.
+
 ## Context
 
 cerastream is the new Rust streaming engine that replaces the C `ceracoder`
@@ -43,6 +45,10 @@ preview frames, a **versioned schema shippable as an npm package**, and — the
 hard constraint — it must be consumable by **Bun with zero native/node-gyp
 dependencies** (Decision: the engine bindings are a CI-published public npm
 package `@ceralive/cerastream`, **not** a sibling `link:`, per Decision 13).
+
+> **Superseded 2026-12:** `SCHEMA_VERSION` in `crates/cerastream-ipc` and
+> `docs/adr/schema.md` are the source of truth. No npm package is published.
+> Changes within a protocol major remain additive only.
 
 The schema is a **public contract** (Decision 13): it must not leak Rust
 internals — payloads are domain-level (device paths, bitrate in kbps, input
@@ -133,6 +139,11 @@ client calls `subscribe-events`. Each event carries a per-type monotonic `seq`
   The server replies with the protocol it speaks and its schema version. A client
   presenting an unsupported major is rejected with
   `cerastream.protocol.unsupported_version` and the connection closes.
+
+> **Superseded 2026-12:** `SCHEMA_VERSION` in `crates/cerastream-ipc` and
+> `docs/adr/schema.md` are the source of truth. No npm package is published.
+> Changes within a protocol major remain additive only.
+
 - **npm semver tracks the schema.** The `@ceralive/cerastream` package version is
   the schema's source of truth. Within a protocol major the schema is
   **additive-only**: new optional fields, new methods, and new event types are
@@ -234,7 +245,7 @@ Two tiers, coordinated with CeraUI's Task 7 error table.
 `error.code` (reserved `-32700…-32600` for protocol errors; the application range
 `-32000…-32099` for engine errors) **plus** a stable string `error.data.code`
 namespaced `cerastream.<domain>.<reason>`. The **eight application** codes are the
-frozen `@ceralive/cerastream` `rpcErrorCodeSchema` enum:
+frozen `@ceraui/cerastream` `rpcErrorCodeSchema` enum:
 `cerastream.protocol.unsupported_version`, `cerastream.params.invalid`,
 `cerastream.state.not_streaming`, `cerastream.state.already_streaming`,
 `cerastream.device.not_found`, `cerastream.bitrate.out_of_range`,
@@ -247,7 +258,7 @@ describe framing/handshake faults, not domain failures, so they stay out of the
 application contract: `cerastream.protocol.parse_error` (`-32700`, a within-cap
 non-JSON line; connection survives), `cerastream.protocol.handshake_required`
 (`-32600`, a non-`hello` first call), and `cerastream.protocol.method_not_found`
-(`-32601`, an unknown method). Adding one of these never bumps the npm major.
+(`-32601`, an unknown method). Adding one of these never bumps the protocol major.
 
 **Tier 2 — asynchronous runtime error events** (delivered via
 `subscribe-events`, replacing stderr scraping). These map **1:1** onto the seven
@@ -304,7 +315,7 @@ by this ADR and remain the process-lifecycle signals.
 - One structured, bidirectional, versioned control channel replaces argv +
   `SIGHUP` + stderr scraping. Commands return results and typed errors.
 - Zero native deps on the consumer: Bun talks UDS + NDJSON natively; the schema
-  ships as pure-JS + Zod in `@ceralive/cerastream`.
+  is mirrored in Zod in CeraUI `packages/cerastream`.
 - Typed runtime error events delete the stderr regex table — Task 32 is a table
   swap, and a log-string change can never again break error reporting.
 - The engine stays headless and small: no browser-facing surface, no auth/TLS in
