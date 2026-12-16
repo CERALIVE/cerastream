@@ -262,6 +262,7 @@ jobs:
             curl \
             git \
             pkg-config \
+            python3-yaml \
             binutils \
             libssl-dev \
             libgnutls28-dev \

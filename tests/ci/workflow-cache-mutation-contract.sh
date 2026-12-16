@@ -6,19 +6,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failures=()
 
-# Run the release-only gate on the real workflow before testing broken copies.
-"$root/ci/cross/verify-srt-provenance.sh"
-mkdir -p "$tmp/srt/.github/workflows" "$tmp/srt/ci"
-cp -R "$root/ci/cross" "$tmp/srt/ci/"
-for change in 's/matrix\.arch/matrix.triple/' "s/\${ARCH}/arm64/"; do
-  sed "/Install pinned CeraLive SRT/,/run:/ $change" \
-    "$root/.github/workflows/publish-release.yml" >"$tmp/srt/.github/workflows/publish-release.yml"
-  status=0
-  output=$("$tmp/srt/ci/cross/verify-srt-provenance.sh" 2>&1) || status=$?
-  if [[ $status != 1 || $output != 'SRT installer must use the matrix architecture via ARCH' ]]; then
-    failures+=("SRT installer $change: exit $status: $output")
-  fi
-done
+bash "$root/tests/ci/srt-provenance-contract.sh"
 
 assert_mutation_fails() {
   local name="$1"

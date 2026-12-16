@@ -11,17 +11,23 @@ source "${root}/ci/cross/ceralive-srt.env"
 [[ "${CERALIVE_SRT_SHA256_ARM64}" =~ ^[0-9a-f]{64}$ ]]
 
 # Packaging and smoke also bind ARCH. Only the installer's own binding counts.
-if ! awk '
-  /^  [^ ]/ { build = ($0 == "  build:") }
-  build && /^      - / { env = arch = 0 }
-  build && $0 == "        env:" { env = 1 }
-  build && env && $0 == "          ARCH: ${{ matrix.arch }}" { arch = 1 }
-  build && arch && $0 == "        run: ci/cross/install-ceralive-srt.sh \"${ARCH}\"" { found = 1 }
-  END { exit !found }
-' "${root}/.github/workflows/publish-release.yml"; then
-  echo 'SRT installer must use the matrix architecture via ARCH' >&2
-  exit 1
-fi
+python3 - "${root}/.github/workflows/publish-release.yml" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+workflow = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
+steps = workflow["jobs"]["build"]["steps"]
+installer = "ci/cross/install-ceralive-srt.sh"
+installs = [step for step in steps if installer in step.get("run", "")]
+if (
+    len(installs) != 1
+    or installs[0]["run"].strip() != installer + ' "${ARCH}"'
+    or installs[0].get("env", {}).get("ARCH") != "${{ matrix.arch }}"
+):
+    sys.exit("SRT installer must use the matrix architecture via ARCH")
+PY
 grep -Fq './install-ceralive-srt.sh arm64' "${root}/ci/cross/Dockerfile.aarch64"
 # shellcheck disable=SC2016
 target_pkg_config='PKG_CONFIG_LIBDIR="/usr/lib/${multiarch}/pkgconfig:/usr/share/pkgconfig"'
