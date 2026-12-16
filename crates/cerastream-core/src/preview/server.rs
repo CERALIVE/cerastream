@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex as SyncMutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{
     Callback, ErrorResponse, Request, Response,
 };
@@ -54,6 +54,7 @@ const BROADCAST_CAPACITY: usize = 256;
 // Inbound traffic is start JSON, SDP answers and trickled ICE. Codec config
 // and encoded media travel in the opposite direction.
 const MAX_CLIENT_MESSAGE: usize = 256 * 1024;
+const MAX_CONNECTIONS: usize = 16;
 
 /// The authenticated proxy makes a fresh server-side dial, never a browser upgrade.
 struct ProxyHandshake;
@@ -122,6 +123,7 @@ impl CodecConfig {
 /// The preview WebSocket server. Construct, hand out [`PreviewServer::publisher`]
 /// to the encode leg, then [`PreviewServer::serve`] a bound listener.
 pub struct PreviewServer {
+    connections: Arc<Semaphore>,
     tx: broadcast::Sender<PreviewEvent>,
     coded_width: u32,
     coded_height: u32,
@@ -151,6 +153,7 @@ impl PreviewServer {
     pub fn with_leg(coded_width: u32, coded_height: u32, leg: Arc<dyn LegControl>) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             tx,
             coded_width,
             coded_height,
@@ -195,8 +198,13 @@ impl PreviewServer {
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
         loop {
             let (stream, _peer) = accept_next(|| listener.accept()).await;
+            // Count even pending upgrades. Never queue an open socket for a slot.
+            let Ok(slot) = Arc::clone(&self.connections).try_acquire_owned() else {
+                continue;
+            };
             let server = Arc::clone(&self);
             tokio::spawn(async move {
+                let _slot = slot;
                 let _ = server.handle_conn(stream).await;
             });
         }
@@ -682,6 +690,29 @@ mod webrtc_tests;
 #[cfg(test)]
 mod tests {
     use super::{parse_start, preview_bind_port, PreviewTier, StartFrame};
+
+    #[tokio::test]
+    async fn preview_bounds_pending_starts_and_reuses_a_released_slot() {
+        use futures_util::{SinkExt, StreamExt};
+        let listener = super::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let server = super::Arc::new(super::PreviewServer::new(640, 480));
+        let task = tokio::spawn(server.serve(listener));
+        tokio::time::timeout(super::Duration::from_secs(3), async {
+            let mut pending = Vec::new();
+            for _ in 0..16 {
+                pending.push(tokio_tungstenite::connect_async(&url).await.unwrap().0);
+            }
+            assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+            let mut leaving = pending.pop().unwrap();
+            leaving.send(super::Message::text("{")).await.unwrap();
+            assert!(!matches!(leaving.next().await, Some(Ok(_))));
+            let _replacement = tokio_tungstenite::connect_async(&url).await.unwrap();
+        })
+        .await
+        .unwrap();
+        task.abort();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn capture_guard_bounds_upgrade_and_start() {

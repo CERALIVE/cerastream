@@ -108,4 +108,13 @@ impl Engine {
         }
         self.await_session_retirement().await;
     }
+
+    /// Once shutdown has drained admission, a failed slot stays quarantined.
+    pub(crate) fn retirement_failed(&self) -> bool {
+        self.inner
+            .lock()
+            .retiring
+            .as_ref()
+            .is_some_and(|slot| slot.failed())
+    }
 }

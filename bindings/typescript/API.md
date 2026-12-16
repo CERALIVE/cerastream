@@ -204,6 +204,9 @@ frames actually advancing", never merely "PLAYING".
 
 (re-exports `DEFAULT_IPC_DIR`, `CONTROL_SOCKET_NAME`, `PREVIEW_SOCKET_NAME`.)
 
+`previewSocketPath` and the `PREVIEW_SOCKET_*` constants preserve v1 values.
+The engine does not bind that path. Use CeraUI's `/preview` WebSocket.
+
 ## `config.ts` — persisted-config helpers
 
 The unified engine config IS the `start` params, so a written config is exactly

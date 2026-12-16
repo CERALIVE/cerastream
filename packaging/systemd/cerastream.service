@@ -19,8 +19,8 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=main
 
-# Control plane sockets (ADR-0002): RuntimeDirectory gives /run/cerastream (0750,
-# root:root in the packaged unit) for control.sock + preview.sock.
+# Each start gets /run/cerastream for control.sock and a fresh private plugin
+# view. Keep default removal on stop, including after a crash. Preview uses TCP.
 RuntimeDirectory=cerastream
 RuntimeDirectoryMode=0750
 

@@ -690,9 +690,10 @@ lifecycle snapshot. See [the ordering and re-subscription contract](#0260--curre
 
 ### 8. `preview-session` — client → server (request/response, incl. signaling)
 
-Control a local preview session. The WebCodecs (device/LAN) tier streams binary
-frames on `/run/cerastream/preview.sock`, bridged to the browser WS by CeraUI
-(ADR-0002 §5). The WebRTC (remote) tier carries SDP/ICE here. New capability.
+Legacy v1 session interface. The engine rejects WebCodecs starts here with
+`cerastream.preview.unsupported_tier`. The `uds-binary` shape remains frozen,
+but the engine never binds that path. Production preview and WebRTC signaling
+use the [loopback WebSocket](../PREVIEW.md) through CeraUI.
 
 ```ts
 export const previewSessionParamsSchema = z.discriminatedUnion("action", [
@@ -1448,6 +1449,8 @@ export const processErrorCodeSchema = z.enum([
 ---
 
 ## Binary preview record format (`/run/cerastream/preview.sock`)
+
+Historical proposal only. The following format is not served by the engine.
 
 NOT JSON-RPC. The connection opens with a single newline-delimited attach line
 `{ "session_id": "…" }\n`, after which the server streams length-prefixed binary

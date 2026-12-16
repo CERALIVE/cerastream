@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::{
-    fs::symlink,
+    fs::{symlink, MetadataExt, PermissionsExt},
     process::{CommandExt, ExitStatusExt},
 };
 use std::path::{Path, PathBuf};
@@ -58,10 +58,37 @@ fn refuse_in_process_scan() -> gst::log::DebugLogFunction {
     })
 }
 
-/// `run` calls this before creating workers or touching GStreamer. Keep the
+// systemd owns the service directory across startup and removes it at stop.
+// Always create a new view: never adopt or sweep siblings after a crash.
+fn plugin_view() -> io::Result<TempDir> {
+    let parent = env::var_os("RUNTIME_DIRECTORY")
+        .or_else(|| env::var_os("XDG_RUNTIME_DIR"))
+        .or_else(|| env::var_os("HOME"))
+        .ok_or_else(|| io::Error::other("no private GStreamer runtime directory"))?;
+    let parent = Path::new(&parent).canonicalize()?;
+    let uid = rustix::process::geteuid().as_raw();
+    // Check from the root down so another account cannot replace a component.
+    // A sticky ancestor protects the next owned entry, not the view parent itself.
+    for path in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let meta = fs::symlink_metadata(path)?;
+        let leaf = path == parent;
+        if !meta.is_dir()
+            || (meta.uid() != uid && (leaf || meta.uid() != 0))
+            || (meta.mode() & 0o022 != 0 && (leaf || meta.mode() & 0o1000 == 0))
+        {
+            return Err(io::Error::other("unsafe GStreamer runtime directory"));
+        }
+    }
+    tempfile::Builder::new()
+        .prefix("cerastream-gst-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+/// `run` calls this before starting engine workers or touching GStreamer. Keep the
 /// private plugin view alive for lazy element loads and the encoder child.
 pub(crate) fn initialize(platform: cerastream_hal::HardwareKind) -> io::Result<TempDir> {
-    let view = TempDir::with_prefix("cerastream-gst-")?;
+    let view = plugin_view()?;
     let mut stock = None;
     let paths: Vec<_> = search_paths()
         .into_iter()
@@ -106,6 +133,10 @@ pub(crate) fn initialize(platform: cerastream_hal::HardwareKind) -> io::Result<T
 
     // An invalid cache makes even GST_REGISTRY_UPDATE=no fall back to a scan.
     // Empty both search lists so that fallback has no plugins to scan.
+    // SAFETY: the builder has exited. The only other thread is run's shutdown
+    // watcher, which waits for signals, sleeps and calls _exit without reading
+    // the environment. Keep all environment readers (including native workers)
+    // after these writes. The encoder probe inherits this registry unchanged.
     env::set_var("GST_PLUGIN_PATH_1_0", "");
     env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", "");
     env::set_var("GST_REGISTRY_1_0", registry);

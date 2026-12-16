@@ -34,7 +34,7 @@ export const ROUTE_REASONS = [
 /** Mirrors the Rust bound derived from 3 × teardown + 2 × (build + connect + play + gate). */
 export const INTERNAL_TRANSITION_WORST_CASE_BOUND_MS = 65_000;
 
-/** Runtime dir holding both control + preview sockets. systemd `RuntimeDirectory=cerastream`. */
+/** Control socket directory. systemd `RuntimeDirectory=cerastream`. */
 export const DEFAULT_IPC_DIR = '/run/cerastream' as const;
 
 /** Env override for the IPC dir (tests/dev). Defaults to {@link DEFAULT_IPC_DIR}. */
@@ -43,13 +43,13 @@ export const IPC_DIR_ENV = 'CERASTREAM_IPC_DIR' as const;
 /** Control-plane socket basename (JSON-RPC 2.0 / NDJSON). */
 export const CONTROL_SOCKET_NAME = 'control.sock' as const;
 
-/** Preview socket basename (length-prefixed binary frames). */
+/** Legacy v1 basename. The engine uses a loopback WebSocket for preview. */
 export const PREVIEW_SOCKET_NAME = 'preview.sock' as const;
 
 /** Default control-plane socket path. */
 export const CONTROL_SOCKET_PATH = '/run/cerastream/control.sock' as const;
 
-/** Default binary preview socket path. */
+/** Frozen v1 descriptor value, not a listening socket. */
 export const PREVIEW_SOCKET_PATH = '/run/cerastream/preview.sock' as const;
 
 /** Per-line framing cap (ADR-0002 §1): an oversized line is a fatal protocol error. */

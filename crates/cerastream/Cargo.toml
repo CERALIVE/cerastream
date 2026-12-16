@@ -16,8 +16,8 @@ path = "src/main.rs"
 
 [features]
 # Forward the native RIST simple-profile egress (librist FFI) into the engine. OFF
-# by default — the device image builds `--features rist` (librist-dev is pinned in
-# versions.yaml); without it, relay_protocol=rist is rejected at runtime.
+# by default. The release package enables webrtc only, so relay_protocol=rist
+# is rejected at runtime there.
 rist = ["cerastream-transport/rist"]
 # Forward the WebRTC remote-preview media path (`webrtcbin`, ADR-0006 §7) into the
 # engine. OFF in the crate default so hermetic non-webrtc builds/tests need no

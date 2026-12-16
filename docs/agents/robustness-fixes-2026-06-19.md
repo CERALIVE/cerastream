@@ -46,8 +46,9 @@ on the caller thread while a concurrent `send()` held a raw pointer to the same 
 **After:** `parking_lot::RwLock<Option<Arc<RistHandle>>>` + a dedicated `rist-reaper`
 mpsc thread.
 
-- `send()` and `stats()`: take the read guard, clone the `Arc`, release the guard, then
-  call FFI through the clone. The clone keeps the context alive for the full FFI call.
+- `send()` clones the session under the read guard, drops the guard, then
+  serializes writes with that session's mutex. `stats()` reads its byte count
+  and start time under the read guard without entering librist.
 - `start()` / `connect()`: run with **no guard held** (avoids a deadlock if connect
   blocks).
 - `stop()` / `Drop`: take the write guard only long enough to swap the slot to `None`,
@@ -71,9 +72,11 @@ mpsc thread. Pattern is identical to C1:
   push-callback stats which only confirm a live handle.)
 - `start()` / `srt_connect`: runs with **no guard held**.
 - `stop()` / `Drop`: write guard to swap slot, old `Arc` to reaper; reaper calls
-  `srt_close` once `strong_count == 1`.
+  `srt_close` once `strong_count == 1`. If either transport loses its reaper
+  channel the final owner drops the handle instead.
 
-`SrtHandle` is auto `Send + Sync` (socket is `i32` + `usize`); no `unsafe impl` needed.
+`SrtHandle` is auto `Send + Sync`; no `unsafe impl` needed. A refused pacing
+floor is retried on a send after one second; a new target can apply immediately.
 `payload_size` moved from a top-level `AtomicUsize` on `SrtTransport` into
 `SrtHandle::Live` (bound to the socket it was negotiated with).
 

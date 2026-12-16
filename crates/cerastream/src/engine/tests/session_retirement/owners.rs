@@ -117,6 +117,59 @@ async fn field_destruction_must_finish_before_release_acknowledgement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_bypasses_exit_hooks_with_an_unreleased_transport() {
+    const CHILD: &str = "CERASTREAM_TEST_UNRELEASED_EXIT";
+    if std::env::var_os(CHILD).is_some() {
+        let held = Held::new(Hold::Send).await;
+        held.engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .egress
+            .ring
+            .push(&[0x47; 188], 0);
+        held.ready
+            .recv_timeout(Duration::from_secs(3))
+            .expect("send entered");
+        *held.engine.runner.seams.retirement_limit.lock() = Some(Duration::from_millis(300));
+        held.engine.shutdown().await;
+        assert!(held.socket_open());
+        assert!(held.engine.inner.lock().retiring.as_ref().unwrap().failed());
+        extern "C" fn cleanup() {
+            signal_hook::low_level::exit(42);
+        }
+        // SAFETY: child-only, static callback with no borrowed state.
+        assert_eq!(unsafe { libc::atexit(cleanup) }, 0);
+        let _ = crate::run::finish_shutdown(&held.engine, &crate::notify::SystemdNotifier);
+        return;
+    }
+    let status = std::process::Command::new("timeout")
+        .args(["--signal=KILL", "10s"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(
+                module_path!(),
+                "::shutdown_bypasses_exit_hooks_with_an_unreleased_transport"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+        ])
+        .env(CHILD, "1")
+        .env_remove("NOTIFY_SOCKET")
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "normal exit ran the cleanup hook: {status}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bounded_config_teardown_retains_stalled_egress_owner() {
     // Given an egress send holding a real socket beyond the ordinary join budget.
     let mut held = Held::new(Hold::Send).await;

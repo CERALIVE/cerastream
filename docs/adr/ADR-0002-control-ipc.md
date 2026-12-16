@@ -65,7 +65,7 @@ ids), never serde-shaped engine types.
 ## Decision
 
 **Use JSON-RPC 2.0, newline-delimited (NDJSON), over a Unix domain socket** for
-the control plane, with a **separate binary Unix socket** for preview frames.
+the control plane, with a **separate loopback WebSocket** for preview frames.
 
 A focused candidate review (recorded under *Alternatives Considered*) ranked
 four transports against the constraints above. JSON-RPC 2.0 / UDS was the only
@@ -119,14 +119,12 @@ client calls `subscribe-events`. Each event carries a per-type monotonic `seq`
 | Socket | Path | Purpose |
 |--------|------|---------|
 | control | `/run/cerastream/control.sock` | JSON-RPC 2.0 control plane |
-| preview | `/run/cerastream/preview.sock` | binary preview frames (part 5) |
+| preview | `127.0.0.1:9997` by default | preview WebSocket (part 5) |
 
 - `systemd` creates the directory via `RuntimeDirectory=cerastream` →
-  `/run/cerastream`, mode `0750`, owner `cerastream:cerastream`.
-- Both sockets are mode `0660`, owner `cerastream:cerastream`. The CeraUI backend
-  user is a member of the `cerastream` group; no socket is world-accessible and
-  none is exposed over TCP.
-- Override for tests/dev via `CERASTREAM_IPC_DIR` (defaults to `/run/cerastream`).
+  `/run/cerastream`, mode `0750`, owner `root:root` in the packaged unit.
+- `CERASTREAM_IPC_DIR` overrides the control socket directory for tests/dev.
+  Its permissions do not govern the loopback TCP listener.
 
 ### 4. Versioning rule
 
@@ -145,7 +143,14 @@ client calls `subscribe-events`. Each event carries a per-type monotonic `seq`
   surface is added additively (same discipline already applied to the srtla
   bindings telemetry module).
 
-### 5. Preview delivery — CeraUI bridges UDS → WebSocket
+### 5. Preview delivery through CeraUI
+
+CeraUI authenticates `/preview` and connects to the engine's loopback
+WebSocket for WebCodecs, MSE and WebRTC signaling. See [preview](../PREVIEW.md).
+The original design below was superseded. The engine never binds `preview.sock`.
+
+<details>
+<summary>Historical proposal, not implemented</summary>
 
 **Decision: cerastream does NOT serve a browser-facing socket. CeraUI bridges
 the preview UDS to the browser WebSocket.**
@@ -176,6 +181,8 @@ sessions) preserves the single-control-plane architecture and keeps the engine's
 public surface small. The cost — one relay hop through Bun — is negligible for a
 local preview and is the same process that already fans out every other device
 event.
+
+</details>
 
 ### 6. Reconnect semantics
 
@@ -309,12 +316,9 @@ by this ADR and remain the process-lifecycle signals.
 
 - The client must track pending requests by `id` and implement reconnect/backoff
   + re-subscribe (standard JSON-RPC client work; specified in part 6).
-- Two Unix sockets to provision, permission, and unit-wire (`RuntimeDirectory`,
-  group membership).
+- One control socket to provision and a separate loopback port for preview.
 - A transitional `SIGHUP` shim to carry and later remove (see disposition).
-- The binary preview record layout is defined here only at envelope level; the
-  exact codec record bytes are finalised in the bindings impl (Task 31) and
-  pinned in `schema.md`.
+- The legacy preview descriptor remains part of the v1 schema.
 
 ## Alternatives Considered
 
@@ -327,7 +331,7 @@ Zod-first schema; headless SBC).
 | **Plain NDJSON over UDS** (no JSON-RPC envelope) | Same Bun/Rust ergonomics, but it is a *format, not a protocol*: the app must reinvent request/response correlation, an error model, and the server-push vs response distinction. JSON-RPC 2.0 gives all three for free with a stable, decade-old spec. Net technical debt for no gain. |
 | **gRPC** (`@grpc/grpc-js` + `tonic`) | `grpc-js` is pure-JS, but Bun's HTTP/2 has known flow-control bugs (oven-sh/bun #30342, #26915) that hang on payloads >65 KiB — disqualifying for a binary preview stream — and Bun has had gRPC-server regressions. Worse, `.proto` + `protoc` codegen is a build-time native toolchain that **conflicts with the Zod-first pure-JS schema** (Decision 13). The Bun-consumption requirement is the explicit bar this fails. |
 | **D-Bus** (`zbus` + a pure-JS client) | Requires an external `dbus-daemon`; the headless device image has no desktop session bus and the system bus means root + policy files. It is system-integration IPC (systemd, NetworkManager), heavyweight and operationally wrong for a single private daemon's control plane. |
-| **JSON-RPC 2.0 / UDS (chosen)** | Bun connects to UDS natively (`Bun.connect({ unix })`); Rust serves it with `tokio::net::UnixListener` + `serde_json`. Carries request/response (`id`), server-push (notifications), and — via a sibling binary socket — preview frames. Schema is plain JSON → pure-JS + Zod npm package, no codegen, no daemon, no native addon. Only candidate that meets every constraint. |
+| **JSON-RPC 2.0 / UDS (chosen)** | Bun connects to UDS natively (`Bun.connect({ unix })`); Rust serves it with `tokio::net::UnixListener` + `serde_json`. Carries request/response (`id`) and server-push (notifications). Preview uses a separate WebSocket. Schema is plain JSON → pure-JS + Zod npm package, no codegen, no daemon, no native addon. Only candidate that meets every constraint. |
 
 ---
 

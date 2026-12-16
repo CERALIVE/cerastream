@@ -712,6 +712,7 @@ mod tests {
             Ok(PreviewSessionResult {
                 session_id: "sess-1".into(),
                 tier: PreviewTier::Webcodecs,
+                // Exercise the frozen v1 shape, not a live WebCodecs endpoint.
                 transport: PreviewTransport::UdsBinary {
                     socket: crate::constants::PREVIEW_SOCKET_PATH.into(),
                 },

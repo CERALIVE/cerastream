@@ -77,7 +77,7 @@ fn main() {
 
 /// Generate the librist FFI from the SYSTEM `librist/librist.h` — same hand-rolled
 /// `bindgen` + `pkg-config` discipline as libsrt, only under the opt-in `rist`
-/// feature (the device image builds with it; the default gate never links librist).
+/// feature (neither the default build nor the webrtc release enables it).
 fn generate_rist_bindings(out: &Path) {
     let lib = pkg_config::Config::new()
         .atleast_version("0.2.7")

@@ -35,10 +35,11 @@ incr_interval = 500      # ms
 decr_interval = 200      # ms
 
 [ipc]                    # ADR-0002 §3
-socket_dir = "/run/cerastream"   # control.sock / preview.sock live here
+socket_dir = "/run/cerastream"   # control.sock only
 
 [preview]                # ADR-0002 §5
 enabled = true
+port    = 9997           # loopback WebSocket
 tier    = "webcodecs"    # webcodecs | webrtc
 
 [switching]              # ARCHITECTURE §4

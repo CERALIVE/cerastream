@@ -29,7 +29,7 @@ incr_interval = 500       # ms
 decr_interval = 200       # ms
 
 [ipc]
-socket_dir = "/run/cerastream"   # control.sock / preview.sock live here
+socket_dir = "/run/cerastream"   # control.sock only
 
 [preview]
 enabled             = true

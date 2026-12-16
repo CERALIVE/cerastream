@@ -10,17 +10,15 @@
 //! `send`/`stats` take the read guard only long enough to clone the owning `Arc`
 //! (then release it before any FFI), while `start`/`stop` take the write guard only
 //! to swap the slot — `srt_connect` (which blocks for hundreds of ms) runs OUTSIDE
-//! the lock, so it never stalls the 20 ms stats loop. A retired socket is closed by
-//! a dedicated reaper thread once its last in-flight send/stats clone has dropped,
-//! so `srt_close` never runs on the streaming/send thread and never races a live
-//! `srt_send`/`srt_bstats` — closing the send-vs-close use-after-free the previous
-//! lock-free `AtomicI32` sharing left open.
+//! the lock, so it never stalls the 20 ms stats loop. Normally the reaper closes
+//! retired sockets after the last send/stats clone drops. If its channel is gone,
+//! the last owner closes instead. Unpublished candidates close inline on failure.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{JoinHandle, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -113,6 +111,12 @@ impl SrtRole {
     }
 }
 
+#[derive(Default)]
+struct PacingFloor {
+    applied: AtomicU32,
+    refused: Mutex<Option<(u32, Instant)>>,
+}
+
 /// One owned SRT socket lifecycle: the live `SRTSOCKET` and the chunk size it was
 /// connected with, closed exactly once on `Drop`. The sender holds it as an
 /// `Arc<SrtHandle>`, so the send/stats threads clone an OWNING reference for the
@@ -124,9 +128,7 @@ enum SrtHandle {
         socket: ffi::SRTSOCKET,
         /// Chunk size for `srt_send` framing (1316 full / 1128 reduced).
         payload_size: usize,
-        /// The pacing floor (kbps) this socket was last given; `0` is libsrt's own
-        /// default, no floor.
-        floor_kbps: AtomicU32,
+        floor: PacingFloor,
     },
     #[cfg(test)]
     Test(Arc<TestSock>),
@@ -204,15 +206,22 @@ impl SrtHandle {
     /// never costs the stream: the socket keeps its previous pacing, and one that
     /// is really broken fails the next send.
     fn apply_input_rate_floor(&self, kbps: u32) {
-        let applied = match self {
-            Self::Live { floor_kbps, .. } => floor_kbps,
+        let floor = match self {
+            Self::Live { floor, .. } => floor,
             #[cfg(test)]
-            Self::Test(ctx) => &ctx.floor_kbps,
+            Self::Test(ctx) => &ctx.floor,
         };
-        if applied.load(Ordering::Relaxed) == kbps {
+        if floor.applied.load(Ordering::Relaxed) == kbps {
             return;
         }
-        applied.store(kbps, Ordering::Relaxed);
+        // Keep steady-state sends lock-free here. A persistent refusal should
+        // not turn every packet into a socket option call and a journal write.
+        let mut refused = floor.refused.lock();
+        if refused
+            .is_some_and(|(target, at)| target == kbps && at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
         let result = match self {
             // SAFETY: as for `send`, the caller's owning reference keeps the
             // socket open, and no other thread can be sending on it.
@@ -221,10 +230,14 @@ impl SrtHandle {
             Self::Test(ctx) => ctx.record_floor(kbps),
         };
         if let Err(code) = result {
+            *refused = Some((kbps, Instant::now()));
             cerastream_core::jlog!(
                 Warning,
                 "SRT pacing floor of {kbps} kbps not applied (libsrt {code})"
             );
+        } else {
+            floor.applied.store(kbps, Ordering::Relaxed);
+            *refused = None;
         }
     }
 }
@@ -234,7 +247,7 @@ impl Drop for SrtHandle {
         match self {
             // SAFETY: `socket` was produced by `srt::connect` and is owned solely by
             // this handle (dropped exactly once). `srt::close` tolerates an invalid
-            // handle and is reached only on the reaper thread.
+            // handle and runs when the last owner drops.
             Self::Live { socket, .. } => {
                 let _ = unsafe { srt::close(*socket) };
             }
@@ -247,7 +260,7 @@ impl Drop for SrtHandle {
 /// Closes retired [`SrtHandle`]s off the hot path. `start`/`stop` hand the previous
 /// handle here; the reaper waits until it holds the SOLE reference (no send/stats
 /// clone is mid-FFI) and only then drops it — so `srt_close` runs on the reaper
-/// thread, NEVER the streaming/send thread, and never races a `srt_send`.
+/// thread for handles successfully handed to it and never races a `srt_send`.
 struct Reaper {
     tx: Mutex<Option<mpsc::Sender<Arc<SrtHandle>>>>,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -309,8 +322,8 @@ pub struct SrtTransport {
     role: SrtRole,
     state: RwLock<Option<Arc<SrtHandle>>>,
     /// The latest pacing floor (kbps) the engine asked for. `send` brings the live
-    /// socket to it, and every new socket gets it before it is published, so a
-    /// reconnect paces at the latest target, not the Start's. `0` leaves libsrt's
+    /// socket toward it, and each new socket attempts it before publication.
+    /// A reconnect uses the latest target, not the Start's. `0` leaves libsrt's
     /// default untouched, as ceracoder did.
     input_floor_kbps: AtomicU32,
     reaper: Reaper,
@@ -378,7 +391,7 @@ impl SrtTransport {
         cancel: Option<&ReconnectCancel>,
     ) -> Result<(), TransportError> {
         let handle = Arc::new(build()?);
-        // Before the swap, so no packet leaves unfloored.
+        // Best effort before publication. Sends retry a refused target.
         handle.apply_input_rate_floor(self.input_floor_kbps.load(Ordering::Relaxed));
         let old = match cancel {
             Some(cancel) => {
@@ -420,7 +433,7 @@ impl Transport for SrtTransport {
                 Ok(SrtHandle::Live {
                     socket,
                     payload_size,
-                    floor_kbps: AtomicU32::new(0),
+                    floor: PacingFloor::default(),
                 })
             },
             None,
@@ -443,7 +456,7 @@ impl Transport for SrtTransport {
                 Ok(SrtHandle::Live {
                     socket,
                     payload_size: cfg.effective_payload_size(),
-                    floor_kbps: AtomicU32::new(0),
+                    floor: PacingFloor::default(),
                 })
             },
             Some(cancel),
@@ -519,7 +532,7 @@ pub(crate) struct TestSock {
     sends_after_destroy: std::sync::atomic::AtomicUsize,
     destroy_thread: Mutex<Option<ThreadId>>,
     on_first_send: Mutex<Option<SendGate>>,
-    floor_kbps: AtomicU32,
+    floor: PacingFloor,
     floors: Mutex<Vec<u32>>,
     refuses_floors: std::sync::atomic::AtomicBool,
 }
@@ -532,7 +545,7 @@ impl TestSock {
             sends_after_destroy: std::sync::atomic::AtomicUsize::new(0),
             destroy_thread: Mutex::new(None),
             on_first_send: Mutex::new(None),
-            floor_kbps: AtomicU32::new(0),
+            floor: PacingFloor::default(),
             floors: Mutex::default(),
             refuses_floors: std::sync::atomic::AtomicBool::new(false),
         })
@@ -751,7 +764,7 @@ mod lifecycle_tests {
     }
 
     /// Deterministic proof that `start`'s `srt_connect` runs OUTSIDE the write
-    /// guard: with a live handle already installed, a reconnect whose connect blocks
+    /// guard: with a live handle already installed, a plain start whose connect blocks
     /// must NOT stall `stats()`/`send()` on the existing socket. A pre-fix design
     /// that held the write guard across `srt_connect` would block every reader here,
     /// so the watchdog below times out (RED). The fix builds the new socket before
@@ -773,7 +786,7 @@ mod lifecycle_tests {
                     entered.wait();
                     release.wait();
                 })
-                .expect("reconnect start succeeds once unblocked");
+                .expect("plain start succeeds once unblocked");
             })
         };
 
@@ -794,11 +807,11 @@ mod lifecycle_tests {
         );
         assert!(
             stats_ok,
-            "stats() must succeed on the live handle while a reconnect is connecting"
+            "stats() must succeed on the live handle while a plain start is connecting"
         );
         assert!(
             send_ok,
-            "send() must succeed on the live handle while a reconnect is connecting"
+            "send() must succeed on the live handle while a plain start is connecting"
         );
 
         release.wait();
