@@ -11,13 +11,16 @@ pub enum AlsaDevice<'a> {
 /// Write the exact string checked here, without GStreamer text deserialization.
 ///
 /// # Errors
-/// Returns a device property rejection before any write for a non-capture PCM.
+/// Rejects writer references and unsupported syntax before changing the device.
 pub fn set_alsa_device(source: &gst::Element, device: AlsaDevice<'_>) -> Result<(), GraphError> {
     let (name, valid) = match device {
         AlsaDevice::Selection(name) => (name, capture_name(name)),
-        AlsaDevice::PrivateUcm(name) => (name, private_name(name)),
+        AlsaDevice::PrivateUcm(name) => (
+            name,
+            private_name(name) && !name.contains(['\'', '"', '`', '|']),
+        ),
     };
-    if !valid || name.contains(['\0', '\'', '"', '`', '{', '}', '|']) {
+    if !valid || name.contains(['\0', '\\', '{', '}']) {
         return Err(GraphError::Property {
             factory: "alsasrc".into(),
             property: "device".into(),
@@ -28,17 +31,20 @@ pub fn set_alsa_device(source: &gst::Element, device: AlsaDevice<'_>) -> Result<
 }
 
 fn capture_name(name: &str) -> bool {
-    match name.split_once(':') {
-        None => !matches!(name.trim(), "" | "file" | "tee"),
-        Some(("hw" | "plughw" | "sysdefault" | "default" | "dsnoop" | "front", args)) => {
-            !args.contains(':')
-        }
-        Some(("bluealsa", args)) => args.split(',').all(|arg| {
-            let arg = arg.trim();
-            !arg.contains(':') || address(arg.strip_prefix("DEV=").unwrap_or(arg))
-        }),
-        Some(_) => false,
-    }
+    // A slave can itself be a PCM, positional or named, at any depth.
+    // Match whole names, not substrings of card IDs such as "Profile".
+    !name.trim().is_empty()
+        && !private_name(name)
+        && !name.split([':', ',', '=']).any(writer_reference)
+}
+
+fn writer_reference(part: &str) -> bool {
+    let padding = |c: char| c.is_whitespace() || matches!(c, '\'' | '"');
+    let token = part.trim_matches(padding);
+    matches!(
+        token.trim_start_matches("pcm.").trim_matches(padding),
+        "file" | "tee"
+    )
 }
 
 fn private_name(name: &str) -> bool {
@@ -51,13 +57,6 @@ fn private_name(name: &str) -> bool {
     hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && !args.contains(':')
 }
 
-fn address(id: &str) -> bool {
-    id.len() == 17
-        && id
-            .split(':')
-            .all(|pair| pair.len() == 2 && pair.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +64,73 @@ mod tests {
     fn source() -> gst::Element {
         gst::init().unwrap();
         gst::ElementFactory::make("alsasrc").build().unwrap()
+    }
+
+    #[test]
+    fn private_manager_names_remain_separate_from_public_selections() {
+        let source = source();
+        let private = "_ucm0001.cerastream_verified:CARD=0,DEV=0,SUBDEV=0";
+        set_alsa_device(&source, AlsaDevice::PrivateUcm(private)).unwrap();
+        assert!(set_alsa_device(&source, AlsaDevice::Selection(private)).is_err());
+        for extra in ['\'', '"', '`', '|'] {
+            let malformed = format!("{private}{extra}");
+            assert!(set_alsa_device(&source, AlsaDevice::PrivateUcm(&malformed)).is_err());
+        }
+    }
+
+    #[test]
+    fn pcm_lookup_never_admits_a_resolved_writer() {
+        let lookup = std::process::Command::new("python3")
+            .args(["-I", "-B", "-c", include_str!("pcm_lookup.py")])
+            .output()
+            .unwrap();
+        assert!(
+            lookup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lookup.stderr)
+        );
+        let cases: std::collections::BTreeMap<String, bool> =
+            serde_json::from_slice(&lookup.stdout).unwrap();
+        for witness in [
+            "file:sample",
+            "pcm.tee:null,sample",
+            "plug:'file:sample'",
+            "plug:plug:file:sample",
+        ] {
+            assert!(cases[witness], "{witness}");
+        }
+        let source = source();
+        let mut writers = 0;
+        for (name, writer) in &cases {
+            let result = set_alsa_device(&source, AlsaDevice::Selection(name));
+            if *writer {
+                writers += 1;
+                assert!(result.is_err(), "{name}");
+            }
+            // Even malformed variants must not pass a literal writer reference.
+            assert_eq!(result.is_ok(), name.contains("hw:0"), "{name}");
+        }
+        eprintln!(
+            "{} generated PCM names, {writers} resolved writers",
+            cases.len()
+        );
+    }
+
+    #[test]
+    fn pcm_lookup_preserves_installed_and_discovered_names() {
+        use gst::prelude::*;
+        let source = source();
+        let check = |name: &str| {
+            set_alsa_device(&source, AlsaDevice::Selection(name))
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(source.property::<String>("device"), name);
+        };
+        for name in include_str!("capture_names.txt").lines() {
+            check(name);
+            if let Some(card) = name.strip_prefix("hw:CARD=") {
+                check(card.split(',').next().unwrap());
+            }
+        }
     }
 
     #[test]
@@ -101,12 +167,15 @@ mod tests {
             "file",
             "tee",
             "file:example",
-            "other:device",
-            "hw:CARD=\"USB\"",
+            "plug:SLAVE=\"pcm.file:sample\"",
+            "pcm.plug:SLAVE=pcm.'file':sample",
+            "upmix:SLAVE='plug:tee:null,sample'",
+            "a52:0, 'pcm.tee:null,sample'",
+            "plug:hw\\:0",
             "plughw:{bad}",
+            "hw:0}",
             "node\0name",
             "file ",
-            "foo|bar",
             "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=sco,OTHER=file:x",
         ] {
             assert!(
@@ -121,6 +190,9 @@ mod tests {
         use gst::prelude::*;
         let source = source();
         for id in [
+            "other:device",
+            "hw:CARD=\"USB\"",
+            "foo|bar",
             "hw:",
             "hw:0,1,2,3",
             "hw:CARD=bad/path",

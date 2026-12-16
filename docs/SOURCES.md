@@ -49,6 +49,18 @@ hotplug reconciliation. Opaque addresses such as
 program-audio failover/recovery. Engines advertise this support with the
 `audio-pcm-spec` feature token.
 
+At the `alsasrc` device write, ordinary ALSA selections retain their exact
+spelling, including quoted card labels and wrappers such as `plug:hw:0`.
+The engine refuses references to the `file` and `tee` PCMs, including
+references in arguments, and rejects backslashes, braces and NUL. Blank
+names and the verified microphone manager's private address are not public
+selections. Local ALSA configuration is trusted. An accepted name still
+needs an installed plugin and a device that supports capture.
+
+The `pcm_lookup` tests use Python 3 and the system ALSA library to expand
+stock PCM definitions without opening devices. The compatibility inventory
+is `crates/cerastream-core/src/graph/properties/capture_names.txt`.
+
 Audio capture has an explicit backend seam, configured in `/etc/cerastream.toml`
 (commented reference: [`packaging/cerastream.toml.example`](../packaging/cerastream.toml.example)):
 

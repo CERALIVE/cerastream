@@ -270,15 +270,11 @@ mod tests {
             "file:example",
             "tee:example",
             "plug:{invalid}",
-            "hw:'bad'",
             "hw:1,DEV={bad}",
             "tee",
             "plug:file:/path",
-            "hw:CARD=plug:other",
             "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=tee:example",
             "bluealsa:DEV=plug:file:example",
-            "default:bad|arg",
-            "hw:`bad`",
             "_ucm0001.cerastream_verified:CARD=0,DEV=0,SUBDEV=0",
         ] {
             let spec = ElementSpec::new("alsasrc").prop("device", device);
@@ -299,6 +295,10 @@ mod tests {
         init();
         let source = gst::ElementFactory::make("alsasrc").build().unwrap();
         for device in [
+            "hw:'bad'",
+            "hw:CARD=plug:other",
+            "default:bad|arg",
+            "hw:`bad`",
             "hw:0,0,-1",
             "hw:CARD=Audio,DEV=0,SUBDEV=-1",
             "plughw:CARD=Audio,DEV=0,SUBDEV=-1",

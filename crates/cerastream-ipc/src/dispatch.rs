@@ -1175,8 +1175,8 @@ mod tests {
             ),
         ] {
             let reply = handle_method(&eng, &cfg(), true, method, Some(params.clone())).await;
-            // The mock never opens a device. Real ALSA refusal for these same
-            // selections is covered at the graph property write.
+            // The mock never opens a device. The graph property tests check
+            // which of these spellings ALSA may receive.
             match method {
                 "start" => {
                     assert!(matches!(reply, Ok(Dispatch::Reply(v)) if v["state"] == "starting"))
