@@ -27,6 +27,123 @@ fn replay_chunk(seed: u8) -> Vec<u8> {
 }
 
 #[test]
+fn replacement_rewind_keeps_earlier_records_and_only_the_split_suffix() {
+    gst::init().unwrap();
+    let h = Harness::new(true, None, None);
+    let worker = EgressWorker {
+        payload_size: cerastream_transport::PAYLOAD_REDUCED,
+        ..h.worker()
+    };
+    let mut buf = Vec::new();
+    h.ring.push(&ts_chunk(0), 0);
+    h.ring.commit_absorbed(0);
+    let earlier = [ts_chunk(7), ts_chunk(14), ts_chunk(21)];
+    for chunk in &earlier {
+        h.ring.push(chunk, 0);
+        let pending = h.ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
+        assert_eq!(worker.send_ring_chunk(&buf), EgressOutcome::Sent);
+        h.ring.commit_sent(pending.seq);
+    }
+    let split = ts_chunk(28);
+    h.ring.push(&split, 0);
+    let pending = h.ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
+    let mut accept = true;
+    *h.link.on_send.lock() = Some(Box::new(move || std::mem::take(&mut accept)));
+    let EgressOutcome::Partial(sent) = worker.send_ring_chunk(&buf) else {
+        panic!("the final TS packet must fail");
+    };
+    assert_eq!(sent, 1128);
+    h.ring.commit_prefix(pending.seq, sent);
+    *h.link.on_send.lock() = None;
+    reconnect(&h, 0);
+    h.ring.rewind(resume_rewind_chunks(
+        3,
+        worker.latency_ms,
+        worker.max_bitrate_bps,
+        worker.payload_size,
+    ));
+    assert_eq!(h.ring.stats().backlog_chunks, 4);
+    for (i, chunk) in earlier.iter().enumerate() {
+        let pending = h.ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
+        assert_eq!(buf, *chunk);
+        assert_eq!(pending.discontinuous, i == 0);
+        h.ring.commit_sent(pending.seq);
+    }
+    let tail = h.ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
+    assert_eq!(buf, split[1128..]);
+    assert!(tail.discontinuous, "the skipped prefix is a separate gap");
+    h.ring.commit_sent(tail.seq);
+    assert_eq!(h.ring.stats().backlog_chunks, 0);
+}
+
+fn replay_after_eviction(unread: bool) -> Vec<Vec<u8>> {
+    gst::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let budget = if unread { 2640 } else { 1320 };
+    let spool = Arc::new(open_spool(dir.path().to_path_buf(), budget));
+    let h = Harness::new(true, Some(spool.clone()), None);
+    {
+        let mut inner = h.engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.transport_cfg = TransportConfig::default().reduced_packet_size();
+    }
+    spool.set_engaged(true);
+    spool.write_chunk(&ts_chunk(0)).unwrap();
+    if unread {
+        spool.write_chunk(&ts_chunk(7)).unwrap();
+    }
+    h.reconnect_request.store(true, Ordering::Release);
+    reconnect(&h, 0);
+    let mut writes = 0;
+    *h.link.on_send.lock() = Some(Box::new(move || {
+        writes += 1;
+        writes <= 2
+    }));
+    h.engine.drain_tick();
+    assert_eq!(spool.spooled_bytes(), budget);
+    assert!(spool.is_engaged());
+    let survivor = ts_chunk(if unread { 14 } else { 7 });
+    spool.write_chunk(&survivor).unwrap();
+    assert_eq!(spool.spooled_bytes(), 1320);
+    *h.link.on_send.lock() = None;
+    reconnect(&h, 2_000);
+    h.engine.drain_tick();
+    assert!(!spool.is_engaged());
+    let sent = h.link.sent();
+    assert_eq!(&sent[2][..6], &[0x47, 0, 0x21, 0x25, 183, 0x80]);
+    assert_eq!(sent[3], ts_chunk(0)[1128..]);
+    assert_eq!(sent[sent.len() - 2..].concat(), survivor);
+    sent
+}
+
+#[test]
+fn disk_retry_absent_keeps_eviction_at_the_normal_drain_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = open_spool(dir.path().to_path_buf(), 1320);
+    spool.set_engaged(true);
+    spool.write_chunk(&ts_chunk(0)).unwrap();
+    spool.write_chunk(&ts_chunk(7)).unwrap();
+    assert_eq!(
+        spool.drain_next().unwrap(),
+        crate::spool::DrainStep::Chunk(ts_chunk(7), false)
+    );
+}
+
+#[test]
+fn disk_retry_marks_the_survivor_after_unread_eviction() {
+    let sent = replay_after_eviction(true);
+    assert_eq!(sent.len(), 7);
+    assert_eq!(&sent[4][..6], &[0x47, 0, 0x21, 0x2d, 183, 0x80]);
+}
+
+#[test]
+fn disk_retry_does_not_mark_the_survivor_after_consumed_eviction() {
+    let sent = replay_after_eviction(false);
+    assert_eq!(sent.len(), 6);
+    assert_eq!(sent[4], ts_chunk(7)[..1128]);
+}
+
+#[test]
 fn disk_replay_marker_for_a_ram_gap_keeps_the_exact_disk_budget() {
     gst::init().unwrap();
     let dir = tempfile::tempdir().unwrap();

@@ -24,6 +24,10 @@ leaves the unaccepted suffix in RAM or starts the configured disk queue
 with that suffix. Overflow evicts the oldest segment. At zero budget the
 spool drops incoming chunks but can still drain.
 
+Trimming an accepted prefix does not move the RAM rewind floor. A replacement
+connection can still replay earlier retained records, then the marked suffix.
+Records already handed to disk stay outside the RAM replay window.
+
 **Early detection.** An `SRTO_SNDDATA` depth of at least 200 packets and ten
 unchanged RTT samples can pause sends before one fails. Falling depth or
 increasing peer feedback resets the stale run. If the worker reports the link
@@ -37,6 +41,9 @@ between records, not during a blocking send. There is no chunk quota.
 On a failed or short write, the worker retains one unsent record suffix in
 memory and retries it before reading the next record. A disk read error
 instead discards the entire queue before live output resumes.
+If eviction drops unread records behind the retry, the first surviving disk
+record gets its own discontinuity marker. Retiring a fully consumed segment
+does not introduce a gap.
 
 **Lossless discontinuity marking.** At a RAM rewind, gap or disk replay head,
 the worker sets bit 7 of an existing adaptation flags byte. If the first

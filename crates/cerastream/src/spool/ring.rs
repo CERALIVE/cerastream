@@ -36,6 +36,8 @@ pub(super) struct Ring {
     writer: Option<File>,
     read_offset: u64,
     reader: Option<(u64, File)>,
+    /// Follows the pending retry, so only a disk record can consume it.
+    gap_after_retry: bool,
     /// The exclusive worker can have at most one partially sent record.
     /// Keep it independent of segment eviction while the link is down.
     pub(super) retry: Option<Vec<u8>>,
@@ -62,6 +64,7 @@ impl Ring {
             writer: None,
             read_offset: 0,
             reader: None,
+            gap_after_retry: false,
             retry: None,
         })
     }
@@ -150,12 +153,14 @@ impl Ring {
             if gap {
                 gaps.pop_front();
             }
-            return Ok(Some((chunk, gap)));
+            let after_eviction = std::mem::take(&mut self.gap_after_retry);
+            return Ok(Some((chunk, gap || after_eviction)));
         }
     }
 
     pub(super) fn discard(&mut self) {
         self.retry = None;
+        self.gap_after_retry = false;
         self.writer = None;
         self.reader = None;
         while !self.segments.is_empty() {
@@ -185,9 +190,11 @@ impl Ring {
     /// when the ring is already empty. Discards any undrained records in that
     /// segment — the oldest video is what a bounded ring sheds under pressure.
     pub(super) fn evict_oldest(&mut self) -> io::Result<bool> {
-        if self.segments.is_empty() {
+        let Some(front) = self.segments.front() else {
             return Ok(false);
-        }
+        };
+        // Without a retry, the first disk record is already the replay head.
+        self.gap_after_retry |= self.retry.is_some() && self.read_offset < front.bytes;
         if self.segments.len() == 1 && self.writer.is_some() {
             self.writer = None;
         }

@@ -67,6 +67,8 @@ struct Retained {
     seq: u64,
     produced_ms: u64,
     bytes: Vec<u8>,
+    /// A rewind may cross the missing prefix even after the first retry.
+    prefix_removed: bool,
 }
 
 /// What the egress worker was handed by [`CatchUpRing::next_unsent`].
@@ -263,6 +265,7 @@ impl CatchUpRing {
             seq,
             produced_ms: now_ms,
             bytes: buf,
+            prefix_removed: false,
         });
         drop(inner);
         self.ready.notify_one();
@@ -284,7 +287,7 @@ impl CatchUpRing {
                 out.extend_from_slice(&chunk.bytes);
                 return Some(Pending {
                     seq: chunk.seq,
-                    discontinuous: inner.discontinuity_pending,
+                    discontinuous: inner.discontinuity_pending || chunk.prefix_removed,
                 });
             }
             if self.ready.wait_for(&mut inner, timeout).timed_out() {
@@ -303,16 +306,15 @@ impl CatchUpRing {
         }
     }
 
-    /// Keep the failed suffix at the cursor. Do not trim a replacement
-    /// record if a producer overflow overtook this send.
+    /// Trim only this record, not the rewind window. Earlier records may
+    /// still be queued on the socket that is about to be replaced.
     pub(crate) fn commit_prefix(&self, seq: u64, accepted: usize) {
         let mut inner = self.inner.lock();
         if inner.sent_seq == seq {
             let index = (seq - inner.head_seq) as usize;
             inner.chunks[index].bytes.drain(..accepted);
+            inner.chunks[index].prefix_removed = true;
             inner.bytes -= accepted as u64;
-            inner.discontinuity_pending = true;
-            inner.resume_floor_seq = seq;
         }
     }
 
