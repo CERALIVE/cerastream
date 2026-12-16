@@ -231,3 +231,20 @@ or model. This includes `rockchip,rk3588s` (Orange Pi 5) and `rockchip,rk3588`
 also works without compatible. The vendor name `rockchip` alone is insufficient:
 RK3576 (ROCK 4D) and RK3568 resolve to `Generic`. These identity matches do not
 qualify a board or add a board layer.
+
+## Summary from the former README
+
+HAL profiles and decoder selection now delegate to the
+[static layer chain](adding-a-platform.md#staged-layer-model), preserving
+their existing results. The engine's board-aware platform plan also supplies
+audit gating, allocation/HDMI-RX quirks, synthetic/network normalization, network
+decode and compositor availability; the remaining provider migration is incomplete.
+Graph assembly, decoder caps and engine codec reports share the elementary-stream
+table in `crates/cerastream-core/src/graph/codec.rs`. Forced x264 keeps its H.264
+stream identity and its distinct encoder-probe request token.
+On RK3588, live preview uses `rgaconvert` and `mpph264enc` even with a saved
+Software preference. If the hardware encoder fails preflight, the engine leaves
+out the optional preview branch and warns without blocking the program stream.
+Encoder selection on other profiles is unchanged. See the
+[preview encoder contract](notes/hardware-preview-encode.md#1-the-knob) and
+[WebRTC failure handling](notes/webrtc-remote-preview.md#a-preview-source-failure-ends-webrtc-media).

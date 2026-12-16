@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Adaptive balancer: a bit-for-bit port of ceracoder `bitrate_control.c` +
 //! `balancer_adaptive.c`. Every arithmetic step mirrors the C, including the
 //! `int`/`double` truncation points, so output matches the original controller.

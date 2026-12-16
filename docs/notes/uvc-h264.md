@@ -36,3 +36,11 @@ new-name package is published and served. See [packaging](../../packaging/README
 Aliases preserve existing golden fixtures. Changing the preferred engine factory
 requires separately updating and testing admission; registration alone does not
 add a name to the RK3588 silicon allowlist. No discovery behavior is changed here.
+
+## UVC capture dependency
+
+Portable H.264/H.265 capture uses `gstlibuvcsrc`, packaged as
+`gstreamer1.0-libuvcsrc`. `libuvcsrc` is the canonical element; the engine's
+`libuvch264src` factory remains an alias of that same implementation. See
+[the integration contract](uvc-h264.md). No discovery or source-ID
+change accompanies this package rename.

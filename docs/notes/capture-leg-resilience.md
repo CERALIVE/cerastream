@@ -1139,3 +1139,39 @@ pair has no ranked backup pool.
   with `retimed: true` and an increasing `retime.duplicate` while the receiver
   still sees 59.94, and whether `adapt` then rebuilds within its bound and
   restores after the dwell, are todo 17's R-D/R-E rows, OWED.
+
+## Summary from the former README
+
+The two session modes that have no built-in fallback get one of their own. A
+picture-in-picture composition that loses its main HDMI source freezes its
+output for up to two seconds (the compositor genuinely has no primary frame
+during that window), then streams the second camera full-frame. The main
+source reclaims PiP after it is back and stable. A same-codec
+passthrough session that loses its camera switches to a black transcode session
+and returns to passthrough once the same camera has been stable for three
+seconds. Both are bounded (three attempts, then the fallback stays with a single
+notice), both leave your saved configuration untouched, and neither is reported
+as a config change. A backup camera that cannot match the session's resolution
+or frame rate now opens at the best mode it really has and is retimed into the
+stream, and status tells you so (`active_source`, `retime`). If you would rather
+the stream follow the backup's real mode, set `failover_rate_policy: "adapt"`;
+the engine will rebuild at that mode after five seconds on the backup and
+restore your configured mode when your camera returns. Reloading with `"retime"`
+(keep output) cancels a queued quality adaptation, including one still waiting
+for teardown admission. Once teardown is admitted, Keep Output no longer cancels
+that rebuild. If it succeeds, the lower mode can still take effect. An already
+queued backup recovery after a failed restore is not canceled by Keep Output.
+Before a queued restore retires the live graph, the engine drops the request
+if rejoin state or committed discovery already shows that the queued camera
+ID is absent, or if you selected another input. Discovery is checked only when
+it can be read without waiting. With Adapt enabled, a later stable rejoin can
+queue a fresh restore. A different camera at the same node ID is not detected.
+A failure after teardown admission can still leave the stream on black standby.
+Manual switches never trigger adaptation. Capture recovery is host-tested
+against a 29-scenario failure matrix, not on boards. An earlier design kept the
+composition picture black-with-overlay (instead of frozen) during that two-second window through an
+in-graph floor; its board-verification row came back OWED (no board access at
+all) and was reverted per the project's own floor decision rule — see
+[capture-leg resilience §11](capture-leg-resilience.md#11-internal-transitions-and-suspensions).
+See
+[capture-leg resilience §9 to §12](capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).

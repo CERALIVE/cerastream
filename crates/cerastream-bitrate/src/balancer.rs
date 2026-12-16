@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Algorithm interface ported from ceracoder `balancer.h`.
 //!
 //! [`BalancerInput`] and [`BalancerOutput`] are field-for-field equivalents of the C

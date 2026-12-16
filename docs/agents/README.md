@@ -56,3 +56,10 @@ Original text is preserved; dated qualification limits remain in force.
 | THE SPOOL ENGAGES WHEN THE RING AGES OUT, NOT ONLY ON A SEND FAILURE (2026-09-20) [EXISTS — board-reproduced on an Orange Pi 5+, fix is host-verified] | [the-spool-engages-when-the-ring-ages-out-not-only-on-a-send.md](the-spool-engages-when-the-ring-ages-out-not-only-on-a-send.md) | Subsystem contract described in this section |
 | EGRESS SPOOL RING (Tasks 29–32) [EXISTS] | [egress-spool-ring-tasks-2932.md](egress-spool-ring-tasks-2932.md) | `/data/ceralive/spool`, `@ceralive/cerastream`, `config/ini.rs`, `crates/cerastream-core/src/config/mod.rs`, `crates/cerastream/src/engine/pipeline.rs`, `crates/cerastream/src/spool/`, `image-building-pipeline/docs/partition-contract.md` |
 | DOCS DISCIPLINE (Rule A) | [docs-discipline-rule-a.md](docs-discipline-rule-a.md) | ` supplies portable H.264/H.265 capture through canonical `, `docs/ARCHITECTURE.md`, `docs/notes/keyframe-routing.md`, `docs/notes/uvc-h264.md` |
+
+## Summary from the former README
+
+Contributor contracts: [lean agent rules](../../AGENTS.md),
+[engine subsystem index](README.md), and
+[TypeScript binding contracts](../../bindings/typescript/docs/agents/README.md).
+The indexes preserve the detailed engineering obligations and qualification limits.

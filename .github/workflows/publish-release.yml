@@ -96,6 +96,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.release-source.outputs.source_sha }}
 
       - name: Assert the gst-plugins-rs pin matches the suite
@@ -133,6 +134,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.release-source.outputs.source_sha }}
           fetch-depth: 0
 
@@ -185,6 +187,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.release-source.outputs.source_sha }}
 
       - name: Inventory and evict least-recently-used caches
@@ -207,6 +210,7 @@ jobs:
     env:
       DEBIAN_FRONTEND: noninteractive
       CERASTREAM_RELEASE_SHA: ${{ needs.release-source.outputs.source_sha }}
+      MULTIARCH_TRIPLE: ${{ matrix.triple }}
     strategy:
       matrix:
         include:
@@ -230,6 +234,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ needs.release-source.outputs.source_sha }}
           fetch-depth: 0 # build.rs stamps the short git SHA into --version
 
@@ -267,7 +272,9 @@ jobs:
             libclang-dev
 
       - name: Install pinned CeraLive SRT build/runtime contract
-        run: ci/cross/install-ceralive-srt.sh "${{ matrix.arch }}"
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ci/cross/install-ceralive-srt.sh "${ARCH}"
 
       # The slim image ships no rustup (ubuntu-latest did, which is why this step
       # used to be two bare `rustup` calls). $HOME is the container's /github/home,
@@ -324,12 +331,12 @@ jobs:
           ( cd "${GPRS_DIR}" && \
             cargo cbuild   --release -p gst-plugin-fallbackswitch && \
             cargo cinstall --release -p gst-plugin-fallbackswitch \
-              --libdir "/usr/lib/${{ matrix.triple }}" \
+              --libdir "/usr/lib/${MULTIARCH_TRIPLE}" \
               --destdir "$PWD/stage" )
-          PLUGIN_DIR="build-output/usr/lib/${{ matrix.triple }}/gstreamer-1.0"
+          PLUGIN_DIR="build-output/usr/lib/${MULTIARCH_TRIPLE}/gstreamer-1.0"
           mkdir -p "${PLUGIN_DIR}"
           install -Dm644 \
-            "${GPRS_DIR}/stage/usr/lib/${{ matrix.triple }}/gstreamer-1.0/libgstfallbackswitch.so" \
+            "${GPRS_DIR}/stage/usr/lib/${MULTIARCH_TRIPLE}/gstreamer-1.0/libgstfallbackswitch.so" \
             "${PLUGIN_DIR}/libgstfallbackswitch.so"
 
       # Both shipped ELFs, not just the engine: the bundled plugin is dlopen'd by the
@@ -341,7 +348,7 @@ jobs:
         run: |
           ci/check-glibc-floor.sh \
             build-output/usr/bin/cerastream \
-            "build-output/usr/lib/${{ matrix.triple }}/gstreamer-1.0/libgstfallbackswitch.so"
+            "build-output/usr/lib/${MULTIARCH_TRIPLE}/gstreamer-1.0/libgstfallbackswitch.so"
 
       - name: Install FPM
         run: |
@@ -354,8 +361,12 @@ jobs:
           VERSION: ${{ needs.calculate-version.outputs.version }}
           ARCH: ${{ matrix.arch }}
           GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
+          GST_PLUGINS_RS_REV: ${{ needs.resolve-suite.outputs.gst_plugins_rs_rev }}
+          GST_PLUGINS_RS_COMMIT: ${{ needs.resolve-suite.outputs.gst_plugins_rs_commit }}
         run: |
           mkdir -p dist
+          sed -i -e "s/@GST_PLUGINS_RS_REV@/${GST_PLUGINS_RS_REV:?}/" \
+            -e "s/@GST_PLUGINS_RS_COMMIT@/${GST_PLUGINS_RS_COMMIT:?}/" packaging/copyright
 
           # Protocol-major virtual package: the .deb Provides cerastream-ipc-<major>
           # so CeraUI's .deb can Depends on it and apt refuses a cross-major skew
@@ -402,7 +413,7 @@ jobs:
             --description "Rust SRT video encoder with dynamic bitrate control (CeraLive)" \
             --maintainer "CERALIVE <contact@ceralive.com>" \
             --url "https://github.com/CERALIVE/cerastream" \
-            --license "LicenseRef-Proprietary" \
+            --license "GPL-3.0-or-later" \
             --depends "libc6 (>= ${GLIBC_FLOOR})" \
             --depends "gstreamer1.0-libuvcsrc" \
             --depends "libsrt1.5-ceralive" \
@@ -420,11 +431,14 @@ jobs:
             build-output/usr/=/usr/ \
             packaging/systemd/cerastream.service=/usr/lib/systemd/system/cerastream.service \
             packaging/mic-ucm/=/usr/share/cerastream/mic-ucm/ \
+            packaging/copyright=/usr/share/doc/cerastream/copyright \
             packaging/cerastream.toml.example=/usr/share/cerastream/cerastream.toml.example
 
           # Binary archive (parity with ceracoder release assets).
           mkdir -p "tarball/cerastream-${VERSION}"
           cp -r build-output/usr/* "tarball/cerastream-${VERSION}/"
+          cp LICENSE NOTICE "tarball/cerastream-${VERSION}/"
+          sed 's|^Files: usr/lib/|Files: lib/|' packaging/copyright > "tarball/cerastream-${VERSION}/copyright"
           ( cd tarball && tar -czvf "../dist/cerastream_${VERSION}_${ARCH}.tar.gz" "cerastream-${VERSION}" )
 
           cd dist
@@ -440,6 +454,8 @@ jobs:
           GLIBC_FLOOR: ${{ needs.resolve-suite.outputs.glibc_floor }}
         run: |
           deb="dist/cerastream_${VERSION}_${ARCH}.deb"
+          bash tests/ci/release-notices-contract.sh "${deb}" \
+            "dist/cerastream_${VERSION}_${ARCH}.tar.gz" "${VERSION}" "${MULTIARCH_TRIPLE}"
           dpkg-deb -I "${deb}"
           depends="$(dpkg-deb -f "${deb}" Depends)"
           case "${depends}" in
@@ -482,6 +498,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
 
       - name: Download packaged artifact
@@ -510,6 +527,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
 
       - name: Inventory and evict least-recently-used caches
@@ -741,7 +759,7 @@ jobs:
             --json isDraft --jq '.isDraft')" = "false" ]
 
       - name: Trigger centralized APT reindex
-        uses: peter-evans/repository-dispatch@v4
+        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4
         with:
           token: ${{ secrets.CERALIVE_DISPATCH_TOKEN }}
           repository: CERALIVE/apt-worker

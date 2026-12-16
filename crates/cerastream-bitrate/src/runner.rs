@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Runner: port of ceracoder `balancer_runner.c`. Selects the algorithm, converts the
 //! user config (Kbps) into a [`BalancerConfig`] (bps) exactly as `balancer_runner_init`
 //! does, and drives one balancer instance.

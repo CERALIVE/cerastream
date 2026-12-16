@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Transport-facing stats, decoupled from libsrt.
 //!
 //! [`LinkStats`] is what `cerastream-transport` hands the bitrate loop each tick. It

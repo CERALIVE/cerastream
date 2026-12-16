@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Configuration types ported from ceracoder `config.{h,c}` and `balancer.h`.
 //!
 //! Two layers mirror the C split:

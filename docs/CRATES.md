@@ -98,3 +98,26 @@ Audio bitrate follows the corpus: `64000` at 480p, `128000` otherwise.
 AAC encoder (it is exercised only by the live-graph integration test fallback);
 no golden fixture uses it, so it is additive and carries no parity obligation.
 Promoting Opus to a first-class output is a future change with its own fixtures.
+
+## Workspace
+
+Six crates (the approved set — see [`docs/CRATES.md`](CRATES.md)):
+
+| Crate | Kind | Responsibility |
+|-------|------|----------------|
+| `cerastream-core` | lib | Programmatic GStreamer graph, appsink callback, source builders and shared device registry |
+| `cerastream-hal` | lib | `match`-only encoder selection (no dynamic plugin loading) |
+| `cerastream-transport` | lib | `Transport` trait + libsrt FFI (ADR-0001) |
+| `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
+| `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane + preview socket (ADR-0002) |
+| `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
+
+The HAL's static [platform layer model](adding-a-platform.md#staged-layer-model)
+is [PARTIAL]: the four production profiles delegate through private adapters for
+encoder specs, defaults, capture converter factories and optional preview encoders.
+Decoder preferences and strictness also read the chain. Engine assembly reads
+Normalize for synthetic/network converters and scaler insertion, NetworkDecode
+for declared decode versus autoplug, and Compose for compositor availability.
+Encoder preflight uses Encode-provider provenance, runtime bitrate properties
+come from the selected Encode provider (generic H.264 for forced x264), and
+pixel-path reporting reads the plan's sealed policy.

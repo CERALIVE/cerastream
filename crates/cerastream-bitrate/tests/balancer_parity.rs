@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Parity tests transcribed 1:1 from ceracoder `tests/test_balancer.c`.
 //!
 //! Every registered cmocka case in that file is reproduced here against the Rust port,

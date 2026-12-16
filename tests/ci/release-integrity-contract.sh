@@ -125,6 +125,10 @@ if grep -Fq -- "--clobber" <<<"$publish"; then
 fi
 assert_step_order "Verify immutable release policy" "Claim release tag atomically"
 assert_step_order "Persist checkout trust for build scripts" "Build cerastream (release, native"
+assert_step_order "Create packages" "Smoke the packaged artifact"
+assert_step_order "Smoke the packaged artifact" "Upload artifact"
+assert_fragment "build must check the packaged notices" "$build" \
+  "bash tests/ci/release-notices-contract.sh \"\${deb}\""
 assert_step_order "Verify immutable release policy" "Refuse occupied release namespace before tag claim"
 assert_step_order "Refuse occupied release namespace before tag claim" "Claim release tag atomically"
 assert_step_order "Claim release tag atomically" "Create new draft GitHub Release"

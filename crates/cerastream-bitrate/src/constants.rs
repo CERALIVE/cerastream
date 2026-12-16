@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Tuning constants ported verbatim from ceracoder's `bitrate_control.h`,
 //! `balancer_aimd.c`, and `config.c`. Values are load-bearing for parity: changing
 //! any one of them diverges from the C controller. Do not "improve" them here.

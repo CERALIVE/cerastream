@@ -277,3 +277,11 @@ The probe is gated on `any_degenerate` — a device with honest discrete caps is
 opened. Entries that are already real modes are always preserved, so a device mixing
 discrete and range caps keeps everything it can legitimately report.
 
+
+## Summary from the former README
+
+Schema `0.22.0` adds the engine's automatic output codec
+(`encoder.default_codec`) and its session decision (`active_encode.route_reason`).
+Published bindings `2026.11.0` carry schema `0.22.0`; consumers need that version
+or later before using these fields. Existing codec offers and passthrough settings are unchanged.
+See the [capability contract](capability-contract.md).

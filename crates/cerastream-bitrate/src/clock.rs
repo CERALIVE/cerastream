@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Injectable monotonic clock for the 20 ms control tick.
 //!
 //! The balancer math is timestamp-driven (see [`crate::balancer::BalancerInput`]), so

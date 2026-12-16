@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Property test: across 10k random stat sequences, every balancer's output stays inside
 //! the configured `[min, max]` bps window and is always rounded to a 100 Kbps multiple.
 //!

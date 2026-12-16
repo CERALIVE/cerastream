@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Cadence SLA regression test for the 20 ms adaptive bitrate control loop.
 //!
 //! The engine's control loop (`bitrate_loop` in `crates/cerastream/src/engine.rs`)

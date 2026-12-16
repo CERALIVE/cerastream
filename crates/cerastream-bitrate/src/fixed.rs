@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2020 BELABOX project
+// Copyright (C) 2026 CERALIVE
 //! Fixed balancer: port of ceracoder `balancer_fixed.c`. Emits `max_bitrate`
 //! (rounded to 100 Kbps) unconditionally, ignoring network conditions.
 
