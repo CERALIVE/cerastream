@@ -6,6 +6,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failures=()
 
+bash "$root/tests/ci/srt-provenance-contract.sh"
+
 assert_mutation_fails() {
   local name="$1"
   local case_dir="$tmp/$name"

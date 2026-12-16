@@ -38,6 +38,11 @@ ARG, and that script is the only supported way to build the image.
 and per-architecture package checksums. [`install-ceralive-srt.sh`](install-ceralive-srt.sh)
 verifies the tag target and package digest before installation. The release workflow
 uses the same installer, so native release and cross builds share one provenance source.
+Run `bash tests/ci/srt-provenance-contract.sh` from the repository root with
+`python3-yaml` installed. The verifier parses the release workflow and checks that
+the single SRT install command uses quoted `"${ARCH}"` and binds `ARCH` to
+`${{ matrix.arch }}` in that same step. PR CI and the release build install the
+parser as a build tool, not a device dependency.
 
 [`target-suite.env`](target-suite.env) is the single source for the device Debian suite,
 its GLIBC floor, its GStreamer runtime minor, and the suite-coupled `gst-plugins-rs` pin.
