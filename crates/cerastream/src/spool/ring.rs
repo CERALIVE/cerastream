@@ -2,10 +2,9 @@
 //! mechanics (append / drain / roll / evict). Budget and free-space policy live
 //! one layer up in [`super::DiskSpool`]; this layer is pure file plumbing.
 //!
-//! Each record is a `u32`-LE length prefix followed by one encoded MPEG-TS chunk,
-//! so a drained record replays to the transport with the exact byte boundaries
-//! the live appsink produced (the re-egress is buffer-for-buffer identical to the
-//! online path). Segments roll at a fixed size cap; the oldest is evicted first
+//! Each record is a `u32`-LE length prefix followed by an encoded MPEG-TS chunk
+//! or the unaccepted suffix of a partially sent live chunk.
+//! Segments roll at a fixed size cap; the oldest is evicted first
 //! (ring overwrite) when the budget layer asks for room.
 
 use std::collections::VecDeque;
@@ -19,6 +18,9 @@ struct Segment {
     seq: u64,
     path: PathBuf,
     bytes: u64,
+    /// Record offsets following a RAM gap. Synthetic TS markers are wire
+    /// overhead, not disk records, and must never evict a media record.
+    gaps: VecDeque<u64>,
 }
 
 /// FIFO ring of segment files: front is the drain head, back is the write tail.
@@ -34,6 +36,9 @@ pub(super) struct Ring {
     writer: Option<File>,
     read_offset: u64,
     reader: Option<(u64, File)>,
+    /// The exclusive worker can have at most one partially sent record.
+    /// Keep it independent of segment eviction while the link is down.
+    pub(super) retry: Option<Vec<u8>>,
 }
 
 impl Ring {
@@ -57,6 +62,7 @@ impl Ring {
             writer: None,
             read_offset: 0,
             reader: None,
+            retry: None,
         })
     }
 
@@ -70,7 +76,7 @@ impl Ring {
 
     /// Append one chunk to the tail, rolling to a new segment file first when the
     /// active one reaches the size cap. The caller (budget layer) guarantees room.
-    pub(super) fn append(&mut self, payload: &[u8]) -> io::Result<()> {
+    pub(super) fn append(&mut self, payload: &[u8], gap: bool) -> io::Result<()> {
         self.ensure_writer()?;
         let writer = self.writer.as_mut().ok_or_else(|| {
             io::Error::other("spool writer missing after successful initialization")
@@ -81,12 +87,13 @@ impl Ring {
         writer.write_all(payload)?;
         writer.flush()?;
         let added = Self::record_len(payload);
-        self.segments
-            .back_mut()
-            .ok_or_else(|| {
-                io::Error::other("active spool segment missing after writer initialization")
-            })?
-            .bytes += added;
+        let segment = self.segments.back_mut().ok_or_else(|| {
+            io::Error::other("active spool segment missing after writer initialization")
+        })?;
+        if gap {
+            segment.gaps.push_back(segment.bytes);
+        }
+        segment.bytes += added;
         self.total_bytes += added;
         Ok(())
     }
@@ -110,6 +117,7 @@ impl Ring {
                 seq,
                 path,
                 bytes: 0,
+                gaps: VecDeque::new(),
             });
             self.writer = Some(file);
         }
@@ -118,7 +126,10 @@ impl Ring {
 
     /// Pop the oldest still-undrained chunk (FIFO). `None` when the ring has
     /// caught up to the live writer or is empty.
-    pub(super) fn drain(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub(super) fn drain(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+        if let Some(chunk) = self.retry.take() {
+            return Ok(Some((chunk, true)));
+        }
         loop {
             let (front_seq, front_bytes, front_path) = match self.segments.front() {
                 Some(s) => (s.seq, s.bytes, s.path.clone()),
@@ -132,7 +143,23 @@ impl Ring {
                 self.delete_front();
                 continue;
             }
-            return self.read_record(front_seq, &front_path).map(Some);
+            let offset = self.read_offset;
+            let chunk = self.read_record(front_seq, &front_path)?;
+            let gaps = &mut self.segments[0].gaps;
+            let gap = gaps.front() == Some(&offset);
+            if gap {
+                gaps.pop_front();
+            }
+            return Ok(Some((chunk, gap)));
+        }
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.retry = None;
+        self.writer = None;
+        self.reader = None;
+        while !self.segments.is_empty() {
+            self.delete_front();
         }
     }
 

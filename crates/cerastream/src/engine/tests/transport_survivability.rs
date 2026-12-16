@@ -79,6 +79,7 @@ struct LinkTransport {
     connect_reason: AtomicI32,
     on_start: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_send: Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
+    next_acceptance: Mutex<Option<usize>>,
     feedback_active: AtomicBool,
     feedback_counter: AtomicU64,
 }
@@ -96,6 +97,7 @@ impl LinkTransport {
             connect_reason: AtomicI32::new(-1),
             on_start: Mutex::new(None),
             on_send: Mutex::new(None),
+            next_acceptance: Mutex::new(None),
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
         }
@@ -153,8 +155,9 @@ impl Transport for LinkTransport {
                 .as_mut()
                 .is_none_or(|before_send| before_send())
         {
-            self.sent.lock().push(payload.to_vec());
-            Ok(payload.len())
+            let accepted = self.next_acceptance.lock().take().unwrap_or(payload.len());
+            self.sent.lock().push(payload[..accepted].to_vec());
+            Ok(accepted)
         } else {
             Err(TransportError::Send(-1))
         }
@@ -186,10 +189,6 @@ fn ts_chunk(seed: u8) -> Vec<u8> {
         chunk[base + 3] = 0x10 | (seed.wrapping_add(i) & 0x0f);
     }
     chunk
-}
-
-fn is_discontinuous(chunk: &[u8]) -> bool {
-    chunk.len() >= 6 && chunk[3] & 0x30 == 0x30 && chunk[5] & TS_DISCONTINUITY_BIT != 0
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -1894,22 +1893,24 @@ fn a_replayed_chunk_carries_the_discontinuity_on_the_wire() {
         wait_until(Duration::from_secs(3), || harness.link.sent_len() == 1),
         "the first chunk went out clean"
     );
-    assert!(
-        !is_discontinuous(&harness.link.sent()[0]),
-        "an uninterrupted stream is never marked"
-    );
+    assert_eq!(harness.link.sent()[0], ts_chunk(1), "unmarked live bytes");
 
+    // Wait for commit, not just the transport callback, before rewinding.
+    let caught_up = || harness.ring.stats().backlog_chunks == 0;
+    assert!(wait_until(Duration::from_secs(3), caught_up));
     harness.ring.rewind(1);
-    assert!(
-        wait_until(Duration::from_secs(3), || harness.link.sent_len() == 2),
-        "the rewind replayed it"
-    );
-    let replayed = harness.link.sent();
-    assert!(
-        is_discontinuous(&replayed[1]),
-        "and the first chunk after the rewind carries the discontinuity_indicator"
-    );
+    let replayed_all = wait_until(Duration::from_secs(3), caught_up);
     harness.shutdown(worker);
+    assert!(replayed_all);
+    let replayed = harness.link.sent();
+    assert_eq!(replayed.len(), 3, "live, marker, replay");
+    assert_eq!(replayed[1].len(), TS_PACKET_LEN);
+    assert_eq!(
+        &replayed[1][..6],
+        &[0x47, 0, 0x21, 0x20, 183, TS_DISCONTINUITY_BIT]
+    );
+    assert_eq!(replayed[2], ts_chunk(1));
+    assert_eq!(harness.ring.stats().bytes, PAYLOAD_FULL as u64);
 }
 
 #[test]

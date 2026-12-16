@@ -45,11 +45,16 @@ mod common;
 #[allow(dead_code)]
 mod spool;
 
+// Use the same packet formatter as the worker, not a second TS implementation.
+#[path = "../src/engine/types.rs"]
+mod engine_types;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
+use cerastream_transport::TransportError;
 use common::*;
 use serde_json::json;
 use spool::{DiskSpool, DrainStep, FreeSpaceProbe, SpoolBudget, WriteOutcome, SEGMENT_BYTES};
@@ -320,55 +325,11 @@ fn store_and_forward_drop_spill_reconnect_drain_ffprobe_clean() {
 // the watchdog gate reads), with a synthetic clock — no SRT, no ffprobe, no wall
 // clock. The engine's `egress_chunk`/`drain_tick` orchestration around these two
 // primitives is covered by the unit tests in `src/engine.rs`; here the subject is
-// the ring + liveness contract under a sustained backlog. The drain batching
-// (`DRAIN_BATCH_CHUNKS`) and the first-packet discontinuity rewrite are mirrored
-// from `src/engine.rs` so the iteration bound and replay seam are asserted exactly.
+// the ring + liveness contract under a sustained backlog. Keep this fixture's
+// historical batch bound and exercise the production discontinuity formatter.
 
-/// `adaptation_field_control == 0b11` — adaptation field followed by payload.
-const TS_AFC_ADAPTATION_PLUS_PAYLOAD: u8 = 0x30;
-
-/// Chunks replayed per `drain_tick` call — mirrors `engine::DRAIN_BATCH_CHUNKS`.
+/// Chunks replayed per simulated tick in this fixture.
 const DRAIN_BATCH_CHUNKS: usize = 256;
-
-/// Set the adaptation-field `discontinuity_indicator` on one 188-byte TS packet by
-/// rewriting its bytes (ISO/IEC 13818-1: byte 3 AFC bits, adaptation-field flags
-/// bit 7) — a faithful copy of `engine::set_discontinuity_indicator`, so the replay
-/// seam this test verifies is produced exactly as production produces it. A
-/// payload-only packet grows an adaptation field in place by shifting the payload
-/// right two bytes; the result is read back by [`discontinuous_packet_indices`].
-fn set_discontinuity_indicator(packet: &mut [u8; TS_PACKET_LEN]) {
-    if packet[0] != TS_SYNC_BYTE {
-        return;
-    }
-    match (packet[3] & TS_AFC_MASK) >> 4 {
-        0b00 => {}
-        0b01 => {
-            packet.copy_within(4..TS_PACKET_LEN - 2, 6);
-            packet[3] = (packet[3] & !TS_AFC_MASK) | TS_AFC_ADAPTATION_PLUS_PAYLOAD;
-            packet[4] = 1;
-            packet[5] = TS_DISCONTINUITY_BIT;
-        }
-        _ => {
-            if packet[4] == 0 {
-                packet.copy_within(5..TS_PACKET_LEN - 1, 6);
-                packet[4] = 1;
-                packet[5] = TS_DISCONTINUITY_BIT;
-            } else {
-                packet[5] |= TS_DISCONTINUITY_BIT;
-            }
-        }
-    }
-}
-
-/// Mark the first TS packet of a drained chunk discontinuous (mirrors
-/// `engine::mark_chunk_discontinuous`).
-fn mark_chunk_discontinuous(chunk: &mut [u8]) {
-    if let Some(head) = chunk.get_mut(..TS_PACKET_LEN) {
-        if let Ok(packet) = <&mut [u8; TS_PACKET_LEN]>::try_from(head) {
-            set_discontinuity_indicator(packet);
-        }
-    }
-}
 
 /// One encoded MPEG-TS chunk modelled as 7 payload-only TS packets (1316 B, the
 /// SRT payload mpegtsmux emits), each TS-aligned so [`discontinuous_packet_indices`]
@@ -483,17 +444,23 @@ fn spool_sustained_outage_drop_oldest_bounded_drain() {
     // discontinuous (the `drain_tick` contract). Count iterations to bound the flush.
     let mut drained: Vec<Vec<u8>> = Vec::new();
     let mut iterations = 0usize;
-    let mut first_packet = true;
+    let mut replayed = Vec::new();
     'drain: loop {
         iterations += 1;
         assert!(iterations < 100_000, "drain failed to converge");
         for _ in 0..DRAIN_BATCH_CHUNKS {
             match spool.drain_next().expect("drain read") {
-                DrainStep::Chunk(mut chunk) => {
-                    if first_packet {
-                        mark_chunk_discontinuous(&mut chunk);
-                        first_packet = false;
+                DrainStep::Chunk(mut chunk, gap) => {
+                    assert!(!gap, "no RAM gaps in this disk-only fixture");
+                    if drained.is_empty() {
+                        // build_ts_chunk starts PID 0x11 at CC 0.
+                        assert_eq!(&chunk[..4], &[0x47, 0, 0x11, 0x10]);
+                        let marker = engine_types::mark_chunk_discontinuous(&mut chunk)
+                            .expect("payload-only head needs a separate marker");
+                        assert_eq!(&marker[..6], &[0x47, 0, 0x11, 0x2f, 183, 0x80]);
+                        replayed.extend_from_slice(&marker);
                     }
+                    replayed.extend_from_slice(&chunk);
                     drained.push(chunk);
                 }
                 DrainStep::Done => break 'drain,
@@ -528,19 +495,14 @@ fn spool_sustained_outage_drop_oldest_bounded_drain() {
         k > 0 && (k as u32) < n,
         "drop-oldest retained a proper suffix: {k} of {n} chunks"
     );
-    let mut replayed = Vec::with_capacity(k * (chunk_bytes as usize));
-    for chunk in &drained {
-        replayed.extend_from_slice(chunk);
-    }
+    assert_eq!(replayed.len(), TS_PACKET_LEN + k * chunk_bytes as usize);
     assert_eq!(
         discontinuous_packet_indices(&replayed),
         vec![0],
         "exactly one discontinuity-marked packet, on the replay head"
     );
-    // The marked head shifted its payload right two bytes, so its seq id now sits at
-    // [6..10]; every later chunk is byte-identical to the chunk that produced it.
-    let head_seq = u32::from_le_bytes(drained[0][6..10].try_into().unwrap());
-    for (i, chunk) in drained.iter().enumerate().skip(1) {
+    let head_seq = u32::from_le_bytes(drained[0][4..8].try_into().unwrap());
+    for (i, chunk) in drained.iter().enumerate() {
         let seq = head_seq + i as u32;
         assert_eq!(
             chunk,

@@ -54,8 +54,8 @@ pub enum WriteOutcome {
 /// One step of a bounded drain pass ([`DiskSpool::drain_next`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrainStep {
-    /// The next spooled chunk to replay through the transport (FIFO order).
-    Chunk(Vec<u8>),
+    /// The next spooled chunk and whether a gap precedes it.
+    Chunk(Vec<u8>, bool),
     /// The ring has caught up to the live writer: the spool atomically returned
     /// to live (disengaged) under the ring lock, so a concurrent
     /// [`DiskSpool::try_spool`] cannot strand a chunk past this point. The replay
@@ -139,12 +139,13 @@ impl DiskSpool {
         reason = "standalone spool integration tests use the unconditional writer"
     )]
     pub fn try_spool(&self, chunk: &[u8]) -> io::Result<Option<WriteOutcome>> {
-        self.try_spool_while(chunk, || true)
+        self.try_spool_while(chunk, false, || true)
     }
 
     pub(crate) fn try_spool_while(
         &self,
         chunk: &[u8],
+        gap: bool,
         admit: impl Fn() -> bool,
     ) -> io::Result<Option<WriteOutcome>> {
         let budget = self.effective_budget();
@@ -152,25 +153,35 @@ impl DiskSpool {
         if !self.engaged.load(Ordering::Acquire) || !admit() {
             return Ok(None);
         }
-        Self::append_while(&mut ring, chunk, budget, admit)
+        Self::append_while(&mut ring, chunk, budget, gap, admit)
     }
 
     /// Drain the next spooled chunk for replay (FIFO). When the ring has caught
-    /// up to the live writer, atomically disengage under the ring lock and report
-    /// [`DrainStep::Done`] — see [`DrainStep`] for why the disengage must hold the
-    /// lock.
+    /// up to the live writer, atomically disengage under the ring lock. The
+    /// second tuple member indicates a gap before this record.
     ///
     /// # Errors
-    /// I/O error reading the segment file.
+    /// A read error retires the whole queue before returning to live, so
+    /// another outage cannot replay stale media from this one.
     pub fn drain_next(&self) -> io::Result<DrainStep> {
         let mut ring = self.ring.lock();
-        match ring.drain()? {
-            Some(chunk) => Ok(DrainStep::Chunk(chunk)),
-            None => {
+        match ring.drain() {
+            Ok(Some((chunk, gap))) => Ok(DrainStep::Chunk(chunk, gap)),
+            Ok(None) => {
                 self.engaged.store(false, Ordering::Release);
                 Ok(DrainStep::Done)
             }
+            Err(error) => {
+                ring.discard();
+                self.engaged.store(false, Ordering::Release);
+                Err(error)
+            }
         }
+    }
+
+    /// Return the unsent suffix before the worker requests another reconnect.
+    pub(crate) fn retry_front(&self, chunk: Vec<u8>) {
+        self.ring.lock().retry = Some(chunk);
     }
 
     /// Append `chunk` to the ring tail, evicting the oldest segment(s) first to
@@ -181,6 +192,7 @@ impl DiskSpool {
         ring: &mut Ring,
         chunk: &[u8],
         budget: u64,
+        gap: bool,
         admit: impl Fn() -> bool,
     ) -> io::Result<Option<WriteOutcome>> {
         if budget == 0 {
@@ -201,7 +213,7 @@ impl DiskSpool {
         if !admit() {
             return Ok(None);
         }
-        ring.append(chunk)?;
+        ring.append(chunk, gap)?;
         Ok(Some(WriteOutcome::Accepted))
     }
 }
@@ -219,7 +231,7 @@ impl DiskSpool {
     pub fn write_chunk(&self, chunk: &[u8]) -> io::Result<WriteOutcome> {
         let budget = self.effective_budget();
         let mut ring = self.ring.lock();
-        Self::append_while(&mut ring, chunk, budget, || true)
+        Self::append_while(&mut ring, chunk, budget, false, || true)
             .map(|outcome| outcome.unwrap_or(WriteOutcome::DroppedLowSpace))
     }
 
@@ -229,7 +241,7 @@ impl DiskSpool {
     /// # Errors
     /// I/O error reading the segment file.
     pub fn read_chunk(&self) -> io::Result<Option<Vec<u8>>> {
-        self.ring.lock().drain()
+        Ok(self.ring.lock().drain()?.map(|(chunk, _)| chunk))
     }
 
     #[must_use]

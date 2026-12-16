@@ -303,6 +303,19 @@ impl CatchUpRing {
         }
     }
 
+    /// Keep the failed suffix at the cursor. Do not trim a replacement
+    /// record if a producer overflow overtook this send.
+    pub(crate) fn commit_prefix(&self, seq: u64, accepted: usize) {
+        let mut inner = self.inner.lock();
+        if inner.sent_seq == seq {
+            let index = (seq - inner.head_seq) as usize;
+            inner.chunks[index].bytes.drain(..accepted);
+            inner.bytes -= accepted as u64;
+            inner.discontinuity_pending = true;
+            inner.resume_floor_seq = seq;
+        }
+    }
+
     /// Worker side: `seq` left the ring's responsibility WITHOUT being delivered —
     /// the disk spool behind the ring took it. The resume floor rises with the
     /// cursor, so a later reconnect never rewinds across the handover and

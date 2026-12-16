@@ -17,36 +17,57 @@ dir = "/data/ceralive/spool"
 ```
 
 The effective ring budget is `min(max_bytes, free(/data) − data_reserve_bytes)`.
-While **online** the ring is bypassed and stays empty; when **all links are down**
-(Task 31: the appsink's `transport.send` fails) the ring engages and encoded
-MPEG-TS chunks are written to fixed-size segment files on the durable `/data`
-partition instead of being dropped — the appsink callback returns `Ok` so the
-pipeline stays alive, and it keeps recording frame-liveness ticks so the watchdog
-reads "alive, just buffering" (only a true frame stall withholds the ping). On
-reconnect the supervision loop drains the ring back to the transport FIFO in
-**bounded batches** (`drain_tick`, so the run loop and watchdog stay responsive
-during a large flush); the ring stays engaged until the backlog catches up, then
-disengages atomically and live pass-through resumes. The first drained MPEG-TS
-packet has its adaptation-field `discontinuity_indicator` bit rewritten in place
-(Task 30) so the downstream demuxer resets across the store-and-forward gap; every
-later replayed packet and the live path stay byte-identical. Overflow drops the
-**oldest** segment (drop-oldest ring overwrite, never blocks the producer); if free
-`/data` falls below the reserve the ring stops accepting writes (drop incoming) but
-keeps draining, so it provably cannot fill the partition (1 GiB + 512 MiB against
-the 2048 MiB `/data` floor — see `image-building-pipeline/docs/partition-contract.md`).
+The appsink pushes encoded chunks into the bounded RAM ring. The egress worker
+owns sends, reconnects and segment I/O. It offers one effective transport
+payload at a time on both live sends and replay. A failed or short send
+leaves the unaccepted suffix in RAM or starts the configured disk queue
+with that suffix. Overflow evicts the oldest segment. At zero budget the
+spool drops incoming chunks but can still drain.
 
-**A send failure is not the only way the ring engages (2026-09-20).** ADR-0009
-§3.5's early detector declares the egress down from the `SRTO_SNDDATA` depth alone
-and blocks the worker, so at a real camera bitrate no `transport.send` is ever
-attempted during the outage and the send-failure engage site is unreachable. On an
+**Early detection.** An `SRTO_SNDDATA` depth of at least 200 packets and ten
+unchanged RTT samples can pause sends before one fails. Falling depth or
+increasing peer feedback resets the stale run. If the worker reports the link
+down and reconnect is not terminal, an unsent backlog older than the RAM window
+also engages the configured spool. Congestion alone does not.
+
+**Replay.** After recovery, `drain_spool` calls `drain_step` in 50 ms slices,
+moving new RAM data to the disk tail between slices. The worker checks time
+between records, not during a blocking send. There is no chunk quota.
+`drain_tick` is test-only. The spool disengages under lock when caught up.
+On a failed or short write, the worker retains one unsent record suffix in
+memory and retries it before reading the next record. A disk read error
+instead discards the entire queue before live output resumes.
+
+**Lossless discontinuity marking.** At a RAM rewind, gap or disk replay head,
+the worker sets bit 7 of an existing adaptation flags byte. If the first
+packet is payload-only or its adaptation field has length zero, the worker
+first sends a separate 188-byte adaptation-only packet for the same PID.
+It has AFC `0x20`, adaptation length 183, flags `0x80` and 182 stuffing
+bytes (`0xff`). The original packet follows unchanged. A retry starting
+inside a packet is never interpreted as a TS header.
+
+Only payload advances a PID's four-bit continuity counter. The marker
+establishes `(first_payload_cc - 1) mod 16`, so a payload at 0 follows a
+marker at 15. Other PIDs and subsequent packets keep their original counters.
+The marker is its own write, never appended to a full 1,316-byte SRT or RIST
+payload. Reduced SRT and FEC limits still apply. A failed marker leaves the
+entire media record pending. Marker bytes never advance the media cursor,
+consume spool space or record liveness. The disk index remembers gaps by
+record offset so a gap inside the queue survives until replay.
+This marks a continuity boundary, not a program clock reset. The worker
+does not identify PCR PIDs or restamp PCR, PTS or DTS.
+
+**Watchdog.** Only positive transport acceptance, including during replay,
+records egress liveness. It does not prove receiver delivery. RAM retention,
+disk writes, drops and handshakes do not count. After startup, supervision
+requires fresh production and either recent acceptance or a bounded reconnect
+allowance. Terminal reconnect withholds the ping.
+
+**Why age matters (2026-09-20).** On an
 Orange Pi 5+ with a real HDMI-RX source at 4500 kbps, the detector fired 0.361 s
 after an all-links-down cut, the configured spool absorbed **0 bytes** for the whole
 200 s cell, and the catch-up ring discarded the backlog nine times instead — with
-117 MB of effective spool budget available. The ring's own age check is therefore an
-engage edge too: with a disk tier configured, "the window ran out" moves the backlog
-down a tier rather than throwing it away. Nothing changes without a spool, nothing
-runs until a backlog has actually aged past the window, and absorbed bytes still
-record no liveness, so the anti-zombie watchdog backstop is unaffected. The same
+117 MB of effective spool budget available. The same
 cell at 300 kbps is the control — there `send()` fails first, and the spool absorbed
-3.73 MB with zero skips. See `AGENTS.md §THE SPOOL ENGAGES WHEN THE RING AGES OUT`
+3.73 MB with zero skips. See the [historical drill](agents/the-spool-engages-when-the-ring-ages-out-not-only-on-a-send.md)
 and ADR-0009 §6.5.1.
