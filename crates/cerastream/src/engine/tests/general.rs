@@ -846,6 +846,58 @@ async fn list_devices_maps_registry_device_with_media_type() {
 }
 
 #[tokio::test]
+async fn alsa_boundary_listed_pipewire_ids_round_trip_through_meter_dispatch() {
+    use cerastream_core::sources::PipeWireNodeIdentity;
+    use cerastream_ipc::{handle_method, Dispatch, HandshakeConfig};
+    use serde_json::json;
+
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    for (name, alias) in [
+        ("bluez_input.02:00:00:00:00:01", None),
+        ("bluez_input.02_00_00_00_00_01.0", None),
+        ("alsa_input.usb-mic", Some("RØDE NT-USB Mini")),
+        ("alsa_input.usb-dji", Some("DJI MIC 2 (RX)")),
+    ] {
+        let node = PipeWireNodeIdentity {
+            node_name: Some(name.into()),
+            alsa_card_name: alias.map(str::to_owned),
+            ..Default::default()
+        };
+        let id = node
+            .persisted_device()
+            .unwrap_or_else(|| node.node_address().unwrap().into());
+        let row = DiscoveredDevice::audio("Headset", &id).with_pipewire_node(node);
+        *engine.device_registry.lock().unwrap() = registry_with(row);
+        let listed = engine.list_devices(None).await.unwrap().devices.remove(0);
+        assert_eq!(listed.input_id, id);
+        let targets = json!([{"input_id":"mic","device":listed.input_id,"backend":"pipewire"}]);
+        let reply = handle_method(
+            &engine,
+            &HandshakeConfig::default(),
+            true,
+            "set-meter-targets",
+            Some(json!({"targets":targets})),
+        )
+        .await
+        .unwrap();
+        let Dispatch::Reply(reply) = reply else {
+            panic!("missing meter reply")
+        };
+        assert_eq!(reply["targets"], targets);
+        let selected = reply["targets"][0]["device"].as_str().unwrap();
+        assert_eq!(
+            engine
+                .device_registry
+                .lock()
+                .unwrap()
+                .pipewire_target(selected)
+                .as_deref(),
+            Some(name)
+        );
+    }
+}
+
+#[tokio::test]
 async fn list_devices_empty_registry_returns_empty() {
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let result = engine.list_devices(None).await.expect("list-devices ok");

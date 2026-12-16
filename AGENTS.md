@@ -96,7 +96,7 @@ and read the contract for the subsystem you touch. This index routes every prese
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
 - Keep lost cameras rejoinable; degrade through Session::degrade_capture_leg and retain degraded_inputs.
 - Device IDs are persisted wire contracts; add aliases rather than rename. Resolve UVC selectors at every open.
-- Validate capture selections in IPC dispatch before storing them. Keep the [audio vocabulary](docs/adr/schema.md), [private spool](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md) intact.
+- Set `alsasrc` devices through `graph::properties::set_alsa_device`, never validate PipeWire names as ALSA. Keep the [private spool](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md) intact.
 - Missing capability/counter data means unknown, never zero or inferred support; hardware claims need real-board evidence.
 - Preview WebRTC reuses the shared encode; host ICE only by default, no shipped STUN/TURN.
 - Never open a stream graph before idle preview's bounded NULL acknowledgement; timeout is preview-encoder-busy.

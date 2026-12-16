@@ -27,6 +27,9 @@ use gstreamer::prelude::*;
 use super::error::{GraphError, PropertyRejection};
 use super::spec::ElementSpec;
 
+mod alsa;
+pub use alsa::{set_alsa_device, AlsaDevice};
+
 fn writable_property(
     object: &impl IsA<glib::Object>,
     name: &str,
@@ -116,6 +119,10 @@ fn value_from_str(pspec: &glib::ParamSpec, value: &str) -> Option<glib::Value> {
 /// [`GraphError::Caps`] for an unparseable caps string.
 pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<(), GraphError> {
     for (key, value) in &spec.props {
+        if spec.factory == "alsasrc" && key == "device" {
+            set_alsa_device(element, AlsaDevice::Selection(value))?;
+            continue;
+        }
         let reject = |rejection| GraphError::Property {
             factory: spec.factory.clone(),
             property: key.clone(),
@@ -252,6 +259,63 @@ mod tests {
 
     fn init() {
         gst::init().expect("gst init");
+    }
+
+    #[test]
+    fn alsa_boundary_rejects_before_the_device_property_changes() {
+        init();
+        let source = gst::ElementFactory::make("alsasrc").build().unwrap();
+        let original = source.property::<String>("device");
+        for device in [
+            "file:example",
+            "tee:example",
+            "plug:{invalid}",
+            "hw:'bad'",
+            "hw:1,DEV={bad}",
+            "tee",
+            "plug:file:/path",
+            "hw:CARD=plug:other",
+            "bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=tee:example",
+            "bluealsa:DEV=plug:file:example",
+            "default:bad|arg",
+            "hw:`bad`",
+            "_ucm0001.cerastream_verified:CARD=0,DEV=0,SUBDEV=0",
+        ] {
+            let spec = ElementSpec::new("alsasrc").prop("device", device);
+            assert!(
+                matches!(
+                    apply_properties(&source, &spec),
+                    Err(GraphError::Property { factory, property, rejection: PropertyRejection::Unparseable })
+                        if factory == "alsasrc" && property == "device"
+                ),
+                "{device}"
+            );
+            assert_eq!(source.property::<String>("device"), original);
+        }
+    }
+
+    #[test]
+    fn alsa_boundary_preserves_hardware_and_bluetooth_spellings() {
+        init();
+        let source = gst::ElementFactory::make("alsasrc").build().unwrap();
+        for device in [
+            "hw:0,0,-1",
+            "hw:CARD=Audio,DEV=0,SUBDEV=-1",
+            "plughw:CARD=Audio,DEV=0,SUBDEV=-1",
+            "hw:CARD=Audio,SUBDEV=0",
+            "hw:SUBDEV=-1,DEV=0,CARD=Audio",
+            "hw:CARD=RØDE NT-USB Mini",
+            "DJI MIC 2 (RX)",
+            "sysdefault:CARD=Audio",
+            "default:0",
+            "dsnoop:CARD=Audio",
+            "front:CARD=Audio",
+            "bluealsa:PROFILE=sco,DEV=02:00:00:00:00:01",
+        ] {
+            let spec = ElementSpec::new("alsasrc").prop("device", device);
+            apply_properties(&source, &spec).unwrap();
+            assert_eq!(source.property::<String>("device"), device);
+        }
     }
 
     /// A property the element class does not expose is the typed rejection —

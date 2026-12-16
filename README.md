@@ -61,7 +61,9 @@ CeraUI drives the engine over JSON-RPC 2.0 framed as NDJSON on the Unix socket
 [bindings/typescript/fixtures/ipc](bindings/typescript/fixtures/ipc), and the
 TypeScript client lives in [bindings/typescript](bindings/typescript).
 
-Use the audio identifiers returned by `list-devices`. For RIST, specify the
+Use the audio identifiers returned by `list-devices`. PipeWire names pass
+through unchanged. The engine checks ALSA selectors when it configures
+the capture source, not when it saves a preference. For RIST, specify the
 relay name or IP address and port separately. If you enable disk buffering,
 give cerastream a dedicated directory owned by the service account.
 

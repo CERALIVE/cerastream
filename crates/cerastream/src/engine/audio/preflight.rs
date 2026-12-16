@@ -484,6 +484,28 @@ mod tests {
     }
 
     #[test]
+    fn alsa_boundary_probe_and_meters_refuse_before_open() {
+        use cerastream_core::{graph::GraphError, preview::MeterSidecarPipeline};
+        gst::init().unwrap();
+        let device = "file:example";
+        let result = build_audio_probe_pipeline(
+            AudioBackend::Alsa,
+            device,
+            &super::super::realize_audio_source,
+        );
+        assert!(matches!(result, Err(EngineError::ParamsInvalid(message))
+            if message.starts_with("audio-device-unavailable:")));
+        for result in [
+            MeterSidecarPipeline::realize(device),
+            MeterSidecarPipeline::realize_pinned(AudioBackend::Alsa, device),
+        ] {
+            assert!(
+                matches!(result, Err(GraphError::Property { property, .. }) if property == "device")
+            );
+        }
+    }
+
+    #[test]
     fn unavailable_audio_is_a_typed_params_error_not_an_internal_error() {
         let error = audio_device_unavailable(AudioBackend::Alsa, "hw:CARD=missing");
 

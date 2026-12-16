@@ -38,8 +38,8 @@ use crate::engine::{Config, Engine, HardwareKind, Session};
 
 const WAIT: Duration = Duration::from_secs(5);
 /// Two opaque ALSA PCMs (`plugin:address`), so the target resolves without a card.
-const A: &str = "bluealsa:DEV=02:00:00:00:00:01,PROFILE=sco";
-const B: &str = "bluealsa:DEV=02:00:00:00:00:02,PROFILE=sco";
+const A: &str = "e3tone:a";
+const B: &str = "e3tone:b";
 /// A's and B's readings: the retarget reuses the input id, so only these tell them apart.
 const A_RMS: f64 = -6.0;
 const B_RMS: f64 = -30.0;
