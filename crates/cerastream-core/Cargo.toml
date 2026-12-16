@@ -37,7 +37,7 @@ toml = "1.1"
 thiserror.workspace = true
 # Poison-free locks for the streaming-thread switch-graph pad probes (Task 9 C3):
 # a std Mutex poisoned by a probe panic cascades into the control/watchdog side.
-parking_lot = "0.12"
+parking_lot = "0.13"
 # `VIDIOC_QUERY_DV_TIMINGS` against a v4l2 node (`sources::dv_timings`). libc only
 # — no v4l2 wrapper crate — matching the binary crate's sd-notify/statvfs
 # discipline so this still cross-compiles to the aarch64 device image.
