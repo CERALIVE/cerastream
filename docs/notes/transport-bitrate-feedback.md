@@ -55,7 +55,9 @@ cargo test -p cerastream --bin cerastream engine::pipeline::transport_bitrate --
 - **Recovery:** the same runner then receives 200 samples at 20 ms RTT, an empty
   buffer and 6 Mbps send rate. The property rose **2000 → 2800 Kbps**, without a
   controller restart or bounds reset. Assertions require direction and bounds,
-  not those timing-dependent exact values.
+  not those timing-dependent exact values. Real links report fractional RTTs;
+  `crates/cerastream-bitrate/tests/adaptive_rtt_trend.rs` covers recovery at a
+  steady fractional RTT, which needs the previous sample kept as `f64`.
 - **Live bounds:** under continued pressure, the existing atomic pair changes
   from 1000–6000 to 2550–4050 Kbps. Subsequent writes stay inside the complete new
   range and reach its non-round 2550 Kbps floor.
