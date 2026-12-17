@@ -29,7 +29,7 @@ use crate::stream_history::PreviousStream;
 pub struct HandshakeConfig {
     /// Protocol major this server speaks (e.g. `"cerastream-ipc/1"`).
     pub protocol: String,
-    /// `@ceralive/cerastream` schema version.
+    /// IPC schema version.
     pub schema_version: String,
     /// cerastream engine CalVer build string.
     pub engine_version: String,

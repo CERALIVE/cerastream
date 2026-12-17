@@ -38,9 +38,9 @@ Schema **0.19.0**, carried by bindings **2026.9.9** (published 2026-09-18), adds
 classifications, not selectable `input_mode` families.
 
 **A closed enum addition is not transparent to old validators.** Old Zod bindings
-can reject a whole `list-devices` reply containing either value. Publish the new
-bindings, update both CeraUI dependency pins and lockfile, and deploy the consumer
-before or together with the new engine. No publication is implied by this PR.
+can reject a whole `list-devices` reply containing either value. After the
+producer change merges, update CeraUI's `packages/cerastream` mirror and fixtures.
+Deploy the compatible consumer before or together with the new engine.
 
 ## Evidence and limits
 

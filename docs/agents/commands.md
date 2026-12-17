@@ -15,11 +15,9 @@ python3 -m unittest discover -s scripts/tests -v
 python3 scripts/check_loc.py check-register --base origin/main
 python3 scripts/check_loc.py gate --base origin/main
 cargo build -p cerastream-ipc --example ipc-echo-server
-# in bindings/typescript:
-bun install --frozen-lockfile
-bun run lint
-bun run typecheck
-bun test
-bun run build
+# With CeraUI main checked out in .ceraui-src, using its packageManager pin:
+export CERASTREAM_TEST_ENGINE="$PWD/target/debug/examples/ipc-echo-server"
+(cd .ceraui-src && bun install --frozen-lockfile && cd packages/cerastream &&
+  CERASTREAM_REQUIRE_ENGINE=1 bun test ./tests/client-live.test.ts)
 ```
 Use `CERASTREAM_E2E_SECS=5` for PR-fast soaks; unset it for release-full.

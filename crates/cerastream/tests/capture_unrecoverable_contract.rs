@@ -5,10 +5,8 @@
 //! two crates cannot see each other, so nothing forces them to agree. This
 //! binary crate depends on both and is the only place the mapping can be pinned.
 //!
-//! Nothing publishes this event yet — the IPC/binding schema addition rides the
-//! next binding publish. The mapping is pinned here so that publish cannot get it
-//! wrong, and so a new `NodeLossOutcome` variant fails to compile until someone
-//! decides what an operator should be told about it.
+//! CeraUI mirrors these wire reasons in `packages/cerastream/src/errors.ts`.
+//! This test checks the mapping, not event delivery or device recovery.
 
 use cerastream_core::sources::NodeLossOutcome;
 use cerastream_ipc::error::CaptureUnrecoverableReason as Reason;

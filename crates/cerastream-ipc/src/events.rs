@@ -2,8 +2,9 @@
 //!
 //! Each event is the inner `params` of an `rpcEventSchema`: `{ type, seq, … }`.
 //! `type` discriminates; `seq` is a per-type monotonic counter assigned by the
-//! [`crate::EventBus`]. These mirror the discriminated union in
-//! `bindings/typescript/src/events.ts`.
+//! [`crate::EventBus`].
+//! Contract: `docs/adr/schema.md`. CeraUI mirrors it in Zod:
+//! <https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream>.
 
 use serde::{Deserialize, Serialize};
 

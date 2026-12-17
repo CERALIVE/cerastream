@@ -1,6 +1,7 @@
 /.github/ @andrescera
 /ci/ @andrescera
 /tests/ci/ @andrescera
+/.ceraui-src/packages/cerastream/tests/client-live.test.ts @andrescera
 /packaging/ @andrescera
 /scripts/ @andrescera
 /tests/boot-parity.sh @andrescera

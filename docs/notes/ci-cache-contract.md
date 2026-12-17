@@ -7,10 +7,9 @@ can make a restored artifact unsafe or stale.
 
 | Workflow surface | Cache | Key inputs | Required paths or mode |
 |---|---|---|---|
-| `ci.yml` Bun jobs | Bun install store | runner OS + `bindings/typescript/bun.lock` | `~/.bun/install/cache` |
+| `ci.yml` `ceraui-client-live` | Bun install store | runner OS + `.ceraui-src/bun.lock` | `~/.bun/install/cache` |
 | `ci.yml` Rust jobs | Cargo and compiled targets | runner OS + job role + `Cargo.lock` | `~/.cargo/registry`, `~/.cargo/git`, `target/` |
 | `ci.yml` aarch64 cross-build | Docker layers | BuildKit GHA backend | `--cache-from type=gha`, `--cache-to type=gha,mode=max` |
-| `publish-bindings.yml` | Bun and Cargo | runner OS + lockfiles | Bun store, Cargo registry/git, `target/` |
 | `ci.yml` fallbackswitch plugin | Plugin build target | runner OS + hash of `ci/cross/target-suite.env` | `/tmp/gst-plugins-rs-target` |
 | `publish-release.yml` build matrix | Compressed Cargo dependency stores and reusable release targets | runner OS + **target suite** + arch + Rust compiler fingerprint + `Cargo.lock` + CeraLive SRT pin/installer inputs + gst-plugins-rs tag and immutable commit | `~/.cargo/registry/cache`, `~/.cargo/git/db`; selected workspace/plugin release dependency subdirectories |
 

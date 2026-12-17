@@ -272,13 +272,13 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
 - **A/V-sync harness** (`crates/cerastream-core/tests/avsync_audio_switch.rs`): three tests
   (happy-path pipeline, desync-detection, synthetic unit). Thresholds: `AUDIO_GAP_MAX_MS=40`,
   `AV_PTS_DELTA_MAX_MS=80`, `VIDEO_GAP_MAX_MS=67`. Skips gracefully without ffprobe.
-- **Schema version**: `SCHEMA_VERSION = "0.18.0"`, synced in both `constants.rs` and
-  `constants.ts` and NEVER moved on one side alone — a Rust-only stamp makes `hello`
-  advertise a version whose TS counterpart does not exist. The release pair is engine
-  `v2026.9.3` / npm `2026.9.6` (schema `0.18.0`), both published 2026-09-14, replacing npm `2026.9.5`
-  (schema `0.17.0`). Verify registry publication before consumption; a prepared
-  version is not a published artifact. Full per-version history: [`docs/adr/schema.md`](../adr/schema.md)
-  "Schema version history".
+- **Wire changes**: Update the Rust types and `SCHEMA_VERSION` in `cerastream-ipc`
+  with the [IPC schema](../adr/schema.md). Regenerate fixtures with
+  `cargo test -p cerastream-ipc`. Once that commit lands on `main`, sync its
+  fixtures and update the Zod mirror in CeraUI's `packages/cerastream` workspace.
+  No npm publication or installation is required.
+- **Release history**: Engine `v2026.9.3` and npm `2026.9.6` (schema `0.18.0`)
+  were published 2026-09-14. The latter replaced npm `2026.9.5` (schema `0.17.0`).
 
 Where to look:
 

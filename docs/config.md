@@ -7,7 +7,7 @@ persisted file location.
 
 The schema mirrors ceracoder's `src/core/config.c` and extends it with three
 cerastream-only sections. Defaults match `config.c:config_init_defaults`; field
-names align with the `@ceralive/cerastream` IPC contract
+names align with the cerastream IPC contract
 ([`adr/schema.md`](adr/schema.md)).
 
 ## Schema

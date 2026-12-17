@@ -64,7 +64,7 @@ back to eligible notifies immediately.
 
 ## Connect-error codes → which window is in play
 
-`@ceralive/cerastream`'s `connect()` classifies a connect-phase failure onto
+`@ceraui/cerastream`'s `connect()` classifies a connect-phase failure onto
 `CerastreamConnectionError.code`, and a handshake rejection onto
 `CerastreamRpcError` (numeric + string `dataCode`). Map each to the lifecycle
 window so retry/suppression can decide:

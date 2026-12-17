@@ -4,7 +4,7 @@ The engine-side U6 prerequisite is implemented. Engine **2026.9.3** and bindings
 **2026.9.6** are the release pair for
 [`schema 0.18.0`](../adr/schema.md#0180--current-session-switch-targets).
 Consumer integration and the ten UI-driven board cycles are not claimed.
-Registry publication must be verified before a consumer pins the bindings.
+For new wire changes, merge the producer first, then sync CeraUI's `packages/cerastream` fixtures.
 
 ## Session authority
 

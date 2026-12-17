@@ -42,7 +42,7 @@ headroom — enough for one further ~1 s registration retry under loss AND a han
 over a lossy high-RTT bond (~11× the margin the default allowed). The ceiling is
 CeraUI's `start` JSON-RPC deadline: `apps/backend/src/modules/streaming/
 cerastream-backend.ts` builds its client with no `requestTimeoutMs` override, so the
-`@ceralive/cerastream` default of **10 000 ms** applies. A connect budget at or near
+`@ceraui/cerastream` default of **10 000 ms** applies. A connect budget at or near
 that deadline would make the CLIENT time out first on every failed connect, replacing
 the real SRT reject reason with an opaque RPC timeout — strictly worse observability
 than the bug being fixed. 6000 ms clears the floor and stays ~4 s inside the ceiling.

@@ -64,7 +64,7 @@ const DIRECT_CONNECT_TIMEOUT_MS: i32 = 3_000;
 ///   further ~1 s registration retry under loss AND a handshake over a lossy
 ///   high-RTT bond. That is ~11× the margin the 3000 ms default allowed.
 /// * **Ceiling** — CeraUI abandons the `start` JSON-RPC call after 10 s (the
-///   `@ceralive/cerastream` client default, which the streaming backend does not
+///   `@ceraui/cerastream` client default, which the streaming backend does not
 ///   override). A budget at or near that deadline would make the CLIENT time out
 ///   first on every failed connect, replacing the real SRT reject reason with an
 ///   opaque RPC timeout — strictly worse observability than the bug being fixed.
@@ -657,7 +657,7 @@ mod connect_timeout_tests {
     const HANDSHAKE_HEADROOM_MS: i32 = 3_000;
 
     /// CeraUI abandons the `start` JSON-RPC call at this deadline (the
-    /// `@ceralive/cerastream` client default, not overridden by its streaming
+    /// `@ceraui/cerastream` client default, not overridden by its streaming
     /// backend). A connect budget that reaches it makes the client time out first,
     /// hiding the real SRT reject reason behind an opaque RPC timeout.
     const CERAUI_START_RPC_DEADLINE_MS: i32 = 10_000;

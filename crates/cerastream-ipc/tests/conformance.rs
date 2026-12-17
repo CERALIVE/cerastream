@@ -1,15 +1,15 @@
 //! Cross-language conformance fixtures (ADR-0002 / schema.md).
 //!
 //! This test is the single source of the shared corpus: it serializes a canonical
-//! sample of every v1 message (params + result), the `hello` handshake, all nine
+//! sample of every v1 message (params + result), the `hello` handshake, all
 //! events, and the three envelope shapes, writing each to
-//! `bindings/typescript/fixtures/ipc/` plus a `manifest.json` index.
+//! `crates/cerastream-ipc/tests/fixtures/ipc/` plus a `manifest.json` index.
 //!
 //! Cross-conformance is proven in **both** directions over the same bytes:
 //!   * Rust → here: every fixture round-trips (serialize, read back, deserialize
 //!     into the typed value, and re-serialize stably).
-//!   * TS  → bindings `bun test` (`ipc-conformance.test.ts`) parses every fixture
-//!     against the matching Zod schema and re-encodes it stably.
+//!   * CeraUI's `packages/cerastream` syncs this corpus. Its `ipc-conformance.test.ts`
+//!     parses each fixture with the Zod mirror and re-encodes it stably.
 //!
 //! Output is deterministic (struct field order; pretty-printed) so re-running on a
 //! clean tree produces no diff — the emitted files are the committed fixtures.
@@ -65,7 +65,7 @@ use cerastream_ipc::start_attempt::{
 };
 
 fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bindings/typescript/fixtures/ipc")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ipc")
 }
 
 #[test]

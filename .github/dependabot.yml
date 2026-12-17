@@ -14,10 +14,4 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-  - package-ecosystem: "bun"
-    directory: "/bindings/typescript"
-    schedule:
-      interval: "weekly"
-    groups:
-      bun-bindings:
-        patterns: ["*"]
+  # No bun ecosystem: the TypeScript client moved to CeraUI packages/cerastream; this repository has no bun.lock.

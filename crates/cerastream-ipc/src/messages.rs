@@ -1,8 +1,8 @@
 //! The eight v1 control methods + the `hello` handshake (schema.md "v1 messages").
 //!
-//! Each `serde` type mirrors a Zod schema in `bindings/typescript/src/messages.ts`
-//! / `types.ts` byte-for-byte: the JSON shape on the wire is the contract. Field
-//! names are domain-level snake_case (never engine internals).
+//! Contract: `docs/adr/schema.md`. CeraUI mirrors it in Zod:
+//! <https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream>.
+//! Field names are domain-level snake_case (never engine internals).
 
 use serde::{Deserialize, Serialize};
 
@@ -222,7 +222,7 @@ pub struct HelloParams {
 pub struct HelloResult {
     /// Protocol major the server speaks, e.g. `"cerastream-ipc/1"`.
     pub protocol: String,
-    /// `@ceralive/cerastream` semver (schema source of truth).
+    /// Wire schema version (`SCHEMA_VERSION`).
     pub schema_version: String,
     /// cerastream CalVer build string.
     pub engine_version: String,

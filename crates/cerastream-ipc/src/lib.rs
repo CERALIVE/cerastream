@@ -1,10 +1,9 @@
 //! cerastream-ipc — the public control plane (ADR-0002).
 //!
-//! A JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`. The wire
-//! schema is the public contract shipped as `@ceralive/cerastream`
-//! (`bindings/typescript`); the `serde` types here mirror those Zod schemas
-//! byte-for-byte, guarded by the cross-language conformance fixtures
-//! (`tests/conformance.rs` emits them; the bindings' `bun test` parses them).
+//! A JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`.
+//! The `serde` types here and `docs/adr/schema.md` define the wire contract.
+//! `tests/conformance.rs` emits the fixtures used by the CeraUI Zod mirror:
+//! <https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream>.
 //!
 //! The crate is **standalone**: it defines the [`EngineControl`] seam and does NOT
 //! depend on `cerastream-core`. The engine (Task 29) implements `EngineControl`, so

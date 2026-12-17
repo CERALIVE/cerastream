@@ -57,9 +57,10 @@ shutdown, is in [docs/SERVICE.md](docs/SERVICE.md).
 CeraUI drives the engine over JSON-RPC 2.0 framed as NDJSON on the Unix socket
 `/run/cerastream/control.sock`. The wire contract is
 [docs/adr/schema.md](docs/adr/schema.md) together with
-[ADR-0002](docs/adr/ADR-0002-control-ipc.md). Conformance fixtures live in
-[bindings/typescript/fixtures/ipc](bindings/typescript/fixtures/ipc), and the
-TypeScript client lives in [bindings/typescript](bindings/typescript).
+[ADR-0002](docs/adr/ADR-0002-control-ipc.md).
+CeraLive's TypeScript client lives in [CeraUI](https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream).
+To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
+[crates/cerastream-ipc/tests/fixtures/ipc](crates/cerastream-ipc/tests/fixtures/ipc) is the conformance corpus.
 
 Use the audio identifiers returned by `list-devices`. PipeWire names pass
 through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
@@ -73,7 +74,8 @@ give cerastream a dedicated directory owned by the service account.
 
 CalVer (`YYYY.MINOR.PATCH`), mirroring the CeraUI Debian package convention
 ([`CeraUI/docs/APT_VERSION_CONTROL.md`](https://github.com/CERALIVE/CeraUI/blob/main/docs/APT_VERSION_CONTROL.md)). All
-workspace crates share one version in `[workspace.package]`; the npm bindings package tracks the IPC schema version separately (ADR-0002 §4).
+workspace crates share one version in `[workspace.package]`; the IPC schema version is tracked
+separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schema.md`.
 
 ## Documentation
 
@@ -85,7 +87,7 @@ workspace crates share one version in `[workspace.package]`; the npm bindings pa
 | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
 | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) | control-IPC wire format (JSON-RPC 2.0 / NDJSON over UDS) |
 | [`docs/adr/ADR-0009-transport-survivability.md`](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |
-| [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory (Zod-first) |
+| [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory |
 | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
 | [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |

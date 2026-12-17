@@ -34,6 +34,14 @@ assert_mutation_fails() {
   cp "$root"/ci/cross/target-suite* "$case_dir/ci/cross/" 2>/dev/null || true
 
   case "$name" in
+    missing-client-cache)
+      sed -i '/^      - name: Cache Bun install$/,/^$/d' "$case_dir/.github/workflows/ci.yml"
+      expected="ceraui-client-live:Cache Bun install must use actions/cache@v6"
+      ;;
+    wrong-client-lockfile)
+      sed -i 's|\.ceraui-src/bun\.lock|other/bun.lock|' "$case_dir/.github/workflows/ci.yml"
+      expected="ceraui-client-live Bun lockfile cache key"
+      ;;
     action-v1)
       sed -i '0,/actions\/cache@v6/s//actions\/cache@v1/' "$case_dir/.github/workflows/ci.yml"
       ;;
@@ -182,6 +190,8 @@ assert_mutation_fails() {
   fi
 }
 
+assert_mutation_fails missing-client-cache
+assert_mutation_fails wrong-client-lockfile
 assert_mutation_fails action-v1
 assert_mutation_fails missing-release-target-path
 assert_mutation_fails commented-checkout-guard

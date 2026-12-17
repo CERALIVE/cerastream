@@ -3,7 +3,6 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ci_workflow="$root/.github/workflows/ci.yml"
-bindings_workflow="$root/.github/workflows/publish-bindings.yml"
 release_workflow="$root/.github/workflows/publish-release.yml"
 cargo_registry_path=$'\x7e/.cargo/registry'
 cargo_git_path=$'\x7e/.cargo/git'
@@ -178,16 +177,13 @@ assert_bun_cache() {
   assert_cache_action "$workflow" "$job" "Cache Bun install"
   assert_path "${workflow##*/}:${job} Bun install cache" "$block" "$bun_install_cache_path"
   assert_key_regex "${workflow##*/}:${job} Bun lockfile cache key" "$block" \
-    'runner\.os.*hashFiles.*bun\.lock'
+    "runner\.os.*-bun-ceraui-client-live-.*hashFiles\('\.ceraui-src/bun\.lock'\)"
 }
 
-assert_bun_cache "$ci_workflow" bindings
-assert_bun_cache "$ci_workflow" bindings-live
+assert_bun_cache "$ci_workflow" ceraui-client-live
 assert_cargo_cache "$ci_workflow" rust
-assert_cargo_cache "$ci_workflow" bindings-live
+assert_cargo_cache "$ci_workflow" ceraui-client-live
 assert_cargo_cache "$ci_workflow" boot-parity-generic
-assert_bun_cache "$bindings_workflow" publish
-assert_cargo_cache "$bindings_workflow" publish
 
 for job in rust boot-parity-generic; do
   assert_cache_action "$ci_workflow" "$job" "Cache fallbackswitch plugin build"

@@ -1,8 +1,8 @@
 //! JSON-RPC 2.0 envelope, newline-delimited over the control UDS (ADR-0002 §2).
 //!
-//! These types mirror `bindings/typescript/src/envelope.ts`. The JSON shape on
-//! the wire is the contract — not any Rust type — so the (de)serialization here is
-//! held to the TS Zod schemas by the conformance fixtures (`tests/conformance.rs`).
+//! Contract: `docs/adr/schema.md`. CeraUI mirrors it in Zod:
+//! <https://github.com/CERALIVE/CeraUI/tree/main/packages/cerastream>.
+//! `tests/conformance.rs` guards the serialized envelope shape.
 
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
@@ -35,7 +35,7 @@ impl<'de> Deserialize<'de> for JsonRpcV2 {
     }
 }
 
-/// JSON-RPC request id — a number or a string (`requestId` in the TS bindings).
+/// JSON-RPC request id — a number or a string (`requestId` in CeraUI's client).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestId {

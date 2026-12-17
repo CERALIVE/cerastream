@@ -55,12 +55,12 @@ cargo test --all                 # FALLBACK runner (also runs doctests; nextest 
 cargo clippy -- -D warnings
 cargo fmt --check
 scripts/check_unwrap_audit.sh  # no production `.unwrap()`; cfg(test)-aware
-cd bindings/typescript && bun install && bun run lint && bun run typecheck && bun test && bun run build
+cargo test -p cerastream-ipc
 ```
 
-The npm-published TypeScript bindings pin Bun **1.4.4** in `packageManager`; use that
-runtime locally and in CI. `@types/bun` follows the same **1.4.4** runtime pin,
-preserving the package's existing caret range style.
+The `ceraui-client-live` job builds `ipc-echo-server` and runs CeraUI's live
+client test with the exact Bun version in CeraUI's `packageManager` field.
+See [commands](commands.md) for the local equivalent.
 
 **Test runner: cargo-nextest (Task 24).** `cargo nextest run --all` is the primary
 test runner; it executes each test in its own process and schedules all test
@@ -211,18 +211,6 @@ validated SHA before Cargo runs. A release build can no longer fall back to
 `+unknown`. The historical `v2026.8.6` mismatch, repository policy, failure cleanup,
 and positive/negative tests are documented in
 [`docs/notes/release-integrity.md`](../notes/release-integrity.md).
-
-The TypeScript bindings (`@ceralive/cerastream`, the public IPC contract) build and
-test with the exact Bun **1.4.4** runtime declared in their `packageManager` field:
-
-```bash
-cd bindings/typescript
-bun install
-bun run lint
-bun run typecheck
-bun test
-bun run build
-```
 
 Audio backend selection is additive on the control contract. `start.audio.backend`
 can override persisted `[audio] backend` for one session; absence keeps the persisted

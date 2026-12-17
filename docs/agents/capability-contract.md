@@ -2,7 +2,7 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
-**Verified microphone routes (schema 0.27.0; bindings `2026.11.6`, unreleased).**
+**Verified microphone routes (schema 0.27.0).**
 `MIC_ROUTE_CHECK_FEATURE` (`mic-route-check`) gates `check-mic-routes` and
 `start-verified`. Require the token from the running engine on the same socket
 as the prepared Start. The package version and exported catalog are not
@@ -24,7 +24,7 @@ and `silent-source` Start forms, and `get-audio-mix`. The engine advertises it
 with `audio-mix` only when both `audiomixer` and `volume` are available.
 `ENGINE_FEATURES` is the full catalog, not evidence of runtime support: gate on
 the engine's own `features` array, not on the package version, the schema
-version alone, or an RPC error. Installing the bindings does not update the
+version alone, or an RPC error. Updating the CeraUI client does not update the
 engine. See [the wire contract](../adr/schema.md), schema 0.27.0.
 
 **Lifecycle authority (schema 0.30.0) [EXISTS; host tests only].** Require the
@@ -86,9 +86,9 @@ Confirmed rollback targets retain the same USB identity used by the barrier.
 Only an identity match relocates a confirmed target; a reused path alone never
 does. A failed candidate restores that target and accepts its actual explicit
 selection before reporting `reverted`.
-Bindings `2026.11.2` (published 2026-11-16) carry this schema. Installing them
-doesn't upgrade a device engine; the implementing engine release is separate and
-not yet published. See
+Bindings `2026.11.2` (published 2026-11-16) carried this schema. Updating the
+CeraUI workspace client doesn't upgrade a device engine. The implementing
+engine release is separate and not yet published. See
 [the wire contract](../adr/schema.md#0240--capture-selection-clears).
 
 **Audio mix and free geometry wire types (schema 0.23.0) [PARTIAL].**
@@ -126,7 +126,7 @@ layout nick and sink-pad `xpos`. Audio mix and its bounds are emitted only when
 both `audiomixer` and `volume` factories exist. The capability snapshots remove
 this host-dependent key and token before comparison; their bytes stay unchanged.
 Bindings `2026.11.1`, published 2026-11-14, carry schema `0.23.0`. Consumers use
-these types from that registry artifact or later.
+these types from CeraUI `packages/cerastream`.
 Gate audio inputs and live mix controls on the emitted `audio-mix` token and
 `audio_mix` bounds; gate a free rectangle on the emitted `composition-geometry`
 token. The exported catalog alone is not evidence that either feature is available.
@@ -149,7 +149,7 @@ codec announcements carry the same reason as the session's status heartbeats.
 Both fields are optional open strings: legacy payloads omit them, and a future
 codec or reason must not cause a binding to reject an otherwise valid report.
 Bindings `2026.11.0`, published 2026-11-13, carry these fields; consumers read
-them from that registry artifact or later.
+them through the CeraUI client.
 Host tests do not qualify any hardware tuple.
 
 **Live switchability is session truth (schema 0.18.0).**
@@ -162,7 +162,7 @@ before clearing degradation or reporting recovery. Automatic selection requires
 both an existing pad and an accepted FSM transition before changing the pad or
 `Session.active`; a refused transition must never produce a promotion notice.
 Bindings version `2026.9.6`, published 2026-09-14, replaces the unpublished `2026.9.6-rc.0` staging marker;
-no consumer may link this checkout to cross the publication boundary.
+no consumer may link this checkout to obtain wire types.
 Synthetic A/ball is explicitly `bt709`; B/SMPTE is explicitly `2:4:7:1`. The latter
 reaches the raw encoder boundary locally, but the Rockchip plugin's missing sRGB
 transfer case still blocks muxed-VUI U6 (todo 33). No hardware qualification is
@@ -282,6 +282,6 @@ discrete and range caps keeps everything it can legitimately report.
 
 Schema `0.22.0` adds the engine's automatic output codec
 (`encoder.default_codec`) and its session decision (`active_encode.route_reason`).
-Published bindings `2026.11.0` carry schema `0.22.0`; consumers need that version
+Published bindings `2026.11.0` carry schema `0.22.0`; consumers need schema `0.22.0`
 or later before using these fields. Existing codec offers and passthrough settings are unchanged.
 See the [capability contract](capability-contract.md).

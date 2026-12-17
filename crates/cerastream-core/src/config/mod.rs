@@ -4,7 +4,7 @@
 //! and extends it with cerastream-only sections (`[ipc] [preview] [switching]
 //! [audio]`).
 //! Defaults match `config.c:config_init_defaults`; field names align with the
-//! `@ceralive/cerastream` IPC contract (ADR-0002 / `docs/adr/schema.md`).
+//! cerastream IPC contract (ADR-0002 / `docs/adr/schema.md`).
 //!
 //! Two formats are supported: **TOML** (native, read+write) and **INI** (legacy
 //! ceracoder, read-only — migrated to TOML via [`migrate_file`]). There is no
