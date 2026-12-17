@@ -32,4 +32,4 @@ Tests exercise the compositor only through the property recorder. No
 rgacompositor plugin or RK3588 board is available on the host. Pad-property
 application and rendered output on hardware remain unqualified. The geometry
 wire types first shipped in published package `2026.11.1` (schema `0.23.0`);
-consumers need that version or later before using them.
+consumers need schema `0.23.0` or later before using them.

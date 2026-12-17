@@ -86,9 +86,9 @@ Confirmed rollback targets retain the same USB identity used by the barrier.
 Only an identity match relocates a confirmed target; a reused path alone never
 does. A failed candidate restores that target and accepts its actual explicit
 selection before reporting `reverted`.
-Bindings `2026.11.2` (published 2026-11-16) carry this schema. Installing them
-doesn't upgrade a device engine; the implementing engine release is separate and
-not yet published. See
+Bindings `2026.11.2` (published 2026-11-16) carried this schema. Updating the
+CeraUI workspace client doesn't upgrade a device engine. The implementing
+engine release is separate and not yet published. See
 [the wire contract](../adr/schema.md#0240--capture-selection-clears).
 
 **Audio mix and free geometry wire types (schema 0.23.0) [PARTIAL].**

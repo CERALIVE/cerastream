@@ -7,9 +7,12 @@ completes its recovery FSM transition before returning to the roster; automatic
 promotion never changes the pad or reports a selection the FSM refused.
 A capture row reports the negotiated source dimensions and frame rate before
 scaling or retiming. If the source mode is unknown, the mode fields are omitted.
-The release pair is engine **2026.9.3** / bindings **2026.9.6**, carrying schema
-**0.18.0**; consumers must install the published registry artifact, never a local
-link. Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
+Engine **2026.9.3** and bindings **2026.9.6** shipped schema **0.18.0**.
+For new fields, merge the Rust wire types, [schema](adr/schema.md) and generated
+fixtures first. Then sync those fixtures and update the Zod mirror in CeraUI's
+`packages/cerastream` workspace. Do not publish or install an npm client.
+
+Synthetic `a`/`b` legs now carry explicit `bt709`/`2:4:7:1`
 colour respectively. The Rockchip encoder's missing sRGB transfer mapping still
 blocks the muxed-VUI assertion; this is not a U6 pass. See
 [`session switching and colour limits`](notes/session-switch-targets.md).
