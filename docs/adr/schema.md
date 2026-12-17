@@ -2240,8 +2240,10 @@ at 8 and `EVENT_TOPICS` at 9. npm version: `2026.9.10`, published
 identified raw path) and `unknown` (no usable capture format). Existing `camlink`
 remains, now requiring USB `0fd9:0066` and corroborating card identity. Neither new
 value is a selectable capture mode. npm version: `2026.9.9`, published 2026-09-18.
-Old closed-enum validators reject these values: update both CeraUI consumers to
-that version or later before deploying the emitter. See
+Old closed-enum validators reject these values. After the engine change merges
+to `main`, sync its fixtures and update the Zod mirror in CeraUI's shared
+`packages/cerastream` workspace. Deploy compatible CeraUI before or alongside
+the engine that emits these values. See
 [the decision](../notes/uvc-raw-classification.md) for the no-new-pipeline policy.
 
 ### 0.18.0 — current-session switch targets
