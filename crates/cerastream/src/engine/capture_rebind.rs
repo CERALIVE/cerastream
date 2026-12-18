@@ -30,7 +30,7 @@ use super::capture_resilience::recovery_lanes::{
     dedupe_rejoins, repromote_due, should_reset_on_added, RecoveryLane,
 };
 use super::capture_resilience::{
-    capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice,
+    capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice, identity_conflicts,
     plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, ActiveIntent,
     CaptureLegOutcome, CaptureStartPlan, LegReadiness, OwnedCaptureLegBuild, StartOrigin,
 };
@@ -597,8 +597,16 @@ impl Engine {
             // absent from the v4l2 registry for as long as the leg holds it.
             // Counting it present is what stops this tick reading the engine's
             // OWN open as an unplug and tearing the leg down (see `held_devices`).
-            let present = merge_held(registry, &session.held_devices());
-            let present_ids: Vec<String> = present.iter().map(|d| d.id.clone()).collect();
+            let held = session.held_devices();
+            let present = merge_held(registry, &held);
+            // Removal and addition can both happen between registry snapshots.
+            // A live libuvc leg still owns its camera even if the kernel reuses
+            // the node it released. Its element reports the actual loss.
+            let present_ids: Vec<String> = present
+                .iter()
+                .filter(|d| held.iter().any(|h| h.id == d.id) || !session.identity_changed(d))
+                .map(|d| d.id.clone())
+                .collect();
 
             let live_capture: Vec<String> = session
                 .legs
@@ -650,9 +658,13 @@ impl Engine {
 
             let present_identity: Vec<(String, Option<String>)> = present
                 .iter()
+                .filter(|d| !session.legs.iter().any(|leg| leg.id == d.id))
                 .map(|d| (d.id.clone(), stable_identity(d)))
                 .collect();
             for device in &present {
+                // A live libuvc leg owns the pad even when a new camera
+                // occupies the kernel node during the stability dwell.
+                let device = held.iter().find(|h| h.id == device.id).unwrap_or(device);
                 if session.maybe_promote_operator_active(device, now, edits) {
                     notices.push(capture_promoted_notice(&device.id));
                     break;
@@ -673,9 +685,6 @@ impl Engine {
                 let Some(device) = present.iter().find(|d| d.id == rj.present_id) else {
                     continue;
                 };
-                if session.legs.iter().any(|leg| leg.id == device.id) {
-                    continue;
-                }
                 let route_id = rj
                     .cleared_degraded_id
                     .as_deref()
@@ -791,6 +800,11 @@ impl Session {
             return false;
         };
         let sid = stable_identity(device);
+        // replace_route moves the intended id on a successful renumber.
+        // Another live route can advertise the very same serial.
+        if intent.id != device.id {
+            return false;
+        }
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
@@ -808,14 +822,14 @@ impl Session {
         if let Some(ctx) = self.rebind.as_mut() {
             ctx.operator_active = Some(ActiveIntent {
                 id: device.id.clone(),
-                stable_id: sid,
+                stable_id: sid.or(intent.stable_id),
             });
         }
         true
     }
 
     /// A degraded leg id's remembered reboot-stable identity (for renumber matching).
-    fn remembered_identity(&self, id: &str) -> Option<String> {
+    pub(super) fn remembered_identity(&self, id: &str) -> Option<String> {
         self.rebind
             .as_ref()
             .and_then(|c| c.identities.get(id).cloned())

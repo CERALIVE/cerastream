@@ -2704,3 +2704,6 @@ fn the_composition_latch_is_cleared_so_a_later_secondary_failure_still_degrades(
 
     teardown_live_session(&engine);
 }
+
+#[path = "camera_identity.rs"]
+mod camera_identity;

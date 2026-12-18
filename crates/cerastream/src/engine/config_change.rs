@@ -269,7 +269,10 @@ impl Engine {
         let projection = super::intent::project(
             &merged,
             suspension,
-            self.source_default_resolution(&merged)?,
+            self.source_default_resolution(
+                &merged,
+                super::capture_resilience::StartOrigin::Operator,
+            )?,
         );
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`

@@ -44,14 +44,17 @@ pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str
     let Ok(discovery) = engine.device_registry.try_lock() else {
         return false;
     };
+    // A live libuvc leg releases its V4L2 node, which can be reused.
+    let leg = session
+        .legs
+        .iter()
+        .find(|leg| leg.is_capture && leg.id == id);
+    if leg.is_some_and(|leg| leg.held_device.is_some()) {
+        return false;
+    }
     match discovery.get(id) {
-        Some(row) => row.kind != DeviceKind::Video,
-        // A live libuvc leg hides its own V4L2 node.
-        None => session
-            .legs
-            .iter()
-            .find(|leg| leg.is_capture && leg.id == id)
-            .is_some_and(|leg| leg.held_device.is_none()),
+        Some(row) => row.kind != DeviceKind::Video || session.identity_changed(row),
+        None => leg.is_some(),
     }
 }
 

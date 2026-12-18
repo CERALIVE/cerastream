@@ -239,7 +239,7 @@ stateDiagram-v2
     FAILING  --> STANDBY  : health restored after failover\n(another source took ACTIVE)
     FAILING  --> DEAD     : grace period exhausted\nor device removed
 
-    DEAD     --> PRE_ROLL : device re-attached\n(video inventory update)
+    DEAD     --> PRE_ROLL : device re-attached\n(no conflicting stable identity)
 
     note right of ACTIVE
         Switch contract: fallbackswitch

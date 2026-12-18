@@ -168,6 +168,11 @@ pub(crate) fn reconcile_capture_legs(
     RebindActions { teardown }
 }
 
+/// Missing metadata still permits a same-node match. A known conflict never does.
+pub(super) fn identity_conflicts(known: Option<&str>, found: Option<&str>) -> bool {
+    matches!((known, found), (Some(a), Some(b)) if a != b)
+}
+
 /// The operator's intended active capture source, tracked distinctly from
 /// [`super::Session::active`] (the CURRENT active leg). `id` is the engine device
 /// id the operator selected; `stable_id` is its reboot-stable hardware identity
@@ -183,7 +188,7 @@ impl ActiveIntent {
     /// reboot-stable identity wins (survives a renumber), else the literal id.
     pub(crate) fn matches(&self, id: &str, stable_id: Option<&str>) -> bool {
         match (self.stable_id.as_deref(), stable_id) {
-            (Some(want), Some(have)) if want == have => true,
+            (Some(want), Some(have)) => want == have,
             _ => self.id == id,
         }
     }
@@ -242,12 +247,20 @@ pub(crate) fn match_renumbered_returns(
         let Some(want) = identity_of(degraded_id) else {
             continue;
         };
-        let successor = present.iter().find(|(pid, psid)| {
+        if present
+            .iter()
+            .any(|(id, sid)| id == degraded_id && sid.as_ref() == Some(&want))
+        {
+            continue;
+        }
+        // Never move onto another lost route's reserved pad. If multiple
+        // new nodes have this identity we cannot tell which camera returned.
+        let mut successors = present.iter().filter(|(pid, psid)| {
             pid != degraded_id
                 && !degraded_ids.iter().any(|d| d == pid)
                 && psid.as_deref() == Some(want.as_str())
         });
-        if let Some((present_id, _)) = successor {
+        if let (Some((present_id, _)), None) = (successors.next(), successors.next()) {
             out.push(RenumberedReturn {
                 degraded_id: degraded_id.clone(),
                 present_id: present_id.clone(),
@@ -273,16 +286,22 @@ pub(crate) fn plan_rejoins(
     identity_of: impl Fn(&str) -> Option<String>,
     probe_due: impl Fn(&str) -> bool,
 ) -> Vec<Rejoin> {
+    let moved = match_renumbered_returns(degraded_ids, present, &identity_of, &probe_due);
     let mut out: Vec<Rejoin> = degraded_ids
         .iter()
-        .filter(|id| present.iter().any(|(pid, _)| pid == *id))
-        .filter(|id| probe_due(id))
+        .filter(|id| probe_due(id) && !moved.iter().any(|r| r.degraded_id == **id))
+        .filter(|id| {
+            let known = identity_of(id);
+            present.iter().any(|(pid, sid)| {
+                pid == *id && !identity_conflicts(known.as_deref(), sid.as_deref())
+            })
+        })
         .map(|id| Rejoin {
             present_id: id.clone(),
             cleared_degraded_id: None,
         })
         .collect();
-    for r in match_renumbered_returns(degraded_ids, present, identity_of, probe_due) {
+    for r in moved {
         out.push(Rejoin {
             present_id: r.present_id,
             cleared_degraded_id: Some(r.degraded_id),
