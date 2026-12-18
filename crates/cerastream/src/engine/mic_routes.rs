@@ -68,6 +68,9 @@ pub(super) struct ProofState {
     observer: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     pub(super) timing: timing::StartupTrace,
+    /// Each graph's close bound; unset, closes wait `RELEASE_WAIT` as in production.
+    #[cfg(test)]
+    pub(super) close_wait: Option<Duration>,
     #[cfg(test)]
     after_snapshot: parking_lot::Mutex<Option<tests::ObservationPause>>,
     #[cfg(test)]
@@ -99,6 +102,8 @@ impl ProofState {
             observer: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             timing: Default::default(),
+            #[cfg(test)]
+            close_wait: None,
             #[cfg(test)]
             after_snapshot: parking_lot::Mutex::new(None),
             #[cfg(test)]

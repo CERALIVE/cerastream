@@ -18,6 +18,9 @@ pub(in crate::engine) const RELEASE_WAIT: Duration = Duration::from_millis(250);
 pub(in crate::engine) struct CaptureRelease {
     #[cfg(test)]
     pub(in crate::engine) timing: super::timing::StartupTrace,
+    /// A test that is not about the close bound can lift it for its own engine.
+    #[cfg(test)]
+    pub(in crate::engine) close_wait: Option<Duration>,
     elements: Mutex<Vec<Retained>>,
     pending: Mutex<Vec<Pending>>,
     inventory: Arc<InventoryReads>,
@@ -321,7 +324,11 @@ impl CaptureRelease {
     }
 
     pub(in crate::engine) fn close(&self, element: &impl IsA<gst::Element>) -> bool {
-        self.close_until(element, self.deadline(RELEASE_WAIT))
+        #[cfg(test)]
+        let wait = self.close_wait.unwrap_or(RELEASE_WAIT);
+        #[cfg(not(test))]
+        let wait = RELEASE_WAIT;
+        self.close_until(element, self.deadline(wait))
     }
 
     fn close_until(&self, element: &impl IsA<gst::Element>, until: Instant) -> bool {

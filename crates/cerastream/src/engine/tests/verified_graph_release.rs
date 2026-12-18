@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::mic_routes::RELEASE_WAIT;
 use gst::glib;
 use gst::subclass::prelude::*;
 use std::sync::mpsc;
@@ -6,6 +7,19 @@ use std::sync::mpsc;
 struct CloseGate {
     entered: oneshot::Sender<()>,
     resume: mpsc::Receiver<()>,
+}
+
+/// A live tone whose close from READY to NULL waits at `gate`.
+fn gated_tone(gate: CloseGate) -> gst::Element {
+    let bin = gst::Bin::new();
+    let input = tone();
+    let held = glib::Object::new::<UnlinkableSource>();
+    *held.imp().close.lock() = Some(gate);
+    bin.add(&held).unwrap();
+    bin.add(&input).unwrap();
+    let pad = gst::GhostPad::with_target(&input.static_pad("src").unwrap()).unwrap();
+    bin.add_pad(&pad).unwrap();
+    bin.upcast()
 }
 
 mod imp {
@@ -426,5 +440,91 @@ async fn post_ready_assembly_failure_fences_retry_and_meter_backend_restore_unti
     assert_eq!(engine.monitor_backend(), Some(AudioBackend::Pipewire));
     started(&launch(&mut peer, audio, FIRST).await);
     assert_eq!(opens.load(Ordering::Acquire), 4);
+    stop(&mut peer).await;
+}
+
+/// The verified probe close keeps its production bound. A close held past
+/// `RELEASE_WAIT` refuses Start at exactly that stage and stays owned; once it
+/// reaches NULL, the same engine starts again.
+#[tokio::test]
+async fn a_verified_probe_close_held_past_its_bound_refuses_start_and_recovers() {
+    assert_eq!(RELEASE_WAIT, Duration::from_millis(250));
+    let fixture = Fixture::new();
+    let (mut engine, _) = test_engine(&fixture, AudioBackend::Alsa);
+    let timing = &mut Arc::get_mut(engine.mic_proof.as_mut().unwrap())
+        .unwrap()
+        .timing;
+    timing.enable();
+    let timing = timing.clone();
+    let (closing, mut entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    let gate = Mutex::new(Some(CloseGate {
+        entered: closing,
+        resume: blocked,
+    }));
+    let probe = Arc::new(Mutex::new(None));
+    let held = Arc::clone(&probe);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&opens);
+    fixture.open_with(&engine, move |_| {
+        // The first open is the probe; its close waits until this test resumes it.
+        if count.fetch_add(1, Ordering::AcqRel) == 0 {
+            let source = gated_tone(gate.lock().take().unwrap());
+            *held.lock() = Some(source.clone());
+            return Ok(source);
+        }
+        Ok(tone())
+    });
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    let audio = json!({"device":"hw:CARD=Mic4","codec":"opus"});
+
+    let report = timing.launch("held probe close", false);
+    let reply = launch(&mut peer, audio.clone(), FIRST).await;
+    let stages = report.stages();
+    assert_eq!(
+        reply["error"]["message"], "invalid params: mic-route-proof-unavailable",
+        "{reply}"
+    );
+    timeout(Duration::from_secs(3), &mut entered)
+        .await
+        .expect("the probe close reached the gate")
+        .unwrap();
+    let names: Vec<_> = stages.iter().map(|(_, stage)| *stage).collect();
+    assert!(
+        names.ends_with(&[
+            "probe PLAYING; closing",
+            "native worker receipt deadline reached",
+            "NULL missing worker receipt",
+            "probe close or deadline refused",
+        ]),
+        "{names:?}"
+    );
+    let waited = stages[stages.len() - 3]
+        .0
+        .saturating_sub(stages[stages.len() - 4].0);
+    assert!(waited >= RELEASE_WAIT, "refused after {waited:?}");
+    assert_eq!(opens.load(Ordering::Acquire), 1, "the program never opened");
+    assert!(
+        engine.inner.lock().retiring.is_some(),
+        "the held close stays owned"
+    );
+    drop(report);
+
+    resume.send(()).unwrap();
+    {
+        let _lifecycle = engine.lifecycle.lock().await;
+        timeout(Duration::from_secs(3), engine.await_session_retirement())
+            .await
+            .expect("the late close released its slot");
+    }
+    assert!(engine.inner.lock().retiring.is_none());
+    assert_eq!(
+        probe.lock().as_ref().unwrap().current_state(),
+        gst::State::Null
+    );
+    started(&launch(&mut peer, audio, FIRST).await);
+    assert_eq!(opens.load(Ordering::Acquire), 3);
     stop(&mut peer).await;
 }

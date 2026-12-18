@@ -73,7 +73,12 @@ bridge closes independently of an unrelated pending native job.
 For a graph with verified local audio, GOP, hardware encoder and video frame
 preflights share the build deadline with audio probes, READY opens, bridge
 transitions and first-buffer waits across every leg. Native cleanup remains
-owned after expiry. Neither backend is enabled by the synthetic evidence.
+owned after expiry. The verified probe close is bounded by 250 ms
+(`RELEASE_WAIT`): a close not confirmed at NULL by then refuses Start as
+`mic-route-proof-unavailable` and stays owned until NULL. Engine unit tests
+whose subject is not this bound may lift it for their own engine only; a
+separate test holds a close past 250 ms. Neither backend is enabled by the
+synthetic evidence.
 See the
 [wire contract](../adr/schema.md#check-mic-routes).
 

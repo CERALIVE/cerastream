@@ -1,6 +1,6 @@
 //! Private to one synthetic engine. Never retain proof bytes or device reports.
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -41,6 +41,17 @@ pub(in crate::engine) struct LaunchReport {
     leg: &'static str,
     recycled: bool,
     start: Instant,
+}
+
+impl LaunchReport {
+    /// The stages noted so far, as offsets from this launch's start.
+    pub(in crate::engine) fn stages(&self) -> Vec<(Duration, &'static str)> {
+        self.stages
+            .lock()
+            .iter()
+            .map(|(at, stage)| (at.saturating_duration_since(self.start), *stage))
+            .collect()
+    }
 }
 
 impl Drop for LaunchReport {

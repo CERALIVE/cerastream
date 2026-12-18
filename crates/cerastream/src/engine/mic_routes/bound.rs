@@ -90,6 +90,7 @@ impl BoundAudio {
             let mut release = release;
             if let Some(local) = &self.local {
                 release.timing = local.state.timing.clone();
+                release.close_wait = local.state.close_wait;
                 release.timing.note("begin graph build");
             }
             release

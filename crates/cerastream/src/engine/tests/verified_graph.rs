@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::mic_routes::tests::{Fixture, FIRST, SECOND};
+use crate::engine::mic_routes::VERIFIED_PROBE_MAX;
 use parking_lot::Mutex;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::{oneshot, Notify};
@@ -29,6 +30,18 @@ pub(super) fn test_engine(fixture: &Fixture, backend: AudioBackend) -> (Engine, 
     let mut engine = fixture.routed_engine(backend);
     let output = Arc::new(Output::default());
     fixture.set_transport(&mut engine, output.clone());
+    (engine, output)
+}
+
+/// For tests whose subject is not the verified probe-close bound: each close
+/// may use the rest of the probe's own budget, so a host stall past
+/// `RELEASE_WAIT` cannot refuse their Start. The production bound stays proven
+/// by `release::a_verified_probe_close_held_past_its_bound_refuses_start_and_recovers`.
+fn stall_tolerant_engine(fixture: &Fixture, backend: AudioBackend) -> (Engine, Arc<Output>) {
+    let (mut engine, output) = test_engine(fixture, backend);
+    Arc::get_mut(engine.mic_proof.as_mut().unwrap())
+        .unwrap()
+        .close_wait = Some(VERIFIED_PROBE_MAX);
     (engine, output)
 }
 
@@ -155,7 +168,7 @@ async fn stop(peer: &mut Peer) {
 #[tokio::test]
 async fn unchanged_pipewire_roster_keeps_serial_and_recycled_row_refuses_rebuild() {
     let fixture = Fixture::new();
-    let (engine, _) = test_engine(&fixture, AudioBackend::Pipewire);
+    let (engine, _) = stall_tolerant_engine(&fixture, AudioBackend::Pipewire);
     let targets = Arc::new(Mutex::new(Vec::new()));
     let opened = Arc::clone(&targets);
     fixture.open_with(&engine, move |spec| {
@@ -241,7 +254,7 @@ async fn unchanged_pipewire_roster_keeps_serial_and_recycled_row_refuses_rebuild
 async fn verified_mix_rebind_after_silence_keeps_the_binding_and_refuses_recycled_attachment() {
     for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
         let fixture = Fixture::new();
-        let (engine, _) = test_engine(&fixture, backend);
+        let (engine, _) = stall_tolerant_engine(&fixture, backend);
         let targets = Arc::new(Mutex::new(Vec::new()));
         let opened = Arc::clone(&targets);
         let (property, exact) = match backend {
@@ -299,7 +312,7 @@ async fn verified_mix_rebind_after_silence_keeps_the_binding_and_refuses_recycle
 async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs() {
     for recycled in [false, true] {
         let fixture = Fixture::new();
-        let (mut engine, output) = test_engine(&fixture, AudioBackend::Alsa);
+        let (mut engine, output) = stall_tolerant_engine(&fixture, AudioBackend::Alsa);
         let timing = &mut Arc::get_mut(engine.mic_proof.as_mut().unwrap())
             .unwrap()
             .timing;
@@ -394,7 +407,7 @@ async fn retained_backend_check_and_start_work_against_opposite_defaults() {
         ),
     ] {
         let fixture = Fixture::new();
-        let (engine, _) = test_engine(&fixture, retained);
+        let (engine, _) = stall_tolerant_engine(&fixture, retained);
         engine.cfg.lock().audio.backend = default;
         engine.apply_audio_backend(default).unwrap();
         let factories = Arc::new(Mutex::new(Vec::new()));
