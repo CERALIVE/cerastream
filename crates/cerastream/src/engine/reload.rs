@@ -394,7 +394,7 @@ fn commit_bitrate(
     };
     if let Some(bounds) = proposed {
         let live = session.bounds.clone();
-        let _writer = live.writer.lock();
+        let mut writer = live.writer.lock();
         if session.standby_saved_bounds.is_none() {
             // A reload can repeat the ceiling while changing an unrelated field.
             // A rebuilt encoder can still report zero before its first tick.
@@ -415,7 +415,7 @@ fn commit_bitrate(
                 floor_bitrate_kbps(target, bounds.min_kbps),
             )?;
         }
-        inner.commit_live_bounds(bounds);
+        inner.commit_live_bounds(bounds, &mut writer);
     }
     Ok((Some(BitrateControl::Encoder), None))
 }

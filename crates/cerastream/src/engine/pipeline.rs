@@ -382,12 +382,17 @@ pub(crate) fn bitrate_loop(
             ack_total: 0,
         };
         let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
-        let writer = bounds.writer.lock();
-        let (current, standby) = bounds.snapshot();
-        if live != Some((current, standby)) {
+        let mut writer = bounds.writer.lock();
+        let pending = writer.take();
+        let (current, standby_ceiling) = bounds.snapshot();
+        let standby = standby_ceiling.is_some();
+        if pending.is_some() || live != Some((current, standby)) {
             let min = current.min_bps_i32();
             let max = current.max_bps_i32();
             if live.is_some_and(|(_, was_standby)| !was_standby && !standby) {
+                if let Some(clamp) = pending.filter(|range| *range != current) {
+                    runner.retune(clamp.min_bps_i32(), clamp.max_bps_i32());
+                }
                 runner.retune(min, max);
             } else {
                 // Initial snapshot and standby transitions start a fresh run.
@@ -396,7 +401,6 @@ pub(crate) fn bitrate_loop(
             live = Some((current, standby));
         }
         let min_kbps = current.min_kbps;
-        let cur_max = current.max_bps_i32();
         let out = runner.step(&input);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
         if let Err(error) = apply_bitrate(target_kbps) {
@@ -417,7 +421,7 @@ pub(crate) fn bitrate_loop(
                 bus.publish(Event::Bitrate {
                     seq: 0,
                     current_bitrate: target_kbps,
-                    max_bitrate: (cur_max / 1000).max(0) as u32,
+                    max_bitrate: standby_ceiling.unwrap_or(current.max_kbps),
                 });
             }
         }

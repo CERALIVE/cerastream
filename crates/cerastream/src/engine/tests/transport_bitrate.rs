@@ -290,6 +290,46 @@ fn live_ceiling_edits_preserve_backoff() {
 }
 
 #[test]
+fn restoring_the_ceiling_between_ticks_keeps_the_intervening_clamp() {
+    use crate::engine::{Engine, Session};
+    use cerastream_ipc::messages::SetBitrateParams;
+
+    gst::init().unwrap();
+    for algorithm in [BalancerAlgorithm::Adaptive, BalancerAlgorithm::Aimd] {
+        let (pacing, paused) = std::sync::mpsc::sync_channel(0);
+        let mut transport = SimulatedTransport::new(pressure());
+        transport.pacing = Some(pacing);
+        let transport = Arc::new(transport);
+        let engine = Engine::new(Config::default(), cerastream_hal::HardwareKind::Generic);
+        let session = Session::fake(transport.clone());
+        let encoder = session.encoder.clone().unwrap();
+        let property = session.bitrate_property;
+        encoder.set_property(property, 6_000_u32);
+        let bounds = session.bounds.clone();
+        engine.inner.lock().session = Some(session);
+        let handle = thread::spawn(move || {
+            run_loop(algorithm, transport, bounds, |values| values.len() == 2)
+        });
+        let resume = paused.recv_timeout(Duration::from_secs(3)).unwrap();
+        for max_bitrate in [1_000, 6_000] {
+            engine
+                .set_bitrate_impl(&SetBitrateParams { max_bitrate })
+                .unwrap();
+        }
+        assert_eq!(encoder.property::<u32>(property), 1_000);
+        resume.send(()).unwrap();
+        paused
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .send(())
+            .unwrap();
+        let applied = handle.join().unwrap();
+        assert!(applied[0] > 1_000);
+        assert_eq!(applied[1], 1_000, "{algorithm:?}");
+    }
+}
+
+#[test]
 fn only_temporary_standby_restarts_the_controller_at_the_ceiling() {
     for standby in [false, true] {
         let transport = Arc::new(SimulatedTransport::new(TransportStats {
@@ -306,7 +346,7 @@ fn only_temporary_standby_restarts_the_controller_at_the_ceiling() {
             Arc::clone(&bounds),
             |values| {
                 match values.len() {
-                    1 if standby => bounds.standby(300),
+                    1 if standby => bounds.standby(300, 6_000),
                     1 => bounds.set(BitrateBounds::new(300, 300)),
                     2 => bounds.set(BitrateBounds::new(300, 6_000)),
                     _ => {}
@@ -325,6 +365,15 @@ fn only_temporary_standby_restarts_the_controller_at_the_ceiling() {
 
 #[test]
 fn a_delayed_pacing_call_cannot_publish_an_old_ceiling_after_an_edit() {
+    check_published_ceiling(false);
+}
+
+#[test]
+fn standby_ticks_report_the_edited_ceiling_not_the_temporary_floor() {
+    check_published_ceiling(true);
+}
+
+fn check_published_ceiling(standby: bool) {
     use crate::engine::{Engine, Session};
     use cerastream_ipc::messages::SetBitrateParams;
 
@@ -334,7 +383,10 @@ fn a_delayed_pacing_call_cannot_publish_an_old_ceiling_after_an_edit() {
     transport.pacing = Some(pacing);
     let transport: Arc<dyn Transport> = Arc::new(transport);
     let engine = Engine::new(Config::default(), cerastream_hal::HardwareKind::Generic);
-    let session = Session::fake(transport.clone());
+    let mut session = Session::fake(transport.clone());
+    if standby {
+        session.enter_standby_bitrate_floor();
+    }
     let bounds = session.bounds.clone();
     engine.inner.lock().session = Some(session);
     let bus = EventBus::new();
@@ -366,12 +418,30 @@ fn a_delayed_pacing_call_cannot_publish_an_old_ceiling_after_an_edit() {
         let resume = paused.recv_timeout(Duration::from_secs(3)).unwrap();
         while let Ok(event) = events.try_recv() {
             match event.params {
-                Event::SrtStats { .. } => periodic = true,
+                Event::SrtStats { .. } => {
+                    let Event::Bitrate {
+                        current_bitrate,
+                        max_bitrate,
+                        ..
+                    } = events.try_recv().unwrap().params
+                    else {
+                        panic!("missing periodic bitrate event");
+                    };
+                    assert_eq!(max_bitrate, limit);
+                    if standby {
+                        assert_eq!(current_bitrate, 500);
+                    }
+                    periodic = true;
+                }
                 Event::Bitrate { max_bitrate, .. } => assert_eq!(max_bitrate, limit),
                 _ => {}
             }
         }
-        limit = if limit == 6_000 { 4_000 } else { 6_000 };
+        limit = if standby || limit == 6_000 {
+            4_000
+        } else {
+            6_000
+        };
         engine
             .set_bitrate_impl(&SetBitrateParams { max_bitrate: limit })
             .unwrap();

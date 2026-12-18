@@ -20,8 +20,13 @@ The transcode-session wire is:
    `LiveBitrateBounds`. Initial setup and transitions into or out of standby use
    `runner.update_bounds`. Live edits use `runner.retune` so Adaptive and AIMD
    keep their congestion history and clamp the target to the new range. Fixed
-   follows the ceiling. The loop converts bps to Kbps and applies the floor
+   follows the ceiling. If several edits arrive between samples, the controller
+   applies their combined clamp before resuming under the final limits.
+   The loop converts bps to Kbps and applies the floor
    before `set_encoder_bitrate` writes the encoder property.
+5. Commands and ticks publish the encoder target separately from the configured
+   ceiling. During standby, a live edit updates the reported ceiling and the
+   limits to restore without lifting the temporary floor.
 
 Passthrough has no encoder and starts no bitrate thread. A throttle is neither a
 start failure nor a reconnect request. No detector threshold, reconnect deadline,

@@ -1210,7 +1210,7 @@ All events are `{ jsonrpc, method:"event", params:{ type, seq, … } }`.
 | `status` | stream state change + heartbeat; opt-in lifecycle snapshot; egress-spool buffering transition / disk-usage warning; resolved encode | `state`, `streaming`, `snapshot?`, `attempt_id?`, `active_input?`, `active_profile?`, `buffering?`, `spooled_bytes?`, `data_headroom_bytes?`, `disk_warning?`, `active_encode?`, `preview_encoder_realized?`, `session_seq?`, `audio_launch?`, `audio_device?`, `audio_silenced?` |
 | `switch` | active input changed (manual or failover) | `active_input`, `mode`, `reason`, `media_class?` |
 | `device` | `GstDeviceMonitor` hotplug | `change: "added"\|"removed"`, `device` |
-| `bitrate` | adaptive controller adjusted encode bitrate | `current_bitrate`, `max_bitrate` |
+| `bitrate` | Encoder target and configured ceiling in kbps. During standby the temporary target does not replace the saved ceiling. | `current_bitrate`, `max_bitrate` |
 | `srt-stats` | periodic transport stats | `rtt_ms`, `send_buffer`, `pkt_loss` |
 | `error` | runtime error (replaces stderr scraping) | `code` (Tier 2), `reason?`, `source` |
 | `preview` | preview session lifecycle | `session_id`, `phase` |

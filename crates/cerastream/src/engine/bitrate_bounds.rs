@@ -86,7 +86,7 @@ pub(crate) struct LiveBitrateBounds {
     pair: AtomicU64,
     // Serialize the encoder read/modify/write with the loop's target write.
     // The loop never takes the engine lock or polls the socket under this lock.
-    pub(super) writer: parking_lot::Mutex<()>,
+    pub(super) writer: parking_lot::Mutex<Option<BitrateBounds>>,
 }
 
 impl LiveBitrateBounds {
@@ -97,16 +97,21 @@ impl LiveBitrateBounds {
     pub(crate) fn new(bounds: BitrateBounds) -> Self {
         Self {
             pair: AtomicU64::new(bounds.pack()),
-            writer: parking_lot::Mutex::new(()),
+            writer: parking_lot::Mutex::new(None),
         }
     }
 
-    pub(super) fn snapshot(&self) -> (BitrateBounds, bool) {
+    // Standby uses the floor for both controller bounds. Keep the operator's
+    // ceiling in the other half of the same word for the bitrate event.
+    pub(super) fn snapshot(&self) -> (BitrateBounds, Option<u32>) {
         let word = self.pair.load(Ordering::Relaxed);
-        (
-            BitrateBounds::unpack(word & !Self::STANDBY),
-            word & Self::STANDBY != 0,
-        )
+        let bounds = BitrateBounds::unpack(word & !Self::STANDBY);
+        if word & Self::STANDBY == 0 {
+            (bounds, None)
+        } else {
+            let floor = bounds.min_kbps;
+            (BitrateBounds::new(floor, floor), Some(bounds.max_kbps))
+        }
     }
 
     pub(crate) fn get(&self) -> BitrateBounds {
@@ -117,9 +122,9 @@ impl LiveBitrateBounds {
         self.pair.store(bounds.pack(), Ordering::Relaxed);
     }
 
-    pub(super) fn standby(&self, floor: u32) {
+    pub(super) fn standby(&self, floor: u32, ceiling: u32) {
         self.pair.store(
-            BitrateBounds::new(floor, floor).pack() | Self::STANDBY,
+            BitrateBounds::new(floor, ceiling).pack() | Self::STANDBY,
             Ordering::Relaxed,
         );
     }
@@ -198,7 +203,7 @@ impl Session {
         let current = self.bounds.get();
         let saved = *self.standby_saved_bounds.get_or_insert(current);
         let floor = saved.min_kbps.max(STANDBY_BITRATE_FLOOR_KBPS);
-        self.bounds.standby(floor);
+        self.bounds.standby(floor, saved.max_kbps);
     }
 
     /// Restore the pair standby saved — possibly reload-adjusted while standby
@@ -214,11 +219,25 @@ impl Session {
 impl Inner {
     /// Commit only the complete pair the live command admitted. The running
     /// projection and operator intent must agree with what the encoder will use.
-    pub(super) fn commit_live_bounds(&mut self, bounds: BitrateBounds) {
+    pub(super) fn commit_live_bounds(
+        &mut self,
+        bounds: BitrateBounds,
+        pending: &mut Option<BitrateBounds>,
+    ) {
         if let Some(session) = self.session.as_mut() {
             if let Some(saved) = session.standby_saved_bounds.as_mut() {
                 *saved = bounds;
+                session
+                    .bounds
+                    .standby(session.bounds.get().min_kbps, bounds.max_kbps);
             } else {
+                // Compose every clamp since the last successful stats read.
+                // Widening the range again must not undo an intervening cut.
+                let previous = pending.unwrap_or(bounds);
+                *pending = Some(BitrateBounds::new(
+                    previous.min_kbps.clamp(bounds.min_kbps, bounds.max_kbps),
+                    previous.max_kbps.clamp(bounds.min_kbps, bounds.max_kbps),
+                ));
                 session.bounds.set(bounds);
             }
             self.remember_live_params(super::intent::LiveField::Bitrate, |params| {
@@ -259,7 +278,7 @@ impl super::Engine {
             });
         }
         let bounds = session.bounds.clone();
-        let writer = bounds.writer.lock();
+        let mut writer = bounds.writer.lock();
         let current_kbps =
             encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit);
         let current_bitrate = if session.standby_saved_bounds.is_some() {
@@ -275,7 +294,10 @@ impl super::Engine {
             )?;
             target
         };
-        inner.commit_live_bounds(BitrateBounds::new(live.min_kbps, params.max_bitrate));
+        inner.commit_live_bounds(
+            BitrateBounds::new(live.min_kbps, params.max_bitrate),
+            &mut writer,
+        );
         self.publish(Event::Bitrate {
             seq: 0,
             current_bitrate,
