@@ -21,6 +21,11 @@ pub(super) fn attach_capture(
         .dynamic_cast::<gst_app::AppSrc>()
         .map_err(|_| EngineError::Internal("audio bridge input is not appsrc".into()))?;
     pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+    // A synthetic source can bring the same private clock as its program.
+    #[cfg(test)]
+    if let Some(clock) = source.clock() {
+        pipeline.use_clock(Some(&clock));
+    }
     pipeline.set_start_time(gst::ClockTime::NONE);
     pipeline.set_base_time(
         input

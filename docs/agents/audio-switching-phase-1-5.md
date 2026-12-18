@@ -108,6 +108,14 @@ This changes test resource admission, not production clocks or buffering.
 All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
 observation deadlines and pipeline-identity assertions remain unchanged.
 
+The delayed-camera PipeWire rebind test uses one private clock for the
+program and its synthetic captures, including a camera opened mid-stream.
+Between reads by any of these tasks, media time advances by at most one
+10 ms packet. A pause across the whole fixture therefore cannot make a
+burst of generated packets stale. If only the camera stalls, the other
+tasks keep the clock moving. The production bridge still drops samples
+older than 20 ms and test deadlines still use wall time.
+
 The companion bridge-reuse unit regression observes final teardown through a
 GObject finalization notification, bounded to three seconds, before its unchanged
 zero-live-weak-references assertion. Requesting NULL does not by itself mean every

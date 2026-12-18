@@ -146,10 +146,11 @@ async fn audio_mix_rebind_of_a_lone_silent_source_keeps_the_program_clock() {
 /// a PipeWire bridge drops its samples and its leg fails over.
 #[tokio::test]
 async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
-    let live = Live::new(json!({"inputs": [
+    let audio = json!({"inputs": [
         {"input_id": "hw:CARD=B", "tracks": [1]},
         {"input_id": "source", "device": "hw:CARD=A", "tracks": [1], "delay_ms": 1500}
-    ]}));
+    ]});
+    let live = Live::on(Harness::delayed_camera(audio.clone()), audio);
     let before = live.h.window(1, 2000, 3000);
     assert!(tone_db(&before, 440.0) > -30.0, "Start's delayed camera");
     let volume = live.h.pipeline.by_name("a_in_vol_1").unwrap();
@@ -177,6 +178,12 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
         660.0,
         "the new camera",
     );
+    if on_pipewire() {
+        let clock = live.h.pipeline.clock().unwrap();
+        for card in ["B", "C"] {
+            assert_eq!(live.h.sources(card)[0].clock().as_ref(), Some(&clock));
+        }
+    }
     live.same_pipeline();
 }
 

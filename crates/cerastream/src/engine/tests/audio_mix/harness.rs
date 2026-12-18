@@ -17,6 +17,8 @@ use serde_json::Value;
 use super::super::audio_mix::{build_program_mix_with_factory, MixBuild, ProgramAudioMix};
 use super::super::capture_resilience::StartOrigin;
 
+#[path = "fixture_clock.rs"]
+mod fixture_clock;
 #[path = "rebind_timing.rs"]
 mod rebind_timing;
 
@@ -139,15 +141,21 @@ pub struct Harness {
 
 impl Harness {
     pub fn new(config: Value) -> Self {
-        Self::build(config, false)
+        Self::build(config, false, None)
+    }
+
+    pub fn delayed_camera(config: Value) -> Self {
+        gst::init().unwrap();
+        let clock = on_pipewire().then(|| gst::glib::Object::new::<fixture_clock::FixtureClock>());
+        Self::build(config, false, clock.map(|clock| clock.upcast()))
     }
 
     /// A mix whose program comes from a network source.
     pub fn network(config: Value) -> Self {
-        Self::build(config, true)
+        Self::build(config, true, None)
     }
 
-    fn build(config: Value, is_network: bool) -> Self {
+    fn build(config: Value, is_network: bool, clock: Option<gst::Clock>) -> Self {
         let serial = FIXTURE_LOCK.lock();
         let backend = BACKEND.with(std::cell::Cell::get);
         let sources = Sources::default();
@@ -188,6 +196,7 @@ impl Harness {
                 let sources = Arc::clone(&sources);
                 let open_hook = Arc::clone(&open_hook);
                 let timing = Arc::clone(&timing);
+                let clock = clock.clone();
                 Arc::new(move |spec| {
                     let target = spec
                         .prop_value("device")
@@ -239,11 +248,17 @@ impl Harness {
                     if let Some(trace) = timing.get() {
                         trace.watch(&source, "src", "capture");
                     }
+                    if let Some(clock) = &clock {
+                        source.set_clock(Some(clock)).unwrap();
+                    }
                     Ok(source)
                 })
             },
         )
         .unwrap();
+        if let Some(clock) = &clock {
+            pipeline.use_clock(Some(clock));
+        }
         add_video(&pipeline, &mux);
         let mut receivers = BTreeMap::new();
         for track in 1..=4 {
