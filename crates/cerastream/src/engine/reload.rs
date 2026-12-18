@@ -393,13 +393,21 @@ fn commit_bitrate(
         return Ok(source_fixed());
     };
     if let Some(bounds) = proposed {
+        let live = session.bounds.clone();
+        let _writer = live.writer.lock();
         if session.standby_saved_bounds.is_none() {
-            // A min-only update re-floors the current target; it must not
-            // jump up to the ceiling like an explicit max reload does.
-            let target = bitrate.max_bitrate.unwrap_or_else(|| {
-                encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit)
-                    .min(bounds.max_kbps)
+            // A reload can repeat the ceiling while changing an unrelated field.
+            // A rebuilt encoder can still report zero before its first tick.
+            // There is no running target to preserve in that case.
+            let fixed = inner.current_params.as_ref().is_some_and(|p| {
+                p.bitrate.balancer == cerastream_ipc::messages::BalancerAlgorithm::Fixed
             });
+            let current =
+                encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit);
+            let target = match bitrate.max_bitrate {
+                Some(max) if fixed || current == 0 => max,
+                _ => current.min(bounds.max_kbps),
+            };
             set_encoder_bitrate(
                 encoder,
                 session.bitrate_property,
@@ -596,6 +604,51 @@ mod tests {
             .expect("a min-only update inside the live ceiling is accepted");
 
         assert_eq!(live_bounds(&engine), BitrateBounds::new(2_500, max));
+    }
+
+    #[tokio::test]
+    async fn reloading_a_ceiling_cannot_raise_a_backed_off_target() {
+        let engine = engine_with_fake_session();
+        {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            set_encoder_bitrate(
+                session.encoder.as_ref().unwrap(),
+                session.bitrate_property,
+                session.bitrate_unit,
+                1_200,
+            )
+            .unwrap();
+        }
+        for max in [6_000, 4_000, 8_000] {
+            engine
+                .reload_config_impl(reload_bitrate(None, Some(max)))
+                .await
+                .unwrap();
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let encoder = session.encoder.as_ref().unwrap();
+            assert_eq!(
+                encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit),
+                1_200
+            );
+            assert_eq!(session.bounds.get().max_kbps, max);
+        }
+
+        let bus = cerastream_ipc::EventBus::new();
+        let mut events = bus.subscribe();
+        engine.set_bus(bus);
+        engine
+            .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams { max_bitrate: 5_000 })
+            .unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap().params,
+            cerastream_ipc::events::Event::Bitrate {
+                current_bitrate: 1_200,
+                max_bitrate: 5_000,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

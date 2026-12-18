@@ -9,6 +9,7 @@ use cerastream_transport::{TransportConfig, TransportError, TransportStats, PAYL
 struct SimulatedTransport {
     stats: Mutex<TransportStats>,
     floors: Mutex<Vec<u32>>,
+    pacing: Option<std::sync::mpsc::SyncSender<std::sync::mpsc::Sender<()>>>,
 }
 
 impl SimulatedTransport {
@@ -16,6 +17,7 @@ impl SimulatedTransport {
         Self {
             stats: Mutex::new(stats),
             floors: Mutex::default(),
+            pacing: None,
         }
     }
 }
@@ -45,6 +47,11 @@ impl Transport for SimulatedTransport {
 
     fn set_input_rate_floor(&self, kbps: u32) {
         self.floors.lock().push(kbps);
+        if let Some(pacing) = &self.pacing {
+            let (resume, wait) = std::sync::mpsc::channel();
+            pacing.send(resume).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
     }
 
     fn stop(&self) {}
@@ -249,4 +256,127 @@ fn run_loop(
     );
 
     applied
+}
+
+#[test]
+fn live_ceiling_edits_preserve_backoff() {
+    for algorithm in [BalancerAlgorithm::Adaptive, BalancerAlgorithm::Aimd] {
+        let mut stats = pressure();
+        stats.rtt_ms = 700.0;
+        let transport = Arc::new(SimulatedTransport::new(stats));
+        let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 6_000)));
+        let applied = run_loop(
+            algorithm,
+            Arc::clone(&transport),
+            Arc::clone(&bounds),
+            |values| {
+                match values.len() {
+                    1 => {
+                        // RTT has fallen, but the queue is still full. Lower the cap
+                        // while the first decrease is still in effect.
+                        transport.stats.lock().rtt_ms = 300.0;
+                        bounds.set(BitrateBounds::new(300, 4_000));
+                    }
+                    2 => bounds.set(BitrateBounds::new(300, 8_000)),
+                    3 => bounds.set(BitrateBounds::new(1_250, 8_000)),
+                    _ => {}
+                }
+                values.len() == 4
+            },
+        );
+        assert_eq!(applied, [300, 300, 300, 1_250], "{algorithm:?}");
+        assert_eq!(*transport.floors.lock(), applied);
+    }
+}
+
+#[test]
+fn only_temporary_standby_restarts_the_controller_at_the_ceiling() {
+    for standby in [false, true] {
+        let transport = Arc::new(SimulatedTransport::new(TransportStats {
+            rtt_ms: 40.0,
+            send_buf_pkts: Some(1),
+            send_rate_mbps: 6.0,
+            pkt_send_loss: Some(0),
+            peer_feedback_packets: None,
+        }));
+        let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 6_000)));
+        let applied = run_loop(
+            BalancerAlgorithm::Adaptive,
+            transport,
+            Arc::clone(&bounds),
+            |values| {
+                match values.len() {
+                    1 if standby => bounds.standby(300),
+                    1 => bounds.set(BitrateBounds::new(300, 300)),
+                    2 => bounds.set(BitrateBounds::new(300, 6_000)),
+                    _ => {}
+                }
+                values.len() == 3
+            },
+        );
+        assert_eq!(applied[1], 300);
+        if standby {
+            assert!(applied[2] >= 5_000);
+        } else {
+            assert_eq!(applied[2], 300);
+        }
+    }
+}
+
+#[test]
+fn a_delayed_pacing_call_cannot_publish_an_old_ceiling_after_an_edit() {
+    use crate::engine::{Engine, Session};
+    use cerastream_ipc::messages::SetBitrateParams;
+
+    gst::init().unwrap();
+    let (pacing, paused) = std::sync::mpsc::sync_channel(0);
+    let mut transport = SimulatedTransport::new(pressure());
+    transport.pacing = Some(pacing);
+    let transport: Arc<dyn Transport> = Arc::new(transport);
+    let engine = Engine::new(Config::default(), cerastream_hal::HardwareKind::Generic);
+    let session = Session::fake(transport.clone());
+    let bounds = session.bounds.clone();
+    engine.inner.lock().session = Some(session);
+    let bus = EventBus::new();
+    let mut events = bus.subscribe();
+    engine.set_bus(bus.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let cfg = bitrate_config(&Config::default(), 500, 6_000, BalancerAlgorithm::Fixed);
+    let runner = BalancerRunner::new(&cfg, None, 2_000, PAYLOAD_FULL as i32).unwrap();
+    let handle = thread::spawn(move || {
+        bitrate_loop(
+            transport,
+            |_| Ok(()),
+            runner,
+            bounds,
+            Some(bus),
+            Instant::now(),
+            stopping,
+        );
+    });
+
+    // Hold each pacing call across an actual command. The periodic event
+    // must describe the latest committed limit regardless of which tick fires.
+    let mut limit = 6_000;
+    let mut periodic = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !periodic {
+        assert!(Instant::now() < deadline, "no periodic bitrate update");
+        let resume = paused.recv_timeout(Duration::from_secs(3)).unwrap();
+        while let Ok(event) = events.try_recv() {
+            match event.params {
+                Event::SrtStats { .. } => periodic = true,
+                Event::Bitrate { max_bitrate, .. } => assert_eq!(max_bitrate, limit),
+                _ => {}
+            }
+        }
+        limit = if limit == 6_000 { 4_000 } else { 6_000 };
+        engine
+            .set_bitrate_impl(&SetBitrateParams { max_bitrate: limit })
+            .unwrap();
+        stop.store(periodic, Ordering::Release);
+        resume.send(()).unwrap();
+    }
+    handle.join().unwrap();
 }

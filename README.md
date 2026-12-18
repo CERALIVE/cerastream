@@ -62,6 +62,9 @@ CeraLive's TypeScript client lives in [CeraUI](https://github.com/CERALIVE/CeraU
 To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 [crates/cerastream-ipc/tests/fixtures/ipc](crates/cerastream-ipc/tests/fixtures/ipc) is the conformance corpus.
 
+With Adaptive or AIMD, editing bitrate limits preserves the controller's
+response to congestion. A higher minimum can still raise the target.
+
 Use the audio identifiers returned by `list-devices`. PipeWire names pass
 through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts

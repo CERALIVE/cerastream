@@ -361,21 +361,13 @@ pub(crate) fn bitrate_loop(
     // BOTH halves are re-read every tick from the one shared word: a min-only
     // reload used to update the session and never reach the running balancer,
     // because the floor was copied in once at spawn time (see `bitrate_bounds`).
-    let mut live = bounds.get();
+    let mut live = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
             thread::sleep(next - now);
         }
         next += interval;
-
-        let current = bounds.get();
-        if current != live {
-            runner.update_bounds(current.min_bps_i32(), current.max_bps_i32());
-            live = current;
-        }
-        let min_kbps = live.min_kbps;
-        let cur_max = live.max_bps_i32();
 
         let Ok(ts) = transport.stats() else {
             continue;
@@ -390,16 +382,29 @@ pub(crate) fn bitrate_loop(
             ack_total: 0,
         };
         let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
+        let writer = bounds.writer.lock();
+        let (current, standby) = bounds.snapshot();
+        if live != Some((current, standby)) {
+            let min = current.min_bps_i32();
+            let max = current.max_bps_i32();
+            if live.is_some_and(|(_, was_standby)| !was_standby && !standby) {
+                runner.retune(min, max);
+            } else {
+                // Initial snapshot and standby transitions start a fresh run.
+                runner.update_bounds(min, max);
+            }
+            live = Some((current, standby));
+        }
+        let min_kbps = current.min_kbps;
+        let cur_max = current.max_bps_i32();
         let out = runner.step(&input);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
         if let Err(error) = apply_bitrate(target_kbps) {
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }
-        // SRT paces at 1.2 x max(floor, measured input). Following the target down
-        // keeps a weak bond's retransmissions within what the controller allows.
-        transport.set_input_rate_floor(target_kbps);
-
+        // A live edit can publish its own event as soon as the writer is
+        // released. Publish this tick first, before potentially slow pacing.
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
             last_pub = now;
             if let Some(bus) = &bus {
@@ -416,6 +421,10 @@ pub(crate) fn bitrate_loop(
                 });
             }
         }
+        drop(writer);
+        // SRT paces at 1.2 x max(floor, measured input). Following the target down
+        // keeps a weak bond's retransmissions within what the controller allows.
+        transport.set_input_rate_floor(target_kbps);
     }
 }
 

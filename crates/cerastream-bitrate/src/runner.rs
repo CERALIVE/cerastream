@@ -100,6 +100,18 @@ impl BalancerRunner {
         self.state.step(input)
     }
 
+    /// Change the limits of a running controller without discarding its
+    /// congestion history, unrounded target or update deadlines.
+    pub fn retune(&mut self, min: i32, max: i32) {
+        self.config.min_bitrate = min;
+        self.config.max_bitrate = max;
+        match &mut self.state {
+            BalancerState::Adaptive(b) => b.retune(min, max),
+            BalancerState::Aimd(b) => b.retune(min, max),
+            BalancerState::Fixed(b) => *b = Fixed::new(&self.config),
+        }
+    }
+
     /// Mirrors `balancer_runner_update_bounds`: re-init with new bps bounds (drops state).
     pub fn update_bounds(&mut self, min_bitrate_bps: i32, max_bitrate_bps: i32) {
         self.config.min_bitrate = min_bitrate_bps;

@@ -46,6 +46,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Codec parser, media type and wire ID [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for mappings |
 | Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
 | Release packaging [EXISTS] | [Target-suite .deb](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
+| Live bitrate limits | [Feedback](docs/notes/transport-bitrate-feedback.md) |
 | LOC thresholds | [Gate and legacy ceilings](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | Golden fixture byte renders | [Builder freeze contracts](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | CI caches | [Contract](docs/agents/ci-cache-contract.md) |
