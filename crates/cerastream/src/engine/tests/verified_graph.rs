@@ -299,7 +299,12 @@ async fn verified_mix_rebind_after_silence_keeps_the_binding_and_refuses_recycle
 async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs() {
     for recycled in [false, true] {
         let fixture = Fixture::new();
-        let (engine, output) = test_engine(&fixture, AudioBackend::Alsa);
+        let (mut engine, output) = test_engine(&fixture, AudioBackend::Alsa);
+        let timing = &mut Arc::get_mut(engine.mic_proof.as_mut().unwrap())
+            .unwrap()
+            .timing;
+        timing.enable();
+        let timing = timing.clone();
         let miss = Arc::new(AtomicBool::new(false));
         let fail_candidate = Arc::clone(&miss);
         let targets = Arc::new(Mutex::new(Vec::new()));
@@ -317,7 +322,9 @@ async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs()
         let server = Server::new(engine.clone());
         let mut peer = Peer::connect(&server).await;
         let audio = |device| json!({"device":device,"codec":"opus"});
+        let report = timing.launch("A", recycled);
         started(&launch(&mut peer, audio("hw:CARD=Mic4"), FIRST).await);
+        drop(report);
         timeout(Duration::from_secs(3), async {
             while engine.known_good_confirmed().is_none() {
                 output.0.notified().await;
@@ -336,7 +343,9 @@ async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs()
             fixture.add_second_card(&engine);
             ("hw:CARD=Mic5", "hw:5,1")
         };
+        let report = timing.launch("B", recycled);
         started(&launch(&mut peer, audio(selection), SECOND).await);
+        drop(report);
         // Exercise rollback from an unproven graph to a prior graph of the
         // same stream. Seeding the confirmed receipt here preserves the exact
         // native binding assertions without treating an ended stream as proof.

@@ -17,6 +17,9 @@ use serde_json::Value;
 use super::super::audio_mix::{build_program_mix_with_factory, MixBuild, ProgramAudioMix};
 use super::super::capture_resilience::StartOrigin;
 
+#[path = "rebind_timing.rs"]
+mod rebind_timing;
+
 // Independent live graphs compete for clock deadlines; rebuild fixtures nest on one test thread.
 static FIXTURE_LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
 
@@ -125,6 +128,7 @@ pub struct Harness {
     _stop: PipelineStop,
     sources: Sources,
     open_hook: OpenHook,
+    timing: Arc<std::sync::OnceLock<rebind_timing::Timeline>>,
     pub pipeline: gst::Pipeline,
     pub engine: super::Engine,
     pub mix: ProgramAudioMix,
@@ -148,6 +152,7 @@ impl Harness {
         let backend = BACKEND.with(std::cell::Cell::get);
         let sources = Sources::default();
         let open_hook = OpenHook::default();
+        let timing = Arc::new(std::sync::OnceLock::<rebind_timing::Timeline>::new());
         gst::init().unwrap();
         let engine = super::engine_with(super::card);
         let mut audio: AudioConfig = serde_json::from_value(config).unwrap();
@@ -182,6 +187,7 @@ impl Harness {
                 let live = pipeline.downgrade();
                 let sources = Arc::clone(&sources);
                 let open_hook = Arc::clone(&open_hook);
+                let timing = Arc::clone(&timing);
                 Arc::new(move |spec| {
                     let target = spec
                         .prop_value("device")
@@ -230,6 +236,9 @@ impl Harness {
                             i64::try_from(now.nseconds()).unwrap(),
                         );
                     }
+                    if let Some(trace) = timing.get() {
+                        trace.watch(&source, "src", "capture");
+                    }
                     Ok(source)
                 })
             },
@@ -258,6 +267,7 @@ impl Harness {
             _stop: stop,
             sources,
             open_hook,
+            timing,
             pipeline,
             engine,
             mix,
@@ -295,6 +305,9 @@ impl Harness {
             let chunk = self.receivers[&track]
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("live track samples");
+            if let Some(trace) = self.timing.get() {
+                trace.read(&chunk);
+            }
             if chunk.pts >= to_ms {
                 break;
             }

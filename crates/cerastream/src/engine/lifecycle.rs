@@ -141,6 +141,8 @@ async fn play_graph(
             );
         };
         verified.retain(&pipeline);
+        #[cfg(test)]
+        verified.timing.note("begin graph PLAYING");
         verified
             .transition(&pipeline, Duration::from_secs(5), move |pipeline| {
                 let pipeline = pipeline.downcast_ref::<gst::Pipeline>().ok_or_else(|| {
@@ -152,7 +154,11 @@ async fn play_graph(
                     cancel.as_deref(),
                 )
             })
-            .unwrap_or_else(|| Err(super::mic_routes::unavailable()))
+            .unwrap_or_else(|| {
+                #[cfg(test)]
+                verified.timing.note("graph PLAYING missing receipt");
+                Err(super::mic_routes::unavailable())
+            })
     })
     .await
     .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
@@ -479,6 +485,10 @@ impl Engine {
             session.egress.reconnect_cancel = Arc::clone(token);
         }
         if release.as_ref().is_some_and(|owner| !owner.finish_build()) {
+            #[cfg(test)]
+            if let Some(owner) = &release {
+                owner.timing.note("graph build deadline reached");
+            }
             self.retire_failed_start(session, launch);
             return Err(super::mic_routes::unavailable());
         }

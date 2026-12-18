@@ -153,7 +153,9 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
     let before = live.h.window(1, 2000, 3000);
     assert!(tone_db(&before, 440.0) > -30.0, "Start's delayed camera");
     let volume = live.h.pipeline.by_name("a_in_vol_1").unwrap();
+    let mut timing = live.h.trace_delayed_rebind();
     live.rebind("source", "hw:CARD=C").await.unwrap();
+    timing.replied();
     let (tx, taken) = mpsc::channel();
     volume
         .static_pad("sink")
@@ -170,7 +172,11 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
     assert!(took + 300_000_000 > span, "took {took} of {span} ns");
     assert_eq!(live.h.mix.active_ids(), ["hw:CARD=B", "hw:CARD=C"]);
     let to = heard_at / 1_000_000;
-    always_audible(&live.h.window(1, to, to + 1000), 660.0, "the new camera");
+    always_audible(
+        timing.window(&live.h, to, to + 1000),
+        660.0,
+        "the new camera",
+    );
     live.same_pipeline();
 }
 

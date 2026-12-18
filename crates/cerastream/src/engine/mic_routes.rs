@@ -38,6 +38,9 @@ pub(super) use release::{request_null, CaptureRelease};
 #[cfg(test)]
 #[path = "tests/mic_routes.rs"]
 pub(super) mod tests;
+#[cfg(test)]
+#[path = "tests/verified_timing.rs"]
+mod timing;
 
 type Family = [&'static str; 2];
 
@@ -63,6 +66,8 @@ pub(super) struct ProofState {
     key: [u8; 32],
     alsa_supported: bool,
     observer: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    pub(super) timing: timing::StartupTrace,
     #[cfg(test)]
     after_snapshot: parking_lot::Mutex<Option<tests::ObservationPause>>,
     #[cfg(test)]
@@ -92,6 +97,8 @@ impl ProofState {
             key,
             alsa_supported: root != Path::new("/") || alsa::service_supported(),
             observer: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(test)]
+            timing: Default::default(),
             #[cfg(test)]
             after_snapshot: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -403,6 +410,8 @@ fn observe(
         let checked = check(&current, targets, graph.as_ref(), expected);
         Some((current, checked))
     };
+    #[cfg(test)]
+    state.timing.note("first snapshot");
     let before = snapshot()?;
     #[cfg(test)]
     let pause = state.after_snapshot.lock().take();
@@ -411,8 +420,12 @@ fn observe(
         pause.reached.send(()).ok()?;
         pause.resume.recv_timeout(Duration::from_secs(3)).ok()?;
     }
+    #[cfg(test)]
+    state.timing.note("second snapshot");
     let after = snapshot()?;
     if before.0 != after.0 {
+        #[cfg(test)]
+        state.timing.note("snapshots differ");
         return None;
     }
     match (before.1, after.1) {
@@ -473,6 +486,8 @@ impl Engine {
             return Ok(Some(Arc::new(BoundAudio::no_local())));
         }
         let state = self.mic_proof.clone().ok_or_else(unavailable)?;
+        #[cfg(test)]
+        state.timing.note("observe backend and monitor epoch");
         let (epoch, observed) = self
             .observe_mic_routes(Arc::clone(&state), request, legs, deadline)
             .await
@@ -483,6 +498,8 @@ impl Engine {
                 Verdict::Mismatch => EngineError::ParamsInvalid("mic-route-proof-mismatch".into()),
                 _ => unavailable(),
             })?;
+        #[cfg(test)]
+        state.timing.note("proof verified");
         Ok(Some(Arc::new(BoundAudio::new(
             state,
             self.device_registry(),
@@ -548,12 +565,18 @@ impl Engine {
         let epoch = self
             .mic_backend(Some(&params))
             .ok_or(Verdict::Unavailable)?;
+        #[cfg(test)]
+        state.timing.note("acquire observer");
         let permit = Arc::clone(&state.observer)
             .try_acquire_owned()
             .map_err(|_| Verdict::Unavailable)?;
         let registry = self.device_registry();
         let params = Arc::new(params);
         let request = Arc::clone(&params);
+        #[cfg(test)]
+        let timing = state.timing.clone();
+        #[cfg(test)]
+        timing.note("queue observer");
         let work = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if Instant::now() >= deadline {
@@ -575,7 +598,11 @@ impl Engine {
                             .collect(),
                     );
                 }
+                #[cfg(test)]
+                state.timing.note("try registry");
                 let guard = registry.try_lock().ok()?;
+                #[cfg(test)]
+                state.timing.note("resolve targets");
                 start_targets(&request, &guard, &legs, epoch.backend)
             };
             let first = targets()?;
@@ -586,6 +613,12 @@ impl Engine {
                 deadline,
                 request.operation.expected(),
             )?;
+            #[cfg(test)]
+            state.timing.note(match &checked {
+                Ok(_) => "evidence complete",
+                Err(Verdict::Unavailable) => "evidence unavailable",
+                Err(_) => "proof refused",
+            });
             (targets()? == first).then_some(checked)
         });
         let result = before_deadline(
@@ -595,7 +628,17 @@ impl Engine {
         )
         .await;
         if self.mic_backend(Some(&params)) != Some(epoch) || Instant::now() >= deadline {
+            #[cfg(test)]
+            timing.note(if Instant::now() >= deadline {
+                "observation deadline reached"
+            } else {
+                "backend or monitor epoch unavailable or changed"
+            });
             return Err(Verdict::Unavailable);
+        }
+        #[cfg(test)]
+        if result.is_err() {
+            timing.note("observation refused");
         }
         result.map(|observed| (epoch, observed))
     }
