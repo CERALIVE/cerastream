@@ -696,6 +696,42 @@ fn successful_disk_replay_keeps_watchdog_alive_but_a_stuck_write_expires() {
 }
 
 #[test]
+fn live_ceiling_edits_do_not_rewind_across_disk_handoff() {
+    gst::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Arc::new(open_spool(dir.path().to_path_buf(), 1 << 20));
+    let h = Harness::new(true, Some(spool.clone()), None);
+    let worker = h.worker();
+    let mut first = replay_chunk(1);
+    let second = replay_chunk(8);
+    spool.set_engaged(true);
+    spool.write_chunk(&first).unwrap();
+    h.engine
+        .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams {
+            max_bitrate: 12_000,
+        })
+        .unwrap();
+    h.ring.push(&second, 0);
+    h.reconnect_request.store(true, Ordering::Release);
+    reconnect(&h, 0);
+    let engine = Arc::clone(&h.engine);
+    *h.link.on_send.lock() = Some(Box::new(move || {
+        engine
+            .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams { max_bitrate: 4_000 })
+            .unwrap();
+        true
+    }));
+    drain_spool(&worker, &mut Vec::new());
+    *h.link.on_send.lock() = None;
+    first[5] |= TS_DISCONTINUITY_BIT;
+    assert_eq!(h.link.sent(), [first, second]);
+    assert!(!spool.is_engaged());
+    worker.rewind_after_replacement();
+    assert_eq!(h.ring.stats().backlog_chunks, 0);
+    assert_eq!(h.ring.rewind_bitrate_bps(), 4_000_000);
+}
+
+#[test]
 fn lowering_the_ceiling_keeps_the_replacement_margin_for_earlier_media() {
     gst::init().unwrap();
     let h = Harness::new(true, None, None);
