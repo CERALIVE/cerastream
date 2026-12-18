@@ -16,9 +16,17 @@ The transcode-session wire is:
 3. `engine/pipeline.rs::bitrate_loop` maps RTT in milliseconds, send-buffer depth
    in packets, send rate in Mbps and loss to `LinkStats`. Its conversion supplies
    a millisecond timestamp to `BalancerRunner::step`.
-4. Each tick reads the complete floor/ceiling from `LiveBitrateBounds`. Changed
-   bounds reach `runner.update_bounds`; output is converted from bps to Kbps and
-   floored before the HAL-aware `set_encoder_bitrate` writes the encoder property.
+4. Each successful tick reads the floor, ceiling and standby flag together from
+   `LiveBitrateBounds`. Initial setup and transitions into or out of standby use
+   `runner.update_bounds`. Live edits use `runner.retune` so Adaptive and AIMD
+   keep their congestion history and clamp the target to the new range. Fixed
+   follows the ceiling. If several edits arrive between samples, the controller
+   applies their combined clamp before resuming under the final limits.
+   The loop converts bps to Kbps and applies the floor
+   before `set_encoder_bitrate` writes the encoder property.
+5. Commands and ticks publish the encoder target separately from the configured
+   ceiling. During standby, a live edit updates the reported ceiling and the
+   limits to restore without lifting the temporary floor.
 
 Passthrough has no encoder and starts no bitrate thread. A throttle is neither a
 start failure nor a reconnect request. No detector threshold, reconnect deadline,
@@ -55,7 +63,9 @@ cargo test -p cerastream --bin cerastream engine::pipeline::transport_bitrate --
 - **Recovery:** the same runner then receives 200 samples at 20 ms RTT, an empty
   buffer and 6 Mbps send rate. The property rose **2000 → 2800 Kbps**, without a
   controller restart or bounds reset. Assertions require direction and bounds,
-  not those timing-dependent exact values.
+  not those timing-dependent exact values. Real links report fractional RTTs;
+  `crates/cerastream-bitrate/tests/adaptive_rtt_trend.rs` covers recovery at a
+  steady fractional RTT, which needs the previous sample kept as `f64`.
 - **Live bounds:** under continued pressure, the existing atomic pair changes
   from 1000–6000 to 2550–4050 Kbps. Subsequent writes stay inside the complete new
   range and reach its non-round 2550 Kbps floor.

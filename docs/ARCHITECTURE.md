@@ -28,7 +28,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 | `cerastream-core` | lib | Pipeline orchestration, reusable source-leg builders, shared source registry, and the appsink callback. |
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`mpph265enc`, `nvv4l2h265enc`, `qsvh265enc`, `x264enc`, …) from static layers chosen by one `match`; no runtime registration, no dynamic plugin loading, no capability negotiation. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
-| `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
+| `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder (one deliberate deviation, listed in the crate README). Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`. See ADR-0002. |
 | `cerastream` | bin | Entry point: parses config, wires crates, starts `cerastream.service`. |
 
@@ -54,6 +54,11 @@ and tests its Zod mirror against the pinned bytes.
 The `Transport` trait in `cerastream-transport` is the **internal boundary** between
 the encoder and the egress path (ADR-0001). The appsink callback and the 20 ms bitrate
 loop are the only two call sites; both speak `dyn Transport` and are transport-blind.
+
+The session owns one [RAM catch-up window](EGRESS.md#ram-catch-up-window).
+Live bitrate commits can grow it in place. On socket replacement, the worker
+uses the larger of the current ceiling and the ceilings recorded for sent
+chunks still eligible for replay.
 
 ---
 
@@ -175,7 +180,10 @@ flowchart LR
 session has an encoder. `engine/pipeline.rs::bitrate_loop` polls `Transport::stats`
 directly, converts `TransportStats` to `LinkStats`, and calls `BalancerRunner::step`
 before writing the HAL-resolved encoder property. Both bitrate bounds come from
-one `LiveBitrateBounds` atomic load. A failed stats read skips that update; the
+one `LiveBitrateBounds` atomic load, including the standby flag. Live commands
+and the loop serialize encoder writes with a per-session lock. Adaptive and
+AIMD retain their feedback history across edits to the configured limits.
+A failed stats read skips that update. The
 loop does not read srtla files or control RPCs. Egress separately polls the same
 transport for its outage detector and owns all sends/reconnects; appsink only
 queues into the catch-up ring. Throttling emits no failure or retry event.

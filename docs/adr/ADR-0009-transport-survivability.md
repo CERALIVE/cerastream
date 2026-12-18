@@ -612,8 +612,10 @@ window_bytes = window_secs × max_configured_bitrate × 1.25
 ABSOLUTE CAP = 64 MiB
 ```
 
-- **Preallocated** at session start. The allocation happens once, on the start
-  path, never on the egress hot path.
+- **Preallocated** at session start. When a live edit raises the configured
+  ceiling beyond the previous high, the control path allocates the extra
+  payload buffers before taking the ring lock to install them. Keep that
+  budget until stop so a later reduction cannot evict queued media.
 - **Drop-oldest** at capacity, always. The producer never blocks and never fails.
 - The `1.25` factor is the same 25 % headroom the sizing already assumes for
   bitrate overshoot; the spike shows it is not tight. At `window_secs = 8`,
@@ -660,6 +662,11 @@ resume point is derived from a signal we already poll:
 > still sitting unsent/unacknowledged in the socket. **Resume replay from
 > `snd_buf_pkts` chunks back** from the last chunk handed to `send()`, plus a safety
 > margin of `latency_ms` worth of chunks.
+
+To convert latency to chunks, take the highest of the current configured
+ceiling and the ceilings recorded for retained, replayable sent chunks.
+This preserves the margin across a live reduction until the older media
+leaves the replay window. Temporary standby clamps do not change the budget.
 
 The margin exists because a packet can leave the send buffer and still be dropped by
 the receiver's playout deadline; it cannot be distinguished from the sender side. At

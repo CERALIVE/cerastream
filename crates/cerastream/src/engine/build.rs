@@ -511,7 +511,7 @@ impl Engine {
         let liveness = Arc::new(FrameLiveness::new(DEFAULT_STALL_MS, self.now_ms()));
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
-        // ADR-0009 §6.1: sized once here, on the start path, never on the hot path.
+        // ADR-0009 §6.1: initial sizing on the start path, growth on live edits.
         let egress = EgressHandles::for_start(params);
         let produced = Arc::new(AtomicU64::new(0));
         attach_appsink(

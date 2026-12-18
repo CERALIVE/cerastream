@@ -46,6 +46,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Codec parser, media type and wire ID [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for mappings |
 | Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
 | Release packaging [EXISTS] | [Target-suite .deb](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
+| Live bitrate limits | [Feedback](docs/notes/transport-bitrate-feedback.md) |
 | LOC thresholds | [Gate and legacy ceilings](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | Golden fixture byte renders | [Builder freeze contracts](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
 | CI caches | [Contract](docs/agents/ci-cache-contract.md) |
@@ -60,8 +61,9 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
 | HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
-| Passthrough | [SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]](docs/agents/same-codec-passthrough-todo-16.md) |
-| SRT connection budget | [SRT CONNECT TIMEOUT (per-role `SRTO_CONNTIMEO`) [EXISTS]](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
+| Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
+| Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
+| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
@@ -78,7 +80,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Preview geometry | [IDLE PREVIEW GEOMETRY (2026-07-31) [EXISTS]](docs/agents/idle-preview-geometry-2026-07-31.md) |
 | Audio-meter stuck release | [A STUCK SIDECAR RELEASE IS QUARANTINED, NEVER ABANDONED (2026-09-21) [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
 | Cross-cutting safety and wire obligations | [ANTI-PATTERNS](docs/agents/anti-patterns.md) |
-| Spool / backlog | [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](docs/agents/egress-spool-ring-tasks-2932.md) |
+| Spool / backlog / live RAM sizing | [Ring sizing](docs/EGRESS.md#ram-catch-up-window), [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](docs/agents/egress-spool-ring-tasks-2932.md) |
 | Documentation / canonical UVC naming | [DOCS DISCIPLINE (Rule A)](docs/agents/docs-discipline-rule-a.md) |
 
 ## HARD RULES

@@ -62,6 +62,9 @@ CeraLive's TypeScript client lives in [CeraUI](https://github.com/CERALIVE/CeraU
 To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 [crates/cerastream-ipc/tests/fixtures/ipc](crates/cerastream-ipc/tests/fixtures/ipc) is the conformance corpus.
 
+With Adaptive or AIMD, editing bitrate limits preserves the controller's
+response to congestion. A higher minimum can still raise the target.
+
 Use the audio identifiers returned by `list-devices`. PipeWire names pass
 through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts
@@ -83,6 +86,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 |-----|------|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate map, threading model, data flow, transition plan (4 diagrams) |
 | [`docs/CRATES.md`](docs/CRATES.md) | The approved six-crate set + the add-a-crate policy |
+| [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
 | [`docs/adding-a-platform.md`](docs/adding-a-platform.md) | Platform layers and identity detection: RK3588/RK3588S require the `rk3588` chip substring; other Rockchip chips resolve to Generic |
 | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
 | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) | control-IPC wire format (JSON-RPC 2.0 / NDJSON over UDS) |
@@ -104,7 +108,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 | [`docs/PIPELINE-GRAPH-BUILDER.md`](docs/PIPELINE-GRAPH-BUILDER.md) | Pipeline graph builder |
 | [`docs/SOURCES.md`](docs/SOURCES.md) | Sources and device discovery |
 | [`docs/PREVIEW.md`](docs/PREVIEW.md) | Local preview over WebCodecs and WebRTC |
-| [`docs/EGRESS.md`](docs/EGRESS.md) | Egress spool ring |
+| [`docs/EGRESS.md`](docs/EGRESS.md) | RAM catch-up window, live bitrate changes and disk spooling |
 | [`docs/notes/engine-behavior.md`](docs/notes/engine-behavior.md) | Engine behavior summaries carried over from the former README |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |
 
