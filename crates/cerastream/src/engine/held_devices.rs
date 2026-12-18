@@ -33,7 +33,7 @@ use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
 
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
-use super::capture_resilience::StartOrigin;
+use super::capture_resilience::{identity_conflicts, StartOrigin};
 use super::devices::{capture_video_devices, map_devices_except};
 use super::{Engine, Leg, Session};
 
@@ -203,14 +203,25 @@ impl Engine {
     /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
     /// one again can tell whether it is still there.
     pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
-        let present = self.build_cameras();
+        let mut present = self.build_cameras();
         let suspended = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_deref().cloned();
             // A new Start knows nothing of a camera that an ended stream had lost.
             camera.filter(|_| inner.change_in_flight)
         };
-        let known = probed.cloned().or(suspended);
+        if let Some(lost) = suspended.as_ref() {
+            // Keep the lost camera's identity in the stand-in graph. Otherwise
+            // split_lost would validate the new occupant against itself.
+            present.retain(|row| {
+                row.id != lost.id
+                    || !identity_conflicts(
+                        stable_identity(lost).as_deref(),
+                        stable_identity(row).as_deref(),
+                    )
+            });
+        }
+        let known = suspended.or_else(|| probed.cloned());
         put_back(present, known.as_slice())
     }
 

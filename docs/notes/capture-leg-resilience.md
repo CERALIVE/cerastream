@@ -334,7 +334,14 @@ The engine now tracks the operator's *intended* active source (`ActiveIntent`)
 distinctly from the currently-active leg, matched by the reboot-stable device
 identity (`stable_id`, the same published field the CeraUI source list keys on),
 falling back to the raw engine device id when no stable identity is available so
-a same-id return still matches. On a hotplug rejoin (`capture_rebind_tick`):
+a same-id return still matches. A conflicting identity rules out that node
+even if discovery missed the gap between removal and insertion. A unique
+matching return on a free node takes precedence over a same-id row with no
+identity. A node reserved for another degraded route stays reserved, so two
+cameras that trade nodes may remain degraded. Devices that publish identical
+stable IDs cannot always be distinguished.
+
+On a hotplug rejoin (`capture_rebind_tick`):
 
 - the returning device is re-promoted to the ACTIVE pad — not merely re-spliced —
   with a visible status event, so the operator's selection resumes automatically;

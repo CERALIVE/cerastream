@@ -47,7 +47,7 @@ shutdown, is in [docs/SERVICE.md](docs/SERVICE.md).
 - [docs/CRATES.md](docs/CRATES.md): the approved crate set and the add-a-crate policy.
 - [docs/PIPELINES.md](docs/PIPELINES.md): the generated pipeline catalog.
 - [docs/PIPELINE-GRAPH-BUILDER.md](docs/PIPELINE-GRAPH-BUILDER.md): how the typed graph builder assembles pipelines.
-- [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery.
+- [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery. See also [camera identity on replug](docs/notes/capture-leg-resilience.md) for node reuse and renumbering.
 - [docs/PREVIEW.md](docs/PREVIEW.md): CeraUI proxies the loopback preview WebSocket (16 connections across all tiers).
 - [docs/EGRESS.md](docs/EGRESS.md): the egress spool ring.
 - [docs/adr/](docs/adr/): architecture decision records.

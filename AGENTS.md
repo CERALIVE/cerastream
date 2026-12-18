@@ -52,7 +52,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | CI caches | [Contract](docs/agents/ci-cache-contract.md) |
 | Soaks | [PR vs release](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
-| Stock V4L2 startup and camera inventory | [Camera discovery](docs/agents/video-discovery.md) |
+| V4L2 startup and rejoin identity | [Camera discovery](docs/agents/video-discovery.md) |
 | Private plugin view and preview admission | [Service runtime](docs/systemd-interplay.md), [preview bounds](docs/PREVIEW.md) |
 | Wire capabilities and scoped Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
 | Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |

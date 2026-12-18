@@ -78,6 +78,20 @@ impl Engine {
         Ok(outcome)
     }
 
+    // Discovery may have changed during the unlocked probe. A libuvc open
+    // can hide its row. If discovery is busy, retry on the next tick rather
+    // than block Stop under the session lock or commit an unchecked leg.
+    fn rejoin_identity_matches(&self, session: &Session, job: &RebindJob) -> bool {
+        let Ok(registry) = self.device_registry.try_lock() else {
+            return false;
+        };
+        let expected = session
+            .remembered_identity(&job.route_id)
+            .or_else(|| stable_identity(&job.device));
+        let observed = registry.get(&job.device.id).and_then(stable_identity);
+        !identity_conflicts(expected.as_deref(), observed.as_deref())
+    }
+
     /// Reacquire the lock and commit — but only if the answer is still ABOUT the
     /// session that asked, and that session still wants this device back.
     ///
@@ -100,6 +114,7 @@ impl Engine {
             || inner.session.as_ref().is_none_or(|session| {
                 session.session_id != job.session_id
                     || session.capture_targets.get(&job.route_id) != Some(&job.target)
+                    || (leg.is_some() && !self.rejoin_identity_matches(session, job))
             });
         if stale {
             drop(inner);
@@ -206,8 +221,11 @@ pub(super) fn record_attached(
         if job.route_id == job.device.id {
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
-            ctx.identities
-                .insert(job.device.id.clone(), stable_identity(&job.device));
+            // A sparse discovery row must not erase a previously known serial.
+            let saved = ctx.identities.entry(job.device.id.clone()).or_default();
+            if let Some(identity) = stable_identity(&job.device) {
+                *saved = Some(identity);
+            }
         } else {
             ctx.replace_route(&job.route_id, &job.device, job.build.clone());
             session.capture_targets.remove(&job.route_id);
