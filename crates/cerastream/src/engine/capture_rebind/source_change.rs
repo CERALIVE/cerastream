@@ -143,6 +143,11 @@ impl Session {
                 }
                 _ => {
                     self.plan_degrade(id, edits);
+                    // This leg is already gone when the registry reconcile runs.
+                    // Select the backup here, including on the bus-error path.
+                    if disposition == LossDisposition::Degrade && self.active == *id {
+                        self.plan_failover(edits);
+                    }
                     if let Some(ctx) = self.rebind.as_mut() {
                         ctx.capture_causes
                             .insert(id.clone(), CaptureCause::SourceChanged);

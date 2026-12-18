@@ -6,6 +6,9 @@ encoder, and ships the stream off the device over bonded SRT/SRTLA links. It als
 serves the control IPC, the local preview and the audio meter. cerastream is part
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
+In switching mode, an HDMI signal change moves the program to a healthy backup
+while the receiver renegotiates. With no backup, the stream enters standby.
+
 ## Hardware status
 
 Hardware support is recorded per platform and per tested tuple, never as a blanket
