@@ -67,7 +67,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
-| Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
+| Capture loss, failed reopen and startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
 | RK3588 normalization [EXISTS] | [Island requirement](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
 | Composition graph [EXISTS] | [RK3588 session mode](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |

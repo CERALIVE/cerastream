@@ -153,6 +153,15 @@ strips the event field and RPC detail rather than rejecting the envelope. The CI
 Rust job regenerates the IPC corpus and fails on a fixture diff, preventing a
 serde/Zod change from landing with stale conformance bytes.
 
+### Reopening a returned camera
+
+A successful readiness check can be followed by a failed live open. Check
+each element's synchronous state change before committing the route. An error
+delivered while the route is still degraded can already have been consumed.
+On failure, discard the partial leg outside the session lock, keep the current
+picture and let the existing retry schedule run. A matched Stop still cancels
+activation separately.
+
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md)
 §1 amendment (2026-09-01).
 
