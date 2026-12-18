@@ -20,7 +20,7 @@ pub(super) struct Timeline {
     rows: Arc<Mutex<VecDeque<Arrival>>>,
     /// The thread that opened the camera last, until its program end joins.
     camera_open: Arc<Mutex<Option<thread::ThreadId>>>,
-    /// The capture and receiver this trace follows, by name.
+    /// The capture and receiver this trace follows, by name, once probed.
     hooked: Arc<Mutex<Vec<String>>>,
 }
 
@@ -61,16 +61,18 @@ impl Timeline {
         if card == CAMERA {
             *camera_open = Some(here);
             drop(camera_open);
-            self.hooked.lock().push(source.name().to_string());
-            self.watch(source, "src", "capture");
+            if self.watch(source, "src", "capture") {
+                self.hooked.lock().push(source.name().to_string());
+            }
         } else if *camera_open == Some(here) {
             *camera_open = None;
         }
     }
 
-    pub(super) fn watch(&self, element: &gst::Element, pad: &str, stage: &'static str) {
+    /// Whether a probe now records `stage` at `element`'s `pad`.
+    pub(super) fn watch(&self, element: &gst::Element, pad: &str, stage: &'static str) -> bool {
         let Some(pad) = element.static_pad(pad) else {
-            return;
+            return false;
         };
         let trace = self.clone();
         pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
@@ -82,7 +84,8 @@ impl Timeline {
                 );
             }
             gst::PadProbeReturn::Ok
-        });
+        })
+        .is_some()
     }
 }
 
@@ -124,15 +127,15 @@ impl Harness {
             };
             // Another capture can join first, so its serial does not name the camera.
             let here = thread::current().id();
+            // The receiver's existing age filter runs before this observer.
             if bridge
                 .camera_open
                 .lock()
                 .take_if(|opener| *opener == here)
                 .is_some()
+                && bridge.watch(&receiver, "src", "bridge-accepted")
             {
                 bridge.hooked.lock().push(receiver.name().to_string());
-                // The receiver's existing age filter runs before this observer.
-                bridge.watch(&receiver, "src", "bridge-accepted");
             }
         });
         Report {
@@ -146,7 +149,7 @@ impl Harness {
 }
 
 impl Report {
-    /// The camera capture and program receiver this trace follows, by name.
+    /// The camera capture and program receiver this trace probes, by name.
     pub(in crate::engine) fn hooked(&self) -> Vec<String> {
         self.trace.hooked.lock().clone()
     }

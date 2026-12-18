@@ -300,16 +300,20 @@ impl CaptureRelease {
                 }
             }
         });
-        match receipt.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let wait = until.saturating_duration_since(Instant::now());
+        match receipt.recv_timeout(wait) {
             Ok(result) => worker.join.join().ok().map(|()| result),
             Err(_) => {
                 drop(receipt);
                 #[cfg(test)]
-                self.timing.note(if Instant::now() >= until {
-                    "native worker receipt deadline reached"
-                } else {
-                    "native worker disconnected"
-                });
+                self.timing.note_wait(
+                    if Instant::now() >= until {
+                        "native worker receipt deadline reached"
+                    } else {
+                        "native worker disconnected"
+                    },
+                    wait,
+                );
                 // Owned until its close is confirmed, whatever becomes of the worker.
                 if let Some(element) = &element {
                     self.retain(element);

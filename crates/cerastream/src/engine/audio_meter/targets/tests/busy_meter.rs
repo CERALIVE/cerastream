@@ -49,11 +49,12 @@ const PICK_B: &str = "hw:CARD=e3pickb";
 
 type Release = fn(&gst::Pipeline) -> mpsc::Receiver<bool>;
 
-/// Every pipeline [`tone`] realized, by the engine it was made for. A scripted
-/// release such as [`handback::unacknowledged`] never touches its pipeline, so the
-/// rig brings these to NULL before it drops their engine: a live source disposed
-/// while PLAYING can still be running its streaming thread.
-static REALIZED: parking_lot::Mutex<Vec<(usize, gst::glib::WeakRef<gst::Pipeline>)>> =
+/// Every pipeline [`tone`] realized, by the engine it was made for, held from its
+/// realization until the rig stops it. A scripted release such as
+/// [`handback::unacknowledged`] never touches its pipeline, and a fixture can unwind
+/// before the engine owns it, yet a live source disposed while PLAYING can still be
+/// running its streaming thread.
+static REALIZED: parking_lot::Mutex<Vec<(usize, gst::Pipeline)>> =
     parking_lot::Mutex::new(Vec::new());
 
 fn owner(engine: &Engine) -> usize {
@@ -64,17 +65,17 @@ fn owner(engine: &Engine) -> usize {
 /// release that completes would. Returns the ones that did not reach NULL.
 fn stop_realized(engine: &Engine) -> Vec<String> {
     let owner = owner(engine);
-    let mut realized = Vec::new();
-    REALIZED.lock().retain(|(of, pipeline)| {
-        if *of == owner {
-            realized.push(pipeline.clone());
-        }
-        *of != owner
-    });
+    let realized: Vec<_> = {
+        let mut all = REALIZED.lock();
+        let (realized, others) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|(of, _)| *of == owner);
+        *all = others;
+        realized
+    };
     realized
-        .iter()
-        .filter_map(gst::glib::WeakRef::upgrade)
-        .filter_map(|pipeline| {
+        .into_iter()
+        .filter_map(|(_, pipeline)| {
             let _ = pipeline.set_state(gst::State::Null);
             if let Some(bus) = pipeline.bus() {
                 while bus.pop().is_some() {}
@@ -350,11 +351,37 @@ fn tone(engine: &Engine, device: &str, release: Release) -> MeterSidecarPipeline
     }
     let mut sidecar = MeterSidecarPipeline::realize_with_release_for_test(&spec, device, release)
         .expect("a test sidecar realizes");
-    assert!(sidecar.open(), "the test sidecar plays");
     REALIZED
         .lock()
-        .push((owner(engine), sidecar.pipeline().downgrade()));
+        .push((owner(engine), sidecar.pipeline().clone()));
+    assert!(sidecar.open(), "the test sidecar plays");
     sidecar
+}
+
+/// A fixture that unwinds after realizing a pipeline, before the engine owns it,
+/// leaves the pipeline to its rig, which stops it, whichever release it was given.
+#[test]
+fn a_pipeline_whose_install_unwinds_is_still_stopped_by_its_rig() {
+    gst::init().expect("GStreamer");
+    for release in [released as Release, handback::unacknowledged] {
+        let rig = Rig::new();
+        let mut realized = None;
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let sidecar = tone(&rig.engine, A, release);
+            realized = Some(sidecar.pipeline().downgrade());
+            std::panic::resume_unwind(Box::new("an install that unwinds before its handover"));
+        }));
+        assert!(unwound.is_err(), "the install unwound");
+        let pipeline = realized
+            .and_then(|pipeline| pipeline.upgrade())
+            .expect("the rig still holds the pipeline whose install unwound");
+        drop(rig);
+        assert_eq!(
+            pipeline.current_state(),
+            gst::State::Null,
+            "the rig stopped it"
+        );
+    }
 }
 
 fn post_reading(sidecar: &MeterSidecarPipeline, rms: f64) {

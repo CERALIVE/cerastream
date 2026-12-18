@@ -505,6 +505,13 @@ async fn a_verified_probe_close_held_past_its_bound_refuses_start_and_recovers()
         .0
         .saturating_sub(stages[stages.len() - 4].0);
     assert!(waited >= RELEASE_WAIT, "refused after {waited:?}");
+    let applied = report
+        .applied("native worker receipt deadline reached")
+        .expect("the close recorded the wait it was given");
+    assert!(
+        applied <= RELEASE_WAIT,
+        "the close waited up to {applied:?}"
+    );
     assert_eq!(opens.load(Ordering::Acquire), 1, "the program never opened");
     assert!(
         engine.inner.lock().retiring.is_some(),
