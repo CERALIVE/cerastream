@@ -80,7 +80,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Preview geometry | [IDLE PREVIEW GEOMETRY (2026-07-31) [EXISTS]](docs/agents/idle-preview-geometry-2026-07-31.md) |
 | Audio-meter stuck release | [A STUCK SIDECAR RELEASE IS QUARANTINED, NEVER ABANDONED (2026-09-21) [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
 | Cross-cutting safety and wire obligations | [ANTI-PATTERNS](docs/agents/anti-patterns.md) |
-| Spool / backlog | [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](docs/agents/egress-spool-ring-tasks-2932.md) |
+| Spool / backlog / live RAM sizing | [Ring sizing](docs/EGRESS.md#ram-catch-up-window), [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](docs/agents/egress-spool-ring-tasks-2932.md) |
 | Documentation / canonical UVC naming | [DOCS DISCIPLINE (Rule A)](docs/agents/docs-discipline-rule-a.md) |
 
 ## HARD RULES

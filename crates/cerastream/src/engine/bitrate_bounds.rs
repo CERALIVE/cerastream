@@ -225,6 +225,10 @@ impl Inner {
         pending: &mut Option<BitrateBounds>,
     ) {
         if let Some(session) = self.session.as_mut() {
+            session
+                .egress
+                .ring
+                .set_max_bitrate(u64::from(bounds.max_kbps) * 1_000);
             if let Some(saved) = session.standby_saved_bounds.as_mut() {
                 *saved = bounds;
                 session

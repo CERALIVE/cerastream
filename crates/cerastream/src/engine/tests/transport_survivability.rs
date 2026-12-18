@@ -312,7 +312,6 @@ impl Harness {
             reconnect_request: Arc::clone(&session.reconnect_request),
             handles: session.egress.clone(),
             latency_ms: 2_000,
-            max_bitrate_bps: 6_000_000,
             payload_size: PAYLOAD_FULL,
             ctx: EgressCtx {
                 inner: Arc::clone(&self.engine.inner),
@@ -1993,4 +1992,74 @@ fn the_disk_spool_is_off_by_default_and_the_ring_is_the_first_line() {
         engine.build_spool().expect("build_spool").is_none(),
         "no disk tier by default — survivability comes from the RAM ring alone"
     );
+}
+
+#[test]
+fn live_ceiling_raise_preserves_the_full_catch_up_window() {
+    gst::init().unwrap();
+    let h = Harness::new(true, None, None);
+    let worker = h.worker();
+    let ring = &worker.handles.ring;
+    // Keep an unsent record in the original queue across the change.
+    ring.push(&ts_chunk(7), 0);
+    h.engine
+        .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams {
+            max_bitrate: 12_000,
+        })
+        .unwrap();
+    // 1.8 s at 12 Mbit/s exceeds the allocation made at 6 Mbit/s.
+    for i in 0..2_051 {
+        ring.push(&ts_chunk(14), 1 + i * 1_316 * 8 / 12_000);
+    }
+    assert_eq!(ring.stats().dropped_unsent, 0);
+    assert_eq!(ring.capacity_bytes(), window_bytes(2_000, 12_000_000));
+    let mut buf = Vec::new();
+    let first = ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
+    assert_eq!(buf, ts_chunk(7));
+    assert!(!first.discontinuous);
+}
+
+#[tokio::test]
+async fn a_higher_encoder_target_never_precedes_its_recovery_budget() {
+    use cerastream_ipc::messages::{ReloadBitrate, ReloadConfigParams};
+
+    gst::init().unwrap();
+    let h = Harness::new(true, None, None);
+    let (encoder, property) = {
+        let inner = h.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (session.encoder.clone().unwrap(), session.bitrate_property)
+    };
+    let ring = h.ring.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let notify = encoder.connect_notify(Some(property), move |_, _| {
+        ring.push(&ts_chunk(7), 0);
+        ring.commit_sent(0);
+        tx.send(ring.capacity_bytes()).unwrap();
+    });
+    h.engine
+        .reload_config_impl(ReloadConfigParams {
+            bitrate: Some(ReloadBitrate {
+                min_bitrate: Some(12_000),
+                max_bitrate: Some(12_000),
+                balancer: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    encoder.disconnect(notify);
+    assert_eq!(rx.try_recv().unwrap(), window_bytes(2_000, 12_000_000));
+    h.engine
+        .reload_config_impl(ReloadConfigParams {
+            bitrate: Some(ReloadBitrate {
+                min_bitrate: Some(500),
+                max_bitrate: Some(4_000),
+                balancer: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.ring.rewind_bitrate_bps(), 12_000_000);
 }

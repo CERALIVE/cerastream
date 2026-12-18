@@ -15,6 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cerastream_core::config::AudioBackend;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::FailoverRatePolicy;
 use cerastream_ipc::messages::{
@@ -392,6 +393,19 @@ fn commit_bitrate(
     let Some(encoder) = session.encoder.as_ref() else {
         return Ok(source_fixed());
     };
+    // Unlike set-bitrate, a reload can raise the target immediately. Validate
+    // the write before growing the ring, but grow before the encoder can emit.
+    if let Some(higher) = proposed.filter(|b| b.max_kbps > session.configured_bounds().max_kbps) {
+        if session.standby_saved_bounds.is_none() {
+            encoder
+                .check_property_writable(session.bitrate_property)
+                .map_err(super::encode::property_error)?;
+            session
+                .egress
+                .ring
+                .set_max_bitrate(u64::from(higher.max_kbps) * 1_000);
+        }
+    }
     if let Some(bounds) = proposed {
         let live = session.bounds.clone();
         let mut writer = live.writer.lock();
@@ -662,6 +676,59 @@ mod tests {
             .expect("a max-only update above the live floor is accepted");
 
         assert_eq!(live_bounds(&engine), BitrateBounds::new(min, 9_000));
+    }
+
+    #[tokio::test]
+    async fn refused_ceiling_increase_keeps_the_original_recovery_budget() {
+        let engine = engine_with_fake_session();
+        let ring = {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session.encoder = Some(gstreamer::ElementFactory::make("queue").build().unwrap());
+            session.bitrate_property = "current-level-buffers";
+            Arc::clone(&session.egress.ring)
+        };
+        let capacity = ring.capacity_bytes();
+        let result = engine
+            .reload_config_impl(reload_bitrate(None, Some(12_000)))
+            .await;
+        assert!(
+            matches!(result, Err(EngineError::Internal(message)) if message.contains("read-only"))
+        );
+        assert_eq!(ring.capacity_bytes(), capacity);
+        assert_eq!(ring.rewind_bitrate_bps(), 6_000_000);
+    }
+
+    #[tokio::test]
+    async fn standby_reload_sizes_recovery_for_the_saved_ceiling() {
+        let engine = engine_with_fake_session();
+        let ring = {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session.enter_standby_bitrate_floor();
+            Arc::clone(&session.egress.ring)
+        };
+        let floor = live_bounds(&engine);
+        engine
+            .reload_config_impl(reload_bitrate(None, Some(12_000)))
+            .await
+            .unwrap();
+        assert_eq!(live_bounds(&engine), floor);
+        assert_eq!(ring.capacity_bytes(), 3_750_000);
+        assert_eq!(ring.rewind_bitrate_bps(), 12_000_000);
+
+        engine
+            .reload_config_impl(reload_bitrate(None, Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(ring.rewind_bitrate_bps(), 4_000_000);
+        assert_eq!(ring.capacity_bytes(), 3_750_000);
+        assert!(engine
+            .reload_config_impl(reload_bitrate(Some(16_000), Some(15_000)))
+            .await
+            .is_err());
+        assert_eq!(ring.rewind_bitrate_bps(), 4_000_000);
+        assert_eq!(ring.capacity_bytes(), 3_750_000);
     }
 
     #[tokio::test]
