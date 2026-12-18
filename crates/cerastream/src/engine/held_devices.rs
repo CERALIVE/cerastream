@@ -227,15 +227,13 @@ impl Engine {
             return put_back(present, probed.cloned().or(suspended).as_slice());
         }
         if let Some(lost) = suspended.as_ref() {
-            // Keep the lost camera's identity in the stand-in graph. Otherwise
-            // split_lost would validate the new occupant against itself.
-            present.retain(|row| {
-                row.id != lost.id
-                    || !identity_conflicts(
-                        stable_identity(lost).as_deref(),
-                        stable_identity(row).as_deref(),
-                    )
-            });
+            // Keep a known identity in the stand-in graph even if discovery
+            // lost the serial or now lists another camera on that node.
+            if let Some(expected) = stable_identity(lost) {
+                present.retain(|row| {
+                    row.id != lost.id || stable_identity(row).as_ref() == Some(&expected)
+                });
+            }
         }
         let known = suspended.or_else(|| probed.cloned());
         put_back(present, known.as_slice())

@@ -194,3 +194,48 @@ fn an_operator_can_select_the_replacement_while_passthrough_is_suspended() {
     assert_eq!(open.len(), 1);
     assert_eq!(stable_identity(&open[0]), stable_identity(&replacement));
 }
+
+#[test]
+fn a_held_camera_can_return_to_air_after_its_released_node_is_reused() {
+    gst::init().unwrap();
+    let selected = camera("/dev/video0", "A");
+    let backup = camera("/dev/video2", "Z");
+    let (engine, _) = streaming_engine(vec![selected.clone(), backup.clone()]);
+    *engine.device_registry.lock().unwrap() = registry(vec![backup.clone()]);
+    engine.capture_rebind_tick();
+    *engine.device_registry.lock().unwrap() = registry(vec![selected.clone(), backup.clone()]);
+    engine.capture_rebind_tick();
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        assert_eq!(session.active, "/dev/video2");
+        let leg = session
+            .legs
+            .iter_mut()
+            .find(|leg| leg.id == "/dev/video0")
+            .unwrap();
+        leg.held_device = Some(Box::new(selected));
+        let ctx = session.rebind.as_mut().unwrap();
+        let due = ctx.committed_at["/dev/video0"] + Duration::from_secs(3);
+        ctx.test_clock = Some(Arc::new(move || due));
+    }
+    *engine.device_registry.lock().unwrap() = registry(vec![camera("/dev/video0", "B"), backup]);
+    engine.capture_rebind_tick();
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "/dev/video0"
+    );
+    teardown_live_session(&engine);
+}
+
+#[test]
+fn a_sparse_row_does_not_erase_the_suspended_camera_identity() {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let selected = camera("usb", "A");
+    engine.inner.lock().intent.suspended_camera = Some(Box::new(selected.clone()));
+    engine.inner.lock().change_in_flight = true;
+    *engine.device_registry.lock().unwrap() =
+        registry(vec![DiscoveredDevice::video("USB Capture", "usb")]);
+    let cameras = engine.start_cameras(StartOrigin::Internal, None);
+    assert_eq!(stable_identity(&cameras[0]), stable_identity(&selected));
+}

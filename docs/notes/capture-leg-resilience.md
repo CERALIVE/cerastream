@@ -339,8 +339,9 @@ even if discovery missed the gap between removal and insertion. A unique
 matching return on a free node takes precedence over a same-id row with no
 identity. A node reserved for another degraded route stays reserved, so two
 cameras that trade nodes may remain degraded. Devices that publish identical
-stable IDs cannot always be distinguished. An explicit operator change
-can select a replacement while automatic recovery is still waiting.
+stable IDs cannot always be distinguished. Operator Apply uses the camera
+currently on the selected node, even when changing another setting. A live
+libuvc leg retains its own identity for promotion if its released node is reused.
 
 On a hotplug rejoin (`capture_rebind_tick`):
 

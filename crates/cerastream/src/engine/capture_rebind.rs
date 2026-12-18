@@ -662,6 +662,9 @@ impl Engine {
                 .map(|d| (d.id.clone(), stable_identity(d)))
                 .collect();
             for device in &present {
+                // A live libuvc leg owns the pad even when a new camera
+                // occupies the kernel node during the stability dwell.
+                let device = held.iter().find(|h| h.id == device.id).unwrap_or(device);
                 if session.maybe_promote_operator_active(device, now, edits) {
                     notices.push(capture_promoted_notice(&device.id));
                     break;
