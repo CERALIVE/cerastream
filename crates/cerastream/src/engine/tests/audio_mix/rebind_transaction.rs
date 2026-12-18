@@ -180,9 +180,28 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
     );
     if on_pipewire() {
         let clock = live.h.pipeline.clock().unwrap();
+        assert!(
+            clock.is::<FixtureClock>(),
+            "the program left the fixture's private clock"
+        );
         for card in ["B", "C"] {
             assert_eq!(live.h.sources(card)[0].clock().as_ref(), Some(&clock));
         }
+        let receiver = live
+            .h
+            .capture_bin(1)
+            .children()
+            .into_iter()
+            .find(|element| element.name().starts_with("cerastream-program-audio-"))
+            .unwrap();
+        assert_eq!(
+            timing.hooked(),
+            [
+                live.h.sources("C")[0].name().to_string(),
+                receiver.name().to_string()
+            ],
+            "the trace must follow the new camera's own capture and receiver"
+        );
     }
     live.same_pipeline();
 }

@@ -19,6 +19,7 @@ use super::super::capture_resilience::StartOrigin;
 
 #[path = "fixture_clock.rs"]
 mod fixture_clock;
+pub use fixture_clock::FixtureClock;
 #[path = "rebind_timing.rs"]
 mod rebind_timing;
 
@@ -246,7 +247,7 @@ impl Harness {
                         );
                     }
                     if let Some(trace) = timing.get() {
-                        trace.watch(&source, "src", "capture");
+                        trace.opened(card, &source);
                     }
                     if let Some(clock) = &clock {
                         source.set_clock(Some(clock)).unwrap();

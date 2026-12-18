@@ -3,6 +3,9 @@ use std::collections::VecDeque;
 
 use super::*;
 
+/// The card the delayed rebind brings in.
+const CAMERA: &str = "C";
+
 struct Arrival {
     stage: &'static str,
     running_ns: u64,
@@ -15,6 +18,10 @@ pub(super) struct Timeline {
     clock: gst::Clock,
     base: gst::ClockTime,
     rows: Arc<Mutex<VecDeque<Arrival>>>,
+    /// The thread that opened the camera last, until its program end joins.
+    camera_open: Arc<Mutex<Option<thread::ThreadId>>>,
+    /// The capture and receiver this trace follows, by name.
+    hooked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Timeline {
@@ -44,6 +51,21 @@ impl Timeline {
                 .ok()
                 .map(|n| n * 1_000_000 / 48),
         );
+    }
+
+    /// Follows only the camera's own capture. A capture's program end joins the
+    /// program on the thread that opened its source, right after that open.
+    pub(super) fn opened(&self, card: &str, source: &gst::Element) {
+        let here = thread::current().id();
+        let mut camera_open = self.camera_open.lock();
+        if card == CAMERA {
+            *camera_open = Some(here);
+            drop(camera_open);
+            self.hooked.lock().push(source.name().to_string());
+            self.watch(source, "src", "capture");
+        } else if *camera_open == Some(here) {
+            *camera_open = None;
+        }
     }
 
     pub(super) fn watch(&self, element: &gst::Element, pad: &str, stage: &'static str) {
@@ -78,6 +100,8 @@ impl Harness {
             clock: self.pipeline.clock().unwrap(),
             base: self.pipeline.base_time().unwrap(),
             rows: Arc::new(Mutex::new(VecDeque::with_capacity(4096))),
+            camera_open: Arc::default(),
+            hooked: Arc::default(),
         });
         for (name, pad, stage) in [
             ("a_in_vol_1", "sink", "volume"),
@@ -90,12 +114,25 @@ impl Harness {
         }
         let bridge = trace.clone();
         self.pipeline.connect_element_added(move |_, element| {
-            // The receiver's existing age filter runs before this observer.
-            if let Some(input) = element
-                .downcast_ref::<gst::Bin>()
-                .and_then(|bin| bin.by_name("cerastream-program-audio-2"))
+            let Some(receiver) = element.downcast_ref::<gst::Bin>().and_then(|capture| {
+                capture
+                    .children()
+                    .into_iter()
+                    .find(|child| child.name().starts_with("cerastream-program-audio-"))
+            }) else {
+                return;
+            };
+            // Another capture can join first, so its serial does not name the camera.
+            let here = thread::current().id();
+            if bridge
+                .camera_open
+                .lock()
+                .take_if(|opener| *opener == here)
+                .is_some()
             {
-                bridge.watch(&input, "src", "bridge-accepted");
+                bridge.hooked.lock().push(receiver.name().to_string());
+                // The receiver's existing age filter runs before this observer.
+                bridge.watch(&receiver, "src", "bridge-accepted");
             }
         });
         Report {
@@ -109,6 +146,11 @@ impl Harness {
 }
 
 impl Report {
+    /// The camera capture and program receiver this trace follows, by name.
+    pub(in crate::engine) fn hooked(&self) -> Vec<String> {
+        self.trace.hooked.lock().clone()
+    }
+
     pub(in crate::engine) fn replied(&mut self) {
         self.reply_ns = Some(self.trace.now());
     }
