@@ -38,11 +38,9 @@ impl Link {
         self.runner.step(&self.input).new_bitrate
     }
 
-    /// Run for `seconds` with the RTT moving by `rtt_per_step` each step; the last bitrate.
-    fn run(&mut self, seconds: u64, rtt_per_step: f64) -> i32 {
+    fn steady(&mut self, seconds: u64) -> i32 {
         let mut bitrate = 0;
         for _ in 0..seconds * 1000 / BITRATE_UPDATE_INTERVAL_MS {
-            self.input.rtt += rtt_per_step;
             bitrate = self.step();
         }
         bitrate
@@ -64,19 +62,22 @@ impl Link {
 fn recovers_from_the_floor_at_any_steady_rtt() {
     for rtt in [47.0, 47.02, 47.5, 47.98] {
         let mut link = Link::new(rtt);
-        link.run(10, 0.0);
+        link.steady(10);
         link.lose_packets_until_floor();
 
-        assert_eq!(link.run(40, 0.0), MAX_BPS, "steady RTT of {rtt} ms");
+        assert_eq!(link.steady(40), MAX_BPS, "steady RTT of {rtt} ms");
     }
 }
 
 #[test]
 fn does_not_increase_while_the_rtt_climbs() {
     let mut link = Link::new(47.5);
-    link.run(10, 0.0);
+    link.steady(10);
     link.lose_packets_until_floor();
 
     // 2.5 ms per second, as when a queue on the path starts to fill.
-    assert_eq!(link.run(20, 0.05), MIN_BPS);
+    for _ in 0..20 * 1000 / BITRATE_UPDATE_INTERVAL_MS {
+        link.input.rtt += 0.05;
+        assert_eq!(link.step(), MIN_BPS);
+    }
 }

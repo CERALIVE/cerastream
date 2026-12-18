@@ -60,8 +60,9 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
 | HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
-| Passthrough | [SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]](docs/agents/same-codec-passthrough-todo-16.md) |
-| SRT connection budget | [SRT CONNECT TIMEOUT (per-role `SRTO_CONNTIMEO`) [EXISTS]](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
+| Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
+| Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
+| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
