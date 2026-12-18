@@ -799,10 +799,10 @@ impl Session {
         let sid = stable_identity(device);
         // replace_route moves the intended id on a successful renumber.
         // Another live route can advertise the very same serial.
-        if self.active == device.id
-            || intent.id != device.id
-            || !intent.matches(&device.id, sid.as_deref())
-        {
+        if intent.id != device.id {
+            return false;
+        }
+        if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
         if !self
@@ -825,15 +825,8 @@ impl Session {
         true
     }
 
-    pub(super) fn identity_changed(&self, device: &DiscoveredDevice) -> bool {
-        identity_conflicts(
-            self.remembered_identity(&device.id).as_deref(),
-            stable_identity(device).as_deref(),
-        )
-    }
-
     /// A degraded leg id's remembered reboot-stable identity (for renumber matching).
-    fn remembered_identity(&self, id: &str) -> Option<String> {
+    pub(super) fn remembered_identity(&self, id: &str) -> Option<String> {
         self.rebind
             .as_ref()
             .and_then(|c| c.identities.get(id).cloned())

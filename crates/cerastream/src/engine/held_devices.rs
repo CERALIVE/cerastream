@@ -84,6 +84,13 @@ pub(crate) fn held_for(
 }
 
 impl Session {
+    pub(super) fn identity_changed(&self, device: &DiscoveredDevice) -> bool {
+        identity_conflicts(
+            self.remembered_identity(&device.id).as_deref(),
+            stable_identity(device).as_deref(),
+        )
+    }
+
     /// Every device this session currently holds open through libuvc. Derived
     /// from the live legs, or the passthrough session itself, so it can never
     /// outlive them.
