@@ -240,12 +240,21 @@ pub(crate) struct EgressWorker {
     pub(crate) reconnect_request: Arc<AtomicBool>,
     pub(crate) handles: EgressHandles,
     pub(crate) latency_ms: u32,
-    pub(crate) max_bitrate_bps: u64,
     pub(crate) payload_size: usize,
     pub(crate) ctx: EgressCtx,
 }
 
 impl EgressWorker {
+    pub(super) fn rewind_after_replacement(&self) {
+        let rewind = resume_rewind_chunks(
+            self.handles.snd_buf_pkts.load(Ordering::Relaxed),
+            self.latency_ms,
+            self.handles.ring.rewind_bitrate_bps(),
+            self.payload_size,
+        );
+        self.handles.ring.rewind(rewind);
+    }
+
     #[cfg(test)]
     pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
         self.send_pending(payload, None)
@@ -409,13 +418,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 Some(EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected {
                     ..
                 })) => {
-                    let rewind = resume_rewind_chunks(
-                        worker.handles.snd_buf_pkts.load(Ordering::Relaxed),
-                        worker.latency_ms,
-                        worker.max_bitrate_bps,
-                        worker.payload_size,
-                    );
-                    worker.handles.ring.rewind(rewind);
+                    worker.rewind_after_replacement();
                     detector.rearm();
                     reconnecting = false;
                     blocked = false;

@@ -104,7 +104,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 | [`docs/PIPELINE-GRAPH-BUILDER.md`](docs/PIPELINE-GRAPH-BUILDER.md) | Pipeline graph builder |
 | [`docs/SOURCES.md`](docs/SOURCES.md) | Sources and device discovery |
 | [`docs/PREVIEW.md`](docs/PREVIEW.md) | Local preview over WebCodecs and WebRTC |
-| [`docs/EGRESS.md`](docs/EGRESS.md) | Egress spool ring |
+| [`docs/EGRESS.md`](docs/EGRESS.md) | RAM catch-up window, live bitrate changes and disk spooling |
 | [`docs/notes/engine-behavior.md`](docs/notes/engine-behavior.md) | Engine behavior summaries carried over from the former README |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |
 

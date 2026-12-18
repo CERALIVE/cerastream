@@ -150,12 +150,8 @@ fn replacement_rewind_keeps_earlier_records_and_only_the_split_suffix() {
     h.ring.commit_prefix(pending.seq, sent);
     *h.link.on_send.lock() = None;
     reconnect(&h, 0);
-    h.ring.rewind(resume_rewind_chunks(
-        3,
-        worker.latency_ms,
-        worker.max_bitrate_bps,
-        worker.payload_size,
-    ));
+    worker.handles.snd_buf_pkts.store(3, Ordering::Relaxed);
+    worker.rewind_after_replacement();
     assert_eq!(h.ring.stats().backlog_chunks, 4);
     for (i, chunk) in earlier.iter().enumerate() {
         let pending = h.ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
@@ -697,4 +693,40 @@ fn successful_disk_replay_keeps_watchdog_alive_but_a_stuck_write_expires() {
         .reconnect_step(&h.reconnect_cancel, &mut None, || failed_at)
         .is_none());
     assert!(h.engine.watchdog_healthy_at(failed_at));
+}
+
+#[test]
+fn lowering_the_ceiling_keeps_the_replacement_margin_for_earlier_media() {
+    gst::init().unwrap();
+    let h = Harness::new(true, None, None);
+    let worker = h.worker();
+    let set_max = |max_bitrate| {
+        h.engine
+            .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams { max_bitrate })
+            .unwrap();
+    };
+    set_max(12_000);
+    // The socket accepted 1.8 s at the higher rate before the link failed.
+    for i in 0..2_051 {
+        h.ring.push(&ts_chunk(i as u8), i * 1_316 * 8 / 12_000);
+        h.ring.commit_sent(i);
+    }
+    h.reconnect_request.store(true, Ordering::Release);
+    set_max(4_000);
+
+    reconnect(&h, 1_800);
+    worker.rewind_after_replacement();
+    assert_eq!(h.ring.stats().backlog_chunks, 2_051);
+    let mut buf = Vec::new();
+    for i in 0..2_051 {
+        let pending = h.ring.next_unsent(&mut buf, Duration::ZERO).unwrap();
+        assert_eq!(pending.seq, i);
+        assert_eq!(pending.discontinuous, i == 0);
+        assert_eq!(worker.send_ring_chunk(&buf), EgressOutcome::Sent);
+        h.ring.commit_sent(pending.seq);
+    }
+    assert_eq!(h.link.sent_len(), 2_051);
+    assert_eq!(h.ring.stats().backlog_chunks, 0);
+    h.ring.push(&ts_chunk(0), 4_000);
+    assert_eq!(h.ring.rewind_bitrate_bps(), 4_000_000);
 }

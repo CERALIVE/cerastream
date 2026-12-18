@@ -612,6 +612,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standby_reload_sizes_recovery_for_the_saved_ceiling() {
+        let engine = engine_with_fake_session();
+        let ring = {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session.enter_standby_bitrate_floor();
+            Arc::clone(&session.egress.ring)
+        };
+        let floor = live_bounds(&engine);
+        engine
+            .reload_config_impl(reload_bitrate(None, Some(12_000)))
+            .await
+            .unwrap();
+        assert_eq!(live_bounds(&engine), floor);
+        assert_eq!(ring.capacity_bytes(), 3_750_000);
+        assert_eq!(ring.rewind_bitrate_bps(), 12_000_000);
+
+        engine
+            .reload_config_impl(reload_bitrate(None, Some(4_000)))
+            .await
+            .unwrap();
+        assert_eq!(ring.rewind_bitrate_bps(), 4_000_000);
+        assert_eq!(ring.capacity_bytes(), 3_750_000);
+        assert!(engine
+            .reload_config_impl(reload_bitrate(Some(16_000), Some(15_000)))
+            .await
+            .is_err());
+        assert_eq!(ring.rewind_bitrate_bps(), 4_000_000);
+        assert_eq!(ring.capacity_bytes(), 3_750_000);
+    }
+
+    #[tokio::test]
     async fn an_atomic_pair_reload_installs_both_halves_at_once() {
         let engine = engine_with_fake_session();
 

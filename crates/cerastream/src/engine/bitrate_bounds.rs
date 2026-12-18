@@ -189,6 +189,10 @@ impl Inner {
     /// projection and operator intent must agree with what the encoder will use.
     pub(super) fn commit_live_bounds(&mut self, bounds: BitrateBounds) {
         if let Some(session) = self.session.as_mut() {
+            session
+                .egress
+                .ring
+                .set_max_bitrate(u64::from(bounds.max_kbps) * 1_000);
             if let Some(saved) = session.standby_saved_bounds.as_mut() {
                 *saved = bounds;
             } else {

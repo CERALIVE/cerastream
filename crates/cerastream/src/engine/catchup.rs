@@ -7,15 +7,15 @@
 //! cursor, never a second container. That is what makes ordering trivially
 //! correct and the memory bound a single number (§7.1).
 //!
-//! Two roles touch it and only two:
+//! Two roles move media through the ring:
 //!   * the appsink producer — [`CatchUpRing::push`], non-blocking, bounded,
 //!     drop-oldest, cannot fail (§7.3);
 //!   * the ONE exclusive egress worker — [`CatchUpRing::next_unsent`] /
 //!     [`CatchUpRing::commit_sent`] / [`CatchUpRing::rewind`] /
 //!     [`CatchUpRing::skip_to_live`] (§7.2).
 //!
-//! Every chunk buffer is drawn from a free list preallocated at session start,
-//! so the steady state allocates nothing on the egress hot path (§6.1).
+//! The control path preallocates the free list at session start and grows it
+//! when a live edit raises the ceiling (§6.1). Neither resets the cursors.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,6 +66,7 @@ pub(crate) fn window_bytes(srt_latency_ms: u32, max_bitrate_bps: u64) -> u64 {
 struct Retained {
     seq: u64,
     produced_ms: u64,
+    ceiling_bps: u64,
     bytes: Vec<u8>,
     /// A rewind may cross the missing prefix even after the first retry.
     prefix_removed: bool,
@@ -96,6 +97,8 @@ pub(crate) struct RingStats {
 }
 
 struct RingInner {
+    capacity_bytes: u64,
+    max_bitrate_bps: u64,
     chunks: VecDeque<Retained>,
     free: Vec<Vec<u8>>,
     free_cap: usize,
@@ -174,7 +177,6 @@ impl RingInner {
 
 /// The bounded RAM catch-up ring (see the module note).
 pub(crate) struct CatchUpRing {
-    capacity_bytes: u64,
     window_ms: u64,
     last_produced_ms: AtomicU64,
     inner: Mutex<RingInner>,
@@ -183,8 +185,7 @@ pub(crate) struct CatchUpRing {
 
 impl CatchUpRing {
     /// Build a ring of `capacity_bytes` retaining `window_ms` of media, with its
-    /// whole chunk-buffer free list allocated up front (§6.1: the allocation
-    /// happens once, on the start path, never on the egress hot path).
+    /// initial chunk-buffer free list allocated up front (§6.1).
     pub(crate) fn new(window_ms: u64, capacity_bytes: u64) -> Self {
         let slots = (capacity_bytes / PAYLOAD_FULL as u64).max(1) as usize;
         let mut free = Vec::with_capacity(slots);
@@ -192,10 +193,11 @@ impl CatchUpRing {
             free.push(Vec::with_capacity(PAYLOAD_FULL));
         }
         Self {
-            capacity_bytes,
             window_ms,
             last_produced_ms: AtomicU64::new(NO_PRODUCTION),
             inner: Mutex::new(RingInner {
+                capacity_bytes,
+                max_bitrate_bps: 0,
                 chunks: VecDeque::with_capacity(slots),
                 free,
                 free_cap: slots,
@@ -217,14 +219,58 @@ impl CatchUpRing {
     /// The ring sized for one session from its SRT latency and configured
     /// ceiling bitrate (ADR-0009 §6.1).
     pub(crate) fn for_session(srt_latency_ms: u32, max_bitrate_bps: u64) -> Self {
-        Self::new(
+        let mut ring = Self::new(
             window_ms(srt_latency_ms),
             window_bytes(srt_latency_ms, max_bitrate_bps),
-        )
+        );
+        ring.inner.get_mut().max_bitrate_bps = max_bitrate_bps;
+        ring
+    }
+
+    /// Live edits are serialized by the session lock. Keep the largest budget
+    /// until stop so a reduction cannot evict queued media.
+    pub(crate) fn set_max_bitrate(&self, max_bitrate_bps: u64) {
+        let capacity = window_bytes(self.window_ms as u32, max_bitrate_bps);
+        let slots = (capacity / PAYLOAD_FULL as u64) as usize;
+        let old_slots = {
+            let mut inner = self.inner.lock();
+            if capacity <= inner.capacity_bytes {
+                inner.max_bitrate_bps = max_bitrate_bps;
+                return;
+            }
+            inner.free_cap
+        };
+        // Allocate payload buffers without holding up either media thread.
+        let extra: Vec<_> = (old_slots..slots)
+            .map(|_| Vec::with_capacity(PAYLOAD_FULL))
+            .collect();
+        let mut inner = self.inner.lock();
+        let chunks = inner.chunks.len();
+        let free = inner.free.len();
+        inner.chunks.reserve_exact(slots.saturating_sub(chunks));
+        inner.free.reserve_exact(slots.saturating_sub(free));
+        inner.free.extend(extra);
+        inner.free_cap = slots;
+        inner.capacity_bytes = capacity;
+        inner.max_bitrate_bps = max_bitrate_bps;
+    }
+
+    /// Only scan on socket replacement. A lower ceiling cannot shorten the
+    /// margin for media already handed to the old socket at a higher rate.
+    pub(crate) fn rewind_bitrate_bps(&self) -> u64 {
+        let inner = self.inner.lock();
+        inner
+            .chunks
+            .iter()
+            .take_while(|chunk| chunk.seq < inner.sent_seq)
+            .filter(|chunk| chunk.seq >= inner.resume_floor_seq)
+            .fold(inner.max_bitrate_bps, |rate, chunk| {
+                rate.max(chunk.ceiling_bps)
+            })
     }
 
     pub(crate) fn capacity_bytes(&self) -> u64 {
-        self.capacity_bytes
+        self.inner.lock().capacity_bytes
     }
 
     /// Producer evidence survives draining or discarding the backlog.
@@ -247,12 +293,12 @@ impl CatchUpRing {
         }
         // A single chunk larger than the whole window is dropped rather than
         // wiping the ring for one record (the disk spool makes the same call).
-        if need > self.capacity_bytes {
+        if need > inner.capacity_bytes {
             inner.dropped_unsent += 1;
             inner.discontinuity_pending = true;
             return;
         }
-        while inner.bytes + need > self.capacity_bytes && inner.evict_front() {}
+        while inner.bytes + need > inner.capacity_bytes && inner.evict_front() {}
         let mut buf = inner.take_buf(chunk.len());
         buf.extend_from_slice(chunk);
         let seq = inner.next_seq;
@@ -261,8 +307,10 @@ impl CatchUpRing {
         if inner.bytes > inner.high_water {
             inner.high_water = inner.bytes;
         }
+        let ceiling_bps = inner.max_bitrate_bps;
         inner.chunks.push_back(Retained {
             seq,
+            ceiling_bps,
             produced_ms: now_ms,
             bytes: buf,
             prefix_removed: false,

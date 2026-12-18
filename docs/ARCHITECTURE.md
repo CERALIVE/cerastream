@@ -55,6 +55,11 @@ The `Transport` trait in `cerastream-transport` is the **internal boundary** bet
 the encoder and the egress path (ADR-0001). The appsink callback and the 20 ms bitrate
 loop are the only two call sites; both speak `dyn Transport` and are transport-blind.
 
+The session owns one [RAM catch-up window](EGRESS.md#ram-catch-up-window).
+Live bitrate commits can grow it in place. On socket replacement, the worker
+uses the larger of the current ceiling and the ceilings recorded for sent
+chunks still eligible for replay.
+
 ---
 
 ## 2. System Architecture

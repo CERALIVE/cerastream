@@ -4,6 +4,15 @@ Supply a DNS hostname, IPv4 address or IPv6 address. The RIST transport
 adds brackets around IPv6 if needed. Supply the port separately. SRT
 continues to use its own address resolver.
 
+## RAM catch-up window
+
+The RAM ring keeps 2 to 8 seconds of media, based on the configured SRT
+latency. Its byte budget includes 25% headroom and is capped at 64 MiB.
+Raising the maximum bitrate with `set-bitrate` or `reload-config` grows the
+ring if needed, even during standby. Lowering the maximum keeps the larger
+allocation until the session ends. The reconnect margin still covers retained
+media sent at a higher ceiling until it leaves the replay window.
+
 ## Egress spool ring (Task 29)
 
 A disk-backed bounded **spool ring** sits beside the `appsink → transport` path
