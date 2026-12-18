@@ -254,6 +254,9 @@ Manual switches (`switch-input` IPC request) and automatic failover both go thro
 `fallbackswitch`. The switcher holds a pre-rolled buffer from the standby source so
 the transition is seamless. The engine's [camera coordinator](agents/video-discovery.md)
 feeds the `DEAD → PRE_ROLL` re-attach path without restarting the pipeline.
+An active HDMI receiver can lose signal while its node stays present. The
+source-change handler selects a healthy backup as it removes the HDMI leg.
+An explicit switch during recovery supersedes automatic return.
 
 Capture-family intent is resolved per device before pre-roll. An explicit
 `start.pipeline` family applies to the effective selected device; every

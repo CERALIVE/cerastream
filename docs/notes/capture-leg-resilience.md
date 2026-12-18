@@ -552,6 +552,12 @@ including color-only changes, and emits `capture_video_error` with the typed
 the source's negotiation error cannot win the race and surface raw. A new signal
 resets only that receiver's attempt budget; rebuild queries current G_FMT instead
 of retaining the old format. Refused rebuilds publish their new typed cause.
+
+In switching mode, both polling and bus-error handling select a healthy
+backup when removing the active receiver. This also applies if HDMI reopens
+in the same tick. The usual three seconds of stability and the operator's
+latest selection govern return. Losing an inactive receiver leaves the
+current camera on air.
 See [HDMI-RX negotiation](hdmirx-negotiation.md) for format and color limits.
 
 ### The empty event queue answers `-ENOENT`, not `EWOULDBLOCK` (2026-09-19)

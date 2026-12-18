@@ -572,6 +572,92 @@ fn matrix_source_change_last_hdmi() {
     ]);
 }
 
+fn hdmi_with_usb(selected: &str) -> Matrix {
+    let mut matrix = Matrix::streaming(
+        vec![camera("hdmi", "video/x-raw"), camera("usb", "image/jpeg")],
+        selected,
+    );
+    {
+        let mut inner = matrix.engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.reassert_active_pad().unwrap();
+        session.rebind.as_mut().unwrap().source_changes.insert(
+            "hdmi".into(),
+            super::capture::hdmirx::node::SourceChanges::Mock(AtomicBool::new(true)).into(),
+        );
+    }
+    matrix.checkpoint(CaptureState::Normal, selected, &[]);
+    assert_selected_camera(&matrix, selected);
+    matrix
+}
+
+fn assert_selected_camera(matrix: &Matrix, id: &str) {
+    let inner = matrix.engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    let switch = session.switch.as_ref().unwrap();
+    assert_eq!(session.active_encode().active_input.as_deref(), Some(id));
+    assert_eq!(session.switch_engine.active(), Some(id));
+    assert_eq!(
+        switch.property::<Option<gst::Pad>>("active-pad").as_ref(),
+        Some(session.leg_pad(id).expect("live camera pad")),
+    );
+}
+
+#[test]
+fn matrix_source_change_selects_usb_even_if_hdmi_rejoins_in_the_same_tick() {
+    let mut matrix = hdmi_with_usb("hdmi");
+    let (start, clock) = matrix.clock();
+    // Both devices stay in the registry. Even a successful immediate HDMI
+    // renegotiation must observe the stability dwell while USB is on air.
+    matrix.tick_at(start, &clock, 0);
+    matrix.checkpoint(CaptureState::Normal, "usb", &[]);
+    assert_selected_camera(&matrix, "usb");
+    matrix.tick_at(start, &clock, 2_999);
+    assert_selected_camera(&matrix, "usb");
+    matrix.tick_at(start, &clock, 3_000);
+    matrix.checkpoint(CaptureState::Normal, "hdmi", &[]);
+    assert_selected_camera(&matrix, "hdmi");
+}
+
+#[tokio::test]
+async fn matrix_source_change_on_bus_error_selects_usb_and_respects_manual_selection() {
+    let mut matrix = hdmi_with_usb("hdmi");
+    let (start, clock) = matrix.clock();
+    matrix.error("hdmi");
+    matrix.checkpoint(CaptureState::Degraded, "usb", &["hdmi"]);
+    assert_selected_camera(&matrix, "usb");
+    {
+        let inner = matrix.engine.inner.lock();
+        let capture = inner.session.as_ref().unwrap().capture_status().unwrap();
+        assert_eq!(
+            capture.degraded_inputs[0].cause,
+            Some(cerastream_ipc::error::CaptureCause::SourceChanged)
+        );
+    }
+    matrix
+        .engine
+        .switch_input(SwitchInputParams {
+            input_id: "usb".into(),
+            mode: InputMode::Manual,
+        })
+        .await
+        .unwrap();
+    matrix.tick_at(start, &clock, 0);
+    matrix.tick_at(start, &clock, 3_000);
+    matrix.checkpoint(CaptureState::Normal, "usb", &[]);
+    assert_selected_camera(&matrix, "usb");
+}
+
+#[test]
+fn matrix_source_change_on_inactive_hdmi_leaves_usb_alone() {
+    let mut matrix = hdmi_with_usb("usb");
+    matrix.error("hdmi");
+    matrix.checkpoint(CaptureState::Degraded, "usb", &["hdmi"]);
+    assert_selected_camera(&matrix, "usb");
+    let inner = matrix.engine.inner.lock();
+    assert!(inner.session.as_ref().unwrap().automatic_failover.is_none());
+}
+
 #[test]
 fn matrix_mixed_vanish_then_bus_error() {
     let mut matrix = two_cameras("a-cam");
