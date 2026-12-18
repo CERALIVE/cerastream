@@ -65,6 +65,13 @@ cargo clippy -p cerastream-bitrate -- -D warnings
 - [`tests/pathological.rs`](tests/pathological.rs) — `rtt=0`, `loss=None`,
   `snd_buf=u64::MAX`: no panic, output clamped, typed warnings emitted.
 
+## Live limits
+
+`BalancerRunner::update_bounds` still resets the controller as in ceracoder.
+For live edits, `retune` accepts the new limits in bps and clamps the internal
+target before rounding. Adaptive and AIMD keep their sample history and timers.
+Fixed takes the new maximum.
+
 ## Clock
 
 Timing is timestamp-driven (millisecond stamps on `BalancerInput`). The injectable

@@ -175,7 +175,10 @@ flowchart LR
 session has an encoder. `engine/pipeline.rs::bitrate_loop` polls `Transport::stats`
 directly, converts `TransportStats` to `LinkStats`, and calls `BalancerRunner::step`
 before writing the HAL-resolved encoder property. Both bitrate bounds come from
-one `LiveBitrateBounds` atomic load. A failed stats read skips that update; the
+one `LiveBitrateBounds` atomic load, including the standby flag. Live commands
+and the loop serialize encoder writes with a per-session lock. Adaptive and
+AIMD retain their feedback history across edits to the configured limits.
+A failed stats read skips that update. The
 loop does not read srtla files or control RPCs. Egress separately polls the same
 transport for its outage detector and owns all sends/reconnects; appsink only
 queues into the catch-up ring. Throttling emits no failure or retry event.

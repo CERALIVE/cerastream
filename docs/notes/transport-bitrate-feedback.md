@@ -16,9 +16,17 @@ The transcode-session wire is:
 3. `engine/pipeline.rs::bitrate_loop` maps RTT in milliseconds, send-buffer depth
    in packets, send rate in Mbps and loss to `LinkStats`. Its conversion supplies
    a millisecond timestamp to `BalancerRunner::step`.
-4. Each tick reads the complete floor/ceiling from `LiveBitrateBounds`. Changed
-   bounds reach `runner.update_bounds`; output is converted from bps to Kbps and
-   floored before the HAL-aware `set_encoder_bitrate` writes the encoder property.
+4. Each successful tick reads the floor, ceiling and standby flag together from
+   `LiveBitrateBounds`. Initial setup and transitions into or out of standby use
+   `runner.update_bounds`. Live edits use `runner.retune` so Adaptive and AIMD
+   keep their congestion history and clamp the target to the new range. Fixed
+   follows the ceiling. If several edits arrive between samples, the controller
+   applies their combined clamp before resuming under the final limits.
+   The loop converts bps to Kbps and applies the floor
+   before `set_encoder_bitrate` writes the encoder property.
+5. Commands and ticks publish the encoder target separately from the configured
+   ceiling. During standby, a live edit updates the reported ceiling and the
+   limits to restore without lifting the temporary floor.
 
 Passthrough has no encoder and starts no bitrate thread. A throttle is neither a
 start failure nor a reconnect request. No detector threshold, reconnect deadline,

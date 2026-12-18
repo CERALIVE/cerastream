@@ -27,6 +27,12 @@ pub struct Aimd {
 }
 
 impl Aimd {
+    pub(crate) fn retune(&mut self, min: i32, max: i32) {
+        self.min_bitrate = min;
+        self.max_bitrate = max;
+        self.cur_bitrate = self.cur_bitrate.min(max).max(min);
+    }
+
     #[must_use]
     pub fn new(config: &BalancerConfig) -> Self {
         Self {
