@@ -25,15 +25,20 @@
 //! before — so a genuine unplug of the same camera while it is idle still
 //! surfaces immediately.
 
+use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::{
-    carry_mode_ladders, carry_physical_identity, same_physical_group, stable_identity,
-    uvc_device_selector, DiscoveredDevice, InputKind,
+    attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
+    stable_identity, uvc_device_selector, DiscoveredDevice, InputKind, UVC_SOURCE_FACTORY,
 };
-use cerastream_ipc::error::{CaptureCause, EngineError};
+use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
+use gstreamer::prelude::*;
 
+use super::build::{finish_standby_start, initial_selection};
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
+use super::capture_rebind::{none_reached_playing, CameraEdits};
 use super::capture_resilience::StartOrigin;
+use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::{Engine, Leg, Session};
 
@@ -45,6 +50,51 @@ use super::{Engine, Leg, Session};
 /// disconnect for them.
 pub(crate) fn releases_v4l2_node(kind: &InputKind) -> bool {
     matches!(kind, InputKind::UvcH264 { .. } | InputKind::UvcH265 { .. })
+}
+
+/// Whether the USB unit discovery verified for `device` no longer stands at its
+/// port, or is not the model the record names. A libuvc leg opens that unit's
+/// exact address (`sources::uvc_selector`), so once it moved the address names
+/// nothing there, or another unit.
+pub(crate) fn attachment_moved(device: &DiscoveredDevice) -> bool {
+    device.usb_attachment.is_some()
+        && !attachment_stands(&super::capture::resolve::sysfs_root(), device)
+}
+
+/// `source-changed` for a libuvc leg whose verified USB attachment moved: its
+/// exact route is refused rather than opened, and the camera rejoins once
+/// discovery lists it again.
+pub(crate) fn moved_route(spec: &GraphSpec, device: &DiscoveredDevice) -> Option<CaptureCause> {
+    let libuvc = spec
+        .elements
+        .iter()
+        .any(|element| element.factory == UVC_SOURCE_FACTORY);
+    (libuvc && attachment_moved(device)).then_some(CaptureCause::SourceChanged)
+}
+
+/// [`moved_route`] for a leg already built from its spec, checked just before its
+/// camera opens: the probe's own checks ran before the leg existed.
+pub(crate) fn moved_leg(
+    elements: &[gstreamer::Element],
+    device: &DiscoveredDevice,
+) -> Option<CaptureCause> {
+    let libuvc = elements.iter().any(|element| {
+        element
+            .factory()
+            .is_some_and(|factory| factory.name() == UVC_SOURCE_FACTORY)
+    });
+    (libuvc && attachment_moved(device)).then_some(CaptureCause::SourceChanged)
+}
+
+/// A Start's refusal of `device` for `cause`; `why` says it in words.
+pub(crate) fn camera_unavailable(device: &str, cause: CaptureCause, why: &str) -> EngineError {
+    EngineError::CaptureUnavailable {
+        message: format!("capture-source-unavailable: '{device}' {why}"),
+        capture_causes: vec![CaptureCauseEntry {
+            device: device.to_string(),
+            cause,
+        }],
+    }
 }
 
 /// The [`InputKind`] one device resolves to under a build context — the same
@@ -94,6 +144,106 @@ impl Session {
             .chain(self.passthrough_camera.as_deref())
             .cloned()
             .collect()
+    }
+
+    /// A launch's last check before the program opens its cameras: the probe, and
+    /// then the transport connect, ran since each was resolved. A verified camera
+    /// that has left its attachment is refused here as `source-changed`, and the
+    /// launch ends as if its probe had refused it: the camera waits in the order one
+    /// refusal pass over the same cameras gives (which one leaves standby first
+    /// follows from it), and the camera the operator intends, the codec reported, the
+    /// leg on air and the transport's pace are decided again; or the launch fails when
+    /// no camera is left.
+    pub(super) fn refuse_moved_cameras(
+        &mut self,
+        origin: StartOrigin,
+        requested: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let cameras = self
+            .rebind
+            .as_mut()
+            .map(|ctx| std::mem::take(&mut ctx.cameras))
+            .unwrap_or_default();
+        let passthrough = self.passthrough_camera.as_deref();
+        if let Some(camera) = passthrough.filter(|camera| attachment_moved(camera)) {
+            return Err(camera_unavailable(
+                &camera.id,
+                CaptureCause::SourceChanged,
+                "left its verified USB attachment",
+            ));
+        }
+        let moved: Vec<String> = self
+            .legs
+            .iter()
+            .filter(|leg| leg.held_device.as_deref().is_some_and(attachment_moved))
+            .map(|leg| leg.id.clone())
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        if let Some(primary) = self.composition.as_ref().map(|c| &c.primary_input_id) {
+            if moved.contains(primary) {
+                return Err(composition_capture_unavailable(
+                    primary,
+                    CaptureCause::SourceChanged,
+                ));
+            }
+        }
+        let mut refused = self.degraded_inputs.clone();
+        refused.extend(moved.iter().cloned());
+        refused.sort_by_key(|id| {
+            let listed = cameras.iter().position(|camera| &camera.id == id);
+            listed.unwrap_or(cameras.len())
+        });
+        let playable = |leg: &Leg| leg.is_capture && !moved.contains(&leg.id);
+        if self.switch.is_some()
+            && origin == StartOrigin::Operator
+            && !self.legs.iter().any(playable)
+        {
+            let causes = self.rebind.as_ref().map(|ctx| &ctx.capture_causes);
+            let refused = refused.into_iter().filter_map(|device| {
+                let at_probe = causes.and_then(|causes| causes.get(&device).copied());
+                let changed = moved.contains(&device);
+                let cause = at_probe.or(changed.then_some(CaptureCause::SourceChanged))?;
+                Some(CaptureCauseEntry { device, cause })
+            });
+            return Err(none_reached_playing(refused.collect()));
+        }
+        self.degraded_inputs = refused;
+        if let Some(ctx) = self.rebind.as_mut() {
+            let changed = |id: &String| (id.clone(), CaptureCause::SourceChanged);
+            ctx.capture_causes.extend(moved.iter().map(changed));
+        }
+        let mut edits = CameraEdits::default();
+        for id in &moved {
+            edits.take(self, id, true);
+        }
+        edits.run(None, None);
+        let Some(switch) = self.switch.clone() else {
+            for id in &moved {
+                self.switch_engine.remove_source(id).map_err(|error| {
+                    EngineError::Internal(format!("composition secondary refused: {error}"))
+                })?;
+            }
+            return Ok(());
+        };
+        if let Some(ctx) = self.rebind.as_mut() {
+            *self.input_codec.lock() =
+                ctx.restart_intent(requested, &cameras, &self.degraded_inputs);
+        }
+        let (active, switch_engine) = initial_selection(
+            origin,
+            requested,
+            &switch,
+            &self.legs,
+            &self.degraded_inputs,
+            self.rebind.as_mut(),
+        )?;
+        self.active = active;
+        self.switch_engine = switch_engine;
+        finish_standby_start(self);
+        self.pace_from_ceiling();
+        Ok(())
     }
 }
 

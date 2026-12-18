@@ -461,14 +461,7 @@ impl Engine {
                 },
             )
         };
-        let result = if rebuilding
-            && tokio::runtime::Handle::current().runtime_flavor()
-                == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            tokio::task::block_in_place(build)
-        } else {
-            build()
-        };
+        let result = blocking_launch_work(rebuilding, build);
         let mut session = match result {
             Ok(s) => s,
             Err(error) => {
@@ -497,16 +490,7 @@ impl Engine {
             return Err(EngineError::StartCancelled);
         }
 
-        // SRT paces at no less than where the bitrate loop's target begins, the
-        // ceiling: libsrt's first rate estimate measures what a Start sends first,
-        // and a dark HDMI second measured low enough to queue the frames behind
-        // it. The loop then moves the floor with the target. Passthrough has no
-        // target, so libsrt keeps pacing at its measured rate.
-        if session.encoder.is_some() {
-            session
-                .transport
-                .set_input_rate_floor(session.bounds.get().max_kbps);
-        }
+        session.pace_from_ceiling();
 
         // Offload the transport connect off the async worker: the SRT/SRTLA
         // handshake can block for seconds on a flaky link, and every other IPC
@@ -525,6 +509,12 @@ impl Engine {
         if cancelled() {
             self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
+        }
+        let refused = blocking_launch_work(rebuilding, || {
+            session.refuse_moved_cameras(origin, params.input_id.as_deref())
+        });
+        if let Err(error) = refused {
+            return Err(self.fail_built(error, session, launch).await);
         }
 
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
@@ -794,6 +784,19 @@ impl Engine {
             ctx: self.egress_ctx(),
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
+    }
+}
+
+/// Launch work that blocks (sysfs reads, probes, graph edits): off the async
+/// worker while a rebuild runs on a multi-thread runtime, inline otherwise.
+fn blocking_launch_work<T>(rebuilding: bool, work: impl FnOnce() -> T) -> T {
+    if rebuilding
+        && tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 

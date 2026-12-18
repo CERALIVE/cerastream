@@ -29,7 +29,7 @@ use cerastream_hal::HardwareKind;
 
 use super::capture::{resolve_input_kind, CaptureIntent};
 use super::devices::capture_video_devices;
-use super::held_devices::releases_v4l2_node;
+use super::held_devices::{moved_route, releases_v4l2_node};
 use super::platform_plan::PlatformPlan;
 use super::preview_encode::{preview_capability, resolve_preview_encode};
 use super::preview_leg::{describe_geometry, IdleBuildOutcome};
@@ -288,6 +288,11 @@ pub(crate) fn build_idle_preview_pipeline(
         Ok(plan) => plan,
         Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
+    // A verified camera that has left its attachment is not opened through its old
+    // route, which names nothing now or another unit: discovery lists it again.
+    if moved_route(&spec, device).is_some() {
+        return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable);
+    }
     let mut pipeline = match IdlePreviewPipeline::realize(&spec) {
         Ok(pipeline) => pipeline,
         Err(_) => return IdleBuildOutcome::Failed(PreviewSourceFailure::PipelineFailed),

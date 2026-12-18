@@ -36,7 +36,7 @@ use super::capture_resilience::{
 };
 use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
-use super::held_devices::{held_for, merge_held};
+use super::held_devices::{held_for, merge_held, moved_leg, moved_route};
 use super::mic_routes::CaptureRelease;
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
@@ -60,6 +60,21 @@ pub(super) fn session_shape(session: &Session) -> SessionShape {
         },
         SessionMode::Passthrough => SessionShape::Passthrough,
         SessionMode::Transcode => SessionShape::Switching,
+    }
+}
+
+/// A Start none of whose cameras reached PLAYING, each with its reason.
+pub(super) fn none_reached_playing(unavailable: Vec<CaptureCauseEntry>) -> EngineError {
+    let devices: Vec<&str> = unavailable
+        .iter()
+        .map(|entry| entry.device.as_str())
+        .collect();
+    EngineError::CaptureUnavailable {
+        message: format!(
+            "capture-source-unavailable: no capture input reached PLAYING ({})",
+            devices.join(", ")
+        ),
+        capture_causes: unavailable,
     }
 }
 
@@ -125,6 +140,11 @@ pub(crate) struct CaptureRebindCtx {
     /// notice can say the stream is holding rather than silently switching.
     pub degraded_selected: Option<String>,
     pub capture_causes: BTreeMap<String, CaptureCause>,
+    /// The launch's cameras as one refusal pass lists them: those it probes, in
+    /// discovery order, then the one it knows is lost. Only for the launch's last check
+    /// ([`Session::refuse_moved_cameras`]), which takes them; a composition, which never
+    /// reselects, carries none.
+    pub cameras: Vec<DiscoveredDevice>,
 }
 
 impl CaptureRebindCtx {
@@ -180,18 +200,21 @@ impl CaptureRebindCtx {
             identities: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
             capture_causes,
+            cameras: Vec::new(),
         }
     }
 }
 
 impl Session {
     /// Drop one live capture leg out of the program and record it degraded — the
-    /// SINGLE path into [`Self::degraded_inputs`], shared by the hotplug-vanish
-    /// teardown below and the post-splice bus-error degrade
+    /// SINGLE path a LIVE loss takes into [`Self::degraded_inputs`], shared by the
+    /// hotplug-vanish teardown below and the post-splice bus-error degrade
     /// (`engine::capture_bus_error`). Recording the id is what hands the leg to
     /// `plan_rejoins`, so a leg that skips this is unrecoverable for the session.
-    /// Idempotent: a leg both reconcilers reach is recorded once.
-    fn plan_degrade(&mut self, id: &str, edits: &mut CameraEdits) {
+    /// Idempotent: a leg both reconcilers reach is recorded once. A launch's own
+    /// refusals are recorded by the build and [`Self::refuse_moved_cameras`], in one
+    /// order; live losses keep the order they happen in.
+    pub(in crate::engine) fn plan_degrade(&mut self, id: &str, edits: &mut CameraEdits) {
         edits.remove(self, id, true);
         if !self.degraded_inputs.iter().any(|d| d == id) {
             self.degraded_inputs.push(id.to_string());
@@ -372,7 +395,10 @@ impl Engine {
         let probing = rejoin
             .map(|job| job.next::<op::Probe>("rejoin-probe"))
             .transpose()?;
-        if let Some(cause) = self.refuse_open(device, rejoin.is_some())? {
+        if let Some(cause) = self
+            .refuse_open(device, rejoin.is_some())?
+            .or_else(|| moved_route(&spec, device))
+        {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = probe_capture_leg_spec(&spec, timeout, owner)?;
@@ -487,17 +513,7 @@ impl Engine {
             });
         }
         match plan_capture_start_with_origin(origin, &outcomes) {
-            CaptureStartPlan::Fatal { unavailable } => Err(EngineError::CaptureUnavailable {
-                message: format!(
-                    "capture-source-unavailable: no capture input reached PLAYING ({})",
-                    unavailable
-                        .iter()
-                        .map(|entry| entry.device.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                capture_causes: unavailable,
-            }),
+            CaptureStartPlan::Fatal { unavailable } => Err(none_reached_playing(unavailable)),
             CaptureStartPlan::StandbyStart { unavailable } => Ok(unavailable),
             CaptureStartPlan::Degraded { degraded } => Ok(degraded),
             CaptureStartPlan::Proceed => Ok(Vec::new()),

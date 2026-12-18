@@ -55,6 +55,13 @@ impl UsbAttachment {
     pub fn selector(&self) -> String {
         format!("bus:{}:{}", self.bus, self.number)
     }
+
+    /// Whether this attachment still stands at its port: the same device object,
+    /// at the same address. A re-enumerated, replaced or removed unit does not.
+    #[must_use]
+    pub fn stands(&self, root: &Path) -> bool {
+        Self::at_port(root, &self.port).as_ref() == Some(self)
+    }
 }
 
 fn number(dir: &Path, key: &str) -> Option<u8> {

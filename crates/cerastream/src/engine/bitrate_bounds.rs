@@ -194,6 +194,18 @@ impl Session {
             .unwrap_or_else(|| self.bounds.get())
     }
 
+    /// SRT paces at no less than where the bitrate loop's target begins, the
+    /// ceiling: libsrt's first rate estimate measures what a Start sends first,
+    /// and a dark HDMI second measured low enough to queue the frames behind
+    /// it. The loop then moves the floor with the target. Passthrough has no
+    /// target, so libsrt keeps pacing at its measured rate.
+    pub(super) fn pace_from_ceiling(&self) {
+        if self.encoder.is_some() {
+            self.transport
+                .set_input_rate_floor(self.bounds.get().max_kbps);
+        }
+    }
+
     /// Enter the standby bitrate floor (Todo 7): save the pair currently in
     /// force, then clamp both bounds to `max(session_min, STANDBY_BITRATE_FLOOR_KBPS)`
     /// so the SRT stream keeps producing a non-zero feed while on standby.

@@ -226,6 +226,8 @@ fn race_start_params() -> StartParams {
 
 #[path = "attempt_start.rs"]
 mod attempt_start;
+#[path = "camera_identity.rs"]
+mod camera_identity;
 #[path = "capture_default_geometry.rs"]
 mod capture_default_geometry;
 #[path = "live_apply_camera_return.rs"]

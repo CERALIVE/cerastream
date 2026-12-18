@@ -131,11 +131,30 @@ impl CameraEdits {
     }
 
     pub(super) fn remove(&mut self, session: &mut Session, id: &str, unlink: bool) {
-        let Some(pos) = session.legs.iter().position(|leg| leg.id == id) else {
+        if !self.take(session, id, unlink) {
             return;
+        }
+        let _ = session.switch_engine.source_lost(id);
+        if let Some(ctx) = session.rebind.as_mut() {
+            ctx.record_self_release(id);
+            ctx.committed_at.remove(id);
+        }
+    }
+
+    /// Take the leg of `id` out of the graph, and nothing more: one refused before the
+    /// program played was never on air, so it is no live loss and no release of ours.
+    /// Whether there was one to take.
+    pub(in crate::engine) fn take(
+        &mut self,
+        session: &mut Session,
+        id: &str,
+        unlink: bool,
+    ) -> bool {
+        let Some(pos) = session.legs.iter().position(|leg| leg.id == id) else {
+            return false;
         };
         let Some(admitted) = session.native.steps().open() else {
-            return;
+            return false;
         };
         self.0.push(Edit::Remove {
             _admitted: admitted,
@@ -144,11 +163,7 @@ impl CameraEdits {
             unlink,
             target: session.capture_targets.get(id).cloned(),
         });
-        let _ = session.switch_engine.source_lost(id);
-        if let Some(ctx) = session.rebind.as_mut() {
-            ctx.record_self_release(id);
-            ctx.committed_at.remove(id);
-        }
+        true
     }
 
     pub(super) fn select(

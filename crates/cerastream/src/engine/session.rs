@@ -22,7 +22,7 @@ use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_hal::{BitrateUnit, HardwareKind};
-use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
+use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::{
     BalancerAlgorithm, CaptureDeviceKind, StartParams, VideoPassthrough,
 };
@@ -40,6 +40,7 @@ use super::egress::EgressHandles;
 use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
 use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
 use super::hardware::{platform_profile, resolve_video_codec, source_kind_from_pipeline};
+use super::held_devices::{attachment_moved, camera_unavailable};
 use super::mic_routes::BoundAudio;
 use super::pipeline::attach_appsink;
 use super::probe::probe_gop;
@@ -444,18 +445,23 @@ impl Engine {
         let decision = decide_passthrough(mode, adaptive_active, static_result, || {
             if let Some(kind) = &probe_kind {
                 if let Some((device, _)) = &active {
-                    // The probe opens the camera: never one the release owner still holds.
-                    if self.camera_held(device) {
-                        probe_failure = Some(EngineError::CaptureUnavailable {
-                            message: format!(
-                                "capture-source-unavailable: '{}' is still held by an unconfirmed release",
-                                device.id
-                            ),
-                            capture_causes: vec![CaptureCauseEntry {
-                                device: device.id.clone(),
-                                cause: CaptureCause::DeviceBusy,
-                            }],
-                        });
+                    // The probe opens the camera: never one the release owner still
+                    // holds, nor the route of a verified unit that has moved.
+                    let refused = if self.camera_held(device) {
+                        Some((
+                            CaptureCause::DeviceBusy,
+                            "is still held by an unconfirmed release",
+                        ))
+                    } else if attachment_moved(device) {
+                        Some((
+                            CaptureCause::SourceChanged,
+                            "left its verified USB attachment",
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((cause, why)) = refused {
+                        probe_failure = Some(camera_unavailable(&device.id, cause, why));
                         return GopProbe::Unknown { duration_ms: 0 };
                     }
                     resolved.probed.get_or_init(|| device.clone());
