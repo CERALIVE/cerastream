@@ -264,6 +264,10 @@ resolution errors are fatal, while an incompatible non-selected fallback can be
 skipped without aborting the program graph; signal-less readiness follows the
 degrade policy independently.
 
+A returning camera must also start in the live graph. A synchronous activation
+failure releases the candidate pad and elements and keeps the route degraded
+for retry, even if the bus already delivered the source error.
+
 ---
 
 ## 5. Threading Model

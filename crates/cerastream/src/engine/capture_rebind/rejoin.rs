@@ -65,17 +65,24 @@ impl Engine {
             }
         }
         let outcome = outcome?;
-        if let ProbedCaptureLeg::Playable(leg) = &outcome {
-            // Activate consumers before a live source can push into an inactive pad.
-            // Each start is its own admission: once a Stop matches, none follows.
-            for element in leg.elements.iter().rev() {
-                let Ok(_start) = custody.next::<op::Activate>("rejoin-activate") else {
-                    break;
-                };
-                let _ = element.sync_state_with_parent();
-            }
+        let ProbedCaptureLeg::Playable(leg) = outcome else {
+            return Ok(outcome);
+        };
+        // Activate consumers first, admitting each start separately for Stop.
+        // A live open can fail after a successful probe. Its bus error may
+        // already have been consumed while the route was still degraded.
+        for element in leg.elements.iter().rev() {
+            let failure = match custody.next::<op::Activate>("rejoin-activate") {
+                Ok(_start) if element.sync_state_with_parent().is_ok() => continue,
+                Ok(_) => Ok(ProbedCaptureLeg::Unavailable(
+                    CaptureCause::NegotiationFailed,
+                )),
+                Err(error) => Err(error),
+            };
+            discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+            return failure;
         }
-        Ok(outcome)
+        Ok(ProbedCaptureLeg::Playable(leg))
     }
 
     /// Reacquire the lock and commit — but only if the answer is still ABOUT the
