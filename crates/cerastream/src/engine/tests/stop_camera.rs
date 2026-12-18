@@ -27,7 +27,7 @@ use crate::engine::capture_rebind::bus_error::{
     capture_leg_element_name, name_capture_leg_elements, CaptureErrorRouter,
 };
 use crate::engine::capture_rebind::{CaptureRebindCtx, PUSH_HELD, REJOIN_SPEC};
-use crate::engine::capture_resilience::OwnedCaptureLegBuild;
+use crate::engine::capture_resilience::{OwnedCaptureLegBuild, StartOrigin};
 use crate::engine::composition::geometry::pad_rectangle;
 use crate::engine::composition::{CompositionSession, STEP_HELD, WRITE_HELD};
 use crate::engine::pipeline::bus_loop;
@@ -1276,7 +1276,7 @@ async fn the_gop_probe_never_opens_a_held_camera() {
         crate::engine::session::resolve_session_encode(engine.platform, &params).unwrap();
     resolved.overrides.bitrate_overlay = Some(false);
     let held = hold_camera(&engine, &camera.id);
-    let refused = engine.resolve_passthrough_decision(&params, &resolved);
+    let refused = engine.resolve_passthrough_decision(&params, &resolved, StartOrigin::Operator);
     assert!(
         matches!(
             &refused,
@@ -1286,7 +1286,7 @@ async fn the_gop_probe_never_opens_a_held_camera() {
         "the GOP probe was not refused for a held camera: {refused:?}"
     );
     settle(&held);
-    let probed = engine.resolve_passthrough_decision(&params, &resolved);
+    let probed = engine.resolve_passthrough_decision(&params, &resolved, StartOrigin::Operator);
     assert!(
         !matches!(probed, Err(EngineError::CaptureUnavailable { .. })),
         "{probed:?}"

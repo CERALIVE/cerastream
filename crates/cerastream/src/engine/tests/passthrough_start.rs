@@ -55,7 +55,7 @@ fn a_start_from_released_ceraui_never_passes_through() {
             resolve_session_encode(HardwareKind::Rk3588, &params).expect("start resolves");
         assert_eq!(
             engine
-                .resolve_passthrough_decision(&params, &resolved)
+                .resolve_passthrough_decision(&params, &resolved, StartOrigin::Operator)
                 .expect("no mode refuses"),
             PassthroughDecision::Transcode {
                 gop_probe_outcome: "skipped",
@@ -77,7 +77,7 @@ fn a_start_without_an_overlay_field_passes_the_static_passthrough_gates() {
     let resolved = resolve_session_encode(HardwareKind::Rk3588, &params).expect("start resolves");
     assert_eq!(
         engine
-            .resolve_passthrough_decision(&params, &resolved)
+            .resolve_passthrough_decision(&params, &resolved, StartOrigin::Operator)
             .expect("on never refuses"),
         PassthroughDecision::Transcode {
             gop_probe_outcome: "skipped",
@@ -101,7 +101,7 @@ fn a_start_in_mjpeg_mode_never_probes_the_cameras_h264() {
     let resolved = resolve_session_encode(HardwareKind::Rk3588, &params).expect("start resolves");
     assert_eq!(
         engine
-            .resolve_passthrough_decision(&params, &resolved)
+            .resolve_passthrough_decision(&params, &resolved, StartOrigin::Operator)
             .expect("on never refuses"),
         PassthroughDecision::Transcode {
             gop_probe_outcome: "skipped",

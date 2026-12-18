@@ -149,7 +149,7 @@ fn a_suspended_passthrough_camera_cannot_be_replaced_by_node_reuse() {
     engine.inner.lock().intent.suspended_camera = Some(Box::new(selected.clone()));
     engine.inner.lock().change_in_flight = true;
     *engine.device_registry.lock().unwrap() = registry(vec![camera("usb", "B")]);
-    let cameras = engine.start_cameras(None);
+    let cameras = engine.start_cameras(StartOrigin::Internal, None);
     let (lost, open) = engine.split_lost(StartOrigin::Internal, &cameras);
     assert_eq!(lost.as_deref(), Some("usb"));
     assert!(open.is_empty());
@@ -179,4 +179,18 @@ fn a_live_libuvc_leg_still_owns_its_camera_after_node_reuse() {
         ));
     }
     teardown_live_session(&engine);
+}
+
+#[test]
+fn an_operator_can_select_the_replacement_while_passthrough_is_suspended() {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let replacement = camera("usb", "B");
+    engine.inner.lock().intent.suspended_camera = Some(Box::new(camera("usb", "A")));
+    engine.inner.lock().change_in_flight = true;
+    *engine.device_registry.lock().unwrap() = registry(vec![replacement.clone()]);
+    let cameras = engine.start_cameras(StartOrigin::Operator, None);
+    let (lost, open) = engine.split_lost(StartOrigin::Operator, &cameras);
+    assert!(lost.is_none());
+    assert_eq!(open.len(), 1);
+    assert_eq!(stable_identity(&open[0]), stable_identity(&replacement));
 }

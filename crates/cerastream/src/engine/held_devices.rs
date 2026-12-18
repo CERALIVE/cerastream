@@ -209,7 +209,11 @@ impl Engine {
     /// plus the camera this Start's own GOP probe just opened and closed, or, when a
     /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
     /// one again can tell whether it is still there.
-    pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    pub(super) fn start_cameras(
+        &self,
+        origin: StartOrigin,
+        probed: Option<&DiscoveredDevice>,
+    ) -> Vec<DiscoveredDevice> {
         let mut present = self.build_cameras();
         let suspended = {
             let inner = self.inner.lock();
@@ -217,6 +221,11 @@ impl Engine {
             // A new Start knows nothing of a camera that an ended stream had lost.
             camera.filter(|_| inner.change_in_flight)
         };
+        // An operator may explicitly select a new occupant during Apply.
+        // Preserve the usual probe and discovery precedence in that case.
+        if origin == StartOrigin::Operator {
+            return put_back(present, probed.cloned().or(suspended).as_slice());
+        }
         if let Some(lost) = suspended.as_ref() {
             // Keep the lost camera's identity in the stand-in graph. Otherwise
             // split_lost would validate the new occupant against itself.

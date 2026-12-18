@@ -5,6 +5,7 @@
 //! only: the capture side keeps the request, so a camera negotiates as before.
 
 use super::*;
+use crate::engine::capture_resilience::StartOrigin;
 use crate::engine::session::resolve_session_encode_with_audio_backend;
 use cerastream_core::sources::DvMode;
 
@@ -293,7 +294,7 @@ fn a_filled_default_never_closes_the_passthrough_gate() {
     resolved.overrides.bitrate_overlay = Some(false);
     assert_eq!(
         engine
-            .resolve_passthrough_decision(&params, &resolved)
+            .resolve_passthrough_decision(&params, &resolved, StartOrigin::Operator)
             .expect("on never refuses"),
         PassthroughDecision::Transcode {
             gop_probe_outcome: "skipped",

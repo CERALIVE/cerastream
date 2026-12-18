@@ -503,7 +503,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         ));
         return;
     };
-    let source_default = match engine.source_default_resolution(&intended) {
+    let source_default = match engine.source_default_resolution(&intended, StartOrigin::Internal) {
         Ok(source_default) => source_default,
         Err(error) => {
             finish_terminal(&engine, Some(teardown_end)).await;

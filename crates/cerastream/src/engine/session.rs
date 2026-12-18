@@ -308,7 +308,7 @@ impl Engine {
         bound_audio: Option<Arc<BoundAudio>>,
         safety: super::audio::AudioSafety,
     ) -> Result<Session, EngineError> {
-        let capture = self.selected_capture_device(params);
+        let capture = self.selected_capture_device(params, origin);
         let mut resolved = resolve_session_encode_with_audio_backend(
             self.platform,
             params,
@@ -359,7 +359,7 @@ impl Engine {
             );
         }
         resolved.safety.admit()?;
-        match self.resolve_passthrough_decision(params, &resolved)? {
+        match self.resolve_passthrough_decision(params, &resolved, origin)? {
             PassthroughDecision::Passthrough {
                 kind,
                 gop_probe_ms,
@@ -418,6 +418,7 @@ impl Engine {
         &self,
         params: &StartParams,
         resolved: &ResolvedEncode,
+        origin: StartOrigin,
     ) -> Result<PassthroughDecision, EngineError> {
         let mode = params.video_passthrough.unwrap_or_default();
         if mode == VideoPassthrough::Off {
@@ -430,7 +431,7 @@ impl Engine {
         // No Start carries an overlay, and the transcode graph's default one draws no
         // text: only an explicit request has a picture for passthrough to lose.
         let overlay = resolved.overrides.bitrate_overlay.unwrap_or(false);
-        let active = self.resolve_active_capture(params, resolved);
+        let active = self.resolve_active_capture(params, resolved, origin);
         let static_result = static_passthrough_eligibility(
             active.as_ref().map(|(_, k)| k),
             active.as_ref().map(|(d, _)| d),
@@ -479,6 +480,7 @@ impl Engine {
         &self,
         params: &StartParams,
         resolved: &ResolvedEncode,
+        origin: StartOrigin,
     ) -> Option<(DiscoveredDevice, InputKind)> {
         if matches!(resolved.intent, CaptureIntent::TestPattern)
             || network_leg(resolved.intent).is_some()
@@ -486,7 +488,7 @@ impl Engine {
             return None;
         }
         let device = self
-            .selected_capture_device(params)
+            .selected_capture_device(params, origin)
             .filter(|device| params.input_id.as_ref().is_none_or(|id| *id == device.id))?;
         let kind = resolve_input_kind_in_mode(
             resolved.intent,
@@ -501,8 +503,12 @@ impl Engine {
 
     /// The capture device a Start selects: its `input_id`, else the first
     /// discovered one.
-    fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
-        let devices = self.start_cameras(None);
+    fn selected_capture_device(
+        &self,
+        params: &StartParams,
+        origin: StartOrigin,
+    ) -> Option<DiscoveredDevice> {
+        let devices = self.start_cameras(origin, None);
         params
             .input_id
             .as_deref()
@@ -516,8 +522,9 @@ impl Engine {
     pub(super) fn source_default_resolution(
         &self,
         params: &StartParams,
+        origin: StartOrigin,
     ) -> Result<Option<Resolution>, EngineError> {
-        let capture = self.selected_capture_device(params);
+        let capture = self.selected_capture_device(params, origin);
         default_resolution(
             self.platform,
             capture_intent_from_pipeline(&params.pipeline)?,
