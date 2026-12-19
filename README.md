@@ -69,6 +69,9 @@ Use the audio identifiers returned by `list-devices`. PipeWire names pass
 through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts
 ordinary hardware and plugin names without a fixed list of models.
+During Start, the engine briefly opens the selected PipeWire source to
+check it and ends that source with EOS before it closes the check, so a
+source with no signal cannot hold Start.
 For RIST, specify the
 relay name or IP address and port separately. If you enable disk buffering,
 give cerastream a dedicated directory owned by the service account.

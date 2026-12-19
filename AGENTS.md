@@ -57,6 +57,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Wire capabilities and scoped Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
 | Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
 | PipeWire capture clock policy and bounded hand-over | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
+| PipeWire probe teardown (EOS before NULL) | [ADR-0010](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight.rs` |
 | ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
 | HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
