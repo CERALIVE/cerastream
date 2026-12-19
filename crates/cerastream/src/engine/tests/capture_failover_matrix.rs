@@ -39,6 +39,15 @@ mod progress;
 
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 
+/// Checkpoints give a live graph 750 ms of real time, so matrix graphs must not
+/// compete with each other. Nextest already runs this module one test at a time
+/// (`serial-integration`); this does the same under plain `cargo test`.
+///
+/// Lock it before building an engine: `Engine::new` starts the watchdog clock, and
+/// time spent waiting here would age the fixture into an unhealthy one.
+static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+type Serial = parking_lot::MutexGuard<'static, ()>;
+
 fn camera(id: &str, media: &str) -> DiscoveredDevice {
     DiscoveredDevice::video(id, id)
         .with_caps_entries(vec![CapsEntry::new(media).dims(852, 480).framerate("30/1")])
@@ -77,19 +86,27 @@ struct Matrix {
     /// two-camera setup this repurposes may have already claimed whichever
     /// name auto-numbering would otherwise hand back.
     compositor_primary_pad: Option<gst::Pad>,
+    /// Last, so this graph is gone before the next matrix test builds its own.
+    _serial: Serial,
 }
 
 impl Matrix {
     fn streaming(devices: Vec<DiscoveredDevice>, selected: &str) -> Self {
         gst::init().expect("GStreamer");
         Self::streaming_with(
+            SERIAL.lock(),
             Engine::new(Config::default(), HardwareKind::Generic),
             devices,
             selected,
         )
     }
 
-    fn streaming_with(engine: Engine, devices: Vec<DiscoveredDevice>, selected: &str) -> Self {
+    fn streaming_with(
+        serial: Serial,
+        engine: Engine,
+        devices: Vec<DiscoveredDevice>,
+        selected: &str,
+    ) -> Self {
         let engine = Arc::new(engine);
         let output_caps = Arc::new(Mutex::new(
             "video/x-raw,format=I420,width=852,height=480,framerate=30/1".to_string(),
@@ -117,25 +134,27 @@ impl Matrix {
             links_up: true,
             stop_delay: Duration::ZERO,
         });
-        session
-            .pipeline
-            .set_state(gst::State::Playing)
-            .expect("PLAYING");
-        let (_, current, _) = session.pipeline.state(gst::ClockTime::from_seconds(2));
-        assert_eq!(current, gst::State::Playing);
+        let pipeline = session.pipeline.clone();
         {
             let mut inner = engine.inner.lock();
             inner.state = StreamState::Streaming;
             inner.session = Some(session);
         }
-        Self {
+        // Owned before it plays: a start that fails below still tears the graph
+        // down before `_serial` lets the next test in.
+        let matrix = Self {
             engine,
             rx,
             states: Vec::new(),
             loss_trace: None,
             output_caps,
             compositor_primary_pad: None,
-        }
+            _serial: serial,
+        };
+        pipeline.set_state(gst::State::Playing).expect("PLAYING");
+        let (_, current, _) = pipeline.state(gst::ClockTime::from_seconds(2));
+        assert_eq!(current, gst::State::Playing);
+        matrix
     }
 
     fn registry(&self, devices: Vec<DiscoveredDevice>) {
@@ -1001,6 +1020,7 @@ fn queue_slower_backup(
     fixture: &super::mic_routes::tests::Fixture,
 ) -> (Matrix, DiscoveredDevice, DiscoveredDevice) {
     gst::init().expect("GStreamer");
+    let serial = SERIAL.lock();
     let primary = camera("a-cam", "image/jpeg");
     let backup = DiscoveredDevice::video("b-cam", "b-cam").with_caps_entries(vec![CapsEntry::new(
         "image/jpeg",
@@ -1015,7 +1035,12 @@ fn queue_slower_backup(
             stop_delay: Duration::ZERO,
         }),
     );
-    let mut matrix = Matrix::streaming_with(engine, vec![primary.clone(), backup.clone()], "a-cam");
+    let mut matrix = Matrix::streaming_with(
+        serial,
+        engine,
+        vec![primary.clone(), backup.clone()],
+        "a-cam",
+    );
     failover_policy(&matrix, FailoverRatePolicy::Adapt);
     matrix.registry(vec![backup.clone()]);
     matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
@@ -1555,14 +1580,7 @@ fn passthrough_matrix(mode: VideoPassthrough) -> Matrix {
         old.teardown();
     }
     let session = encoded_passthrough_session();
-    session
-        .pipeline
-        .set_state(gst::State::Playing)
-        .expect("compressed camera playing");
-    assert_eq!(
-        session.pipeline.state(gst::ClockTime::from_seconds(2)).1,
-        gst::State::Playing
-    );
+    let pipeline = session.pipeline.clone();
     let mut params = request("camera:one");
     params.video_passthrough = Some(mode);
     {
@@ -1571,6 +1589,14 @@ fn passthrough_matrix(mode: VideoPassthrough) -> Matrix {
         inner.current_params = Some(params);
         inner.session = Some(session);
     }
+    // Installed first, for the same reason as in `streaming_with`.
+    pipeline
+        .set_state(gst::State::Playing)
+        .expect("compressed camera playing");
+    assert_eq!(
+        pipeline.state(gst::ClockTime::from_seconds(2)).1,
+        gst::State::Playing
+    );
     matrix
 }
 
