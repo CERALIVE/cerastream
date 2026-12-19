@@ -147,8 +147,44 @@ fn probe_audio_open_once(
         }
         Err(audio_device_unavailable(backend, device))
     })();
+    if matches!(backend, AudioBackend::Pipewire) {
+        end_running_sources(pipeline.upcast_ref());
+    }
     safety.close(pipeline.upcast_ref());
     outcome
+}
+
+/// Mark every running source of a PipeWire probe at end-of-stream before NULL.
+///
+/// `pipewiresrc` waits for a buffer in `create` with an untimed
+/// `pw_thread_loop_wait` and leaves that wait only on `flushing` or `eos`. A live
+/// `GstBaseSrc` going to PLAYING defers its `unlock_stop` until the streaming
+/// thread next enters `create`. When the probe's immediate PLAYING -> NULL lands
+/// first, both teardown `unlock`s set `flushing`, the late `unlock_stop` clears it
+/// again, and the buffer wait then runs on a stream that is already inactive. The
+/// thread never returns, so `set_state(Null)` blocks for good in
+/// `gst_pad_stop_task`. `eos` has no such race: `pipewiresrc` sets it under the
+/// loop lock, checks it before every buffer wait and clears it only in `stop`,
+/// which runs after the streaming task has been stopped.
+///
+/// Only a source at PAUSED or above has a streaming thread that can be parked in
+/// that wait, so those are the ones marked.
+///
+/// `pipewiresrc`'s EOS handler takes the event and never releases it, so each
+/// probe leaks one small event. It is not released here: a plugin that does
+/// release it would then free it twice.
+fn end_running_sources(pipeline: &gst::Element) {
+    let Some(bin) = pipeline.downcast_ref::<gst::Bin>() else {
+        return;
+    };
+    for source in bin.iterate_sources().into_iter().flatten() {
+        if matches!(
+            source.current_state(),
+            gst::State::Paused | gst::State::Playing
+        ) {
+            let _ = source.send_event(gst::event::Eos::new());
+        }
+    }
 }
 
 pub(in crate::engine) fn probe_verified_audio(
@@ -179,14 +215,23 @@ pub(in crate::engine) fn probe_verified_audio(
             {
                 return None;
             }
-            if pipeline.set_state(gst::State::Playing).is_err() {
-                return Some(false);
+            let playing = (|| {
+                if pipeline.set_state(gst::State::Playing).is_err() {
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let (status, current, _) = pipeline.state(gst::ClockTime::from_nseconds(
+                    u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
+                ));
+                status.is_ok() && current == gst::State::Playing
+            })();
+            // Still on the native worker and for either outcome, so the close
+            // that follows (or the worker's own close if this answer comes too
+            // late) finds every running source already ended.
+            if matches!(backend, AudioBackend::Pipewire) {
+                end_running_sources(pipeline);
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let (status, current, _) = pipeline.state(gst::ClockTime::from_nseconds(
-                u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
-            ));
-            Some(status.is_ok() && current == gst::State::Playing)
+            Some(playing)
         });
         if !release.close(&pipeline) || std::time::Instant::now() >= deadline {
             return Err(super::super::mic_routes::unavailable());
@@ -285,6 +330,10 @@ pub(crate) fn audio_device_unavailable(backend: AudioBackend, device: &str) -> E
         "audio-device-unavailable: {backend} capture device '{device}' is busy or unavailable"
     ))
 }
+
+#[cfg(test)]
+#[path = "preflight/pipewire_teardown_tests.rs"]
+mod pipewire_teardown_tests;
 
 #[cfg(test)]
 mod tests {
