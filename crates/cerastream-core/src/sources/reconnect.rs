@@ -1,13 +1,10 @@
 //! Bounded-retry-with-backoff supervision for the SRT loopback ingest pull.
 //!
-//! The `srtsrc` caller built by [`super::spec::InputKind::SrtIngest`] sets
-//! `auto-reconnect=true` + `wait-for-connection=false`, so at the GStreamer level
-//! it already "just waits" and keeps dialing MediaMTX — matching the old `udpsrc`
-//! passive semantics but as an ACTIVE caller. This module is the supervision layer
-//! ABOVE that element-level behaviour: when the pull LEG itself fails to come up
-//! (MediaMTX down at start, the `publish/live` path absent, a hard error posted on
-//! the bus), the supervisor re-tries bringing it up with exponential backoff and a
-//! bounded attempt window, then defers to the outer watchdog restart.
+//! No production code calls this module. The `srtsrc` caller built by
+//! [`super::spec::InputKind::SrtIngest`] redials MediaMTX by itself, with no attempt
+//! limit, and the engine's network leg spaces those redials. This is a policy for the
+//! case above that: a pull LEG that fails to come up at all, retried with exponential
+//! backoff and a bounded attempt window before deferring to the outer watchdog.
 //!
 //! It is a PURE state machine — the source-element lifecycle is injected as a
 //! closure and the wait is an injectable [`Clock`], so the retry/backoff schedule
