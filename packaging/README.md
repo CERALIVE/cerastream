@@ -49,6 +49,8 @@ when the engine exits:
   (`docs/notes/gst-plugins-packaging.md`). It lands on the default
   `GST_PLUGIN_SYSTEM_PATH`, so `cerastream.service` needs no `GST_PLUGIN_PATH`.
 - `/usr/lib/systemd/system/cerastream.service` — the unit above.
+  The service sets `HOME=/var/lib/cerastream` for the whole process. UVC headers
+  are cached in `.spspps` there and need not survive an OS slot change.
 - `/usr/share/cerastream/mic-ucm/` — the engine's exact verified ALSA profile.
   The unit sets `ALSA_CONFIG_UCM2` for the entire engine process, not
   `ALSA_CONFIG_PATH`. Only the guarded ALSA source requests this virtual
