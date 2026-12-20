@@ -33,7 +33,8 @@ fn plan_with(
         "audio/mpeg" if matches!(structure.get::<i32>("mpegversion"), Ok(2 | 4)) => {
             return Ok(("aacparse", "avdec_aac".into()));
         }
-        "audio/x-opus" => return Ok(("opusparse", "opusdec".into())),
+        // A transport stream holds whole packets already, and opusparse refuses valid 5.1 ones.
+        "audio/x-opus" => return Ok(("identity", "opusdec".into())),
         _ => {
             return Err(EngineError::ParamsInvalid(format!(
                 "unsupported network input caps: {caps}"
@@ -118,6 +119,7 @@ mod tests {
     use super::*;
     use cerastream_hal::HardwareKind;
     use std::str::FromStr;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn declared_video_never_falls_back_or_phantom_selects() {
@@ -155,7 +157,7 @@ mod tests {
         for (caps, parser, decoder) in [
             ("audio/mpeg,mpegversion=2", "aacparse", "avdec_aac"),
             ("audio/mpeg,mpegversion=4", "aacparse", "avdec_aac"),
-            ("audio/x-opus", "opusparse", "opusdec"),
+            ("audio/x-opus", "identity", "opusdec"),
         ] {
             assert_eq!(
                 plan(
@@ -179,11 +181,22 @@ mod tests {
 
     #[test]
     fn opus_sound_is_heard_on_the_island() {
+        for encoded in [
+            "audio/x-raw,channels=2 ! opusenc",
+            "audio/x-raw,channels=6,channel-mask=(bitmask)0x3f ! \
+             opusenc bitrate=512000 bitrate-type=cbr",
+        ] {
+            let loudest = loudest_after_decoding(encoded);
+            assert!(loudest > -20.0, "only {loudest} dB came out of {encoded}");
+        }
+    }
+
+    fn loudest_after_decoding(encoded: &str) -> f64 {
         gst::init().unwrap();
-        let pipeline = gst::parse::launch(
-            "audiotestsrc num-buffers=50 ! opusenc name=encoder  \
-             level name=level ! fakesink name=heard sync=false",
-        )
+        let pipeline = gst::parse::launch(&format!(
+            "audiotestsrc num-buffers=50 ! {encoded} name=encoder  \
+             level name=level ! fakesink sync=false"
+        ))
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
@@ -207,13 +220,15 @@ mod tests {
         pipeline.set_state(gst::State::Playing).unwrap();
         let mut loudest = f64::NEG_INFINITY;
         let bus = pipeline.bus().unwrap();
-        loop {
-            let message = bus
-                .timed_pop(gst::ClockTime::from_seconds(20))
-                .expect("the sound ends");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(message) = bus.timed_pop(gst::ClockTime::try_from(left).unwrap()) else {
+                break Err("the sound does not end".to_string());
+            };
             match message.view() {
-                gst::MessageView::Eos(_) => break,
-                gst::MessageView::Error(error) => panic!("{}", error.error()),
+                gst::MessageView::Eos(_) => break Ok(()),
+                gst::MessageView::Error(error) => break Err(error.error().to_string()),
                 gst::MessageView::Element(element) => {
                     let peak = element.structure().and_then(|s| {
                         let peaks = s.get::<gst::glib::ValueArray>("peak").ok()?;
@@ -223,10 +238,11 @@ mod tests {
                 }
                 _ => {}
             }
-        }
+        };
         pipeline.set_state(gst::State::Null).unwrap();
+        ended.unwrap();
         audit.violation().unwrap();
-        assert!(loudest > -20.0, "only {loudest} dB came out");
+        loudest
     }
 
     #[test]

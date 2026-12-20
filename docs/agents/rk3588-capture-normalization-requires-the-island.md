@@ -144,8 +144,8 @@ The builder uses declared `mppvideodec` / `mppjpegdec` without decoder size/form
 heuristics. Missing installed MPP factories return `NoCandidates`, never another
 decoder. Static SRT uses `tsdemux` and explicit AAC decode (`aacparse → avdec_aac`);
 runtime RTMP/SRT use caps-selected parsers and the same required video declarations.
-Their sound is AAC or Opus (`opusparse → opusdec`). An SRT input whose sound is neither
-plays its video without it.
+Their sound is AAC, and over SRT also Opus (`opusdec`, without a parser). An SRT input with any
+other sound plays its video without it.
 Runtime SRT retains its existing `srtsrc` URI; the historical whole-program
 builder retains its UDP endpoint. Neither path uses an RK3588 `decodebin` fallback.
 

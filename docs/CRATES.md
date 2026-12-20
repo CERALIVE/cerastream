@@ -91,8 +91,8 @@ in `tests/fixtures/pipelines/`, parsed by `crates/cerastream-core/tests/golden_f
 **v1 ships AAC.** The graph builder (`cerastream-core::graph`) emits AAC by
 default: `avenc_aac` on the generic software platform (matching ceracoder's
 `bitrate = audio_bitrate + 3072` libav quirk) and `voaacenc` on the hardware
-platforms. RTMP/SRT ingest decode incoming AAC (`avdec_aac`) or Opus (`opusdec`) and
-re-encode to AAC.
+platforms. RTMP/SRT ingest decode incoming AAC (`avdec_aac`), and SRT ingest also Opus
+(`opusdec`), and re-encode to AAC.
 Audio bitrate follows the corpus: `64000` at 480p, `128000` otherwise.
 
 **Opus** is a selectable `AudioCodec::Opus` for realization on hosts without an
