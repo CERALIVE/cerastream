@@ -2886,7 +2886,7 @@ fn network_video_branch_requests_a_switch_sink_pad() {
     let caps = gstreamer::Caps::from_str(OUTPUT_CAPS).expect("output caps");
 
     let before = switch.sink_pads().len();
-    let (head, switch_pad) = super::build_network_video_branch(
+    let (head, switch_pad, rate) = super::build_network_video_branch(
         &pipeline,
         &switch,
         &caps,
@@ -2894,6 +2894,11 @@ fn network_video_branch_requests_a_switch_sink_pad() {
         super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
     )
     .expect("network video branch splices into the switch");
+    assert_eq!(rate.factory().unwrap().name(), "videorate");
+    assert_eq!(
+        rate.parent().unwrap(),
+        pipeline.clone().upcast::<gstreamer::Object>()
+    );
 
     assert_eq!(
         switch.sink_pads().len(),

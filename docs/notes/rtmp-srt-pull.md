@@ -31,6 +31,11 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   before the next one is built, and nothing it still sends can reach the program. A
   publisher that comes back and leaves again is a new loss: an RK3588 decoder kept across
   a gap may stamp frames as if the gap never happened.
+- Before linking a replacement reader, the engine takes that input's `videorate`
+  to READY and restores its parent state. This clears the previous picture and
+  its color labels. Otherwise the first HD frame after an SD publisher can reach
+  the encoder labeled BT.601 instead of BT.709. If either step fails, the reader
+  stays disconnected and the engine retries the rebuild.
 - **Back** after 500 ms of unbroken video, if the program is still on standby. Until then
   the input is not offered as a switch target.
 - Sound that cannot be decoded is drained and logged. It never takes the video down. A

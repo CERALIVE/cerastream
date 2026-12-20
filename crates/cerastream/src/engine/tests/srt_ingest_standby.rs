@@ -529,6 +529,78 @@ impl Drop for Program {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn first_returning_frame_has_the_new_colour_before_switch_selection() {
+    let mut gateway = Gateway::publishing();
+    let mut request = params("srt");
+    request.resolution = Some("1280x720".into());
+    let (send, frames) = mpsc::channel();
+    let program = Program::start_with(gateway.port, request, Some(send))
+        .await
+        .unwrap();
+    let publisher = |color| {
+        format!("video/x-raw,format=I420,width=1280,height=720,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive,multiview-mode=mono,colorimetry={color},multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff")
+            .parse::<gst::Caps>()
+            .unwrap()
+    };
+    assert_eq!(
+        frames.recv_timeout(BOUND).unwrap(),
+        (publisher("bt601"), [235; 3])
+    );
+    gateway.leave();
+    program.wait_for(Picture::Black, "standby after the SD publisher");
+
+    // The inactive switch may discard this frame. Observe the first buffer
+    // entering its SRT pad, not whichever one happens to win the switch.
+    let input = program.in_session(|session| session.leg_pad(SRT_LEG).unwrap().clone());
+    let (tx, first) = mpsc::channel();
+    input
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let buffer = info.buffer().unwrap();
+            let image = buffer.map_readable().unwrap();
+            let row = &image[360 * 1280..361 * 1280];
+            let _ = tx.send((pad.current_caps(), [row[0], row[640], row[1279]]));
+            gst::PadProbeReturn::Remove
+        })
+        .unwrap();
+    assert!(gateway.publish_size(H264_WITH_SOUND, (1080, 1920)));
+    let observed = first.recv_timeout(BOUND);
+    program.stop().await;
+    let (caps, luma) = observed.unwrap();
+    assert_eq!(luma, [16, 235, 16]);
+    assert_eq!(caps, Some(publisher("bt709")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_adapter_without_a_parent_cannot_admit_the_next_reader() {
+    let gateway = Gateway::publishing();
+    let mut program = Program::start(&gateway).await;
+    let old = program.unit();
+    let detached = gst::ElementFactory::make("videorate").build().unwrap();
+    let original = program
+        .change_session(|session| session.srt.as_mut().unwrap().replace_rate(detached.clone()));
+    let video = old.static_pad("video").unwrap();
+    let target = video.downcast::<gst::GhostPad>().unwrap().target().unwrap();
+    target.push_event(gst::event::Eos::new());
+    // Closing the old reader may itself take more than one tick. Wait for
+    // the reset attempt, then join the tick before inspecting its result.
+    program.wait_until("rate reset attempted", |session| {
+        detached.current_state() == gst::State::Ready || session.srt.as_ref().unwrap().unit() != old
+    });
+    program.end_ticks();
+    program.change_session(|session| session.srt.as_mut().unwrap().replace_rate(original));
+    detached.set_state(gst::State::Null).unwrap();
+    let unit = program.unit();
+    let closed = old.parent().is_none();
+    let rebuilding = program.in_session(|session| session.srt.as_ref().unwrap().is_rebuilding());
+    let active = program.active().0;
+    program.stop().await;
+    assert_eq!(unit, old);
+    assert!(closed);
+    assert!(rebuilding);
+    assert_eq!(active, STANDBY_LEG_ID);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn picture_shape_survives_a_portrait_publisher_return() {
     let mut gateway = Gateway::publishing();
     let mut request = params("srt");
@@ -1001,7 +1073,7 @@ fn a_ten_minute_gap_is_not_filled_with_copies() {
     pipeline.add_many([&switch, &sink]).unwrap();
     switch.link(&sink).unwrap();
     let caps = "video/x-raw,format=I420,width=320,height=180,framerate=30/1";
-    let (head, pad) = super::network::build_network_video_branch(
+    let (head, pad, _) = super::network::build_network_video_branch(
         &pipeline,
         &switch,
         &caps.parse().unwrap(),

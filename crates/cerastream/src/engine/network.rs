@@ -183,14 +183,14 @@ pub(crate) fn network_video_branch_plan(caps: &str, plan: PlatformPlan) -> Vec<E
 /// Pre-build the network video branch into a fresh `fallbackswitch` sink pad
 /// (`videoconvert → videoscale → videorate → capsfilter → queue`), returning the
 /// branch head's sink pad (where the demux video pad links, after a decode step
-/// when compressed) and the switch sink pad (the leg id).
+/// when compressed), the switch sink pad and the rate adapter.
 pub(crate) fn build_network_video_branch(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
     caps: &gst::Caps,
     index: usize,
     plan: PlatformPlan,
-) -> Result<(gst::Pad, gst::Pad), EngineError> {
+) -> Result<(gst::Pad, gst::Pad, gst::Element), EngineError> {
     let chain = network_video_branch_plan(&caps.to_string(), plan)
         .iter()
         .map(|spec| {
@@ -232,7 +232,11 @@ pub(crate) fn build_network_video_branch(
     let head_sink = chain[0]
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("videoconvert has no sink pad".to_string()))?;
-    Ok((head_sink, sink_pad))
+    let rate = chain
+        .into_iter()
+        .find(|element| element.factory().is_some_and(|f| f.name() == "videorate"))
+        .ok_or_else(|| EngineError::Internal("network video branch has no rate adapter".into()))?;
+    Ok((head_sink, sink_pad, rate))
 }
 
 /// Splice the embedded-audio encode chain into the program mux when a network
@@ -386,7 +390,8 @@ pub(crate) fn splice_network_leg(
     plan: PlatformPlan,
 ) -> Result<(gst::Pad, Option<standby::SrtLeg>), EngineError> {
     if let InputKind::SrtIngest { port } = kind {
-        let (video, switch_pad) = build_network_video_branch(pipeline, switch, caps, index, plan)?;
+        let (video, switch_pad, rate) =
+            build_network_video_branch(pipeline, switch, caps, index, plan)?;
         let input = srt_unit::SrtInput {
             port: *port,
             plan,
@@ -396,7 +401,7 @@ pub(crate) fn splice_network_leg(
             refuse_start: Arc::default(),
         };
         let id = graph::SourceKind::SrtPort4000.as_str().to_string();
-        let srt = standby::SrtLeg::splice(pipeline, switch, id, input, video)?;
+        let srt = standby::SrtLeg::splice(pipeline, switch, id, input, video, rate)?;
         return Ok((switch_pad, Some(srt)));
     }
     let link_pad = decode_path(plan);
@@ -408,7 +413,8 @@ pub(crate) fn splice_network_leg(
     }
     link(&source, &demux)?;
 
-    let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index, plan)?;
+    let (video_head, switch_pad, _) =
+        build_network_video_branch(pipeline, switch, caps, index, plan)?;
 
     let pipeline_weak = pipeline.downgrade();
     let mux = mux.clone();

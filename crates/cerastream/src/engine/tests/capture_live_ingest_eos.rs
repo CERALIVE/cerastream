@@ -28,7 +28,7 @@ fn ingest_eos(fatal_read: bool) {
         let pipeline = &session.pipeline;
         pipeline.set_state(gst::State::Null).unwrap();
         let switch = session.switch.as_ref().unwrap();
-        let (head, pad) = network::build_network_video_branch(
+        let (head, pad, _) = network::build_network_video_branch(
             pipeline,
             switch,
             &matrix.output_caps.lock().unwrap().parse().unwrap(),
