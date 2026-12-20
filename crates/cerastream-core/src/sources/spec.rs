@@ -71,13 +71,13 @@ pub enum InputKind {
     /// SRT-on-loopback re-ingest: the engine's `srtsrc` dials the on-device
     /// MediaMTX SRT gateway as a CALLER (`srtsrc ! decodebin`), pulling the pinned
     /// URI `srt://127.0.0.1:<port>?streamid=read:publish/live`. `auto-reconnect` is
-    /// on and `wait-for-connection` off, so a down/absent publisher never blocks
-    /// PLAYING — the caller "just waits" and connects when the publisher appears
-    /// (the old `udpsrc` passive-listener semantics, now as an active caller). The
+    /// on and `wait-for-connection` off, so the caller keeps dialing while nobody
+    /// publishes and connects when a publisher appears. Start can still time out
+    /// waiting for a first frame.
+    /// `srtsrc` does not wait between attempts; the engine's network leg adds that. The
     /// engine NEVER opens a listening socket (option C rejected); `decodebin`
     /// demuxes the muxed MPEG-TS A/V, so embedded audio survives the hop. Port
-    /// defaults to [`SRT_INGEST_DEFAULT_PORT`]; supervision-level
-    /// bounded-retry-with-backoff lives in [`super::reconnect`].
+    /// defaults to [`SRT_INGEST_DEFAULT_PORT`].
     SrtIngest { port: u16 },
     /// `videotestsrc` colour-bars.
     TestPattern {

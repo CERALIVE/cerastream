@@ -222,7 +222,10 @@ fn announce(leg: &gst::Pipeline) {
     let pad = source.static_pad("src").unwrap();
     let mut heard = false;
     for element in leg.children() {
-        match element.factory().unwrap().name().as_str() {
+        let Some(factory) = element.factory() else {
+            continue;
+        };
+        match factory.name().as_str() {
             "decodebin" => {
                 heard |= element.emit_by_name::<bool>("autoplug-continue", &[&pad, &caps])
             }

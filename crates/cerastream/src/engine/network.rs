@@ -25,6 +25,7 @@ use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
+pub(in crate::engine) mod paced_reader;
 
 type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
 pub(super) const INGEST_ENDED: &str = "cerastream-ingest-ended";
@@ -127,9 +128,11 @@ pub(crate) fn caps_is_raw(caps: &gst::Caps) -> bool {
 /// Build the source + demuxer head for a network ingest kind, mirroring
 /// [`SourceSpec`]'s rtmp (`rtmpsrc ! flvdemux`) and srt (`srtsrc ! decodebin`) legs.
 /// The SRT leg is an `srtsrc` CALLER pulling the pinned loopback MediaMTX URI —
-/// `auto-reconnect` on and `wait-for-connection` off so a down/absent publisher
-/// never blocks PLAYING; `decodebin` demuxes the muxed MPEG-TS so embedded audio
-/// survives into the program mux.
+/// `auto-reconnect` on and `wait-for-connection` off so the reader keeps dialing
+/// while nobody publishes. Start can still time out waiting for a first frame.
+/// `decodebin` demuxes the muxed MPEG-TS so embedded audio survives into the program
+/// mux. `srtsrc` does not wait between redials, so
+/// [`splice_network_leg`] puts it in a [`paced_reader::PacedReader`].
 #[cfg(test)]
 pub(crate) fn network_source_elements(
     kind: &InputKind,
@@ -393,6 +396,11 @@ pub(crate) fn splice_network_leg(
 ) -> Result<gst::Pad, EngineError> {
     let (srt_demux, link_pad) = decode_path(plan);
     let (source, demux) = network_source_elements_with(kind, srt_demux)?;
+    let source = if matches!(kind, InputKind::SrtIngest { .. }) {
+        paced_reader::PacedReader::wrap(&source, paced_reader::REDIAL_WAIT)?.upcast()
+    } else {
+        source
+    };
     for e in [&source, &demux] {
         pipeline
             .add(e)

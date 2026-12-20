@@ -13,6 +13,9 @@ gateway are asymmetric:
 - **SRT** — `InputKind::SrtIngest` is now an `srtsrc` CALLER pulling the pinned URI
   `srt://127.0.0.1:4001?streamid=read:publish/live` (mode=caller), feeding the same
   `decodebin` demux path. See `crates/cerastream-core/src/sources/spec.rs`.
+  MediaMTX refuses a reader at once while nobody publishes, and `srtsrc` redials with
+  no wait of its own, so `crates/cerastream/src/engine/network/paced_reader.rs` holds
+  it for one second between attempts (CERALIVE/CeraUI#812).
 
 MediaMTX already terminates an RTMP publish and can re-serve that same program over
 SRT (it remuxes RTMP/FLV → MPEG-TS internally). That opens a possible future
@@ -28,7 +31,7 @@ MediaMTX does the RTMP→TS remux; the engine keeps exactly one ingest code path
 ### What it would trade
 
 - **Gain:** one ingest leg instead of two — a single `srtsrc ! decodebin` chain, one
-  reconnect/backoff story (see `sources/reconnect.rs`), one demux path, and no
+  reconnect story (see `engine/network/paced_reader.rs`), one demux path, and no
   `rtmpsrc`/`flvdemux` element dependency in the engine.
 - **Cost / risk:** the engine would no longer touch RTMP directly, so it loses any
   RTMP/enhanced-RTMP-specific handling. FLV/enhanced-RTMP codec coverage (e.g. HEVC

@@ -1345,6 +1345,10 @@ mod audio_backend_tests;
 #[path = "engine/tests/discontinuity.rs"]
 mod discontinuity_tests;
 
+#[cfg(test)]
+#[path = "engine/tests/srt_ingest_retry.rs"]
+mod srt_ingest_retry_tests;
+
 /// The stop tail — the three bounded drains that make a teardown end on an
 /// access-unit boundary (`teardown.rs`).
 #[cfg(test)]
