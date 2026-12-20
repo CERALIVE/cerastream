@@ -101,8 +101,8 @@ The Cargo build script also carries a reasoned `clippy::expect_used` allow becau
 its only valid failure behavior is to abort the build with dependency context.
 
 [`../../scripts/check_unwrap_audit.sh`](../../scripts/check_unwrap_audit.sh) delegates
-to the repository's tested Rust lexer, excluding test-only regions, files that only a
-`#[cfg(test)]` module declares, test directories, comments, strings, and generated files.
+to the repository's tested Rust lexer, excluding test-only regions, files only
+test modules declare, test directories, comments, strings, and generated files.
 CI runs it on every code change. A scratch production `.unwrap()` made it fail;
 the same gate passes after that scratch line is removed.
 

@@ -51,30 +51,68 @@ def unaudited_unwrap_lines(text: str) -> list[int]:
     ]
 
 
-def test_module_paths(sources: dict[Path, str]) -> set[Path]:
-    """Files and directories of modules declared only under `#[cfg(test)]`.
+_DECLARATION: Final = re.compile(
+    r"(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*;"
+    r"|\binclude!\s*(?P<open>\()\s*(?P<close>\))"
+)
+_PATH_ATTRIBUTE: Final = re.compile(r"\bpath\s*(?P<open>=)\s*(?P<close>\])")
 
-    A file that a shipped `mod` declares too is production and stays out.
+
+def _declared_files(
+    path: Path, name: str, sources: dict[Path, str], *, shipped: bool
+) -> set[Path]:
+    """The file `mod name;` in `path` means, or for shipped code all it could mean."""
+    own = path.parent if path.stem in ("main", "lib", "mod") else path.with_suffix("")
+    for base in (own, path.parent):  # the second for a file reached through #[path]
+        for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
+            if candidate in sources:
+                return {candidate}
+    if not shipped:
+        return set()
+    return {  # declared inside an inline module
+        p
+        for p in sources
+        if path.parent in p.parents and (p.match(f"{name}.rs") or p.match(f"{name}/mod.rs"))
+    }
+
+
+def shipped_files(sources: dict[Path, str]) -> set[Path]:
+    """Files a product is built from: every crate root, and what it declares outside tests.
+
+    A file nothing declares counts as a root, so an unknown layout is audited.
     """
-    test_only: set[Path] = set()
-    shipped: set[Path] = set()
+    links: dict[Path, set[Path]] = {}
+    declared: set[Path] = set()
     for path, source in sources.items():
         excluded = test_line_numbers(source)
         code, lines, offsets = code_chars(source)
-        for match in re.finditer(
-            r"(?:#\[path\s*(=)\s*(\])\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;",
-            code,
-        ):
-            found = test_only if lines[match.start()] in excluded else shipped
-            if match[1]:
-                value = source[offsets[match.start(1)] + 1 : offsets[match.start(2)]]
+        links[path] = set()
+        for match in _DECLARATION.finditer(code):
+            shipped = lines[match.start()] not in excluded
+            quoted = match if match["open"] else _PATH_ATTRIBUTE.search(code, *match.span("attrs"))
+            if quoted:
+                value = source[offsets[quoted.start("open")] + 1 : offsets[quoted.start("close")]]
                 literal = re.fullmatch(r'\s*"([^"]+)"\s*', value)
-                if literal:
-                    found.add(Path(os.path.normpath(path.parent / literal[1])))
+                files = {Path(os.path.normpath(path.parent / literal[1]))} if literal else set()
             else:
-                parent = path.parent if path.stem in ("main", "lib", "mod") else path.with_suffix("")
-                found.update((parent / (match[3] + ".rs"), parent / match[3]))
-    return test_only - shipped
+                files = _declared_files(path, match["name"], sources, shipped=shipped)
+            declared |= files
+            if shipped:
+                links[path] |= files & sources.keys()
+    reached: set[Path] = set()
+    pending = [
+        path
+        for path in sources
+        if path not in declared
+        or path.name in ("main.rs", "lib.rs", "build.rs")
+        or path.parent.name == "bin"
+    ]
+    while pending:
+        path = pending.pop()
+        if path not in reached:
+            reached.add(path)
+            pending.extend(links[path])
+    return reached
 
 
 def unwrap_violations(root: str) -> list[str]:
@@ -84,11 +122,11 @@ def unwrap_violations(root: str) -> list[str]:
         Path(path): (Path(root) / path).read_text(encoding="utf-8")
         for path in iter_rust_files(root)
     }
-    test_modules = test_module_paths(sources)
+    shipped = shipped_files(sources)
     for path, text in sources.items():
         if is_excluded_path(str(path)) or is_generated(text):
             continue
-        if path in test_modules or test_modules.intersection(path.parents):
+        if path not in shipped:
             continue
         for line in unaudited_unwrap_lines(text):
             violations.append(f"{path}:{line}: production .unwrap() is unaudited")
@@ -108,9 +146,9 @@ def journal_violations(root: Path) -> list[str]:
             if "tests" not in dirs and "examples" not in dirs:
                 sources[path] = path.read_text(encoding="utf-8")
 
-    test_modules = test_module_paths(sources)
+    shipped = shipped_files(sources)
     for path, source in sources.items():
-        if path in test_modules or test_modules.intersection(path.parents):
+        if path not in shipped:
             continue
         excluded = test_line_numbers(source)
         code, lines, _ = code_chars(source)

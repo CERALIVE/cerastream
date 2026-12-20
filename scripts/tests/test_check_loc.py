@@ -137,14 +137,14 @@ mod tests { fn assertion() { value.unwrap(); } }
             self._violations(
                 {
                     "lib.rs": "mod startup;\n#[cfg(test)]\nmod checks;\n",
-                    "checks.rs": call,
+                    "checks.rs": "mod nested;\n" + call,
                     "checks/nested.rs": call,
                     "startup.rs": (
                         "#[cfg(test)]\nmod tests;\n"
                         '#[cfg(test)]\n#[path = "startup/probe_tests.rs"]\nmod probe_tests;\n'
                     ),
                     "startup/tests.rs": call,
-                    "startup/probe_tests.rs": call,
+                    "startup/probe_tests.rs": '#[path = "../checks.rs"]\nmod checks;\n' + call,
                 }
             ),
             [],
@@ -152,23 +152,28 @@ mod tests { fn assertion() { value.unwrap(); } }
 
     def test_rejects_files_that_also_ship(self):
         call = "fn f() { value.unwrap(); }\n"
-        shipped = self._violations(
-            {
-                "lib.rs": (
-                    "mod plain;\n"
-                    '#[cfg(any(test, feature = "probe"))]\nmod optional;\n'
-                    '#[cfg(test)]\n#[path = "shared.rs"]\nmod shared_in_tests;\nmod shared;\n'
-                    "// #[cfg(test)] mod commented;\nmod commented;\n"
-                ),
-                "plain.rs": call,
-                "optional.rs": call,
-                "shared.rs": call,
-                "commented.rs": call,
-            }
+        shipped = {
+            "plain.rs": "mod plain;",
+            "commented.rs": "// #[cfg(test)] mod commented;\nmod commented;",
+            "optional.rs": '#[cfg(all(unix, any(test, feature = "probe")))]\nmod optional;',
+            "shared.rs": "mod shared;",
+            "checks/live.rs": '#[path = "checks/live.rs"]\n#[allow(dead_code)]\nmod live;',
+            "arch/arm.rs": "mod arch {\n    pub mod arm;\n}",
+            "arch/neon/mod.rs": "mod arch {\n    pub mod neon;\n}",
+            "bin/tool.rs": "",
+            "pasted.rs": 'include!("pasted.rs");',
+        }
+        in_tests = "".join(
+            f'#[cfg(test)]\n#[path = "{name}"]\nmod t{index};\n'
+            for index, name in enumerate(shipped)
+            if name not in ("plain.rs", "commented.rs", "optional.rs")
+        )
+        lib = "#[cfg(test)]\nmod checks;\n" + "\n".join(shipped.values()) + "\n" + in_tests
+        found = self._violations(
+            {"lib.rs": lib, "checks.rs": call, **dict.fromkeys(shipped, call)}
         )
         self.assertEqual(
-            [line.split("src/")[1].split(":")[0] for line in shipped],
-            ["commented.rs", "optional.rs", "plain.rs", "shared.rs"],
+            {line.split("src/")[1].split(":")[0] for line in found}, set(shipped)
         )
 
 
