@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
@@ -51,29 +52,48 @@ def unaudited_unwrap_lines(text: str) -> list[int]:
     ]
 
 
-_DECLARATION: Final = re.compile(
-    r"(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*;"
-    r"|\binclude!\s*(?P<open>\()\s*(?P<close>\))"
+_ITEM: Final = re.compile(
+    r"(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*(?P<body>[;{])"
+    r"|\binclude!\s*(?P<include>\()|(?P<brace>[{}])"
 )
-_PATH_ATTRIBUTE: Final = re.compile(r"\bpath\s*(?P<open>=)\s*(?P<close>\])")
+_PATH: Final = re.compile(r"\bpath\s*(=)")
+_LITERAL: Final = re.compile(r'[=(]\s*"([^"]+)"')
+
+
+def _is_root(path: Path) -> bool:
+    return path.name in ("main.rs", "lib.rs", "build.rs") or path.parent.name == "bin"
 
 
 def _declared_files(
-    path: Path, name: str, sources: dict[Path, str], *, shipped: bool
-) -> set[Path]:
-    """The file `mod name;` in `path` means, or for shipped code all it could mean."""
-    own = path.parent if path.stem in ("main", "lib", "mod") else path.with_suffix("")
-    for base in (own, path.parent):  # the second for a file reached through #[path]
-        for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
-            if candidate in sources:
-                return {candidate}
-    if not shipped:
-        return set()
-    return {  # declared inside an inline module
-        p
-        for p in sources
-        if path.parent in p.parents and (p.match(f"{name}.rs") or p.match(f"{name}/mod.rs"))
-    }
+    path: Path, source: str, sources: dict[Path, str]
+) -> Iterator[tuple[list[Path], bool]]:
+    """Yield the files each `mod name;` or `include!` of `path` means, and whether it ships."""
+    excluded = test_line_numbers(source)
+    code, lines, offsets = code_chars(source)
+    homes = [path.parent]
+    if not _is_root(path) and path.stem != "mod":
+        homes.insert(0, path.with_suffix(""))  # its parent only if #[path] loaded it
+    blocks: list[str] = []
+    for item in _ITEM.finditer(code):
+        if item["brace"] == "}":
+            del blocks[-1:]
+            continue
+        if item["brace"] or item["body"] == "{":
+            blocks.append(item["name"] or "")
+            continue
+        inline = [name for name in blocks if name]
+        if item["include"]:
+            marks = [item.start("include")]
+        else:
+            marks = [m.start(1) for m in _PATH.finditer(code, *item.span("attrs"))]
+        quoted = [m[1] for at in marks if (m := _LITERAL.match(source, offsets[at]))]
+        bases = [home.joinpath(*inline) for home in homes]
+        paths = [b / q for b in (bases if inline and item["name"] else [path.parent]) for q in quoted]
+        if item["name"] and not re.search(r"#\[\s*path\b", item["attrs"]):
+            paths += [b / f for b in bases for f in (f"{item['name']}.rs", f"{item['name']}/mod.rs")]
+        files = [p for p in (Path(os.path.normpath(p)) for p in paths) if p in sources]
+        ships = lines[item.start()] not in excluded
+        yield files if ships else files[:1], ships
 
 
 def shipped_files(sources: dict[Path, str]) -> set[Path]:
@@ -81,32 +101,15 @@ def shipped_files(sources: dict[Path, str]) -> set[Path]:
 
     A file nothing declares counts as a root, so an unknown layout is audited.
     """
-    links: dict[Path, set[Path]] = {}
+    links: dict[Path, set[Path]] = {path: set() for path in sources}
     declared: set[Path] = set()
     for path, source in sources.items():
-        excluded = test_line_numbers(source)
-        code, lines, offsets = code_chars(source)
-        links[path] = set()
-        for match in _DECLARATION.finditer(code):
-            shipped = lines[match.start()] not in excluded
-            quoted = match if match["open"] else _PATH_ATTRIBUTE.search(code, *match.span("attrs"))
-            if quoted:
-                value = source[offsets[quoted.start("open")] + 1 : offsets[quoted.start("close")]]
-                literal = re.fullmatch(r'\s*"([^"]+)"\s*', value)
-                files = {Path(os.path.normpath(path.parent / literal[1]))} if literal else set()
-            else:
-                files = _declared_files(path, match["name"], sources, shipped=shipped)
-            declared |= files
-            if shipped:
-                links[path] |= files & sources.keys()
+        for files, ships in _declared_files(path, source, sources):
+            declared.update(files)
+            if ships:
+                links[path].update(files)
     reached: set[Path] = set()
-    pending = [
-        path
-        for path in sources
-        if path not in declared
-        or path.name in ("main.rs", "lib.rs", "build.rs")
-        or path.parent.name == "bin"
-    ]
+    pending = [path for path in sources if path not in declared or _is_root(path)]
     while pending:
         path = pending.pop()
         if path not in reached:

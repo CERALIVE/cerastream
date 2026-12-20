@@ -177,6 +177,55 @@ mod tests { fn assertion() { value.unwrap(); } }
         )
 
 
+    def test_resolves_a_module_file_the_way_rustc_does(self):
+        call = "fn f() { value.unwrap(); }\n"
+        layouts = {
+            "inside an inline module": (
+                {
+                    "lib.rs": 'mod arch {\n    #[path = "arm.rs"]\n    mod backend;\n    mod arm64;\n}\n'
+                    '#[cfg(test)]\n#[path = "arch/arm.rs"]\nmod t0;\n'
+                    '#[cfg(test)]\n#[path = "arch/arm64.rs"]\nmod t1;\n'
+                    '#[cfg(test)]\n#[path = "arm64.rs"]\nmod t2;\n',
+                    "arch/arm.rs": call,
+                    "arch/arm64.rs": call,
+                    "arm64.rs": call,
+                },
+                ["arch/arm.rs", "arch/arm64.rs"],
+            ),
+            "under a conditional path": (
+                {
+                    "lib.rs": '#[cfg_attr(unix, path = "unix.rs")]\nmod platform;\n'
+                    '#[cfg(test)]\n#[path = "unix.rs"]\nmod t0;\n',
+                    "platform.rs": call,
+                    "unix.rs": call,
+                },
+                ["platform.rs", "unix.rs"],
+            ),
+            "with the same name as a test helper": (
+                {
+                    "lib.rs": "mod audio {\n    mod helpers;\n}\n#[cfg(test)]\nmod checks;\n",
+                    "audio/helpers.rs": call,
+                    "checks.rs": "mod helpers;\n",
+                    "checks/helpers.rs": call,
+                },
+                ["audio/helpers.rs"],
+            ),
+            "from a file that #[path] loaded": (
+                {
+                    "lib.rs": '#[path = "boards/rock.rs"]\nmod board;\n'
+                    '#[cfg(test)]\n#[path = "boards/pins.rs"]\nmod t0;\n',
+                    "boards/rock.rs": "mod pins;\n",
+                    "boards/pins.rs": call,
+                },
+                ["boards/pins.rs"],
+            ),
+        }
+        for layout, (files, shipped) in layouts.items():
+            with self.subTest(layout):
+                found = [v.split("src/")[1].split(":")[0] for v in self._violations(files)]
+                self.assertEqual(found, shipped)
+
+
 class PathAndGeneratedExclusion(unittest.TestCase):
     def test_tests_dir_path_is_excluded(self):
         p = os.path.join(FIXTURES, "tests", "integration_like.rs")
