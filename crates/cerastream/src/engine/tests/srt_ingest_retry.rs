@@ -26,11 +26,42 @@ fn element(factory: &str) -> gst::Element {
     gst::ElementFactory::make(factory).build().unwrap()
 }
 
-struct Stopped(gst::Pipeline);
+/// Stops the graph, then waits until it is gone. A GStreamer thread can hold the
+/// last reference, and libsrt crashes if the process exits while that thread closes it.
+struct Stopped {
+    graph: gst::Pipeline,
+    _gone: Gone,
+}
+
+impl Stopped {
+    fn new() -> Self {
+        let graph = gst::Pipeline::new();
+        let (gone, released) = mpsc::channel();
+        graph.add_weak_ref_notify(move || {
+            let _ = gone.send(());
+        });
+        Self {
+            graph,
+            _gone: Gone(released),
+        }
+    }
+}
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        let _ = self.0.set_state(gst::State::Null);
+        let _ = self.graph.set_state(gst::State::Null);
+    }
+}
+
+/// Dropped after the graph field, so only other holders can still delay it.
+struct Gone(mpsc::Receiver<()>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let released = self.0.recv_timeout(BOUND);
+        if !std::thread::panicking() {
+            released.expect("the graph was never released");
+        }
     }
 }
 
@@ -83,11 +114,11 @@ impl Listener {
             None
         });
         let sink = element("fakesink");
-        let pipeline = Stopped(gst::Pipeline::new());
-        pipeline.0.add_many([&source, &sink]).unwrap();
+        let pipeline = Stopped::new();
+        pipeline.graph.add_many([&source, &sink]).unwrap();
         source.link(&sink).unwrap();
         // READY to PAUSED binds the port before this returns.
-        pipeline.0.set_state(gst::State::Playing).ok()?;
+        pipeline.graph.set_state(gst::State::Playing).ok()?;
         Some(Self {
             port,
             callers,
@@ -104,17 +135,17 @@ impl Listener {
 }
 
 fn production_leg(kind: &InputKind) -> Stopped {
-    let pipeline = Stopped(gst::Pipeline::new());
+    let pipeline = Stopped::new();
     let (switch, mux, sink) = (
         element("fallbackswitch"),
         element("mpegtsmux"),
         element("fakesink"),
     );
     sink.set_property("async", false);
-    pipeline.0.add_many([&switch, &mux, &sink]).unwrap();
+    pipeline.graph.add_many([&switch, &mux, &sink]).unwrap();
     switch.link(&sink).unwrap();
     splice_network_leg(
-        &pipeline.0,
+        &pipeline.graph,
         &switch,
         &mux,
         kind,
@@ -139,13 +170,13 @@ fn held_reader(listener: &Listener) -> (Stopped, PacedReader, gst::Element) {
     let reader = PacedReader::wrap(&source, HELD).unwrap();
     let sink = element("appsink");
     sink.set_property("async", false);
-    let pipeline = Stopped(gst::Pipeline::new());
+    let pipeline = Stopped::new();
     pipeline
-        .0
+        .graph
         .add_many([reader.upcast_ref::<gst::Element>(), &sink])
         .unwrap();
     reader.link(&sink).unwrap();
-    pipeline.0.set_state(gst::State::Playing).unwrap();
+    pipeline.graph.set_state(gst::State::Playing).unwrap();
     listener.next_caller();
     assert!(
         reader.wait_parked(BOUND),
@@ -174,7 +205,7 @@ fn refused_reader_waits_before_every_redial() {
     });
     // Taken before the first dial, so a slow host can only make this pass later.
     let started = Instant::now();
-    reader.0.set_state(gst::State::Playing).unwrap();
+    reader.graph.set_state(gst::State::Playing).unwrap();
     for _ in 0..4 {
         listener.next_caller();
     }
@@ -191,7 +222,7 @@ fn refused_reader_attaches_by_itself_once_admitted() {
     let reader = production_leg(&InputKind::SrtIngest {
         port: listener.port,
     });
-    reader.0.set_state(gst::State::Playing).unwrap();
+    reader.graph.set_state(gst::State::Playing).unwrap();
     for _ in 0..3 {
         listener.next_caller();
     }
@@ -217,9 +248,9 @@ fn held_reader_does_not_dial_until_released() {
 fn stop_ends_the_wait() {
     let listener = Listener::refusing(usize::MAX);
     let (pipeline, _reader, _) = held_reader(&listener);
-    let graph = pipeline.0.clone();
+    let graph = pipeline.graph.clone();
     within_bound(move || graph.set_state(gst::State::Null)).unwrap();
-    assert_eq!(pipeline.0.current_state(), gst::State::Null);
+    assert_eq!(pipeline.graph.current_state(), gst::State::Null);
 }
 
 #[test]
@@ -227,7 +258,7 @@ fn stop_drain_completes_through_a_held_reader() {
     let listener = Listener::refusing(usize::MAX);
     let (pipeline, _reader, sink) = held_reader(&listener);
     assert_eq!(
-        drain_pipeline_eos(&pipeline.0, &sink, Instant::now() + BOUND).unwrap(),
+        drain_pipeline_eos(&pipeline.graph, &sink, Instant::now() + BOUND).unwrap(),
         DrainOutcome::Complete
     );
 }
@@ -261,7 +292,7 @@ fn only_the_srt_leg_is_held_back() {
     ] {
         let leg = production_leg(&kind);
         let found = leg
-            .0
+            .graph
             .iterate_elements()
             .into_iter()
             .map(Result::unwrap)
