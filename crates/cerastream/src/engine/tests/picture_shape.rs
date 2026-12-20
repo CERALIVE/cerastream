@@ -14,6 +14,12 @@ use gstreamer::{self as gst, prelude::*};
 #[path = "picture_shape_rga.rs"]
 mod rga;
 
+#[path = "picture_shape_switch.rs"]
+mod switching;
+
+#[path = "picture_shape_graphs.rs"]
+mod graphs;
+
 const OLD: &str = "video/x-raw,format=I420,width=1920,height=1080,framerate=30/1";
 const SQUARE: &str =
     "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1920,height=1080,framerate=30/1";
@@ -121,6 +127,7 @@ fn check_previews(encode: PreviewEncode, scale: ElementSpec, caps: &str) {
         .unwrap();
     assert_eq!(idle.elements[index], scale);
     assert_eq!(idle.elements[index + 2], ElementSpec::caps(caps));
+    graphs::idle_preview(&idle, &scale, caps);
     let mut live = GraphSpec::new();
     let src = live.push(ElementSpec::new("videotestsrc"));
     let enc = live.push(ElementSpec::new("x264enc").with_role(Role::Encoder));
@@ -144,6 +151,7 @@ fn check_previews(encode: PreviewEncode, scale: ElementSpec, caps: &str) {
             .find(|e| e.name.as_deref() == Some(name))
             .unwrap()
     };
+    graphs::live_preview(&live, &scale, caps);
     assert_eq!(*named("preview_scale"), scale.with_name("preview_scale"));
     assert_eq!(
         *named("preview_caps"),
@@ -162,6 +170,7 @@ fn portable_legs_and_previews_request_square_pixels_and_borders() {
         let plan = PlatformPlan::new(platform);
         let caps = leg_output_caps(&output(), platform);
         assert_eq!(caps, SQUARE);
+        graphs::program(plan, SQUARE, &scale);
         let camera = build_capture_leg_spec_with_probes(&camera(), &caps, plan, true, &[]).unwrap();
         for chain in [
             camera.elements,

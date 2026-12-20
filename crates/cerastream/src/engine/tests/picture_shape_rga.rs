@@ -1,14 +1,75 @@
 use super::*;
 use crate::engine::{capture::hdmirx, composition, converter_preflight};
 use gst::glib;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static CONSTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn first_rga_plan_initializes_the_registry_before_the_property_trial() {
+    const CHILD: &str = "CERASTREAM_FIRST_RGA_PLAN";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let caps = leg_output_caps(&output(), HardwareKind::Rk3588);
+    assert!(gst::ElementFactory::find("videotestsrc").is_some());
+    let fit = gst::ElementFactory::make("rgaconvert")
+        .build()
+        .is_ok_and(|element| element.find_property("fit").is_some());
+    let par = if fit { ",pixel-aspect-ratio=1/1" } else { "" };
+    assert_eq!(
+        caps,
+        format!("video/x-raw,format=NV12{par},width=1920,height=1080,framerate=30/1")
+    );
+}
 
 mod imp {
     use super::*;
     use gst::subclass::prelude::*;
     use std::sync::OnceLock;
 
-    #[derive(Default)]
     pub struct Converter(std::sync::Mutex<bool>);
+
+    impl Default for Converter {
+        fn default() -> Self {
+            CONSTRUCTIONS.fetch_add(1, Ordering::SeqCst);
+            Self(std::sync::Mutex::new(false))
+        }
+    }
+
+    pub struct Legacy;
+
+    impl Default for Legacy {
+        fn default() -> Self {
+            CONSTRUCTIONS.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Legacy {
+        const NAME: &'static str = "CeraLegacyConverter";
+        type Type = super::Legacy;
+        type ParentType = gst::Element;
+    }
+
+    impl ObjectImpl for Legacy {}
+    impl GstObjectImpl for Legacy {}
+    impl ElementImpl for Legacy {
+        fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+            Converter::metadata()
+        }
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for Converter {
@@ -52,6 +113,10 @@ glib::wrapper! {
     pub struct Converter(ObjectSubclass<imp::Converter>) @extends gst::Element, gst::Object;
 }
 
+glib::wrapper! {
+    pub struct Legacy(ObjectSubclass<imp::Legacy>) @extends gst::Element, gst::Object;
+}
+
 #[test]
 fn old_and_new_converter_keep_their_complete_graph_contracts() {
     const CASE: &str = "CERASTREAM_FIT_TRIAL";
@@ -87,16 +152,31 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
             ElementSpec::new("rgaconvert").prop("fit", "true"),
         )
     } else {
-        (
-            gst::ElementFactory::make("identity")
-                .build()
-                .unwrap()
-                .type_(),
-            "",
-            ElementSpec::new("rgaconvert"),
-        )
+        (Legacy::static_type(), "", ElementSpec::new("rgaconvert"))
     };
     gst::Element::register(None, "rgaconvert", gst::Rank::NONE, class).unwrap();
+    // Each child process has a fresh registry and LazyLock. No graph is
+    // realized here: the property trial is the only reason to construct RGA.
+    switching::switch_sequence();
+    assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 0);
+    let leg = check_plans(fit, par, &converter);
+    assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 1);
+    switching::switch_sequence();
+    assert_eq!(check_plans(fit, par, &converter), leg);
+    assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 1);
+    let element = make_from_spec(&leg.elements[1]).unwrap();
+    graph::apply_properties(&element, &leg.elements[1]).unwrap();
+    assert_eq!(
+        element
+            .find_property("fit")
+            .map(|_| element.property::<bool>("fit")),
+        fit.then_some(true)
+    );
+    assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 2);
+}
+
+fn check_plans(fit: bool, par: &str, expected_converter: &ElementSpec) -> GraphSpec {
+    let converter = expected_converter.clone();
     let plan = PlatformPlan::new(HardwareKind::Rk3588);
     let template = graph::build(
         graph::PlatformProfile::Rk3588,
@@ -111,6 +191,14 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
         .position(|e| e.factory == "rgaconvert")
         .unwrap();
     assert_eq!(template.elements[index], converter);
+    let mut frozen = include_str!("../../../../cerastream-core/tests/fixtures/render-freeze/rk3588__h265_test_pattern.pipeline")
+        .replace("h265", "h264");
+    if fit {
+        frozen = frozen
+            .replace(" rgaconvert\n", " rgaconvert fit=true\n")
+            .replace("format=NV12\n#7", "format=NV12,pixel-aspect-ratio=1/1\n#7");
+    }
+    assert_eq!(graph::render_launch_string(&template), frozen);
     assert_eq!(
         template.elements[index + 1],
         ElementSpec::caps(&format!("video/x-raw(memory:DMABuf),format=NV12{par}"))
@@ -122,6 +210,7 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
     );
     let capture =
         |caps: &str| build_capture_leg_spec_with_probes(&camera(), caps, plan, true, &[]).unwrap();
+    graphs::program(plan, &caps, &converter);
     let leg = capture(&caps);
     if !fit {
         assert_eq!(
@@ -129,14 +218,7 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
             include_str!("../../../tests/fixtures/assembly-freeze/Rk3588-capture-camlink.pipeline")
         );
     }
-    let element = make_from_spec(&leg.elements[1]).unwrap();
-    graph::apply_properties(&element, &leg.elements[1]).unwrap();
-    assert_eq!(
-        element
-            .find_property("fit")
-            .map(|_| element.property::<bool>("fit")),
-        fit.then_some(true)
-    );
+    assert_eq!(leg.elements[1], converter);
     assert_eq!(
         network_video_branch_plan(&caps, plan),
         [
@@ -166,9 +248,9 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
     ] {
         let target = composition::composition_caps(&output(), format);
         assert_eq!(target, format!("video/x-raw(memory:DMABuf),format={expected}{par},width=1920,height=1080,framerate=30/1,interlace-mode=progressive"));
-        assert_eq!(
-            capture(&target).elements,
-            [
+        graphs::linear(
+            &capture(&target),
+            vec![
                 ElementSpec::new("v4l2src")
                     .with_role(Role::VideoSource)
                     .prop("device", "/dev/video1")
@@ -177,16 +259,21 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
                 ElementSpec::new("videorate"),
                 ElementSpec::caps(&target),
                 ElementSpec::new("queue"),
-            ]
+            ],
         );
     }
-    for width in [1920, 1440] {
+    for (width, height, fps) in [
+        (1920, 1080, "30/1"),
+        (1440, 1080, "30/1"),
+        (1920, 1200, "30/1"),
+        (1920, 1080, "60/1"),
+    ] {
         let current = hdmirx::CurrentFormat {
             fourcc: *b"NV12",
             width,
-            height: 1080,
+            height,
             field: 1,
-            framerate: "30/1".into(),
+            framerate: fps.into(),
             colorimetry: Default::default(),
         };
         let hdmi = hdmirx::build("/dev/mock", caps.as_str(), &current, || {
@@ -197,12 +284,19 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
         })
         .unwrap();
         let conversions = &hdmi.elements[2..hdmi.elements.len() - 2];
-        if width == 1920 {
+        if (width, height, fps) == (1920, 1080, "30/1") {
             assert!(conversions.is_empty());
+            check_hdmi(&hdmi, &current, &caps, &[]);
         } else {
             assert_eq!(
                 conversions,
                 [converter.clone(), ElementSpec::new("videorate")]
+            );
+            check_hdmi(
+                &hdmi,
+                &current,
+                &caps,
+                &[converter.clone(), ElementSpec::new("videorate")],
             );
         }
     }
@@ -213,5 +307,167 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
         },
         converter,
         &format!("video/x-raw,width=640,height=360,format=NV12{par}"),
+    );
+    leg
+}
+
+fn check_hdmi(
+    graph: &GraphSpec,
+    current: &hdmirx::CurrentFormat,
+    caps: &str,
+    conversions: &[ElementSpec],
+) {
+    let mut output = caps.parse::<gst::Caps>().unwrap();
+    let color = if caps.contains("format=BGRA") {
+        "1:1:5:1"
+    } else {
+        "bt709"
+    };
+    output.make_mut().set("colorimetry", color);
+    output.make_mut().set("interlace-mode", "progressive");
+    let input = format!("video/x-raw,format=NV12,width={},height={},framerate={},interlace-mode=progressive,colorimetry=bt709",
+        current.width, current.height, current.framerate).parse::<gst::Caps>().unwrap();
+    let mut expected = vec![
+        ElementSpec::new("v4l2src")
+            .with_role(Role::VideoSource)
+            .prop("device", "/dev/mock")
+            .prop("io-mode", "dmabuf"),
+        ElementSpec::caps(&input.to_string()),
+    ];
+    expected.extend_from_slice(conversions);
+    expected.extend([
+        ElementSpec::caps(&output.to_string()),
+        ElementSpec::new("queue"),
+    ]);
+    graphs::linear(graph, expected);
+}
+
+#[test]
+fn hdmi_rejects_invalid_geometry_and_keeps_transforms_before_the_rate_filter() {
+    use cerastream_ipc::error::CaptureCause::{
+        InterlacedUnsupported, NegotiationFailed, SoftwarePixelPathRejected, UnsupportedFormat,
+    };
+    let native = hdmirx::CurrentFormat {
+        fourcc: *b"NV12",
+        width: 1920,
+        height: 1080,
+        field: 1,
+        framerate: "30/1".into(),
+        colorimetry: Default::default(),
+    };
+    let caps = "video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1";
+    let profile = cerastream_hal::profile(HardwareKind::Rk3588);
+    let convert = || converter_preflight::resolve_from_probe(profile.capture_normalization(), true);
+    let build = |current: &hdmirx::CurrentFormat, target: &str| {
+        hdmirx::build("/dev/mock", target, current, convert)
+    };
+    // Positive boundary of the graph builder, not a hardware mode claim.
+    let minimum = hdmirx::CurrentFormat {
+        width: 1,
+        height: 1,
+        framerate: "1/1".into(),
+        colorimetry: hdmirx::Colorimetry {
+            colorspace: 3,
+            ..Default::default()
+        },
+        ..native
+    };
+    let min_caps = "video/x-raw,format=NV12,width=1,height=1,framerate=1/1";
+    check_hdmi(&build(&minimum, min_caps).unwrap(), &minimum, min_caps, &[]);
+    let overlay = caps.replace("NV12", "BGRA");
+    check_hdmi(
+        &build(&native, &overlay).unwrap(),
+        &native,
+        &overlay,
+        &[
+            ElementSpec::new("rgaconvert"),
+            ElementSpec::new("videorate"),
+        ],
+    );
+    for (width, height, framerate) in [
+        (0, 1080, "30/1"),
+        (1920, 0, "30/1"),
+        (1920, 1080, "0/1"),
+        (1920, 1080, "30/0"),
+        (1920, 1080, "-1/1"),
+        (1920, 1080, "30/-2"),
+        (1920, 1080, "30"),
+        (1920, 1080, "x/1"),
+        (1920, 1080, "30/x"),
+        (u32::MAX, 1080, "30/1"),
+        (1920, u32::MAX, "30/1"),
+    ] {
+        let current = hdmirx::CurrentFormat {
+            width,
+            height,
+            framerate: framerate.into(),
+            ..native.clone()
+        };
+        assert_eq!(build(&current, caps), Err(NegotiationFailed));
+    }
+    for field in 0..=10 {
+        if field != 1 {
+            let current = hdmirx::CurrentFormat {
+                field,
+                ..native.clone()
+            };
+            let cause = if (2..=9).contains(&field) {
+                InterlacedUnsupported
+            } else {
+                NegotiationFailed
+            };
+            assert_eq!(build(&current, caps), Err(cause));
+        }
+    }
+    for invalid in [
+        "video/x-raw,width=1920",
+        "video/x-raw,format=NV12,height=[1,1080]",
+        "video/x-raw;video/x-raw",
+        "bad caps",
+    ] {
+        assert_eq!(build(&native, invalid), Err(NegotiationFailed));
+    }
+    assert_eq!(
+        build(&native, &format!("{caps},interlace-mode=interleaved")),
+        Err(InterlacedUnsupported)
+    );
+    let transform = || hdmirx::Target {
+        out_caps: caps,
+        transform_properties: &[("rotation", "180")],
+    };
+    let software = || {
+        converter_preflight::resolve_from_probe(
+            cerastream_hal::CaptureNormalization::SOFTWARE_I420,
+            true,
+        )
+    };
+    assert_eq!(
+        hdmirx::build("/dev/mock", transform(), &native, software),
+        Err(UnsupportedFormat)
+    );
+    let scaled = hdmirx::CurrentFormat {
+        width: 1440,
+        ..native.clone()
+    };
+    assert_eq!(
+        hdmirx::build("/dev/mock", caps, &scaled, software),
+        Err(SoftwarePixelPathRejected)
+    );
+    let graph = hdmirx::build("/dev/mock", transform(), &native, || {
+        let mut decl = convert()?;
+        decl.converter_properties = &[("crop-x", "16")];
+        Ok(decl)
+    })
+    .unwrap();
+    check_hdmi(
+        &graph,
+        &native,
+        caps,
+        &[
+            ElementSpec::new("rgaconvert")
+                .prop("crop-x", "16")
+                .prop("rotation", "180"),
+            ElementSpec::new("videorate"),
+        ],
     );
 }
