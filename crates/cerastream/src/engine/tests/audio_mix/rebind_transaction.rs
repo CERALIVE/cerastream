@@ -146,14 +146,17 @@ async fn audio_mix_rebind_of_a_lone_silent_source_keeps_the_program_clock() {
 /// a PipeWire bridge drops its samples and its leg fails over.
 #[tokio::test]
 async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
-    let live = Live::new(json!({"inputs": [
+    let audio = json!({"inputs": [
         {"input_id": "hw:CARD=B", "tracks": [1]},
         {"input_id": "source", "device": "hw:CARD=A", "tracks": [1], "delay_ms": 1500}
-    ]}));
+    ]});
+    let live = Live::on(Harness::delayed_camera(audio.clone()), audio);
     let before = live.h.window(1, 2000, 3000);
     assert!(tone_db(&before, 440.0) > -30.0, "Start's delayed camera");
     let volume = live.h.pipeline.by_name("a_in_vol_1").unwrap();
+    let mut timing = live.h.trace_delayed_rebind();
     live.rebind("source", "hw:CARD=C").await.unwrap();
+    timing.replied();
     let (tx, taken) = mpsc::channel();
     volume
         .static_pad("sink")
@@ -170,7 +173,36 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
     assert!(took + 300_000_000 > span, "took {took} of {span} ns");
     assert_eq!(live.h.mix.active_ids(), ["hw:CARD=B", "hw:CARD=C"]);
     let to = heard_at / 1_000_000;
-    always_audible(&live.h.window(1, to, to + 1000), 660.0, "the new camera");
+    always_audible(
+        timing.window(&live.h, to, to + 1000),
+        660.0,
+        "the new camera",
+    );
+    if on_pipewire() {
+        let clock = live.h.pipeline.clock().unwrap();
+        assert!(
+            clock.is::<FixtureClock>(),
+            "the program left the fixture's private clock"
+        );
+        for card in ["B", "C"] {
+            assert_eq!(live.h.sources(card)[0].clock().as_ref(), Some(&clock));
+        }
+        let receiver = live
+            .h
+            .capture_bin(1)
+            .children()
+            .into_iter()
+            .find(|element| element.name().starts_with("cerastream-program-audio-"))
+            .unwrap();
+        assert_eq!(
+            timing.hooked(),
+            [
+                live.h.sources("C")[0].name().to_string(),
+                receiver.name().to_string()
+            ],
+            "the trace must follow the new camera's own capture and receiver"
+        );
+    }
     live.same_pipeline();
 }
 

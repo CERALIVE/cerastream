@@ -21,7 +21,8 @@ use cerastream_ipc::error::{
 };
 use cerastream_ipc::events::Event;
 
-use super::capture::{CaptureIntent, CaptureLegBuild};
+use super::capture::resolve::active_capture_kind;
+use super::capture::{capture_input_codec_token, CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::CaptureRebindCtx;
 use super::devices::CaptureFamily;
 use super::platform_plan::PlatformPlan;
@@ -313,6 +314,10 @@ impl CaptureRebindCtx {
             .map(|d| (d.id.clone(), stable_identity(d)))
             .collect();
         let operator_active = resolve_operator_active(requested, &ordered, degraded);
+        // The camera already known lost was never probed, so it has no cause: last.
+        let is_lost = |id: &String| degraded.contains(id) && !capture_causes.contains_key(id);
+        let mut cameras = devices.to_vec();
+        cameras.sort_by_key(|camera| is_lost(&camera.id));
         let build = OwnedCaptureLegBuild {
             out_caps,
             intent,
@@ -343,7 +348,30 @@ impl CaptureRebindCtx {
             identities: ordered.into_iter().collect(),
             degraded_selected: None,
             capture_causes,
+            cameras,
         }
+    }
+
+    /// The camera the operator intends and the incoming codec reported, decided
+    /// again once `degraded` changed before the program played, as [`Self::for_start`]
+    /// and the build decide them: a camera refused at activation then counts as one
+    /// refused at its probe. Returns the codec of the camera the stream carries.
+    pub(crate) fn restart_intent(
+        &mut self,
+        requested: Option<&str>,
+        cameras: &[DiscoveredDevice],
+        degraded: &[String],
+    ) -> Option<String> {
+        let ordered: Vec<(String, Option<String>)> = cameras
+            .iter()
+            .map(|device| (device.id.clone(), stable_identity(device)))
+            .collect();
+        self.operator_active = resolve_operator_active(requested, &ordered, degraded);
+        let build = cameras
+            .first()
+            .and_then(|camera| self.builds.get(&camera.id))?;
+        let kind = active_capture_kind(&build.leg_build(), cameras, degraded)?;
+        capture_input_codec_token(&kind)
     }
 
     /// The build context a rebind probes against, OWNED — so it can be carried
@@ -384,6 +412,7 @@ impl CaptureRebindCtx {
             identities,
             degraded_selected: None,
             capture_causes,
+            cameras: Vec::new(),
         }
     }
 

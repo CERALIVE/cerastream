@@ -197,7 +197,12 @@
   address silently names whichever unit inherited it after a replug — a precise
   selector for the wrong camera, which the element opens without complaint.
   `resolve_uvc_selector` re-reads `/sys` at every open for exactly this reason;
-  do not "optimize" it onto `DiscoveredDevice`.
+  do not "optimize" it onto `DiscoveredDevice`. The one binding is the
+  `UsbAttachment` discovery verified: the resolver names its address without
+  re-reading `/sys`, so the engine checks `sources::attachment_stands` before each
+  open it makes (the same device object at that address, of the model the record
+  names) and refuses the camera once it does not. The element's own retries after a
+  USB reset do not pass that check; they name the same address.
 - **Never take a USB serial as a selector without proving it unique in the live
   enumeration.** Plausibility is not enough — board `192.168.78.131` has two root
   hubs both reporting `xhci-hcd.12.auto`, a string that passes every shape

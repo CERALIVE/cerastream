@@ -27,6 +27,23 @@ use cerastream_ipc::messages::CaptureDeviceKind;
 use super::super::devices::{capture_family_from_caps, CaptureFamily};
 use super::CaptureIntent;
 
+/// The `/sys` a camera's USB facts are read from: the live mount, unless a test
+/// that owns its whole process points it at a synthetic tree.
+pub(crate) fn sysfs_root() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        let root = SYSFS_ROOT.lock().clone();
+        if let Some(root) = root {
+            return root;
+        }
+    }
+    std::path::PathBuf::from(cerastream_core::sources::node_loss::SYSFS_ROOT)
+}
+
+#[cfg(test)]
+pub(crate) static SYSFS_ROOT: parking_lot::Mutex<Option<std::path::PathBuf>> =
+    parking_lot::Mutex::new(None);
+
 /// Resolve the concrete ingest [`InputKind`] for one discovered device under a
 /// capture intent (layer A codec-matched): an explicit format-specific intent wins
 /// over the probed caps; an `Auto` intent resolves the family from the caps. For a
@@ -122,12 +139,12 @@ pub(crate) fn mode_input_kind(
     }
     Ok(match family {
         CaptureFamily::UvcH265 => InputKind::UvcH265 {
-            index: resolve_uvc_selector(device),
+            index: resolve_uvc_selector(&sysfs_root(), device),
             resolution: overrides.resolution,
             framerate: overrides.framerate,
         },
         CaptureFamily::UvcH264 => InputKind::UvcH264 {
-            index: resolve_uvc_selector(device),
+            index: resolve_uvc_selector(&sysfs_root(), device),
             resolution: overrides.resolution,
             framerate: overrides.framerate,
             profile_high: false,
@@ -162,13 +179,13 @@ pub(crate) fn libuvc_matched_kind(
     };
     if use_h265 {
         InputKind::UvcH265 {
-            index: resolve_uvc_selector(device),
+            index: resolve_uvc_selector(&sysfs_root(), device),
             resolution: overrides.resolution,
             framerate: overrides.framerate,
         }
     } else {
         InputKind::UvcH264 {
-            index: resolve_uvc_selector(device),
+            index: resolve_uvc_selector(&sysfs_root(), device),
             resolution: overrides.resolution,
             framerate: overrides.framerate,
             profile_high: false,
@@ -199,7 +216,7 @@ pub(crate) fn explicit_input_kind(
         // codec matching the output (layer A), never a fixed H.264.
         SourceKind::LibuvcH264 => libuvc_matched_kind(video, device, overrides),
         SourceKind::UvcH265 => InputKind::UvcH265 {
-            index: resolve_uvc_selector(device),
+            index: resolve_uvc_selector(&sysfs_root(), device),
             resolution,
             framerate,
         },

@@ -76,7 +76,7 @@ pub use spec::{
     srt_ingest_uri, InputKind, SourceSpec, SpliceTaps, Tap, SRT_INGEST_DEFAULT_PORT,
     SRT_INGEST_STREAMID,
 };
-pub use uvc_selector::{is_plausible_serial, resolve_uvc_selector};
+pub use uvc_selector::{attachment_stands, is_plausible_serial, resolve_uvc_selector};
 
 #[cfg(feature = "gst")]
 pub use monitor::{

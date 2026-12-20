@@ -84,9 +84,20 @@ impl BoundAudio {
         until: std::time::Instant,
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Arc<Self> {
+        let release = CaptureRelease::building(until, cancel);
+        #[cfg(test)]
+        let release = {
+            let mut release = release;
+            if let Some(local) = &self.local {
+                release.timing = local.state.timing.clone();
+                release.close_wait = local.state.close_wait;
+                release.timing.note("begin graph build");
+            }
+            release
+        };
         Arc::new(Self {
             local: self.local.clone(),
-            release: Arc::new(CaptureRelease::building(until, cancel)),
+            release: Arc::new(release),
         })
     }
 
@@ -146,6 +157,10 @@ impl BoundAudio {
                 || !release.can_open()
                 || !checked.roster_is_current(&roster)
             {
+                #[cfg(test)]
+                state
+                    .timing
+                    .note("open refused: deadline, release or roster");
                 return Err(unavailable());
             }
             #[cfg(test)]
@@ -153,6 +168,7 @@ impl BoundAudio {
             #[cfg(test)]
             if let Some(source) = synthetic {
                 if !route.current(&state, &proof) {
+                    state.timing.note("native route revalidation refused");
                     return Err(unavailable());
                 }
                 if let Some(node) = &route.pipewire {
@@ -163,6 +179,7 @@ impl BoundAudio {
                         return Err(unavailable());
                     }
                 }
+                state.timing.note("open synthetic source");
                 let source = source(&spec)?;
                 release.retain(&source);
                 return match release.transition(
@@ -170,12 +187,19 @@ impl BoundAudio {
                     deadline.saturating_duration_since(Instant::now()),
                     |source| source.set_state(gst::State::Ready).is_ok(),
                 ) {
-                    Some(true) => Ok(source),
+                    Some(true) => {
+                        state.timing.note("source READY");
+                        Ok(source)
+                    }
                     Some(false) => {
+                        state.timing.note("source READY refused");
                         release.close(&source);
                         Err(unavailable())
                     }
-                    None => Err(unavailable()),
+                    None => {
+                        state.timing.note("source READY missing receipt");
+                        Err(unavailable())
+                    }
                 };
             }
             let source = realize_audio_source(&spec)?;
@@ -220,6 +244,8 @@ impl BoundAudio {
             }
         });
         let expires = self.release.deadline(VERIFIED_PROBE_MAX);
+        #[cfg(test)]
+        local.state.timing.note("begin probe");
         let result = probe_verified_audio(
             backend,
             &target,
@@ -228,6 +254,8 @@ impl BoundAudio {
             &self.release,
         );
         let result = if std::time::Instant::now() >= expires {
+            #[cfg(test)]
+            local.state.timing.note("probe deadline reached");
             Err(unavailable())
         } else {
             result
@@ -243,6 +271,8 @@ impl BoundAudio {
             }
             Err(error) => return Err(error),
         };
+        #[cfg(test)]
+        local.state.timing.note("probe finished; program open next");
         Ok((resolved, factory, missing))
     }
 }
@@ -257,8 +287,23 @@ fn target_for(route: &BoundRoute) -> String {
 impl BoundRoute {
     fn current(&self, state: &ProofState, proof: &str) -> bool {
         let Some(current) = native::snapshot(&state.root, state.rules, &state.key) else {
+            #[cfg(test)]
+            state.timing.note("native snapshot unavailable");
             return false;
         };
+        #[cfg(test)]
+        if state.timing.enabled() {
+            let pcm = current
+                .routes
+                .iter()
+                .find(|route| route.card == self.native.card && route.pcm == self.native.pcm);
+            state.timing.note(match pcm {
+                None => "native PCM absent",
+                Some(route) if route.attachment.is_none() => "attachment evidence incomplete",
+                Some(route) if route.attachment != self.native.attachment => "attachment changed",
+                Some(_) => "attachment unchanged",
+            });
+        }
         current.routes.iter().any(|route| route == &self.native)
             && route_proof(&current, &self.native, Some(proof)).is_ok()
     }

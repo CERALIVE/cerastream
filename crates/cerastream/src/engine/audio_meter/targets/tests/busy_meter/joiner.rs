@@ -69,7 +69,7 @@ fn install_card(
     let target = MeterCandidates::read(&engine.device_registry_guard())
         .of(backend)
         .remove(0);
-    let sidecar = tone(&target.device, release);
+    let sidecar = tone(engine, &target.device, release);
     if let Some(rms) = reading {
         post_reading(&sidecar, rms);
     }

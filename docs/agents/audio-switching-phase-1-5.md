@@ -73,7 +73,12 @@ bridge closes independently of an unrelated pending native job.
 For a graph with verified local audio, GOP, hardware encoder and video frame
 preflights share the build deadline with audio probes, READY opens, bridge
 transitions and first-buffer waits across every leg. Native cleanup remains
-owned after expiry. Neither backend is enabled by the synthetic evidence.
+owned after expiry. The verified probe close is bounded by 250 ms
+(`RELEASE_WAIT`): a close not confirmed at NULL by then refuses Start as
+`mic-route-proof-unavailable` and stays owned until NULL. Engine unit tests
+whose subject is not this bound may lift it for their own engine only; a
+separate test holds a close past 250 ms. Neither backend is enabled by the
+synthetic evidence.
 See the
 [wire contract](../adr/schema.md#check-mic-routes).
 
@@ -107,6 +112,14 @@ another on the same thread, and it is released only after fixture teardown.
 This changes test resource admission, not production clocks or buffering.
 All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
 observation deadlines and pipeline-identity assertions remain unchanged.
+
+The delayed-camera PipeWire rebind test uses one private clock for the
+program and its synthetic captures, including a camera opened mid-stream.
+Between reads by any of these tasks, media time advances by at most one
+10 ms packet. A pause across the whole fixture therefore cannot make a
+burst of generated packets stale. If only the camera stalls, the other
+tasks keep the clock moving. The production bridge still drops samples
+older than 20 ms and test deadlines still use wall time.
 
 The companion bridge-reuse unit regression observes final teardown through a
 GObject finalization notification, bounded to three seconds, before its unchanged

@@ -107,8 +107,12 @@ impl Engine {
             Err(CaptureLegSpecError::Engine(error)) => return Err(error),
         };
         drop(prepare);
-        if let Some(busy) = held() {
-            return Err(busy);
+        let moved = || {
+            super::moved_route(&spec, &job.device)
+                .map(|cause| secondary_capture_unavailable(&job.device.id, cause))
+        };
+        if let Some(refused) = held().or_else(moved) {
+            return Err(refused);
         }
         #[cfg(test)]
         self.pause_swap_preparation();
@@ -187,6 +191,11 @@ impl SecondarySwap {
             switch,
             old_pad,
         } = self;
+        // The probe's checks ran before this leg was built: a camera that has left
+        // its verified attachment since is refused before anything is relinked.
+        if let Some(cause) = super::moved_leg(&leg.elements, &job.device) {
+            return Err(secondary_capture_unavailable(&job.device.id, cause).into());
+        }
         let old_peer = old_pad.as_ref().and_then(gstreamer::Pad::peer);
         let reused = old_pad.is_some();
         // An unlinked push would stop the old camera's streaming task before

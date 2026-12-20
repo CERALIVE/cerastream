@@ -11,8 +11,9 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 
 use cerastream_core::graph::{ElementSpec, GraphSpec, Resolution};
+use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
-    stable_identity, CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink,
+    stable_identity, CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink, UVC_SOURCE_FACTORY,
 };
 use cerastream_ipc::error::{CaptureCause, ProcessErrorCode};
 use cerastream_ipc::messages::CompositionConfig;
@@ -79,12 +80,26 @@ impl Cameras {
 
     /// The same two cameras on platform `kind`.
     fn on(kind: HardwareKind, live_secondary: bool, rejoin: GraphSpec, layout: Value) -> Self {
+        Self::closing_within(None, kind, live_secondary, rejoin, layout)
+    }
+
+    /// The same, each close ending once the camera reaches NULL or `close_wait` passes
+    /// (the production bound when unset).
+    fn closing_within(
+        close_wait: Option<Duration>,
+        kind: HardwareKind,
+        live_secondary: bool,
+        rejoin: GraphSpec,
+        layout: Value,
+    ) -> Self {
         gst::init().unwrap();
         // Each fixture owns ids no sibling test's stand-in shares: an open hold is
         // looked up by element name, so a shared id would let a sibling steal it.
         static INSTANCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let engine = Arc::new(Engine::new(Config::default(), kind));
+        let mut engine = Engine::new(Config::default(), kind);
+        Arc::get_mut(&mut engine.kept_capture).unwrap().close_wait = close_wait;
+        let engine = Arc::new(engine);
         let server = Server::new(engine.clone());
         let primary =
             DiscoveredDevice::video("primary", &format!("/dev/video{}", 100 + instance * 2));
@@ -823,6 +838,306 @@ async fn a_live_swap_never_opens_a_held_camera() {
             settle(&camera);
         }
     }
+}
+
+/// A live secondary swap to a libuvc camera whose verified USB attachment moved
+/// opens nothing and keeps the old camera; a camera opened through its video node
+/// is not refused for the same record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swap_never_opens_the_route_of_a_moved_camera() {
+    for libuvc in [true, false] {
+        let frames = Frames::new(if libuvc {
+            "swap-moved-uvc"
+        } else {
+            "swap-moved-node"
+        });
+        let cameras = Cameras::new(true, source());
+        let mut replacement = DiscoveredDevice::video("replacement", "/dev/video2");
+        // No device object at any port has this inode: the attachment never stands.
+        replacement.usb_attachment = Some(UsbAttachment {
+            port: "usb:5-1".into(),
+            bus: 5,
+            number: 4,
+            inode: u64::MAX,
+        });
+        discover(
+            &cameras.engine,
+            &[&cameras.primary, &cameras.secondary, &replacement],
+        );
+        let mut spec = frames.spec();
+        if libuvc {
+            spec = GraphSpec::new();
+            spec.push(ElementSpec::new(UVC_SOURCE_FACTORY));
+        }
+        *cameras.engine.layout_test_spec.lock() = Some(named(&replacement.id, spec));
+        let mut apply = Peer::connect(&cameras.server).await;
+        let reply = apply
+            .call(
+                "change-config",
+                json!({"stream_id":cameras.stream,"attempt_id":"swap",
+                    "composition":{"secondary_input_id":replacement.id,"layout":"pip-top-right"}}),
+            )
+            .await;
+        let applied = reply["result"]["phase"] == "applied";
+        if libuvc {
+            let refused = reply["result"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("capture-source-unavailable"));
+            assert!(
+                !applied && refused,
+                "a moved camera's route was not refused: {reply}"
+            );
+            assert!(cameras.has_leg(&cameras.secondary.id));
+            assert!(!cameras.has_leg(&replacement.id));
+        } else {
+            assert!(applied && frames.opens() > 0, "{reply}");
+            assert!(cameras.has_leg(&replacement.id));
+        }
+    }
+}
+
+/// A live swap to a camera discovery verified, its leg built from that record: a
+/// twin listed first after the probe is never opened, and the camera moved before
+/// the probe, after it or before its leg is activated is refused alike, opening
+/// nothing more and keeping the old secondary. Each close ends on the camera's own
+/// NULL, not on the close bound: that is
+/// `a_live_swap_whose_probe_close_is_withheld_keeps_the_old_camera`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swap_opens_the_verified_camera_or_refuses_it() {
+    use super::camera_identity::{
+        in_own_process, move_a, on_build, on_close, opened_ports, plug_twin_first, A,
+    };
+    if !in_own_process(
+        module_path!(),
+        "a_live_swap_opens_the_verified_camera_or_refuses_it",
+    ) {
+        return;
+    }
+    let refused = |opened| (false, true, false, opened);
+    let cases: [(&str, fn(), _); 4] = [
+        ("A moved before the probe", move_a, refused(vec![])),
+        (
+            "twin after the probe",
+            || on_close(0, plug_twin_first),
+            (true, false, true, vec![Some("5-1"); 2]),
+        ),
+        (
+            "A moved after the probe",
+            || on_close(0, move_a),
+            refused(vec![Some("5-1")]),
+        ),
+        (
+            "A moved before activation",
+            || on_build(1, move_a),
+            refused(vec![Some("5-1")]),
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    let mut reasons = Vec::new();
+    for (case, schedule, outcome) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let cameras = swap_bench(root.path(), Some(BOUND)).await;
+        schedule();
+        let result = swap_in(&cameras, A);
+        assert!(
+            cameras.engine.kept_capture.unconfirmed().is_empty(),
+            "{case}: every close was confirmed: {result:?}"
+        );
+        let unavailable = result
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("capture-source-unavailable"));
+        let applied = result.phase == cerastream_ipc::messages::ConfigChangePhase::Applied;
+        outcomes.push((
+            case,
+            (applied, unavailable, cameras.has_leg(A), opened_ports()),
+            cameras.has_leg(&cameras.secondary.id) != cameras.has_leg(A),
+        ));
+        expected.push((case, outcome, true));
+        cameras.pipeline.set_state(gst::State::Null).unwrap();
+        eprintln!("{case}: {result:?}");
+        reasons.extend(result.reason);
+    }
+    assert_eq!(outcomes, expected);
+    assert!(
+        reasons.len() == 3 && reasons.iter().all(|reason| *reason == reasons[0]),
+        "the refusal reads the same at each check: {reasons:?}"
+    );
+}
+
+/// The swap's own close bound, at its production value: the new camera's probe does
+/// not confirm its close, held here until the swap has answered, so the swap is
+/// reverted, opens nothing more and keeps the old secondary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_swap_whose_probe_close_is_withheld_keeps_the_old_camera() {
+    use super::camera_identity::{in_own_process, on_close, opened_ports, A};
+    if !in_own_process(
+        module_path!(),
+        "a_live_swap_whose_probe_close_is_withheld_keeps_the_old_camera",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cameras = swap_bench(root.path(), None).await;
+    let (resume, held) = mpsc::channel::<()>();
+    on_close(0, move || {
+        let _ = held.recv_timeout(BOUND);
+    });
+    let result = swap_in(&cameras, A);
+    let unconfirmed = result
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("release unconfirmed"));
+    let kept = (
+        cameras.has_leg(&cameras.secondary.id),
+        cameras.has_leg(A),
+        opened_ports(),
+    );
+    resume.send(()).unwrap();
+    cameras.engine.kept_capture.workers_finished();
+    cameras.pipeline.set_state(gst::State::Null).unwrap();
+    assert!(
+        result.phase == cerastream_ipc::messages::ConfigChangePhase::Reverted && unconfirmed,
+        "{result:?}"
+    );
+    assert_eq!(kept, (true, false, vec![Some("5-1")]));
+}
+
+/// Two composed cameras live, and camera A of the first-match bench in discovery.
+async fn swap_bench(root: &std::path::Path, close_wait: Option<Duration>) -> Cameras {
+    // An `auto` layout asks a dual-codec camera for H.265; this one sends H.264.
+    let h264 = vec![CapsEntry::new("video/x-h264")
+        .dims(1920, 1080)
+        .framerate("30/1")];
+    let a = super::camera_identity::bench(root)
+        .with_caps(cerastream_core::sources::CapsSummary::from_entries(&h264))
+        .with_caps_entries(h264);
+    let layout = json!({"layout":"pip-top-right"});
+    let kind = HardwareKind::Generic;
+    let cameras = Cameras::closing_within(close_wait, kind, true, source(), layout);
+    let old = cameras.source_of(&cameras.secondary.id);
+    play_live(&cameras, &old.static_pad("src").unwrap()).await;
+    discover(&cameras.engine, &[&cameras.primary, &cameras.secondary, &a]);
+    cameras
+}
+
+/// The live swap of the secondary to `id` itself: `change-config` first refuses a
+/// composition this host's compositor cannot run, before any camera is touched.
+fn swap_in(cameras: &Cameras, id: &str) -> cerastream_ipc::messages::ChangeConfigResult {
+    let mut params = cameras.params.clone();
+    let next = CompositionConfig {
+        secondary_input_id: id.to_string(),
+        ..params.composition.clone().unwrap()
+    };
+    params.composition = Some(next.clone());
+    cameras
+        .engine
+        .run_live_composition_change("swap", params.clone(), params, next)
+}
+
+/// The Start's activation check on a composition: a secondary that moved is degraded
+/// as `source-changed` while the primary keeps its leg, and nothing more is left of it
+/// than of one refused at its probe: not tracked by the switch, no release of ours
+/// recorded. A primary that moved fails the Start with the composition refusal, its
+/// legs untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_activation_check_degrades_a_moved_secondary_and_fails_a_moved_primary() {
+    use crate::engine::capture_resilience::StartOrigin;
+    use cerastream_ipc::error::{CaptureCauseEntry, EngineError};
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for moved_primary in [false, true] {
+        let layout = json!({"layout":"pip-top-right"});
+        let cameras = Cameras::on(HardwareKind::Generic, true, source(), layout);
+        let (primary, secondary) = (cameras.primary.id.clone(), cameras.secondary.id.clone());
+        let target = if moved_primary { &primary } else { &secondary };
+        let mut moved = DiscoveredDevice::video(target, "/dev/video9");
+        // No device object at any port has this inode: the attachment never stands.
+        moved.usb_attachment = Some(UsbAttachment {
+            port: "usb:5-1".into(),
+            bus: 5,
+            number: 4,
+            inode: u64::MAX,
+        });
+        let outcome = {
+            let mut inner = cameras.engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            for leg in session.legs.iter_mut().filter(|leg| &leg.id == target) {
+                leg.held_device = Some(Box::new(moved.clone()));
+            }
+            for id in [&primary, &secondary] {
+                session.switch_engine.add_source(id).unwrap();
+                session.switch_engine.pre_rolled(id).unwrap();
+            }
+            let verdict = match session.refuse_moved_cameras(StartOrigin::Operator, Some(&primary))
+            {
+                Ok(()) => Ok(()),
+                Err(EngineError::CaptureUnavailable { capture_causes, .. }) => Err(capture_causes),
+                Err(other) => panic!("{other}"),
+            };
+            let legs: Vec<String> = session.legs.iter().map(|leg| leg.id.clone()).collect();
+            let cause = session
+                .rebind
+                .as_ref()
+                .and_then(|ctx| ctx.capture_causes.get(target).copied());
+            let tracks = |id: &String| session.switch_engine.state(id).is_some();
+            let released = !session
+                .rebind
+                .as_ref()
+                .unwrap()
+                .last_self_release
+                .is_empty();
+            let traces = (tracks(&primary), tracks(&secondary), released);
+            (
+                verdict,
+                legs,
+                session.degraded_inputs.clone(),
+                cause,
+                traces,
+            )
+        };
+        cameras.pipeline.set_state(gst::State::Null).unwrap();
+        outcomes.push(outcome);
+        expected.push(if moved_primary {
+            let refused = vec![CaptureCauseEntry {
+                device: primary.clone(),
+                cause: CaptureCause::SourceChanged,
+            }];
+            let untouched = (true, true, false);
+            (
+                Err(refused),
+                vec![primary, secondary],
+                vec![],
+                None,
+                untouched,
+            )
+        } else {
+            let degraded = Some(CaptureCause::SourceChanged);
+            let gone = (true, false, false);
+            (Ok(()), vec![primary], vec![secondary], degraded, gone)
+        });
+    }
+    assert_eq!(outcomes, expected);
+}
+
+/// A composition never reselects its cameras, so its stream keeps no discovery record
+/// of them beside the ones its legs hold.
+#[tokio::test]
+async fn a_composition_keeps_no_discovery_snapshot() {
+    let cameras = Cameras::on(
+        HardwareKind::Generic,
+        true,
+        source(),
+        json!({"layout":"pip-top-right"}),
+    );
+    let inner = cameras.engine.inner.lock();
+    let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+    let build = ctx.builds[&cameras.secondary.id].clone();
+    let routes =
+        [&cameras.primary, &cameras.secondary].map(|camera| (camera.clone(), build.clone()));
+    let composed = CaptureRebindCtx::for_routes(routes.to_vec(), Default::default());
+    assert_eq!((composed.builds.len(), composed.cameras.len()), (2, 0));
 }
 
 /// Play the composed stream and drain its program appsink as egress does.

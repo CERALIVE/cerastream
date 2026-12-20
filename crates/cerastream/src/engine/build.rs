@@ -153,12 +153,35 @@ fn initial_leg_for_origin(
     }
 }
 
-fn finish_standby_start(mut session: Session) -> Session {
+pub(super) fn finish_standby_start(session: &mut Session) {
     if session.active == STANDBY_LEG_ID {
         session.standby_since = Some(std::time::SystemTime::now());
         session.enter_standby_bitrate_floor();
     }
-    session
+}
+
+/// The leg a Start goes live on among `legs` once `degraded` dropped out, selected
+/// on `switch`, with the switch engine that starts there; records whether the
+/// operator's own pick is the one that degraded. The build and the activation
+/// fence (`Session::refuse_moved_cameras`) decide it alike.
+pub(super) fn initial_selection(
+    origin: StartOrigin,
+    requested: Option<&str>,
+    switch: &gst::Element,
+    legs: &[Leg],
+    degraded: &[String],
+    rebind: Option<&mut CaptureRebindCtx>,
+) -> Result<(String, SwitchEngine), EngineError> {
+    let initial_active = plan_initial_active(legs, requested, degraded);
+    let initial = initial_leg_for_origin(origin, rebind.is_some(), legs, &initial_active);
+    if let Some(ctx) = rebind {
+        ctx.degraded_selected = initial_active
+            .degraded_selected
+            .filter(|_| origin == StartOrigin::Operator);
+    }
+    select_initial_pad(switch, legs, &initial)?;
+    let switch_engine = initial_switch_engine(legs, &initial)?;
+    Ok((initial, switch_engine))
 }
 
 fn select_initial_pad(
@@ -475,15 +498,14 @@ impl Engine {
             legs.push(passive_leg(STANDBY_LEG_ID.to_string(), standby_pad));
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
-            let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
-            let initial = initial_leg_for_origin(origin, rebind.is_some(), &legs, &initial_active);
-            if let Some(ctx) = rebind.as_mut() {
-                ctx.degraded_selected = initial_active
-                    .degraded_selected
-                    .filter(|_| origin == StartOrigin::Operator);
-            }
-            select_initial_pad(&switch, &legs, &initial)?;
-            let switch_engine = initial_switch_engine(&legs, &initial)?;
+            let (initial, switch_engine) = initial_selection(
+                origin,
+                params.input_id.as_deref(),
+                &switch,
+                &legs,
+                &degraded,
+                rebind.as_mut(),
+            )?;
             (
                 Some(switch),
                 None,
@@ -530,7 +552,7 @@ impl Engine {
         }
 
         preview_encode.report();
-        let session = Session {
+        let mut session = Session {
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
             allocation_router: self.build_allocation_router(&pipeline, &encoder, &out_caps)?,
@@ -601,7 +623,8 @@ impl Engine {
             preview_encode,
             pixel_audit,
         };
-        Ok(finish_standby_start(session))
+        finish_standby_start(&mut session);
+        Ok(session)
     }
 
     fn attach_built_preview(

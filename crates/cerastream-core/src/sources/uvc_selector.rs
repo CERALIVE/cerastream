@@ -5,7 +5,24 @@
 //! the element takes the first of that pair and the operator streams a camera
 //! they did not pick. This module narrows the answer to ONE unit by reading the
 //! facts the element can actually match on out of the device's own USB
-//! directory, and it re-reads them on every open.
+//! directory, and it re-reads them on every open of a record without a verified
+//! attachment.
+//!
+//! # A unit discovery verified keeps its own route
+//!
+//! Discovery records the USB attachment it verified for a camera
+//! ([`UsbAttachment`](super::usb_attachment::UsbAttachment): port, bus, address
+//! and sysfs device object). Such a record resolves to that unit's exact
+//! `bus:<bus>:<address>` for every open, even while its serial is unique. One
+//! resolution serves more than one open: a Start probes the camera, then opens it
+//! again once the transport has connected. The element matches `serial:` by FIRST
+//! match, so a unit with the same serial plugged in between and enumerated first
+//! would take that second open while the status names the probed one. This module
+//! does not read `/sys` again for such a record: it names the address discovery
+//! recorded. Whether that unit, of the model the record names, still stands there
+//! is the caller's check before every open ([`attachment_stands`]); the engine
+//! refuses a moved camera until discovery lists it again, never
+//! reopening it by another match. The tiers below remain for a record without one.
 //!
 //! # The three tiers, and why they are in this order
 //!
@@ -53,7 +70,9 @@
 //! open, off the live `/sys`, and no result is written back to
 //! [`DiscoveredDevice`]. This is the opposite of
 //! [`physical_group`](super::physical_group), whose key is cached BECAUSE it is
-//! a topology fact that survives re-enumeration.
+//! a topology fact that survives re-enumeration. A verified attachment is
+//! discovery's record, not a cached answer: its address is opened only once the
+//! caller has checked that the same device object still stands at its port.
 //!
 //! # Relationship to the persisted identity (unchanged)
 //!
@@ -68,10 +87,6 @@ use super::device::DiscoveredDevice;
 use super::naming::{normalize_hex_id, uvc_device_selector};
 use super::physical_group::usb_device_dir_under_root;
 
-/// The live sysfs mount. Tests substitute a synthetic tree through
-/// [`resolve_under_root`].
-const REAL_ROOT: &str = "/";
-
 /// Shortest serial that can carry an identity; below this it is vendor filler.
 const MIN_SERIAL_LEN: usize = 4;
 
@@ -79,13 +94,16 @@ const MIN_SERIAL_LEN: usize = 4;
 const PLACEHOLDER_SERIALS: &[&str] = &["serial", "none", "null", "n/a", "unknown", "default"];
 
 /// The `libuvch264src` `index` selector naming `device`, resolved against the
-/// live `/sys`, or `None` when the device exposes nothing the element can match.
+/// `/sys` mounted at `root` (`/` on a device), or `None` when the device exposes
+/// nothing the element can match.
 ///
 /// Call this at OPEN time, once per open. The answer embeds the current USB
-/// address and is invalid after the next re-enumeration.
+/// address and is invalid after the next re-enumeration. A record with a verified
+/// `usb_attachment` resolves to the address discovery recorded without reading
+/// `root`: check [`attachment_stands`] before opening it.
 #[must_use]
-pub fn resolve_uvc_selector(device: &DiscoveredDevice) -> Option<String> {
-    let selector = resolve_under_root(Path::new(REAL_ROOT), device);
+pub fn resolve_uvc_selector(root: &Path, device: &DiscoveredDevice) -> Option<String> {
+    let selector = resolve_under_root(root, device);
     // The tier actually taken is the only field evidence of WHICH unit was
     // opened; without it a mis-open is indistinguishable from a bad camera.
     crate::jlog!(
@@ -116,6 +134,9 @@ pub(super) fn usb_port_dir(root: &Path, group: &str) -> Option<PathBuf> {
 /// synthetic sysfs tree drives in unit tests with no capture hardware present.
 #[must_use]
 pub(super) fn resolve_under_root(root: &Path, device: &DiscoveredDevice) -> Option<String> {
+    if let Some(attachment) = &device.usb_attachment {
+        return Some(attachment.selector());
+    }
     let vendor_product = uvc_device_selector(device);
     let Some(usb_dir) = verified_usb_dir(root, device, vendor_product.as_deref()) else {
         return vendor_product;
@@ -147,16 +168,36 @@ fn verified_usb_dir(
     vendor_product: Option<&str>,
 ) -> Option<PathBuf> {
     let expected = vendor_product?;
-    let described = |usb_dir: &PathBuf| {
-        let id = |attr| normalize_hex_id(read_attr(usb_dir, attr).as_deref());
-        matches!((id("idVendor"), id("idProduct")), (Some(vid), Some(pid)) if format!("{vid}:{pid}") == expected)
-    };
+    let described = |usb_dir: &PathBuf| describes(usb_dir, expected);
     device
         .physical_group_id
         .as_deref()
         .and_then(|port| usb_port_dir(root, port))
         .filter(described)
         .or_else(|| usb_device_dir_under_root(root, device).filter(described))
+}
+
+/// Whether the USB device at `usb_dir` reports the `vid:pid` a record names.
+fn describes(usb_dir: &Path, expected: &str) -> bool {
+    let id = |attr| normalize_hex_id(read_attr(usb_dir, attr).as_deref());
+    matches!((id("idVendor"), id("idProduct")), (Some(vid), Some(pid)) if format!("{vid}:{pid}") == expected)
+}
+
+/// Whether the USB attachment discovery verified for `device` still stands at its
+/// port ([`UsbAttachment::stands`](super::usb_attachment::UsbAttachment::stands)),
+/// with the model the record names standing there. A unit reporting another
+/// `idVendor`/`idProduct` is not this camera, whatever its route; a record naming
+/// no model is judged by its attachment alone. Check it before every open of the
+/// address [`resolve_uvc_selector`] names for an attached record.
+#[must_use]
+pub fn attachment_stands(root: &Path, device: &DiscoveredDevice) -> bool {
+    let Some(attachment) = &device.usb_attachment else {
+        return false;
+    };
+    attachment.stands(root)
+        && uvc_device_selector(device).is_none_or(|expected| {
+            usb_port_dir(root, &attachment.port).is_some_and(|dir| describes(&dir, &expected))
+        })
 }
 
 /// The USB `serial` of `usb_dir`, but only when it is plausible AND no other
@@ -268,6 +309,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::sources::device::{DeviceKind, PlatformHints};
+    use crate::sources::usb_attachment::UsbAttachment;
     use std::fs;
     use std::os::unix::fs as unix_fs;
 
@@ -510,6 +552,169 @@ mod tests {
             tree.selector_for(&camera("/dev/video2", "2ca3", "0023"))
                 .as_deref(),
             Some("bus:9:7")
+        );
+    }
+
+    // === one verified unit across every open of a record =====================
+
+    /// `record` as discovery lists it: with the attachment it verified at its port.
+    fn discovered(tree: &SysfsTree, mut record: DiscoveredDevice) -> DiscoveredDevice {
+        record.usb_attachment = UsbAttachment::for_node(&tree.root, &record);
+        assert!(
+            record.usb_attachment.is_some(),
+            "discovery verified the unit"
+        );
+        record
+    }
+
+    /// The port `libuvch264src` opens for `selector` when libusb enumerates `order`:
+    /// `serial:` and `vid:pid` take the first match, `bus:` only that address
+    /// (gstlibuvcsrc `tests/test_device_select.c`).
+    fn element_opens<'a>(tree: &SysfsTree, selector: &str, order: &[&'a str]) -> Option<&'a str> {
+        let attr =
+            |port: &str, name| read_attr(&tree.root.join("sys/bus/usb/devices").join(port), name);
+        let is = |port: &str, name, value: &str| attr(port, name).as_deref() == Some(value);
+        order
+            .iter()
+            .copied()
+            .find(|port| match selector.split_once(':') {
+                Some(("serial", serial)) => is(port, "serial", serial),
+                Some(("bus", address)) => address.split_once(':').is_some_and(|(bus, number)| {
+                    is(port, "busnum", bus) && is(port, "devnum", number)
+                }),
+                Some((vid, pid)) => is(port, "idVendor", vid) && is(port, "idProduct", pid),
+                None => false,
+            })
+    }
+
+    /// A Start opens its camera twice with one selector: the probe, then the live
+    /// leg seconds later. A unit with the same plausible serial plugged in between,
+    /// and listed first by libusb, must take neither open of the probed camera.
+    #[test]
+    fn a_twin_plugged_in_after_the_probe_never_takes_the_live_open() {
+        let tree = SysfsTree::new("twin-after-probe");
+        let probed = tree.usb_device(&osmo("9-1", Some("A1B2C3D4E5"), "9", "4"));
+        tree.video_node("video1", &probed);
+        let record = discovered(&tree, camera("/dev/video1", "2ca3", "0023"));
+        let selector = tree.selector_for(&record).expect("a selector");
+        assert_eq!(
+            element_opens(&tree, &selector, &["9-1"]),
+            Some("9-1"),
+            "the probe"
+        );
+
+        tree.usb_device(&osmo("9-2", Some("A1B2C3D4E5"), "9", "7"));
+        let twin_first = ["9-2", "9-1"];
+        assert_eq!(
+            element_opens(&tree, &selector, &twin_first),
+            Some("9-1"),
+            "{selector}: the live open after the twin arrived"
+        );
+        let again = tree.selector_for(&record).expect("a selector");
+        assert_eq!(
+            element_opens(&tree, &again, &twin_first),
+            Some("9-1"),
+            "{again}"
+        );
+    }
+
+    /// A verified unit is named by its own address whatever its serial, and keeps it
+    /// when the two nodes come back swapped after libuvc released them.
+    #[test]
+    fn a_verified_unit_is_named_by_its_own_address() {
+        for (case, serials) in [
+            ("unique", [Some("A1B2C3D4E5"), Some("Z9Y8X7W6V5")]),
+            ("placeholder", [Some(PLACEHOLDER_SERIAL); 2]),
+            ("shared", [Some("xhci-hcd.12.auto"); 2]),
+            ("none", [None; 2]),
+        ] {
+            let tree = SysfsTree::new("verified");
+            let units = [("9-1", "4", serials[0]), ("9-2", "7", serials[1])]
+                .map(|(port, devnum, serial)| tree.usb_device(&osmo(port, serial, "9", devnum)));
+            tree.video_node("video2", &units[0]);
+            tree.video_node("video3", &units[1]);
+            let records =
+                [("/dev/video2", "usb:9-1"), ("/dev/video3", "usb:9-2")].map(|(node, port)| {
+                    discovered(
+                        &tree,
+                        camera(node, "2ca3", "0023").with_physical_group_id(port),
+                    )
+                });
+            let resolve = || records.each_ref().map(|record| tree.selector_for(record));
+            let expected = ["bus:9:4", "bus:9:7"].map(|s| Some(s.to_string()));
+            assert_eq!(resolve(), expected, "{case}");
+
+            fs::remove_dir_all(tree.root.join("sys/class/video4linux")).expect("both open");
+            tree.video_node("video2", &units[1]);
+            tree.video_node("video3", &units[0]);
+            assert_eq!(resolve(), expected, "{case}, nodes swapped");
+        }
+    }
+
+    /// The attachment discovery verified stands until the unit at its port changes:
+    /// a new address, a new device object at the same address, or none at all.
+    #[test]
+    fn a_verified_attachment_stops_standing_when_its_unit_changes() {
+        let tree = SysfsTree::new("stands");
+        let unit = tree.usb_device(&osmo("9-1", Some("A1B2C3D4E5"), "9", "4"));
+        tree.video_node("video1", &unit);
+        let record = discovered(&tree, camera("/dev/video1", "2ca3", "0023"));
+        let attachment = record.usb_attachment.as_ref().expect("verified");
+        let device = unit.parent().expect("the device directory").to_path_buf();
+        assert!(attachment.stands(&tree.root), "as discovered");
+
+        fs::write(device.join("devnum"), "8\n").unwrap();
+        assert!(
+            !attachment.stands(&tree.root),
+            "re-enumerated at a new address"
+        );
+        fs::write(device.join("devnum"), "4\n").unwrap();
+        assert!(attachment.stands(&tree.root), "the same unit again");
+
+        // Kept on disk under another name, so the new object cannot reuse its inode.
+        fs::rename(&device, device.with_file_name("9-1.replaced")).unwrap();
+        tree.usb_device(&osmo("9-1", Some("A1B2C3D4E5"), "9", "4"));
+        assert!(
+            !attachment.stands(&tree.root),
+            "a new unit at the recycled address"
+        );
+
+        fs::remove_dir_all(&device).unwrap();
+        assert!(!attachment.stands(&tree.root), "unplugged");
+    }
+
+    /// A verified attachment whose unit reports another model than the record names,
+    /// the vendor's other product included, does not stand, whatever its route: the
+    /// record is not that camera. A record naming no model is judged by its attachment
+    /// alone.
+    #[test]
+    fn an_attachment_on_another_model_does_not_stand() {
+        let tree = SysfsTree::new("another-model");
+        let other = tree.usb_device(&UsbDevice {
+            port: "9-1",
+            vid: "19f7",
+            pid: "0080",
+            serial: Some("A1B2C3D4E5"),
+            busnum: "9",
+            devnum: "4",
+        });
+        tree.video_node("video1", &other);
+        let record = |vid, pid| discovered(&tree, camera("/dev/video1", vid, pid));
+        let mut unnamed = record("19f7", "0080");
+        unnamed.platform_hints.vendor_id = None;
+        unnamed.platform_hints.product_id = None;
+        let records = [
+            record("2ca3", "0023"),
+            record("19f7", "0023"),
+            record("19f7", "0080"),
+            unnamed,
+        ];
+        assert!(records.iter().all(|record| record.usb_attachment.is_some()));
+        assert_eq!(
+            records
+                .each_ref()
+                .map(|record| attachment_stands(&tree.root, record)),
+            [false, false, true, true]
         );
     }
 

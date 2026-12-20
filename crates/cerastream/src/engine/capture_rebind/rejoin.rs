@@ -64,18 +64,34 @@ impl Engine {
                 ctx.record_self_release(&job.route_id);
             }
         }
-        let outcome = outcome?;
-        if let ProbedCaptureLeg::Playable(leg) = &outcome {
-            // Activate consumers before a live source can push into an inactive pad.
-            // Each start is its own admission: once a Stop matches, none follows.
-            for element in leg.elements.iter().rev() {
-                let Ok(_start) = custody.next::<op::Activate>("rejoin-activate") else {
-                    break;
-                };
-                let _ = element.sync_state_with_parent();
+        let leg = match outcome? {
+            ProbedCaptureLeg::Playable(leg) => leg,
+            unavailable => return Ok(unavailable),
+        };
+        // The probe's checks ran before this leg was built: a camera that has left
+        // its verified attachment since is refused before it opens.
+        let mut refused = moved_leg(&leg.elements, &job.device);
+        // Activate consumers before a live source can push into an inactive pad.
+        // Each start is its own admission: once a Stop matches, none follows. A
+        // leg that fails to start is not brought back.
+        for element in leg.elements.iter().rev() {
+            if refused.is_some() {
+                break;
+            }
+            let Ok(_start) = custody.next::<op::Activate>("rejoin-activate") else {
+                break;
+            };
+            if element.sync_state_with_parent().is_err() {
+                refused = Some(CaptureCause::NegotiationFailed);
             }
         }
-        Ok(outcome)
+        match refused {
+            Some(cause) => {
+                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                Ok(ProbedCaptureLeg::Unavailable(cause))
+            }
+            None => Ok(ProbedCaptureLeg::Playable(leg)),
+        }
     }
 
     /// Reacquire the lock and commit — but only if the answer is still ABOUT the

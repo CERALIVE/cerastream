@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine::{audio, network, session, Engine, Session};
 
-use super::super::{registry, request, two_cameras, CaptureErrorRouter, StartOrigin};
+use super::super::{registry, request, two_cameras, CaptureErrorRouter, StartOrigin, SERIAL};
 use super::{camera, teardown, wait_for_output, BOUND, STANDBY_LEG_ID};
 
 #[test]
@@ -57,6 +57,7 @@ fn live_eos_stop_drains_when_camera_loss_has_not_routed() {
 
 #[test]
 fn live_eos_stop_drains_passthrough_built_with_an_encoded_camera() {
+    let _serial = SERIAL.lock();
     gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     *engine.device_registry.lock().unwrap() = registry(vec![camera("camera:one", "video/x-h264")]);

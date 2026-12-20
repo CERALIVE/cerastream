@@ -16,6 +16,11 @@ pub(in crate::engine) const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 pub(in crate::engine) struct CaptureRelease {
+    #[cfg(test)]
+    pub(in crate::engine) timing: super::timing::StartupTrace,
+    /// A test that is not about the close bound can lift it for its own engine.
+    #[cfg(test)]
+    pub(in crate::engine) close_wait: Option<Duration>,
     elements: Mutex<Vec<Retained>>,
     pending: Mutex<Vec<Pending>>,
     inventory: Arc<InventoryReads>,
@@ -295,10 +300,20 @@ impl CaptureRelease {
                 }
             }
         });
-        match receipt.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let wait = until.saturating_duration_since(Instant::now());
+        match receipt.recv_timeout(wait) {
             Ok(result) => worker.join.join().ok().map(|()| result),
             Err(_) => {
                 drop(receipt);
+                #[cfg(test)]
+                self.timing.note_wait(
+                    if Instant::now() >= until {
+                        "native worker receipt deadline reached"
+                    } else {
+                        "native worker disconnected"
+                    },
+                    wait,
+                );
                 // Owned until its close is confirmed, whatever becomes of the worker.
                 if let Some(element) = &element {
                     self.retain(element);
@@ -313,7 +328,11 @@ impl CaptureRelease {
     }
 
     pub(in crate::engine) fn close(&self, element: &impl IsA<gst::Element>) -> bool {
-        self.close_until(element, self.deadline(RELEASE_WAIT))
+        #[cfg(test)]
+        let wait = self.close_wait.unwrap_or(RELEASE_WAIT);
+        #[cfg(not(test))]
+        let wait = RELEASE_WAIT;
+        self.close_until(element, self.deadline(wait))
     }
 
     fn close_until(&self, element: &impl IsA<gst::Element>, until: Instant) -> bool {
@@ -322,6 +341,8 @@ impl CaptureRelease {
         {
             let mut pending = self.pending.lock();
             if pending.iter().any(|job| job.element.as_ref() == Some(root)) {
+                #[cfg(test)]
+                self.timing.note("close pending on same element");
                 return false;
             }
             // These jobs own only their parts of the graph. Independent bridges
@@ -351,6 +372,8 @@ impl CaptureRelease {
                     element: Some(root.clone()),
                     worker: Some(worker),
                 });
+                #[cfg(test)]
+                self.timing.note("close deferred behind predecessor");
                 return false;
             }
         }
@@ -362,6 +385,12 @@ impl CaptureRelease {
                 inventory.closing(element, InventoryReads::deadline().min(until), request_null)
             })
         };
+        #[cfg(test)]
+        self.timing.note(match settled {
+            Some(true) => "NULL confirmed",
+            Some(false) => "NULL unconfirmed",
+            None => "NULL missing worker receipt",
+        });
         match settled {
             Some(true) => {
                 self.forget_closed(root);

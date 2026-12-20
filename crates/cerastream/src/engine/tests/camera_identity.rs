@@ -1,0 +1,1927 @@
+//! A Start opens its camera twice with one selector: the probe, then the live leg
+//! once the transport has connected and the program goes to PLAYING. A rejoin does
+//! the same. `libuvch264src` matches `serial:` by first match over libusb's
+//! enumeration, so another unit with the same serial, plugged in between and
+//! listed first, could take the live open while the status names the probed one.
+
+use std::path::{Path, PathBuf};
+
+use super::passthrough_start::uvc_start;
+use super::*;
+use cerastream_core::sources::usb_attachment::UsbAttachment;
+use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry};
+use cerastream_ipc::events::TransitionKind;
+use gstreamer::glib;
+use gstreamer::subclass::prelude::*;
+
+use crate::engine::bitrate_bounds::BitrateBounds;
+use crate::engine::capture::resolve::SYSFS_ROOT;
+use crate::engine::capture_rebind::bus_error::{capture_leg_element_name, CaptureErrorRouter};
+use crate::engine::capture_resilience::recovery_lanes::{RecoveryLane, REPROMOTE_DWELL_MS};
+use crate::engine::capture_resilience::{plan_rejoins, ActiveIntent, Rejoin, StartOrigin};
+use crate::engine::mic_routes::tests::Fixture;
+use crate::engine::platform_plan::PlatformPlan;
+use crate::engine::preview_publish::build_idle_preview_pipeline;
+use crate::engine::STANDBY_LEG_ID;
+
+/// The serial both units report: plausible, and unique until the twin arrives.
+const SERIAL: &str = "A1B2C3D4E5";
+pub(super) const A: &str = "/dev/video2";
+const C: &str = "/dev/video3";
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// One unit as libusb enumerates it, apart from the synthetic sysfs: a test can
+/// take the kernel's proof away without the bus noticing, or the reverse.
+struct Unit {
+    port: &'static str,
+    busnum: &'static str,
+    devnum: &'static str,
+    serial: &'static str,
+}
+
+#[derive(Default)]
+struct Bus {
+    root: PathBuf,
+    /// Units in libusb's enumeration order.
+    units: Vec<Unit>,
+    /// Each `libuvch264src` start: its selector and the port it opened.
+    opens: Vec<(Option<String>, Option<&'static str>)>,
+    built: usize,
+    /// Runs once, when the camera of this open (by index) closes.
+    on_close: Option<(usize, Hook)>,
+    /// Runs once, when this camera element (by index) is built: after the last
+    /// check a leg's probe makes, before that element is activated.
+    on_build: Option<(usize, Hook)>,
+    /// Runs once, when the transport connects: legs built, not yet opened.
+    on_connect: Option<Hook>,
+    /// The pacing floor the transport was last given, kbps.
+    paced: Option<u32>,
+}
+
+static BUS: parking_lot::Mutex<Option<Bus>> = parking_lot::Mutex::new(None);
+
+/// The port `selector` opens, as `libuvch264src` matches it: an ordinal, `vid:pid`
+/// and `serial:` take the first match in enumeration order, `bus:` only that
+/// address (gstlibuvcsrc `tests/test_device_select.c`).
+fn open(selector: Option<&str>) -> (usize, Option<&'static str>) {
+    let mut bus = BUS.lock();
+    let bus = bus.as_mut().expect("a bus is set up");
+    let opened = {
+        let first = |matches: &dyn Fn(&Unit) -> bool| {
+            bus.units
+                .iter()
+                .find(|unit| matches(unit))
+                .map(|unit| unit.port)
+        };
+        match selector {
+            None => first(&|_| true),
+            Some(ordinal) if ordinal.bytes().all(|b| b.is_ascii_digit()) => ordinal
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| bus.units.get(n))
+                .map(|unit| unit.port),
+            Some(selector) => match selector.split_once(':') {
+                Some(("serial", serial)) => first(&|unit| unit.serial == serial),
+                Some(("bus", address)) => {
+                    first(&|unit| address == format!("{}:{}", unit.busnum, unit.devnum))
+                }
+                Some((vid, pid)) => first(&|_| (vid, pid) == ("2ca3", "0023")),
+                None => None,
+            },
+        }
+    };
+    bus.opens.push((selector.map(str::to_owned), opened));
+    (bus.opens.len() - 1, opened)
+}
+
+fn take_at(slot: &mut Option<(usize, Hook)>, at: usize) -> Option<Hook> {
+    match slot.take() {
+        Some((n, hook)) if n == at => Some(hook),
+        other => {
+            *slot = other;
+            None
+        }
+    }
+}
+
+fn run_hook(take: impl FnOnce(&mut Bus) -> Option<Hook>) {
+    let hook = BUS.lock().as_mut().and_then(take);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn closed(open: usize) {
+    run_hook(|bus| take_at(&mut bus.on_close, open));
+}
+
+fn built() {
+    run_hook(|bus| {
+        bus.built += 1;
+        take_at(&mut bus.on_build, bus.built - 1)
+    });
+}
+
+pub(super) fn opened_ports() -> Vec<Option<&'static str>> {
+    BUS.lock()
+        .as_ref()
+        .unwrap()
+        .opens
+        .iter()
+        .map(|(_, port)| *port)
+        .collect()
+}
+
+fn selectors() -> Vec<Option<String>> {
+    let bus = BUS.lock();
+    bus.as_ref()
+        .unwrap()
+        .opens
+        .iter()
+        .map(|(selector, _)| selector.clone())
+        .collect()
+}
+
+pub(super) fn on_close(open: usize, change: impl FnOnce() + Send + 'static) {
+    BUS.lock().as_mut().unwrap().on_close = Some((open, Box::new(change)));
+}
+
+pub(super) fn on_build(element: usize, change: fn()) {
+    BUS.lock().as_mut().unwrap().on_build = Some((element, Box::new(change)));
+}
+
+fn root() -> PathBuf {
+    BUS.lock().as_ref().unwrap().root.clone()
+}
+
+/// A unit of the one model these tests use at `port`, in sysfs and on the bus, listed
+/// `first` or last. Returns its interface directory, where a node's class link points.
+fn plug(
+    port: &'static str,
+    busnum: &'static str,
+    devnum: &'static str,
+    serial: &'static str,
+    first: bool,
+) -> PathBuf {
+    let root = root();
+    let device = root.join(format!("sys/devices/usb{busnum}/{port}"));
+    let interface = device.join(format!("{port}:1.0"));
+    std::fs::create_dir_all(&interface).unwrap();
+    for (name, value) in [
+        ("idVendor", "2ca3"),
+        ("idProduct", "0023"),
+        ("serial", serial),
+        ("busnum", busnum),
+        ("devnum", devnum),
+    ] {
+        std::fs::write(device.join(name), format!("{value}\n")).unwrap();
+    }
+    let index = root.join("sys/bus/usb/devices").join(port);
+    let _ = std::fs::remove_file(&index);
+    std::os::unix::fs::symlink(&device, index).unwrap();
+    let unit = Unit {
+        port,
+        busnum,
+        devnum,
+        serial,
+    };
+    let mut bus = BUS.lock();
+    let units = &mut bus.as_mut().unwrap().units;
+    if first {
+        units.insert(0, unit);
+    } else {
+        units.push(unit);
+    }
+    interface
+}
+
+/// Discovery's record of the unit behind `interface`, node `id`, with the attachment
+/// it verified there.
+fn discovered(id: &str, port: &str, interface: &Path) -> DiscoveredDevice {
+    let root = root();
+    let node = root
+        .join("sys/class/video4linux")
+        .join(id.trim_start_matches("/dev/"));
+    std::fs::create_dir_all(&node).unwrap();
+    let _ = std::fs::remove_file(node.join("device"));
+    std::os::unix::fs::symlink(interface, node.join("device")).unwrap();
+    let mut camera = DiscoveredDevice {
+        id: id.into(),
+        path: Some(id.into()),
+        ..dual_codec_device()
+    }
+    .with_physical_group_id(&format!("usb:{port}"));
+    camera.platform_hints.vendor_id = Some("2ca3".into());
+    camera.platform_hints.product_id = Some("0023".into());
+    // udev's ID_SERIAL: each record's own identity, kept across re-discovery.
+    camera.serial = Some(format!("UVC_Camera_{}", id.trim_start_matches("/dev/")));
+    camera.usb_attachment = UsbAttachment::for_node(&root, &camera);
+    assert!(camera.usb_attachment.is_some(), "discovery verified {id}");
+    camera
+}
+
+/// A synthetic `/sys` under `root` with camera A alone on the bus; discovery's record
+/// of it.
+pub(super) fn bench(root: &Path) -> DiscoveredDevice {
+    for dir in ["sys/bus/usb/devices", "sys/class/video4linux"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    *SYSFS_ROOT.lock() = Some(root.to_path_buf());
+    *BUS.lock() = Some(Bus {
+        root: root.to_path_buf(),
+        ..Bus::default()
+    });
+    let interface = plug("5-1", "5", "4", SERIAL, false);
+    discovered(A, "5-1", &interface)
+}
+
+fn a_on_the_bus(change: impl FnOnce(&mut Vec<Unit>)) {
+    change(&mut BUS.lock().as_mut().unwrap().units);
+}
+
+/// The twin: same model and serial, on port 6-1, listed first by libusb.
+pub(super) fn plug_twin_first() {
+    plug("6-1", "6", "9", SERIAL, true);
+}
+
+/// A re-enumerated on its port at a new address.
+fn renumber_a() {
+    std::fs::write(root().join("sys/devices/usb5/5-1/devnum"), "8\n").unwrap();
+    a_on_the_bus(|units| {
+        for unit in units.iter_mut().filter(|unit| unit.port == "5-1") {
+            unit.devnum = "8";
+        }
+    });
+}
+
+/// A re-enumerated at a new address, the twin listed first.
+pub(super) fn move_a() {
+    renumber_a();
+    plug_twin_first();
+}
+
+/// The kernel no longer shows A at its port; libusb still lists it.
+fn lose_proof_of_a() {
+    std::fs::remove_file(root().join("sys/bus/usb/devices/5-1")).unwrap();
+}
+
+/// libusb no longer lists A; its sysfs directory is still there.
+fn a_leaves_the_bus() {
+    a_on_the_bus(|units| units.retain(|unit| unit.port != "5-1"));
+}
+
+fn unplug_a() {
+    let root = root();
+    std::fs::remove_file(root.join("sys/bus/usb/devices/5-1")).unwrap();
+    std::fs::remove_dir_all(root.join("sys/devices/usb5/5-1")).unwrap();
+    a_leaves_the_bus();
+}
+
+/// C, at 7-1, re-enumerated on its port at a new address.
+fn renumber_c() {
+    std::fs::write(root().join("sys/devices/usb7/7-1/devnum"), "5\n").unwrap();
+    a_on_the_bus(|units| {
+        for unit in units.iter_mut().filter(|unit| unit.port == "7-1") {
+            unit.devnum = "5";
+        }
+    });
+}
+
+/// The unit at A's port now reports another model than A's record names.
+fn a_reports_another_model() {
+    let device = root().join("sys/devices/usb5/5-1");
+    std::fs::write(device.join("idVendor"), "19f7\n").unwrap();
+    std::fs::write(device.join("idProduct"), "0080\n").unwrap();
+}
+
+/// The unit at A's port now reports another product of A's vendor.
+fn a_reports_another_product() {
+    std::fs::write(root().join("sys/devices/usb5/5-1/idProduct"), "0080\n").unwrap();
+}
+
+/// A unplugged and its twin plugged into the same port at the same address: only the
+/// kernel's device object is new. It exists before A's is gone, so it cannot reuse
+/// A's inode.
+fn replace_a_by_twin() {
+    let usb5 = root().join("sys/devices/usb5");
+    let twin = usb5.join("twin");
+    std::fs::create_dir_all(twin.join("5-1:1.0")).unwrap();
+    for (name, value) in [
+        ("idVendor", "2ca3"),
+        ("idProduct", "0023"),
+        ("serial", SERIAL),
+        ("busnum", "5"),
+        ("devnum", "4"),
+    ] {
+        std::fs::write(twin.join(name), format!("{value}\n")).unwrap();
+    }
+    std::fs::remove_dir_all(usb5.join("5-1")).unwrap();
+    std::fs::rename(&twin, usb5.join("5-1")).unwrap();
+    a_on_the_bus(|units| {
+        for unit in units.iter_mut().filter(|unit| unit.port == "5-1") {
+            unit.port = "twin at 5-1";
+        }
+    });
+}
+
+/// Camera C at 7-1, a model that sends H.265 only.
+fn h265_camera() -> DiscoveredDevice {
+    let interface = plug("7-1", "7", "3", "Z9Y8X7W6V5", false);
+    let entries = vec![CapsEntry::new("video/x-h265")
+        .dims(640, 480)
+        .framerate("30/1")];
+    discovered(C, "7-1", &interface)
+        .with_caps(CapsSummary::from_entries(&entries))
+        .with_caps_entries(entries)
+}
+
+mod camera {
+    use super::*;
+
+    /// Takes its picture from a test source; `index` decides which unit it opens.
+    #[derive(Default)]
+    pub struct Camera {
+        index: parking_lot::Mutex<Option<String>>,
+        open: parking_lot::Mutex<Option<usize>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Camera {
+        const NAME: &'static str = "CerastreamFirstMatchUvcCamera";
+        type Type = super::FirstMatchCamera;
+        type ParentType = gst::Bin;
+    }
+    impl ObjectImpl for Camera {
+        fn properties() -> &'static [glib::ParamSpec] {
+            static PROPERTIES: std::sync::OnceLock<Vec<glib::ParamSpec>> =
+                std::sync::OnceLock::new();
+            PROPERTIES.get_or_init(|| vec![glib::ParamSpecString::builder("index").build()])
+        }
+        fn set_property(&self, _: usize, value: &glib::Value, _: &glib::ParamSpec) {
+            *self.index.lock() = value.get().unwrap();
+        }
+        fn property(&self, _: usize, _: &glib::ParamSpec) -> glib::Value {
+            self.index.lock().to_value()
+        }
+
+        fn constructed(&self) {
+            self.parent_constructed();
+            // The clock that paces the camera: one tiny frame per access unit.
+            let source = gst::ElementFactory::make("videotestsrc")
+                .property("is-live", true)
+                .build()
+                .unwrap();
+            let raw = gst::ElementFactory::make("capsfilter")
+                .property_from_str("caps", TICK)
+                .build()
+                .unwrap();
+            let encoder = glib::Object::new::<StandInEncoder>().upcast::<gst::Element>();
+            let chain = [&source, &raw, &encoder];
+            let bin = self.obj();
+            bin.add_many(chain).unwrap();
+            gst::Element::link_many(chain).unwrap();
+            let pad = gst::GhostPad::from_template_with_target(
+                &bin.pad_template("src").unwrap(),
+                &encoder.static_pad("src").unwrap(),
+            )
+            .unwrap();
+            bin.add_pad(&pad).unwrap();
+            super::built();
+        }
+    }
+    impl GstObjectImpl for Camera {}
+    impl ElementImpl for Camera {
+        fn pad_templates() -> &'static [gst::PadTemplate] {
+            static TEMPLATES: std::sync::OnceLock<Vec<gst::PadTemplate>> =
+                std::sync::OnceLock::new();
+            TEMPLATES.get_or_init(|| {
+                vec![gst::PadTemplate::new(
+                    "src",
+                    gst::PadDirection::Src,
+                    gst::PadPresence::Always,
+                    &"video/x-h264; video/x-h265".parse::<gst::Caps>().unwrap(),
+                )
+                .unwrap()]
+            })
+        }
+
+        fn change_state(
+            &self,
+            step: gst::StateChange,
+        ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::ReadyToPaused {
+                let index = self.index.lock().clone();
+                let (open, port) = super::open(index.as_deref());
+                if port.is_none() {
+                    gst::element_imp_error!(
+                        self,
+                        gst::ResourceError::NotFound,
+                        ["No UVC device matching {index:?}"]
+                    );
+                    return Err(gst::StateChangeError);
+                }
+                *self.open.lock() = Some(open);
+            }
+            let done = self.parent_change_state(step);
+            if step == gst::StateChange::PausedToReady {
+                let open = self.open.lock().take();
+                if let Some(open) = open {
+                    super::closed(open);
+                }
+            }
+            done
+        }
+    }
+    impl BinImpl for Camera {}
+}
+
+glib::wrapper! {
+    pub struct FirstMatchCamera(ObjectSubclass<camera::Camera>)
+        @extends gst::Bin, gst::Element, gst::Object;
+}
+
+mod decoder {
+    use super::*;
+
+    /// A capture leg's decoder: consumes the camera's stream, emits the leg's raw
+    /// picture, whatever decoders the host has.
+    #[derive(Default)]
+    pub struct Decoder;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Decoder {
+        const NAME: &'static str = "CerastreamIdentityStandInDecoder";
+        type Type = super::StandInDecoder;
+        type ParentType = gst::Bin;
+    }
+    impl ObjectImpl for Decoder {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .property("async", false)
+                .build()
+                .unwrap();
+            let source = gst::ElementFactory::make("videotestsrc")
+                .property("is-live", true)
+                .build()
+                .unwrap();
+            let raw = gst::ElementFactory::make("capsfilter")
+                .property_from_str(
+                    "caps",
+                    "video/x-raw,format=I420,width=640,height=480,framerate=30/1",
+                )
+                .build()
+                .unwrap();
+            let bin = self.obj();
+            bin.add_many([&sink, &source, &raw]).unwrap();
+            source.link(&raw).unwrap();
+            for (template, target) in [
+                ("sink", sink.static_pad("sink").unwrap()),
+                ("src", raw.static_pad("src").unwrap()),
+            ] {
+                let pad = gst::GhostPad::from_template_with_target(
+                    &bin.pad_template(template).unwrap(),
+                    &target,
+                )
+                .unwrap();
+                bin.add_pad(&pad).unwrap();
+            }
+        }
+    }
+    impl GstObjectImpl for Decoder {}
+    impl ElementImpl for Decoder {
+        fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+            static METADATA: std::sync::OnceLock<gst::subclass::ElementMetadata> =
+                std::sync::OnceLock::new();
+            Some(METADATA.get_or_init(|| {
+                gst::subclass::ElementMetadata::new(
+                    "Stand-in decoder",
+                    "Codec/Decoder/Video",
+                    "Emits a raw test picture for a compressed camera",
+                    "cerastream tests",
+                )
+            }))
+        }
+
+        fn pad_templates() -> &'static [gst::PadTemplate] {
+            static TEMPLATES: std::sync::OnceLock<Vec<gst::PadTemplate>> =
+                std::sync::OnceLock::new();
+            TEMPLATES.get_or_init(|| {
+                [
+                    (
+                        "sink",
+                        gst::PadDirection::Sink,
+                        "video/x-h264; video/x-h265",
+                    ),
+                    ("src", gst::PadDirection::Src, "video/x-raw"),
+                ]
+                .map(|(name, direction, caps)| {
+                    gst::PadTemplate::new(
+                        name,
+                        direction,
+                        gst::PadPresence::Always,
+                        &caps.parse::<gst::Caps>().unwrap(),
+                    )
+                    .unwrap()
+                })
+                .to_vec()
+            })
+        }
+    }
+    impl BinImpl for Decoder {}
+}
+
+glib::wrapper! {
+    pub struct StandInDecoder(ObjectSubclass<decoder::Decoder>)
+        @extends gst::Bin, gst::Element, gst::Object;
+}
+
+/// The camera's pacing frames: tiny, so pacing costs nothing.
+const TICK: &str = "video/x-raw,format=I420,width=16,height=16,framerate=30/1";
+
+/// A camera mode: media type, width, height.
+type Mode = (&'static str, i32, i32);
+
+/// One mode's access units.
+type Recording = (Mode, Vec<gst::Buffer>);
+
+/// The modes the stand-in camera sends. A leg asking for another links, and is
+/// refused once it negotiates, as by a camera without that mode.
+const MODES: [Mode; 3] = [
+    ("video/x-h264", 640, 480),
+    ("video/x-h264", 1920, 1080),
+    ("video/x-h265", 640, 480),
+];
+
+fn mode_caps((media, width, height): Mode) -> String {
+    format!("{media},stream-format=byte-stream,alignment=au,width={width},height={height},framerate=30/1")
+}
+
+/// Ten access units of each mode, a keyframe first, encoded once before a test runs.
+static RECORDED: std::sync::OnceLock<Vec<Recording>> = std::sync::OnceLock::new();
+
+fn record_modes() -> Vec<Recording> {
+    MODES
+        .iter()
+        .map(|&mode| {
+            let (media, width, height) = mode;
+            let encoder = if media == "video/x-h264" {
+                "x264enc tune=zerolatency speed-preset=ultrafast key-int-max=10"
+            } else {
+                "x265enc tune=zerolatency speed-preset=ultrafast key-int-max=10"
+            };
+            let pipeline = gst::parse::launch(&format!(
+                "videotestsrc num-buffers=10 ! \
+                 video/x-raw,format=I420,width={width},height={height},framerate=30/1 ! \
+                 {encoder} ! {} ! appsink name=units sync=false",
+                mode_caps(mode)
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let sink = pipeline
+                .by_name("units")
+                .unwrap()
+                .downcast::<gstreamer_app::AppSink>()
+                .unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let units: Vec<gst::Buffer> = std::iter::from_fn(|| sink.pull_sample().ok())
+                .filter_map(|sample| sample.buffer_owned())
+                .collect();
+            pipeline.set_state(gst::State::Null).unwrap();
+            assert_eq!(units.len(), 10, "{mode:?} recorded");
+            (mode, units)
+        })
+        .collect()
+}
+
+mod encoder {
+    use super::*;
+    use gstreamer_base::subclass::base_transform::{InputBuffer, PrepareOutputBufferSuccess};
+    use gstreamer_base::subclass::prelude::*;
+    use gstreamer_base::subclass::BaseTransformMode;
+
+    /// Sends the recorded access units of the mode the leg negotiated, one per pacing
+    /// frame. Nothing is encoded on the streaming thread, so closing the camera never
+    /// waits on an encoder.
+    #[derive(Default)]
+    pub struct Encoder {
+        units: parking_lot::Mutex<(&'static [gst::Buffer], usize)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Encoder {
+        const NAME: &'static str = "CerastreamIdentityStandInEncoder";
+        type Type = super::StandInEncoder;
+        type ParentType = gstreamer_base::BaseTransform;
+    }
+    impl ObjectImpl for Encoder {}
+    impl GstObjectImpl for Encoder {}
+    impl ElementImpl for Encoder {
+        fn pad_templates() -> &'static [gst::PadTemplate] {
+            static TEMPLATES: std::sync::OnceLock<Vec<gst::PadTemplate>> =
+                std::sync::OnceLock::new();
+            TEMPLATES.get_or_init(|| {
+                [
+                    ("sink", gst::PadDirection::Sink, TICK.parse().unwrap()),
+                    ("src", gst::PadDirection::Src, ANY_CODEC.parse().unwrap()),
+                ]
+                .map(|(name, direction, caps): (_, _, gst::Caps)| {
+                    gst::PadTemplate::new(name, direction, gst::PadPresence::Always, &caps).unwrap()
+                })
+                .to_vec()
+            })
+        }
+    }
+
+    const ANY_CODEC: &str = "video/x-h264; video/x-h265";
+
+    /// The recorded modes first, so an open request settles on one of them.
+    fn offered() -> gst::Caps {
+        let modes: Vec<String> = MODES.into_iter().map(mode_caps).collect();
+        format!("{}; {ANY_CODEC}", modes.join("; "))
+            .parse()
+            .unwrap()
+    }
+
+    impl BaseTransformImpl for Encoder {
+        const MODE: BaseTransformMode = BaseTransformMode::NeverInPlace;
+        const PASSTHROUGH_ON_SAME_CAPS: bool = false;
+        const TRANSFORM_IP_ON_PASSTHROUGH: bool = false;
+
+        fn transform_caps(
+            &self,
+            direction: gst::PadDirection,
+            _: &gst::Caps,
+            filter: Option<&gst::Caps>,
+        ) -> Option<gst::Caps> {
+            let other = match direction {
+                gst::PadDirection::Sink => offered(),
+                _ => TICK.parse().unwrap(),
+            };
+            Some(filter.map_or(other.clone(), |filter| {
+                filter.intersect_with_mode(&other, gst::CapsIntersectMode::First)
+            }))
+        }
+
+        fn set_caps(&self, _: &gst::Caps, outcaps: &gst::Caps) -> Result<(), gst::LoggableError> {
+            let mode = outcaps.structure(0).and_then(|mode| {
+                Some((
+                    mode.name().as_str(),
+                    mode.get::<i32>("width").ok()?,
+                    mode.get::<i32>("height").ok()?,
+                ))
+            });
+            let units = RECORDED
+                .get()
+                .into_iter()
+                .flatten()
+                .find(|(recorded, _)| Some(*recorded) == mode)
+                .map(|(_, units)| units.as_slice())
+                .ok_or_else(|| gst::loggable_error!(gst::CAT_RUST, "no recording of {outcaps}"))?;
+            *self.units.lock() = (units, 0);
+            Ok(())
+        }
+
+        fn prepare_output_buffer(
+            &self,
+            frame: InputBuffer,
+        ) -> Result<PrepareOutputBufferSuccess, gst::FlowError> {
+            let frame = match frame {
+                InputBuffer::Writable(frame) => &*frame,
+                InputBuffer::Readable(frame) => frame,
+            };
+            let mut units = self.units.lock();
+            let (recorded, next) = &mut *units;
+            let mut unit = recorded
+                .get(*next % recorded.len().max(1))
+                .ok_or(gst::FlowError::NotNegotiated)?
+                .copy();
+            *next += 1;
+            let timed = unit.make_mut();
+            timed.set_pts(frame.pts());
+            timed.set_dts(frame.dts());
+            timed.set_duration(frame.duration());
+            Ok(PrepareOutputBufferSuccess::Buffer(unit))
+        }
+
+        fn transform(
+            &self,
+            _: &gst::Buffer,
+            _: &mut gst::BufferRef,
+        ) -> Result<gst::FlowSuccess, gst::FlowError> {
+            Ok(gst::FlowSuccess::Ok)
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct StandInEncoder(ObjectSubclass<encoder::Encoder>)
+        @extends gstreamer_base::BaseTransform, gst::Element, gst::Object;
+}
+
+/// How long a child may run before it is killed: plain `cargo test` would wait for a
+/// hung one forever. Far above what the longest of these tests takes.
+const CHILD_BOUND: Duration = Duration::from_secs(120);
+
+/// Whether this is the child that runs `module`'s `test`: the stand-ins replace
+/// process-wide registry entries, which `cargo test` shares between all tests.
+pub(super) fn in_own_process(module: &str, test: &str) -> bool {
+    const CHILD: &str = "CERASTREAM_CAMERA_IDENTITY_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        gst::init().unwrap();
+        gst::Element::register(
+            None,
+            "libuvch264src",
+            gst::Rank::NONE,
+            FirstMatchCamera::static_type(),
+        )
+        .unwrap();
+        // A leg decodes with the highest-ranked decoder the registry offers.
+        for factory in gst::ElementFactory::factories_with_type(
+            gst::ElementFactoryType::DECODER,
+            gst::Rank::NONE,
+        ) {
+            factory.set_rank(gst::Rank::NONE);
+        }
+        gst::Element::register(
+            None,
+            "cerastreamstandindecoder",
+            gst::Rank::PRIMARY,
+            StandInDecoder::static_type(),
+        )
+        .unwrap();
+        RECORDED.get_or_init(record_modes);
+        return true;
+    }
+    let (_, module) = module.split_once("::").unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = rustix::process::Pid::from_child(&child);
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(child.wait_with_output()));
+    let in_time = end.recv_timeout(CHILD_BOUND);
+    let hung = in_time.is_err();
+    let output = in_time.unwrap_or_else(|_| {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        end.recv().unwrap()
+    });
+    let output = output.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !hung && output.status.success() && stdout.contains("1 passed"),
+        "{test}, hung {hung}:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+struct Connecting;
+impl Transport for Connecting {
+    fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+        run_hook(|bus| bus.on_connect.take());
+        Ok(())
+    }
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        Ok(payload.len())
+    }
+    /// No statistics: the bitrate loop leaves the floor the launch set in place.
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        Err(TransportError::NotConnected)
+    }
+    fn set_input_rate_floor(&self, kbps: u32) {
+        BUS.lock().as_mut().unwrap().paced = Some(kbps);
+    }
+    fn stop(&self) {}
+}
+
+fn engine_with(fixture: &Fixture, cameras: Vec<DiscoveredDevice>) -> Engine {
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(Connecting));
+    *engine.device_registry_guard() = registry_with_devices(cameras);
+    engine
+}
+
+fn active_input(engine: &Engine) -> Option<String> {
+    let inner = engine.inner.lock();
+    inner
+        .session
+        .as_ref()
+        .expect("a live session")
+        .active_encode()
+        .active_input
+}
+
+/// The inputs the session waits for, and why each is unavailable.
+fn waiting(engine: &Engine) -> (Vec<String>, Vec<Option<CaptureCause>>) {
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    let causes = session.degraded_inputs.iter().map(|id| {
+        let ctx = session.rebind.as_ref();
+        ctx.and_then(|ctx| ctx.capture_causes.get(id).copied())
+    });
+    (session.degraded_inputs.clone(), causes.collect())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum When {
+    BeforeStart,
+    /// The probe has closed the camera; the live leg is not built yet.
+    AfterProbe,
+    /// The live leg is built and waits for the transport to connect.
+    DuringConnect,
+}
+
+fn schedule(when: When, change: fn()) {
+    match when {
+        When::BeforeStart => change(),
+        When::AfterProbe => on_close(0, change),
+        When::DuringConnect => BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(change)),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Streams(Option<String>),
+    Unavailable(Vec<CaptureCauseEntry>),
+    Failed,
+}
+
+/// A Start's passthrough mode, when A changes, the change, its name, and the ports
+/// the Start opened.
+type MovedCase = (
+    Option<&'static str>,
+    When,
+    fn(),
+    &'static str,
+    Vec<Option<&'static str>>,
+);
+
+fn changed() -> Verdict {
+    Verdict::Unavailable(vec![CaptureCauseEntry {
+        device: A.into(),
+        cause: CaptureCause::SourceChanged,
+    }])
+}
+
+async fn start(engine: &Engine, passthrough: Option<&str>) -> Verdict {
+    let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
+    params.input_id = Some(A.into());
+    match engine.start(params).await {
+        Ok(_) => {
+            let reported = active_input(engine);
+            engine.stop(None).await.expect("the stream stops");
+            Verdict::Streams(reported)
+        }
+        Err(EngineError::CaptureUnavailable { capture_causes, .. }) => {
+            Verdict::Unavailable(capture_causes)
+        }
+        Err(_) => Verdict::Failed,
+    }
+}
+
+/// The ports a Start of A opened and what it reported, with `change` made `when`.
+async fn start_with(
+    passthrough: Option<&str>,
+    when: When,
+    change: fn(),
+) -> (Vec<Option<&'static str>>, Verdict) {
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let engine = engine_with(&fixture, vec![a]);
+    schedule(when, change);
+    let verdict = start(&engine, passthrough).await;
+    eprintln!("selectors: {:?}", selectors());
+    (opened_ports(), verdict)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_streams_the_probed_camera_when_its_twin_arrives() {
+    if !in_own_process(
+        module_path!(),
+        "a_start_streams_the_probed_camera_when_its_twin_arrives",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for passthrough in [None, Some("on")] {
+        for when in [When::BeforeStart, When::AfterProbe, When::DuringConnect] {
+            let case = format!("passthrough {passthrough:?}, twin {when:?}");
+            let (opened, verdict) = start_with(passthrough, when, plug_twin_first).await;
+            outcomes.push((case.clone(), opened, verdict));
+            let streams_a = Verdict::Streams(Some(A.to_string()));
+            expected.push((case, vec![Some("5-1"); 2], streams_a));
+        }
+    }
+    assert_eq!(outcomes, expected, "the probe and the live leg both open A");
+}
+
+/// A moved after discovery verified it, its proof lost while libusb still lists it,
+/// replaced by its twin at its own port and address, or its port now reporting
+/// another model: the Start refuses A as `source-changed` and opens nothing after
+/// the change, neither A's old route nor another unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_camera_is_unavailable_never_reopened_by_another_match() {
+    if !in_own_process(
+        module_path!(),
+        "a_moved_camera_is_unavailable_never_reopened_by_another_match",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    let probed = || vec![Some("5-1")];
+    let twin = "replaced by its twin at its address";
+    let cases: [MovedCase; 12] = [
+        (None, When::BeforeStart, move_a, "moved", vec![]),
+        (
+            None,
+            When::BeforeStart,
+            a_reports_another_product,
+            "now another product of its vendor",
+            vec![],
+        ),
+        (None, When::DuringConnect, replace_a_by_twin, twin, probed()),
+        (
+            Some("on"),
+            When::DuringConnect,
+            replace_a_by_twin,
+            twin,
+            probed(),
+        ),
+        (
+            None,
+            When::BeforeStart,
+            a_reports_another_model,
+            "now another model",
+            vec![],
+        ),
+        (None, When::AfterProbe, move_a, "moved", probed()),
+        (None, When::DuringConnect, move_a, "moved", probed()),
+        (
+            None,
+            When::DuringConnect,
+            lose_proof_of_a,
+            "proof lost",
+            probed(),
+        ),
+        (Some("on"), When::BeforeStart, move_a, "moved", vec![]),
+        (Some("on"), When::AfterProbe, move_a, "moved", probed()),
+        (Some("on"), When::DuringConnect, move_a, "moved", probed()),
+        (
+            Some("on"),
+            When::DuringConnect,
+            lose_proof_of_a,
+            "proof lost",
+            probed(),
+        ),
+    ];
+    for (passthrough, when, change, what, opened) in cases {
+        let case = format!("passthrough {passthrough:?}, A {what} {when:?}");
+        let outcome = start_with(passthrough, when, change).await;
+        outcomes.push((case.clone(), outcome));
+        expected.push((case, (opened, changed())));
+    }
+    assert_eq!(
+        outcomes, expected,
+        "refused as source-changed, never opened again"
+    );
+}
+
+fn input_codec(engine: &Engine) -> Option<String> {
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    session.active_encode().input_codec
+}
+
+type Events = tokio::sync::broadcast::Receiver<Arc<cerastream_ipc::EventEnvelope>>;
+
+fn events_of(engine: &Engine) -> Events {
+    let bus = cerastream_ipc::EventBus::new();
+    let events = bus.subscribe();
+    engine.set_bus(bus);
+    events
+}
+
+/// The capture notices published so far: whether each says the operator's own pick is
+/// the camera that is unavailable, why, and its words.
+fn camera_notices(events: &mut Events) -> Vec<(bool, Option<CaptureCause>, String)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match &event.params {
+            Event::Error {
+                selected,
+                capture_cause,
+                reason: Some(reason),
+                ..
+            } => Some((*selected, *capture_cause, reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Discovery lists `cameras` again, each verified where it stands now.
+fn rediscover(engine: &Engine, cameras: &[DiscoveredDevice]) {
+    let fresh = cameras.iter().cloned().map(|mut camera| {
+        camera.usb_attachment = UsbAttachment::for_node(&root(), &camera);
+        assert!(camera.usb_attachment.is_some(), "verified {}", camera.id);
+        camera
+    });
+    *engine.device_registry_guard() = registry_with_devices(fresh.collect());
+}
+
+/// The live session's rebind clock, stepped by the test.
+fn rebind_clock(engine: &Engine) -> Arc<parking_lot::Mutex<Instant>> {
+    let now = Arc::new(parking_lot::Mutex::new(Instant::now()));
+    let read = Arc::clone(&now);
+    let mut inner = engine.inner.lock();
+    let session = inner.session.as_mut().expect("a live session");
+    let ctx = session.rebind.as_mut().expect("a rebind context");
+    ctx.test_clock = Some(Arc::new(move || *read.lock()));
+    now
+}
+
+/// A Start with camera C, which sends H.265, also listed; the operator picks A, or
+/// leaves the pick to the engine. A moving while the transport connects leaves the
+/// Start exactly as A refused at its probe does: the same input on air, A waiting
+/// as `source-changed`, C's codec reported, and the notice that says the operator's own
+/// pick is unavailable only when it picked A. Once A rejoins and the promotion dwell has
+/// passed, A goes back on air only when the operator picked it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_does() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_does",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for (picked, on_air, after_dwell) in [(Some(A), crate::engine::LEG_A.0, A), (None, C, C)] {
+        for (when, opened) in [
+            (When::BeforeStart, vec![Some("7-1"); 2]),
+            (
+                When::DuringConnect,
+                vec![Some("5-1"), Some("7-1"), Some("7-1")],
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let a = bench(fixture.root());
+            let c = h265_camera();
+            let engine = engine_with(&fixture, vec![a, c.clone()]);
+            let mut events = events_of(&engine);
+            schedule(when, move_a);
+            let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+            params.input_id = picked.map(str::to_string);
+            let started = engine.start(params).await;
+            let at_start = started
+                .as_ref()
+                .map(|_| {
+                    let notices = camera_notices(&mut events);
+                    let told = notices.iter().map(|(own, cause, _)| (*own, *cause));
+                    let status = (input_codec(&engine), opened_ports(), told.collect());
+                    (active_input(&engine), waiting(&engine), status)
+                })
+                .map_err(ToString::to_string);
+            let back = if started.is_ok() {
+                // Discovery lists A again; it rejoins, then the dwell passes.
+                let clock = rebind_clock(&engine);
+                let fresh = discovered(A, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"));
+                *engine.device_registry_guard() = registry_with_devices(vec![fresh, c]);
+                engine.capture_rebind_tick();
+                assert_eq!(waiting(&engine), (vec![], vec![]), "A rejoined");
+                *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+                engine.capture_rebind_tick();
+                let back = active_input(&engine);
+                engine.stop(None).await.expect("the stream stops");
+                back
+            } else {
+                None
+            };
+            eprintln!("selectors: {:?}", selectors());
+            let case = format!("picked {picked:?}, A moved {when:?}");
+            outcomes.push((case.clone(), at_start, back));
+            let refused = (vec![A.to_string()], vec![Some(CaptureCause::SourceChanged)]);
+            let told: Vec<_> = vec![(picked.is_some(), Some(CaptureCause::SourceChanged))];
+            let status = (Some("h265".to_string()), opened, told);
+            let start = Ok((Some(on_air.to_string()), refused, status));
+            expected.push((case, start, Some(after_dwell.to_string())));
+        }
+    }
+    assert_eq!(outcomes, expected);
+}
+
+/// An operator Start whose other camera was refused at its probe, and whose pick
+/// then moves during the connect, fails naming both in discovery order, as refusing
+/// both at their probes does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_start_left_with_no_camera_names_every_cause() {
+    if !in_own_process(
+        module_path!(),
+        "an_operator_start_left_with_no_camera_names_every_cause",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let other = plug("7-1", "7", "3", "Z9Y8X7W6V5", false);
+    let c = discovered(C, "7-1", &other);
+    let engine = engine_with(&fixture, vec![a, c]);
+    renumber_c();
+    schedule(When::DuringConnect, renumber_a);
+    let verdict = start(&engine, None).await;
+    let changed = |device: &str| CaptureCauseEntry {
+        device: device.into(),
+        cause: CaptureCause::SourceChanged,
+    };
+    assert_eq!(
+        (verdict, opened_ports()),
+        (
+            Verdict::Unavailable(vec![changed(A), changed(C)]),
+            vec![Some("5-1")]
+        )
+    );
+}
+
+/// The activation check on a session built with A alone, A moved since the build:
+/// an operator Start fails `source-changed`; an internal rebuild stands by on black,
+/// its standby begun, reporting no incoming codec, as a rebuild whose camera was
+/// refused at its probe does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_activation_check_fails_an_operator_start_and_stands_an_internal_rebuild_by() {
+    if !in_own_process(
+        module_path!(),
+        "the_activation_check_fails_an_operator_start_and_stands_an_internal_rebuild_by",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    for origin in [StartOrigin::Operator, StartOrigin::Internal] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let engine = engine_with(&fixture, vec![a]);
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        let mut session = engine
+            .build_session_with_origin(&params, AudioBackend::Alsa, origin)
+            .expect("the build probes A");
+        renumber_a();
+        let verdict = match session.refuse_moved_cameras(origin, Some(A)) {
+            Ok(()) => Ok(()),
+            Err(EngineError::CaptureUnavailable { capture_causes, .. }) => Err(capture_causes),
+            Err(other) => panic!("{other}"),
+        };
+        let standby = (
+            session.active.clone(),
+            session.degraded_inputs.clone(),
+            session.standby_since.is_some(),
+            session.active_encode().input_codec,
+        );
+        let _ = session.pipeline.set_state(gst::State::Null);
+        drop(session);
+        outcomes.push((format!("{origin:?}"), verdict, standby, opened_ports()));
+    }
+    let refused = vec![CaptureCauseEntry {
+        device: A.into(),
+        cause: CaptureCause::SourceChanged,
+    }];
+    let built = (A.to_string(), vec![], false, Some("h264".to_string()));
+    let standby = (STANDBY_LEG_ID.to_string(), vec![A.to_string()], true, None);
+    assert_eq!(
+        outcomes,
+        [
+            ("Operator".into(), Err(refused), built, vec![Some("5-1")]),
+            ("Internal".into(), Ok(()), standby, vec![Some("5-1")]),
+        ]
+    );
+}
+
+/// Where a launch refuses a camera that moved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Refused {
+    Never,
+    AtProbe,
+    /// Once the transport has connected.
+    AtActivation,
+}
+
+/// The camera a suspended passthrough stream lost: listed before A, and not again until
+/// [`rediscover`].
+const L: &str = "/dev/video1";
+
+/// All a launch leaves behind that decides what viewers see, now and as cameras return.
+#[derive(Debug, Clone, PartialEq)]
+struct Left {
+    on_air: Option<String>,
+    legs: Vec<String>,
+    waiting: (Vec<String>, Vec<Option<CaptureCause>>),
+    intent: (Option<ActiveIntent>, Option<String>),
+    codec: Option<String>,
+    standby: bool,
+    bounds: (BitrateBounds, Option<BitrateBounds>),
+    paced: Option<u32>,
+    routes: (Vec<String>, Vec<String>),
+    switch: (Vec<String>, Option<String>),
+    lanes: Vec<(String, RecoveryLane)>,
+    released: Vec<String>,
+    notices: Vec<(bool, Option<CaptureCause>, String)>,
+}
+
+fn left(engine: &Engine, events: &mut Events) -> Left {
+    let (on_air, waiting, codec) = (active_input(engine), waiting(engine), input_codec(engine));
+    let notices = camera_notices(events);
+    let paced = BUS.lock().as_ref().unwrap().paced;
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    let ctx = session.rebind.as_ref().expect("a rebind context");
+    let mut tracked: Vec<String> = session
+        .switch_engine
+        .tracked_ids()
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+    tracked.sort();
+    Left {
+        on_air,
+        legs: session.legs.iter().map(|leg| leg.id.clone()).collect(),
+        waiting,
+        intent: (ctx.operator_active.clone(), ctx.degraded_selected.clone()),
+        codec,
+        standby: session.standby_since.is_some(),
+        bounds: (session.bounds.get(), session.standby_saved_bounds),
+        paced,
+        routes: (
+            ctx.builds.keys().cloned().collect(),
+            session.capture_targets.keys().cloned().collect(),
+        ),
+        switch: (tracked, session.switch_engine.active().map(str::to_owned)),
+        lanes: ctx.lanes.clone().into_iter().collect(),
+        released: ctx.last_self_release.keys().cloned().collect(),
+        notices,
+    }
+}
+
+/// How a launch ended: the causes it failed with, or what it left, the camera on air
+/// once every camera is back and before the dwell, the ports that recovery opened, and
+/// the camera on air after the dwell.
+#[derive(Debug, Clone, PartialEq)]
+enum Launched {
+    Failed(Vec<CaptureCauseEntry>),
+    Live {
+        left: Box<Left>,
+        first_back: Option<String>,
+        reopened: Vec<Option<&'static str>>,
+        after_dwell: Option<String>,
+    },
+}
+
+/// Launch A (H.264) beside C (H.265), each refused where `refused` says. With `lost`,
+/// the launch stands in for a passthrough stream that lost [`L`].
+async fn launch_refusing(
+    origin: StartOrigin,
+    picked: Option<&str>,
+    lost: bool,
+    refused: [Refused; 2],
+) -> Launched {
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let c = h265_camera();
+    let mut cameras = vec![a, c];
+    let engine = engine_with(&fixture, cameras.clone());
+    let mut events = events_of(&engine);
+    if lost {
+        let camera = discovered(L, "8-1", &plug("8-1", "8", "2", "L0S7C4M3R4", false));
+        engine.inner.lock().intent.suspended_camera = Some(Box::new(camera.clone()));
+        cameras.push(camera);
+    }
+    let moves = [renumber_a as fn(), renumber_c].into_iter().zip(refused);
+    let at = |stage| {
+        moves
+            .clone()
+            .filter(move |(_, at)| *at == stage)
+            .map(|(change, _)| change)
+    };
+    at(Refused::AtProbe).for_each(|change| change());
+    let connected: Vec<fn()> = at(Refused::AtActivation).collect();
+    BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(move || {
+        connected.iter().for_each(|change| change())
+    }));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = picked.map(str::to_string);
+    let started = match origin {
+        StartOrigin::Operator => engine.start(params).await,
+        StartOrigin::Internal => {
+            engine.inner.lock().change_in_flight = true;
+            let rebuilt = engine.start_locked(params, origin, None).await;
+            engine.inner.lock().change_in_flight = false;
+            rebuilt
+        }
+    };
+    match started {
+        Ok(_) => {}
+        Err(EngineError::CaptureUnavailable { capture_causes, .. }) => {
+            return Launched::Failed(capture_causes);
+        }
+        Err(other) => panic!("{other}"),
+    }
+    let left = Box::new(left(&engine, &mut events));
+    let clock = rebind_clock(&engine);
+    let opened = opened_ports().len();
+    rediscover(&engine, &cameras);
+    engine.capture_rebind_tick();
+    assert_eq!(waiting(&engine), (vec![], vec![]), "every camera is back");
+    let first_back = active_input(&engine);
+    let reopened = opened_ports()[opened..].to_vec();
+    *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.capture_rebind_tick();
+    let after_dwell = active_input(&engine);
+    engine.retire_session();
+    engine
+        .teardown_bounded(Duration::from_secs(10))
+        .await
+        .expect("the stream ends");
+    Launched::Live {
+        left,
+        first_back,
+        reopened,
+        after_dwell,
+    }
+}
+
+/// Every launch of `origin` that refuses a camera ends, and recovers, as the one that
+/// refuses the same cameras at their probes. Returns those all-at-probe launches.
+async fn stage_never_shows(origin: StartOrigin, lost: &[bool]) -> Vec<(String, Launched)> {
+    use Refused::{AtActivation, AtProbe, Never};
+    let (mut outcomes, mut expected, mut references) = (Vec::new(), Vec::new(), Vec::new());
+    for picked in [Some(A), None] {
+        for &lost in lost {
+            for stages in [
+                vec![[AtProbe, Never], [AtActivation, Never]],
+                vec![[Never, AtProbe], [Never, AtActivation]],
+                vec![
+                    [AtProbe, AtProbe],
+                    [AtActivation, AtProbe],
+                    [AtProbe, AtActivation],
+                    [AtActivation, AtActivation],
+                ],
+            ] {
+                let launch = |refused| launch_refusing(origin, picked, lost, refused);
+                let reference = launch(stages[0]).await;
+                let case = |refused| format!("{picked:?}, lost {lost}, [A, C] {refused:?}");
+                references.push((case(stages[0]), reference.clone()));
+                for &refused in &stages[1..] {
+                    outcomes.push((case(refused), launch(refused).await));
+                    expected.push((case(refused), reference.clone()));
+                }
+            }
+        }
+    }
+    assert_eq!(outcomes, expected);
+    references
+}
+
+/// An internal rebuild left without cameras stands by on black, and the first camera
+/// back goes on air at once. Which one that is, and all else the rebuild leaves, must
+/// not depend on where each camera was refused: the lost camera is last, the others in
+/// discovery order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internal_rebuild_recovers_alike_wherever_each_camera_was_refused() {
+    if !in_own_process(
+        module_path!(),
+        "an_internal_rebuild_recovers_alike_wherever_each_camera_was_refused",
+    ) {
+        return;
+    }
+    let references = stage_never_shows(StartOrigin::Internal, &[false, true]).await;
+    let black: Vec<_> = references
+        .iter()
+        .filter_map(|(case, launched)| match launched {
+            Launched::Live {
+                left, first_back, ..
+            } if left.standby => Some((case, left, first_back)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(black.len(), 4, "{references:?}");
+    for (case, left, first_back) in black {
+        let mut order = vec![A.to_string(), C.to_string()];
+        order.extend(case.contains("lost true").then(|| L.to_string()));
+        assert_eq!(
+            (&left.waiting.0, first_back.as_deref()),
+            (&order, Some(A)),
+            "{case}"
+        );
+        assert_eq!(left.paced, Some(left.bounds.0.max_kbps), "{case}");
+    }
+}
+
+/// The same for an operator's Start, which fails when no camera is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_start_ends_alike_wherever_each_camera_was_refused() {
+    if !in_own_process(
+        module_path!(),
+        "an_operator_start_ends_alike_wherever_each_camera_was_refused",
+    ) {
+        return;
+    }
+    let references = stage_never_shows(StartOrigin::Operator, &[false]).await;
+    let failed = references
+        .iter()
+        .filter(|(_, launched)| matches!(launched, Launched::Failed(_)));
+    assert_eq!(failed.count(), 2, "{references:?}");
+}
+
+/// A live stream rebuilt by an internal transition: C has moved when its leg is probed,
+/// A moves while the transport connects. The stream stands by on black; once discovery
+/// lists both again A is the first back on air, and stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_that_loses_both_cameras_comes_back_on_the_first() {
+    if !in_own_process(
+        module_path!(),
+        "a_rebuild_that_loses_both_cameras_comes_back_on_the_first",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let cameras = [bench(fixture.root()), h265_camera()];
+    let engine = Arc::new(engine_with(&fixture, cameras.to_vec()));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.expect("the Start streams A");
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    *engine.recovery_clear_barrier.lock() = Some((ended, held));
+    renumber_c();
+    schedule(When::DuringConnect, renumber_a);
+    {
+        let mut inner = engine.inner.lock();
+        let params = inner.current_params.clone().unwrap();
+        Engine::request_internal_transition(&mut inner, TransitionKind::Adapt, params);
+    }
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    tokio::time::timeout(Duration::from_secs(30), end)
+        .await
+        .expect("the rebuild ends")
+        .unwrap();
+    resume.send(()).unwrap();
+    let rebuilt = (
+        active_input(&engine),
+        waiting(&engine),
+        input_codec(&engine),
+    );
+    let clock = rebind_clock(&engine);
+    rediscover(&engine, &cameras);
+    engine.capture_rebind_tick();
+    let first_back = (active_input(&engine), waiting(&engine).0);
+    *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.capture_rebind_tick();
+    let after_dwell = active_input(&engine);
+    engine.stop(None).await.expect("the stream stops");
+    let moved = vec![Some(CaptureCause::SourceChanged); 2];
+    assert_eq!(
+        (rebuilt, first_back, after_dwell),
+        (
+            (
+                Some(STANDBY_LEG_ID.to_string()),
+                (vec![A.to_string(), C.to_string()], moved),
+                None
+            ),
+            (Some(A.to_string()), vec![]),
+            Some(A.to_string()),
+        )
+    );
+}
+
+/// Every event published so far, without what differs from run to run: sequence
+/// numbers, attempts and durations, and each random stream ID made its order of first
+/// appearance.
+fn published(events: &mut Events) -> Vec<serde_json::Value> {
+    fn settle(value: &mut serde_json::Value, streams: &mut Vec<serde_json::Value>) {
+        let Some(fields) = value.as_object_mut() else {
+            return;
+        };
+        fields.retain(|name, _| !["seq", "attempt_id", "live_ms"].contains(&name.as_str()));
+        for (name, value) in fields {
+            if name == "stream_id" {
+                let seen = streams.iter().position(|id| id == value);
+                let nth = seen.unwrap_or_else(|| {
+                    streams.push(value.clone());
+                    streams.len() - 1
+                });
+                *value = nth.into();
+            }
+            settle(value, streams);
+        }
+    }
+    let mut streams = Vec::new();
+    std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| {
+            let mut event = serde_json::to_value(&event.params).unwrap();
+            settle(&mut event, &mut streams);
+            event
+        })
+        .collect()
+}
+
+/// A launch that fails because its only camera moved says and publishes the same, and
+/// leaves the same engine, whether its probe refused the camera, before any graph
+/// existed, or its last check did, with a built graph to take down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_that_fails_for_its_camera_ends_alike_at_either_check() {
+    if !in_own_process(
+        module_path!(),
+        "a_launch_that_fails_for_its_camera_ends_alike_at_either_check",
+    ) {
+        return;
+    }
+    for (origin, passthrough) in [
+        (StartOrigin::Operator, None),
+        (StartOrigin::Operator, Some("on")),
+        (StartOrigin::Internal, Some("on")),
+    ] {
+        let mut ends = Vec::new();
+        for when in [When::BeforeStart, When::DuringConnect] {
+            let fixture = Fixture::new();
+            let engine = engine_with(&fixture, vec![bench(fixture.root())]);
+            let mut events = events_of(&engine);
+            schedule(when, renumber_a);
+            let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
+            params.input_id = Some(A.into());
+            let failed = match origin {
+                StartOrigin::Operator => engine.start(params).await,
+                StartOrigin::Internal => engine.start_locked(params, origin, None).await,
+            };
+            let failed = failed.expect_err("A is gone").to_string();
+            engine
+                .teardown_bounded(Duration::from_secs(10))
+                .await
+                .expect("the failed graph is released");
+            let state = engine.inner.lock().state;
+            ends.push((failed, state, published(&mut events)));
+        }
+        assert_eq!(ends[1], ends[0], "{origin:?}, passthrough {passthrough:?}");
+    }
+}
+
+/// An Apply whose camera moved, and the rollback that needs the same camera, end the
+/// same whichever check refused the new stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_whose_camera_moved_ends_alike_at_either_check() {
+    if !in_own_process(
+        module_path!(),
+        "an_apply_whose_camera_moved_ends_alike_at_either_check",
+    ) {
+        return;
+    }
+    let mut ends = Vec::new();
+    for when in [When::BeforeStart, When::DuringConnect] {
+        let fixture = Fixture::new();
+        let engine = engine_with(&fixture, vec![bench(fixture.root())]);
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start streams A");
+        engine.force_known_good(params);
+        let mut events = events_of(&engine);
+        schedule(when, renumber_a);
+        let apply = serde_json::json!({"resolution": "1920x1080"});
+        let result = engine
+            .change_config(serde_json::from_value(apply).unwrap())
+            .await
+            .map(|result| (result.phase, result.reason))
+            .map_err(|error| error.to_string());
+        engine
+            .teardown_bounded(Duration::from_secs(10))
+            .await
+            .expect("every graph is released");
+        let (state, live) = {
+            let inner = engine.inner.lock();
+            (inner.state, inner.session.is_some())
+        };
+        ends.push((result, state, live, published(&mut events)));
+    }
+    assert_eq!(ends[1], ends[0]);
+}
+
+/// Discovery's records are read once more before the program plays, then not kept for
+/// the stream's whole life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_stream_keeps_no_discovery_snapshot() {
+    if !in_own_process(module_path!(), "a_live_stream_keeps_no_discovery_snapshot") {
+        return;
+    }
+    let mut kept = Vec::new();
+    for change in [None, Some(renumber_a as fn())] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let engine = engine_with(&fixture, vec![a, h265_camera()]);
+        if let Some(change) = change {
+            schedule(When::DuringConnect, change);
+        }
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        engine.start(params).await.expect("the Start goes live");
+        {
+            let inner = engine.inner.lock();
+            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+            kept.push((change.is_some(), ctx.cameras.len()));
+        }
+        engine.stop(None).await.expect("the stream stops");
+    }
+    assert_eq!(kept, [(false, 0), (true, 0)]);
+}
+
+/// The root the tests above override is, in production, the one whose `sys` is the live
+/// `/sys`: any other would refuse every verified camera as `source-changed`.
+#[test]
+fn production_checks_cameras_against_the_live_sys() {
+    let sys = crate::engine::capture::resolve::sysfs_root().join("sys");
+    assert_eq!(sys, Path::new("/sys"));
+}
+
+/// A Start of A alone, then its read fails: the stream stands by on black.
+async fn standing_by(fixture: &Fixture) -> Engine {
+    let a = bench(fixture.root());
+    let engine = engine_with(fixture, vec![a]);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.expect("the Start streams A");
+    assert_eq!(opened_ports(), [Some("5-1"), Some("5-1")]);
+    let source = {
+        let inner = engine.inner.lock();
+        let pipeline = &inner.session.as_ref().unwrap().pipeline;
+        pipeline
+            .by_name(&capture_leg_element_name(A, 0))
+            .expect("A's source")
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "read failed");
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    engine
+}
+
+/// A rejoin probes the returned camera, then activates it in the live graph. A twin
+/// arriving after the probe is never opened; A changed, or gone from the bus, after
+/// the probe's checks leaves the stream on standby, waiting for A, with no camera
+/// reported as back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_brings_back_the_probed_camera_or_keeps_standby() {
+    if !in_own_process(
+        module_path!(),
+        "a_rejoin_brings_back_the_probed_camera_or_keeps_standby",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    let back = || (Some(A.to_string()), (vec![], vec![]));
+    let standby = |cause| {
+        let waiting = (vec![A.to_string()], vec![Some(cause)]);
+        (Some(STANDBY_LEG_ID.to_string()), waiting)
+    };
+    let cases: [(&str, fn(), _, _); 3] = [
+        (
+            "twin after the probe",
+            plug_twin_first,
+            back(),
+            vec![Some("5-1"); 2],
+        ),
+        (
+            "A moved before activation",
+            move_a,
+            standby(CaptureCause::SourceChanged),
+            vec![Some("5-1")],
+        ),
+        (
+            "A gone from the bus before activation",
+            a_leaves_the_bus,
+            standby(CaptureCause::NegotiationFailed),
+            vec![Some("5-1"), None],
+        ),
+    ];
+    for (case, change, state, opened) in cases {
+        let fixture = Fixture::new();
+        let engine = standing_by(&fixture).await;
+        if case.starts_with("twin") {
+            on_close(2, change);
+        } else {
+            on_build(3, change);
+        }
+        engine.capture_rebind_tick();
+        let after = (active_input(&engine), waiting(&engine));
+        let stopped = engine.stop(None).await.map(drop).map_err(|e| e.to_string());
+        outcomes.push((case, after, opened_ports()[2..].to_vec(), stopped));
+        expected.push((case, state, opened, Ok(())));
+    }
+    assert_eq!(outcomes, expected);
+}
+
+/// A camera that moved is refused before its rejoin's probe or, when it moves after the
+/// probe, before its leg is activated: the stream is left the same, waiting alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_refused_at_either_check_leaves_the_stream_alike() {
+    if !in_own_process(
+        module_path!(),
+        "a_rejoin_refused_at_either_check_leaves_the_stream_alike",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    for at_activation in [false, true] {
+        let fixture = Fixture::new();
+        let engine = standing_by(&fixture).await;
+        let mut events = events_of(&engine);
+        if at_activation {
+            on_build(3, renumber_a);
+        } else {
+            renumber_a();
+        }
+        engine.capture_rebind_tick();
+        outcomes.push(left(&engine, &mut events));
+        assert_eq!(opened_ports().len(), if at_activation { 3 } else { 2 });
+        engine.stop(None).await.expect("the stream stops");
+    }
+    assert_eq!(outcomes[1], outcomes[0]);
+    let lane = RecoveryLane {
+        fast_attempts: 1,
+        ..RecoveryLane::default()
+    };
+    assert_eq!(outcomes[0].lanes, [(A.to_string(), lane)]);
+}
+
+/// A re-enumerated at a new address while the stream stood by, alone or with its twin
+/// listed first: the stale record opens nothing and waits as `source-changed`, and the
+/// fresh record discovery lists rejoins A at its new address, never the twin. Alone,
+/// A's serial is still unique, so `serial:` would have followed it; a verified record
+/// waits for discovery instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoin_after_re_enumeration_follows_discoverys_fresh_record() {
+    if !in_own_process(
+        module_path!(),
+        "a_rejoin_after_re_enumeration_follows_discoverys_fresh_record",
+    ) {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    let cases: [(&str, fn()); 2] = [("alone", renumber_a), ("twin listed first", move_a)];
+    for (case, change) in cases {
+        let fixture = Fixture::new();
+        let engine = standing_by(&fixture).await;
+        change();
+        engine.capture_rebind_tick();
+        let stale = (waiting(&engine), opened_ports().len());
+        let fresh = discovered(A, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"));
+        *engine.device_registry_guard() = registry_with_devices(vec![fresh]);
+        engine.capture_rebind_tick();
+        let after = (active_input(&engine), waiting(&engine).0);
+        engine.stop(None).await.expect("the stream stops");
+        let opened = (opened_ports()[2..].to_vec(), selectors()[2..].to_vec());
+        outcomes.push((case, stale, after, opened));
+        let changed = (vec![A.to_string()], vec![Some(CaptureCause::SourceChanged)]);
+        let at_new_address = (vec![Some("5-1"); 2], vec![Some("bus:5:8".to_string()); 2]);
+        expected.push((
+            case,
+            (changed, 2),
+            (Some(A.to_string()), vec![]),
+            at_new_address,
+        ));
+    }
+    assert_eq!(outcomes, expected);
+}
+
+/// An Apply the camera cannot take is rolled back to the stream it replaced, and the
+/// rollback opens A again: never the twin listed first after the rollback's probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_rollback_reopens_the_probed_camera_when_its_twin_arrives() {
+    if !in_own_process(
+        module_path!(),
+        "an_apply_rollback_reopens_the_probed_camera_when_its_twin_arrives",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let engine = engine_with(&fixture, vec![a]);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine
+        .start(params.clone())
+        .await
+        .expect("the Start streams A");
+    engine.force_known_good(params);
+    // The Start's probe and leg, the Apply's probe, then the rollback's probe.
+    on_close(3, plug_twin_first);
+    let apply = serde_json::json!({"resolution": "1280x720"});
+    let result = engine
+        .change_config(serde_json::from_value(apply).unwrap())
+        .await
+        .expect("the Apply runs");
+    let live = active_input(&engine);
+    engine.stop(None).await.expect("the stream stops");
+    assert_eq!(
+        (result.phase, live, opened_ports()),
+        (
+            cerastream_ipc::messages::ConfigChangePhase::Reverted,
+            Some(A.to_string()),
+            vec![Some("5-1"); 5]
+        ),
+        "{result:?}, selectors {:?}",
+        selectors()
+    );
+}
+
+/// An idle preview opens the camera its record names, or nothing: never another unit
+/// at a recycled address, never the first one listed.
+#[test]
+fn an_idle_preview_opens_its_own_camera_or_nothing() {
+    if !in_own_process(
+        module_path!(),
+        "an_idle_preview_opens_its_own_camera_or_nothing",
+    ) {
+        return;
+    }
+    fn recycled() {
+        unplug_a();
+        plug("5-2", "5", "4", SERIAL, true);
+    }
+    fn unplugged() {
+        unplug_a();
+        plug("7-1", "7", "3", "Z9Y8X7W6V5", true);
+    }
+    fn stays() {}
+    let refused = || {
+        (
+            format!("{:?}", PreviewSourceFailure::SourceUnavailable),
+            vec![],
+        )
+    };
+    let cases: [(&str, fn(), _); 4] = [
+        ("fresh", stays, ("built".to_string(), vec![Some("5-1")])),
+        ("re-enumerated at a new address", move_a, refused()),
+        ("address recycled by the twin", recycled, refused()),
+        (
+            "unplugged, another camera listed first",
+            unplugged,
+            refused(),
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    let mut expected = Vec::new();
+    for (case, change, outcome) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let a = bench(root.path());
+        let registry = std::sync::Mutex::new(registry_with_devices(vec![a]));
+        change();
+        let (publisher, _) = tokio::sync::broadcast::channel(16);
+        let plan = PlatformPlan::new(HardwareKind::Generic);
+        let verdict = match build_idle_preview_pipeline(
+            &registry,
+            plan,
+            &publisher,
+            A,
+            &Overrides::default(),
+        ) {
+            IdleBuildOutcome::Built(pipeline, _) => {
+                assert!(pipeline.stop_bounded(Duration::from_secs(5)));
+                "built".to_string()
+            }
+            IdleBuildOutcome::CleanupRequired(pipeline, failure) => {
+                assert!(pipeline.stop_bounded(Duration::from_secs(5)));
+                format!("{failure:?} after an open")
+            }
+            IdleBuildOutcome::Failed(failure) => format!("{failure:?}"),
+        };
+        outcomes.push((case, (verdict, opened_ports())));
+        expected.push((case, outcome));
+    }
+    assert_eq!(outcomes, expected);
+}
+
+/// A lost camera whose node is gone rejoins on the first row discovery lists with its
+/// stable identity. Two units discovery cannot tell apart are interchangeable to it:
+/// each record keeps its own attachment, but which record a rejoin takes is this
+/// order, not the unit the stream lost.
+#[test]
+fn a_rejoin_takes_the_first_row_discovery_cannot_tell_apart() {
+    let lost = vec![A.to_string()];
+    let identity = || Some("2ca3:0023:A1B2C3D4E5".to_string());
+    let twins = [
+        ("/dev/video5".to_string(), identity()),
+        ("/dev/video6".to_string(), identity()),
+    ];
+    assert_eq!(
+        plan_rejoins(&lost, &twins, |_| identity(), |_| true),
+        [Rejoin {
+            present_id: "/dev/video5".into(),
+            cleared_degraded_id: Some(A.into()),
+        }]
+    );
+}

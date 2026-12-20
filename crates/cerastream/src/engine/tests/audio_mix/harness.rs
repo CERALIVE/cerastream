@@ -17,6 +17,12 @@ use serde_json::Value;
 use super::super::audio_mix::{build_program_mix_with_factory, MixBuild, ProgramAudioMix};
 use super::super::capture_resilience::StartOrigin;
 
+#[path = "fixture_clock.rs"]
+mod fixture_clock;
+pub use fixture_clock::FixtureClock;
+#[path = "rebind_timing.rs"]
+mod rebind_timing;
+
 // Independent live graphs compete for clock deadlines; rebuild fixtures nest on one test thread.
 static FIXTURE_LOCK: ReentrantMutex<()> = ReentrantMutex::new(());
 
@@ -125,6 +131,7 @@ pub struct Harness {
     _stop: PipelineStop,
     sources: Sources,
     open_hook: OpenHook,
+    timing: Arc<std::sync::OnceLock<rebind_timing::Timeline>>,
     pub pipeline: gst::Pipeline,
     pub engine: super::Engine,
     pub mix: ProgramAudioMix,
@@ -135,19 +142,26 @@ pub struct Harness {
 
 impl Harness {
     pub fn new(config: Value) -> Self {
-        Self::build(config, false)
+        Self::build(config, false, None)
+    }
+
+    pub fn delayed_camera(config: Value) -> Self {
+        gst::init().unwrap();
+        let clock = on_pipewire().then(|| gst::glib::Object::new::<fixture_clock::FixtureClock>());
+        Self::build(config, false, clock.map(|clock| clock.upcast()))
     }
 
     /// A mix whose program comes from a network source.
     pub fn network(config: Value) -> Self {
-        Self::build(config, true)
+        Self::build(config, true, None)
     }
 
-    fn build(config: Value, is_network: bool) -> Self {
+    fn build(config: Value, is_network: bool, clock: Option<gst::Clock>) -> Self {
         let serial = FIXTURE_LOCK.lock();
         let backend = BACKEND.with(std::cell::Cell::get);
         let sources = Sources::default();
         let open_hook = OpenHook::default();
+        let timing = Arc::new(std::sync::OnceLock::<rebind_timing::Timeline>::new());
         gst::init().unwrap();
         let engine = super::engine_with(super::card);
         let mut audio: AudioConfig = serde_json::from_value(config).unwrap();
@@ -182,6 +196,8 @@ impl Harness {
                 let live = pipeline.downgrade();
                 let sources = Arc::clone(&sources);
                 let open_hook = Arc::clone(&open_hook);
+                let timing = Arc::clone(&timing);
+                let clock = clock.clone();
                 Arc::new(move |spec| {
                     let target = spec
                         .prop_value("device")
@@ -230,11 +246,20 @@ impl Harness {
                             i64::try_from(now.nseconds()).unwrap(),
                         );
                     }
+                    if let Some(trace) = timing.get() {
+                        trace.opened(card, &source);
+                    }
+                    if let Some(clock) = &clock {
+                        source.set_clock(Some(clock)).unwrap();
+                    }
                     Ok(source)
                 })
             },
         )
         .unwrap();
+        if let Some(clock) = &clock {
+            pipeline.use_clock(Some(clock));
+        }
         add_video(&pipeline, &mux);
         let mut receivers = BTreeMap::new();
         for track in 1..=4 {
@@ -258,6 +283,7 @@ impl Harness {
             _stop: stop,
             sources,
             open_hook,
+            timing,
             pipeline,
             engine,
             mix,
@@ -295,6 +321,9 @@ impl Harness {
             let chunk = self.receivers[&track]
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("live track samples");
+            if let Some(trace) = self.timing.get() {
+                trace.read(&chunk);
+            }
             if chunk.pts >= to_ms {
                 break;
             }

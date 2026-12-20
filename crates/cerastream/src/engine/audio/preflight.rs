@@ -188,7 +188,15 @@ pub(in crate::engine) fn probe_verified_audio(
             ));
             Some(status.is_ok() && current == gst::State::Playing)
         });
+        #[cfg(test)]
+        release.timing.note(match playing.flatten() {
+            Some(true) => "probe PLAYING; closing",
+            Some(false) => "probe PLAYING refused; closing",
+            None => "probe PLAYING missing receipt or cancelled; closing",
+        });
         if !release.close(&pipeline) || std::time::Instant::now() >= deadline {
+            #[cfg(test)]
+            release.timing.note("probe close or deadline refused");
             return Err(super::super::mic_routes::unavailable());
         }
         release.admit()?;

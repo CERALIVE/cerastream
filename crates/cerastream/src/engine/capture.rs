@@ -356,7 +356,7 @@ pub(crate) fn realize_capture_leg_into(
 }
 
 pub(super) struct PreparedCaptureLeg {
-    elements: Vec<gst::Element>,
+    pub(super) elements: Vec<gst::Element>,
     links: Vec<(usize, usize)>,
 }
 
