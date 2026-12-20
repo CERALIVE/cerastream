@@ -257,6 +257,9 @@ jobs:
       - name: Pure-LOC gate (touched files only)
         run: python3 scripts/check_loc.py gate --base origin/main
 
+      - name: Unwrap audit (no production .unwrap())
+        run: scripts/check_unwrap_audit.sh
+
   ceraui-client-live:
     name: CeraUI client live-engine E2E
     runs-on: ubuntu-latest

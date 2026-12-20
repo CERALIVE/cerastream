@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
@@ -51,12 +52,84 @@ def unaudited_unwrap_lines(text: str) -> list[int]:
     ]
 
 
+_ITEM: Final = re.compile(
+    r"(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(?P<name>\w+)\s*(?P<body>[;{])"
+    r"|\binclude!\s*(?P<include>\()|(?P<brace>[{}])"
+)
+_PATH: Final = re.compile(r"\bpath\s*(=)")
+_LITERAL: Final = re.compile(r'[=(]\s*"([^"]+)"')
+
+
+def _is_root(path: Path) -> bool:
+    return path.name in ("main.rs", "lib.rs", "build.rs") or path.parent.name == "bin"
+
+
+def _declared_files(
+    path: Path, source: str, sources: dict[Path, str]
+) -> Iterator[tuple[list[Path], bool]]:
+    """Yield the files each `mod name;` or `include!` of `path` means, and whether it ships."""
+    excluded = test_line_numbers(source)
+    code, lines, offsets = code_chars(source)
+    homes = [path.parent]
+    if not _is_root(path) and path.stem != "mod":
+        homes.insert(0, path.with_suffix(""))  # its parent only if #[path] loaded it
+    blocks: list[str] = []
+    for item in _ITEM.finditer(code):
+        if item["brace"] == "}":
+            del blocks[-1:]
+            continue
+        if item["brace"] or item["body"] == "{":
+            blocks.append(item["name"] or "")
+            continue
+        inline = [name for name in blocks if name]
+        if item["include"]:
+            marks = [item.start("include")]
+        else:
+            marks = [m.start(1) for m in _PATH.finditer(code, *item.span("attrs"))]
+        quoted = [m[1] for at in marks if (m := _LITERAL.match(source, offsets[at]))]
+        bases = [home.joinpath(*inline) for home in homes]
+        paths = [b / q for b in (bases if inline and item["name"] else [path.parent]) for q in quoted]
+        if item["name"] and not re.search(r"#\[\s*path\b", item["attrs"]):
+            paths += [b / f for b in bases for f in (f"{item['name']}.rs", f"{item['name']}/mod.rs")]
+        files = [p for p in (Path(os.path.normpath(p)) for p in paths) if p in sources]
+        ships = lines[item.start()] not in excluded
+        yield files if ships else files[:1], ships
+
+
+def shipped_files(sources: dict[Path, str]) -> set[Path]:
+    """Files a product is built from: every crate root, and what it declares outside tests.
+
+    A file nothing declares counts as a root, so an unknown layout is audited.
+    """
+    links: dict[Path, set[Path]] = {path: set() for path in sources}
+    declared: set[Path] = set()
+    for path, source in sources.items():
+        for files, ships in _declared_files(path, source, sources):
+            declared.update(files)
+            if ships:
+                links[path].update(files)
+    reached: set[Path] = set()
+    pending = [path for path in sources if path not in declared or _is_root(path)]
+    while pending:
+        path = pending.pop()
+        if path not in reached:
+            reached.add(path)
+            pending.extend(links[path])
+    return reached
+
+
 def unwrap_violations(root: str) -> list[str]:
     """Report direct production unwrap calls within the existing audit scope."""
     violations: list[str] = []
-    for path in iter_rust_files(root):
-        text = (Path(root) / path).read_text(encoding="utf-8")
-        if is_excluded_path(path) or is_generated(text):
+    sources = {
+        Path(path): (Path(root) / path).read_text(encoding="utf-8")
+        for path in iter_rust_files(root)
+    }
+    shipped = shipped_files(sources)
+    for path, text in sources.items():
+        if is_excluded_path(str(path)) or is_generated(text):
+            continue
+        if path not in shipped:
             continue
         for line in unaudited_unwrap_lines(text):
             violations.append(f"{path}:{line}: production .unwrap() is unaudited")
@@ -76,27 +149,9 @@ def journal_violations(root: Path) -> list[str]:
             if "tests" not in dirs and "examples" not in dirs:
                 sources[path] = path.read_text(encoding="utf-8")
 
-    test_modules: set[Path] = set()
+    shipped = shipped_files(sources)
     for path, source in sources.items():
-        excluded = test_line_numbers(source)
-        code, lines, offsets = code_chars(source)
-        for match in re.finditer(
-            r"(?:#\[path\s*(=)\s*(\])\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;",
-            code,
-        ):
-            if lines[match.start()] not in excluded:
-                continue
-            if match[1]:
-                value = source[offsets[match.start(1)] + 1 : offsets[match.start(2)]]
-                literal = re.fullmatch(r'\s*"([^"]+)"\s*', value)
-                if literal:
-                    test_modules.add((path.parent / literal[1]).resolve())
-            else:
-                parent = path.parent if path.stem in ("main", "lib", "mod") else path.with_suffix("")
-                test_modules.update((parent / (match[3] + ".rs"), parent / match[3]))
-
-    for path, source in sources.items():
-        if path in test_modules or test_modules.intersection(path.parents):
+        if path not in shipped:
             continue
         excluded = test_line_numbers(source)
         code, lines, _ = code_chars(source)
