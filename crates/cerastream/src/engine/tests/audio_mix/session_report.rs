@@ -221,15 +221,18 @@ fn announce(leg: &gst::Pipeline) {
         .unwrap();
     let pad = source.static_pad("src").unwrap();
     let mut heard = false;
-    for element in leg.children() {
+    // Taken first: the demuxer adds elements while it hears the stream.
+    let elements: Vec<_> = leg
+        .iterate_recurse()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    for element in elements {
         let Some(factory) = element.factory() else {
             continue;
         };
         match factory.name().as_str() {
-            "decodebin" => {
-                heard |= element.emit_by_name::<bool>("autoplug-continue", &[&pad, &caps])
-            }
-            "flvdemux" => {
+            "tsdemux" | "flvdemux" => {
                 element.emit_by_name::<()>("pad-added", &[&pad]);
                 heard = true;
             }

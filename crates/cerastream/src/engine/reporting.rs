@@ -135,7 +135,12 @@ impl Session {
     /// down. Read by the config-change outcome gate and by known-good promotion.
     pub(crate) fn gate_sample(&self) -> GateSample {
         GateSample {
-            playing: self.pipeline.current_state() == gst::State::Playing,
+            // Frames of black prove nothing about the config that should show the publisher.
+            playing: self.pipeline.current_state() == gst::State::Playing
+                && self
+                    .srt
+                    .as_ref()
+                    .is_none_or(|srt| !srt.has_no_video(std::time::Instant::now())),
             frames: self.produced.load(Ordering::Relaxed),
             egress_frames: self.liveness.count(),
             links_down: self.spool.as_ref().is_some_and(|s| s.is_engaged())

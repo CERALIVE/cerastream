@@ -9,7 +9,7 @@
 pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// Wire schema version defined here and in `docs/adr/schema.md` (ADR-0002 §4).
-pub const SCHEMA_VERSION: &str = "0.32.0";
+pub const SCHEMA_VERSION: &str = "0.33.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;

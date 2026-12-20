@@ -26,28 +26,27 @@ use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
 pub(in crate::engine) mod paced_reader;
+pub(in crate::engine) mod srt_unit;
+pub(in crate::engine) mod standby;
 
 type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
 pub(super) const INGEST_ENDED: &str = "cerastream-ingest-ended";
 
 fn decode_path(
     plan: PlatformPlan,
-) -> (
-    &'static str,
-    impl Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>,
-) {
-    let (demux, declared) = match plan.provider(Slot::NetworkDecode) {
-        Ok(Provider::Element(decl)) => (decl.factory, true),
-        Ok(Provider::Autoplug) => ("decodebin", false),
+) -> impl Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError> {
+    let declared = match plan.provider(Slot::NetworkDecode) {
+        Ok(Provider::Element(_)) => true,
+        Ok(Provider::Autoplug) => false,
         _ => unreachable!("every built-in NetworkDecode slot declares a demuxer or autoplug"),
     };
-    (demux, move |pipeline, pad, dest| {
+    move |pipeline, pad, dest| {
         if declared {
             declared::link_pad(pipeline, pad, dest, plan)
         } else {
             link_dynamic_source_pad(pipeline, pad, dest)
         }
-    })
+    }
 }
 
 /// Whether to route a network source's embedded audio into the program mux — the
@@ -93,7 +92,7 @@ pub(crate) fn resolve_network_audio_branch(audio: Option<&AudioConfig>) -> Netwo
 }
 
 /// Media kind of a demuxer src pad, classified by pad name (flvdemux `video`/
-/// `audio`) then by caps (decodebin's caps-typed `src_%u`).
+/// `audio`, tsdemux `video_…`/`audio_…`) then by caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NetworkMedia {
     Video,
@@ -125,48 +124,34 @@ pub(crate) fn caps_is_raw(caps: &gst::Caps) -> bool {
     })
 }
 
-/// Build the source + demuxer head for a network ingest kind, mirroring
-/// [`SourceSpec`]'s rtmp (`rtmpsrc ! flvdemux`) and srt (`srtsrc ! decodebin`) legs.
-/// The SRT leg is an `srtsrc` CALLER pulling the pinned loopback MediaMTX URI —
-/// `auto-reconnect` on and `wait-for-connection` off so the reader keeps dialing
-/// while nobody publishes. Start can still time out waiting for a first frame.
-/// `decodebin` demuxes the muxed MPEG-TS so embedded audio survives into the program
-/// mux. `srtsrc` does not wait between redials, so
-/// [`splice_network_leg`] puts it in a [`paced_reader::PacedReader`].
-#[cfg(test)]
-pub(crate) fn network_source_elements(
-    kind: &InputKind,
-) -> Result<(gst::Element, gst::Element), EngineError> {
-    network_source_elements_with(kind, "decodebin")
+/// The RTMP head, mirroring [`SourceSpec`]'s `rtmpsrc ! flvdemux`.
+fn rtmp_source(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineError> {
+    if !matches!(kind, InputKind::RtmpLocalhost) {
+        return Err(EngineError::Internal(
+            "network ingest called with a non-network kind".to_string(),
+        ));
+    }
+    let src = make("rtmpsrc")?;
+    src.set_property_from_str_checked("location", "rtmp://127.0.0.1/publish/live")
+        .map_err(property_error)?;
+    Ok((src, make("flvdemux")?))
 }
 
-fn network_source_elements_with(
-    kind: &InputKind,
-    srt_demux: &str,
-) -> Result<(gst::Element, gst::Element), EngineError> {
-    match kind {
-        InputKind::RtmpLocalhost => {
-            let src = make("rtmpsrc")?;
-            src.set_property_from_str_checked("location", "rtmp://127.0.0.1/publish/live")
-                .map_err(property_error)?;
-            Ok((src, make("flvdemux")?))
-        }
-        InputKind::SrtIngest { port } => {
-            let src = make("srtsrc")?;
-            src.set_property_from_str_checked("uri", &srt_ingest_uri(*port))
-                .map_err(property_error)?;
-            src.set_property_from_str_checked("mode", "caller")
-                .map_err(property_error)?;
-            src.set_property_from_str_checked("auto-reconnect", "true")
-                .map_err(property_error)?;
-            src.set_property_from_str_checked("wait-for-connection", "false")
-                .map_err(property_error)?;
-            Ok((src, make(srt_demux)?))
-        }
-        _ => Err(EngineError::Internal(
-            "network_source_elements called with a non-network kind".to_string(),
-        )),
+/// An `srtsrc` CALLER pulling the pinned loopback MediaMTX URI: `auto-reconnect` on and
+/// `wait-for-connection` off, so the reader keeps dialing while nobody publishes. It
+/// does not wait between redials, so it belongs in a [`paced_reader::PacedReader`].
+pub(crate) fn srt_source(port: u16) -> Result<gst::Element, EngineError> {
+    let src = make("srtsrc")?;
+    for (name, value) in [
+        ("uri", srt_ingest_uri(port).as_str()),
+        ("mode", "caller"),
+        ("auto-reconnect", "true"),
+        ("wait-for-connection", "false"),
+    ] {
+        src.set_property_from_str_checked(name, value)
+            .map_err(property_error)?;
     }
+    Ok(src)
 }
 
 pub(crate) fn network_video_branch_plan(caps: &str, plan: PlatformPlan) -> Vec<ElementSpec> {
@@ -181,7 +166,14 @@ pub(crate) fn network_video_branch_plan(caps: &str, plan: PlatformPlan) -> Vec<E
     let mut chain = vec![convert];
     chain.extend(scale);
     chain.extend([
-        ElementSpec::new("videorate"),
+        // A returning publisher must not be preceded by a copy of its last frame for
+        // every frame of the gap.
+        ElementSpec::new("videorate")
+            .prop("skip-to-first", "true")
+            .prop(
+                "max-duplication-time",
+                standby::LOST_AFTER.as_nanos().to_string(),
+            ),
         ElementSpec::caps(caps),
         ElementSpec::new("queue"),
     ]);
@@ -342,8 +334,7 @@ fn attach_embedded_audio_with(
 
 /// Link a dynamic demuxer src `pad` into `dest` (a branch head sink pad),
 /// inserting a `decodebin` decode step first when the pad carries a compressed
-/// format (flvdemux audio/video pads); a raw pad (srt's `decodebin` already
-/// decoded) links straight through.
+/// format (flvdemux audio/video pads); a raw pad links straight through.
 pub(crate) fn link_dynamic_source_pad(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
@@ -393,29 +384,29 @@ pub(crate) fn splice_network_leg(
     audio_delay_ms: Arc<Mutex<i32>>,
     codec_cell: Option<Arc<NetworkCodecCell>>,
     plan: PlatformPlan,
-) -> Result<gst::Pad, EngineError> {
-    let (srt_demux, link_pad) = decode_path(plan);
-    let (source, demux) = network_source_elements_with(kind, srt_demux)?;
-    let source = if matches!(kind, InputKind::SrtIngest { .. }) {
-        paced_reader::PacedReader::wrap(&source, paced_reader::REDIAL_WAIT)?.upcast()
-    } else {
-        source
-    };
+) -> Result<(gst::Pad, Option<standby::SrtLeg>), EngineError> {
+    if let InputKind::SrtIngest { port } = kind {
+        let (video, switch_pad) = build_network_video_branch(pipeline, switch, caps, index, plan)?;
+        let input = srt_unit::SrtInput {
+            port: *port,
+            plan,
+            audio: audio.is_some(),
+            codec: codec_cell,
+            #[cfg(test)]
+            refuse_start: Arc::default(),
+        };
+        let id = graph::SourceKind::SrtPort4000.as_str().to_string();
+        let srt = standby::SrtLeg::splice(pipeline, switch, id, input, video)?;
+        return Ok((switch_pad, Some(srt)));
+    }
+    let link_pad = decode_path(plan);
+    let (source, demux) = rtmp_source(kind)?;
     for e in [&source, &demux] {
         pipeline
             .add(e)
             .map_err(|err| EngineError::Internal(format!("add network source element: {err}")))?;
     }
     link(&source, &demux)?;
-
-    // SRT ingest demuxes through `decodebin`, whose pad-added exposes DECODED (raw)
-    // pads — the encoded media type is invisible there. Capture it PRE-DECODE via
-    // decodebin's `autoplug-continue`, so `input_codec` is the true incoming codec.
-    if let Some(cell) = codec_cell.as_ref() {
-        if srt_demux == "decodebin" && matches!(kind, InputKind::SrtIngest { .. }) {
-            install_predecode_codec_sniffer(&demux, cell);
-        }
-    }
 
     let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index, plan)?;
 
@@ -427,9 +418,8 @@ pub(crate) fn splice_network_leg(
         };
         match network_pad_media(pad) {
             NetworkMedia::Video => {
-                // RTMP `flvdemux` exposes the ENCODED video pad directly, so its
-                // caps ARE the pre-decode codec — record it here. An SRT raw pad
-                // yields None (handled by the autoplug sniffer installed above).
+                // `flvdemux` exposes the ENCODED video pad directly, so its caps
+                // ARE the pre-decode codec.
                 if let Some(cell) = codec_cell.as_ref() {
                     let pad_caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
                     if let Some(token) = network_input_codec_token(&pad_caps) {
@@ -438,7 +428,7 @@ pub(crate) fn splice_network_leg(
                 }
                 if let Err(e) = link_pad(&pipeline, pad, &video_head) {
                     cerastream_core::jlog!(Error, "network video pad link failed: {e}");
-                    if srt_demux == "tsdemux" {
+                    if plan.sealed() {
                         gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
                     }
                 }
@@ -450,7 +440,7 @@ pub(crate) fn splice_network_leg(
                         &pipeline, &mux, branch, pad, *delay_ms, &link_pad,
                     ) {
                         cerastream_core::jlog!(Error, "embedded audio pad link failed: {e}");
-                        if srt_demux == "tsdemux" {
+                        if plan.sealed() {
                             gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
                         }
                     }
@@ -460,22 +450,5 @@ pub(crate) fn splice_network_leg(
         }
     });
 
-    Ok(switch_pad)
-}
-
-/// Hook `decodebin`'s `autoplug-continue` to capture the PRE-DECODE encoded media
-/// type of an SRT ingest (decodebin's pad-added exposes only raw pads). The signal
-/// fires with each candidate pad's caps as decodebin autoplugs the chain; the first
-/// encoded token resolves the cell. Always returns `true` so autoplugging is
-/// unchanged.
-pub(crate) fn install_predecode_codec_sniffer(demux: &gst::Element, cell: &Arc<NetworkCodecCell>) {
-    let cell = Arc::clone(cell);
-    demux.connect("autoplug-continue", false, move |args| {
-        if let Some(caps) = args.get(2).and_then(|v| v.get::<gst::Caps>().ok()) {
-            if let Some(token) = network_input_codec_token(&caps) {
-                cell.resolve(token);
-            }
-        }
-        Some(true.to_value())
-    });
+    Ok((switch_pad, None))
 }

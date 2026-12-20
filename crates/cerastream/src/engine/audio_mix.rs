@@ -771,6 +771,33 @@ fn build_embedded_switch(pipeline: &gst::Pipeline) -> Result<gst::Element, Engin
     Ok(switch)
 }
 
+/// Feed the program from the SRT input's sound, with silence whenever it has none.
+pub(super) fn attach_srt_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    audio: Option<&AudioConfig>,
+    srt: &mut super::network::standby::SrtLeg,
+) -> Result<(), EngineError> {
+    if !srt.takes_audio() {
+        return Ok(());
+    }
+    if pipeline.by_name("a_in_embedded_head").is_none() {
+        let switch = build_embedded_switch(pipeline)?;
+        let (encoder, parser) = make_audio_encode_pair(&resolve_network_audio_branch(audio))?;
+        super::audio::build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
+        set_audio_delay_signed(pipeline, initial_audio_delay_ms(audio))?;
+    }
+    let missing = || EngineError::Internal("embedded audio switch is missing".into());
+    let switch = pipeline
+        .by_name("a_in_embedded_switch")
+        .ok_or_else(missing)?;
+    let head = pipeline
+        .by_name("a_in_embedded_head")
+        .and_then(|head| head.static_pad("sink"))
+        .ok_or_else(missing)?;
+    srt.connect_audio(&switch, head)
+}
+
 pub(super) fn attach_embedded_mix_audio(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,

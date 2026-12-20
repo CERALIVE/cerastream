@@ -8,6 +8,7 @@ use cerastream_core::graph::config_mapping::framerate_to_wire;
 use cerastream_ipc::events::{ActiveSourceMode, CaptureState, CaptureStatus, DegradedInput};
 
 use super::capture::source_mode::SourceModeClass;
+use super::capture::{capture_intent_from_pipeline, network_leg};
 use super::{Session, SessionMode, STANDBY_LEG_ID};
 
 impl Session {
@@ -18,6 +19,7 @@ impl Session {
                 live_inputs: vec![self.active.clone()],
                 degraded_inputs: Vec::new(),
                 standby_since_ms: None,
+                network_auto_resume: None,
                 suspension: self.capture_suspension.clone(),
                 transition: None,
                 active_source: None,
@@ -26,7 +28,7 @@ impl Session {
             });
         }
         if self.mode != SessionMode::Transcode
-            || (self.rebind.is_none() && self.active != STANDBY_LEG_ID)
+            || (self.rebind.is_none() && self.srt.is_none() && self.active != STANDBY_LEG_ID)
         {
             return None;
         }
@@ -65,12 +67,25 @@ impl Session {
             live_inputs,
             degraded_inputs,
             standby_since_ms,
+            network_auto_resume: self.network_auto_resume(),
             suspension: self.capture_suspension.clone(),
             transition: None,
             active_source: self.active_source_mode(),
             retime: self.retime.clone(),
             failover_rate_policy: self.failover_rate_policy,
         })
+    }
+
+    /// An SRT input is rebuilt until its publisher returns; an ended RTMP one stays ended.
+    fn network_auto_resume(&self) -> Option<bool> {
+        if self.active != STANDBY_LEG_ID {
+            return None;
+        }
+        if self.srt.is_some() {
+            return Some(true);
+        }
+        let intent = capture_intent_from_pipeline(&self.active_profile).ok()?;
+        network_leg(intent).map(|_| false)
     }
 
     /// The active leg's real source mode, when it is a real capture leg. Absent

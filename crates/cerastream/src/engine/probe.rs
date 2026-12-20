@@ -256,7 +256,7 @@ pub(crate) fn caps_mode(caps: &gst::CapsRef) -> Option<(u32, u32, f64)> {
 
 /// The clean incoming-codec token for a network leg's PRE-DECODE caps — the
 /// encoded media type a demuxer exposes before any decode step (RTMP `flvdemux`
-/// video pad; SRT `decodebin` autoplug caps). `None` for a raw or unrecognised
+/// video pad; SRT `tsdemux` video pad). `None` for a raw or unrecognised
 /// structure, so the raw-pad path (already-decoded `video/x-raw`) is never
 /// mistaken for a codec. Reported as `active_encode.input_codec`.
 pub(crate) fn network_input_codec_token(caps: &gst::Caps) -> Option<String> {
@@ -326,6 +326,12 @@ impl NetworkCodecCell {
         drop(inner);
         self.graph = Some(Arc::downgrade(&engine.inner));
         self
+    }
+
+    /// The input is being rebuilt, so the next stream may carry another codec.
+    pub(super) fn forget(&self) {
+        *self.input_codec.lock() = None;
+        self.published.store(false, Ordering::Release);
     }
 
     /// Record `token` as the session's incoming codec and, on the FIRST

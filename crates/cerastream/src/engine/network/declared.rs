@@ -1,4 +1,9 @@
-use super::super::{encode::make, platform_plan::PlatformPlan, probe::detect_decoders};
+use super::super::{
+    encode::{make, property_error},
+    platform_plan::PlatformPlan,
+    probe::detect_decoders,
+};
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{select_decoder, DecoderCodec};
 use cerastream_ipc::error::EngineError;
@@ -46,37 +51,63 @@ pub(super) fn link_pad(
     platform: PlatformPlan,
 ) -> Result<(), EngineError> {
     let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-    let (parser, decoder) = plan(&caps, platform)?;
+    let expose = |decoded: &gst::Pad| {
+        decoded
+            .link(dest)
+            .map(|_| ())
+            .map_err(|error| EngineError::Internal(format!("link decoded pad: {error}")))
+    };
+    let feed = |sink: &gst::Pad| {
+        pad.link(sink)
+            .map(|_| ())
+            .map_err(|error| EngineError::Internal(format!("link encoded pad: {error}")))
+    };
+    decode(pipeline.upcast_ref(), &caps, platform, None, expose, feed)
+}
+
+/// Build the declared decoder for `caps` in `bin`: `expose` takes its output before
+/// `feed` may send it anything.
+pub(super) fn decode(
+    bin: &gst::Bin,
+    caps: &gst::Caps,
+    platform: PlatformPlan,
+    name: Option<&str>,
+    expose: impl FnOnce(&gst::Pad) -> Result<(), EngineError>,
+    feed: impl FnOnce(&gst::Pad) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let (parser, decoder) = plan(caps, platform)?;
     let parser = make(parser)?;
     let decoder = make(&decoder)?;
+    if let Some(name) = name {
+        for (element, role) in [(&parser, "parse"), (&decoder, "decode")] {
+            element
+                .set_property_checked("name", format!("{name}_{role}"))
+                .map_err(property_error)?;
+        }
+    }
     let sink = parser
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("declared parser has no sink".into()))?;
     let source = decoder
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("declared decoder has no source".into()))?;
-    pipeline
-        .add_many([&parser, &decoder])
+    bin.add_many([&parser, &decoder])
         .map_err(|error| EngineError::Internal(format!("add declared decode: {error}")))?;
     let result = (|| {
         super::super::encode::link(&parser, &decoder)?;
-        source
-            .link(dest)
-            .map_err(|error| EngineError::Internal(format!("link decoded pad: {error}")))?;
+        expose(&source)?;
         decoder
             .sync_state_with_parent()
             .map_err(|error| EngineError::Internal(format!("sync decoder: {error}")))?;
         parser
             .sync_state_with_parent()
             .map_err(|error| EngineError::Internal(format!("sync parser: {error}")))?;
-        pad.link(&sink)
-            .map_err(|error| EngineError::Internal(format!("link encoded pad: {error}")))?;
-        Ok(())
+        feed(&sink)
     })();
     if result.is_err() {
         let _ = parser.set_state(gst::State::Null);
         let _ = decoder.set_state(gst::State::Null);
-        let _ = pipeline.remove_many([&parser, &decoder]);
+        let _ = bin.remove_many([&parser, &decoder]);
     }
     result
 }
@@ -142,26 +173,42 @@ mod tests {
     }
 
     #[test]
-    fn only_island_srt_uses_an_explicit_demuxer() {
+    fn only_island_srt_uses_declared_decoders() {
+        use super::super::srt_unit::{SrtInput, SrtUnit};
         gst::init().unwrap();
-        let kind = cerastream_core::sources::InputKind::SrtIngest { port: 4001 };
         for platform in [
             HardwareKind::Generic,
             HardwareKind::N100,
             HardwareKind::Jetson,
             HardwareKind::Rk3588,
         ] {
-            let (demux, _) = super::super::decode_path(PlatformPlan::new(platform));
-            let (source, element) =
-                super::super::network_source_elements_with(&kind, demux).unwrap();
-            assert_eq!(source.factory().unwrap().name(), "srtsrc");
-            assert_eq!(
-                element.factory().unwrap().name(),
-                match platform {
-                    HardwareKind::Rk3588 => "tsdemux",
-                    _ => "decodebin",
-                }
+            let unit = SrtUnit::build(&SrtInput {
+                port: 4001,
+                plan: PlatformPlan::new(platform),
+                audio: false,
+                codec: None,
+                refuse_start: Default::default(),
+            })
+            .unwrap();
+            SrtUnit::announce(
+                &unit,
+                "video_0_0041",
+                &gst::Caps::from_str("video/x-h264").unwrap(),
             );
+            let factories: Vec<String> = unit
+                .iterate_recurse()
+                .into_iter()
+                .filter_map(|element| Some(element.unwrap().factory()?.name().to_string()))
+                .collect();
+            for expected in ["srtsrc", "tsdemux"] {
+                assert!(factories.iter().any(|f| f == expected), "{factories:?}");
+            }
+            assert_eq!(
+                factories.iter().any(|factory| factory == "decodebin"),
+                platform != HardwareKind::Rk3588,
+                "{platform:?}: {factories:?}"
+            );
+            unit.set_state(gst::State::Null).unwrap();
         }
     }
 }

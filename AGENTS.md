@@ -63,7 +63,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
 | Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
-| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest redials](docs/notes/rtmp-srt-pull.md) |
+| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest](docs/notes/rtmp-srt-pull.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |

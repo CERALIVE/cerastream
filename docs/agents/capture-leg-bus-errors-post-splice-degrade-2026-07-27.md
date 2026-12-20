@@ -90,8 +90,9 @@ replacement is selected; changing `active-pad` cannot revive the ended tail.
 
 `engine/capture_eos.rs` contains that event at the live capture boundary. An EOS
 without an accompanying camera error takes the same attributed degrade path.
-Ingest video EOF selects black standby if that input was active; a terminal
-ingest leg is no longer selectable, unlike an SRT caller still reconnecting.
+RTMP ingest video EOF selects black standby if that input was active, and the ended
+leg is no longer selectable. An SRT input contains its own EOF, is rebuilt, and is
+selectable again once its video is back ([note](../notes/rtmp-srt-pull.md)).
 ALSA and mixed embedded audio keep their existing silence companions available
 without ending the audio encoder. PipeWire carries samples across a separate
 pipeline and does not relay capture EOS. Program retirement still drains the

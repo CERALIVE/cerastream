@@ -12,7 +12,6 @@ use cerastream_ipc::constants::ROUTE_REASONS;
 use cerastream_ipc::events::{Event, EventEnvelope};
 use cerastream_ipc::messages::VideoPassthrough;
 use cerastream_ipc::EventBus;
-use gstreamer::prelude::*;
 
 fn reported_reason(session: &super::Session) -> String {
     let wire = serde_json::to_value(session.active_encode()).unwrap();
@@ -54,20 +53,8 @@ fn route_reason_survives_the_real_network_codec_announcement() {
     }))
     .unwrap();
     let session = engine.build_session(&params).expect("network session");
-    let demux = session
-        .pipeline
-        .children()
-        .into_iter()
-        .find(|element| {
-            element
-                .factory()
-                .is_some_and(|factory| factory.name() == "decodebin")
-        })
-        .expect("production network decodebin");
-    let source = gstreamer::ElementFactory::make("identity").build().unwrap();
-    let pad = source.static_pad("src").unwrap();
     let caps = gstreamer::Caps::builder("video/x-h264").build();
-    assert!(demux.emit_by_name::<bool>("autoplug-continue", &[&pad, &caps]));
+    super::network::srt_unit::SrtUnit::announce(&session.pipeline, "video_0_0041", &caps);
     let event = events
         .try_recv()
         .expect("codec announcement")

@@ -2,6 +2,9 @@
 
 ## AN INGEST SOURCE'S PROGRAM AUDIO CARRIES THE TAP TOO (2026-08-30) [EXISTS]
 
+Since CERALIVE/CeraUI#812 this describes RTMP only. SRT audio feeds a silence-backed
+switch that exists from the start, so it runs through the shared tail and its tap.
+
 ADR-0007 §13 put ONE `level` tap on the shared program-audio tail so every shape is
 metered by exactly one element. An RTMP/SRT ingest never reaches that tail: its audio
 arrives already muxed, so `build_program_audio_branch` returns `Ok((None, None))` for
