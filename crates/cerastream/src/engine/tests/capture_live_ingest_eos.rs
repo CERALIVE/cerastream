@@ -16,7 +16,7 @@ fn live_eos_from_rtmp_keeps_program_live() {
 }
 
 #[test]
-fn live_eos_from_srt_keeps_program_live() {
+fn live_eos_after_a_fatal_read_keeps_program_live() {
     ingest_eos(true);
 }
 

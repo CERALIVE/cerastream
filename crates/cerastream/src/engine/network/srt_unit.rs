@@ -42,8 +42,8 @@ pub(in crate::engine) struct SrtInput {
 struct AudioTracks {
     used: Option<gst::Pad>,
     spare: Vec<(gst::Pad, Option<gst::PadProbeId>)>,
-    /// Tracks whose decoder gave up, by [`track_name`].
-    failed: Vec<String>,
+    /// Whether the decoder of the track in use gave up.
+    failed: bool,
 }
 
 /// Every element of a track carries this name and its own role after it.
@@ -86,10 +86,10 @@ mod imp {
                     .used
                     .as_ref()
                     .is_none_or(|pad| track_name(AUDIO, pad) != track);
-                tracks.failed.push(track);
                 if replaced {
                     return;
                 }
+                tracks.failed = true;
                 "has no usable audio"
             } else {
                 self.broken.store(true, Ordering::Release);
@@ -220,7 +220,7 @@ impl SrtUnit {
 
     fn take_track(&self, pad: &gst::Pad, input: &SrtInput) {
         let imp = self.imp();
-        let decoded = match network_pad_media(pad) {
+        let output = match network_pad_media(pad) {
             NetworkMedia::Video if !imp.video_taken.swap(true, Ordering::AcqRel) => {
                 let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
                 if let (Some(cell), Some(token)) =
@@ -228,7 +228,7 @@ impl SrtUnit {
                 {
                     cell.resolve(token);
                 }
-                self.decode(pad, VIDEO, input.plan)
+                VIDEO
             }
             // The publisher replaced its video. A decoder must not run across that.
             NetworkMedia::Video => {
@@ -243,17 +243,25 @@ impl SrtUnit {
                     return;
                 }
                 tracks.used = Some(pad.clone());
-                drop(tracks);
-                self.decode(pad, AUDIO, input.plan)
+                AUDIO
             }
             _ => {
                 drain(pad);
                 return;
             }
         };
-        if let Err(error) = decoded {
-            refused(pad, &error);
+        if let Err(error) = self.decode(pad, output, input.plan) {
+            self.refuse(output, &pad.name(), &error);
             drain(pad);
+        }
+    }
+
+    /// Without its video a unit never shows a frame, and only a frame that stops would
+    /// tell that it ended.
+    fn refuse(&self, output: &str, track: &str, error: &EngineError) {
+        cerastream_core::jlog!(Error, "SRT input cannot play its {track} track: {error}");
+        if output == VIDEO {
+            self.imp().broken.store(true, Ordering::Release);
         }
     }
 
@@ -261,20 +269,24 @@ impl SrtUnit {
     /// to the next one here. Some publishers repeat an outdated list to every new reader:
     /// reconnecting for this would never end.
     fn lose_track(&self, pad: &gst::Pad, plan: PlatformPlan) {
-        let imp = self.imp();
-        let (next, held) = {
-            let mut tracks = imp.audio.lock();
+        // Closing removes every pad too, and the unit then takes its elements down itself.
+        if matches!(self.pending_state(), gst::State::Ready | gst::State::Null) {
+            return;
+        }
+        let next = {
+            let mut tracks = self.imp().audio.lock();
             tracks.spare.retain(|(spare, _)| spare != pad);
             if tracks.used.as_ref() != Some(pad) {
                 return;
             }
-            tracks.used = None;
-            if tracks.spare.is_empty() {
-                return;
-            }
-            let (next, held) = tracks.spare.remove(0);
-            tracks.used = Some(next.clone());
-            (next, held)
+            tracks.failed = false;
+            let next = (!tracks.spare.is_empty()).then(|| tracks.spare.remove(0));
+            tracks.used = next.as_ref().map(|(next, _)| next.clone());
+            next
+        };
+        self.retire(track_name(AUDIO, pad));
+        let Some((next, held)) = next else {
+            return;
         };
         match self.decode(&next, AUDIO, plan) {
             Ok(()) => {
@@ -282,8 +294,23 @@ impl SrtUnit {
                     next.remove_probe(held);
                 }
             }
-            Err(error) => refused(&next, &error),
+            Err(error) => self.refuse(AUDIO, &next.name(), &error),
         }
+    }
+
+    /// Close a track nobody uses, away from the reader's thread: its queue can still be
+    /// handing over a frame the switch holds.
+    fn retire(&self, track: String) {
+        self.call_async(move |unit| {
+            // The decoder lets go of the queue's thread before that is waited for.
+            for role in ["decode", "parse", "queue"] {
+                if let Some(element) = unit.by_name(&format!("{track}_{role}")) {
+                    element.set_locked_state(true);
+                    let _ = element.set_state(gst::State::Null);
+                    let _ = unit.remove(&element);
+                }
+            }
+        });
     }
 
     fn decode(&self, pad: &gst::Pad, output: &str, plan: PlatformPlan) -> Result<(), EngineError> {
@@ -309,14 +336,12 @@ impl SrtUnit {
             _ => return Err(EngineError::Internal("queue has no pads".into())),
         };
         if audio {
-            let (owner, name) = (self.downgrade(), name.clone());
+            let owner = self.downgrade();
             entry.add_probe(
                 gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
                 move |_, _| match owner.upgrade() {
                     // Its error must not travel up to the reader and take the video along.
-                    Some(unit) if unit.imp().audio.lock().failed.contains(&name) => {
-                        gst::PadProbeReturn::Drop
-                    }
+                    Some(unit) if unit.imp().audio.lock().failed => gst::PadProbeReturn::Drop,
                     _ => gst::PadProbeReturn::Ok,
                 },
             );
@@ -343,8 +368,7 @@ impl SrtUnit {
             Ok(())
         });
         if linked.is_err() {
-            let _ = queue.set_state(gst::State::Null);
-            let _ = self.remove(&queue);
+            self.retire(name);
         }
         linked
     }
@@ -385,7 +409,7 @@ impl SrtUnit {
                 return;
             };
             if let Err(error) = unit.expose(&output, &name, decoded) {
-                cerastream_core::jlog!(Error, "SRT input output: {error}");
+                unit.refuse(&output.name(), &name, &error);
             }
         });
         decode
@@ -406,14 +430,6 @@ fn drain(pad: &gst::Pad) -> Option<gst::PadProbeId> {
     )
 }
 
-fn refused(pad: &gst::Pad, error: &EngineError) {
-    cerastream_core::jlog!(
-        Error,
-        "SRT input cannot play its {} track: {error}",
-        pad.name()
-    );
-}
-
 fn internal(what: &str, error: &dyn std::fmt::Display) -> EngineError {
     EngineError::Internal(format!("{what}: {error}"))
 }
@@ -423,33 +439,83 @@ mod tests {
     use super::*;
     use cerastream_hal::HardwareKind;
 
-    #[test]
-    fn a_replaced_sound_track_cannot_take_the_output_back() {
+    fn unit(kind: HardwareKind) -> SrtUnit {
         gst::init().unwrap();
-        let unit = SrtUnit::build(&SrtInput {
+        SrtUnit::build(&SrtInput {
             port: 4001,
-            plan: PlatformPlan::new(HardwareKind::Generic),
+            plan: PlatformPlan::new(kind),
             audio: true,
             codec: None,
             refuse_start: Arc::default(),
         })
-        .unwrap();
-        let opus = gst::Caps::builder("audio/x-opus").build();
+        .unwrap()
+    }
+
+    fn caps(media: &str) -> gst::Caps {
+        gst::Caps::builder(media).build()
+    }
+
+    fn decoder(unit: &SrtUnit, track: &str) -> gst::Element {
+        unit.by_name(&format!("srt_{track}_decode")).unwrap()
+    }
+
+    #[test]
+    fn a_replaced_sound_track_cannot_touch_the_one_in_use() {
+        let unit = unit(HardwareKind::Generic);
+        let opus = caps("audio/x-opus");
         let old = SrtUnit::announce(&unit, "audio_0_0042", &opus);
+        let replaced = decoder(&unit, "audio_audio_0_0042");
         SrtUnit::announce(&unit, "audio_1_0042", &opus);
         SrtUnit::demux(&unit).emit_by_name::<()>("pad-removed", &[&old]);
-        let decoded = |track: &str| {
+        let used = decoder(&unit, "audio_audio_1_0042");
+        let ready = |decoder: &gst::Element| {
             let sound = gst::ElementFactory::make("identity").build().unwrap();
             unit.add(&sound).unwrap();
             let sound = sound.static_pad("src").unwrap();
-            let decoder = unit.by_name(&format!("srt_audio_{track}_decode")).unwrap();
             decoder.emit_by_name::<()>("pad-added", &[&sound]);
             sound
         };
-        let current = decoded("audio_1_0042");
-        decoded("audio_0_0042");
+        let current = ready(&used);
+        ready(&replaced);
         let output = unit.output(AUDIO).unwrap().downcast::<gst::GhostPad>();
         assert_eq!(output.unwrap().target(), Some(current));
+
+        let late = gst::ElementFactory::make("identity")
+            .name("srt_audio_audio_0_0042_late")
+            .build()
+            .unwrap();
+        unit.add(&late).unwrap();
+        gst::element_error!(late, gst::StreamError::Failed, ("a late error"));
+        assert!(
+            !unit.imp().audio.lock().failed,
+            "the new track is not blamed"
+        );
+        gst::element_error!(used, gst::StreamError::Failed, ("its own error"));
+        assert!(unit.imp().audio.lock().failed);
+        assert!(!unit.broken());
         unit.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn video_that_cannot_be_shown_ends_its_input_and_sound_does_not() {
+        let refused = unit(HardwareKind::Rk3588);
+        SrtUnit::announce(&refused, "audio_0_0042", &caps("audio/x-opus"));
+        assert!(!refused.broken(), "the video plays on without it");
+        SrtUnit::announce(&refused, "video_0_0041", &caps("video/x-vp9"));
+        assert!(refused.broken(), "nothing decodes it");
+
+        let unshown = unit(HardwareKind::Generic);
+        SrtUnit::announce(&unshown, "video_0_0041", &caps("video/x-h264"));
+        assert!(!unshown.broken());
+        let [media, taken] = ["identity", "fakesink"]
+            .map(|factory| gst::ElementFactory::make(factory).build().unwrap());
+        unshown.add_many([&media, &taken]).unwrap();
+        media.link(&taken).unwrap();
+        decoder(&unshown, "video_video_0_0041")
+            .emit_by_name::<()>("pad-added", &[&media.static_pad("src").unwrap()]);
+        assert!(unshown.broken(), "its decoder has no way out");
+        for unit in [refused, unshown] {
+            unit.set_state(gst::State::Null).unwrap();
+        }
     }
 }

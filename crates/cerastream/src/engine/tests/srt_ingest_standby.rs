@@ -4,6 +4,7 @@
 //! A real engine session reads a real SRT listener. The picture is judged on the raw
 //! frames that reach the encoder: the publisher sends white, standby is black.
 
+use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
@@ -16,11 +17,12 @@ use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::CaptureState;
-use cerastream_ipc::messages::{ChangeConfigParams, StartParams};
+use cerastream_ipc::messages::{ChangeConfigParams, ConfigChangePhase, StartParams};
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gstreamer::{self as gst, prelude::*};
 use serde_json::json;
 
+use super::composition::STEP_HELD;
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::network::srt_unit::{SrtInput, SrtUnit};
 use super::platform_plan::PlatformPlan;
@@ -262,6 +264,32 @@ fn wait_for<T: PartialEq + std::fmt::Debug>(seen: &mpsc::Receiver<T>, expected: 
     }
 }
 
+fn params(pipeline: &str) -> StartParams {
+    serde_json::from_value(json!({
+        "pipeline": pipeline,
+        "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+        "bitrate": {"min_bitrate": 500, "max_bitrate": 2000, "balancer": "fixed"},
+        "audio": {"codec": "opus"}
+    }))
+    .unwrap()
+}
+
+/// Runs `test` again in a process of its own, for what changes GStreamer's registry.
+fn in_own_process(test: &str) -> bool {
+    const ALONE: &str = "CERASTREAM_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg(format!("engine::srt_ingest_standby_tests::{test}"))
+        .env(ALONE, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{test} failed on its own");
+    true
+}
+
 impl Program {
     async fn start(gateway: &Gateway) -> Self {
         let program = Self::try_start(gateway.port)
@@ -273,13 +301,7 @@ impl Program {
 
     async fn try_start(port: u16) -> Result<Self, EngineError> {
         let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
-        let params: StartParams = serde_json::from_value(json!({
-            "pipeline": "srt",
-            "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
-            "bitrate": {"min_bitrate": 500, "max_bitrate": 2000, "balancer": "fixed"},
-            "audio": {"codec": "opus"}
-        }))
-        .unwrap();
+        let params = params("srt");
         let (picture, pictures) = mpsc::channel();
         let (sound, sounds) = mpsc::channel();
         let (delay, delays) = mpsc::channel();
@@ -367,6 +389,30 @@ impl Program {
         wait_for(&self.sounds, &expected, why);
     }
 
+    /// What the program sounds like from now on, not what it sent before.
+    fn hears_only(&self, expected: Sound, why: &str) {
+        while self.sounds.try_recv().is_ok() {}
+        for _ in 0..100 {
+            let sound = self.sounds.recv_timeout(BOUND).unwrap();
+            assert_eq!(sound, expected, "{why}");
+        }
+    }
+
+    /// Hold a rebuild at `step`: before it is admitted (`false`) or once it is (`true`).
+    fn hold(
+        &self,
+        step: &'static str,
+        admitted: bool,
+    ) -> (tokio::sync::oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let pipeline = self.in_session(|session| session.pipeline.clone());
+        STEP_HELD
+            .lock()
+            .push((pipeline, step, admitted, (entered_tx, resume_rx)));
+        (entered, resume)
+    }
+
     fn wait_until(&self, why: &str, done: impl Fn(&super::Session) -> bool) {
         let deadline = std::time::Instant::now() + BOUND;
         while !done(self.engine.inner.lock().session.as_ref().unwrap()) {
@@ -407,15 +453,22 @@ impl Program {
     }
 
     async fn apply_is_refused(&self) {
-        let change = ChangeConfigParams {
+        let other_size = ChangeConfigParams {
             resolution: Some("1280x720".into()),
             ..Default::default()
         };
-        let refused = self.engine.change_config(change).await;
-        assert!(
-            matches!(&refused, Err(EngineError::ParamsInvalid(why)) if why.starts_with("srt-input-unavailable:")),
-            "{refused:?}"
-        );
+        let other_source = ChangeConfigParams {
+            pipeline: Some("test".into()),
+            ..Default::default()
+        };
+        for change in [other_size, other_source] {
+            let refused = self.engine.change_config(change).await.unwrap_err();
+            assert_eq!(
+                refused.rpc_data(),
+                Some(json!({"reason": "srt-input-unavailable"})),
+                "{refused:?}"
+            );
+        }
     }
 
     fn auto_resume(&self) -> Option<bool> {
@@ -461,8 +514,20 @@ async fn a_publisher_that_leaves_is_covered_by_black_and_comes_back() {
     program.wait_for_sound(Sound::Tone, "the publisher is live");
 
     gateway.leave();
+    let left = std::time::Instant::now();
     program.wait_for(Picture::Black, "the publisher left");
+    // 1.5 s by design; the rest is room for a busy host.
+    assert!(
+        left.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        left.elapsed()
+    );
     program.wait_for_sound(Sound::Silence, "the publisher left");
+    program.hears_only(Sound::Silence, "nobody publishes");
+    let sent = program.in_session(|session| session.gate_sample().frames);
+    program.wait_until("the encoded stream goes on", |session| {
+        session.gate_sample().frames >= sent + 30
+    });
     assert_eq!(
         program.active(),
         (STANDBY_LEG_ID.to_string(), Some(CaptureState::Standby))
@@ -543,21 +608,18 @@ async fn a_publisher_that_lists_its_video_late_is_not_reconnected_forever() {
         unit,
         "nothing was lost, so nothing is replaced"
     );
-    let replaced = unit
-        .iterate_elements()
-        .into_iter()
-        .map(Result::unwrap)
-        .find(|element| {
-            element.name().starts_with("srt_audio_")
-                && element.name().ends_with("_queue")
-                && !element.static_pad("sink").unwrap().is_linked()
-        })
-        .expect("the replaced sound track");
-    gst::element_error!(replaced, gst::StreamError::Failed, ("a late error"));
+    program.wait_until("the replaced sound track is closed", |_| {
+        let children = unit.children();
+        let tracks = children.iter().filter(|element| {
+            let name = element.name();
+            name.starts_with("srt_audio_") && name.ends_with("_queue")
+        });
+        tracks.count() == 1
+    });
     while program.sounds.try_recv().is_ok() {}
     for _ in 0..200 {
         let sound = program.sounds.recv_timeout(BOUND).unwrap();
-        assert_eq!(sound, Sound::Tone, "the new track is not blamed");
+        assert_eq!(sound, Sound::Tone, "the new track plays on");
     }
     program.stop().await;
 }
@@ -576,7 +638,10 @@ async fn a_publisher_returns_with_its_sound_removed_and_added() {
         program.wait_for(Picture::Black, "the publisher left");
         assert!(gateway.publish(media));
         program.wait_for(Picture::Publisher, "the publisher returned");
-        program.wait_for_sound(sound, "the publisher returned");
+        if sound == Sound::Tone {
+            program.wait_for_sound(sound, "the publisher returned");
+        }
+        program.hears_only(sound, "the publisher returned");
     }
     program.stop().await;
 }
@@ -589,7 +654,7 @@ async fn a_publisher_without_sound_starts_and_keeps_a_silent_track() {
         video_listed_late: false,
     });
     let program = Program::start(&gateway).await;
-    program.wait_for_sound(Sound::Silence, "the publisher has no sound");
+    program.hears_only(Sound::Silence, "the publisher has no sound");
     program.stop().await;
 }
 
@@ -637,6 +702,9 @@ async fn a_reader_error_or_changed_track_list_replaces_the_input_and_nothing_els
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sound_nobody_can_decode_never_takes_the_picture() {
+    if in_own_process("sound_nobody_can_decode_never_takes_the_picture") {
+        return;
+    }
     let gateway = Gateway::publishing();
     let decoder = gst::ElementFactory::find("opusdec").unwrap();
     decoder.set_rank(gst::Rank::NONE);
@@ -723,10 +791,21 @@ async fn an_apply_during_a_loss_is_refused_and_the_stream_stays_up() {
         !program.in_session(|session| session.gate_sample().playing),
         "black proves nothing about a config"
     );
+    program.engine.known_good_tick();
+    let unproven = || program.engine.known_good.lock().has_candidate();
+    assert!(unproven(), "nor makes it one to come back to");
     program.apply_is_refused().await;
     assert_eq!(program.active().0, STANDBY_LEG_ID);
     assert!(gateway.publish(H264_WITH_SOUND));
     program.wait_for(Picture::Publisher, "the publisher returned");
+    for _ in 0..300 {
+        program.engine.known_good_tick();
+        if !unproven() {
+            break;
+        }
+        program.pictures.recv_timeout(BOUND).unwrap();
+    }
+    assert!(!unproven(), "the publisher's own video does");
     program.stop().await;
 }
 
@@ -745,13 +824,92 @@ async fn a_start_with_nobody_publishing_fails_within_its_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stop_wins_over_a_loss_and_its_rebuild() {
+async fn stop_takes_over_a_rebuild_at_every_step() {
+    for (step, admitted) in [
+        ("srt-close", false),
+        ("srt-close", true),
+        ("srt-attach", false),
+        ("srt-attach", true),
+    ] {
+        let mut gateway = Gateway::publishing();
+        let program = Program::start(&gateway).await;
+        let (entered, resume) = program.hold(step, admitted);
+        gateway.leave();
+        tokio::time::timeout(BOUND, entered)
+            .await
+            .expect("the rebuild begins")
+            .unwrap();
+        let mut stop = Box::pin(program.engine.stop(None));
+        let waits =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(stop.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(waits, "{step} {admitted}: Stop waits for the rebuild");
+        assert!(
+            program.engine.inner.lock().session.is_none(),
+            "{step} {admitted}: the stream is taken down meanwhile"
+        );
+        resume.send(()).unwrap();
+        tokio::time::timeout(BOUND, stop)
+            .await
+            .expect("Stop ends")
+            .unwrap();
+        assert!(program.engine.inner.lock().session.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_an_input_nobody_publishes_to_returns_to_the_old_stream() {
     let mut gateway = Gateway::publishing();
-    let program = Program::start(&gateway).await;
     gateway.leave();
-    program.wait_for(Picture::Black, "the publisher left");
-    // The tick that chose black is now replacing the input.
-    program.stop().await;
+    let port = gateway.port;
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let builds = Arc::new(parking_lot::Mutex::new(vec!["test", "srt", "test"]));
+    let (owner, left) = (Arc::downgrade(&engine), Arc::clone(&builds));
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("engine owns its factory");
+        let pipeline = left.lock().pop().expect("one change and one way back");
+        let mut session =
+            engine.build_session_with_audio_backend(&params(pipeline), AudioBackend::Alsa)?;
+        session.transport = Arc::new(NullTransport);
+        if let Some(srt) = session.srt.as_mut() {
+            srt.retarget(port);
+        }
+        Ok(session)
+    }));
+    engine.start(params("test")).await.unwrap();
+    engine.known_good.lock().confirm_candidate();
+    let change = ChangeConfigParams {
+        pipeline: Some("srt".into()),
+        ..Default::default()
+    };
+    let result = engine.change_config(change).await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert!(builds.lock().is_empty());
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("the stream goes on");
+        assert!(session.srt.is_none() && session.gate_sample().satisfied());
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[test]
+fn a_network_input_that_cannot_be_built_fails_the_start() {
+    if in_own_process("a_network_input_that_cannot_be_built_fails_the_start") {
+        return;
+    }
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    for (pipeline, part) in [("srt", "tsdemux"), ("rtmp", "flvdemux")] {
+        let build =
+            || engine.build_session_with_audio_backend(&params(pipeline), AudioBackend::Alsa);
+        drop(build().expect("it can be built here"));
+        gst::Registry::get().remove_feature(&gst::ElementFactory::find(part).unwrap());
+        let error = build()
+            .map(|_| ())
+            .expect_err("no test pattern in its place");
+        assert!(error.to_string().contains(part), "{error}");
+    }
 }
 
 #[test]

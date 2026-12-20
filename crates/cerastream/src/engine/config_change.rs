@@ -168,13 +168,6 @@ impl Drop for ChangeClaim {
     }
 }
 
-fn rebuilds_srt(params: &StartParams) -> bool {
-    super::capture::capture_intent_from_pipeline(&params.pipeline)
-        .ok()
-        .and_then(super::capture::network_leg)
-        .is_some_and(|(_, kind)| matches!(kind, InputKind::SrtIngest { .. }))
-}
-
 impl Engine {
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     pub(crate) async fn change_config_impl(
@@ -318,21 +311,16 @@ impl Engine {
         // verdict refuses `applying`, which otherwise goes out in this section.
         {
             let mut inner = self.inner.lock();
-            // The candidate and its rollback would both wait for a publisher that is not
-            // there, and the stream would end.
-            if rebuilds_srt(&projection)
-                && inner.session.as_ref().is_some_and(|session| {
-                    session
-                        .srt
-                        .as_ref()
-                        .is_some_and(|srt| srt.has_no_video(std::time::Instant::now()))
-                })
+            // Even a change to another source may have to come back to this one, which
+            // cannot start without its publisher, and then the stream would end.
+            let now = std::time::Instant::now();
+            if inner
+                .session
+                .as_ref()
+                .and_then(|session| session.srt.as_ref())
+                .is_some_and(|srt| srt.has_no_video(now))
             {
-                return Err(EngineError::ParamsInvalid(
-                    "srt-input-unavailable: the SRT input has no video; apply this change once \
-                     its publisher is back"
-                        .to_string(),
-                ));
+                return Err(EngineError::SrtInputUnavailable);
             }
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming

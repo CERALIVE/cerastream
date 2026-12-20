@@ -1308,13 +1308,12 @@ value, distinct from `decoder` (the runtime GStreamer decode *element* name, e.g
   mapping, seeded at session build.
 - **Network leg** (RTMP / SRT): from the demuxed / pre-decode caps at pad-link time.
   RTMP `flvdemux` exposes the ENCODED video pad directly, so its caps are read at
-  `pad-added`. The SRT leg is `srtsrc → decodebin`, whose `pad-added` exposes only
-  DECODED (raw) pads — so the encoded type is captured PRE-DECODE via decodebin's
-  `autoplug-continue` signal (the first `video/x-h264`/`video/x-h265` caps), never
-  the raw pad. Because the caps resolve only after the publisher connects — possibly
-  after the initial streaming status — the engine holds `input_codec` as
-  session-level state and publishes exactly ONE fresh streaming status the first
-  time the caps resolve (event-driven self-repair, not a periodic tick).
+  `pad-added`. So does the SRT leg's `tsdemux`. Because the caps resolve only after the
+  publisher connects — possibly after the initial streaming status — the engine holds
+  `input_codec` as session-level state and publishes exactly ONE fresh streaming status the first
+  time the caps resolve (event-driven self-repair, not a periodic tick). An SRT input
+  that is rebuilt after a loss resolves and publishes again, since its publisher may
+  return with another codec.
 - **Raw capture** (HDMI / Camlink) and **caps-not-yet-known**: absent (never
   fabricated).
 
@@ -2305,7 +2304,7 @@ Merge the producer on main before updating the consumer pin. Never link a siblin
 | `0.30.0` (bindings `2026.12.1`) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. `change-receipt`: a `change-config` `receipt` kept under its exact key, read by `get-change-receipt` and retired by `ack-change-receipt`. |
 | `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
-| `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. |
+| `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. A `change-config` while the SRT input has no video is refused before anything stops, with `cerastream.params.invalid` and `data.reason: "srt-input-unavailable"`. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

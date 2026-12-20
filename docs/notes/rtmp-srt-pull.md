@@ -36,9 +36,11 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   replaced sound track hands over to the next one inside the same unit: some publishers
   repeat an outdated track list to every new reader, so reconnecting would never end.
 - Start needs a decoded video frame within its existing limit: black and silence flow
-  without a publisher and prove nothing. A `change-config` that would rebuild the session
-  is refused with `srt-input-unavailable` while the input has no video, because the
-  candidate and its rollback would both wait for a publisher that is not there.
+  without a publisher and prove nothing. An RTMP or SRT input that cannot be built fails
+  the Start, so no test pattern goes on air in its place.
+- A `change-config` is refused with `srt-input-unavailable` while the input has no video,
+  also one to another source: if that source failed, the engine would have to come back to
+  a publisher that is not there, and the stream would end.
 - Both switches are told the input's latency up front (`min-upstream-latency`). Silence
   flows before the publisher's tracks exist, and without it the first pictures would leave
   that much early.

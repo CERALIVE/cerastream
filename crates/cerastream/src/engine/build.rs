@@ -84,25 +84,6 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     }
 }
 
-/// An ingest that cannot be built leaves the session to its other legs.
-fn keep_network_leg(
-    legs: &mut Vec<Leg>,
-    source: cerastream_core::graph::SourceKind,
-    spliced: Result<(gst::Pad, Option<super::network::standby::SrtLeg>), EngineError>,
-) -> Option<super::network::standby::SrtLeg> {
-    let id = source.as_str();
-    match spliced {
-        Ok((pad, srt)) => {
-            legs.push(passive_leg(id.to_string(), pad));
-            srt
-        }
-        Err(e) => {
-            cerastream_core::jlog!(Error, "network ingest '{id}' unavailable, skipping: {e}");
-            None
-        }
-    }
-}
-
 fn realized_program_elements(
     graph: &RealizedGraph,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
@@ -409,7 +390,7 @@ impl Engine {
                     },
                     preview_encode.realized(),
                 );
-                let spliced = splice_network_leg(
+                let (pad, leg) = splice_network_leg(
                     &pipeline,
                     &switch,
                     &mux,
@@ -420,8 +401,9 @@ impl Engine {
                     Arc::clone(&audio_delay_ms),
                     Some(Arc::new(codec_cell.for_engine(self))),
                     self.plan,
-                );
-                srt = keep_network_leg(&mut legs, source_kind, spliced);
+                )?;
+                legs.push(passive_leg(source_kind.as_str().to_string(), pad));
+                srt = leg;
             } else if !matches!(intent, CaptureIntent::TestPattern) {
                 let cameras = self.start_cameras(resolved.probed.get());
                 let selected = params
