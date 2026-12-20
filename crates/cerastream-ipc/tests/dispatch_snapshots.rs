@@ -41,6 +41,7 @@ use cerastream_ipc::messages::{
     SwitchInputResult, VideoSourceCap,
 };
 use cerastream_ipc::protocol::{ErrorResponse, RequestId, Response};
+use cerastream_ipc::start_attempt::FencePrepare;
 
 // --- scripted mock engine ---------------------------------------------------
 
@@ -66,6 +67,14 @@ struct ScriptedEngine {
 
 #[async_trait]
 impl EngineControl for ScriptedEngine {
+    fn fence_prepare(&self, key: FencePrepare) -> Result<(), EngineError> {
+        if key.prepare_handle.0.get() == 1 {
+            Ok(())
+        } else {
+            Err(EngineError::NotOwner)
+        }
+    }
+
     async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
         if let Some(e) = self.start_err.clone() {
             return Err(e);
@@ -215,6 +224,7 @@ impl EngineControl for ScriptedEngine {
             return Err(e);
         }
         Ok(GetCapabilitiesResult {
+            prepare_handle: None,
             audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
@@ -464,6 +474,26 @@ fn cases() -> Vec<Case> {
         // ---- protocol-tier diagnostics ----
         Case::pre_handshake("protocol.error.handshake_required", "stop", None),
         Case::ok_no_params("protocol.error.method_not_found", "teleport"),
+        Case::ok(
+            "fence-prepare.success",
+            "fence-prepare",
+            json!({"instance_id":RECEIPT_INSTANCE,"prepare_handle":"1"}),
+        ),
+        Case::ok(
+            "fence-prepare.error.not_owner",
+            "fence-prepare",
+            json!({"instance_id":RECEIPT_INSTANCE,"prepare_handle":"2"}),
+        ),
+        Case::ok(
+            "fence-prepare.error.invalid",
+            "fence-prepare",
+            json!({"instance_id":RECEIPT_INSTANCE,"prepare_handle":"01"}),
+        ),
+        Case::pre_handshake(
+            "fence-prepare.error.handshake_required",
+            "fence-prepare",
+            Some(json!({"instance_id":RECEIPT_INSTANCE,"prepare_handle":"1"})),
+        ),
         // ---- start ----
         Case::ok("start.success", "start", start_params()),
         Case::ok(
@@ -781,6 +811,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
         "get-audio-mix",
         "get-change-receipt",
         "ack-change-receipt",
+        "fence-prepare",
     ] {
         assert!(
             names
@@ -797,6 +828,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
         "cerastream.params.invalid",
         "cerastream.state.not_streaming",
         "cerastream.state.already_streaming",
+        "cerastream.state.not_owner",
         "cerastream.device.not_found",
         "cerastream.audio.device_not_found",
         "cerastream.bitrate.out_of_range",
@@ -831,7 +863,7 @@ fn dispatch_case_set_covers_every_method_and_error_code() {
     // The corpus size is asserted so a dropped snapshot is caught, not silently lost.
     assert_eq!(
         cases.len(),
-        49,
+        53,
         "dispatch characterization corpus size drifted"
     );
 }

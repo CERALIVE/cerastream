@@ -69,6 +69,7 @@ impl IpcServer {
                 }
                 let id = req.id.clone();
                 let capabilities_call = req.method == "get-capabilities";
+                let prepare = negotiated.is_some() && req.method == "prepare-start";
                 let scoped_start = negotiated.is_some()
                     && matches!(req.method.as_str(), "start" | "start-verified")
                     && req
@@ -93,7 +94,7 @@ impl IpcServer {
                         capabilities_call,
                         stop,
                     },
-                    scoped_start,
+                    watch_close: scoped_start || prepare,
                     start_call,
                     fut,
                 }))

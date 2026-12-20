@@ -66,7 +66,7 @@ pub struct ReloadAudioConfig {
 
 /// Deserialize a nested `Option<Option<T>>` so an ABSENT key stays distinguishable
 /// from an explicit `null` — serde's stock `Option` impl collapses both to `None`.
-fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

@@ -1,0 +1,22 @@
+{
+  "error": {
+    "error": {
+      "code": -32602,
+      "data": {
+        "code": "cerastream.params.invalid"
+      },
+      "message": "invalid preparation key"
+    },
+    "id": 1,
+    "jsonrpc": "2.0"
+  },
+  "request": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "fence-prepare",
+    "params": {
+      "instance_id": "3f2a6c1e-8d4b-4e9a-9c1f-0b7d5e6a2c48",
+      "prepare_handle": "01"
+    }
+  }
+}

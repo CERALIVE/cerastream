@@ -9,7 +9,7 @@
 pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// Wire schema version defined here and in `docs/adr/schema.md` (ADR-0002 §4).
-pub const SCHEMA_VERSION: &str = "0.33.0";
+pub const SCHEMA_VERSION: &str = "0.34.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -129,6 +129,8 @@ pub const COMPOSITION_FEATURE: &str = "composition";
 
 /// Same-connection preparation and attempt-scoped cancellation are supported.
 pub const ATTEMPT_SCOPED_START_FEATURE: &str = "attempt-scoped-start";
+/// A single-use Prepare can be fenced even without its reply.
+pub const PREPARE_START_FENCE_FEATURE: &str = "prepare-start-fence";
 /// `subscribe-events` supports a private current lifecycle snapshot.
 pub const STATUS_SNAPSHOT_FEATURE: &str = "status-snapshot";
 /// `set-meter-targets` meters each local input while idle and reports
@@ -168,7 +170,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 18] = [
+pub const ENGINE_FEATURES: [&str; 19] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -187,6 +189,7 @@ pub const ENGINE_FEATURES: [&str; 18] = [
     LIFECYCLE_AUTHORITY_FEATURE,
     CHANGE_RECEIPT_FEATURE,
     VIDEO_PASSTHROUGH_ON_FEATURE,
+    PREPARE_START_FENCE_FEATURE,
 ];
 
 #[cfg(test)]

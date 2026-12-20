@@ -1158,6 +1158,7 @@ mod tests {
     #[test]
     fn get_capabilities_result_serializes_tiers() {
         let r = GetCapabilitiesResult {
+            prepare_handle: None,
             audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
@@ -1266,6 +1267,7 @@ mod tests {
     #[test]
     fn get_capabilities_result_has_no_tier2_or_tier4() {
         let r = GetCapabilitiesResult {
+            prepare_handle: None,
             audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: false,
@@ -1328,6 +1330,7 @@ mod tests {
     #[test]
     fn get_capabilities_audio_live_switch_is_additive() {
         let r = GetCapabilitiesResult {
+            prepare_handle: None,
             audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
@@ -1391,6 +1394,7 @@ mod tests {
     #[test]
     fn get_capabilities_network_embedded_audio_is_additive() {
         let r = GetCapabilitiesResult {
+            prepare_handle: None,
             audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,
@@ -1466,6 +1470,8 @@ mod tests {
         );
 
         let mut r = decoded;
+        assert_eq!(r.prepare_handle, None);
+        assert!(!reencoded.contains("prepare_handle"));
         r.features = Some(vec!["video-passthrough".into()]);
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["features"][0], "video-passthrough");

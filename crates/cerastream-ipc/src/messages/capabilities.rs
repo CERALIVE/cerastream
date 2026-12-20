@@ -255,6 +255,13 @@ pub struct GetCapabilitiesResult {
     /// treat as "no new features" and keep the exact legacy payload behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
+    /// Absent on old peers, null if supported but unavailable on this socket.
+    #[serde(
+        default,
+        deserialize_with = "super::reload_config::double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prepare_handle: Option<Option<crate::start_attempt::PrepareHandle>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixel_paths: Option<PixelPaths>,
 }

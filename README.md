@@ -62,6 +62,11 @@ CeraLive's TypeScript client lives in [CeraUI](https://github.com/CERALIVE/CeraU
 To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 [crates/cerastream-ipc/tests/fixtures/ipc](crates/cerastream-ipc/tests/fixtures/ipc) is the conformance corpus.
 
+If the engine offers `prepare-start-fence`, save the socket's handle and the
+engine instance before sending a keyed `prepare-start`. A fresh connection
+can [fence that preparation](docs/adr/schema.md#prepare-fence) even if its
+reply never arrives. This releases a pending reservation, not a live stream.
+
 With Adaptive or AIMD, editing bitrate limits preserves the controller's
 response to congestion. A higher minimum can still raise the target.
 
