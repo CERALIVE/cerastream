@@ -54,7 +54,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
 | Stock V4L2 startup and camera inventory | [Camera discovery](docs/agents/video-discovery.md) |
 | Private plugin view and preview admission | [Service runtime](docs/systemd-interplay.md), [preview bounds](docs/PREVIEW.md) |
-| Wire capabilities and scoped Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
+| Capabilities, Prepare fence, Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
 | Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
 | PipeWire capture clock policy and bounded hand-over | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
 | ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |

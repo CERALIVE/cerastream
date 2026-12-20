@@ -431,6 +431,8 @@ impl Engine {
             .map(super::audio_backend::backend_to_wire)
             .collect();
         Ok(GetCapabilitiesResult {
+            // Only the serving connection can supply a usable handle.
+            prepare_handle: Some(None),
             audio_mix: audio_mix_ready.then_some(cerastream_ipc::messages::AudioMixCaps {
                 max_inputs: cerastream_ipc::constants::AUDIO_MIX_MAX_INPUTS,
                 max_tracks: cerastream_ipc::constants::AUDIO_MIX_MAX_TRACKS,

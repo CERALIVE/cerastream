@@ -49,6 +49,9 @@ use cerastream_ipc::messages::{
     StartParams, StartResult, StopParams, StopResult, StreamState, SwitchAudioParams,
     SwitchAudioResult, SwitchInputParams, SwitchInputResult, VideoPassthrough,
 };
+use cerastream_ipc::start_attempt::{
+    CancelStart, FencePrepare, PrepareHandle, PrepareStartResult, StartAttemptId, StartConnection,
+};
 use cerastream_ipc::EventBus;
 use cerastream_ipc::{engine::EngineControl, error::EngineError};
 use cerastream_transport::reconnect::ReconnectEpisode;
@@ -788,6 +791,8 @@ pub struct Engine {
     runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
     #[cfg(test)]
+    prepare_insert_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
     start_validation_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     start_meter_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
@@ -914,6 +919,8 @@ impl Engine {
             runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
             #[cfg(test)]
+            prepare_insert_barrier: Mutex::new(None),
+            #[cfg(test)]
             start_validation_barrier: Mutex::new(None),
             #[cfg(test)]
             start_meter_barrier: Mutex::new(None),
@@ -1018,22 +1025,35 @@ impl EngineControl for Engine {
         Ok(Some(Box::new(permit)))
     }
 
-    async fn prepare_start(
+    fn prepare_handle(
         &self,
-        connection: cerastream_ipc::start_attempt::StartConnection,
-    ) -> Result<cerastream_ipc::start_attempt::PrepareStartResult, EngineError> {
-        self.prepare_start_impl(connection)
+        connection: StartConnection,
+        issued: Option<PrepareHandle>,
+    ) -> Option<PrepareHandle> {
+        self.inner.lock().reservations.offer(connection, issued)
     }
 
-    fn start_connection_closed(&self, connection: cerastream_ipc::start_attempt::StartConnection) {
+    async fn prepare_start_with_handle(
+        &self,
+        connection: StartConnection,
+        handle: Option<PrepareHandle>,
+    ) -> Result<PrepareStartResult, EngineError> {
+        self.prepare_start_impl(connection, handle).await
+    }
+
+    fn fence_prepare(&self, key: FencePrepare) -> Result<(), EngineError> {
+        self.inner.lock().reservations.fence(key)
+    }
+
+    fn start_connection_closed(&self, connection: StartConnection) {
         self.close_start_connection(connection);
     }
 
     async fn start_attempt(
         &self,
         params: StartParams,
-        id: cerastream_ipc::start_attempt::StartAttemptId,
-        connection: cerastream_ipc::start_attempt::StartConnection,
+        id: StartAttemptId,
+        connection: StartConnection,
     ) -> Result<StartResult, EngineError> {
         self.start_attempt_impl(params, id, connection, None).await
     }
@@ -1041,18 +1061,15 @@ impl EngineControl for Engine {
     async fn start_verified_attempt(
         &self,
         params: StartParams,
-        id: cerastream_ipc::start_attempt::StartAttemptId,
-        connection: cerastream_ipc::start_attempt::StartConnection,
+        id: StartAttemptId,
+        connection: StartConnection,
         proofs: Vec<String>,
     ) -> Result<StartResult, EngineError> {
         self.start_attempt_impl(params, id, connection, Some(proofs))
             .await
     }
 
-    async fn cancel_start(
-        &self,
-        params: cerastream_ipc::start_attempt::CancelStart,
-    ) -> Result<cerastream_ipc::start_attempt::CancelStart, EngineError> {
+    async fn cancel_start(&self, params: CancelStart) -> Result<CancelStart, EngineError> {
         self.cancel_start_impl(params).await
     }
 

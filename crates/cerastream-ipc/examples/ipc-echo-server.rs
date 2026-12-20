@@ -165,6 +165,7 @@ impl EngineControl for DemoEngine {
 
     async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
         Ok(GetCapabilitiesResult {
+            prepare_handle: None,
             audio_mix: None,
             platform: PlatformCaps {
                 supports_h265: true,

@@ -210,7 +210,7 @@ event.
 
 Scoped Start is the exception to transparent reconnect: negotiate
 `attempt-scoped-start`, prepare, and submit on one physical connection.
-The server watches for EOF while a scoped Start is pending. It keeps dispatch
+The server watches for EOF during Prepare and scoped Start. It keeps dispatch
 serial, buffering at most 64 pipelined lines and 1 MiB plus the framing byte
 while waiting. Overflow closes the connection. Closure revokes this socket's
 reservations and signals cancellation before commit, not after it.
@@ -218,6 +218,12 @@ Continue cleanup on a separately handshaked socket with `cancel-start` for
 that attempt only. Device-wide `stop` is an explicit operator action, never
 an automatic fallback for an ambiguous Start. A Cancel receipt covers its
 target, not current device liveness.
+
+With [`prepare-start-fence`](schema.md#prepare-fence), the existing capability
+reply gives the connection a handle before Prepare. Keep Prepare owned by
+the connection, unlike a graph-changing job. A fresh handshaked socket can
+invalidate that handle and its pending reservation without the attempt ID.
+This does not cancel a Start that already consumed the reservation.
 
 Once admitted, graph-changing jobs outlive their reply waiters; a failed or
 blocked socket write cannot abandon a native graph. Shutdown seals job

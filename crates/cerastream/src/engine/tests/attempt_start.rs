@@ -19,6 +19,10 @@ use crate::engine::probe::NetworkCodecCell;
 
 #[path = "idle_backend_reload.rs"]
 mod idle_backend_reload;
+#[path = "mixed_peer.rs"]
+mod mixed;
+#[path = "prepare_fence.rs"]
+mod prepare_fence;
 #[path = "previous_stream.rs"]
 mod previous_stream;
 #[path = "previous_stream_queue.rs"]
@@ -33,6 +37,11 @@ mod stop_reconnect;
 mod subscriber_history;
 #[path = "verified_graph.rs"]
 mod verified_graph;
+
+#[tokio::test]
+async fn mixed_peer() {
+    mixed::run().await;
+}
 
 struct Server {
     path: PathBuf,
@@ -67,6 +76,10 @@ struct Peer {
 
 impl Peer {
     async fn connect(server: &Server) -> Self {
+        Self::handshake(server).await.0
+    }
+
+    async fn handshake(server: &Server) -> (Self, Value) {
         let (read, write) = UnixStream::connect(&server.path)
             .await
             .unwrap()
@@ -77,15 +90,14 @@ impl Peer {
             last: 0,
             history: None,
         };
-        assert_eq!(
-            peer.call(
+        let hello = peer
+            .call(
                 "hello",
-                json!({"protocol":"cerastream-ipc/1","client":"attempt-test"})
+                json!({"protocol":"cerastream-ipc/1","client":"attempt-test"}),
             )
-            .await["result"]["protocol"],
-            "cerastream-ipc/1"
-        );
-        peer
+            .await;
+        assert_eq!(hello["result"]["protocol"], "cerastream-ipc/1");
+        (peer, hello["result"]["instance_id"].clone())
     }
 
     async fn send(&mut self, method: &str, params: Value) {

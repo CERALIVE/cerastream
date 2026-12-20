@@ -51,7 +51,8 @@
     "audio-idle-input-meters",
     "lifecycle-authority",
     "change-receipt",
-    "video-passthrough-on"
+    "video-passthrough-on",
+    "prepare-start-fence"
   ],
   "fec_capable": true,
   "latency_range": {
@@ -68,6 +69,7 @@
     "source": "detected",
     "supports_h265": true
   },
+  "prepare_handle": null,
   "profile_catalog_version": "1.0.0",
   "sources": [
     {

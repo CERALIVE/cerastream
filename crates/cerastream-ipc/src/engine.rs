@@ -23,6 +23,7 @@ use crate::messages::{
     StopParams, StopResult, SwitchAudioParams, SwitchAudioResult, SwitchInputParams,
     SwitchInputResult,
 };
+use crate::start_attempt::{FencePrepare, PrepareHandle, PrepareStartResult, StartConnection};
 
 /// The control surface the IPC server drives. Implementations carry the real
 /// engine behaviour; the IPC crate stays dispatch-only (no business logic).
@@ -49,15 +50,37 @@ pub trait EngineControl: Send + Sync + 'static {
 
     async fn prepare_start(
         &self,
-        _connection: crate::start_attempt::StartConnection,
-    ) -> Result<crate::start_attempt::PrepareStartResult, EngineError> {
+        connection: StartConnection,
+    ) -> Result<PrepareStartResult, EngineError> {
+        self.prepare_start_with_handle(connection, None).await
+    }
+
+    /// Offer one handle, or recheck the handle already issued to this socket.
+    fn prepare_handle(
+        &self,
+        _connection: StartConnection,
+        _issued: Option<PrepareHandle>,
+    ) -> Option<PrepareHandle> {
+        None
+    }
+
+    /// Never fall back to an unkeyed reservation.
+    async fn prepare_start_with_handle(
+        &self,
+        _connection: StartConnection,
+        _handle: Option<PrepareHandle>,
+    ) -> Result<PrepareStartResult, EngineError> {
+        Err(EngineError::NotOwner)
+    }
+
+    /// Success guarantees permanent invalidation of this preparation only.
+    fn fence_prepare(&self, _key: FencePrepare) -> Result<(), EngineError> {
         Err(EngineError::NotOwner)
     }
 
     /// Release unconsumed preparations and signal cancellation of any initial,
     /// uncommitted scoped Start on a closed socket. Committed streams survive.
-    /// Called only for a connection that dispatched `prepare-start`, `start` or
-    /// `start-verified`: no other connection owns state keyed by it.
+    /// Called for sockets issued a handle or dispatching scoped work.
     fn start_connection_closed(&self, _connection: crate::start_attempt::StartConnection) {}
 
     /// Every connection's close, whatever it dispatched. It runs on that

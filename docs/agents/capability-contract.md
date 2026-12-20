@@ -61,6 +61,16 @@ shutdown-only retirement as a Stop. See the same wire contract.
 new transition. Silence from an older engine is still unknown. See
 [the wire contract](../adr/schema.md#0260--current-lifecycle-snapshot).
 
+**Prepare fence (schema 0.34.0) [EXISTS; host tests only].** Negotiate
+`prepare-start-fence` alongside `attempt-scoped-start` on the launch socket.
+Use `hello.instance_id` and that reply's `prepare_handle`. A null handle
+means unavailable. Missing or invalid evidence with the token is not a
+reason to retry unkeyed. A fresh handshaked connection needs no capability
+probe to send `fence-prepare`. Check the exact pair and `fenced` outcome.
+That receipt rules out pending and later reservations for the handle, not
+a consumed Start, a live successor or other resources. See the
+[wire contract](../adr/schema.md#prepare-fence).
+
 **Attempt-scoped Start (schema 0.25.0).** Check the emitted
 `ATTEMPT_SCOPED_START_FEATURE` (`attempt-scoped-start`) before preparing or
 sending Start with an ID. That check and Start belong to the same physical
