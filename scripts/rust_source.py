@@ -167,14 +167,23 @@ def _is_test_only_cfg(attr: str) -> bool:
     m = re.match(r"cfg\s*\((.*)\)\s*$", s, re.S)  # cfg( ... ) ; NOT cfg_attr(
     if not m:
         return False
-    pred = "".join(m.group(1).split())
-    if "not(test)" in pred:
-        return False
-    if pred == "test":
-        return True
-    if pred.startswith("all(") and re.search(r"(^|[(,])test([),])", pred):
-        return True
-    return False
+    return _requires_test("".join(m.group(1).split()))
+
+
+def _requires_test(pred: str) -> bool:
+    """True iff the predicate (without spaces) can only hold when `test` does."""
+    m = re.fullmatch(r"(all|any)\((.*)\)", pred)
+    if not m:
+        return pred == "test"
+    parts, depth = [""], 0
+    for ch in m.group(2):
+        depth += (ch == "(") - (ch == ")")
+        if ch == "," and depth == 0:
+            parts.append("")
+        else:
+            parts[-1] += ch
+    needs = [_requires_test(part) for part in parts if part]
+    return any(needs) if m.group(1) == "all" else bool(needs) and all(needs)
 
 
 def _item_extent(code: str, start: int) -> int:

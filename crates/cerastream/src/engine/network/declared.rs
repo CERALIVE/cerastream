@@ -1,4 +1,9 @@
-use super::super::{encode::make, platform_plan::PlatformPlan, probe::detect_decoders};
+use super::super::{
+    encode::{make, property_error},
+    platform_plan::PlatformPlan,
+    probe::detect_decoders,
+};
+use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{select_decoder, DecoderCodec};
 use cerastream_ipc::error::EngineError;
@@ -28,6 +33,8 @@ fn plan_with(
         "audio/mpeg" if matches!(structure.get::<i32>("mpegversion"), Ok(2 | 4)) => {
             return Ok(("aacparse", "avdec_aac".into()));
         }
+        // A transport stream holds whole packets already, and opusparse refuses valid 5.1 ones.
+        "audio/x-opus" => return Ok(("identity", "opusdec".into())),
         _ => {
             return Err(EngineError::ParamsInvalid(format!(
                 "unsupported network input caps: {caps}"
@@ -46,37 +53,63 @@ pub(super) fn link_pad(
     platform: PlatformPlan,
 ) -> Result<(), EngineError> {
     let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-    let (parser, decoder) = plan(&caps, platform)?;
+    let expose = |decoded: &gst::Pad| {
+        decoded
+            .link(dest)
+            .map(|_| ())
+            .map_err(|error| EngineError::Internal(format!("link decoded pad: {error}")))
+    };
+    let feed = |sink: &gst::Pad| {
+        pad.link(sink)
+            .map(|_| ())
+            .map_err(|error| EngineError::Internal(format!("link encoded pad: {error}")))
+    };
+    decode(pipeline.upcast_ref(), &caps, platform, None, expose, feed)
+}
+
+/// Build the declared decoder for `caps` in `bin`: `expose` takes its output before
+/// `feed` may send it anything.
+pub(super) fn decode(
+    bin: &gst::Bin,
+    caps: &gst::Caps,
+    platform: PlatformPlan,
+    name: Option<&str>,
+    expose: impl FnOnce(&gst::Pad) -> Result<(), EngineError>,
+    feed: impl FnOnce(&gst::Pad) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let (parser, decoder) = plan(caps, platform)?;
     let parser = make(parser)?;
     let decoder = make(&decoder)?;
+    if let Some(name) = name {
+        for (element, role) in [(&parser, "parse"), (&decoder, "decode")] {
+            element
+                .set_property_checked("name", format!("{name}_{role}"))
+                .map_err(property_error)?;
+        }
+    }
     let sink = parser
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("declared parser has no sink".into()))?;
     let source = decoder
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("declared decoder has no source".into()))?;
-    pipeline
-        .add_many([&parser, &decoder])
+    bin.add_many([&parser, &decoder])
         .map_err(|error| EngineError::Internal(format!("add declared decode: {error}")))?;
     let result = (|| {
         super::super::encode::link(&parser, &decoder)?;
-        source
-            .link(dest)
-            .map_err(|error| EngineError::Internal(format!("link decoded pad: {error}")))?;
+        expose(&source)?;
         decoder
             .sync_state_with_parent()
             .map_err(|error| EngineError::Internal(format!("sync decoder: {error}")))?;
         parser
             .sync_state_with_parent()
             .map_err(|error| EngineError::Internal(format!("sync parser: {error}")))?;
-        pad.link(&sink)
-            .map_err(|error| EngineError::Internal(format!("link encoded pad: {error}")))?;
-        Ok(())
+        feed(&sink)
     })();
     if result.is_err() {
         let _ = parser.set_state(gst::State::Null);
         let _ = decoder.set_state(gst::State::Null);
-        let _ = pipeline.remove_many([&parser, &decoder]);
+        let _ = bin.remove_many([&parser, &decoder]);
     }
     result
 }
@@ -86,6 +119,7 @@ mod tests {
     use super::*;
     use cerastream_hal::HardwareKind;
     use std::str::FromStr;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn declared_video_never_falls_back_or_phantom_selects() {
@@ -118,19 +152,23 @@ mod tests {
     }
 
     #[test]
-    fn aac_is_explicit_and_other_audio_is_refused() {
+    fn aac_and_opus_are_explicit_and_other_audio_is_refused() {
         gst::init().unwrap();
-        for version in [2, 4] {
+        for (caps, parser, decoder) in [
+            ("audio/mpeg,mpegversion=2", "aacparse", "avdec_aac"),
+            ("audio/mpeg,mpegversion=4", "aacparse", "avdec_aac"),
+            ("audio/x-opus", "identity", "opusdec"),
+        ] {
             assert_eq!(
                 plan(
-                    &gst::Caps::from_str(&format!("audio/mpeg,mpegversion={version}")).unwrap(),
+                    &gst::Caps::from_str(caps).unwrap(),
                     PlatformPlan::new(HardwareKind::Rk3588)
                 )
                 .unwrap(),
-                ("aacparse", "avdec_aac".into())
+                (parser, decoder.into())
             );
         }
-        for caps in ["audio/mpeg,mpegversion=1", "audio/x-opus", "audio/x-raw"] {
+        for caps in ["audio/mpeg,mpegversion=1", "audio/x-ac3", "audio/x-raw"] {
             assert!(matches!(
                 plan(
                     &gst::Caps::from_str(caps).unwrap(),
@@ -142,26 +180,108 @@ mod tests {
     }
 
     #[test]
-    fn only_island_srt_uses_an_explicit_demuxer() {
+    fn opus_sound_is_heard_on_the_island() {
+        for encoded in [
+            "audio/x-raw,channels=2 ! opusenc",
+            "audio/x-raw,channels=6,channel-mask=(bitmask)0x3f ! \
+             opusenc bitrate=512000 bitrate-type=cbr",
+        ] {
+            let loudest = loudest_after_decoding(encoded);
+            assert!(loudest > -20.0, "only {loudest} dB came out of {encoded}");
+        }
+    }
+
+    fn loudest_after_decoding(encoded: &str) -> f64 {
         gst::init().unwrap();
-        let kind = cerastream_core::sources::InputKind::SrtIngest { port: 4001 };
+        let pipeline = gst::parse::launch(&format!(
+            "audiotestsrc num-buffers=50 ! {encoded} name=encoder  \
+             level name=level ! fakesink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let audit = cerastream_core::graph::Rk3588PipelineAudit::install(&pipeline);
+        let [encoder, level] = ["encoder", "level"].map(|name| pipeline.by_name(name).unwrap());
+        decode(
+            pipeline.upcast_ref(),
+            &gst::Caps::from_str("audio/x-opus,channel-mapping-family=0").unwrap(),
+            PlatformPlan::new(HardwareKind::Rk3588),
+            None,
+            |decoded| {
+                decoded.link(&level.static_pad("sink").unwrap()).unwrap();
+                Ok(())
+            },
+            |sink| {
+                encoder.static_pad("src").unwrap().link(sink).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut loudest = f64::NEG_INFINITY;
+        let bus = pipeline.bus().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(message) = bus.timed_pop(gst::ClockTime::try_from(left).unwrap()) else {
+                break Err("the sound does not end".to_string());
+            };
+            match message.view() {
+                gst::MessageView::Eos(_) => break Ok(()),
+                gst::MessageView::Error(error) => break Err(error.error().to_string()),
+                gst::MessageView::Element(element) => {
+                    let peak = element.structure().and_then(|s| {
+                        let peaks = s.get::<gst::glib::ValueArray>("peak").ok()?;
+                        peaks.first()?.get::<f64>().ok()
+                    });
+                    loudest = peak.map_or(loudest, |peak| loudest.max(peak));
+                }
+                _ => {}
+            }
+        };
+        pipeline.set_state(gst::State::Null).unwrap();
+        ended.unwrap();
+        audit.violation().unwrap();
+        loudest
+    }
+
+    #[test]
+    fn only_island_srt_uses_declared_decoders() {
+        use super::super::srt_unit::{SrtInput, SrtUnit};
+        gst::init().unwrap();
         for platform in [
             HardwareKind::Generic,
             HardwareKind::N100,
             HardwareKind::Jetson,
             HardwareKind::Rk3588,
         ] {
-            let (demux, _) = super::super::decode_path(PlatformPlan::new(platform));
-            let (source, element) =
-                super::super::network_source_elements_with(&kind, demux).unwrap();
-            assert_eq!(source.factory().unwrap().name(), "srtsrc");
-            assert_eq!(
-                element.factory().unwrap().name(),
-                match platform {
-                    HardwareKind::Rk3588 => "tsdemux",
-                    _ => "decodebin",
-                }
+            let unit = SrtUnit::build(&SrtInput {
+                port: 4001,
+                plan: PlatformPlan::new(platform),
+                audio: false,
+                codec: None,
+                refuse_start: Default::default(),
+            })
+            .unwrap();
+            SrtUnit::announce(
+                &unit,
+                "video_0_0041",
+                &gst::Caps::from_str("video/x-h264").unwrap(),
             );
+            let factories: Vec<String> = unit
+                .iterate_recurse()
+                .into_iter()
+                .filter_map(|element| Some(element.unwrap().factory()?.name().to_string()))
+                .collect();
+            for expected in ["srtsrc", "tsdemux"] {
+                assert!(factories.iter().any(|f| f == expected), "{factories:?}");
+            }
+            assert_eq!(
+                factories.iter().any(|factory| factory == "decodebin"),
+                platform != HardwareKind::Rk3588,
+                "{platform:?}: {factories:?}"
+            );
+            unit.set_state(gst::State::Null).unwrap();
         }
     }
 }

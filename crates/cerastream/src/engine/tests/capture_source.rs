@@ -19,13 +19,15 @@ use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
 
 use super::capture::resolve::{requested_capture_mode, resolve_input_kind_in_mode};
 use super::capture::{capture_leg_spec, CaptureLegBuild};
+use super::network::srt_unit::{SrtInput, SrtUnit};
+use super::platform_plan::PlatformPlan;
+use super::srt_source;
 use super::{
     auto_input_kind, build_encode_tail_spec, capture_family_from_caps, capture_input_codec_token,
     capture_intent_from_pipeline, capture_video_devices, device_capture_kind, explicit_input_kind,
-    input_kind_decoder_codec, install_predecode_codec_sniffer, leg_output_caps, make,
-    network_embedded_audio_enabled, network_input_codec_token, network_leg,
-    network_source_elements, resolve_input_kind, resolve_network_audio_branch, CaptureFamily,
-    CaptureIntent, Engine, NetworkCodecCell,
+    input_kind_decoder_codec, leg_output_caps, network_embedded_audio_enabled,
+    network_input_codec_token, network_leg, resolve_input_kind, resolve_network_audio_branch,
+    CaptureFamily, CaptureIntent, Engine, NetworkCodecCell,
 };
 
 fn caps_with(media: &[&str]) -> CapsSummary {
@@ -314,10 +316,8 @@ fn network_input_codec_token_maps_encoded_and_rejects_raw() {
     }
 }
 
-// T3 crux: the SRT leg is `srtsrc -> decodebin`, whose pad-added exposes only
-// DECODED pads. This proves the pre-decode `autoplug-continue` sniffer captures
-// the encoded token for BOTH codecs (a hardcoded token would fail one case) and
-// never resolves on a raw pad.
+// The SRT demuxer exposes ENCODED pads. This proves the input reports the token of
+// BOTH codecs (a hardcoded token would fail one case) and never of a raw pad.
 #[test]
 fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
     use std::str::FromStr;
@@ -329,7 +329,7 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
         eprintln!("SKIP srt_predecode_sniffer: gst init failed");
         return;
     }
-    for f in ["srtsrc", "decodebin", "identity"] {
+    for f in ["srtsrc", "tsdemux", "decodebin"] {
         if gstreamer::ElementFactory::find(f).is_none() {
             eprintln!("SKIP srt_predecode_sniffer: '{f}' unavailable");
             return;
@@ -357,11 +357,6 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
     };
 
     let emit = |caps_str: &str| -> Option<String> {
-        let (_src, demux) = network_source_elements(&InputKind::SrtIngest {
-            port: SRT_INGEST_DEFAULT_PORT,
-        })
-        .expect("srt ingest elements");
-        assert_eq!(demux.factory().expect("factory").name(), "decodebin");
         let slot = Arc::new(parking_lot::Mutex::new(None));
         let cell = Arc::new(NetworkCodecCell::new(
             Arc::clone(&slot),
@@ -371,11 +366,17 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
             base_encode.clone(),
             None,
         ));
-        install_predecode_codec_sniffer(&demux, &cell);
-        let dummy = make("identity").expect("identity element");
-        let pad = dummy.static_pad("src").expect("identity src pad");
+        let unit = SrtUnit::build(&SrtInput {
+            port: SRT_INGEST_DEFAULT_PORT,
+            plan: PlatformPlan::new(HardwareKind::Generic),
+            audio: false,
+            codec: Some(cell),
+            refuse_start: Default::default(),
+        })
+        .expect("srt ingest elements");
         let caps = gstreamer::Caps::from_str(caps_str).expect("caps parse");
-        let _cont: bool = demux.emit_by_name("autoplug-continue", &[&pad, &caps]);
+        SrtUnit::announce(&unit, "video_0_0041", &caps);
+        unit.set_state(gstreamer::State::Null).expect("close");
         let token = slot.lock().clone();
         token
     };
@@ -813,27 +814,21 @@ fn network_audio_branch_resolves_encoder_and_parser_by_codec() {
 }
 
 #[test]
-fn network_source_elements_builds_srtsrc_caller_for_srt_ingest() {
+fn srt_source_builds_a_caller_for_srt_ingest() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP network_source_elements_builds_srtsrc_caller: gstreamer init failed");
+        eprintln!("SKIP srt_source_builds_a_caller: gstreamer init failed");
         return;
     }
-    for f in ["srtsrc", "decodebin"] {
-        if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP network_source_elements_builds_srtsrc_caller: '{f}' unavailable");
-            return;
-        }
+    if gstreamer::ElementFactory::find("srtsrc").is_none() {
+        eprintln!("SKIP srt_source_builds_a_caller: 'srtsrc' unavailable");
+        return;
     }
 
-    let (source, demux) = network_source_elements(&InputKind::SrtIngest {
-        port: SRT_INGEST_DEFAULT_PORT,
-    })
-    .expect("srt ingest source elements");
+    let source = srt_source(SRT_INGEST_DEFAULT_PORT).expect("srt ingest source");
 
     assert_eq!(source.factory().expect("factory").name(), "srtsrc");
-    assert_eq!(demux.factory().expect("factory").name(), "decodebin");
     assert_eq!(
         source.property::<String>("uri"),
         "srt://127.0.0.1:4001?streamid=read:publish/live"

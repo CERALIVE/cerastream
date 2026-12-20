@@ -16,7 +16,7 @@ fn live_eos_from_rtmp_keeps_program_live() {
 }
 
 #[test]
-fn live_eos_from_srt_keeps_program_live() {
+fn live_eos_after_a_fatal_read_keeps_program_live() {
     ingest_eos(true);
 }
 
@@ -48,6 +48,7 @@ fn ingest_eos(fatal_read: bool) {
         session.switch_engine.switch_to(id).unwrap();
         session.active = id.to_string();
         session.rebind = None;
+        session.active_profile = "rtmp".to_string();
         session.legs.push(Leg {
             id: id.into(),
             sink_pad: pad.clone(),
@@ -127,4 +128,7 @@ fn ingest_eos(fatal_read: bool) {
         "ingest EOS leaked to the program bus"
     );
     matrix.assert_capture(CaptureState::Standby, STANDBY_LEG_ID, &[]);
+    let inner = matrix.engine.inner.lock();
+    let capture = inner.session.as_ref().unwrap().capture_status().unwrap();
+    assert_eq!(capture.network_auto_resume, Some(false));
 }

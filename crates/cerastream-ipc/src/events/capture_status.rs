@@ -11,6 +11,9 @@ pub struct CaptureStatus {
     pub degraded_inputs: Vec<DegradedInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby_since_ms: Option<u64>,
+    /// On standby for a network input only: whether it comes back by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_auto_resume: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspension: Option<CaptureSuspension>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

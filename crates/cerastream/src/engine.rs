@@ -261,7 +261,7 @@ pub(crate) use self::devices::{
 #[cfg(test)]
 pub(crate) use self::encode::{
     build_composition_tail_spec, build_encode_tail_spec, clamp_audio_delay_ms,
-    encoder_bitrate_property, encoder_bitrate_unit, floor_bitrate_kbps, leg_output_caps, make,
+    encoder_bitrate_property, encoder_bitrate_unit, floor_bitrate_kbps, leg_output_caps,
     resolved_encode_wire, set_audio_delay_signed, streaming_status, video_codec_label,
 };
 #[cfg(test)]
@@ -272,9 +272,8 @@ pub(crate) use self::hardware::{
 pub(crate) use self::meter_bridge::StreamingLevelTap;
 #[cfg(test)]
 pub(crate) use self::network::{
-    attach_embedded_audio, build_network_video_branch, install_predecode_codec_sniffer,
-    network_embedded_audio_enabled, network_source_elements, resolve_network_audio_branch,
-    NetworkAudioBranch,
+    attach_embedded_audio, build_network_video_branch, network_embedded_audio_enabled,
+    resolve_network_audio_branch, srt_source, NetworkAudioBranch,
 };
 #[cfg(test)]
 pub(crate) use self::pipeline::{bitrate_loop, bus_loop, egress_chunk, EgressOutcome};
@@ -494,9 +493,11 @@ pub(crate) struct Session {
     /// `Some` only for a capture-leg transcode session, `None` for test-pattern,
     /// network, and passthrough sessions (which are never hotplug-reconciled).
     rebind: Option<capture_rebind::CaptureRebindCtx>,
+    /// The SRT input this session reads, rebuilt in place whenever its publisher drops.
+    srt: Option<network::standby::SrtLeg>,
     /// Set the moment every real capture input is lost and the program falls
-    /// back to the passive [`STANDBY_LEG_ID`] leg; cleared the moment a real
-    /// camera rejoins. Wall-clock (not monotonic) so `CaptureStatus.standby_since_ms`
+    /// back to the passive [`STANDBY_LEG_ID`] leg; cleared the moment the program
+    /// leaves it. Wall-clock (not monotonic) so `CaptureStatus.standby_since_ms`
     /// can report it directly as unix millis.
     standby_since: Option<std::time::SystemTime>,
     /// The `(min, max)` bitrate pair in force just before standby clamped
@@ -591,6 +592,7 @@ impl Session {
             gop_probe_ms: None,
             degraded_inputs: Vec::new(),
             rebind: None,
+            srt: None,
             standby_since: None,
             standby_saved_bounds: None,
             preview_encode: preview_encode::PreviewEncodeResolution::default(),
@@ -1182,6 +1184,9 @@ impl EngineControl for Engine {
                 m.pending = Some((params.input_id.clone(), pre));
             }
             session.switch_engine = next_switch;
+            if session.active == STANDBY_LEG_ID {
+                session.leave_standby();
+            }
             session.active = params.input_id.clone();
             session.note_operator_switch(&params.input_id);
             let metrics = Arc::clone(&session.metrics);
@@ -1344,6 +1349,14 @@ mod audio_backend_tests;
 #[cfg(test)]
 #[path = "engine/tests/discontinuity.rs"]
 mod discontinuity_tests;
+
+#[cfg(test)]
+#[path = "engine/tests/srt_ingest_retry.rs"]
+mod srt_ingest_retry_tests;
+
+#[cfg(test)]
+#[path = "engine/tests/srt_ingest_standby.rs"]
+mod srt_ingest_standby_tests;
 
 /// The stop tail — the three bounded drains that make a teardown end on an
 /// access-unit boundary (`teardown.rs`).

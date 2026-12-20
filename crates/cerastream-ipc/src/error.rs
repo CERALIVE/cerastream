@@ -310,6 +310,12 @@ pub enum EngineError {
         message: String,
         capture_causes: Vec<CaptureCauseEntry>,
     },
+    /// A `change-config` would rebuild a session whose SRT input has no video.
+    #[error(
+        "invalid params: srt-input-unavailable: the SRT input has no video; apply this change \
+         once its publisher is back"
+    )]
+    SrtInputUnavailable,
     /// `switch-input` referenced an unknown input id.
     #[error("device not found: {0}")]
     DeviceNotFound(String),
@@ -344,7 +350,9 @@ impl EngineError {
             Self::ChangeReceiptCapacity => RpcErrorCode::StateChangeReceiptCapacity,
             Self::StopRetiring(_) => RpcErrorCode::StateStopRetiring,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
-            Self::CaptureUnavailable { .. } => RpcErrorCode::ParamsInvalid,
+            Self::CaptureUnavailable { .. } | Self::SrtInputUnavailable => {
+                RpcErrorCode::ParamsInvalid
+            }
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
             Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
             Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
@@ -363,6 +371,7 @@ impl EngineError {
             Self::AudioBackendReloadSuperseded => {
                 Some(json!({ "reason": "audio-backend-reload-superseded" }))
             }
+            Self::SrtInputUnavailable => Some(json!({ "reason": "srt-input-unavailable" })),
             Self::StopRetiring(attempt_id) => Some(json!({ "attempt_id": attempt_id })),
             Self::ChangeReceiptCapacity => Some(json!({
                 "reason": crate::config_change::CHANGE_RECEIPT_CAPACITY
@@ -385,6 +394,16 @@ impl EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unavailable_srt_input_is_named_beside_its_code() {
+        let error = EngineError::SrtInputUnavailable;
+        assert_eq!(error.rpc_code(), RpcErrorCode::ParamsInvalid);
+        assert_eq!(
+            error.rpc_data(),
+            Some(json!({ "reason": "srt-input-unavailable" }))
+        );
+    }
 
     #[test]
     fn tier1_codes_serialize_to_dotted_strings() {

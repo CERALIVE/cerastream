@@ -71,7 +71,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.32.0");
+    assert_eq!(SCHEMA_VERSION, "0.33.0");
 }
 
 struct Emitter {
@@ -471,6 +471,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
             },
         ],
         standby_since_ms: Some(1200),
+        network_auto_resume: None,
         suspension: None,
         transition: None,
         active_source: None,
@@ -485,6 +486,7 @@ fn emit_capture_statuses(e: &mut Emitter) {
             cause: None,
         }],
         standby_since_ms: None,
+        network_auto_resume: None,
         suspension: Some(CaptureSuspension {
             kind: SuspensionKind::CompositionPrimaryAbsent,
             since_ms: 1300,
@@ -510,7 +512,14 @@ fn emit_capture_statuses(e: &mut Emitter) {
         }),
         failover_rate_policy: FailoverRatePolicy::Adapt,
     };
+    let network = |auto_resume| CaptureStatus {
+        degraded_inputs: Vec::new(),
+        network_auto_resume: Some(auto_resume),
+        ..standby.clone()
+    };
     for (name, capture) in [
+        ("event.status-capture-network-resumes", network(true)),
+        ("event.status-capture-network-ended", network(false)),
         ("event.status-capture-standby", standby),
         ("event.status-capture-suspended", suspended),
     ] {
@@ -873,7 +882,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 100, "fixture corpus count drifted");
+    assert_eq!(count, 102, "fixture corpus count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {

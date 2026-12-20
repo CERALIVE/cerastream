@@ -517,6 +517,7 @@ impl Engine {
             return Err(self.fail_built(error, session, launch).await);
         }
 
+        let video_due = std::time::Instant::now() + Duration::from_secs(5);
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
         if let Err(e) = play_graph(
             session.pipeline.clone(),
@@ -530,6 +531,29 @@ impl Engine {
         if cancelled() {
             self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
+        }
+        // Silence and black flow without a publisher, so reaching PLAYING is no proof of one.
+        if let Some(flow) = session
+            .srt
+            .as_ref()
+            .map(super::network::standby::SrtLeg::flow)
+        {
+            let token = cancel.clone();
+            let seen = tokio::task::spawn_blocking(move || {
+                flow.wait_first(video_due, || match &token {
+                    Some(token) if token.check().is_err() => Err(EngineError::StartCancelled),
+                    _ => Ok(()),
+                })
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(EngineError::Internal(format!(
+                    "SRT video wait failed: {error}"
+                )))
+            });
+            if let Err(error) = seen {
+                return Err(self.fail_built(error, session, launch).await);
+            }
         }
         #[cfg(test)]
         self.runner.seams.after_playing().await;

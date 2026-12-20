@@ -250,7 +250,7 @@ fn audio_delay_embedded_start_and_live_use_the_same_running_time_shift() {
 async fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
     gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
-    let start = params("srt", -120);
+    let start = params("rtmp", -120);
     let session = engine.build_session(&start).unwrap();
     let pipeline = session.pipeline.clone();
     let _stop = PipelineStop(pipeline.clone());
@@ -258,10 +258,10 @@ async fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
         .iterate_elements()
         .into_iter()
         .map(Result::unwrap)
-        .find(|e| e.factory().is_some_and(|f| f.name() == "decodebin"))
+        .find(|e| e.factory().is_some_and(|f| f.name() == "flvdemux"))
         .expect("production network demux");
-    for element in pipeline.iterate_elements().into_iter().map(Result::unwrap) {
-        if element.factory().is_some_and(|f| f.name() == "srtsrc") {
+    for element in pipeline.iterate_recurse().into_iter().map(Result::unwrap) {
+        if element.factory().is_some_and(|f| f.name() == "rtmpsrc") {
             element.set_locked_state(true);
         }
     }
@@ -280,6 +280,34 @@ async fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
     demux.emit_by_name::<()>("pad-added", &[&source.static_pad("src").unwrap()]);
     let mux_pad = audio_mux_pad(&pipeline);
     let observer = Observer::new(&pipeline, &mux_pad);
+    pipeline.set_state(gst::State::Playing).unwrap();
+    observer.wait_delay(300, Duration::from_secs(5));
+}
+
+/// The SRT input's sound track exists before any sound arrives.
+#[tokio::test]
+async fn audio_delay_reload_reaches_an_srt_input_that_is_still_silent() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let start = params("srt", -120);
+    let session = engine.build_session(&start).unwrap();
+    let pipeline = session.pipeline.clone();
+    let _stop = PipelineStop(pipeline.clone());
+    for element in pipeline.iterate_recurse().into_iter().map(Result::unwrap) {
+        if element.factory().is_some_and(|f| f.name() == "srtsrc") {
+            element.set_locked_state(true);
+        }
+    }
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.current_params = Some(start.clone());
+        inner.intent.on_operator_start(start);
+        inner.state = StreamState::Streaming;
+    }
+    let observer = Observer::new(&pipeline, &audio_mux_pad(&pipeline));
+    let applied = engine.reload_config_impl(reload(300)).await.unwrap();
+    assert_eq!(applied.applied.audio.unwrap().delay_ms, Some(300));
     pipeline.set_state(gst::State::Playing).unwrap();
     observer.wait_delay(300, Duration::from_secs(5));
 }

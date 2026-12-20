@@ -311,6 +311,17 @@ impl Engine {
         // verdict refuses `applying`, which otherwise goes out in this section.
         {
             let mut inner = self.inner.lock();
+            // Even a change to another source may have to come back to this one, which
+            // cannot start without its publisher, and then the stream would end.
+            let now = std::time::Instant::now();
+            if inner
+                .session
+                .as_ref()
+                .and_then(|session| session.srt.as_ref())
+                .is_some_and(|srt| srt.has_no_video(now))
+            {
+                return Err(EngineError::SrtInputUnavailable);
+            }
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming
                 || inner.counter != generation

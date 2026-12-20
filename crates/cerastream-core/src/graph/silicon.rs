@@ -52,6 +52,7 @@ pub const RK3588_PIXEL_FACTORIES: &[&str] = &[
     "aacparse",
     "opusparse",
     "avdec_aac",
+    "opusdec",
     "interaudiosrc",
     "interaudiosink",
 ];

@@ -11,8 +11,43 @@ gateway are asymmetric:
 - **RTMP** — `InputKind::RtmpLocalhost` stays on `rtmpsrc ! flvdemux`, dialing
   `rtmp://127.0.0.1/publish/live` (the MediaMTX RTMP publish path).
 - **SRT** — `InputKind::SrtIngest` is now an `srtsrc` CALLER pulling the pinned URI
-  `srt://127.0.0.1:4001?streamid=read:publish/live` (mode=caller), feeding the same
-  `decodebin` demux path. See `crates/cerastream-core/src/sources/spec.rs`.
+  `srt://127.0.0.1:4001?streamid=read:publish/live` (mode=caller) into `tsdemux` and one
+  decoder per track, in one replaceable bin (`engine/network/srt_unit.rs`).
+  MediaMTX refuses a reader at once while nobody publishes, and `srtsrc` redials with
+  no wait of its own, so `crates/cerastream/src/engine/network/paced_reader.rs` holds
+  it for one second between attempts (CERALIVE/CeraUI#812).
+
+### When an SRT publisher leaves [EXISTS; host-verified, not yet run on a board]
+
+`srtsrc` retries inside one read and reports nothing useful, so a live input is judged by
+its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
+
+- **Lost** after 1.5 s without a decoded frame, even if frames are back before the engine
+  looks, or at once after a reader or video decoder error, an end of stream, or a replaced
+  video track. On air, the program goes to the black standby leg, the bitrate floor
+  applies, and the embedded-audio switch falls back to silence. Off air, what the operator
+  chose stays up.
+- **Rebuilt** once per loss and at most once a second. The old unit must confirm its close
+  before the next one is built, and nothing it still sends can reach the program. A
+  publisher that comes back and leaves again is a new loss: an RK3588 decoder kept across
+  a gap may stamp frames as if the gap never happened.
+- **Back** after 500 ms of unbroken video, if the program is still on standby. Until then
+  the input is not offered as a switch target.
+- Sound that cannot be decoded is drained and logged. It never takes the video down. A
+  replaced sound track hands over to the next one inside the same unit: some publishers
+  repeat an outdated track list to every new reader, so reconnecting would never end.
+- Start needs a decoded video frame within its existing limit: black and silence flow
+  without a publisher and prove nothing. An RTMP or SRT input that cannot be built fails
+  the Start, so no test pattern goes on air in its place.
+- A `change-config` is refused with `srt-input-unavailable` while the input has no video,
+  also one to another source: if that source failed, the engine would have to come back to
+  a publisher that is not there, and the stream would end.
+- Both switches are told the input's latency up front (`min-upstream-latency`). Silence
+  flows before the publisher's tracks exist, and without it the first pictures would leave
+  that much early.
+
+`status.active_encode.capture.network_auto_resume` tells CeraUI which advice is right:
+`true` here, `false` for RTMP, whose ended ingest stays ended until the next Start.
 
 MediaMTX already terminates an RTMP publish and can re-serve that same program over
 SRT (it remuxes RTMP/FLV → MPEG-TS internally). That opens a possible future
@@ -22,13 +57,13 @@ simplification.
 
 Unify both ingest legs onto a single `srtsrc` CALLER pull path: let a phone/OBS
 publish to MediaMTX over RTMP (or SRT) as today, but have the ENGINE always pull the
-program back over SRT (`srtsrc ! decodebin`) regardless of the publish protocol.
+program back over SRT (the same unit) regardless of the publish protocol.
 MediaMTX does the RTMP→TS remux; the engine keeps exactly one ingest code path.
 
 ### What it would trade
 
-- **Gain:** one ingest leg instead of two — a single `srtsrc ! decodebin` chain, one
-  reconnect/backoff story (see `sources/reconnect.rs`), one demux path, and no
+- **Gain:** one ingest leg instead of two — a single SRT unit, one
+  reconnect story (see `engine/network/paced_reader.rs`), one demux path, and no
   `rtmpsrc`/`flvdemux` element dependency in the engine.
 - **Cost / risk:** the engine would no longer touch RTMP directly, so it loses any
   RTMP/enhanced-RTMP-specific handling. FLV/enhanced-RTMP codec coverage (e.g. HEVC

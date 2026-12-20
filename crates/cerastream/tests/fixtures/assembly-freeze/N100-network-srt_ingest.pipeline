@@ -1,5 +1,5 @@
 videoconvert name=<auto>
 videoscale name=<auto>
-videorate name=<auto>
+videorate name=<auto> skip-to-first=true max-duplication-time=1500000000
 capsfilter name=<auto> caps=video/x-raw,format=I420,width=1920,height=1080,framerate=30/1
 queue name=<auto>

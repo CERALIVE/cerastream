@@ -24,6 +24,7 @@ FIXTURES = os.path.join(HERE, "fixtures")
 sys.path.insert(0, SCRIPTS_DIR)
 
 import check_loc  # noqa: E402
+import rust_source_audits  # noqa: E402
 
 
 def _read(name):
@@ -120,6 +121,109 @@ const TEXT: &str = ".unwrap()";
 mod tests { fn assertion() { value.unwrap(); } }
 """
         self.assertEqual(check_loc.unaudited_unwrap_lines(text), [1])
+
+    def _violations(self, files):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in files.items():
+                path = os.path.join(root, "crates", "x", "src", name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            return rust_source_audits.unwrap_violations(root)
+
+    def test_excludes_files_compiled_only_for_tests(self):
+        call = "fn f() { value.unwrap(); }\n"
+        self.assertEqual(
+            self._violations(
+                {
+                    "lib.rs": "mod startup;\n#[cfg(test)]\nmod checks;\n",
+                    "checks.rs": "mod nested;\n" + call,
+                    "checks/nested.rs": call,
+                    "startup.rs": (
+                        "#[cfg(test)]\nmod tests;\n"
+                        '#[cfg(test)]\n#[path = "startup/probe_tests.rs"]\nmod probe_tests;\n'
+                    ),
+                    "startup/tests.rs": call,
+                    "startup/probe_tests.rs": '#[path = "../checks.rs"]\nmod checks;\n' + call,
+                }
+            ),
+            [],
+        )
+
+    def test_rejects_files_that_also_ship(self):
+        call = "fn f() { value.unwrap(); }\n"
+        shipped = {
+            "plain.rs": "mod plain;",
+            "commented.rs": "// #[cfg(test)] mod commented;\nmod commented;",
+            "optional.rs": '#[cfg(all(unix, any(test, feature = "probe")))]\nmod optional;',
+            "shared.rs": "mod shared;",
+            "checks/live.rs": '#[path = "checks/live.rs"]\n#[allow(dead_code)]\nmod live;',
+            "arch/arm.rs": "mod arch {\n    pub mod arm;\n}",
+            "arch/neon/mod.rs": "mod arch {\n    pub mod neon;\n}",
+            "bin/tool.rs": "",
+            "pasted.rs": 'include!("pasted.rs");',
+        }
+        in_tests = "".join(
+            f'#[cfg(test)]\n#[path = "{name}"]\nmod t{index};\n'
+            for index, name in enumerate(shipped)
+            if name not in ("plain.rs", "commented.rs", "optional.rs")
+        )
+        lib = "#[cfg(test)]\nmod checks;\n" + "\n".join(shipped.values()) + "\n" + in_tests
+        found = self._violations(
+            {"lib.rs": lib, "checks.rs": call, **dict.fromkeys(shipped, call)}
+        )
+        self.assertEqual(
+            {line.split("src/")[1].split(":")[0] for line in found}, set(shipped)
+        )
+
+
+    def test_resolves_a_module_file_the_way_rustc_does(self):
+        call = "fn f() { value.unwrap(); }\n"
+        layouts = {
+            "inside an inline module": (
+                {
+                    "lib.rs": 'mod arch {\n    #[path = "arm.rs"]\n    mod backend;\n    mod arm64;\n}\n'
+                    '#[cfg(test)]\n#[path = "arch/arm.rs"]\nmod t0;\n'
+                    '#[cfg(test)]\n#[path = "arch/arm64.rs"]\nmod t1;\n'
+                    '#[cfg(test)]\n#[path = "arm64.rs"]\nmod t2;\n',
+                    "arch/arm.rs": call,
+                    "arch/arm64.rs": call,
+                    "arm64.rs": call,
+                },
+                ["arch/arm.rs", "arch/arm64.rs"],
+            ),
+            "under a conditional path": (
+                {
+                    "lib.rs": '#[cfg_attr(unix, path = "unix.rs")]\nmod platform;\n'
+                    '#[cfg(test)]\n#[path = "unix.rs"]\nmod t0;\n',
+                    "platform.rs": call,
+                    "unix.rs": call,
+                },
+                ["platform.rs", "unix.rs"],
+            ),
+            "with the same name as a test helper": (
+                {
+                    "lib.rs": "mod audio {\n    mod helpers;\n}\n#[cfg(test)]\nmod checks;\n",
+                    "audio/helpers.rs": call,
+                    "checks.rs": "mod helpers;\n",
+                    "checks/helpers.rs": call,
+                },
+                ["audio/helpers.rs"],
+            ),
+            "from a file that #[path] loaded": (
+                {
+                    "lib.rs": '#[path = "boards/rock.rs"]\nmod board;\n'
+                    '#[cfg(test)]\n#[path = "boards/pins.rs"]\nmod t0;\n',
+                    "boards/rock.rs": "mod pins;\n",
+                    "boards/pins.rs": call,
+                },
+                ["boards/pins.rs"],
+            ),
+        }
+        for layout, (files, shipped) in layouts.items():
+            with self.subTest(layout):
+                found = [v.split("src/")[1].split(":")[0] for v in self._violations(files)]
+                self.assertEqual(found, shipped)
 
 
 class PathAndGeneratedExclusion(unittest.TestCase):
