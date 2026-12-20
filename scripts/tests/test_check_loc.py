@@ -24,6 +24,7 @@ FIXTURES = os.path.join(HERE, "fixtures")
 sys.path.insert(0, SCRIPTS_DIR)
 
 import check_loc  # noqa: E402
+import rust_source_audits  # noqa: E402
 
 
 def _read(name):
@@ -120,6 +121,55 @@ const TEXT: &str = ".unwrap()";
 mod tests { fn assertion() { value.unwrap(); } }
 """
         self.assertEqual(check_loc.unaudited_unwrap_lines(text), [1])
+
+    def _violations(self, files):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in files.items():
+                path = os.path.join(root, "crates", "x", "src", name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            return rust_source_audits.unwrap_violations(root)
+
+    def test_excludes_files_compiled_only_for_tests(self):
+        call = "fn f() { value.unwrap(); }\n"
+        self.assertEqual(
+            self._violations(
+                {
+                    "lib.rs": "mod startup;\n#[cfg(test)]\nmod checks;\n",
+                    "checks.rs": call,
+                    "checks/nested.rs": call,
+                    "startup.rs": (
+                        "#[cfg(test)]\nmod tests;\n"
+                        '#[cfg(test)]\n#[path = "startup/probe_tests.rs"]\nmod probe_tests;\n'
+                    ),
+                    "startup/tests.rs": call,
+                    "startup/probe_tests.rs": call,
+                }
+            ),
+            [],
+        )
+
+    def test_rejects_files_that_also_ship(self):
+        call = "fn f() { value.unwrap(); }\n"
+        shipped = self._violations(
+            {
+                "lib.rs": (
+                    "mod plain;\n"
+                    '#[cfg(any(test, feature = "probe"))]\nmod optional;\n'
+                    '#[cfg(test)]\n#[path = "shared.rs"]\nmod shared_in_tests;\nmod shared;\n'
+                    "// #[cfg(test)] mod commented;\nmod commented;\n"
+                ),
+                "plain.rs": call,
+                "optional.rs": call,
+                "shared.rs": call,
+                "commented.rs": call,
+            }
+        )
+        self.assertEqual(
+            [line.split("src/")[1].split(":")[0] for line in shipped],
+            ["commented.rs", "optional.rs", "plain.rs", "shared.rs"],
+        )
 
 
 class PathAndGeneratedExclusion(unittest.TestCase):

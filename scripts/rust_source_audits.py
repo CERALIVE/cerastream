@@ -51,12 +51,44 @@ def unaudited_unwrap_lines(text: str) -> list[int]:
     ]
 
 
+def test_module_paths(sources: dict[Path, str]) -> set[Path]:
+    """Files and directories of modules declared only under `#[cfg(test)]`.
+
+    A file that a shipped `mod` declares too is production and stays out.
+    """
+    test_only: set[Path] = set()
+    shipped: set[Path] = set()
+    for path, source in sources.items():
+        excluded = test_line_numbers(source)
+        code, lines, offsets = code_chars(source)
+        for match in re.finditer(
+            r"(?:#\[path\s*(=)\s*(\])\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;",
+            code,
+        ):
+            found = test_only if lines[match.start()] in excluded else shipped
+            if match[1]:
+                value = source[offsets[match.start(1)] + 1 : offsets[match.start(2)]]
+                literal = re.fullmatch(r'\s*"([^"]+)"\s*', value)
+                if literal:
+                    found.add(Path(os.path.normpath(path.parent / literal[1])))
+            else:
+                parent = path.parent if path.stem in ("main", "lib", "mod") else path.with_suffix("")
+                found.update((parent / (match[3] + ".rs"), parent / match[3]))
+    return test_only - shipped
+
+
 def unwrap_violations(root: str) -> list[str]:
     """Report direct production unwrap calls within the existing audit scope."""
     violations: list[str] = []
-    for path in iter_rust_files(root):
-        text = (Path(root) / path).read_text(encoding="utf-8")
-        if is_excluded_path(path) or is_generated(text):
+    sources = {
+        Path(path): (Path(root) / path).read_text(encoding="utf-8")
+        for path in iter_rust_files(root)
+    }
+    test_modules = test_module_paths(sources)
+    for path, text in sources.items():
+        if is_excluded_path(str(path)) or is_generated(text):
+            continue
+        if path in test_modules or test_modules.intersection(path.parents):
             continue
         for line in unaudited_unwrap_lines(text):
             violations.append(f"{path}:{line}: production .unwrap() is unaudited")
@@ -76,25 +108,7 @@ def journal_violations(root: Path) -> list[str]:
             if "tests" not in dirs and "examples" not in dirs:
                 sources[path] = path.read_text(encoding="utf-8")
 
-    test_modules: set[Path] = set()
-    for path, source in sources.items():
-        excluded = test_line_numbers(source)
-        code, lines, offsets = code_chars(source)
-        for match in re.finditer(
-            r"(?:#\[path\s*(=)\s*(\])\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;",
-            code,
-        ):
-            if lines[match.start()] not in excluded:
-                continue
-            if match[1]:
-                value = source[offsets[match.start(1)] + 1 : offsets[match.start(2)]]
-                literal = re.fullmatch(r'\s*"([^"]+)"\s*', value)
-                if literal:
-                    test_modules.add((path.parent / literal[1]).resolve())
-            else:
-                parent = path.parent if path.stem in ("main", "lib", "mod") else path.with_suffix("")
-                test_modules.update((parent / (match[3] + ".rs"), parent / match[3]))
-
+    test_modules = test_module_paths(sources)
     for path, source in sources.items():
         if path in test_modules or test_modules.intersection(path.parents):
             continue
