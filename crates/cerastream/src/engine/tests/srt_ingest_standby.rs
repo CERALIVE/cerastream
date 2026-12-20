@@ -523,6 +523,11 @@ async fn a_publisher_that_leaves_is_covered_by_black_and_comes_back() {
         left.elapsed()
     );
     program.wait_for_sound(Sound::Silence, "the publisher left");
+    assert!(
+        left.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        left.elapsed()
+    );
     program.hears_only(Sound::Silence, "nobody publishes");
     let sent = program.in_session(|session| session.gate_sample().frames);
     program.wait_until("the encoded stream goes on", |session| {
@@ -887,7 +892,9 @@ async fn a_change_to_an_input_nobody_publishes_to_returns_to_the_old_stream() {
     assert!(builds.lock().is_empty());
     {
         let inner = engine.inner.lock();
-        let session = inner.session.as_ref().expect("the stream goes on");
+        let running = inner.current_params.as_ref().expect("the stream goes on");
+        assert_eq!(running.pipeline, "test");
+        let session = inner.session.as_ref().unwrap();
         assert!(session.srt.is_none() && session.gate_sample().satisfied());
     }
     engine.stop(None).await.unwrap();

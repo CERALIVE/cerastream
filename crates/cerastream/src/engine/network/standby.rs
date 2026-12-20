@@ -24,20 +24,34 @@ pub(super) const LOST_AFTER: Duration = Duration::from_millis(1500);
 const STEADY_AFTER: Duration = Duration::from_millis(500);
 const REBUILD_EVERY: Duration = Duration::from_secs(1);
 
-/// The unbroken run of decoded frames up to now, as its first and last arrival.
+/// The decoded frames of one unit.
 #[derive(Default)]
 pub(in crate::engine) struct VideoFlow {
-    run: Mutex<Option<(Instant, Instant)>>,
+    run: Mutex<Option<Run>>,
     arrived: Condvar,
+}
+
+struct Run {
+    first: Instant,
+    last: Instant,
+    /// The frames once stopped for as long as a loss takes. This stays when they come back
+    /// before anyone looked, because the decoder ran across that gap.
+    gap: bool,
 }
 
 impl VideoFlow {
     fn note(&self, now: Instant) {
         let mut run = self.run.lock();
-        *run = Some(match *run {
-            Some((first, last)) if now.saturating_duration_since(last) < LOST_AFTER => (first, now),
-            _ => (now, now),
-        });
+        if let Some(run) = run.as_mut() {
+            run.gap |= now.saturating_duration_since(run.last) >= LOST_AFTER;
+            run.last = now;
+        } else {
+            *run = Some(Run {
+                first: now,
+                last: now,
+                gap: false,
+            });
+        }
         self.arrived.notify_all();
     }
 
@@ -48,7 +62,8 @@ impl VideoFlow {
     fn lost(&self, now: Instant) -> bool {
         self.run
             .lock()
-            .is_none_or(|(_, last)| now.saturating_duration_since(last) >= LOST_AFTER)
+            .as_ref()
+            .is_none_or(|run| run.gap || now.saturating_duration_since(run.last) >= LOST_AFTER)
     }
 
     /// Whether there was video and it ended, unlike an input that never had any.
@@ -61,7 +76,8 @@ impl VideoFlow {
             && self
                 .run
                 .lock()
-                .is_some_and(|(first, last)| last.duration_since(first) >= STEADY_AFTER)
+                .as_ref()
+                .is_some_and(|run| run.last.duration_since(run.first) >= STEADY_AFTER)
     }
 
     /// `check` ends the wait early; it is asked again at least every 20 ms.
@@ -189,7 +205,9 @@ impl SrtLeg {
     }
 }
 
-struct Rebuild {
+struct SrtJob {
+    /// Build a new unit, or only close what this one no longer uses.
+    rebuild: bool,
     session_id: String,
     pipeline: gst::Pipeline,
     old: SrtUnit,
@@ -283,16 +301,16 @@ impl Engine {
     /// Run-loop tick: black while the SRT input has no video, its own picture once that
     /// is steady again, and a fresh unit for every loss.
     pub fn network_ingest_tick(&self) {
-        let (notice, rebuild) = self.follow_srt(Instant::now());
+        let (notice, job) = self.follow_srt(Instant::now());
         if let Some(notice) = notice {
             self.publish(notice);
         }
-        if let Some(rebuild) = rebuild {
-            self.rebuild_srt(rebuild);
+        if let Some(job) = job {
+            self.run_srt_job(job);
         }
     }
 
-    fn follow_srt(&self, now: Instant) -> (Option<Event>, Option<Rebuild>) {
+    fn follow_srt(&self, now: Instant) -> (Option<Event>, Option<SrtJob>) {
         let mut inner = self.inner.lock();
         if inner.change_in_flight || inner.operator_stop_matched() {
             return (None, None);
@@ -317,23 +335,24 @@ impl Engine {
             && srt
                 .rebuilt_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= REBUILD_EVERY);
-        let rebuild = due.then(|| {
+        if due {
             srt.rebuilt_at = Some(now);
-            Rebuild {
-                session_id: session.session_id.clone(),
-                pipeline: session.pipeline.clone(),
-                old: srt.unit.clone(),
-                input: srt.input.clone(),
-                flow: Arc::clone(&srt.flow),
-                video: srt.video.clone(),
-                audio: srt.audio.clone(),
-            }
+        }
+        let job = (due || srt.unit.has_retired()).then(|| SrtJob {
+            rebuild: due,
+            session_id: session.session_id.clone(),
+            pipeline: session.pipeline.clone(),
+            old: srt.unit.clone(),
+            input: srt.input.clone(),
+            flow: Arc::clone(&srt.flow),
+            video: srt.video.clone(),
+            audio: srt.audio.clone(),
         });
         session.srt = Some(srt);
-        (notice, rebuild)
+        (notice, job)
     }
 
-    fn rebuild_srt(&self, job: Rebuild) {
+    fn run_srt_job(&self, job: SrtJob) {
         // Teardown waits for this job, and a matched Stop refuses its next step.
         let (_release_owner, custody) = {
             let inner = self.inner.lock();
@@ -355,6 +374,11 @@ impl Engine {
             let Ok(_close) = custody.next::<op::Prepare>("srt-close") else {
                 return;
             };
+            if !job.rebuild {
+                job.old
+                    .close_retired(|element| self.kept_capture.close(element));
+                return;
+            }
             for name in [VIDEO, AUDIO] {
                 let output = job.old.output(name);
                 if let Some((output, sink)) = output.and_then(|pad| pad.peer().map(|to| (pad, to)))
@@ -467,15 +491,33 @@ mod tests {
         assert!(flow.stopped(at(start, 2100)));
         assert!(!flow.steady(at(start, 2100)));
 
+        flow.reset();
+        assert!(flow.lost(at(start, 2100)), "a new unit starts with nothing");
         flow.note(at(start, 5000));
         assert!(!flow.lost(at(start, 5000)));
-        assert!(
-            !flow.steady(at(start, 5000)),
-            "frames from before the gap do not count"
-        );
+        assert!(!flow.steady(at(start, 5000)), "it needs a run of its own");
         flow.note(at(start, 5500));
         assert!(flow.steady(at(start, 5500)));
+    }
+
+    #[test]
+    fn a_gap_that_ended_before_anyone_looked_is_still_a_loss() {
+        let (flow, start) = (VideoFlow::default(), Instant::now());
+        flow.note(start);
+        assert!(!flow.lost(at(start, 1400)), "the last look before the gap");
+        for ms in [1550, 1600, 2600] {
+            flow.note(at(start, ms));
+            let now = at(start, ms);
+            assert!(
+                flow.lost(now) && flow.stopped(now) && !flow.steady(now),
+                "{ms}"
+            );
+        }
         flow.reset();
-        assert!(flow.lost(at(start, 5500)), "a new unit starts with nothing");
+        flow.note(at(start, 3000));
+        assert!(
+            !flow.lost(at(start, 3000)),
+            "only the next unit is free of it"
+        );
     }
 }

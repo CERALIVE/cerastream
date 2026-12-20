@@ -44,6 +44,8 @@ struct AudioTracks {
     spare: Vec<(gst::Pad, Option<gst::PadProbeId>)>,
     /// Whether the decoder of the track in use gave up.
     failed: bool,
+    /// Tracks nobody uses any more, by [`track_name`], until the engine closes them.
+    retired: Vec<String>,
 }
 
 /// Every element of a track carries this name and its own role after it.
@@ -298,19 +300,30 @@ impl SrtUnit {
         }
     }
 
-    /// Close a track nobody uses, away from the reader's thread: its queue can still be
-    /// handing over a frame the switch holds.
+    /// Only listed here: this is the reader's thread, and a close can have to wait for a
+    /// frame the switch holds.
     fn retire(&self, track: String) {
-        self.call_async(move |unit| {
+        self.imp().audio.lock().retired.push(track);
+    }
+
+    pub(in crate::engine) fn has_retired(&self) -> bool {
+        !self.imp().audio.lock().retired.is_empty()
+    }
+
+    /// `close` says whether an element is confirmed closed. Until then it stays in the
+    /// unit, whose own close takes it along, and the next call asks again.
+    pub(in crate::engine) fn close_retired(&self, close: impl Fn(&gst::Element) -> bool) {
+        let tracks = std::mem::take(&mut self.imp().audio.lock().retired);
+        for track in tracks {
             // The decoder lets go of the queue's thread before that is waited for.
-            for role in ["decode", "parse", "queue"] {
-                if let Some(element) = unit.by_name(&format!("{track}_{role}")) {
-                    element.set_locked_state(true);
-                    let _ = element.set_state(gst::State::Null);
-                    let _ = unit.remove(&element);
-                }
+            let closed = ["decode", "parse", "queue"].iter().all(|role| {
+                self.by_name(&format!("{track}_{role}"))
+                    .is_none_or(|element| close(&element) && self.remove(&element).is_ok())
+            });
+            if !closed {
+                self.retire(track);
             }
-        });
+        }
     }
 
     fn decode(&self, pad: &gst::Pad, output: &str, plan: PlatformPlan) -> Result<(), EngineError> {
@@ -493,6 +506,27 @@ mod tests {
         gst::element_error!(used, gst::StreamError::Failed, ("its own error"));
         assert!(unit.imp().audio.lock().failed);
         assert!(!unit.broken());
+        unit.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_sound_track_stays_until_its_close_is_confirmed() {
+        let unit = unit(HardwareKind::Generic);
+        let opus = caps("audio/x-opus");
+        let old = SrtUnit::announce(&unit, "audio_0_0042", &opus);
+        let replaced = decoder(&unit, "audio_audio_0_0042");
+        SrtUnit::announce(&unit, "audio_1_0042", &opus);
+        SrtUnit::demux(&unit).emit_by_name::<()>("pad-removed", &[&old]);
+
+        unit.close_retired(|_| false);
+        assert!(unit.has_retired(), "the next look asks again");
+        assert!(replaced.parent().is_some(), "and the unit still owns it");
+        unit.close_retired(|element| element.set_state(gst::State::Null).is_ok());
+        assert!(!unit.has_retired());
+        assert!(replaced.parent().is_none());
+        assert!(unit.by_name("srt_audio_audio_0_0042_queue").is_none());
+        let used = decoder(&unit, "audio_audio_1_0042");
+        assert!(used.parent().is_some(), "the track in use stays");
         unit.set_state(gst::State::Null).unwrap();
     }
 

@@ -22,10 +22,11 @@ gateway are asymmetric:
 `srtsrc` retries inside one read and reports nothing useful, so a live input is judged by
 its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
 
-- **Lost** after 1.5 s without a decoded frame, or at once after a reader or video decoder
-  error, an end of stream, or a replaced video track. On air, the program goes to the black
-  standby leg, the bitrate floor applies, and the embedded-audio switch falls back to
-  silence. Off air, what the operator chose stays up.
+- **Lost** after 1.5 s without a decoded frame, even if frames are back before the engine
+  looks, or at once after a reader or video decoder error, an end of stream, or a replaced
+  video track. On air, the program goes to the black standby leg, the bitrate floor
+  applies, and the embedded-audio switch falls back to silence. Off air, what the operator
+  chose stays up.
 - **Rebuilt** once per loss and at most once a second. The old unit must confirm its close
   before the next one is built, and nothing it still sends can reach the program. A
   publisher that comes back and leaves again is a new loss: an RK3588 decoder kept across
