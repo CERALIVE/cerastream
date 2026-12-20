@@ -25,7 +25,7 @@ pub(super) struct Call {
 /// the inbound arm.
 pub(super) struct InFlight<'a> {
     pub(super) call: Call,
-    pub(super) scoped_start: bool,
+    pub(super) watch_close: bool,
     /// The call hands the engine this connection's identity.
     pub(super) start_call: bool,
     pub(super) fut: Pin<Box<dyn Future<Output = Result<Dispatch, DispatchError>> + Send + 'a>>,
@@ -53,6 +53,7 @@ pub(super) async fn drive_inflight<'a>(
 /// Serve one request. A dispatch holding a lifecycle permit, and every `stop`, runs
 /// in its own task: an accepted Stop reaches its outcome even if its connection
 /// fails or is closed for a stall, whether or not the engine grants a permit.
+/// Prepare never detaches: EOF drops the future before connection cleanup.
 pub(super) async fn drive_request(
     engine: Arc<dyn EngineControl>,
     handshake: Arc<HandshakeConfig>,
@@ -92,17 +93,6 @@ pub(super) async fn drive_request(
         })?;
     }
     dispatch.await
-}
-
-pub(super) fn advertises_scoped_start(outcome: &Result<Dispatch, DispatchError>) -> bool {
-    let Ok(Dispatch::Reply(value)) = outcome else {
-        return false;
-    };
-    value["features"].as_array().is_some_and(|features| {
-        features
-            .iter()
-            .any(|feature| feature == crate::constants::ATTEMPT_SCOPED_START_FEATURE)
-    })
 }
 
 /// Await the next event while subscribed; pends forever when not subscribed so the

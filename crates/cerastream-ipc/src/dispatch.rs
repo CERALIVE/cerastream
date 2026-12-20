@@ -22,6 +22,7 @@ use crate::messages::{
     SwitchAudioParams, SwitchInputParams,
 };
 use crate::protocol::{ErrorResponse, RequestId};
+use crate::start_attempt::{FencePrepare, PrepareStartParams};
 use crate::stream_history::PreviousStream;
 
 /// Static handshake reply values the server presents on `hello`.
@@ -215,6 +216,17 @@ fn optional_or_default<T: DeserializeOwned + Default>(
     Ok(optional(params)?.unwrap_or_default())
 }
 
+// These keys are named proofs, not positional tuples. In particular a malformed
+// keyed request must never select the legacy parameterless path.
+fn prepare_key<T: DeserializeOwned>(params: Option<Value>) -> Result<T, DispatchError> {
+    match params {
+        Some(value @ Value::Object(_)) => {
+            serde_json::from_value(value).map_err(|_| invalid_params("invalid preparation key"))
+        }
+        _ => Err(invalid_params("expected a preparation key object")),
+    }
+}
+
 pub(crate) fn engine_fail(e: EngineError) -> DispatchError {
     DispatchError::Application {
         code: e.rpc_code(),
@@ -310,15 +322,26 @@ pub(crate) async fn handle_connected_method(
                 .map(Dispatch::Reply)
         }
         "prepare-start" => {
-            if params.is_some_and(|value| !value.is_null()) {
-                return Err(invalid_params("prepare-start takes no params"));
-            }
+            let keyed = match params {
+                None | Some(Value::Null) => None,
+                _ => Some(prepare_key::<PrepareStartParams>(params)?),
+            };
             let connection = negotiated.ok_or_else(|| engine_fail(EngineError::NotOwner))?;
-            let prepared = engine
-                .prepare_start(connection)
-                .await
-                .map_err(engine_fail)?;
+            let prepared = match keyed {
+                None => engine.prepare_start(connection).await,
+                Some(key) => {
+                    engine
+                        .prepare_start_with_handle(connection, Some(key.prepare_handle))
+                        .await
+                }
+            }
+            .map_err(engine_fail)?;
             to_value(prepared).map(Dispatch::Reply)
+        }
+        "fence-prepare" => {
+            let key: FencePrepare = prepare_key(params)?;
+            engine.fence_prepare(key).map_err(engine_fail)?;
+            to_value(key.fenced()).map(Dispatch::Reply)
         }
         "start" => dispatch_start(engine, negotiated, params).await,
         "start-verified" => dispatch_verified_start(engine, negotiated, params).await,
@@ -720,6 +743,7 @@ mod tests {
         }
         async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, EngineError> {
             Ok(GetCapabilitiesResult {
+                prepare_handle: None,
                 audio_mix: None,
                 platform: PlatformCaps {
                     supports_h265: true,

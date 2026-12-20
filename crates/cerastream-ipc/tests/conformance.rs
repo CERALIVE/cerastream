@@ -61,7 +61,8 @@ use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
 };
 use cerastream_ipc::start_attempt::{
-    AttemptStartResult, CancelStart, PrepareStartResult, StartRequest,
+    AttemptStartResult, CancelStart, FencePrepare, PrepareHandle, PrepareStartParams,
+    PrepareStartResult, StartRequest,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -71,7 +72,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.33.0");
+    assert_eq!(SCHEMA_VERSION, "0.34.0");
 }
 
 struct Emitter {
@@ -789,87 +790,101 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     );
 
     // ---- 9. get-capabilities (additive) ----
-    e.method_result(
-        "get-capabilities",
-        &GetCapabilitiesResult {
-            audio_mix: Some(AudioMixCaps {
-                max_inputs: 4,
-                max_tracks: 4,
-                gain_db_min: -60.0,
-                gain_db_max: 12.0,
-                delay_ms_max: 2000,
-            }),
-            platform: PlatformCaps {
-                supports_h265: true,
-                hardware_accelerated: true,
-                max_resolution: "1920x1080".into(),
-                hardware_kind: Some("rk3588".into()),
-                source: Some("detected".into()),
-                converter: Some(PlatformConverter::Librga),
-            },
-            encoder: EncoderCaps {
-                default_codec: Some("h265".into()),
-                codecs: vec!["h265".into(), "h264".into()],
-                bitrate_range: BitrateRangeCaps {
-                    min: 500,
-                    max: 50000,
-                    unit: "kbps".into(),
-                },
-            },
-            encoders: vec![EncoderCapability {
-                codec: "h264".into(),
-                max_resolution: "3840x2160".into(),
-                max_framerate: 60,
-                formats: vec!["NV12".into()],
-                gates: EncoderGates {
-                    four_k_60: EncoderGateStatus::Untested,
-                    reason: Some("board drill todo 36 pending".into()),
-                },
-            }],
-            sources: vec![VideoSourceCap {
-                id: "hdmi".into(),
-                supports_audio: true,
-                supports_resolution_override: true,
-                supports_framerate_override: true,
-                default_resolution: "1080p".into(),
-                default_framerate: 30,
-            }],
-            audio_live_switch: Some(true),
-            audio_backends: Some(AudioBackendsCaps {
-                supported: vec![AudioBackendWire::Alsa, AudioBackendWire::Pipewire],
-                active: AudioBackendWire::Pipewire,
-            }),
-            latency_range: Some(LatencyRangeCaps {
-                min: 100,
-                default: 1500,
-                max: 5000,
-            }),
-            fec_capable: Some(true),
-            supported_profiles: Some(vec![
-                "balanced".into(),
-                "low-latency".into(),
-                "resilient".into(),
-                "classic".into(),
-                "low-latency-fec".into(),
-            ]),
-            profile_catalog_version: Some("1.0.0".into()),
-            preview: Some(PreviewAvailability {
-                enabled: true,
-                port: Some(9997),
-                bound: true,
-                preview_hw_capability: Some(true),
-            }),
-            network_embedded_audio: None,
-            features: Some(vec![
-                "video-passthrough".into(),
-                "composition".into(),
-                cerastream_ipc::constants::CAPTURE_SELECTION_CLEAR_FEATURE.into(),
-                cerastream_ipc::constants::ATTEMPT_SCOPED_START_FEATURE.into(),
-                cerastream_ipc::constants::STATUS_SNAPSHOT_FEATURE.into(),
-            ]),
-            pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
+    let prepare_handle = PrepareHandle(std::num::NonZeroU64::MAX);
+    let mut capabilities = GetCapabilitiesResult {
+        prepare_handle: Some(Some(prepare_handle)),
+        audio_mix: Some(AudioMixCaps {
+            max_inputs: 4,
+            max_tracks: 4,
+            gain_db_min: -60.0,
+            gain_db_max: 12.0,
+            delay_ms_max: 2000,
+        }),
+        platform: PlatformCaps {
+            supports_h265: true,
+            hardware_accelerated: true,
+            max_resolution: "1920x1080".into(),
+            hardware_kind: Some("rk3588".into()),
+            source: Some("detected".into()),
+            converter: Some(PlatformConverter::Librga),
         },
+        encoder: EncoderCaps {
+            default_codec: Some("h265".into()),
+            codecs: vec!["h265".into(), "h264".into()],
+            bitrate_range: BitrateRangeCaps {
+                min: 500,
+                max: 50000,
+                unit: "kbps".into(),
+            },
+        },
+        encoders: vec![EncoderCapability {
+            codec: "h264".into(),
+            max_resolution: "3840x2160".into(),
+            max_framerate: 60,
+            formats: vec!["NV12".into()],
+            gates: EncoderGates {
+                four_k_60: EncoderGateStatus::Untested,
+                reason: Some("board drill todo 36 pending".into()),
+            },
+        }],
+        sources: vec![VideoSourceCap {
+            id: "hdmi".into(),
+            supports_audio: true,
+            supports_resolution_override: true,
+            supports_framerate_override: true,
+            default_resolution: "1080p".into(),
+            default_framerate: 30,
+        }],
+        audio_live_switch: Some(true),
+        audio_backends: Some(AudioBackendsCaps {
+            supported: vec![AudioBackendWire::Alsa, AudioBackendWire::Pipewire],
+            active: AudioBackendWire::Pipewire,
+        }),
+        latency_range: Some(LatencyRangeCaps {
+            min: 100,
+            default: 1500,
+            max: 5000,
+        }),
+        fec_capable: Some(true),
+        supported_profiles: Some(vec![
+            "balanced".into(),
+            "low-latency".into(),
+            "resilient".into(),
+            "classic".into(),
+            "low-latency-fec".into(),
+        ]),
+        profile_catalog_version: Some("1.0.0".into()),
+        preview: Some(PreviewAvailability {
+            enabled: true,
+            port: Some(9997),
+            bound: true,
+            preview_hw_capability: Some(true),
+        }),
+        network_embedded_audio: None,
+        features: Some(vec![
+            "video-passthrough".into(),
+            "composition".into(),
+            cerastream_ipc::constants::CAPTURE_SELECTION_CLEAR_FEATURE.into(),
+            cerastream_ipc::constants::ATTEMPT_SCOPED_START_FEATURE.into(),
+            cerastream_ipc::constants::STATUS_SNAPSHOT_FEATURE.into(),
+            cerastream_ipc::constants::PREPARE_START_FENCE_FEATURE.into(),
+        ]),
+        pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
+    };
+    e.method_result("get-capabilities", &capabilities);
+    capabilities.prepare_handle = Some(None);
+    e.emit(
+        "get-capabilities.result-prepare-unavailable",
+        json!({"group":"method-result","method":"get-capabilities"}),
+        &capabilities,
     );
+    e.method_params("prepare-start", &PrepareStartParams { prepare_handle });
+    let fence = FencePrepare {
+        instance_id: hello.instance_id.unwrap(),
+        prepare_handle,
+    };
+    e.method_params("fence-prepare", &fence);
+    e.method_result("fence-prepare", &fence.fenced());
 
     emit_change_config(&mut e);
 
@@ -882,7 +897,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_mic_routes(&mut e);
 
     let count = e.finish();
-    assert_eq!(count, 102, "fixture corpus count drifted");
+    assert_eq!(count, 106, "fixture corpus count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {

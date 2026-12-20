@@ -10,31 +10,32 @@ use tokio::time::Instant;
 use tokio_util::codec::LinesCodecError;
 use tracing::{debug, info, warn};
 
-use super::call::{advertises_scoped_start, drive_inflight, next_event, InFlight};
+use super::call::{drive_inflight, next_event, InFlight};
 use super::outbox::{encode_line, Outbox};
 use super::requests::{hydrate, Hydration};
 use super::subscription::Subscription;
 use super::IpcServer;
 use crate::codec::line_reader;
-use crate::constants::MAX_LINE_BYTES;
+use crate::constants::{ATTEMPT_SCOPED_START_FEATURE, MAX_LINE_BYTES, PREPARE_START_FENCE_FEATURE};
+use crate::dispatch::{Dispatch, DispatchError};
 use crate::engine::EngineControl;
 use crate::events::EventEnvelope;
-use crate::start_attempt::StartConnection;
+use crate::start_attempt::{PrepareHandle, StartConnection};
 
 const SCOPED_READ_AHEAD_LINES: usize = 64;
 
 impl IpcServer {
-    pub(super) async fn handle_connection(self, stream: UnixStream) {
+    pub(super) async fn handle_connection(self, stream: UnixStream, connection: StartConnection) {
         let (read_half, mut write) = stream.into_split();
         let mut framed = line_reader(read_half);
 
         let mut handshaked = false;
-        let connection = StartConnection::next();
         // Drop the guard before the socket halves, so EOF at the peer also
         // orders cleanup of this connection's scoped work.
         let mut connection_close = ConnectionClose {
             engine: self.engine.as_ref(),
             connection,
+            issued: None,
             start_called: false,
         };
         let mut negotiated = None;
@@ -48,10 +49,10 @@ impl IpcServer {
         debug!("connection opened");
 
         loop {
-            let watch_close = inflight.as_ref().is_some_and(|call| call.scoped_start);
+            let watch_close = inflight.as_ref().is_some_and(|call| call.watch_close);
             // Dispatch remains serial, and a hydration is part of its subscribe, as in
-            // base. Only scoped Start reads ahead: a queued Start must see EOF before
-            // its reservation can be used. Reading never waits for the writer, only
+            // base. Prepare and scoped Start read ahead so EOF can revoke a
+            // reservation before insertion or use. Reading waits only
             // for a backlog of replies the peer has not read.
             let reading = !outbox.closing()
                 && (watch_close
@@ -108,9 +109,9 @@ impl IpcServer {
                         }
                     }
                 }
-                (call, outcome) = drive_inflight(&mut inflight) => {
+                (call, mut outcome) = drive_inflight(&mut inflight) => {
                     if call.capabilities_call {
-                        negotiated = advertises_scoped_start(&outcome).then_some(connection);
+                        negotiated = connection_close.negotiate(&mut outcome);
                     }
                     if self
                         .finish_request(call, outcome, &mut outbox, &mut handshaked, &mut subscription, &mut hydration)
@@ -155,9 +156,8 @@ impl IpcServer {
             if self.pump(&mut outbox, &mut subscription).is_err() {
                 break;
             }
-            // A closing connection finishes the output it owes, except that a pending
-            // scoped Start ends with it at once, so its connection cleanup runs now.
-            let scoped = inflight.as_ref().is_some_and(|call| call.scoped_start);
+            // Revoke pending scoped work immediately on close. Otherwise drain what we owe.
+            let scoped = inflight.as_ref().is_some_and(|call| call.watch_close);
             if outbox.closing() && (scoped || (inflight.is_none() && outbox.drained())) {
                 break;
             }
@@ -170,16 +170,39 @@ impl IpcServer {
 struct ConnectionClose<'a> {
     engine: &'a dyn EngineControl,
     connection: StartConnection,
+    /// Retain first issuance even after the engine has forgotten a spent handle.
+    issued: Option<PrepareHandle>,
     /// This connection handed the engine its identity (`prepare-start`, `start`,
     /// `start-verified`), so the engine may hold state keyed by it.
     start_called: bool,
+}
+
+impl ConnectionClose<'_> {
+    fn negotiate(
+        &mut self,
+        outcome: &mut Result<Dispatch, DispatchError>,
+    ) -> Option<StartConnection> {
+        let Ok(Dispatch::Reply(value)) = outcome else {
+            return None;
+        };
+        let features = value["features"].as_array()?;
+        if !features.iter().any(|f| f == ATTEMPT_SCOPED_START_FEATURE) {
+            return None;
+        }
+        if features.iter().any(|f| f == PREPARE_START_FENCE_FEATURE) {
+            let handle = self.engine.prepare_handle(self.connection, self.issued);
+            self.issued = self.issued.or(handle);
+            value["prepare_handle"] = serde_json::json!(handle);
+        }
+        Some(self.connection)
+    }
 }
 
 impl Drop for ConnectionClose<'_> {
     fn drop(&mut self) {
         self.engine.connection_closed();
         // Any other connection's close takes no engine lock (review F3).
-        if self.start_called {
+        if self.start_called || self.issued.is_some() {
             self.engine.start_connection_closed(self.connection);
         }
     }

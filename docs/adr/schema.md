@@ -815,6 +815,7 @@ export const getCapabilitiesResultSchema = z.object({
   }).optional(),
   network_embedded_audio: z.boolean().optional(),       // additive: engine routes network-ingest embedded audio to the mux
   features: z.array(z.string()).optional(),             // additive (0.5.0): named engine features for fail-closed negotiation, incl. trial-gated "composition"
+  prepare_handle: z.string().nullable().optional(),     // 0.34.0: require the key with prepare-start-fence; see Prepare fence
   pixel_paths: z.literal("silicon-only").optional(),    // additive (0.15.0): RK3588 rejects software pixel factories
 });
 ```
@@ -1490,6 +1491,60 @@ pinned by the bindings impl (Task 31).
 ---
 
 ## Schema version history
+
+<a id="prepare-fence"></a>
+### 0.34.0. Prepare fence [EXISTS; host tests only]
+
+The first `hello` identifies the engine process. On the same physical
+socket, `get-capabilities` advertises `prepare-start-fence` together with
+`attempt-scoped-start` and returns `prepare_handle` in that same reply.
+The handle is an opaque string, not a stream UUID, a JSON number or a
+connection ID. Its wire form is the canonical decimal representation of a
+positive `u64` (`1` through `18446744073709551615`, ASCII digits only,
+no leading zero). Keep it as text.
+
+| Method | Params | Success |
+| --- | --- | --- |
+| `prepare-start` | `{prepare_handle}` | `{attempt_id, expires_in_ms}` as for ordinary scoped Start |
+| `fence-prepare` | `{instance_id, prepare_handle}` | `{instance_id, prepare_handle, outcome:"fenced"}` |
+
+1. Save the exact `hello.instance_id` and handle **before** writing Prepare.
+   The server issues at most one handle per socket. Subsequent capability
+   reads return it while unused and `null` once claimed or fenced. At the
+   limit the feature stays present with `null`; ordinary capability reads
+   still work. With the feature, do not proceed unkeyed on null, missing
+   or malformed evidence. No extra capability round trip is required.
+2. Only the issuing connection can claim the handle. The claim is single use,
+   including a reservation-capacity refusal. The existing 64 pending slots,
+   30-second expiry from insertion, exact Cancel, targeted Stop and both
+   scoped Start paths still apply. A wire-invalid Start can leave the
+   reservation pending. Prepare stays attached to the connection. Observed
+   EOF cancels an in-flight Prepare and releases unused handles and pending
+   reservations on that socket. A local close is not proof of remote EOF.
+3. If the reply is lost, send `fence-prepare` on a fresh socket after `hello`
+   for the **same** instance. No capability probe on that socket is needed.
+   Require the exact pair and `fenced` result. Fencing disables a future
+   claim and removes only that handle's pending reservation. A delayed
+   Prepare cannot insert it later. Repeating the request after disconnect,
+   expiry, Cancel, consumption or another fence returns the same guarantee.
+
+The engine keeps at most 64 live handles (unused plus pending), independently
+of media ownership. Under the same lock as final Start admission it issues
+consecutive values from 1, never wraps or reuses them, and remembers the
+highest issued value. Thus a valid value up to that mark with no live entry
+is permanently spent. A fence that wins during validation prevents admission.
+If consumption wins, the fence does **not** cancel the launch or stop its
+graph. The receipt proves neither Idle nor stream release. Keep the attempt
+ID and obtain separate stream evidence if Start may have been sent.
+
+Malformed objects, noncanonical handles and invalid instance syntax return
+`cerastream.params.invalid`. A foreign claim, spent claim, different instance
+or never-issued fence returns `cerastream.state.not_owner`. Neither an error
+nor silence is a receipt. Old clients can still omit Prepare params or send
+`null`; such reservations are not keyed and a fence never removes them.
+On an older scoped engine without this feature, use exact Cancel for a known
+ID. A lost ID cannot be recovered from Idle, a timer or a reconnect. Legacy
+Start without an attempt ID remains unchanged.
 
 ### 0.27.0. Idle input meters, meter states and mix source follow
 
@@ -2305,6 +2360,7 @@ Merge the producer on main before updating the consumer pin. Never link a siblin
 | `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
 | `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. A `change-config` while the SRT input has no video is refused before anything stops, with `cerastream.params.invalid` and `data.reason: "srt-input-unavailable"`. |
+| `0.34.0` (unreleased) | [Prepare fence](#prepare-fence): negotiated `prepare_handle`, keyed `prepare-start` and `fence-prepare`. Protocol major unchanged. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

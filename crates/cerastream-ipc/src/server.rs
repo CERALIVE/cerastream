@@ -28,6 +28,7 @@ use crate::bus::EventBus;
 use crate::constants::{CONTROL_SOCKET_NAME, DEFAULT_IPC_DIR, IPC_DIR_ENV};
 use crate::dispatch::HandshakeConfig;
 use crate::engine::EngineControl;
+use crate::start_attempt::StartConnection;
 
 /// Resolve the control socket under a nonempty `CERASTREAM_IPC_DIR` or
 /// default to `/run/cerastream/control.sock` (ADR-0002 §3).
@@ -157,9 +158,13 @@ impl IpcServer {
         info!("cerastream-ipc control server accepting connections");
         loop {
             let (stream, _addr) = listener.accept().await?;
+            let Some(connection) = StartConnection::next() else {
+                warn!("could not allocate a unique connection identity");
+                continue;
+            };
             let conn = self.clone();
             tokio::spawn(async move {
-                conn.handle_connection(stream).await;
+                conn.handle_connection(stream, connection).await;
             });
         }
     }

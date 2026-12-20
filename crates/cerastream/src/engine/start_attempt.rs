@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{AuthorityView, StopCause, StopOutcome};
 use cerastream_ipc::messages::StreamState;
 use cerastream_ipc::start_attempt::{
-    CancelStart, PrepareStartResult, StartAttemptId, StartConnection,
+    CancelStart, FencePrepare, PrepareHandle, PrepareStartResult, StartAttemptId, StartConnection,
 };
 use tokio::time::Instant;
 
@@ -17,27 +18,87 @@ use super::{Engine, Inner};
 const ATTEMPT_TTL_MS: u64 = 30_000;
 const ATTEMPT_CAPACITY: usize = 64;
 
+struct Pending {
+    owner: StartConnection,
+    expiry: Instant,
+    handle: Option<PrepareHandle>,
+}
+
+/// Under `inner`, a handle moves from offered to pending to permanently spent.
+/// No holes in 1..=issued: absence in both bounded tables proves invalidation
+/// only in that range, so repeat fences need no tombstones.
 #[derive(Default)]
-pub(super) struct Reservations(HashMap<StartAttemptId, (StartConnection, Instant)>);
+pub(super) struct Reservations {
+    pending: HashMap<StartAttemptId, Pending>,
+    offered: HashMap<PrepareHandle, StartConnection>,
+    issued: u64,
+}
 
 impl Reservations {
     fn prune(&mut self, now: Instant) {
-        self.0.retain(|_, (_, expiry)| now < *expiry);
+        self.pending.retain(|_, row| now < row.expiry);
+    }
+
+    pub(super) fn offer(
+        &mut self,
+        connection: StartConnection,
+        previous: Option<PrepareHandle>,
+    ) -> Option<PrepareHandle> {
+        if let Some(handle) = previous {
+            return (self.offered.get(&handle) == Some(&connection)).then_some(handle);
+        }
+        self.prune_now();
+        let keyed = self
+            .pending
+            .values()
+            .filter(|row| row.handle.is_some())
+            .count();
+        if self.offered.len() + keyed >= ATTEMPT_CAPACITY {
+            return None;
+        }
+        let handle = PrepareHandle(NonZeroU64::new(self.issued.checked_add(1)?)?);
+        self.offered.insert(handle, connection);
+        self.issued = handle.0.get();
+        Some(handle)
+    }
+
+    pub(super) fn fence(&mut self, key: FencePrepare) -> Result<(), EngineError> {
+        if key.instance_id != cerastream_ipc::instance_id()
+            || key.prepare_handle.0.get() > self.issued
+        {
+            return Err(EngineError::NotOwner);
+        }
+        self.offered.remove(&key.prepare_handle);
+        self.pending
+            .retain(|_, row| row.handle != Some(key.prepare_handle));
+        Ok(())
     }
 
     fn prepare(
         &mut self,
         connection: StartConnection,
+        handle: Option<PrepareHandle>,
         now: Instant,
     ) -> Result<PrepareStartResult, EngineError> {
+        if let Some(handle) = handle {
+            if self.offered.get(&handle) != Some(&connection) {
+                return Err(EngineError::NotOwner);
+            }
+            // Even a capacity refusal is a decision on this one-shot key.
+            self.offered.remove(&handle);
+        }
         self.prune(now);
-        if self.0.len() >= ATTEMPT_CAPACITY {
+        if self.pending.len() >= ATTEMPT_CAPACITY {
             return Err(EngineError::AttemptCapacity);
         }
         let attempt_id = new_id()?;
-        match self.0.entry(attempt_id.clone()) {
+        match self.pending.entry(attempt_id.clone()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((connection, now + Duration::from_millis(ATTEMPT_TTL_MS)));
+                entry.insert(Pending {
+                    owner: connection,
+                    expiry: now + Duration::from_millis(ATTEMPT_TTL_MS),
+                    handle,
+                });
             }
             std::collections::hash_map::Entry::Occupied(_) => {
                 return Err(EngineError::AttemptCapacity);
@@ -55,14 +116,14 @@ impl Reservations {
         connection: StartConnection,
     ) -> Result<(), EngineError> {
         self.prune(Instant::now());
-        match self.0.get(id) {
-            Some((current, _)) if *current == connection => Ok(()),
+        match self.pending.get(id) {
+            Some(row) if row.owner == connection => Ok(()),
             _ => Err(EngineError::NotOwner),
         }
     }
 
     pub(super) fn consume(&mut self, id: &StartAttemptId) {
-        self.0.remove(id);
+        self.pending.remove(id);
     }
 
     pub(super) fn prune_now(&mut self) {
@@ -71,16 +132,17 @@ impl Reservations {
 
     /// Remove a prepared id that never started; returns whether it was reserved.
     pub(super) fn remove(&mut self, id: &StartAttemptId) -> bool {
-        self.0.remove(id).is_some()
+        self.pending.remove(id).is_some()
     }
 
     pub(super) fn release_connection(&mut self, connection: StartConnection) {
-        self.0.retain(|_, (owner, _)| *owner != connection);
+        self.offered.retain(|_, owner| *owner != connection);
+        self.pending.retain(|_, row| row.owner != connection);
     }
 
     #[cfg(test)]
     pub(super) fn connection_for_test(&self, id: &StartAttemptId) -> StartConnection {
-        self.0[id].0
+        self.pending[id].owner
     }
 }
 
@@ -351,15 +413,24 @@ impl Engine {
         }
     }
 
-    pub(super) fn prepare_start_impl(
+    pub(super) async fn prepare_start_impl(
         &self,
         connection: StartConnection,
+        handle: Option<PrepareHandle>,
     ) -> Result<PrepareStartResult, EngineError> {
+        #[cfg(test)]
+        {
+            let barrier = self.prepare_insert_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
+        }
         self.lifecycle_jobs.while_open(|| {
             self.inner
                 .lock()
                 .reservations
-                .prepare(connection, Instant::now())
+                .prepare(connection, handle, Instant::now())
         })
     }
 
@@ -370,7 +441,7 @@ impl Engine {
         let owner = {
             let mut inner = self.inner.lock();
             inner.reservations.prune(Instant::now());
-            if inner.reservations.0.remove(&request.attempt_id).is_some() {
+            if inner.reservations.remove(&request.attempt_id) {
                 return Ok(request);
             }
             if let Some(owner) = inner
