@@ -12,7 +12,7 @@ use cerastream_hal::HardwareKind;
 use gstreamer::{self as gst, glib, prelude::*};
 use parking_lot::Mutex;
 
-use super::network::{network_source_elements, paced_reader::PacedReader, splice_network_leg};
+use super::network::{paced_reader::PacedReader, splice_network_leg, srt_source};
 use super::platform_plan::PlatformPlan;
 use super::teardown::{drain_pipeline_eos, DrainOutcome};
 
@@ -36,14 +36,8 @@ struct Stopped {
 impl Stopped {
     fn new() -> Self {
         let graph = gst::Pipeline::new();
-        let (gone, released) = mpsc::channel();
-        graph.add_weak_ref_notify(move || {
-            let _ = gone.send(());
-        });
-        Self {
-            graph,
-            _gone: Gone(released),
-        }
+        let _gone = Gone::watch(&graph);
+        Self { graph, _gone }
     }
 }
 
@@ -53,8 +47,18 @@ impl Drop for Stopped {
     }
 }
 
-/// Dropped after the graph field, so only other holders can still delay it.
-struct Gone(mpsc::Receiver<()>);
+/// Dropped after the last reference its owner holds, so only other holders can still delay it.
+pub(super) struct Gone(mpsc::Receiver<()>);
+
+impl Gone {
+    pub(super) fn watch(graph: &gst::Pipeline) -> Self {
+        let (gone, released) = mpsc::channel();
+        graph.add_weak_ref_notify(move || {
+            let _ = gone.send(());
+        });
+        Self(released)
+    }
+}
 
 impl Drop for Gone {
     fn drop(&mut self) {
@@ -163,10 +167,7 @@ fn production_leg(kind: &InputKind) -> Stopped {
 }
 
 fn held_reader(listener: &Listener) -> (Stopped, PacedReader, gst::Element) {
-    let (source, _) = network_source_elements(&InputKind::SrtIngest {
-        port: listener.port,
-    })
-    .unwrap();
+    let source = srt_source(listener.port).unwrap();
     let reader = PacedReader::wrap(&source, HELD).unwrap();
     let sink = element("appsink");
     sink.set_property("async", false);
@@ -293,7 +294,7 @@ fn only_the_srt_leg_is_held_back() {
         let leg = production_leg(&kind);
         let found = leg
             .graph
-            .iterate_elements()
+            .iterate_recurse()
             .into_iter()
             .map(Result::unwrap)
             .any(|element| element.is::<PacedReader>());

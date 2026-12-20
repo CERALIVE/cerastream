@@ -84,6 +84,25 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     }
 }
 
+/// An ingest that cannot be built leaves the session to its other legs.
+fn keep_network_leg(
+    legs: &mut Vec<Leg>,
+    source: cerastream_core::graph::SourceKind,
+    spliced: Result<(gst::Pad, Option<super::network::standby::SrtLeg>), EngineError>,
+) -> Option<super::network::standby::SrtLeg> {
+    let id = source.as_str();
+    match spliced {
+        Ok((pad, srt)) => {
+            legs.push(passive_leg(id.to_string(), pad));
+            srt
+        }
+        Err(e) => {
+            cerastream_core::jlog!(Error, "network ingest '{id}' unavailable, skipping: {e}");
+            None
+        }
+    }
+}
+
 fn realized_program_elements(
     graph: &RealizedGraph,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
@@ -320,6 +339,7 @@ impl Engine {
             EngineError::Internal("realized graph has no program mux".to_string())
         })?;
 
+        let mut srt = None;
         let out_caps = leg_output_caps(overrides, self.platform);
         let input_mode = requested_capture_mode(params.input_mode)?;
         let (
@@ -389,7 +409,7 @@ impl Engine {
                     },
                     preview_encode.realized(),
                 );
-                match splice_network_leg(
+                let spliced = splice_network_leg(
                     &pipeline,
                     &switch,
                     &mux,
@@ -400,14 +420,8 @@ impl Engine {
                     Arc::clone(&audio_delay_ms),
                     Some(Arc::new(codec_cell.for_engine(self))),
                     self.plan,
-                ) {
-                    Ok(pad) => legs.push(passive_leg(source_kind.as_str().to_string(), pad)),
-                    Err(e) => cerastream_core::jlog!(
-                        Error,
-                        "network ingest '{}' unavailable, skipping: {e}",
-                        source_kind.as_str()
-                    ),
-                }
+                );
+                srt = keep_network_leg(&mut legs, source_kind, spliced);
             } else if !matches!(intent, CaptureIntent::TestPattern) {
                 let cameras = self.start_cameras(resolved.probed.get());
                 let selected = params
@@ -529,6 +543,9 @@ impl Engine {
         self.attach_built_preview(&pipeline, preview_publisher);
 
         let audio = self.attach_program_audio(&pipeline, &mux, params, &resolved, origin)?;
+        if let Some(srt) = srt.as_mut() {
+            super::audio_mix::attach_srt_audio(&pipeline, &mux, params.audio.as_ref(), srt)?;
+        }
 
         preview_encode.report();
         let session = Session {
@@ -596,6 +613,7 @@ impl Engine {
             gop_probe_ms,
             degraded_inputs: degraded,
             rebind,
+            srt,
             standby_since: None,
             standby_saved_bounds: None,
             preview_encode,

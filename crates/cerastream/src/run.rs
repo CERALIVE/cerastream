@@ -319,6 +319,7 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         engine.audio_meter_tick();
         engine.known_good_tick();
         engine.capture_rebind_tick();
+        engine.network_ingest_tick();
         engine.composition_suspend_tick();
         engine.passthrough_suspend_tick();
         engine.rate_adapt_tick();

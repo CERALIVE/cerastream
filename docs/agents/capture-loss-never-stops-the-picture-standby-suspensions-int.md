@@ -47,9 +47,12 @@ through the same pad-plus-FSM admission every automatic selection uses, record
 A black frame encodes to nothing, so `bitrate_bounds.rs` saves the live pair on
 standby entry and clamps the ceiling to `STANDBY_BITRATE_FLOOR_KBPS` (300); a
 `reload-config` in standby updates the SAVED pair; exit restores whichever pair
-is current. Standby exit is IMMEDIATE on any rejoin. There is no other real
+is current. A `switch-input` out of standby restores it too. Standby exit is IMMEDIATE on any rejoin. There is no other real
 camera whose picture a premature switch could disturb, so §2's dwell does not
 apply.
+
+An SRT network input uses the same standby leg and floor, but is judged by its decoded
+frames and rebuilt in place: [When an SRT publisher leaves](../notes/rtmp-srt-pull.md#when-an-srt-publisher-leaves-exists-host-verified-not-yet-run-on-a-board).
 
 ### 2. Recovery lanes: five fast probes, then a slow lane for the whole session
 

@@ -2140,7 +2140,10 @@ passthrough source absent, or rate adapted), `transition?: {kind, since_ms}`
 `active_source?: {input_id, width, height, framerate, retimed, rescaled}`,
 `retime?: {in, out, drop, duplicate}` (monotonic `videorate` counters), and
 `failover_rate_policy` (`retime`/`adapt`). Absence means legacy/unknown, **not**
-normal; a standby report has no active source. Capture causes reuse the existing
+normal; a standby report has no active source. Since 0.33.0 a standby report for
+a network input carries `network_auto_resume`: `true` when the engine brings the
+picture back by itself, `false` when the ingest has ended until the next Start. Absent
+means the standby is not about a network input, or an older engine. Capture causes reuse the existing
 `CaptureCause` vocabulary without adding an error code or enum value.
 
 The three request surfaces gain optional `failover_rate_policy`: absent on `start`
@@ -2302,6 +2305,7 @@ Merge the producer on main before updating the consumer pin. Never link a siblin
 | `0.30.0` (bindings `2026.12.1`) | `lifecycle-authority`: identity, vacancy, cause and end on lifecycle frames; authority subscription with ordered `capture_transition_active` and optional settled `active_encode` on snapshots; targeted `stop`; `reload-config` `live_only`. Removes the unreleased `stop-settlement` query. `change-receipt`: a `change-config` `receipt` kept under its exact key, read by `get-change-receipt` and retired by `ack-change-receipt`. |
 | `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
+| `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |
 | `0.25.0` (package `2026.11.3`) | One-shot `prepare-start`, scoped Start correlation, and `cancel-start`; requires `attempt-scoped-start`, leaves operator Stop unchanged. |

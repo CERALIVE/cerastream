@@ -26,6 +26,7 @@ pub(super) fn transition_status_event(
         live_inputs: Vec::new(),
         degraded_inputs: Vec::new(),
         standby_since_ms: None,
+        network_auto_resume: None,
         suspension: None,
         transition: None,
         active_source: None,

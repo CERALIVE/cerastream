@@ -757,6 +757,29 @@ async fn matrix_operator_switch_during_standby_to_a_returned_camera() {
 }
 
 #[tokio::test]
+async fn matrix_operator_switch_by_hand_ends_standby_and_its_bitrate_limit() {
+    let mut matrix = two_cameras("a-cam");
+    let read = |matrix: &Matrix| {
+        let inner = matrix.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (session.bounds.get(), session.standby_since)
+    };
+    let (configured, _) = read(&matrix);
+    matrix.registry(vec![]);
+    matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam", "b-cam"]);
+    assert_ne!(read(&matrix).0, configured, "standby clamps the bitrate");
+    matrix
+        .engine
+        .switch_input(SwitchInputParams {
+            input_id: "a".into(),
+            mode: InputMode::Manual,
+        })
+        .await
+        .expect("operator selects the pattern");
+    assert_eq!(read(&matrix), (configured, None));
+}
+
+#[tokio::test]
 async fn matrix_operator_start_while_in_standby_is_already_streaming() {
     let mut matrix = two_cameras("a-cam");
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);

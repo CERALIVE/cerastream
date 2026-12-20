@@ -26,7 +26,7 @@ cerastream/
 │       │   ├── build.rs                      # transcode session graph assembly + program-audio branch
 │       │   ├── lifecycle.rs                  # start/stop bodies + per-session control-thread spawn
 │       │   ├── transport.rs                  # transport-config + reconnect arming
-│       │   ├── audio.rs · network.rs         # program/silence audio + rtmp/srt ingest legs (SRT redial wait: network/paced_reader.rs)
+│       │   ├── audio.rs · network.rs         # program/silence audio + rtmp/srt ingest legs (SRT: network/srt_unit.rs, standby.rs, paced_reader.rs)
 │       │   ├── capture.rs · devices.rs       # capture-leg splicing + device→InputKind wiring
 │       │   ├── capture_rebind.rs             # hotplug leg reconcile tick (+ bus_error/: post-splice degrade)
 │       │   ├── composition.rs                 # RK3588 two-leg plan, READY gate, live layout/secondary control
