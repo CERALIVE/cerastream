@@ -72,8 +72,9 @@ pub fn build_idle_preview_spec(
     opts: &IdlePreviewSpec,
 ) -> GraphSpec {
     let hardware = matches!(&opts.encode, PreviewEncode::Hardware { .. });
+    let par = crate::graph::normalization::pixel_aspect(hardware);
     let out_caps = format!(
-        "video/x-raw,width={},height={}{}",
+        "video/x-raw,width={},height={}{}{par}",
         opts.width,
         opts.height,
         if hardware { ",format=NV12" } else { "" }

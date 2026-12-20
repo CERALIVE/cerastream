@@ -653,14 +653,13 @@ fn refuses_software_converter_on_rk3588() {
     assert_eq!(result, Err(CaptureCause::NoSiliconConverter));
 }
 
-/// The negative control: a software platform keeps the historical leg shape
-/// byte-for-byte, so this fix cannot regress generic/jetson/n100 boards.
+/// Software keeps the portable format and memory path with square output pixels.
 #[test]
 fn a_software_platform_keeps_the_historical_leg_shape() {
     let out = leg_output_caps(&Overrides::default(), HardwareKind::Generic);
     assert_eq!(
         out,
-        "video/x-raw,format=I420,width=640,height=480,framerate=30/1"
+        "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=640,height=480,framerate=30/1"
     );
     let leg = crate::engine::capture::build_capture_leg_spec(
         &InputKind::HdmiV4l2 {

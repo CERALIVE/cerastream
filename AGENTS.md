@@ -69,7 +69,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
 | Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
-| RK3588 normalization [EXISTS] | [Island requirement](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
+| RK3588 normalization [EXISTS] | [Island and picture fit](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
 | Composition graph [EXISTS] | [RK3588 session mode](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
 | Composition primary loss | [Primary-loss fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |

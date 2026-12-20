@@ -10,8 +10,10 @@ use super::{
 };
 
 fn normalize(s: &mut Seq) {
-    s.push(ElementSpec::new("rgaconvert"));
-    s.caps("video/x-raw(memory:DMABuf),format=NV12");
+    use crate::graph::normalization::{pixel_aspect, scaler};
+    s.push(scaler("rgaconvert"));
+    let par = pixel_aspect(true);
+    s.caps(&format!("video/x-raw(memory:DMABuf),format=NV12{par}"));
 }
 
 fn encode(ctx: &Ctx, s: &mut Seq, with_dims: bool) {

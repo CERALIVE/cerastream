@@ -131,7 +131,7 @@ pub(crate) fn build<'a>(
             return Err(CaptureCause::UnsupportedFormat);
         }
         let converter = normalization.converter_properties.iter().fold(
-            ElementSpec::new(&normalization.element),
+            cerastream_core::graph::normalization::scaler(&normalization.element),
             |element, (name, value)| element.prop(name, *value),
         );
         let converter = transform_properties

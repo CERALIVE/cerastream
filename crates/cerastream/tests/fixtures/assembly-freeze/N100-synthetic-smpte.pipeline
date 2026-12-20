@@ -1,6 +1,6 @@
 videotestsrc name=<auto> is-live=true pattern=smpte
 videoconvert name=<auto>
-videoscale name=<auto>
+videoscale name=<auto> add-borders=true
 videorate name=<auto>
-capsfilter name=<auto> caps=video/x-raw,format=I420,width=1920,height=1080,framerate=30/1
+capsfilter name=<auto> caps=video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1920,height=1080,framerate=30/1
 queue name=<auto>

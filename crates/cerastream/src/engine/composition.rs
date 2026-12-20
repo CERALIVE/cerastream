@@ -381,8 +381,9 @@ pub(crate) fn composition_caps(
     let output = output.into();
     let (width, height) = output.size;
     let framerate = output.framerate.fraction();
+    let par = cerastream_core::graph::normalization::pixel_aspect(true);
     format!(
-        "video/x-raw(memory:DMABuf),format={format},width={width},height={height},framerate={framerate},interlace-mode=progressive"
+        "video/x-raw(memory:DMABuf),format={format}{par},width={width},height={height},framerate={framerate},interlace-mode=progressive"
     )
 }
 

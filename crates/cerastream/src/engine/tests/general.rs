@@ -395,7 +395,7 @@ fn unsupported_resolution_or_framerate_is_typed_params_invalid() {
 fn absent_encode_fields_keep_prior_defaults() {
     assert_eq!(
         leg_output_caps(&Overrides::default(), HardwareKind::Generic),
-        OUTPUT_CAPS
+        "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=640,height=480,framerate=30/1"
     );
     assert_eq!(
         default_video_codec(PlatformProfile::Generic),

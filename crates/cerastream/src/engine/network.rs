@@ -159,10 +159,10 @@ pub(crate) fn network_video_branch_plan(caps: &str, plan: PlatformPlan) -> Vec<E
         Ok(Provider::Element(decl)) => decl,
         _ => unreachable!("every built-in Normalize slot declares an element"),
     };
-    let convert = ElementSpec::new(normalize.factory);
+    let convert = graph::normalization::scaler(normalize.factory);
     let scale = normalize
         .needs_scaler
-        .then(|| ElementSpec::new("videoscale"));
+        .then(|| graph::normalization::scaler("videoscale"));
     let mut chain = vec![convert];
     chain.extend(scale);
     chain.extend([

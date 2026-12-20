@@ -67,13 +67,17 @@ impl From<&Overrides> for OutputGeometry {
 /// encoder anything but its native input makes the encoder convert every frame
 /// internally, which is what held a 4K59.94 RK3588 capture to single-digit fps.
 pub(crate) fn leg_output_caps(output: impl Into<OutputGeometry>, platform: HardwareKind) -> String {
-    let format = cerastream_hal::profile(platform)
-        .capture_normalization()
-        .format();
+    let normalization = cerastream_hal::profile(platform).capture_normalization();
+    let format = normalization.format();
+    let rga = matches!(
+        normalization,
+        cerastream_hal::CaptureNormalization::Rga { .. }
+    );
+    let par = cerastream_core::graph::normalization::pixel_aspect(rga);
     let output = output.into();
     let (w, h) = output.size;
     let fraction = output.framerate.fraction();
-    format!("video/x-raw,format={format},width={w},height={h},framerate={fraction}")
+    format!("video/x-raw,format={format}{par},width={w},height={h},framerate={fraction}")
 }
 
 /// The realized encode resolution/framerate as `active_encode` wire values, using

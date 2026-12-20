@@ -56,7 +56,7 @@ fn portrait_output_preserves_camera_caps_and_idle_geometry() {
         .elements
         .iter()
         .any(|element| element.prop_value("caps")
-            == Some("video/x-raw,format=I420,width=1080,height=1920,framerate=30/1")));
+            == Some("video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1080,height=1920,framerate=30/1")));
     assert_eq!(program.len(), 3);
     for caps in program {
         assert!(caps.contains("width=(int)1080, height=(int)1920"), "{caps}");

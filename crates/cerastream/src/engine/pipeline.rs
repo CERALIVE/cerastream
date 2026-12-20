@@ -56,10 +56,10 @@ pub(crate) fn synthetic_leg_plan(
         Ok(Provider::Element(decl)) => decl,
         _ => unreachable!("every built-in Normalize slot declares an element"),
     };
-    let convert = ElementSpec::new(normalize.factory);
+    let convert = cerastream_core::graph::normalization::scaler(normalize.factory);
     let scale = normalize
         .needs_scaler
-        .then(|| ElementSpec::new("videoscale"));
+        .then(|| cerastream_core::graph::normalization::scaler("videoscale"));
     let mut chain = vec![src, convert];
     chain.extend(scale);
     chain.extend([

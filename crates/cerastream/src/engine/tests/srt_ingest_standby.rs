@@ -98,6 +98,10 @@ impl Gateway {
     }
 
     fn publish(&mut self, media: Media) -> bool {
+        self.publish_size(media, (320, 180))
+    }
+
+    fn publish_size(&mut self, media: Media, (width, height): (u32, u32)) -> bool {
         let video = if media.h265 {
             "x265enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bitrate=500 ! h265parse config-interval=-1"
         } else {
@@ -113,7 +117,7 @@ impl Gateway {
         let listed = if late { "" } else { "! mux." };
         let description = format!(
             "videotestsrc is-live=true pattern=white \
-               ! video/x-raw,format=I420,width=320,height=180,framerate=30/1 \
+               ! video/x-raw,format=I420,width={width},height={height},framerate=30/1 \
                ! {video} ! valve name=video drop={late} ! queue name=listed {listed} {sound} \
              mpegtsmux name=mux alignment=7 ! valve name=media \
                ! srtsink uri=srt://127.0.0.1:{}?mode=listener wait-for-connection=false",
@@ -300,8 +304,15 @@ impl Program {
     }
 
     async fn try_start(port: u16) -> Result<Self, EngineError> {
+        Self::start_with(port, params("srt"), None).await
+    }
+
+    async fn start_with(
+        port: u16,
+        params: StartParams,
+        samples: Option<mpsc::Sender<(gst::Caps, [u8; 3])>>,
+    ) -> Result<Self, EngineError> {
         let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
-        let params = params("srt");
         let (picture, pictures) = mpsc::channel();
         let (sound, sounds) = mpsc::channel();
         let (delay, delays) = mpsc::channel();
@@ -313,6 +324,7 @@ impl Program {
             session.transport = Arc::new(NullTransport);
             session.srt.as_mut().expect("an SRT input").retarget(port);
             let (picture, delay) = (picture.clone(), delay.clone());
+            let samples = samples.clone();
             session
                 .pipeline
                 .by_name(VIDEO_SWITCH_NAME)
@@ -330,7 +342,16 @@ impl Program {
                         .unwrap();
                     let _ = delay.send(now.mseconds() as i64 - stamp.mseconds() as i64);
                     let frame = buffer.map_readable().unwrap();
-                    let luma = &frame[..4096];
+                    // The first rows may be a letterbox, not standby.
+                    let caps = pad.current_caps().unwrap();
+                    let video = gstreamer_video::VideoInfo::from_caps(&caps).unwrap();
+                    let middle = video.height() as usize / 2 * video.stride()[0] as usize;
+                    if let Some(samples) = &samples {
+                        let width = video.width() as usize;
+                        let row = &frame[middle..middle + width];
+                        let _ = samples.send((caps, [row[0], row[width / 2], row[width - 1]]));
+                    }
+                    let luma = &frame[middle..middle + 4096];
                     let mean = luma.iter().map(|y| u32::from(*y)).sum::<u32>() / 4096;
                     let _ = picture.send(match mean {
                         200.. => Picture::Publisher,
@@ -505,6 +526,55 @@ impl Drop for Program {
             let _ = session.pipeline.set_state(gst::State::Null);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picture_shape_survives_a_portrait_publisher_return() {
+    let mut gateway = Gateway::publishing();
+    let mut request = params("srt");
+    request.resolution = Some("1280x720".into());
+    let (send, frames) = mpsc::channel();
+    let program = Program::start_with(gateway.port, request, Some(send))
+        .await
+        .unwrap();
+    // Program fields stay fixed. Source metadata is not interchangeable:
+    // the SD publisher is BT.601, the HD publisher and standby are BT.709.
+    let output = "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1280,height=720,framerate=30/1,interlace-mode=progressive,multiview-mode=mono";
+    let publisher = |color| {
+        format!(
+            "{output},colorimetry={color},multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff"
+        )
+        .parse::<gst::Caps>()
+        .unwrap()
+    };
+    let standby = format!("{output},colorimetry=bt709")
+        .parse::<gst::Caps>()
+        .unwrap();
+    let (initial, picture) = frames.recv_timeout(BOUND).unwrap();
+    assert_eq!(picture, [235; 3]);
+    assert_eq!(initial, publisher("bt601"));
+    let until =
+        |target: [u8; 3], previous: [u8; 3], previous_caps: &gst::Caps, next_caps: &gst::Caps| {
+            let deadline = std::time::Instant::now() + BOUND;
+            loop {
+                let (caps, pixels) = frames
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap();
+                if pixels == target {
+                    assert_eq!(&caps, next_caps);
+                    break;
+                }
+                assert_eq!(&caps, previous_caps);
+                assert_eq!(pixels, previous);
+            }
+        };
+    gateway.leave();
+    until([16; 3], [235; 3], &initial, &standby);
+    assert_eq!(program.active().0, STANDBY_LEG_ID);
+    assert!(gateway.publish_size(H264_WITH_SOUND, (1080, 1920)));
+    until([16, 235, 16], [16; 3], &standby, &publisher("bt709"));
+    assert_eq!(program.active().0, SRT_LEG);
+    program.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
