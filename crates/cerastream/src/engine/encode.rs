@@ -39,6 +39,22 @@ pub(super) const VIDEO_COMPOSITOR_NAME: &str = "video_compositor";
 /// Reproduced 6/6 on a Rock 5B+, 2026-09-19.
 pub(super) const VIDEO_COMPOSITOR_CAPS_NAME: &str = "video_compositor_caps";
 
+/// Program pixels and cadence, independent of the camera's capture preset.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputGeometry {
+    pub size: (u32, u32),
+    pub framerate: Framerate,
+}
+
+impl From<&Overrides> for OutputGeometry {
+    fn from(overrides: &Overrides) -> Self {
+        Self {
+            size: overrides.resolution.map_or((640, 480), Resolution::dims),
+            framerate: overrides.framerate.unwrap_or(Framerate::F30),
+        }
+    }
+}
+
 /// The switch-normalized caps every leg is reconciled to. All legs share one caps
 /// so a switch never renegotiates the encoder (the ≤2-frame switch contract).
 /// Resolution/framerate come from the [`config_mapping`] conversion. An absent
@@ -50,27 +66,26 @@ pub(super) const VIDEO_COMPOSITOR_CAPS_NAME: &str = "video_compositor_caps";
 /// The pixel format is the PLATFORM's, not a constant: handing a hardware
 /// encoder anything but its native input makes the encoder convert every frame
 /// internally, which is what held a 4K59.94 RK3588 capture to single-digit fps.
-pub(crate) fn leg_output_caps(overrides: &Overrides, platform: HardwareKind) -> String {
+pub(crate) fn leg_output_caps(output: impl Into<OutputGeometry>, platform: HardwareKind) -> String {
     let format = cerastream_hal::profile(platform)
         .capture_normalization()
         .format();
-    let (w, h) = overrides.resolution.map_or((640, 480), Resolution::dims);
-    let fraction = overrides.framerate.map_or("30/1", Framerate::fraction);
+    let output = output.into();
+    let (w, h) = output.size;
+    let fraction = output.framerate.fraction();
     format!("video/x-raw,format={format},width={w},height={h},framerate={fraction}")
 }
 
 /// The realized encode resolution/framerate as `active_encode` wire values, using
 /// the SAME defaults [`leg_output_caps`] bakes into the leg caps (`640x480` @ `30`
-/// when unset) so the reported state matches the realized graph exactly. An
-/// explicit override goes through the [`config_mapping`] reverse conversions.
-pub(crate) fn resolved_encode_wire(overrides: &Overrides) -> (String, f64) {
-    let resolution = overrides
-        .resolution
-        .map_or_else(|| "640x480".to_string(), config_mapping::resolution_to_wire);
-    let framerate = overrides
-        .framerate
-        .map_or(30.0, config_mapping::framerate_to_wire);
-    (resolution, framerate)
+/// when unset) so the reported state matches the realized graph exactly.
+pub(crate) fn resolved_encode_wire(output: impl Into<OutputGeometry>) -> (String, f64) {
+    let output = output.into();
+    let (w, h) = output.size;
+    (
+        format!("{w}x{h}"),
+        config_mapping::framerate_to_wire(output.framerate),
+    )
 }
 
 /// Build a session-bearing streaming `Status` carrying the resolved `active_encode`
@@ -174,14 +189,12 @@ pub(crate) fn build_composition_tail_spec(
     base: &GraphSpec,
     video: VideoCodec,
     layout: CompositionLayout,
-    overrides: &Overrides,
+    output: impl Into<OutputGeometry>,
 ) -> Result<GraphSpec, EngineError> {
     let mut compositor = ElementSpec::new("rgacompositor").prop("layout", layout.as_str());
     compositor.name = Some(VIDEO_COMPOSITOR_NAME.to_string());
-    let program_caps = super::composition::composition_caps(
-        overrides,
-        super::composition::COMPOSITOR_PIXEL_FORMAT,
-    );
+    let program_caps =
+        super::composition::composition_caps(output, super::composition::COMPOSITOR_PIXEL_FORMAT);
     build_video_tail_spec(base, video, compositor, Some(program_caps))
 }
 

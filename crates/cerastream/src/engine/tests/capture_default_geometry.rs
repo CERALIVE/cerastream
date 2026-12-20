@@ -8,6 +8,9 @@ use super::*;
 use crate::engine::session::resolve_session_encode_with_audio_backend;
 use cerastream_core::sources::DvMode;
 
+#[path = "output_geometry.rs"]
+mod output_geometry;
+
 fn start(pipeline: &str) -> StartParams {
     StartParams {
         pipeline: pipeline.to_string(),

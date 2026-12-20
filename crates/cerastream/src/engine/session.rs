@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::{
-    self, config_mapping, AudioCodec, EncodeSpec, Framerate, GraphSpec, Overrides, PlatformProfile,
+    self, config_mapping, AudioCodec, EncodeSpec, GraphSpec, Overrides, PlatformProfile,
     RealizedGraph, Resolution, SourceKind, VideoCodec,
 };
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
@@ -37,7 +37,7 @@ use super::capture::{
 };
 use super::capture_resilience::StartOrigin;
 use super::egress::EgressHandles;
-use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label};
+use super::encode::{map_graph_error, resolved_encode_wire, video_codec_label, OutputGeometry};
 use super::encoder_probe::{ensure_encoder_survives, EncoderProbeRequest};
 use super::hardware::{platform_profile, resolve_video_codec, source_kind_from_pipeline};
 use super::held_devices::{attachment_moved, camera_unavailable};
@@ -91,6 +91,7 @@ pub(crate) struct ResolvedEncode {
     pub(crate) profile: PlatformProfile,
     pub(crate) video: VideoCodec,
     pub(crate) overrides: Overrides,
+    pub(crate) output: OutputGeometry,
     /// The request's own geometry, before a default resolution fills it: the
     /// CONFIGURED geometry the idle preview records, and the one every capture
     /// leg and the passthrough gate are built from (a default is encode-only).
@@ -159,6 +160,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     Ok(ResolvedEncode {
         profile,
         video,
+        output: OutputGeometry::from(&overrides),
         overrides,
         requested,
         base,
@@ -318,6 +320,15 @@ impl Engine {
         )?;
         resolved.bound_audio = bound_audio;
         resolved.safety = safety;
+        self.build_resolved_session(params, resolved, origin)
+    }
+
+    pub(super) fn build_resolved_session(
+        &self,
+        params: &StartParams,
+        resolved: ResolvedEncode,
+        origin: StartOrigin,
+    ) -> Result<Session, EngineError> {
         let preflight_encoder = || {
             resolved.safety.admit()?;
             ensure_encoder_survives(
@@ -326,7 +337,7 @@ impl Engine {
                     platform: self.platform,
                     codec: resolved.video,
                     resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
-                    framerate: resolved.overrides.framerate.unwrap_or(Framerate::F30),
+                    framerate: resolved.output.framerate,
                 },
                 resolved.capture_release(),
             )

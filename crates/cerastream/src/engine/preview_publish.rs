@@ -23,7 +23,7 @@ use cerastream_core::preview::{
     Fmp4Segmenter, Fmp4Unit, IdleMseMuxer, IdlePreviewPipeline, IdlePreviewSpec, PlayOutcome,
     PreviewEvent, PreviewLeg, PreviewSourceFailure,
 };
-use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, SourceSpec};
+use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, InputKind, SourceSpec};
 #[cfg(test)]
 use cerastream_hal::HardwareKind;
 
@@ -319,6 +319,64 @@ pub(crate) fn build_idle_preview_pipeline(
     play_and_watch(pipeline, publisher, held)
 }
 
+/// A saved hint can belong to a different camera. Only constrain axes the
+/// operator set, and let the device negotiate if no preset fits the ceilings.
+fn idle_geometry(device: &DiscoveredDevice, kind: &mut InputKind, saved: &Overrides) -> Overrides {
+    use super::capture::source_mode::{rate_value, resolve_source_mode, SourceModeClass};
+    use cerastream_core::graph::{Framerate, Resolution};
+    if device.caps_entries.is_empty() || (saved.resolution.is_none() && saved.framerate.is_none()) {
+        return saved.clone();
+    }
+    let (media, resolution, framerate) = match kind {
+        InputKind::UvcH264 {
+            resolution,
+            framerate,
+            ..
+        } => ("video/x-h264", resolution, framerate),
+        InputKind::UvcH265 {
+            resolution,
+            framerate,
+            ..
+        } => ("video/x-h265", resolution, framerate),
+        InputKind::Mjpeg {
+            resolution,
+            framerate,
+            ..
+        } => ("image/jpeg", resolution, framerate),
+        _ => return saved.clone(),
+    };
+    // An omitted axis is free. A rate-only hint can match a smaller mode
+    // even when the largest mode would force a slower rate.
+    if device.caps_entries.iter().any(|entry| {
+        entry.media_type == media
+            && saved
+                .resolution
+                .is_none_or(|size| entry.width.zip(entry.height) == Some(size.dims()))
+            && saved.framerate.is_none_or(|fps| {
+                entry
+                    .framerates
+                    .iter()
+                    .any(|rate| rate_value(rate) == rate_value(fps.fraction()))
+            })
+    }) {
+        return saved.clone();
+    }
+    let ceilings = Overrides {
+        resolution: saved.resolution.or(Some(Resolution::P2160)),
+        framerate: saved.framerate.or(Some(Framerate::F60)),
+        ..Default::default()
+    };
+    let mode = resolve_source_mode(device, media, &ceilings);
+    let usable = mode.class != SourceModeClass::Unusable;
+    *resolution = saved.resolution.filter(|_| usable).map(|_| mode.resolution);
+    *framerate = saved.framerate.filter(|_| usable).map(|_| mode.framerate);
+    Overrides {
+        resolution: *resolution,
+        framerate: *framerate,
+        ..Default::default()
+    }
+}
+
 /// Resolve the idle preview's capture kind and assemble its pipeline spec —
 /// everything up to (but not including) GStreamer realization, so the geometry
 /// the spec actually carries is assertable without hardware.
@@ -342,15 +400,16 @@ fn plan_idle_preview(
 > {
     // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
     // here does not affect the picked capture kind; H.264 keeps the prior behavior.
-    let kind = resolve_input_kind(CaptureIntent::Auto, device, geometry, VideoCodec::H264)
+    let mut kind = resolve_input_kind(CaptureIntent::Auto, device, geometry, VideoCodec::H264)
         .map_err(|_| PreviewSourceFailure::SourceUnavailable)?;
+    let adjusted = idle_geometry(device, &mut kind, geometry);
     let decoder =
         resolve_leg_decoder(&kind, plan.kind).map_err(|_| PreviewSourceFailure::PipelineFailed)?;
     cerastream_core::jlog!(
         Info,
         "idle preview on {}: capture geometry {}",
         device.id,
-        describe_geometry(geometry)
+        describe_geometry(&adjusted)
     );
     let source = SourceSpec::build(kind.clone());
     let resolution = resolve_preview_encode(
@@ -590,6 +649,55 @@ mod tests {
         assert!(
             caps.contains("framerate=30/1"),
             "capture constrained to the configured 30 fps, got {caps}"
+        );
+    }
+
+    #[test]
+    fn idle_preview_steps_down_to_an_offered_camera_mode() {
+        gst::init().expect("GStreamer");
+        let saved = Overrides {
+            resolution: Some(Resolution::P1080),
+            framerate: Some(Framerate::F60),
+            ..Default::default()
+        };
+        let camera = DiscoveredDevice::video("camera", "/dev/video1").with_caps_entries(vec![
+            CapsEntry::new("image/jpeg")
+                .dims(1920, 1080)
+                .framerate("60/1"),
+            CapsEntry::new("video/x-h264")
+                .dims(1280, 720)
+                .framerate("30/1"),
+        ]);
+        let (spec, _) =
+            plan_idle_preview(&camera, PlatformPlan::new(HardwareKind::Generic), &saved)
+                .expect("idle camera plans");
+        assert_eq!(
+            capture_constraint(&spec).as_deref(),
+            Some("video/x-h264,width=1280,height=720,framerate=30/1")
+        );
+    }
+
+    #[test]
+    fn idle_preview_keeps_an_offered_rate_without_picking_a_size() {
+        gst::init().expect("GStreamer");
+        let saved = Overrides {
+            framerate: Some(Framerate::F60),
+            ..Default::default()
+        };
+        let camera = DiscoveredDevice::video("camera", "/dev/video1").with_caps_entries(vec![
+            CapsEntry::new("video/x-h264")
+                .dims(3840, 2160)
+                .framerate("30/1"),
+            CapsEntry::new("video/x-h264")
+                .dims(1920, 1080)
+                .framerate("60/1"),
+        ]);
+        let (spec, _) =
+            plan_idle_preview(&camera, PlatformPlan::new(HardwareKind::Generic), &saved)
+                .expect("idle camera plans");
+        assert_eq!(
+            capture_constraint(&spec).as_deref(),
+            Some("video/x-h264,framerate=60/1")
         );
     }
 

@@ -304,7 +304,7 @@ impl Engine {
         let ResolvedEncode {
             profile,
             video,
-            ref overrides,
+            output,
             ref requested,
             ref base,
             intent,
@@ -314,7 +314,7 @@ impl Engine {
         // Resolved encode group (reporter-of-record, Todo 10) computed up front so
         // a network leg's codec resolver can snapshot it; reused verbatim below.
         let encode_codec = video_codec_label(video).to_string();
-        let (encode_resolution, encode_framerate) = resolved_encode_wire(overrides);
+        let (encode_resolution, encode_framerate) = resolved_encode_wire(output);
         // Session-level incoming-codec slot (active_encode.input_codec): seeded
         // statically for a compressed capture, resolved asynchronously for a
         // network leg, absent for a raw capture.
@@ -323,7 +323,7 @@ impl Engine {
 
         let mut tail = match params.composition.as_ref() {
             Some(composition) => {
-                build_composition_tail_spec(base, video, composition.layout, overrides)?
+                build_composition_tail_spec(base, video, composition.layout, output)?
             }
             None => build_encode_tail_spec(base, video)?,
         };
@@ -344,7 +344,7 @@ impl Engine {
         })?;
 
         let mut srt = None;
-        let out_caps = leg_output_caps(overrides, self.platform);
+        let out_caps = leg_output_caps(output, self.platform);
         let input_mode = requested_capture_mode(params.input_mode)?;
         let (
             switch,

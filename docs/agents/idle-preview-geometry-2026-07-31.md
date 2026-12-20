@@ -18,6 +18,16 @@ not represent what the stream would send.
 
 ### Where the geometry comes from
 
+`ResolvedEncode.requested` holds the configured capture hint. `overrides`
+adds source defaults, and `output` carries program pixels and cadence for
+normalization, standby, composition and status. Neither defaults nor program
+pixels are saved as a camera preference.
+
+Idle preview checks the hint against the chosen capture format's probed
+modes. It uses the same size and frame rate ceilings as a backup camera,
+leaving unconfigured axes open. If no preset fits, the device negotiates
+instead. Without per-mode data, the configured hint still applies.
+
 `engine/preview_leg/capture_geometry.rs` holds the last capture geometry the engine RESOLVED.
 It is recorded inside `build_session`, immediately after `resolve_session_encode`
 validates the wire params — not after a successful start. Three consequences, all
