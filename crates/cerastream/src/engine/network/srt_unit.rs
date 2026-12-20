@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn video_that_cannot_be_shown_ends_its_input_and_sound_does_not() {
         let refused = unit(HardwareKind::Rk3588);
-        SrtUnit::announce(&refused, "audio_0_0042", &caps("audio/x-opus"));
+        SrtUnit::announce(&refused, "audio_0_0042", &caps("audio/x-ac3"));
         assert!(!refused.broken(), "the video plays on without it");
         SrtUnit::announce(&refused, "video_0_0041", &caps("video/x-vp9"));
         assert!(refused.broken(), "nothing decodes it");

@@ -33,6 +33,8 @@ fn plan_with(
         "audio/mpeg" if matches!(structure.get::<i32>("mpegversion"), Ok(2 | 4)) => {
             return Ok(("aacparse", "avdec_aac".into()));
         }
+        // A transport stream holds whole packets already, and opusparse refuses valid 5.1 ones.
+        "audio/x-opus" => return Ok(("identity", "opusdec".into())),
         _ => {
             return Err(EngineError::ParamsInvalid(format!(
                 "unsupported network input caps: {caps}"
@@ -117,6 +119,7 @@ mod tests {
     use super::*;
     use cerastream_hal::HardwareKind;
     use std::str::FromStr;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn declared_video_never_falls_back_or_phantom_selects() {
@@ -149,19 +152,23 @@ mod tests {
     }
 
     #[test]
-    fn aac_is_explicit_and_other_audio_is_refused() {
+    fn aac_and_opus_are_explicit_and_other_audio_is_refused() {
         gst::init().unwrap();
-        for version in [2, 4] {
+        for (caps, parser, decoder) in [
+            ("audio/mpeg,mpegversion=2", "aacparse", "avdec_aac"),
+            ("audio/mpeg,mpegversion=4", "aacparse", "avdec_aac"),
+            ("audio/x-opus", "identity", "opusdec"),
+        ] {
             assert_eq!(
                 plan(
-                    &gst::Caps::from_str(&format!("audio/mpeg,mpegversion={version}")).unwrap(),
+                    &gst::Caps::from_str(caps).unwrap(),
                     PlatformPlan::new(HardwareKind::Rk3588)
                 )
                 .unwrap(),
-                ("aacparse", "avdec_aac".into())
+                (parser, decoder.into())
             );
         }
-        for caps in ["audio/mpeg,mpegversion=1", "audio/x-opus", "audio/x-raw"] {
+        for caps in ["audio/mpeg,mpegversion=1", "audio/x-ac3", "audio/x-raw"] {
             assert!(matches!(
                 plan(
                     &gst::Caps::from_str(caps).unwrap(),
@@ -170,6 +177,72 @@ mod tests {
                 Err(EngineError::ParamsInvalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn opus_sound_is_heard_on_the_island() {
+        for encoded in [
+            "audio/x-raw,channels=2 ! opusenc",
+            "audio/x-raw,channels=6,channel-mask=(bitmask)0x3f ! \
+             opusenc bitrate=512000 bitrate-type=cbr",
+        ] {
+            let loudest = loudest_after_decoding(encoded);
+            assert!(loudest > -20.0, "only {loudest} dB came out of {encoded}");
+        }
+    }
+
+    fn loudest_after_decoding(encoded: &str) -> f64 {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "audiotestsrc num-buffers=50 ! {encoded} name=encoder  \
+             level name=level ! fakesink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let audit = cerastream_core::graph::Rk3588PipelineAudit::install(&pipeline);
+        let [encoder, level] = ["encoder", "level"].map(|name| pipeline.by_name(name).unwrap());
+        decode(
+            pipeline.upcast_ref(),
+            &gst::Caps::from_str("audio/x-opus,channel-mapping-family=0").unwrap(),
+            PlatformPlan::new(HardwareKind::Rk3588),
+            None,
+            |decoded| {
+                decoded.link(&level.static_pad("sink").unwrap()).unwrap();
+                Ok(())
+            },
+            |sink| {
+                encoder.static_pad("src").unwrap().link(sink).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut loudest = f64::NEG_INFINITY;
+        let bus = pipeline.bus().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(message) = bus.timed_pop(gst::ClockTime::try_from(left).unwrap()) else {
+                break Err("the sound does not end".to_string());
+            };
+            match message.view() {
+                gst::MessageView::Eos(_) => break Ok(()),
+                gst::MessageView::Error(error) => break Err(error.error().to_string()),
+                gst::MessageView::Element(element) => {
+                    let peak = element.structure().and_then(|s| {
+                        let peaks = s.get::<gst::glib::ValueArray>("peak").ok()?;
+                        peaks.first()?.get::<f64>().ok()
+                    });
+                    loudest = peak.map_or(loudest, |peak| loudest.max(peak));
+                }
+                _ => {}
+            }
+        };
+        pipeline.set_state(gst::State::Null).unwrap();
+        ended.unwrap();
+        audit.violation().unwrap();
+        loudest
     }
 
     #[test]
