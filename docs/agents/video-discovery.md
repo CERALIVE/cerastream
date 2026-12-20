@@ -28,6 +28,11 @@ identity use an added upsert with the same ID. No remove/add is needed for a
 changed row. See [architecture](../ARCHITECTURE.md) and
 [supervision](../adr/ADR-0005-supervision.md).
 
+`DiscoveredDevice::with_probed_caps` retains width lists and marks continuous
+rate ranges by caps entry for idle preview. When a partial observation omits
+a format, its details follow the restored entries. The scalar entries used
+by live capture and `list-devices` keep their original representation.
+
 The worker budget is intentionally finite. An exhausted pool logs that new
 probes have to wait; a timeout cannot cancel a kernel call. The READY deadline
 is a control-plane deadline, not capture or hardware qualification. Measure

@@ -357,22 +357,17 @@ pub(super) fn to_discovered(
     .or_else(|| serial.clone())
     .unwrap_or_else(|| display_name.clone());
 
-    let caps_entries = device
-        .caps()
-        .map(|caps| caps_to_entries(&caps))
-        .unwrap_or_default();
-    let caps_summary = CapsSummary::from_entries(&caps_entries);
-
     // The physical group is resolved HERE, while the sysfs class entry still
     // exists — never at projection time (see `attach_physical_identity`).
-    Some(physical_group::attach_physical_identity(DiscoveredDevice {
+    let mut row = DiscoveredDevice {
         id,
         kind,
         display_name,
         path,
         serial,
-        caps_summary,
-        caps_entries,
+        caps_summary: CapsSummary::default(),
+        caps_entries: Vec::new(),
+        caps_details: Default::default(),
         dv_timings: None,
         platform_hints: platform_hints(props.as_ref(), kind, object_path),
         alsa_card_id,
@@ -382,7 +377,11 @@ pub(super) fn to_discovered(
         usb_attachment: None,
         device_address: device_address(props.as_ref()),
         pipewire_node,
-    }))
+    };
+    if let Some(caps) = device.caps() {
+        row = row.with_probed_caps(&caps);
+    }
+    Some(physical_group::attach_physical_identity(row))
 }
 
 /// The de-dup id only, for removal (avoids re-summarizing caps).
@@ -463,6 +462,32 @@ fn device_kind(device: &gst::Device) -> Option<DeviceKind> {
 #[must_use]
 pub fn summarize_caps(caps: &gst::Caps) -> CapsSummary {
     CapsSummary::from_entries(&caps_to_entries(caps))
+}
+
+impl DiscoveredDevice {
+    /// Keep the original scalar entries for live capture and inventory. Idle
+    /// negotiation also needs the list members and the distinction between
+    /// a continuous range and two discrete rates.
+    #[must_use]
+    pub fn with_probed_caps(self, caps: &gst::Caps) -> Self {
+        let mut row = self.with_caps_entries(caps_to_entries(caps));
+        if row.kind == DeviceKind::Video {
+            for (index, s) in caps.iter().enumerate() {
+                let mut detail = super::device::CapsDetail::default();
+                if let Ok(list) = s.get::<gst::List>("width") {
+                    detail.widths = list
+                        .iter()
+                        .filter_map(|v| u32::try_from(v.get::<i32>().ok()?).ok())
+                        .collect();
+                }
+                detail.rate_range = s.get::<gst::FractionRange>("framerate").is_ok();
+                if detail.rate_range || !detail.widths.is_empty() {
+                    row.caps_details.insert(index, detail);
+                }
+            }
+        }
+        row
+    }
 }
 
 /// Flatten a `GstCaps` into one [`CapsEntry`] per structure.

@@ -23,10 +23,14 @@ adds source defaults, and `output` carries program pixels and cadence for
 normalization, standby, composition and status. Neither defaults nor program
 pixels are saved as a camera preference.
 
-Idle preview checks the hint against the chosen capture format's probed
-modes. It uses the same size and frame rate ceilings as a backup camera,
-leaving unconfigured axes open. If no preset fits, the device negotiates
-instead. Without per-mode data, the configured hint still applies.
+Idle preview checks the hint against the chosen capture format's deliverable
+modes. Width lists keep the rates of their own entry. A continuous rate range
+admits supported rates between its endpoints, unlike a list of two rates.
+The capture plugin's exclusions apply before the check. If the hint does not
+fit, the backup camera resolver supplies a candidate. One filtered entry
+must offer both requested axes. Unconfigured axes stay open. If no preset
+fits, the device negotiates instead. Without per-mode data, the configured
+hint still applies.
 
 `engine/preview_leg/capture_geometry.rs` holds the last capture geometry the engine RESOLVED.
 It is recorded inside `build_session`, immediately after `resolve_session_encode`

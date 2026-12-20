@@ -69,6 +69,13 @@ impl CapsEntry {
     }
 }
 
+/// Per-structure facts lost in the scalar projection used by list-devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapsDetail {
+    pub widths: Vec<u32>,
+    pub rate_range: bool,
+}
+
 /// The probed capability summary for a device: the distinct media types,
 /// resolutions, and frame rates it supports, de-duplicated and ordered so two
 /// devices with the same capabilities compare equal regardless of caps order.
@@ -198,6 +205,8 @@ pub struct DiscoveredDevice {
     /// resolution/framerate-collapsing [`caps_summary`](Self::caps_summary)
     /// cannot reconstruct. Empty when the device advertised no probeable caps.
     pub caps_entries: Vec<CapsEntry>,
+    /// Indexed by position in `caps_entries`, never projected onto IPC.
+    pub caps_details: std::collections::BTreeMap<usize, CapsDetail>,
     pub dv_timings: Option<super::dv_timings::DvProbe>,
     pub platform_hints: PlatformHints,
     /// ALSA card id for audio devices only, carried through to the IPC
@@ -249,6 +258,7 @@ impl DiscoveredDevice {
             serial,
             caps_summary: CapsSummary::default(),
             caps_entries: Vec::new(),
+            caps_details: Default::default(),
             dv_timings: None,
             platform_hints: PlatformHints::default(),
             alsa_card_id: None,
@@ -298,6 +308,7 @@ impl DiscoveredDevice {
     pub fn with_caps_entries(mut self, caps_entries: Vec<CapsEntry>) -> Self {
         self.caps_summary = CapsSummary::from_entries(&caps_entries);
         self.caps_entries = caps_entries;
+        self.caps_details.clear();
         self
     }
 
