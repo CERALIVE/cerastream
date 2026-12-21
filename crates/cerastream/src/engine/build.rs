@@ -295,30 +295,25 @@ impl Engine {
     /// stream already on air, as the engine's own rebuilds do, so a camera it cannot
     /// play is a live loss there too: the ranked backup, else black standby, carries
     /// the stream while that camera stays rejoinable. A fresh Start refuses an
-    /// unavailable pick, and so does a change to a camera the stream did not already
-    /// intend or prove, which then rolls back.
+    /// unavailable pick, and so does a change to a camera the operator has not picked,
+    /// which then rolls back. Its rollback restores the stream it replaced and is never
+    /// refused; a camera proven earlier counts nowhere else, except as the operator's
+    /// pick under the ID a mode switch followed it to.
     pub(super) fn camera_origin(
         &self,
         origin: StartOrigin,
         requested: Option<&str>,
     ) -> StartOrigin {
-        let (live, intended) = {
-            let inner = self.inner.lock();
-            let intended = inner.intent.intended.as_ref();
-            (
-                inner.change_in_flight,
-                intended.and_then(|p| p.input_id.clone()),
-            )
-        };
-        if !live || origin == StartOrigin::Internal {
+        let inner = self.inner.lock();
+        if !inner.change_in_flight || origin == StartOrigin::Internal {
             return origin;
         }
-        let proven = || {
-            let target = self.known_good.lock().confirmed_target();
-            target.and_then(|target| target.params.input_id)
+        let intended = inner.intent.intended.as_ref();
+        let picked = |id: &str| {
+            intended.and_then(|p| p.input_id.as_deref()) == Some(id)
+                || inner.rebuild.followed.as_deref() == Some(id)
         };
-        let had = |id: &str| intended.as_deref() == Some(id) || proven().as_deref() == Some(id);
-        if requested.is_none_or(had) {
+        if inner.rebuild.restoring || requested.is_none_or(picked) {
             StartOrigin::Internal
         } else {
             origin

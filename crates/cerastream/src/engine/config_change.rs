@@ -180,7 +180,7 @@ impl Drop for ChangeClaim {
         inner.intent.route_reserved = false;
         inner.rebuild_cameras = Vec::new();
         inner.rebuild_mode_owner = None;
-        inner.rebuild_lost = Vec::new();
+        inner.rebuild = Default::default();
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -317,7 +317,10 @@ impl Engine {
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
             let lost = inner.session.as_ref().map(Session::lost_cameras);
-            inner.rebuild_lost = lost.unwrap_or_default();
+            inner.rebuild = super::held_devices::Rebuild {
+                lost: lost.unwrap_or_default(),
+                ..Default::default()
+            };
             inner.rebuild_cameras = cameras;
             let route = recovery::select(&inner, &delta, &inner.rebuild_cameras)?;
             inner.intent.route_reserved = route.is_some() || picture.is_some();
@@ -745,7 +748,9 @@ impl Engine {
             }
             (inner.intent.intended.clone(), same)
         };
-        match self
+        // The proven settings come back as the stream they were: their camera is never refused.
+        self.inner.lock().rebuild.restoring = true;
+        let restored = self
             .start_and_gate(
                 attempt_id,
                 &good.params,
@@ -753,8 +758,9 @@ impl Engine {
                 deadlines,
                 false,
             )
-            .await
-        {
+            .await;
+        self.inner.lock().rebuild.restoring = false;
+        match restored {
             Ok(()) => {
                 let reverted = Terminal {
                     locked_size: retired
@@ -937,6 +943,10 @@ impl Engine {
         if let Some(camera) = released_camera(&mut inner.rebuild_cameras, identity, input_id) {
             camera.id.clone_from(&fresh.id);
             camera.path = fresh.path;
+        }
+        let intended = inner.intent.intended.as_ref();
+        if input_id.is_some() && intended.and_then(|p| p.input_id.as_deref()) == input_id {
+            inner.rebuild.followed = Some(fresh.id.clone());
         }
         fresh.id
     }

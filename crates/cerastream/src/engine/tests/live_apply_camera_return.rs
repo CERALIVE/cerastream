@@ -7,7 +7,9 @@
 use super::*;
 use cerastream_core::graph::ElementSpec;
 use cerastream_ipc::events::TransitionKind;
-use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
+use cerastream_ipc::messages::{
+    ChangeConfigResult, ConfigChangePhase, InputMode, SwitchInputParams,
+};
 
 use crate::engine::capture::realize_capture_leg;
 use crate::engine::capture_rebind::bus_error::name_capture_leg_elements;
@@ -270,6 +272,33 @@ async fn a_newly_picked_dark_camera_is_refused_by_the_apply() {
         on_air(&engine),
         air("front", "1920x1080", &["front", "rear"])
     );
+    assert_eq!(
+        *opened.lock(),
+        ["front", "rear", "front", "rear", "front", "rear"],
+        "the Start, the Apply, then its rollback"
+    );
+    engine.stop(None).await.unwrap();
+}
+
+/// After a switch away from it, the silent camera the last proven settings were on is a
+/// new pick again: the change is refused and the camera on air stays, as for any new
+/// pick. Only the rollback, and the same camera renumbered, count the proven camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_picking_a_silent_proven_camera_after_a_switch_is_refused() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["front", "rear"], Some("rear"), &[3, 5]).await;
+    let front = SwitchInputParams {
+        input_id: "front".into(),
+        mode: InputMode::Manual,
+    };
+    engine.switch_input(front).await.expect("the switch");
+    let change = serde_json::json!({"input_id": "rear", "resolution": "1280x720"});
+    let result = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .expect("the Apply runs");
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
     assert_eq!(
         *opened.lock(),
         ["front", "rear", "front", "rear", "front", "rear"],

@@ -168,7 +168,7 @@ impl Drop for InternalClaim<'_> {
         inner.intent.route_reserved = false;
         inner.change_in_flight = false;
         inner.rebuild_cameras = Vec::new();
-        inner.rebuild_lost = Vec::new();
+        inner.rebuild = Default::default();
         super::authority::publish_authority(&self.bus, &inner);
         #[cfg(test)]
         {
@@ -404,7 +404,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         // Every other camera is still in discovery, which must not delay the teardown.
         inner.intent.route_reserved = true;
         inner.rebuild_cameras = held;
-        inner.rebuild_lost = lost;
+        inner.rebuild = super::held_devices::Rebuild {
+            lost,
+            ..Default::default()
+        };
         inner
             .adapted_backup()
             .filter(|p| p.locked_size.is_some())

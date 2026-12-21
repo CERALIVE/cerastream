@@ -133,6 +133,18 @@ pub(crate) fn held_for(
         .map(|_| Box::new(device.clone()))
 }
 
+/// What a live rebuild carries over from the stream it replaces, for the change in
+/// flight only.
+#[derive(Default)]
+pub(super) struct Rebuild {
+    /// The cameras the stream had lost, each with the identity its return is matched by.
+    pub(super) lost: Vec<(String, Option<String>)>,
+    /// The operator's pick under the ID a mode switch followed it to.
+    pub(super) followed: Option<String>,
+    /// The change is restoring its proven settings, which never refuse their camera.
+    pub(super) restoring: bool,
+}
+
 impl Session {
     /// Every device this session currently holds open through libuvc. Derived
     /// from the live legs, or the passthrough session itself, so it can never
@@ -399,7 +411,7 @@ impl Engine {
             let camera = camera.filter(|_| origin == StartOrigin::Internal);
             (
                 camera.map(|camera| camera.id.clone()),
-                inner.rebuild_lost.clone(),
+                inner.rebuild.lost.clone(),
             )
         };
         let mut lost: Vec<(String, Option<String>)> = cameras
