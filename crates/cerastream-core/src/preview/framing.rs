@@ -296,6 +296,35 @@ impl Fmp4Segmenter {
     }
 }
 
+// Our video-only mp4mux uses four-byte AVC lengths. Inspect the first
+// slice, not just any IDR later in the same fragment.
+pub(super) fn starts_with_idr(fragment: &[u8]) -> bool {
+    let Some((_, off)) = read_box(fragment, 0) else {
+        return false;
+    };
+    let Some((ty, size)) = read_box(fragment, off) else {
+        return false;
+    };
+    let Some(mut data) = fragment.get(off + 8..off + size) else {
+        return false;
+    };
+    if &ty != b"mdat" {
+        return false;
+    }
+    while let [a, b, c, d, rest @ ..] = data {
+        let n = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        let Some((nal, tail)) = rest.split_at_checked(n) else {
+            return false;
+        };
+        match nal_type(nal) {
+            NAL_IDR => return true,
+            1..=4 => return false,
+            _ => data = tail,
+        }
+    }
+    false
+}
+
 /// Read the top-level box at `off`: `(4-byte type, total size including the
 /// 8-byte header)`. `None` when fewer than the declared bytes are buffered, or
 /// on a `size < 8` / 64-bit-largesize (`size == 1`) box `mp4mux` fragments never

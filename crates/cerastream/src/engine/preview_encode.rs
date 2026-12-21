@@ -149,15 +149,30 @@ impl PreviewEncodeResolution {
     }
 }
 
+pub(super) fn preview_size(program: Option<(u32, u32)>) -> (u32, u32) {
+    let bounds = (PREVIEW_WIDTH, PREVIEW_HEIGHT);
+    program.map_or(bounds, |size| super::output_size::fit_inside(bounds, size))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_preview_encode(
+    capability: Option<PreviewEncoderSpec>,
+    requested: PreviewEncodeMode,
+    key_int_max: u32,
+) -> PreviewEncodeResolution {
+    resolve_preview_at(capability, requested, key_int_max, preview_size(None))
+}
+
 /// Resolve the preview encoder for a platform + requested mode.
 ///
 /// `capability` is the platform's published descriptor
 /// ([`preview_encoder_for`]); passing it in rather than looking it up keeps the
 /// taxonomy testable against a synthetic descriptor on any host.
-pub(crate) fn resolve_preview_encode(
+pub(super) fn resolve_preview_at(
     capability: Option<PreviewEncoderSpec>,
     requested: PreviewEncodeMode,
     key_int_max: u32,
+    size: (u32, u32),
 ) -> PreviewEncodeResolution {
     // (a) No capability: software, and NOT a fallback — there was never an offer
     // to fall back from.
@@ -168,7 +183,7 @@ pub(crate) fn resolve_preview_encode(
         return PreviewEncodeResolution::software(requested, Some(spec.element));
     }
 
-    let element = hardware_element_spec(&spec, key_int_max);
+    let element = hardware_element_spec(&spec, key_int_max, size);
     // (b) + (c) are both answered by one real preflight against the installed
     // factory: it reports a missing factory and a refused property separately,
     // and tears its probe down either way, so nothing half-built survives.
@@ -217,7 +232,11 @@ mod scaler_tests;
 /// This is the whole reason the descriptor is complete rather than a factory
 /// name. A bare element inherits the plugin package's own defaults for rate
 /// control, which the image pipeline bumps independently of this engine.
-fn hardware_element_spec(spec: &PreviewEncoderSpec, key_int_max: u32) -> ElementSpec {
+fn hardware_element_spec(
+    spec: &PreviewEncoderSpec,
+    key_int_max: u32,
+    (width, height): (u32, u32),
+) -> ElementSpec {
     let mut element = ElementSpec::new(spec.element);
     for (key, value) in spec.static_properties {
         element = element.prop(key, *value);
@@ -236,8 +255,8 @@ fn hardware_element_spec(spec: &PreviewEncoderSpec, key_int_max: u32) -> Element
     } = spec.caps.dimensions
     {
         element = element
-            .prop(width_property, PREVIEW_WIDTH.to_string())
-            .prop(height_property, PREVIEW_HEIGHT.to_string());
+            .prop(width_property, width.to_string())
+            .prop(height_property, height.to_string());
     }
     element
 }
@@ -262,7 +281,7 @@ pub(crate) fn preview_capability(platform: HardwareKind) -> Option<PreviewEncode
 impl Engine {
     /// Resolve the saved preference without the live graph's splice policy.
     pub(crate) fn preview_encode_resolution(&self) -> PreviewEncodeResolution {
-        self.resolve_preview_preference(false)
+        self.resolve_preview_preference(false, preview_size(None))
     }
 
     /// A sealed live graph may try hardware preview, but must not splice the
@@ -270,6 +289,7 @@ impl Engine {
     pub(super) fn resolve_preview_preference(
         &self,
         hardware_only: bool,
+        size: (u32, u32),
     ) -> PreviewEncodeResolution {
         let requested = wire_mode_from_config(self.cfg.lock().preview.preview_encode);
         let effective = if hardware_only {
@@ -282,8 +302,12 @@ impl Engine {
             .or_else(|| preview_capability(self.platform));
         #[cfg(not(test))]
         let capability = preview_capability(self.platform);
-        let mut resolution =
-            resolve_preview_encode(capability, effective, PreviewLegSpec::default().key_int_max);
+        let mut resolution = resolve_preview_at(
+            capability,
+            effective,
+            PreviewLegSpec::default().key_int_max,
+            size,
+        );
         resolution.requested = requested;
         resolution
     }

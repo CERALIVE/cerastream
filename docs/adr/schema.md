@@ -326,6 +326,12 @@ Naming `picture_shape` locks the encoded size before Start, including scoped and
 verified Start. `resolution` remains a camera preset and bounds the output.
 Widescreen uses the preset or source default (including the 640x480 fallback),
 vertical transposes it. Two-camera layouts require widescreen.
+Combining a layout with `vertical` or `match-feed` returns
+`cerastream.params.invalid` with `error.data.reason` set to
+`shape-unsupported-with-composition` before Start or a live replacement.
+With passthrough on, vertical always re-encodes. Match requires the camera
+probe to confirm the exact locked dimensions and square pixels. A shape
+mismatch reports `route_reason: "caps-change"` and re-encodes.
 
 A restore may supply `locked_size` on Start only. It overrides the output box,
 not the camera mode. It must match a supported box in the requested orientation,

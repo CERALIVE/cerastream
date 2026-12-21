@@ -255,6 +255,20 @@ fn select_initial_pad(
         .map_err(super::encode::property_error)
 }
 
+impl ResolvedEncode {
+    fn program_tail(
+        &self,
+        params: &StartParams,
+    ) -> Result<cerastream_core::graph::GraphSpec, EngineError> {
+        match params.composition.as_ref() {
+            Some(composition) => {
+                build_composition_tail_spec(&self.base, self.video, composition.layout, self.output)
+            }
+            None => build_encode_tail_spec(&self.base, self.video),
+        }
+    }
+}
+
 impl Engine {
     fn realize_transcode_tail(
         &self,
@@ -280,6 +294,7 @@ impl Engine {
     fn prepare_preview_tail(
         &self,
         tail: &mut cerastream_core::graph::GraphSpec,
+        size: (u32, u32),
     ) -> Result<
         (
             Option<tokio::sync::broadcast::Sender<cerastream_core::preview::PreviewEvent>>,
@@ -289,7 +304,7 @@ impl Engine {
     > {
         let publisher = self.preview_publisher.get();
         let sealed_preview = self.plan.sealed() && publisher.is_some();
-        let preview_encode = self.resolve_preview_preference(sealed_preview);
+        let preview_encode = self.resolve_preview_preference(sealed_preview, size);
         // A refused hardware encoder leaves the branch out on every plan; a
         // sealed plan also refuses software and a missing RGA scaler.
         let unavailable = match &preview_encode.encode {
@@ -302,10 +317,11 @@ impl Engine {
             }
             Ok(_) => None,
         };
-        let leg = preview_encode
+        let mut leg = preview_encode
             .leg_spec(self.platform)
             .filter(|_| publisher.is_some() && unavailable.is_none());
-        if let Some(leg) = &leg {
+        if let Some(leg) = &mut leg {
+            (leg.width, leg.height) = size;
             splice_preview(tail, leg)
                 .map_err(|error| EngineError::Internal(format!("preview leg splice: {error}")))?;
         }
@@ -386,18 +402,14 @@ impl Engine {
         let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let audio_delay_ms = Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref())));
 
-        let mut tail = match params.composition.as_ref() {
-            Some(composition) => {
-                build_composition_tail_spec(base, video, composition.layout, output)?
-            }
-            None => build_encode_tail_spec(base, video)?,
-        };
+        let mut tail = resolved.program_tail(params)?;
         // Splice the on-demand preview tap ONLY when a preview server is bound
-        // (`run.rs` set the publisher). The tap is a fixed-H.264 640x360 downscale
+        // (`run.rs` set the publisher). The tap is an H.264 downscale
         // off the raw video feeding the program encoder — independent of the egress
         // `video` codec (Gap 12). Splice can only fail without a program encoder,
         // which the tail always has, so a failure is a real internal error.
-        let (preview_publisher, preview_encode) = self.prepare_preview_tail(&mut tail)?;
+        let size = super::preview_encode::preview_size(params.picture_shape.map(|_| output.size));
+        let (preview_publisher, preview_encode) = self.prepare_preview_tail(&mut tail, size)?;
         let bitrate_unit = encoder_bitrate_unit(base);
         let bitrate_property = encoder_bitrate_property(self.plan, video);
         let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;

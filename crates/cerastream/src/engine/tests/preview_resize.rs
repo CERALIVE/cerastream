@@ -1,0 +1,166 @@
+use super::*;
+use base64::Engine as _;
+use cerastream_core::preview::{framing::decode_au_frame, PreviewServer};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+type Viewer = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(addr: std::net::SocketAddr, tier: &str) -> Viewer {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+        .await
+        .unwrap();
+    let start = json!({"action":"start","tier":tier,"input_id":"front"});
+    ws.send(Message::text(start.to_string())).await.unwrap();
+    ws
+}
+
+async fn decode(ws: &mut Viewer, tier: &str, expected: (u32, u32), initial: bool) {
+    let mut config = None;
+    let mut media = Vec::new();
+    let mut frames = 0;
+    while frames < 2 {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["tier"], tier, "{value}");
+                assert!(config.is_none(), "duplicate configuration: {value}");
+                if tier == "mse" {
+                    media = base64::engine::general_purpose::STANDARD
+                        .decode(value["init_segment"].as_str().unwrap())
+                        .unwrap();
+                } else {
+                    assert_eq!(value["coded_width"], expected.0);
+                    assert_eq!(value["coded_height"], expected.1);
+                }
+                config = Some(value);
+            }
+            Message::Binary(bytes) if config.is_some() => {
+                if tier == "mse" {
+                    media.extend_from_slice(&bytes);
+                    frames += 1;
+                } else {
+                    let (key, _, au) = decode_au_frame(&bytes).unwrap();
+                    assert!(frames != 0 || key, "delta before IDR");
+                    media.extend_from_slice(au);
+                    frames += usize::from(key);
+                }
+            }
+            Message::Binary(_) => assert!(!initial, "media before init"),
+            _ => {}
+        }
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), media).unwrap();
+    let result = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_frames",
+            "-show_entries",
+            "frame=width,height,key_frame",
+            "-of",
+            "json",
+        ])
+        .arg(file.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let decoded: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let pictures = decoded["frames"].as_array().unwrap();
+    assert_eq!(pictures[0]["key_frame"], 1);
+    for picture in pictures {
+        assert_eq!(picture["width"], expected.0);
+        assert_eq!(picture["height"], expected.1);
+    }
+    eprintln!(
+        "{tier}: {} frames decoded at {expected:?}, one config, keyframe first",
+        pictures.len()
+    );
+}
+
+async fn exercise(tier: &str, idle: bool) {
+    let fixture = Fixture::new();
+    let engine = two_cameras(&fixture, "front", 10, true);
+    CAMERA.lock().as_mut().unwrap().raw_caps =
+        Some("video/x-raw,format=I420,width=1280,height=720,framerate=30/1".into());
+    let camera = DiscoveredDevice {
+        id: "front".into(),
+        path: None,
+        ..dual_codec_device()
+    }
+    .with_caps_entries(vec![CapsEntry::new("video/x-h264")
+        .dims(1280, 720)
+        .framerate("30/1")]);
+    *engine.device_registry_guard() = registry_with(camera);
+    let server = Arc::new(PreviewServer::from_leg(engine.preview_leg_control()));
+    engine.set_preview_publisher(server.publisher());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(server.serve(listener));
+    let mut params = start_params(None);
+    params.pipeline = "generic_test_pattern".into();
+    params.video_passthrough = Some(VideoPassthrough::Off);
+    params.resolution = Some("1280x720".into());
+    params.picture_shape = Some(cerastream_ipc::messages::PictureShape::Vertical);
+    engine.start(params).await.unwrap();
+    if idle {
+        engine.stop(None).await.unwrap();
+    }
+    let mut ws = connect(addr, tier).await;
+    decode(&mut ws, tier, (360, 640), true).await;
+    if !idle {
+        let change = serde_json::from_value(json!({"picture_shape":"widescreen"})).unwrap();
+        engine.change_config(change).await.unwrap();
+        decode(&mut ws, tier, (640, 360), false).await;
+        engine.stop(None).await.unwrap();
+        let mut warm = connect(addr, tier).await;
+        decode(&mut warm, tier, (640, 360), true).await;
+        warm.close(None).await.unwrap();
+    }
+    let requested = CAMERA.lock().as_ref().unwrap().request.clone().unwrap();
+    assert_eq!(
+        requested,
+        "video/x-h264,width=1280,height=720"
+            .parse::<gst::Caps>()
+            .unwrap()
+    );
+    eprintln!("USB camera request: {requested}");
+    ws.close(None).await.unwrap();
+    engine.preview_leg_control().deactivate();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+async fn check(test: &str, tier: &str, idle: bool) {
+    if in_own_process(&format!("preview_resize::{test}")) {
+        tokio::time::timeout(Duration::from_secs(15), exercise(tier, idle))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webcodecs_resizes_without_reconnecting() {
+    check("webcodecs_resizes_without_reconnecting", "webcodecs", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mse_resizes_without_reconnecting() {
+    check("mse_resizes_without_reconnecting", "mse", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_usb_uses_camera_mode_after_vertical_stop() {
+    check(
+        "idle_usb_uses_camera_mode_after_vertical_stop",
+        "webcodecs",
+        true,
+    )
+    .await;
+}

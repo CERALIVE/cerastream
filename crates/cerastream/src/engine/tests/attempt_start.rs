@@ -186,6 +186,49 @@ fn start_with(id: &Value) -> Value {
     params
 }
 
+#[tokio::test]
+async fn picture_shape_composition_refusal_keeps_the_running_graph() {
+    let (engine, probe, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let layout = json!({"secondary_input_id":"rear","layout":"pip-bottom-right"});
+    for shape in ["vertical", "match-feed"] {
+        let mut params = serde_json::to_value(race_start_params()).unwrap();
+        params["picture_shape"] = json!(shape);
+        params["locked_size"] = json!("720x1280");
+        params["composition"] = layout.clone();
+        let refused = peer.call("start", params.clone()).await;
+        assert!(engine.inner.lock().session.is_none());
+        params.as_object_mut().unwrap().remove("composition");
+        let started = peer.call("start", params).await;
+        assert!(started["result"].is_object(), "{started}");
+        let graph = || {
+            engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .unwrap()
+                .pipeline
+                .clone()
+        };
+        let before = graph();
+        let stopped = probe.stopped.load(Ordering::SeqCst);
+        let change = peer
+            .call("change-config", json!({"composition":layout}))
+            .await;
+        assert_eq!(graph(), before);
+        assert_eq!(probe.stopped.load(Ordering::SeqCst), stopped);
+        engine.stop(None).await.unwrap();
+        for reply in [refused, change] {
+            assert_eq!(reply["error"]["data"]["code"], "cerastream.params.invalid");
+            assert_eq!(
+                reply["error"]["data"]["reason"], "shape-unsupported-with-composition",
+                "{reply}"
+            );
+        }
+    }
+}
+
 /// A fresh Start held before its session commit holds the lifecycle lock with
 /// no session and no claim: the ping continues within twice the published
 /// change bound and is withheld past it.

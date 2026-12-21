@@ -73,6 +73,47 @@ fn synthetic_delta() -> Vec<u8> {
     au
 }
 
+#[tokio::test]
+async fn preview_resize_rearms_keyframe_gate_only_for_a_changed_config() {
+    let server = Arc::new(PreviewServer::new(640, 360));
+    let tx = server.publisher();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let task = tokio::spawn(server.serve(listener));
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    ws.send(Message::text(r#"{"action":"start","tier":"webcodecs"}"#))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recv_timeout(&mut ws).await,
+        Some(Message::Ping(_))
+    ));
+    for (width, height) in [(640, 360), (360, 640)] {
+        let config =
+            CodecConfig::webcodecs_from_keyframe(&synthetic_keyframe(), width, height).unwrap();
+        let delta = AccessUnit::new(false, 1, synthetic_delta());
+        let key = AccessUnit::new(true, 2, synthetic_keyframe());
+        tx.send(PreviewEvent::Config(config.clone())).unwrap();
+        tx.send(PreviewEvent::Au(delta.clone())).unwrap();
+        tx.send(PreviewEvent::Au(key.clone())).unwrap();
+        tx.send(PreviewEvent::Config(config.clone())).unwrap();
+        tx.send(PreviewEvent::Au(delta.clone())).unwrap();
+        assert_eq!(
+            recv_timeout(&mut ws).await,
+            Some(Message::text(config.to_json()))
+        );
+        for expected in [key, delta] {
+            let msg = recv_timeout(&mut ws).await.unwrap().into_data();
+            assert_eq!(
+                decode_au_frame(&msg),
+                Some((expected.keyframe, expected.pts_us, expected.data.as_slice()))
+            );
+        }
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 /// A synthetic leg: pushes a keyframe-led AU stream + throttled audio levels onto
 /// the bus forever (aborted at test end). Mirrors what the gst leg would emit.
 fn spawn_producer(tx: broadcast::Sender<PreviewEvent>) {

@@ -1888,6 +1888,7 @@ fn an_idle_preview_opens_its_own_camera_or_nothing() {
             &publisher,
             A,
             &Overrides::default(),
+            None,
         ) {
             IdleBuildOutcome::Built(pipeline, _) => {
                 assert!(pipeline.stop_bounded(Duration::from_secs(5)));

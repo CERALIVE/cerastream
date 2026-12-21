@@ -39,6 +39,7 @@ pub(crate) const GOP_ELIGIBLE_MAX_INTERVAL_MS: u128 = 2000;
 pub(super) fn probe_gop(
     kind: &InputKind,
     owner: Option<&CaptureRelease>,
+    match_size: Option<(u32, u32)>,
 ) -> Result<GopProbe, EngineError> {
     let started = Instant::now();
     let unknown = || {
@@ -82,14 +83,25 @@ pub(super) fn probe_gop(
     let Ok(appsink) = sink_el.dynamic_cast::<gst_app::AppSink>() else {
         return unknown();
     };
-    observe_gop(&pipeline, appsink, started, owner)
+    observe_gop_for_output(&pipeline, appsink, started, owner, match_size)
 }
 
+#[cfg(test)]
 pub(super) fn observe_gop(
     pipeline: &gst::Pipeline,
     appsink: gst_app::AppSink,
     started: Instant,
     owner: Option<&CaptureRelease>,
+) -> Result<GopProbe, EngineError> {
+    observe_gop_for_output(pipeline, appsink, started, owner, None)
+}
+
+fn observe_gop_for_output(
+    pipeline: &gst::Pipeline,
+    appsink: gst_app::AppSink,
+    started: Instant,
+    owner: Option<&CaptureRelease>,
+    match_size: Option<(u32, u32)>,
 ) -> Result<GopProbe, EngineError> {
     let local = started + GOP_PROBE_MAX;
     let until = owner
@@ -97,12 +109,13 @@ pub(super) fn observe_gop(
         .map_or(local, |end| end.min(local));
     let (observed, released) = observe_then_close(pipeline, owner, move |pipeline| {
         if pipeline.set_state(gst::State::Playing).is_err() {
-            return (Vec::new(), false, None);
+            return (Vec::new(), false, None, false);
         }
 
         let mut keyframe_ns: Vec<u64> = Vec::new();
         let mut seen_any = false;
         let mut mode = None;
+        let mut caps_change = false;
         while Instant::now() < until {
             let remaining = until
                 .saturating_duration_since(Instant::now())
@@ -114,6 +127,18 @@ pub(super) fn observe_gop(
                 Some(sample) => {
                     seen_any = true;
                     mode = mode.or_else(|| sample.caps().and_then(caps_mode));
+                    if let Some(size) = match_size {
+                        let caps = sample.caps();
+                        let par = caps
+                            .and_then(|c| c.structure(0))
+                            .and_then(|s| s.get::<gst::Fraction>("pixel-aspect-ratio").ok());
+                        if caps.and_then(caps_mode).map(|(w, h, _)| (w, h)) != Some(size)
+                            || par != Some(gst::Fraction::new(1, 1))
+                        {
+                            caps_change = true;
+                            break;
+                        }
+                    }
                     if let Some(buffer) = sample.buffer() {
                         let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
                         if is_keyframe {
@@ -133,7 +158,7 @@ pub(super) fn observe_gop(
                 }
             }
         }
-        (keyframe_ns, seen_any, mode)
+        (keyframe_ns, seen_any, mode, caps_change)
     })?;
     let duration_ms = started.elapsed().as_millis() as u64;
     if !released {
@@ -145,6 +170,9 @@ pub(super) fn observe_gop(
             }
             _ => Err(release_unconfirmed(owner)),
         };
+    }
+    if observed.3 {
+        return Ok(GopProbe::CapsChange { duration_ms });
     }
     Ok(classify_gop(
         &observed.0,

@@ -1,5 +1,16 @@
 ## Local preview (WebCodecs + WebRTC)
 
+The shared preview fits the program inside 640x360, or 360x640 for a
+portrait program. A 1440x1080 program previews at 480x360. Without a shape
+request the preview keeps its original 640x360 box. The idle preview uses
+the last program shape in memory, separately from the camera mode.
+
+On a resize, connected WebCodecs viewers receive a new `codec-config`
+with the negotiated dimensions and parameter sets. MSE viewers receive
+the new muxer's init segment. Each socket waits for a keyframe before
+forwarding media and suppresses repeated configurations. WebRTC takes
+the new parameter sets in-band from the same H.264 encoder.
+
 Idle-preview teardown owns one NULL worker across retries, releases its pipeline
 reference before acknowledgement, and joins completed cleanup before reporting
 success. The director retains a timed-out pipeline rather than dropping it and

@@ -23,6 +23,12 @@ adds source defaults, and `output` carries program pixels and cadence for
 normalization, standby, composition and status. Neither defaults nor program
 pixels are saved as a camera preference.
 
+The idle encoder uses a separate in-memory copy of the program dimensions.
+Apply and discard update or restore it together with the capture hint.
+Only the camera hint survives a process restart. A 1280x720 camera used for
+a 720x1280 program still receives a 1280x720 request after Stop, while the
+preview encoder produces 360x640.
+
 Idle preview checks the hint against the chosen capture format's deliverable
 modes. Width lists keep the rates of their own entry. A continuous rate range
 admits supported rates between its endpoints, unlike a list of two rates.

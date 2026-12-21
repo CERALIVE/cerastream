@@ -573,6 +573,7 @@ impl Engine {
             Ok(()) => {
                 let input_identity = self.capture_input_identity(&projection);
                 let geometry = super::session::resolve_overrides(&projection);
+                let preview = self.preview_leg.capture_geometry();
                 let applied = Terminal {
                     locked_size: intended.locked_size.clone(),
                     phase: ConfigChangePhase::Applied,
@@ -599,7 +600,7 @@ impl Engine {
                             bound_audio: binding,
                         });
                     if let Ok(geometry) = geometry {
-                        self.preview_leg.capture_geometry().apply(&geometry);
+                        preview.apply(&geometry, &intended);
                     }
                     let policy = intended.failover_rate_policy.unwrap_or_default();
                     inner.failover_rate_policy = policy;
@@ -619,7 +620,6 @@ impl Engine {
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
                 }
-                let preview = self.preview_leg.capture_geometry();
                 if let Err(error) = tokio::task::spawn_blocking(move || preview.persist()).await {
                     cerastream_core::jlog!(Error, "preview persistence worker: {error}");
                 }

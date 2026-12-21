@@ -66,33 +66,39 @@ pub(crate) fn fits(platform: HardwareKind, size: Size) -> bool {
 
 /// Fit with integer cross-products so the strict half-percent boundary is
 /// evaluated before rounding the shorter side down to an even pixel count.
+// The program and its preview share orientation, near-box tolerance and even rounding.
+pub(super) fn fit_inside((w, h): Size, feed: Size) -> Size {
+    let (x, y) = landscape(feed);
+    let a = u64::from(w) * u64::from(y);
+    let b = u64::from(h) * u64::from(x);
+    let (long, short) = if a.abs_diff(b) * 200 < a.max(b) {
+        (w, h)
+    } else if a > b {
+        ((b / u64::from(y)) as u32 & !1, h)
+    } else {
+        (w, (a / u64::from(x)) as u32 & !1)
+    };
+    if feed.0 < feed.1 {
+        (short, long)
+    } else {
+        (long, short)
+    }
+}
+
 fn compute(shape: PictureShape, (w, h): Size, feed: Option<Size>) -> Result<Size, EngineError> {
     match shape {
         PictureShape::Widescreen => Ok((w, h)),
         PictureShape::Vertical => Ok((h, w)),
         PictureShape::MatchFeed => {
             let feed = feed.ok_or_else(|| invalid("match-feed requires a locked picture size"))?;
-            let (x, y) = landscape(feed);
-            if y == 0 {
+            if feed.0.min(feed.1) == 0 {
                 return Err(invalid("empty picture"));
             }
-            let a = u64::from(w) * u64::from(y);
-            let b = u64::from(h) * u64::from(x);
-            let (long, short) = if a.abs_diff(b) * 200 < a.max(b) {
-                (w, h)
-            } else if a > b {
-                ((b / u64::from(y)) as u32 & !1, h)
-            } else {
-                (w, (a / u64::from(x)) as u32 & !1)
-            };
-            if long.min(short) < 128 {
+            let size = fit_inside((w, h), feed);
+            if size.0.min(size.1) < 128 {
                 return Err(invalid("picture side below 128 pixels"));
             }
-            Ok(if feed.0 < feed.1 {
-                (short, long)
-            } else {
-                (long, short)
-            })
+            Ok(size)
         }
     }
 }
@@ -125,7 +131,7 @@ pub(super) fn resolve(
     if !normalization::fit_available(rga) {
         return Err(invalid("picture shape requires fit support"));
     }
-    if params.composition.is_some() && shape != PictureShape::Widescreen {
+    if incompatible_layout(params) {
         return Err(invalid("two cameras require widescreen"));
     }
     let size = match &params.locked_size {
@@ -162,8 +168,19 @@ pub(crate) fn configure_encoder(graph: &mut cerastream_core::graph::GraphSpec, (
     }
 }
 
+fn incompatible_layout(params: &StartParams) -> bool {
+    params.composition.is_some()
+        && matches!(
+            params.picture_shape,
+            Some(PictureShape::Vertical | PictureShape::MatchFeed)
+        )
+}
+
 impl Engine {
     pub(super) fn lock_output(&self, params: &mut StartParams) -> Result<(), EngineError> {
+        if incompatible_layout(params) {
+            return Err(EngineError::ShapeUnsupportedWithComposition);
+        }
         if params.picture_shape.is_none() && params.locked_size.is_none() {
             return Ok(());
         }
