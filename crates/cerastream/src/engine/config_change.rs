@@ -180,6 +180,7 @@ impl Drop for ChangeClaim {
         inner.intent.route_reserved = false;
         inner.rebuild_cameras = Vec::new();
         inner.rebuild_mode_owner = None;
+        inner.rebuild_lost = Vec::new();
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -315,6 +316,8 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
+            let lost = inner.session.as_ref().map(Session::lost_cameras);
+            inner.rebuild_lost = lost.unwrap_or_default();
             inner.rebuild_cameras = cameras;
             let route = recovery::select(&inner, &delta, &inner.rebuild_cameras)?;
             inner.intent.route_reserved = route.is_some() || picture.is_some();

@@ -138,7 +138,7 @@ with other cameras listed, since it carries one; a composition primary fails the
 Start and a secondary is degraded. The
 camera the operator intends, the incoming codec reported, the leg on air, the notices
 and the transport's pace are decided over the same set of refused cameras either way.
-So is the order they wait in: discovery order, then a camera already known lost,
+So is the order they wait in: discovery order, then the cameras already known lost,
 whichever check refused each (`Session::refuse_moved_cameras`). That order picks the
 first camera back on air when several return to a stream on standby. Cameras lost
 while the stream is live still wait in the order they were lost. Live, the stream

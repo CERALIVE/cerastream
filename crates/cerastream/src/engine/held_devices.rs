@@ -382,26 +382,43 @@ impl Engine {
         put_back(present, known.as_slice())
     }
 
-    /// `cameras` as the ID of the lost one and the ones to open. The camera whose loss
-    /// suspended passthrough is not opened before discovery lists it: the stream that
-    /// stands in starts with it degraded, and the ordinary rejoin brings it back.
+    /// `cameras` as the cameras a live rebuild knows are lost, each with the identity
+    /// its return is matched by, and the ones to open. None is opened before discovery
+    /// lists it: the stream that stands in starts with it degraded, and the ordinary
+    /// rejoin brings it back. One is the camera whose loss suspended passthrough; the
+    /// others are the cameras the replaced stream had lost.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
         cameras: &[DiscoveredDevice],
-    ) -> (Option<String>, Vec<DiscoveredDevice>) {
-        let suspended = {
+    ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
+        if origin != StartOrigin::Internal {
+            return (Vec::new(), cameras.to_vec());
+        }
+        let (suspended, carried) = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_ref();
-            camera.map(|camera| camera.id.clone())
+            (
+                camera.map(|camera| camera.id.clone()),
+                inner.rebuild_lost.clone(),
+            )
         };
-        let lost = cameras
+        let mut lost: Vec<(String, Option<String>)> = cameras
             .iter()
-            .filter(|_| origin == StartOrigin::Internal)
-            .find(|camera| Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera))
-            .map(|camera| camera.id.clone());
+            .filter(|camera| {
+                Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera)
+            })
+            .map(|camera| (camera.id.clone(), stable_identity(camera)))
+            .collect();
+        // A camera listed again, under any ID, is opened as itself instead.
+        let listed = |(id, identity): &(String, Option<String>)| {
+            cameras.iter().any(|camera| {
+                &camera.id == id || (identity.is_some() && stable_identity(camera) == *identity)
+            })
+        };
+        lost.extend(carried.into_iter().filter(|camera| !listed(camera)));
         let mut open = cameras.to_vec();
-        open.retain(|camera| Some(&camera.id) != lost.as_ref());
+        open.retain(|camera| lost.iter().all(|(id, _)| *id != camera.id));
         (lost, open)
     }
 

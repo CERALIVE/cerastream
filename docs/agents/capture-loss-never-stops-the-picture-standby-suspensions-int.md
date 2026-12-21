@@ -29,7 +29,10 @@ unavailable explicit pick, even beside a playable twin; that change rolls back. 
 whose cameras all fail, so that it would stand by on black where the replaced
 stream showed a camera, fails with `no_camera` and rolls back, since black proves
 nothing about the new settings; the rollback may stand by on black, so neither ends
-the stream. Policy record:
+the stream. Every live rebuild also carries the cameras the replaced stream had
+lost: one discovery does not list waits unopened under its remembered identity and
+rejoins like any other (`Engine::split_lost`). A composition hands over none; its
+suspend and resume (section 3) own its cameras. Policy record:
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
 

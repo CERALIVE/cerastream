@@ -170,6 +170,18 @@ fn waiting_for_rear(engine: &Engine) {
     assert!(session.gate_sample().satisfied());
 }
 
+/// `id`'s leg reports its camera unplugged, as its source element would.
+fn unplug(engine: &Engine, id: &str) {
+    use crate::engine::capture_rebind::bus_error::CaptureErrorRouter;
+    let source = {
+        let inner = engine.inner.lock();
+        let legs = &inner.session.as_ref().unwrap().legs;
+        legs.iter().find(|leg| leg.id == id).unwrap().elements[0].clone()
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "unplugged");
+}
+
 fn rediscover_rear(engine: &Engine) {
     *engine.device_registry_guard() = registry_with_devices(vec![camera("rear")]);
     engine.capture_rebind_tick();
@@ -353,6 +365,51 @@ async fn an_automatic_rebuild_keeps_the_cameras_discovery_has_not_listed_again()
     let live = on_air(&engine);
     engine.stop(None).await.expect("the stream stops");
     assert_eq!(live, air("rear", "1920x1080", &["front", "rear"]));
+}
+
+/// With its only camera unplugged the program is black, so an Apply is refused before
+/// anything restarts. The pick still waits, never opened while gone, and goes back on
+/// air at the settings it had once plugged in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplugged_pick_stays_rejoinable_across_an_apply() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["rear"], Some("rear"), &[]).await;
+    unplug(&engine, "rear");
+    assert_eq!(on_air(&engine), air(STANDBY_LEG_ID, "1920x1080", &[]));
+    let resize = serde_json::json!({"resolution": "1280x720"});
+    let refused = engine
+        .change_config(serde_json::from_value(resize).unwrap())
+        .await;
+    assert!(
+        matches!(&refused, Err(EngineError::ParamsInvalid(reason))
+            if reason == "no camera is available; try again when video returns"),
+        "{refused:?}"
+    );
+    assert_eq!(on_air(&engine), air(STANDBY_LEG_ID, "1920x1080", &[]));
+    assert_eq!(*opened.lock(), ["rear"], "never open an unplugged camera");
+    waiting_for_rear(&engine);
+    return_rear(&engine, "1920x1080", false);
+    engine.stop(None).await.unwrap();
+}
+
+/// The engine's own rebuild carries an unplugged pick the same way, behind the backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplugged_pick_stays_rejoinable_across_an_automatic_rebuild() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["front", "rear"], Some("rear"), &[]).await;
+    unplug(&engine, "rear");
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    let engine = Arc::new(engine);
+    rebuild(&engine).await;
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    assert_eq!(
+        *opened.lock(),
+        ["front", "rear", "front"],
+        "never open an unplugged camera"
+    );
+    waiting_for_rear(&engine);
+    return_rear(&engine, "1920x1080", true);
+    engine.stop(None).await.unwrap();
 }
 
 /// The cameras are put back for that change only: once the stream is over, a camera

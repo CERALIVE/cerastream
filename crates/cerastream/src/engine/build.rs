@@ -601,9 +601,9 @@ impl Engine {
                     .iter()
                     .map(|entry| entry.device.clone())
                     .collect();
-                if let Some(id) = lost {
+                for (id, _) in &lost {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
-                    degraded.push(id);
+                    degraded.push(id.clone());
                 }
                 rebind = Some(CaptureRebindCtx::for_start(
                     out_caps.clone(),
@@ -614,6 +614,7 @@ impl Engine {
                     video,
                     input_mode,
                     &cameras,
+                    &lost,
                     params.input_id.as_deref(),
                     &degraded,
                     spliced,
