@@ -227,9 +227,24 @@ impl EncodeSpec {
     }
 }
 
+/// Camera preference carried across leg rebuilds, never an encoder setting.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CameraPreference {
+    pub opened: Option<(u32, u32, u32, u32)>,
+    pub id: String,
+    pub identity: Option<String>,
+    pub media: &'static str,
+    pub portrait: bool,
+    pub default_size: Resolution,
+    pub resolution: Option<Resolution>,
+    pub framerate: Option<Framerate>,
+}
+
 /// Per-build overrides. `None` means "use the source/platform default".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Overrides {
+    pub camera: Option<CameraPreference>,
+    pub running_cameras: Vec<CameraPreference>,
     pub resolution: Option<Resolution>,
     pub framerate: Option<Framerate>,
     pub audio_device: Option<String>,

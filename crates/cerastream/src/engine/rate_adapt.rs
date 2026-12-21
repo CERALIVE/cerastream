@@ -294,6 +294,9 @@ fn backup_projection(
         super::output_size::limit_to_backup(&mut projection, mode.resolution).ok()?;
     }
     projection.input_id = Some(backup_id.to_string());
+    if projection.orientation_owner.is_some() {
+        projection.input_mode = None;
+    }
     projection.resolution = Some(format!("{}x{}", actual.0, actual.1));
     projection.framerate = Some(framerate_to_wire(mode.framerate));
     Some(projection)

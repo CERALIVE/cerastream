@@ -62,6 +62,7 @@ impl Picture {
 pub(super) fn reason(error: EngineError) -> String {
     match error {
         EngineError::NoPictureToMatch => "no-picture-to-match".into(),
+        EngineError::SourceOrientationUnavailable => "source-orientation-unavailable".into(),
         other => other.to_string(),
     }
 }
@@ -147,8 +148,10 @@ impl Engine {
             if let Some(mut route) = recovery::select(&inner, delta, &cameras)? {
                 merged = route.candidate(delta, &mut merged)?;
             }
+            session.remember_running_cameras(&mut merged);
             (picture, merged)
         };
+        capture::orientation::apply_camera_delta(&mut params, delta, &cameras);
         self.lock_output(&mut params)?;
         let input = self.picture_input(&params, &cameras)?;
         let intent = capture::capture_intent_from_pipeline(&params.pipeline)?;
@@ -159,7 +162,7 @@ impl Engine {
         } else {
             return Err(EngineError::NoPictureToMatch);
         };
-        let (live, build, slot, _input, _opening) = {
+        let (live, build, actual, passthrough_codec, slot, _input, _opening) = {
             let inner = self.inner.lock();
             picture.check(&inner)?;
             let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
@@ -176,7 +179,21 @@ impl Engine {
                 .steps()
                 .open()
                 .ok_or(EngineError::NotStreaming)?;
-            (live, build, slot, input, opening)
+            let actual = session
+                .legs
+                .iter()
+                .find(|leg| leg.id == id)
+                .and_then(crate::engine::session_switch::negotiated_capture_mode)
+                .or_else(|| {
+                    let camera = session.passthrough_camera.as_ref()?;
+                    let (w, h) = output_size::pixels(&session.encode_resolution)?;
+                    (camera.id == id).then_some((w, h, session.encode_framerate))
+                });
+            let codec = session
+                .passthrough_camera
+                .as_ref()
+                .and_then(|_| session.input_codec.lock().clone());
+            (live, build, actual, codec, slot, input, opening)
         };
         if !slot.released() {
             return Err(EngineError::AlreadyStreaming);
@@ -190,10 +207,18 @@ impl Engine {
                     .as_ref()
                     .map(|b| held_devices::leg_input_kind(&b.leg_build(), camera))
                     .transpose()?;
-                let changed = current
-                    .as_ref()
-                    .is_some_and(|kind| kind.tag() != input.kind.tag())
-                    || current.is_none() && !held_devices::releases_v4l2_node(&input.kind);
+                let same_format = match current.as_ref() {
+                    Some(kind) => kind.tag() == input.kind.tag(),
+                    None => {
+                        held_devices::releases_v4l2_node(&input.kind)
+                            && passthrough_codec == capture::capture_input_codec_token(&input.kind)
+                    }
+                };
+                let same_mode = match input.exact {
+                    Some(m) => actual == Some((m.size.0, m.size.1, m.fps())),
+                    None => current.as_ref().is_none_or(|kind| kind == &input.kind),
+                };
+                let changed = !same_format || !same_mode;
                 if changed {
                     return Ok(Some(picture));
                 }
@@ -205,10 +230,8 @@ impl Engine {
         let result = match live {
             Some(live) => live.next(|| picture.check(&self.inner.lock())).await,
             None => {
-                slot.read(self, input.kind, || {
-                    picture.check(&self.inner.lock()).is_err()
-                })
-                .await
+                slot.read(self, input, || picture.check(&self.inner.lock()).is_err())
+                    .await
             }
         };
         picture.check(&self.inner.lock())?;

@@ -96,6 +96,8 @@ mod tests {
 
     fn start(pipeline: &str, audio: Option<AudioConfig>) -> StartParams {
         StartParams {
+            source_orientation: None,
+            orientation_owner: None,
             locked_size: None,
             picture_shape: None,
             pipeline: pipeline.to_string(),

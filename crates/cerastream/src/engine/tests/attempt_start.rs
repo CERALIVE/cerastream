@@ -21,6 +21,8 @@ use crate::engine::probe::NetworkCodecCell;
 mod idle_backend_reload;
 #[path = "mixed_peer.rs"]
 mod mixed;
+#[path = "orientation_wire.rs"]
+mod orientation_wire;
 #[path = "prepare_fence.rs"]
 mod prepare_fence;
 #[path = "previous_stream.rs"]

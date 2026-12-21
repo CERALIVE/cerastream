@@ -307,6 +307,8 @@ fn video_with_ids(display_name: &str, path: &str, vid: &str, pid: &str) -> Disco
 
 fn capture_start_params() -> StartParams {
     StartParams {
+        source_orientation: None,
+        orientation_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "auto".to_string(),

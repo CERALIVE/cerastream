@@ -60,6 +60,7 @@ fn sealed_capture_audit_rejects_a_decoder_selected_from_general_layers() {
         build_capture_leg_spec_with(
             PlatformPlan::new(platform),
             &source,
+            None,
             OUTPUT_CAPS,
             |normalization| converter_preflight::resolve_from_probe(normalization, true),
             |kind, _| resolve_leg_decoder_from(kind, HardwareKind::Generic, &detected),

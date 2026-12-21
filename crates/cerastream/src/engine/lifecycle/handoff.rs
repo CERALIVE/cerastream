@@ -35,7 +35,7 @@ impl Engine {
         };
         check()?;
         let measure = launch.owns_identity() && needs_picture(params);
-        let camera = if measure {
+        let camera = if measure || (launch.owns_identity() && params.orientation_owner.is_some()) {
             self.keep_start_camera(params)
         } else {
             None

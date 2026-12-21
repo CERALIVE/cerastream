@@ -401,6 +401,14 @@ pub(crate) async fn handle_connected_method(
         "change-config" => {
             if params
                 .as_ref()
+                .is_some_and(|p| p.get("source_orientation").is_some())
+            {
+                return Err(invalid_params(
+                    "source_orientation is only accepted on start",
+                ));
+            }
+            if params
+                .as_ref()
                 .is_some_and(|p| p.get("locked_size").is_some())
             {
                 return Err(invalid_params("locked_size is only accepted on start"));
@@ -909,8 +917,59 @@ mod tests {
         let wire = serde_json::to_value(err.into_response(None)).unwrap();
         assert_eq!(
             wire["error"]["message"],
-            "invalid length 0, expected struct StartParams with 14 elements"
+            "invalid length 0, expected struct StartParams with 15 elements"
         );
+    }
+
+    #[test]
+    fn orientation_round_trips_all_start_forms_without_changing_legacy_bytes() {
+        use crate::start_attempt::{StartRequest, VerifiedStartRequest};
+        let mut named = json!({
+            "pipeline":"auto", "srt":{"host":"relay","port":8890,"latency_ms":2000},
+            "bitrate":{"min_bitrate":500,"max_bitrate":6000}
+        });
+        let decode = |v| serde_json::from_value::<StartParams>(v).unwrap();
+        let legacy = decode(named.clone());
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(!serde_json::to_value(&legacy)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("source_orientation"));
+        let mut positional = vec![
+            named["pipeline"].clone(),
+            named["srt"].clone(),
+            named["bitrate"].clone(),
+        ];
+        assert_eq!(
+            serde_json::to_vec(&decode(json!(positional))).unwrap(),
+            bytes
+        );
+        positional.resize(14, Value::Null);
+        positional.push(json!("portrait"));
+        named["source_orientation"] = json!("portrait");
+        let portrait = decode(named.clone());
+        assert_eq!(
+            serde_json::to_value(&portrait).unwrap()["source_orientation"],
+            "portrait"
+        );
+        assert_eq!(decode(json!(positional)), portrait);
+        named["attempt_id"] = json!("6a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d");
+        assert_eq!(
+            serde_json::from_value::<StartRequest>(named.clone())
+                .unwrap()
+                .config,
+            portrait
+        );
+        named["mic_route_proofs"] = json!([]);
+        assert_eq!(
+            serde_json::from_value::<VerifiedStartRequest>(named.clone())
+                .unwrap()
+                .config,
+            portrait
+        );
+        named["source_orientation"] = json!("sideways");
+        assert!(serde_json::from_value::<StartParams>(named).is_err());
     }
 
     #[tokio::test]

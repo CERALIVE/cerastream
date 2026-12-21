@@ -204,6 +204,15 @@ impl KnownGoodTarget {
 }
 
 impl KnownGood {
+    pub(super) fn update_camera_bindings(&mut self, follow: impl Fn(&mut StartParams)) {
+        for target in [&mut self.candidate, &mut self.confirmed]
+            .into_iter()
+            .flatten()
+        {
+            follow(&mut target.params);
+        }
+    }
+
     /// A session was just committed; it is not proven yet.
     pub(super) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
         self.propose_target(KnownGoodTarget {
@@ -295,6 +304,13 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     }
     if let Some(input_mode) = delta.input_mode {
         merged.input_mode = input_mode;
+    }
+    if merged.orientation_owner.is_some()
+        && delta.input_id.is_some()
+        && delta.input_mode.is_none()
+        && (merged.input_id.is_none() || merged.input_id != base.input_id)
+    {
+        merged.input_mode = None;
     }
     if let Some(composition) = &delta.composition {
         merged.composition = composition.clone();

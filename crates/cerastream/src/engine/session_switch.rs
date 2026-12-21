@@ -13,7 +13,7 @@ use super::capture_resilience::recovery_lanes::{rank_failover_candidates, Failov
 use super::probe::caps_mode;
 use super::{Leg, Session, LEG_A, LEG_B, STANDBY_LEG_ID};
 
-fn negotiated_capture_mode(leg: &Leg) -> Option<(u32, u32, f64)> {
+pub(super) fn negotiated_capture_mode(leg: &Leg) -> Option<(u32, u32, f64)> {
     // Read the source's sticky caps before decode, scaling and retiming, not the capture plan.
     let caps = leg.elements.first()?.static_pad("src")?.current_caps()?;
     caps_mode(&caps)

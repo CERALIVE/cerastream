@@ -309,7 +309,7 @@ impl Engine {
 
         let mut merged = merge_delta(&base, &delta);
         self.apply_size(&delta, &mut merged, picture)?;
-        let projection = match &mut route {
+        let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
             None => super::intent::project(
                 &merged,
@@ -322,6 +322,23 @@ impl Engine {
         // event published at all, so a typo never costs a restart.
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
+        }
+        if projection.orientation_owner.is_some() {
+            let intent = super::capture::capture_intent_from_pipeline(&projection.pipeline)?;
+            if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
+                let cameras = self.build_cameras();
+                if let Some(session) = self.inner.lock().session.as_ref() {
+                    session.remember_running_cameras(&mut projection);
+                }
+                super::capture::orientation::apply_camera_delta(&mut projection, &delta, &cameras);
+                let input = self.picture_input(&projection, &cameras)?;
+                if let Some(device) = input.camera.as_ref() {
+                    super::capture::orientation::remember(&mut projection, device, input.exact);
+                }
+                merged
+                    .orientation_owner
+                    .clone_from(&projection.orientation_owner);
+            }
         }
         let primary_input_id = if live_composition {
             self.inner
@@ -482,6 +499,10 @@ impl Engine {
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
         let mut previous = self.rollback_target(route);
+        if let (Some(session), Some(good)) = (self.inner.lock().session.as_ref(), previous.as_mut())
+        {
+            session.remember_running_cameras(&mut good.params);
+        }
         let mut barrier = self.pending_mode_barrier(&projection);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;

@@ -31,6 +31,7 @@ use cerastream_transport::reconnect::ReconnectEpisode;
 use super::audio::initial_audio_delay_ms;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::default_resolution::capture_default_resolution;
+use super::capture::orientation;
 use super::capture::{
     capture_input_codec_token, capture_intent_from_pipeline, network_leg, requested_capture_mode,
     resolve_input_kind_in_mode, CaptureIntent,
@@ -88,6 +89,7 @@ fn map_params_invalid(err: config_mapping::ParamsInvalid) -> EngineError {
 /// unit-testable without hardware.
 #[derive(Debug)]
 pub(crate) struct ResolvedEncode {
+    pub(crate) exact: Option<orientation::ExactMode>,
     pub(crate) profile: PlatformProfile,
     pub(crate) video: VideoCodec,
     pub(crate) overrides: Overrides,
@@ -140,7 +142,8 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     let profile = platform_profile(platform);
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile)?;
-    let requested = resolve_overrides(params)?;
+    let mut requested = resolve_overrides(params)?;
+    let exact = orientation::configure(platform, params, capture, &mut requested)?;
     let resolution = match requested.resolution {
         Some(resolution) => Some(resolution),
         None => default_resolution(platform, intent, capture, params.input_mode)?,
@@ -162,6 +165,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         super::output_size::configure_encoder(&mut base, size);
     }
     Ok(ResolvedEncode {
+        exact,
         profile,
         video,
         output: OutputGeometry {
@@ -387,7 +391,7 @@ impl Engine {
             } => self.build_passthrough_session(
                 params,
                 &resolved,
-                &SourceSpec::build(kind),
+                &SourceSpec::build_camera(kind, resolved.exact),
                 (gop_probe_ms, mode),
                 origin,
             ),
@@ -447,7 +451,16 @@ impl Engine {
                 log_reason: "passthrough-off",
             });
         }
-        if mode == VideoPassthrough::On && params.picture_shape == Some(PictureShape::Vertical) {
+        if mode == VideoPassthrough::On
+            && (params.picture_shape == Some(PictureShape::Vertical)
+                || resolved.exact.is_some_and(|capture| {
+                    !orientation::matches_output(
+                        capture,
+                        resolved.output.size,
+                        resolved.output.framerate,
+                    )
+                }))
+        {
             return Ok(PassthroughDecision::Transcode {
                 gop_probe_outcome: "skipped",
                 gop_probe_ms: None,
@@ -494,7 +507,7 @@ impl Engine {
                     }
                     resolved.probed.get_or_init(|| device.clone());
                 }
-                match probe_gop(kind, resolved.capture_release(), match_size) {
+                match probe_gop(kind, resolved.capture_release(), match_size, resolved.exact) {
                     Ok(gop) => return gop,
                     Err(error) => probe_failure = Some(error),
                 }
@@ -535,12 +548,9 @@ impl Engine {
 
     /// The capture device a Start selects: its `input_id`, else the first
     /// discovered one.
-    fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
+    pub(super) fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
         let devices = self.start_cameras(None);
-        params
-            .input_id
-            .as_deref()
-            .and_then(|id| devices.iter().find(|d| d.id == id))
+        orientation::selected(params, &devices)
             .or_else(|| devices.first())
             .cloned()
     }

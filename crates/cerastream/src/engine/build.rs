@@ -170,6 +170,28 @@ fn build_standby_leg(
     build_leg(pipeline, switch, &standby_caps, index, "black", plan)
 }
 
+// A synthetic placeholder produces frames too. It cannot prove that a
+// camera Apply succeeded after the requested target failed readiness.
+fn check_selected_capture(
+    selected: Option<&str>,
+    origin: StartOrigin,
+    degraded: &[cerastream_ipc::error::CaptureCauseEntry],
+) -> Result<(), EngineError> {
+    if origin == StartOrigin::Operator {
+        if let Some(failed) = degraded
+            .iter()
+            .find(|entry| selected == Some(entry.device.as_str()))
+        {
+            return Err(super::held_devices::camera_unavailable(
+                &failed.device,
+                failed.cause,
+                "did not pass capture readiness",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, EngineError> {
     let mut engine = SwitchEngine::new(SwitchPolicy::default());
     for leg in legs {
@@ -365,6 +387,14 @@ impl Engine {
 
     // A temporary on-air backup must not inherit the primary's capture preset.
     fn capture_mode_owner(&self, params: &StartParams) -> Option<String> {
+        // The original oriented camera already has its own bound preset.
+        // A manual pick followed by Apply must resolve the actual on-air input.
+        if params.orientation_owner.is_some() {
+            return params
+                .input_id
+                .clone()
+                .or_else(|| self.selected_capture_device(params).map(|d| d.id));
+        }
         self.inner
             .lock()
             .rebuild_mode_owner
@@ -529,6 +559,9 @@ impl Engine {
                     &mut capture_targets,
                     resolved.capture_release(),
                 )?;
+                if params.orientation_owner.is_some() {
+                    check_selected_capture(selected, origin, &degraded_causes)?;
+                }
                 degraded = degraded_causes
                     .iter()
                     .map(|entry| entry.device.clone())

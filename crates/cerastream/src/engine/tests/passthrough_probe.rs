@@ -219,7 +219,7 @@ fn the_probe_measures_the_keyframe_interval_of_the_camera_it_opens() {
                     gone: false,
                     recorded: None,
                 });
-                let probe = probe_gop(&kind, owner, None).expect("the probe runs");
+                let probe = probe_gop(&kind, owner, None, None).expect("the probe runs");
                 let case = format!("{encoder}, a keyframe every {keyframe_every} frames");
                 match probe {
                     GopProbe::Eligible { mode, .. } if eligible => {
@@ -280,6 +280,120 @@ fn listed(engine: &Engine) -> Vec<String> {
 
 /// The camera the operator picked, or the first one when they picked none.
 const PICKS: [(Option<&str>, &str); 2] = [(Some("rear"), "rear"), (None, "front")];
+
+#[test]
+fn orientation_equal_match_passes_only_square_pixel_recording() {
+    use crate::engine::capture::orientation::ExactMode;
+    if !in_own_process("orientation_equal_match_passes_only_square_pixel_recording") {
+        return;
+    }
+    for par in ["1/1", "4/3"] {
+        let fixture = Fixture::new();
+        let engine = two_cameras(&fixture, "front", 2, true);
+        let mut params = start_params(Some("front"));
+        params.picture_shape = Some(cerastream_ipc::messages::PictureShape::MatchFeed);
+        params.locked_size = Some("640x360".into());
+        CAMERA.lock().as_mut().unwrap().raw_caps = Some(format!(
+            "video/x-raw,format=I420,width=640,height=360,framerate=30/1,pixel-aspect-ratio={par}"
+        ));
+        let mut resolved = resolve_session_encode(engine.platform, &params).unwrap();
+        resolved.exact = Some(ExactMode {
+            size: (640, 360),
+            rate: (30, 1),
+        });
+        let decision = engine
+            .resolve_passthrough_decision(&params, &resolved)
+            .unwrap();
+        if par == "1/1" {
+            assert!(matches!(
+                decision,
+                PassthroughDecision::Passthrough {
+                    mode: Some((640, 360, 30.0)),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                decision,
+                PassthroughDecision::Transcode {
+                    log_reason: "caps-change",
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn orientation_caps_change_includes_rate_only_and_implicit_widescreen() {
+    use crate::engine::capture::orientation::ExactMode;
+    use cerastream_ipc::messages::PictureShape::*;
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    for (shape, lock, size, fps, output) in [
+        (None, None, (3840, 2160), 60.0, (3840, 2160)),
+        (None, None, (1280, 720), 30.0, (1920, 1080)),
+        (
+            Some(Widescreen),
+            Some("1920x1080"),
+            (1280, 720),
+            30.0,
+            (1920, 1080),
+        ),
+        (
+            Some(Widescreen),
+            Some("1920x1080"),
+            (1080, 1920),
+            30.0,
+            (1920, 1080),
+        ),
+        (
+            Some(Vertical),
+            Some("1080x1920"),
+            (1920, 1080),
+            30.0,
+            (1080, 1920),
+        ),
+        (
+            Some(MatchFeed),
+            Some("1440x1080"),
+            (1280, 720),
+            30.0,
+            (1440, 1080),
+        ),
+    ] {
+        let mut params = start_params(Some("front"));
+        params.resolution = Some(
+            if fps == 60.0 {
+                "3840x2160"
+            } else {
+                "1920x1080"
+            }
+            .into(),
+        );
+        params.framerate = Some(fps);
+        params.picture_shape = shape;
+        params.locked_size = lock.map(str::to_owned);
+        let mut resolved = resolve_session_encode(engine.platform, &params).unwrap();
+        resolved.exact = Some(ExactMode {
+            size,
+            rate: (30, 1),
+        });
+        let decision = engine
+            .resolve_passthrough_decision(&params, &resolved)
+            .unwrap();
+        assert!(matches!(
+            decision,
+            PassthroughDecision::Transcode {
+                log_reason: "caps-change",
+                ..
+            }
+        ));
+        assert_eq!(resolved.output.size, output);
+        assert_eq!(f64::from(resolved.output.framerate.fps_int()), fps);
+        assert_eq!(params.locked_size.as_deref(), lock);
+    }
+}
 
 fn start_params(picked: Option<&str>) -> StartParams {
     let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));

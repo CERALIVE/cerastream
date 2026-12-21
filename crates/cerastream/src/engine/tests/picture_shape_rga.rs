@@ -174,6 +174,15 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
         fit.then_some(true)
     );
     assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 2);
+    let engine = crate::engine::Engine::new(
+        cerastream_core::config::Config::default(),
+        HardwareKind::Rk3588,
+    );
+    let tokens = engine.capabilities_impl().unwrap().features.unwrap();
+    assert_eq!(
+        tokens.iter().filter(|t| *t == "source-orientation").count(),
+        usize::from(fit)
+    );
 }
 
 fn check_plans(fit: bool, par: &str, expected_converter: &ElementSpec) -> GraphSpec {

@@ -35,6 +35,7 @@ mod capture_source_audit_tests;
 /// output codec and an explicit capture-MODE family.
 pub(crate) mod default_resolution;
 pub(crate) mod hdmirx;
+pub(crate) mod orientation;
 mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
@@ -135,6 +136,7 @@ pub(crate) fn build_capture_leg_spec(
     build_capture_leg_spec_with(
         plan,
         kind,
+        None,
         out_caps,
         super::converter_preflight::resolve,
         resolve_leg_decoder,
@@ -144,6 +146,7 @@ pub(crate) fn build_capture_leg_spec(
 fn build_capture_leg_spec_with(
     plan: PlatformPlan,
     kind: &InputKind,
+    exact: Option<orientation::ExactMode>,
     out_caps: &str,
     resolve_converter: impl FnOnce(
         cerastream_hal::CaptureNormalization,
@@ -153,7 +156,7 @@ fn build_capture_leg_spec_with(
     >,
     resolve_decoder: impl FnOnce(&InputKind, HardwareKind) -> Result<Option<String>, EngineError>,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
-    let source = SourceSpec::build(kind.clone());
+    let source = SourceSpec::build_camera(kind.clone(), exact);
     let decoder = resolve_decoder(kind, plan.kind).map_err(|error| {
         if plan.sealed() && input_kind_decoder_codec(kind).is_some() {
             CaptureLegSpecError::Unavailable(CaptureCause::DecoderUnavailable)
@@ -201,6 +204,7 @@ pub(crate) fn build_capture_leg_spec_with_converter_probe(
     build_capture_leg_spec_with(
         plan,
         kind,
+        None,
         out_caps,
         |preferred| super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready),
         resolve_leg_decoder,
@@ -224,6 +228,7 @@ pub(crate) fn build_capture_leg_spec_with_probes(
     build_capture_leg_spec_with(
         plan,
         kind,
+        None,
         out_caps,
         |preferred| super::converter_preflight::resolve_from_probe(preferred, rgaconvert_ready),
         |kind, platform| super::probe::resolve_leg_decoder_from(kind, platform, detected),
@@ -592,6 +597,14 @@ pub(crate) struct CaptureLegBuild<'a> {
 impl CaptureLegBuild<'_> {
     pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
         let mut overrides = self.overrides.clone();
+        if self
+            .overrides
+            .camera
+            .as_ref()
+            .is_some_and(|owner| orientation::owns(&owner.id, &owner.identity, device))
+        {
+            return (overrides, None);
+        }
         let kind = match super::held_devices::leg_input_kind(self, device) {
             Ok(kind) => kind,
             Err(_) => return (overrides, None),
@@ -670,6 +683,24 @@ pub(crate) fn capture_leg_spec(
     device: &DiscoveredDevice,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     let kind = super::held_devices::leg_input_kind(build, device)?;
+    let exact = if build.overrides.camera.is_some()
+        && build.selected == Some(&device.id)
+        && orientation::bound(build.overrides, device).is_none()
+    {
+        orientation::target_mode(build.plan.kind, device, &kind, build.overrides)?
+    } else {
+        orientation::resolve(device, build.overrides)?
+    };
+    if let Some(mode) = exact {
+        return build_capture_leg_spec_with(
+            build.plan,
+            &kind,
+            Some(mode),
+            build.out_caps,
+            super::converter_preflight::resolve,
+            resolve_leg_decoder,
+        );
+    }
     build_capture_leg_spec(&kind, build.out_caps, build.plan)
 }
 

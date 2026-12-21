@@ -39,7 +39,8 @@
     "change-receipt",
     "video-passthrough-on",
     "prepare-start-fence",
-    "picture-shape"
+    "picture-shape",
+    "source-orientation"
   ],
   "fec_capable": true,
   "latency_range": {

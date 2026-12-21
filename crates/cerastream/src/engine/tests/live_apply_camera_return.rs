@@ -255,7 +255,7 @@ async fn picture_shape_rollback_restores_the_previous_vertical_size() {
     assert_eq!(after.1, "1080x1920");
 }
 
-async fn rebuild(engine: &Arc<Engine>) {
+pub(super) async fn rebuild(engine: &Arc<Engine>) {
     {
         let mut inner = engine.inner.lock();
         let params = inner.current_params.clone().unwrap();
@@ -264,7 +264,7 @@ async fn rebuild(engine: &Arc<Engine>) {
     run_pending(engine).await;
 }
 
-async fn run_pending(engine: &Arc<Engine>) {
+pub(super) async fn run_pending(engine: &Arc<Engine>) {
     let (ended, end) = tokio::sync::oneshot::channel();
     let (resume, held) = std::sync::mpsc::channel();
     *engine.recovery_clear_barrier.lock() = Some((ended, held));

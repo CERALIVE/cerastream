@@ -40,6 +40,7 @@ pub(super) fn probe_gop(
     kind: &InputKind,
     owner: Option<&CaptureRelease>,
     match_size: Option<(u32, u32)>,
+    exact: Option<super::capture::orientation::ExactMode>,
 ) -> Result<GopProbe, EngineError> {
     let started = Instant::now();
     let unknown = || {
@@ -54,7 +55,7 @@ pub(super) fn probe_gop(
         _ => return unknown(),
     };
 
-    let source = SourceSpec::build(kind.clone());
+    let source = SourceSpec::build_camera(kind.clone(), exact);
     let mut probe = GraphSpec::new();
     let taps = source.push_into(&mut probe);
     let (tap_idx, tap_pad) = match &taps.video {

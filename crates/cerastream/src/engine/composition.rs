@@ -615,7 +615,7 @@ impl super::Session {
             network_auto_resume: None,
             suspension: None,
             transition: None,
-            active_source: None,
+            active_source: self.active_source_mode(),
             retime: None,
             failover_rate_policy: self.failover_rate_policy,
         })

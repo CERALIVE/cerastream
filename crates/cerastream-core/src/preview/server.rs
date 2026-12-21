@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::{http::StatusCode, Error as WsError, Message
 use super::config_cache::ConfigCache;
 use super::framing::timeline::Timeline;
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
+use super::leg_control::PreviewCapture;
 use super::leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 use super::levels::AudioLevel;
 use super::session::{LegState, PreviewTier, SessionRegistry};
@@ -235,7 +236,7 @@ impl PreviewServer {
             .map_err(|_| ())?;
         let (mut write, mut read) = ws.split();
 
-        let (tier, input_id) = tokio::time::timeout_at(deadline, read_start(&mut read))
+        let (tier, input_id, capture) = tokio::time::timeout_at(deadline, read_start(&mut read))
             .await
             .map_err(|_| ())?
             .ok_or(())?;
@@ -297,7 +298,7 @@ impl PreviewServer {
         } else {
             None
         };
-        let opened = self.open_consumer(tier, applied, activate).await;
+        let opened = self.open_consumer(tier, applied, activate, capture).await;
 
         // WebRTC runs its own offer/answer + trickle-ICE signaling loop over this
         // same WS (ADR-0006 §2) instead of the media render loop; it shares the leg
@@ -433,27 +434,29 @@ impl PreviewServer {
         tier: PreviewTier,
         applied: Option<String>,
         activate: bool,
+        capture: PreviewCapture,
     ) -> Result<Option<CodecConfig>, PreviewSourceFailure> {
-        if !activate {
-            // A warm join may have missed the broadcast edge between sessions.
-            // Ask the leg before replaying decoder state from the old publisher.
-            let leg = Arc::clone(&self.leg);
-            let failure = tokio::task::spawn_blocking(move || leg.session_failure())
-                .await
-                .ok()
-                .flatten();
-            if let Some(reason) = failure {
-                self.config_cache.lock().clear();
-                return Err(reason);
-            }
+        if activate {
+            self.config_cache.lock().clear();
+        }
+        let leg = Arc::clone(&self.leg);
+        let opened = tokio::task::spawn_blocking(move || {
+            leg.open_preview(applied.as_deref(), capture, activate)
+        })
+        .await
+        .unwrap_or(Some(PreviewActivation::Failed(
+            PreviewSourceFailure::PipelineFailed,
+        )));
+        let Some(opened) = opened else {
             // Warm rejoin: the running leg already published its config and will
             // not publish another, so replay it or this consumer is served nothing.
             return Ok(self.config_cache.lock().take_for(tier));
+        };
+        if !activate {
+            self.config_cache.lock().clear();
         }
-        self.config_cache.lock().clear();
-        let leg = Arc::clone(&self.leg);
-        match tokio::task::spawn_blocking(move || leg.activate(applied.as_deref())).await {
-            Ok(PreviewActivation::Failed(reason)) => {
+        match opened {
+            PreviewActivation::Failed(reason) => {
                 // Un-latch: a same-source re-dial (the ladder's descend, inside the
                 // teardown debounce) would otherwise skip activation and be served
                 // SILENCE instead of this reason — the endless "Connecting…".
@@ -463,7 +466,7 @@ impl PreviewServer {
             // An already-running publisher never republishes its init, so the
             // activation carries it ([`PreviewActivation::Resumed`]). Cache it too,
             // so consumers joining this same span are opened as well.
-            Ok(PreviewActivation::Resumed(Some(cfg))) if self.fixed_size.is_some() => {
+            PreviewActivation::Resumed(Some(cfg)) if self.fixed_size.is_some() => {
                 self.config_cache.lock().record(&cfg);
                 Ok(cfg.matches_tier(tier).then_some(cfg))
             }
@@ -679,14 +682,16 @@ async fn accept_next<T, F: std::future::Future<Output = std::io::Result<T>>>(
 /// request. A missing/invalid tier defaults to WebCodecs. The optional `input_id`
 /// carries CeraUI's resolved capture-device id (matching `list-devices`); it is
 /// additive — an old client that omits it just relies on the server's stored value.
-async fn read_start<S>(read: &mut S) -> Option<(PreviewTier, Option<String>)>
+async fn read_start<S>(read: &mut S) -> Option<(PreviewTier, Option<String>, PreviewCapture)>
 where
     S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     while let Some(Ok(msg)) = read.next().await {
         match msg {
             Message::Text(text) => match parse_start(&text) {
-                StartFrame::Start(tier, input_id) => return Some((tier, input_id)),
+                StartFrame::Start(tier, input_id, capture) => {
+                    return Some((tier, input_id, capture))
+                }
                 StartFrame::NotStart => continue,
                 StartFrame::Malformed => return None,
             },
@@ -700,7 +705,7 @@ where
 /// The classification of one text frame against the `start` request grammar.
 enum StartFrame {
     /// A `start` request with its tier and optional applied `input_id`.
-    Start(PreviewTier, Option<String>),
+    Start(PreviewTier, Option<String>, PreviewCapture),
     /// Valid JSON that is not a `start` — the caller keeps reading.
     NotStart,
     /// Unparseable JSON — the caller aborts the handshake.
@@ -726,7 +731,10 @@ fn parse_start(text: &str) -> StartFrame {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    StartFrame::Start(tier, input_id)
+    match serde_json::from_value(value) {
+        Ok(capture) => StartFrame::Start(tier, input_id, capture),
+        Err(_) => StartFrame::Malformed,
+    }
 }
 
 #[cfg(all(test, feature = "webrtc"))]
@@ -824,7 +832,8 @@ mod tests {
     #[test]
     fn start_parses_optional_input_id() {
         match parse_start(r#"{"action":"start","tier":"mse","input_id":"/dev/video1"}"#) {
-            StartFrame::Start(tier, id) => {
+            StartFrame::Start(tier, id, capture) => {
+                assert_eq!(capture, super::PreviewCapture::default());
                 assert_eq!(tier, PreviewTier::Mse);
                 assert_eq!(id.as_deref(), Some("/dev/video1"));
             }
@@ -836,10 +845,32 @@ mod tests {
             r#"{"action":"start","input_id":""}"#,
         ] {
             match parse_start(text) {
-                StartFrame::Start(_, id) => assert_eq!(id, None),
+                StartFrame::Start(_, id, capture) => {
+                    assert_eq!(id, None);
+                    assert_eq!(capture, super::PreviewCapture::default());
+                }
                 _ => panic!("expected a start frame"),
             }
         }
+    }
+
+    #[test]
+    fn orientation_start_keeps_both_axes_and_family() {
+        let StartFrame::Start(_, id, capture) = parse_start(
+            r#"{"action":"start","input_id":"front","source_orientation":"portrait","input_mode":"mjpeg","resolution":"3840x2160","framerate":60}"#,
+        ) else {
+            panic!("invalid start")
+        };
+        assert_eq!(id.as_deref(), Some("front"));
+        assert_eq!(
+            capture,
+            super::PreviewCapture {
+                source_orientation: Some("portrait".into()),
+                input_mode: Some("mjpeg".into()),
+                resolution: Some("3840x2160".into()),
+                framerate: Some(60.0)
+            }
+        );
     }
 
     #[test]

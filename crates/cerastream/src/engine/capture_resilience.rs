@@ -346,6 +346,10 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active,
             identities: ordered.into_iter().collect(),
+            capture_keys: devices
+                .iter()
+                .map(|d| (d.id.clone(), super::capture::orientation::identity(d)))
+                .collect(),
             degraded_selected: None,
             capture_causes,
             cameras,
@@ -387,6 +391,10 @@ impl CaptureRebindCtx {
     ) -> Self {
         let source_changes =
             Self::watch_sources(routes.iter().map(|(device, build)| (device, build)));
+        let capture_keys = routes
+            .iter()
+            .map(|(d, _)| (d.id.clone(), super::capture::orientation::identity(d)))
+            .collect();
         let identities = routes
             .iter()
             .map(|(device, _)| (device.id.clone(), stable_identity(device)))
@@ -410,6 +418,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities,
+            capture_keys,
             degraded_selected: None,
             capture_causes,
             cameras: Vec::new(),
