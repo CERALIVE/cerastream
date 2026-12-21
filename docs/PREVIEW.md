@@ -6,10 +6,15 @@ request the preview keeps its original 640x360 box. The idle preview uses
 the last program shape in memory, separately from the camera mode.
 
 On a resize, connected WebCodecs viewers receive a new `codec-config`
-with the negotiated dimensions and parameter sets. MSE viewers receive
-the new muxer's init segment. Each socket waits for a keyframe before
-forwarding media and suppresses repeated configurations. WebRTC takes
-the new parameter sets in-band from the same H.264 encoder.
+with the negotiated dimensions. The engine omits `description`: the
+Annex-B chunks carry parameter sets in-band, while an avcC description
+would tell the browser to expect length-prefixed chunks. WebRTC uses
+the same in-band parameter sets.
+
+MSE viewers receive a new init segment when the MIME type or video
+sample description changes. A rebuild that only changes MP4 creation
+and modification times leaves the viewer's MediaSource in place.
+Both WebSocket tiers wait for a keyframe after a decoder change.
 
 Idle-preview teardown owns one NULL worker across retries, releases its pipeline
 reference before acknowledgement, and joins completed cleanup before reporting

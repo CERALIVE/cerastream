@@ -1,6 +1,8 @@
 use super::*;
 use base64::Engine as _;
-use cerastream_core::preview::{framing::decode_au_frame, PreviewServer};
+use cerastream_core::preview::{
+    framing::decode_au_frame, AudioLevel, CodecConfig, PreviewEvent, PreviewServer,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -16,7 +18,7 @@ async fn connect(addr: std::net::SocketAddr, tier: &str) -> Viewer {
     ws
 }
 
-async fn decode(ws: &mut Viewer, tier: &str, expected: (u32, u32), initial: bool) {
+async fn decode(ws: &mut Viewer, tier: &str, expected: (u32, u32), initial: bool) -> Value {
     let mut config = None;
     let mut media = Vec::new();
     let mut frames = 0;
@@ -43,6 +45,15 @@ async fn decode(ws: &mut Viewer, tier: &str, expected: (u32, u32), initial: bool
                 } else {
                     let (key, _, au) = decode_au_frame(&bytes).unwrap();
                     assert!(frames != 0 || key, "delta before IDR");
+                    // PreviewCanvas passes description to VideoDecoder and the
+                    // chunk through unchanged. avcC selects length-prefixed AVC.
+                    assert!(au.starts_with(&[0, 0, 0, 1]) || au.starts_with(&[0, 0, 1]));
+                    assert!(
+                        config.as_ref().unwrap()["description"]
+                            .as_str()
+                            .is_none_or(str::is_empty),
+                        "AVC description selects length prefixes for an Annex-B chunk"
+                    );
                     media.extend_from_slice(au);
                     frames += usize::from(key);
                 }
@@ -82,6 +93,39 @@ async fn decode(ws: &mut Viewer, tier: &str, expected: (u32, u32), initial: bool
         "{tier}: {} frames decoded at {expected:?}, one config, keyframe first",
         pictures.len()
     );
+    config.unwrap()
+}
+
+async fn check_muxer_restart(ws: &mut Viewer, config: &Value, server: &PreviewServer) {
+    let mut init = base64::engine::general_purpose::STANDARD
+        .decode(config["init_segment"].as_str().unwrap())
+        .unwrap();
+    // Recreate a later muxer clock without waiting for a second boundary.
+    for tag in [b"mvhd", b"tkhd", b"mdhd"] {
+        let start = init.windows(4).position(|v| v == tag).unwrap() + 4;
+        let width = if init[start] == 1 { 8 } else { 4 };
+        init[start + 3 + width] ^= 1;
+        init[start + 3 + 2 * width] ^= 1;
+    }
+    let tx = server.publisher();
+    tx.send(PreviewEvent::Config(CodecConfig::Mse {
+        mime: config["mime"].as_str().unwrap().into(),
+        init_segment: init,
+    }))
+    .unwrap();
+    tx.send(PreviewEvent::Level(AudioLevel::new(
+        1,
+        vec![-10.0],
+        vec![-5.0],
+    )))
+    .unwrap();
+    loop {
+        if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+            let message: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(message["type"], "audio-level", "muxer timestamps reset MSE");
+            break;
+        }
+    }
 }
 
 async fn exercise(tier: &str, idle: bool) {
@@ -102,7 +146,7 @@ async fn exercise(tier: &str, idle: bool) {
     engine.set_preview_publisher(server.publisher());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(server.serve(listener));
+    let task = tokio::spawn(Arc::clone(&server).serve(listener));
     let mut params = start_params(None);
     params.pipeline = "generic_test_pattern".into();
     params.video_passthrough = Some(VideoPassthrough::Off);
@@ -117,7 +161,10 @@ async fn exercise(tier: &str, idle: bool) {
     if !idle {
         let change = serde_json::from_value(json!({"picture_shape":"widescreen"})).unwrap();
         engine.change_config(change).await.unwrap();
-        decode(&mut ws, tier, (640, 360), false).await;
+        let wide = decode(&mut ws, tier, (640, 360), false).await;
+        if tier == "mse" {
+            check_muxer_restart(&mut ws, &wide, &server).await;
+        }
         engine.stop(None).await.unwrap();
         let mut warm = connect(addr, tier).await;
         decode(&mut warm, tier, (640, 360), true).await;

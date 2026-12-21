@@ -140,6 +140,27 @@ pub enum CodecConfig {
 }
 
 impl CodecConfig {
+    pub(super) fn same_decoder(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        match (self, other) {
+            (
+                Self::Mse { mime, init_segment },
+                Self::Mse {
+                    mime: next,
+                    init_segment: bytes,
+                },
+            ) => {
+                mime == next
+                    && sample_description(init_segment)
+                        .zip(sample_description(bytes))
+                        .is_some_and(|(a, b)| a == b)
+            }
+            _ => false,
+        }
+    }
+
     /// Build the WebCodecs config from a keyframe access unit (Annex-B) and the
     /// known coded dimensions. Returns `None` if SPS/PPS are absent.
     #[must_use]
@@ -159,6 +180,10 @@ impl CodecConfig {
     /// blobs (`description` / `init_segment`) are base64-encoded.
     #[must_use]
     pub fn to_json(&self) -> String {
+        self.decoder_json(false)
+    }
+
+    pub(super) fn decoder_json(&self, annex_b: bool) -> String {
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         let value = match self {
             CodecConfig::WebCodecs {
@@ -166,14 +191,21 @@ impl CodecConfig {
                 description,
                 coded_width,
                 coded_height,
-            } => serde_json::json!({
-                "type": "codec-config",
-                "tier": "webcodecs",
-                "codec": codec,
-                "description": b64(description),
-                "coded_width": coded_width,
-                "coded_height": coded_height,
-            }),
+            } => {
+                let mut config = serde_json::json!({
+                    "type": "codec-config",
+                    "tier": "webcodecs",
+                    "codec": codec,
+                    "coded_width": coded_width,
+                    "coded_height": coded_height,
+                });
+                // WebCodecs interprets a description as length-prefixed AVC.
+                // Annex-B carries SPS/PPS in-band; retain them for change detection.
+                if !annex_b {
+                    config["description"] = b64(description).into();
+                }
+                config
+            }
             CodecConfig::Mse { mime, init_segment } => serde_json::json!({
                 "type": "codec-config",
                 "tier": "mse",
@@ -341,6 +373,25 @@ fn read_box(buf: &[u8], off: usize) -> Option<([u8; 4], usize)> {
     let mut ty = [0u8; 4];
     ty.copy_from_slice(&buf[off + 4..off + 8]);
     Some((ty, size))
+}
+
+// Our single video track's stsd contains the codec, dimensions and avcC,
+// without the muxer's creation and modification times in mvhd/tkhd/mdhd.
+// Unknown layouts fail closed: a different init must then be forwarded.
+fn sample_description(mut boxes: &[u8]) -> Option<&[u8]> {
+    for wanted in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        loop {
+            let (kind, size) = read_box(boxes, 0)?;
+            let (current, rest) = boxes.split_at_checked(size)?;
+            if &kind == wanted {
+                boxes = &current[8..];
+                break;
+            }
+            boxes = rest;
+        }
+    }
+    let (kind, size) = read_box(boxes, 8)?;
+    (&kind == b"avc1" && size == boxes.len() - 8).then_some(boxes)
 }
 
 /// The MSE MIME type (`video/mp4; codecs="avc1.PPCCLL"`) for an H.264 fragmented

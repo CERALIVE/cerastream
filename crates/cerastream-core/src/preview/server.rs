@@ -572,12 +572,15 @@ impl PreviewServer {
         }
         match event {
             PreviewEvent::Config(cfg) if cfg.matches_tier(tier) => {
-                if sent_config.as_ref() == Some(cfg) {
+                if sent_config
+                    .as_ref()
+                    .is_some_and(|old| old.same_decoder(cfg))
+                {
                     return Vec::new();
                 }
                 *sent_config = Some(cfg.clone());
                 *seen_keyframe = false;
-                vec![Message::text(cfg.to_json())]
+                vec![Message::text(cfg.decoder_json(self.fixed_size.is_none()))]
             }
             PreviewEvent::Config(_) => Vec::new(),
             PreviewEvent::Level(level) => {
