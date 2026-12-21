@@ -37,12 +37,23 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   the encoder labeled BT.601 instead of BT.709. If either step fails, the reader
   stays disconnected and the engine retries the rebuild.
 - **Back** after 500 ms of unbroken video, if the program is still on standby. Until then
-  the input is not offered as a switch target. If the returning embedded sound is
-  still queued, keep black until its first buffer leaves the audio switch. A bus
-  message rechecks the same return conditions without waiting another supervision
-  tick. Silence cannot release the picture. A missing track needs no wait, and
-  a stalled track cannot hold video beyond one input latency window from the
-  first decoded picture.
+  the input is not offered as a switch target. The embedded switch keeps producing
+  samples, but the program sends silence while waiting for video. A missing track
+  needs no wait. A stalled track gets one input latency window from the first
+  decoded picture. Only fresh PCM accumulating behind the selector's clock wait
+  can use a second window. The first publisher buffer at the audio output wakes
+  the same return check immediately; selecting a pad alone proves nothing.
+- **One presentation cut** (`engine/network/standby/cut.rs`). Both raw switches
+  convert PTS through their own time segments. At rejoin, use the first publisher
+  picture on the output cadence at or after the silence already sent. Discard
+  earlier pictures and zero the PCM prefix before that same running time, including
+  a partial audio buffer. Leave subsequent timestamps and configured audio delay
+  alone. Another loss closes the cut again. A switch by hand leaves this automatic
+  return path. Startup does not pass through a return cut.
+- `tests/srt_return_output.rs` in the engine tests audio-first, video-first and
+  ordinary rejoins in one received MPEG-TS. It decodes with original timestamps
+  and compares tone onset to the first white frame, not callback wall time or
+  the timestamp of the last black frame.
 - Sound that cannot be decoded is drained and logged. It never takes the video down. A
   replaced sound track hands over to the next one inside the same unit: some publishers
   repeat an outdated track list to every new reader, so reconnecting would never end.

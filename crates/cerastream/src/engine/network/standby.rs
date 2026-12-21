@@ -19,6 +19,8 @@ use super::super::encode::property_error;
 use super::super::{Engine, Session, STANDBY_LEG_ID};
 use super::srt_unit::{SrtInput, SrtUnit, AUDIO, VIDEO};
 
+mod cut;
+
 /// Longer than any gap between live frames, short enough for black within two seconds.
 pub(super) const LOST_AFTER: Duration = Duration::from_millis(1500);
 const STEADY_AFTER: Duration = Duration::from_millis(500);
@@ -31,6 +33,7 @@ pub(in crate::engine) struct VideoFlow {
     run: Mutex<Option<Run>>,
     arrived: Condvar,
     pending_sound: Mutex<Option<(gst::Seqnum, Duration)>>,
+    cut: Mutex<cut::ReturnCut>,
 }
 
 struct Run {
@@ -60,6 +63,7 @@ impl VideoFlow {
     fn reset(&self) {
         *self.run.lock() = None;
         *self.pending_sound.lock() = None;
+        self.cut.lock().reset_reader();
     }
 
     fn lost(&self, now: Instant) -> bool {
@@ -88,10 +92,11 @@ impl VideoFlow {
             return false;
         };
         // A track that never produces usable sound cannot hold video indefinitely.
-        self.run
-            .lock()
-            .as_ref()
-            .is_some_and(|run| now.saturating_duration_since(run.first) < budget)
+        let Some(first) = self.run.lock().as_ref().map(|run| run.first) else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(first);
+        elapsed < budget || (elapsed < budget * 2 && self.cut.lock().buffered(now))
     }
 
     /// `check` ends the wait early; it is asked again at least every 20 ms.
@@ -140,6 +145,9 @@ impl SrtLeg {
         rate: gst::Element,
     ) -> Result<Self, EngineError> {
         let flow = Arc::new(VideoFlow::default());
+        if input.audio {
+            cut::watch_video(switch, &flow)?;
+        }
         let frames = Arc::clone(&flow);
         video.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             frames.note(Instant::now());
@@ -176,7 +184,7 @@ impl SrtLeg {
         // Start it with decoded video, but never hold it beyond one input
         // latency window: the mux needs silence even before a reader connects.
         let latency = switch.property::<u64>("min-upstream-latency");
-        self.watch_sound(switch, Duration::from_nanos(latency))?;
+        cut::watch_sound(switch, &self.flow, Duration::from_nanos(latency))?;
         let silence = switch
             .sink_pads()
             .into_iter()
@@ -196,52 +204,6 @@ impl SrtLeg {
             .map_err(property_error)?;
         link_output(&self.unit, AUDIO, &sink)?;
         self.audio = Some(sink);
-        Ok(())
-    }
-
-    fn watch_sound(&self, switch: &gst::Element, budget: Duration) -> Result<(), EngineError> {
-        let sound = switch
-            .sink_pads()
-            .into_iter()
-            .find(|pad| pad.property::<u32>("priority") == 0)
-            .ok_or_else(|| EngineError::Internal("SRT audio has no publisher pad".into()))?;
-        let output = switch
-            .static_pad("src")
-            .ok_or_else(|| EngineError::Internal("SRT audio has no output".into()))?;
-        let flow = self.flow();
-        sound.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-            if let Some(event) = info
-                .event()
-                .filter(|e| e.type_() == gst::EventType::StreamStart)
-            {
-                *flow.pending_sound.lock() = Some((event.seqnum(), budget));
-            }
-            gst::PadProbeReturn::Ok
-        });
-        let flow = self.flow();
-        output.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
-            // Selection alone is not delivery: the switch may discard late buffers.
-            let mut pending = flow.pending_sound.lock();
-            let Some((seq, _)) = *pending else {
-                return gst::PadProbeReturn::Ok;
-            };
-            if pad
-                .sticky_event::<gst::event::StreamStart>(0)
-                .is_none_or(|e| e.seqnum() != seq)
-            {
-                return gst::PadProbeReturn::Ok;
-            }
-            *pending = None;
-            drop(pending);
-            if let Some(switch) = pad.parent_element() {
-                let message =
-                    gst::message::Element::builder(gst::Structure::new_empty(SOUND_READY))
-                        .src(pad)
-                        .build();
-                let _result = switch.post_message(message);
-            }
-            gst::PadProbeReturn::Ok
-        });
         Ok(())
     }
 
@@ -327,6 +289,9 @@ impl Session {
     }
 
     pub(in crate::engine) fn leave_standby(&mut self) {
+        if let Some(srt) = &self.srt {
+            srt.flow.cut.lock().cancel();
+        }
         self.standby_since = None;
         self.exit_standby_bitrate_floor();
     }
@@ -344,7 +309,9 @@ impl Session {
         );
         let mut on_air = self.active == srt.id;
         if on_air {
+            srt.flow.cut.lock().close();
             if let Err(error) = self.show(STANDBY_LEG_ID) {
+                srt.flow.cut.lock().cancel();
                 cerastream_core::jlog!(Error, "SRT input standby refused: {error}");
                 on_air = false;
             } else {
@@ -391,7 +358,9 @@ impl Session {
         let lost = std::mem::replace(&mut self.switch_engine, next);
         let on_air = self.active == STANDBY_LEG_ID;
         if on_air {
+            srt.flow.cut.lock().arm();
             if let Err(error) = self.show(&srt.id) {
+                srt.flow.cut.lock().close();
                 cerastream_core::jlog!(Error, "SRT input return refused, trying again: {error}");
                 self.switch_engine = lost;
                 return None;

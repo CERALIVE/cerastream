@@ -29,6 +29,9 @@ use super::platform_plan::PlatformPlan;
 use super::srt_ingest_retry_tests::Gone;
 use super::{Engine, LEG_B, STANDBY_LEG_ID};
 
+#[path = "srt_return_output.rs"]
+mod return_output;
+
 const SRT_LEG: &str = "srt_port_4000";
 /// Upper bound for an event that must happen; never a delay.
 const BOUND: Duration = Duration::from_secs(30);
@@ -312,6 +315,15 @@ impl Program {
         params: StartParams,
         samples: Option<mpsc::Sender<(gst::Caps, [u8; 3])>>,
     ) -> Result<Self, EngineError> {
+        Self::start_transport(port, params, samples, Arc::new(NullTransport)).await
+    }
+
+    async fn start_transport(
+        port: u16,
+        params: StartParams,
+        samples: Option<mpsc::Sender<(gst::Caps, [u8; 3])>>,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self, EngineError> {
         let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
         let (picture, pictures) = mpsc::channel();
         let (sound, sounds) = mpsc::channel();
@@ -321,7 +333,7 @@ impl Program {
             let engine = owner.upgrade().expect("engine owns its factory");
             let mut session =
                 engine.build_session_with_audio_backend(&build, AudioBackend::Alsa)?;
-            session.transport = Arc::new(NullTransport);
+            session.transport = Arc::clone(&transport);
             session.srt.as_mut().expect("an SRT input").retarget(port);
             let (picture, delay) = (picture.clone(), delay.clone());
             let samples = samples.clone();
