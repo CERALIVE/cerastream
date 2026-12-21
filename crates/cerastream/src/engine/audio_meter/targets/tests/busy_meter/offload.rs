@@ -57,6 +57,8 @@ fn start_request() -> Value {
 
 fn start_params() -> StartParams {
     StartParams {
+        locked_size: None,
+        picture_shape: None,
         pipeline: "rtmp".to_string(),
         srt: SrtConfig {
             host: "relay".to_string(),

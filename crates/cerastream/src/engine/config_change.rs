@@ -265,7 +265,25 @@ impl Engine {
         cameras.retain(|device| device.kind == DeviceKind::Video);
         self.inner.lock().rebuild_cameras = cameras;
 
-        let merged = merge_delta(&base, &delta);
+        let mut merged = merge_delta(&base, &delta);
+        if merged.picture_shape.is_some() {
+            if self
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .and_then(|s| s.srt.as_ref())
+                .is_some_and(|s| s.has_no_video(std::time::Instant::now()))
+            {
+                return Err(EngineError::SrtInputUnavailable);
+            }
+            if delta.picture_shape.is_none() && delta.resolution.is_some() {
+                if let Some(tier) = super::session::resolve_overrides(&merged)?.resolution {
+                    super::output_size::refit(&mut merged, tier)?;
+                }
+            }
+            self.lock_output(&mut merged)?;
+        }
         let projection = super::intent::project(
             &merged,
             suspension,
@@ -469,6 +487,7 @@ impl Engine {
                 let input_identity = self.capture_input_identity(&projection);
                 let geometry = super::session::resolve_overrides(&projection);
                 let applied = Terminal {
+                    locked_size: intended.locked_size.clone(),
                     phase: ConfigChangePhase::Applied,
                     reason: None,
                 };
@@ -596,6 +615,7 @@ impl Engine {
         {
             Ok(()) => {
                 let reverted = Terminal {
+                    locked_size: good.params.locked_size.clone(),
                     phase: ConfigChangePhase::Reverted,
                     reason: Some(cause.to_string()),
                 };

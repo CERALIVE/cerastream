@@ -21,6 +21,10 @@ use super::CaptureStatus;
 /// [`PreviewEncoderRealized`](super::PreviewEncoderRealized).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActiveEncode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_shape: Option<crate::messages::PictureShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     /// The egress codec actually encoding (e.g. `"h264"`, `"h265"`).
     pub codec: String,
     /// The resolution in effect as `"WxH"` pixels (e.g. `"1920x1080"`).
@@ -129,6 +133,8 @@ impl ActiveEncode {
     #[must_use]
     pub fn new(codec: String, resolution: String, framerate: f64) -> Self {
         Self {
+            picture_shape: None,
+            tier: None,
             codec,
             resolution,
             framerate,
@@ -158,6 +164,8 @@ mod tests {
     #[test]
     fn active_encode_optional_fields_omit_when_absent() {
         let ae = ActiveEncode {
+            picture_shape: None,
+            tier: None,
             codec: "h264".into(),
             resolution: "1280x720".into(),
             framerate: 30.0,
@@ -194,6 +202,8 @@ mod tests {
     #[test]
     fn encoder_health_counters_are_additive_and_absent_is_not_zero() {
         let ae = ActiveEncode {
+            picture_shape: None,
+            tier: None,
             codec: "h265".into(),
             resolution: "3840x2160".into(),
             framerate: 59.94,
@@ -243,6 +253,8 @@ mod tests {
     #[test]
     fn active_encode_passthrough_fields_are_additive_and_round_trip() {
         let ae = ActiveEncode {
+            picture_shape: None,
+            tier: None,
             codec: "h265".into(),
             resolution: "1920x1080".into(),
             framerate: 30.0,
@@ -286,6 +298,8 @@ mod tests {
     #[test]
     fn active_encode_liveness_fields_are_additive_and_round_trip() {
         let ae = ActiveEncode {
+            picture_shape: None,
+            tier: None,
             codec: "h264".into(),
             resolution: "1920x1080".into(),
             framerate: 30.0,

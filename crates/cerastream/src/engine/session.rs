@@ -149,7 +149,8 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         resolution,
         ..requested.clone()
     };
-    let base = graph::build_with_audio_backend(
+    let size = super::output_size::resolve(platform, params, resolution)?;
+    let mut base = graph::build_with_audio_backend(
         profile,
         SourceKind::TestPattern,
         EncodeSpec::new(video, AudioCodec::Aac),
@@ -157,10 +158,16 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         audio_backend,
     )
     .map_err(|e| map_graph_error(e, profile, video))?;
+    if params.picture_shape.is_some() {
+        super::output_size::configure_encoder(&mut base, size);
+    }
     Ok(ResolvedEncode {
         profile,
         video,
-        output: OutputGeometry::from(&overrides),
+        output: OutputGeometry {
+            size,
+            ..OutputGeometry::from(&overrides)
+        },
         overrides,
         requested,
         base,
@@ -336,7 +343,7 @@ impl Engine {
                 EncoderProbeRequest {
                     platform: self.platform,
                     codec: resolved.video,
-                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                    size: resolved.output.size,
                     framerate: resolved.output.framerate,
                 },
                 resolved.capture_release(),
@@ -672,6 +679,7 @@ impl Engine {
             active: camera.id.clone(),
             active_profile: params.pipeline.clone(),
             encode_codec,
+            picture_shape: params.picture_shape,
             encode_resolution,
             encode_framerate,
             encode_decoder: None,

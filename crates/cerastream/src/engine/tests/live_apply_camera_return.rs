@@ -19,13 +19,17 @@ type Opened = Arc<parking_lot::Mutex<Vec<String>>>;
 
 /// A USB camera that sends H.264, as discovery lists it.
 fn camera(id: &str) -> DiscoveredDevice {
-    let entries = [(1280, 720), (1920, 1080)]
-        .map(|(width, height)| {
-            CapsEntry::new("video/x-h264")
-                .dims(width, height)
-                .framerate("30/1")
-        })
-        .to_vec();
+    let entries = if id == "small" {
+        [(852, 480), (1280, 720)]
+    } else {
+        [(1280, 720), (1920, 1080)]
+    }
+    .map(|(width, height)| {
+        CapsEntry::new("video/x-h264")
+            .dims(width, height)
+            .framerate("30/1")
+    })
+    .to_vec();
     DiscoveredDevice::video(id, id)
         .with_caps(CapsSummary::from_entries(&entries))
         .with_caps_entries(entries)
@@ -39,6 +43,17 @@ async fn streaming(
     cameras: &[&str],
     picked: Option<&str>,
     refused: &'static [usize],
+) -> (Engine, Opened) {
+    streaming_with_shape(fixture, cameras, picked, refused, None, Some("1920x1080")).await
+}
+
+async fn streaming_with_shape(
+    fixture: &Fixture,
+    cameras: &[&str],
+    picked: Option<&str>,
+    refused: &'static [usize],
+    shape: Option<&str>,
+    resolution: Option<&str>,
 ) -> (Engine, Opened) {
     gst::init().unwrap();
     let mut engine = fixture.routed_engine(AudioBackend::Alsa);
@@ -83,14 +98,14 @@ async fn streaming(
     let mut start: StartParams = serde_json::from_value(serde_json::json!({
         "pipeline": "libuvch264",
         "codec": "h264",
-        "resolution": "1920x1080",
+        "resolution": resolution,"picture_shape":shape,
         "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
         "bitrate": {"min_bitrate": 500, "max_bitrate": 3000, "balancer": "fixed"},
         "audio": {"mode": "none"}
     }))
     .unwrap();
     start.input_id = picked.map(str::to_owned);
-    engine
+    let reply = engine
         .start(start.clone())
         .await
         .expect("the stream starts");
@@ -98,6 +113,7 @@ async fn streaming(
         capture_video_devices(&engine.device_registry_guard()).is_empty(),
         "every open camera left discovery"
     );
+    start.locked_size = reply.locked_size;
     engine.force_known_good(start);
     (engine, opened)
 }
@@ -175,20 +191,7 @@ async fn an_automatic_rebuild_keeps_the_cameras_discovery_has_not_listed_again()
     let fixture = Fixture::new();
     let (engine, _) = streaming(&fixture, &["front", "rear"], Some("rear"), &[]).await;
     let engine = Arc::new(engine);
-    let (ended, end) = tokio::sync::oneshot::channel();
-    let (resume, held) = std::sync::mpsc::channel();
-    *engine.recovery_clear_barrier.lock() = Some((ended, held));
-    {
-        let mut inner = engine.inner.lock();
-        let params = inner.current_params.clone().unwrap();
-        Engine::request_internal_transition(&mut inner, TransitionKind::Adapt, params);
-    }
-    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
-    tokio::time::timeout(Duration::from_secs(20), end)
-        .await
-        .expect("the rebuild ends")
-        .unwrap();
-    resume.send(()).unwrap();
+    rebuild(&engine).await;
     let live = on_air(&engine);
     engine.stop(None).await.expect("the stream stops");
     assert_eq!(live, air("rear", "1920x1080", &["front", "rear"]));
@@ -212,4 +215,87 @@ async fn a_start_after_an_apply_asks_discovery_alone() {
         "no camera was there to try: {refused:?}"
     );
     assert!(opened.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picture_shape_source_apply_keeps_only_explicit_shape_locks() {
+    for (shape, expected) in [(None, "1280x720"), (Some("widescreen"), "1920x1080")] {
+        let fixture = Fixture::new();
+        let (engine, _) = streaming_with_shape(
+            &fixture,
+            &["front", "small"],
+            Some("front"),
+            &[],
+            shape,
+            None,
+        )
+        .await;
+        let before = on_air(&engine).unwrap();
+        let result = engine
+            .change_config(serde_json::from_value(serde_json::json!({"input_id":"small"})).unwrap())
+            .await
+            .unwrap();
+        let after = on_air(&engine).unwrap();
+        let current = engine.inner.lock().current_params.clone().unwrap();
+        engine.stop(None).await.unwrap();
+        assert_eq!(before.1, "1920x1080");
+        assert_eq!(result.phase, ConfigChangePhase::Applied);
+        assert_eq!(after.0, "small");
+        assert_eq!(after.1, expected);
+        assert_eq!(current.resolution, None);
+        assert_eq!(result.locked_size.as_deref(), shape.map(|_| "1920x1080"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picture_shape_rollback_restores_the_previous_vertical_size() {
+    let fixture = Fixture::new();
+    let (engine, _) = streaming_with_shape(
+        &fixture,
+        &["front"],
+        Some("front"),
+        &[1],
+        Some("vertical"),
+        None,
+    )
+    .await;
+    let before = on_air(&engine).unwrap();
+    let result = apply_720p(&engine).await;
+    let after = on_air(&engine).unwrap();
+    engine.stop(None).await.unwrap();
+    assert_eq!(before.1, "1080x1920");
+    assert_eq!(result.phase, ConfigChangePhase::Reverted);
+    assert_eq!(result.locked_size.as_deref(), Some("1080x1920"));
+    assert_eq!(after.1, "1080x1920");
+}
+
+async fn rebuild(engine: &Arc<Engine>) {
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    *engine.recovery_clear_barrier.lock() = Some((ended, held));
+    {
+        let mut inner = engine.inner.lock();
+        let params = inner.current_params.clone().unwrap();
+        Engine::request_internal_transition(&mut inner, TransitionKind::Adapt, params);
+    }
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    tokio::time::timeout(Duration::from_secs(20), end)
+        .await
+        .expect("the rebuild ends")
+        .unwrap();
+    resume.send(()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picture_shape_internal_rebuild_preserves_vertical_output() {
+    let fixture = Fixture::new();
+    let (engine, _) =
+        streaming_with_shape(&fixture, &["front"], None, &[], Some("vertical"), None).await;
+    let engine = Arc::new(engine);
+    let before = on_air(&engine).unwrap();
+    rebuild(&engine).await;
+    let after = on_air(&engine).unwrap();
+    engine.stop(None).await.unwrap();
+    assert_eq!(before.1, "1080x1920");
+    assert_eq!(after.1, "1080x1920");
 }

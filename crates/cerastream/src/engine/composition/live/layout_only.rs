@@ -58,6 +58,7 @@ impl Engine {
             (composition.writer(), session.pipeline.clone())
         };
         let applied = Terminal {
+            locked_size: install.intended.locked_size.clone(),
             phase: ConfigChangePhase::Applied,
             reason: None,
         };

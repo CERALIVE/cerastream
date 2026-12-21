@@ -100,6 +100,7 @@ mod encoder_health;
 #[cfg(test)]
 #[path = "engine/tests/encoder_health.rs"]
 mod encoder_health_tests;
+pub(crate) mod output_size;
 mod retime_watch;
 
 mod hardware;
@@ -454,6 +455,7 @@ pub(crate) struct Session {
     /// Realized resolution as wire `"WxH"` pixels (the [`leg_output_caps`] value,
     /// default `640x480` when unset) — `active_encode.resolution`.
     encode_resolution: String,
+    picture_shape: Option<cerastream_ipc::messages::PictureShape>,
     /// Realized framerate in fps (the leg caps, default `30.0`) —
     /// `active_encode.framerate`.
     encode_framerate: f64,
@@ -584,6 +586,7 @@ impl Session {
             active: LEG_A.0.to_string(),
             active_profile: String::new(),
             encode_codec: "h264".to_string(),
+            picture_shape: None,
             encode_resolution: "640x480".to_string(),
             encode_framerate: 30.0,
             encode_decoder: None,

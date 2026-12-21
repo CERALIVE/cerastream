@@ -38,6 +38,7 @@ struct NoopEngine;
 impl EngineControl for NoopEngine {
     async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
         Ok(StartResult {
+            locked_size: None,
             session_id: "sess-1".into(),
             state: StreamState::Starting,
             session_audio: Default::default(),

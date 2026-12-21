@@ -37,6 +37,7 @@ impl Engine {
         // Let the Stop runner take lifecycle without waiting for the old pad.
         drop(owner.and_then(|(_, lifecycle)| lifecycle.take()));
         let applied = Terminal {
+            locked_size: install.intended.locked_size.clone(),
             phase: ConfigChangePhase::Applied,
             reason: None,
         };

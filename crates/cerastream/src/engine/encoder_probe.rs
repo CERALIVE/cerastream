@@ -37,7 +37,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use cerastream_core::graph::{config_mapping, Framerate, Resolution, VideoCodec};
+use cerastream_core::graph::{config_mapping, Framerate, VideoCodec};
 use cerastream_hal::platform::Slot;
 use cerastream_hal::{Codec, HardwareKind};
 use cerastream_ipc::error::EngineError;
@@ -62,7 +62,7 @@ const PROBE_POLL: Duration = Duration::from_millis(25);
 pub(crate) struct EncoderProbeRequest {
     pub platform: HardwareKind,
     pub codec: VideoCodec,
-    pub resolution: Resolution,
+    pub size: (u32, u32),
     pub framerate: Framerate,
 }
 
@@ -140,7 +140,7 @@ pub(crate) fn ensure_encoder_survives(
     if verdict.permits_encode() {
         return Ok(());
     }
-    let (w, h) = req.resolution.dims();
+    let (w, h) = req.size;
     Err(EngineError::ParamsInvalid(format!(
         "the board's {codec:?} encoder cannot encode {w}x{h}@{fps} on this image \
          (preflight verdict: {verdict:?}); select another codec",
@@ -170,10 +170,7 @@ fn spawn_probe(req: EncoderProbeRequest) -> std::io::Result<std::process::Child>
         .arg("probe-encoder")
         .args(["--platform", req.platform.as_str()])
         .args(["--codec", codec_token(req.codec)])
-        .args([
-            "--resolution",
-            &config_mapping::resolution_to_wire(req.resolution),
-        ])
+        .args(["--resolution", &format!("{}x{}", req.size.0, req.size.1)])
         .args([
             "--framerate",
             &config_mapping::framerate_to_wire(req.framerate).to_string(),
@@ -326,7 +323,7 @@ mod tests {
         EncoderProbeRequest {
             platform,
             codec,
-            resolution: Resolution::P2160,
+            size: (3840, 2160),
             framerate: Framerate::F5994,
         }
     }
@@ -412,7 +409,7 @@ mod tests {
         // When it is asked about again,
         // Then the cached verdict answers and no second child is spawned.
         let req = EncoderProbeRequest {
-            resolution: Resolution::P1080,
+            size: (1920, 1080),
             ..request(HardwareKind::Jetson, VideoCodec::H265)
         };
         assert_eq!(

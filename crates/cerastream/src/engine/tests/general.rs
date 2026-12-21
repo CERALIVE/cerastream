@@ -196,6 +196,8 @@ fn lifecycle_probe(connect_delay: Duration) -> (LifecycleProbe, Arc<SessionFacto
 
 fn race_start_params() -> StartParams {
     StartParams {
+        locked_size: None,
+        picture_shape: None,
         pipeline: "generic_test_pattern".to_string(),
         srt: SrtConfig {
             host: "127.0.0.1".to_string(),
@@ -238,6 +240,8 @@ mod network_default_geometry;
 mod passthrough_probe;
 #[path = "passthrough_start.rs"]
 mod passthrough_start;
+#[path = "locked_output.rs"]
+mod picture_shape;
 
 #[tokio::test]
 async fn cancel_unknown_attempt_cannot_stop_a_live_legacy_stream() {
@@ -444,6 +448,8 @@ fn active_encode_wire_reflects_resolved_codec_and_dimensions() {
 #[test]
 fn streaming_status_carries_active_encode_payload() {
     let ae = ActiveEncode {
+        picture_shape: None,
+        tier: None,
         codec: "h265".to_string(),
         resolution: "1920x1080".to_string(),
         framerate: 29.97,

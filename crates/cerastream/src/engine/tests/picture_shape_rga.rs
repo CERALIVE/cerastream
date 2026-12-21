@@ -159,6 +159,7 @@ fn old_and_new_converter_keep_their_complete_graph_contracts() {
     // realized here: the property trial is the only reason to construct RGA.
     switching::switch_sequence();
     assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 0);
+    check_lock_admission(fit);
     let leg = check_plans(fit, par, &converter);
     assert_eq!(CONSTRUCTIONS.load(Ordering::SeqCst), 1);
     switching::switch_sequence();
@@ -470,4 +471,49 @@ fn hdmi_rejects_invalid_geometry_and_keeps_transforms_before_the_rate_filter() {
             ElementSpec::new("videorate"),
         ],
     );
+}
+
+fn check_lock_admission(fit: bool) {
+    use crate::engine::session::{
+        resolve_session_encode, resolve_session_encode_with_audio_backend,
+    };
+    use cerastream_core::config::AudioBackend;
+    use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
+    use cerastream_ipc::messages::{PictureShape, StartParams};
+    let mut params: StartParams = serde_json::from_value(serde_json::json!({
+        "pipeline":"libuvch264","codec":"h265",
+        "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+        "bitrate":{"min_bitrate":500,"max_bitrate":3000}
+    }))
+    .unwrap();
+    for (w, h) in [(1920, 1080), (1280, 720)] {
+        let camera =
+            DiscoveredDevice::video("camera", "usb").with_caps_entries(vec![CapsEntry::new(
+                "video/x-h265",
+            )
+            .dims(w, h)
+            .framerate("30/1")]);
+        let legacy = resolve_session_encode_with_audio_backend(
+            HardwareKind::Rk3588,
+            &params,
+            AudioBackend::Alsa,
+            Some(&camera),
+        )
+        .unwrap();
+        assert_eq!(legacy.output.size, (w, h));
+    }
+    params.picture_shape = Some(PictureShape::Vertical);
+    let vertical = resolve_session_encode(HardwareKind::Rk3588, &params);
+    if fit {
+        let resolved = vertical.unwrap();
+        assert_eq!(resolved.output.size, (1080, 1920));
+        let encoder = &resolved.base.elements[resolved.base.role_index(Role::Encoder).unwrap()];
+        assert_eq!(encoder.prop_value("width"), Some("1080"));
+        assert_eq!(encoder.prop_value("height"), Some("1920"));
+    } else {
+        assert!(matches!(
+            vertical,
+            Err(cerastream_ipc::error::EngineError::ParamsInvalid(_))
+        ));
+    }
 }

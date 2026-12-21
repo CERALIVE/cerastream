@@ -115,6 +115,7 @@ fn change_result(attempt: &str, terminal: Terminal, inner: &Inner) -> ChangeConf
         attempt_id: attempt.to_string(),
         phase: terminal.phase,
         state: inner.state,
+        locked_size: terminal.locked_size,
         reason: terminal.reason,
     }
 }
@@ -162,6 +163,7 @@ impl Engine {
         deadline: Option<Instant>,
     ) -> ChangeConfigResult {
         let terminal = Terminal {
+            locked_size: None,
             phase: ConfigChangePhase::RollbackFailed,
             reason: Some(reason.to_string()),
         };
@@ -196,6 +198,7 @@ impl Engine {
             attempt_id: attempt_id.to_string(),
             phase: terminal.phase,
             state,
+            locked_size: terminal.locked_size,
             reason: terminal.reason,
         }
     }
@@ -263,6 +266,7 @@ impl Engine {
             let terminal = inner.stop_ledger.change.decide(
                 attempt,
                 Terminal {
+                    locked_size: None,
                     phase: ConfigChangePhase::RollbackFailed,
                     reason: Some(reason.to_string()),
                 },

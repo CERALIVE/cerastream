@@ -30,8 +30,13 @@ static RGA_FIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 static RGA_FIT: &bool = &false;
 
 #[must_use]
+pub fn fit_available(rga: bool) -> bool {
+    !rga || *RGA_FIT
+}
+
+#[must_use]
 pub fn pixel_aspect(rga: bool) -> &'static str {
-    if rga && !*RGA_FIT {
+    if !fit_available(rga) {
         ""
     } else {
         ",pixel-aspect-ratio=1/1"

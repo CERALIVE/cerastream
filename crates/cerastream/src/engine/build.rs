@@ -73,6 +73,25 @@ type SingleProgramAudio = (Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String
 #[path = "tests/live_preview_tail.rs"]
 mod live_preview_tail_tests;
 
+fn network_encode(
+    params: &StartParams,
+    active: String,
+    gop: (&str, Option<u64>),
+    reason: Option<&str>,
+    encode: ActiveEncode,
+) -> ActiveEncode {
+    ActiveEncode {
+        picture_shape: params.picture_shape,
+        tier: super::output_size::tier(params.picture_shape, &encode.resolution),
+        active_input: Some(active),
+        passthrough: Some(false),
+        gop_probe_outcome: Some(gop.0.to_string()),
+        gop_probe_ms: gop.1,
+        route_reason: reason.map(str::to_owned),
+        ..encode
+    }
+}
+
 fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     Leg {
         id,
@@ -436,18 +455,17 @@ impl Engine {
                     self.bus.get().cloned(),
                     Some(net_active.clone()),
                     params.pipeline.clone(),
-                    ActiveEncode {
-                        active_input: Some(net_active),
-                        passthrough: Some(false),
-                        gop_probe_outcome: Some(gop_probe_outcome.to_string()),
-                        gop_probe_ms,
-                        route_reason: transcode_reason.map(str::to_owned),
-                        ..ActiveEncode::new(
+                    network_encode(
+                        params,
+                        net_active,
+                        gop_probe,
+                        transcode_reason,
+                        ActiveEncode::new(
                             encode_codec.clone(),
                             encode_resolution.clone(),
                             encode_framerate,
-                        )
-                    },
+                        ),
+                    ),
                     preview_encode.realized(),
                 );
                 let (pad, leg) = splice_network_leg(
@@ -643,6 +661,7 @@ impl Engine {
             active: initial,
             active_profile: params.pipeline.clone(),
             encode_codec,
+            picture_shape: params.picture_shape,
             encode_resolution,
             encode_framerate,
             encode_decoder: None,

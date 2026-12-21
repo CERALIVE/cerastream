@@ -337,6 +337,8 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
     }
 
     let base_encode = ActiveEncode {
+        picture_shape: None,
+        tier: None,
         codec: "h264".to_string(),
         resolution: "1920x1080".to_string(),
         framerate: 30.0,

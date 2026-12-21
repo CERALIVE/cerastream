@@ -479,6 +479,8 @@ fn planned_factory(plans: Vec<SessionPlan>) -> (Arc<SessionFactory>, Arc<Counts>
 
 fn start_params() -> StartParams {
     StartParams {
+        locked_size: None,
+        picture_shape: None,
         pipeline: "generic_test_pattern".to_string(),
         srt: SrtConfig {
             host: "127.0.0.1".to_string(),

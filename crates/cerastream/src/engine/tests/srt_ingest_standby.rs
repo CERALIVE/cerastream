@@ -494,7 +494,11 @@ impl Program {
             pipeline: Some("test".into()),
             ..Default::default()
         };
-        for change in [other_size, other_source] {
+        let other_shape = ChangeConfigParams {
+            picture_shape: Some(cerastream_ipc::messages::PictureShape::MatchFeed),
+            ..Default::default()
+        };
+        for change in [other_size, other_source, other_shape] {
             let refused = self.engine.change_config(change).await.unwrap_err();
             assert_eq!(
                 refused.rpc_data(),

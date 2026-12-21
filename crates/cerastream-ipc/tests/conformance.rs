@@ -72,7 +72,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.34.0");
+    assert_eq!(SCHEMA_VERSION, "0.35.0");
 }
 
 struct Emitter {
@@ -179,6 +179,8 @@ impl Emitter {
 
 fn sample_start_params() -> StartParams {
     StartParams {
+        locked_size: None,
+        picture_shape: None,
         pipeline: "h264_camlink_1080p".into(),
         srt: SrtConfig {
             host: "relay.example.com".into(),
@@ -325,6 +327,8 @@ fn emit_events(e: &mut Emitter) {
             data_headroom_bytes: None,
             disk_warning: None,
             active_encode: Some(Box::new(ActiveEncode {
+                picture_shape: None,
+                tier: None,
                 codec: "h265".into(),
                 resolution: "1920x1080".into(),
                 framerate: 29.97,
@@ -618,6 +622,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     e.method_result(
         "start",
         &StartResult {
+            locked_size: None,
             session_id: "sess-1".into(),
             state: StreamState::Starting,
             session_audio: SessionAudio::default(),
@@ -896,8 +901,9 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
     emit_idle_meters_and_source_follow(&mut e);
     emit_mic_routes(&mut e);
 
-    let count = e.finish();
-    assert_eq!(count, 106, "fixture corpus count drifted");
+    assert_eq!(e.manifest.len(), 106, "fixture corpus count drifted");
+    emit_picture_shape(&mut e);
+    assert_eq!(e.finish(), 111, "picture shape fixture count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {
@@ -1159,6 +1165,7 @@ fn emit_attempt_methods(e: &mut Emitter) {
         json!({"group": "method-result", "method": "start"}),
         &AttemptStartResult {
             started: StartResult {
+                locked_size: None,
                 session_id: "cs-1".into(),
                 state: StreamState::Streaming,
                 session_audio: SessionAudio::default(),
@@ -1220,6 +1227,60 @@ fn emit_attempt_methods(e: &mut Emitter) {
     );
 }
 
+fn emit_picture_shape(e: &mut Emitter) {
+    use cerastream_ipc::messages::{ChangeReceipt, PictureShape};
+    let locked_size = Some("1080x1920".to_owned());
+    e.emit(
+        "start.shape-params",
+        json!({"group":"method-params","method":"start"}),
+        &StartParams {
+            picture_shape: Some(PictureShape::Vertical),
+            locked_size: locked_size.clone(),
+            resolution: Some("1920x1080".into()),
+            composition: None,
+            ..sample_start_params()
+        },
+    );
+    e.emit(
+        "start.shape-result",
+        json!({"group":"method-result","method":"start"}),
+        &StartResult {
+            locked_size: locked_size.clone(),
+            session_id: "cs-1".into(),
+            state: StreamState::Streaming,
+            session_audio: SessionAudio::default(),
+        },
+    );
+    e.emit(
+        "change-config.shape-params",
+        json!({"group":"method-params","method":"change-config"}),
+        &ChangeConfigParams {
+            picture_shape: Some(PictureShape::Vertical),
+            ..Default::default()
+        },
+    );
+    e.emit(
+        "change-config.shape-result",
+        json!({"group":"method-result","method":"change-config"}),
+        &ChangeConfigResult {
+            locked_size: locked_size.clone(),
+            attempt_id: "apply-1".into(),
+            phase: ConfigChangePhase::Applied,
+            state: StreamState::Streaming,
+            reason: None,
+        },
+    );
+    e.emit(
+        "get-change-receipt.shape-result",
+        json!({"group":"method-result","method":"get-change-receipt"}),
+        &ChangeReceipt::Settled {
+            locked_size,
+            phase: ConfigChangePhase::Applied,
+            reason: None,
+        },
+    );
+}
+
 fn emit_change_config(e: &mut Emitter) {
     use cerastream_ipc::config_change::{AckChangeReceiptResult, ChangeReceipt, ChangeReceiptKey};
 
@@ -1238,6 +1299,7 @@ fn emit_change_config(e: &mut Emitter) {
     e.method_result(
         "change-config",
         &ChangeConfigResult {
+            locked_size: None,
             attempt_id: "cc-1".into(),
             phase: ConfigChangePhase::Applied,
             state: StreamState::Streaming,
@@ -1270,6 +1332,7 @@ fn emit_change_config(e: &mut Emitter) {
     e.method_result(
         "get-change-receipt",
         &ChangeReceipt::Settled {
+            locked_size: None,
             phase: ConfigChangePhase::Applied,
             reason: None,
         },
@@ -1278,6 +1341,7 @@ fn emit_change_config(e: &mut Emitter) {
         (
             "stopped",
             ChangeReceipt::Settled {
+                locked_size: None,
                 phase: ConfigChangePhase::RollbackFailed,
                 reason: Some("stopped".into()),
             },
@@ -1520,6 +1584,7 @@ fn emit_idle_meters_and_source_follow(e: &mut Emitter) {
         "start.session-audio-result",
         json!({ "group": "method-result", "method": "start" }),
         &StartResult {
+            locked_size: None,
             session_id: "cs-2".into(),
             state: StreamState::Streaming,
             session_audio: SessionAudio {

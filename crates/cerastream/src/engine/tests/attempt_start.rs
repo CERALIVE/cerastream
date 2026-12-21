@@ -1839,3 +1839,41 @@ async fn committed_owner_survives_a_config_rebuild_while_cancel_is_waiting() {
     assert_eq!(engine.inner.lock().counter, 2);
     assert_eq!(probe.stopped.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn picture_shape_bad_wire_requests_never_start_a_graph() {
+    let (engine, probe, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    for fields in [
+        json!({"picture_shape":"diagonal"}),
+        json!({"locked_size":"1280x720"}),
+        json!({"picture_shape":"match-feed"}),
+        json!({"picture_shape":"match-feed","locked_size":"129x480"}),
+        json!({"picture_shape":"match-feed","locked_size":"126x480"}),
+        json!({"picture_shape":"match-feed","locked_size":"5000x5000"}),
+        json!({"picture_shape":"match-feed","locked_size":"1080p"}),
+        json!({"picture_shape":"vertical","locked_size":"1920x1080"}),
+        json!({"picture_shape":"widescreen","locked_size":"1080x1920"}),
+        json!({"picture_shape":"vertical","locked_size":"1080x1920","composition":{"secondary_input_id":"rear","layout":"pip-bottom-right"}}),
+    ] {
+        let mut params = serde_json::to_value(race_start_params()).unwrap();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let reply = peer.call("start", params).await;
+        assert_eq!(
+            reply["error"]["data"]["code"], "cerastream.params.invalid",
+            "{fields}: {reply}"
+        );
+    }
+    let reply = peer
+        .call(
+            "change-config",
+            json!({"locked_size":"1280x720","resolution":"1280x720"}),
+        )
+        .await;
+    assert_eq!(reply["error"]["data"]["code"], "cerastream.params.invalid");
+    assert!(engine.inner.lock().session.is_none());
+    assert_eq!(probe.stopped.load(Ordering::SeqCst), 0);
+}

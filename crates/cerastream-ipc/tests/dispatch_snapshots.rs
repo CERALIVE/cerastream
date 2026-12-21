@@ -80,6 +80,7 @@ impl EngineControl for ScriptedEngine {
             return Err(e);
         }
         Ok(StartResult {
+            locked_size: None,
             session_id: "cs-1".into(),
             state: StreamState::Streaming,
             session_audio: Default::default(),
@@ -191,6 +192,7 @@ impl EngineControl for ScriptedEngine {
             return Err(e);
         }
         Ok(ChangeConfigResult {
+            locked_size: None,
             attempt_id: "cc-1".into(),
             phase: ConfigChangePhase::Applied,
             state: StreamState::Streaming,
@@ -266,6 +268,7 @@ impl EngineControl for ScriptedEngine {
     }
     async fn get_change_receipt(&self, _k: ChangeReceiptKey) -> Result<ChangeReceipt, EngineError> {
         Ok(ChangeReceipt::Settled {
+            locked_size: None,
             phase: ConfigChangePhase::Applied,
             reason: None,
         })

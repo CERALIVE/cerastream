@@ -720,6 +720,8 @@ mod tests {
         } = ev
         {
             *active_encode = Some(Box::new(ActiveEncode {
+                picture_shape: None,
+                tier: None,
                 codec: "h265".into(),
                 resolution: "1920x1080".into(),
                 framerate: 29.97,

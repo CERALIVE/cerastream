@@ -210,6 +210,8 @@ For the optional scoped `attempt_id`, see
 
 ```ts
 export const startParamsSchema = z.object({
+  picture_shape: z.enum(["widescreen", "vertical", "match-feed"]).optional(),
+  locked_size: z.string().optional(),
   pipeline: z.string(),                   // pipeline id / profile name (NOT a Rust graph)
   srt: z.object({
     host: z.string(),
@@ -243,6 +245,7 @@ export const startParamsSchema = z.object({
 });
 
 export const startResultSchema = z.object({
+  locked_size: z.string().optional(),
   session_id: z.string(),
   state: streamStateSchema,               // "starting" | "streaming"
   ...sessionAudioSchema.shape,            // additive (0.27.0): see "0.27.0" below
@@ -314,6 +317,38 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 (`resolution_from_wire` maps `"WxH"` onto a `Resolution` preset;
 `framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
 `7013/234`, 59.94 → `60000/1001`).
+
+<a id="picture-shape"></a>
+**Picture shape (0.35.0, partial, not advertised).** Clients must wait for
+`picture-shape` in the running engine's features. A converter without fit
+support rejects these requests. Omit both fields for legacy sizing and replies.
+Naming `picture_shape` locks the encoded size before Start, including scoped and
+verified Start. `resolution` remains a camera preset and bounds the output.
+Widescreen uses the preset or source default (including the 640x480 fallback),
+vertical transposes it. Two-camera layouts require widescreen.
+
+A restore may supply `locked_size` on Start only. It overrides the output box,
+not the camera mode. It must match a supported box in the requested orientation,
+or for `match-feed` fit the largest platform box in either orientation. Both
+sides must be even and at least 128 pixels. Match without a lock is not yet
+available. Invalid combinations return `cerastream.params.invalid` before teardown.
+
+Independent requests, one per socket session:
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"start","params":{"pipeline":"test","srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},"bitrate":{"min_bitrate":500,"max_bitrate":3000},"resolution":"1920x1080","picture_shape":"widescreen"}}
+{"jsonrpc":"2.0","id":1,"method":"start","params":{"pipeline":"test","srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},"bitrate":{"min_bitrate":500,"max_bitrate":3000},"resolution":"1920x1080","picture_shape":"vertical"}}
+{"jsonrpc":"2.0","id":1,"method":"start","params":{"pipeline":"test","srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},"bitrate":{"min_bitrate":500,"max_bitrate":3000},"resolution":"1920x1080","picture_shape":"match-feed","locked_size":"1440x1080"}}
+```
+
+A shape change computes a new lock. Changing only the resolution refits the
+locked shape into the new tier, rounding down to even pixels and filling the
+box if the shortfall is strictly less than 0.5% of a side. Other changes,
+rebuilds and rollback preserve the lock. Backup adaptation temporarily fits
+the same shape to the backup tier. Start replies, applied and reverted results
+and their settled receipts carry the corresponding `locked_size`. On these
+streams `active_encode` reports the shape, actual pixels and smallest enclosing
+`tier` (for example `1080p` for 1080x1920).
 
 The additive (0.5.0) `video_passthrough` selects the same-codec passthrough policy
 (Todo 16). Since 0.32.0 only `"on"` (feature `video-passthrough-on`) passes the
@@ -1011,6 +1046,7 @@ The client does not ship the engine binary implementing the transaction.
 
 ```ts
 export const changeConfigParamsSchema = z.object({
+  picture_shape: z.enum(["widescreen", "vertical", "match-feed"]).optional(),
   pipeline: z.string().optional(),        // new profile name
   resolution: z.string().optional(),      // "WxH" pixels, e.g. "3840x2160"
   framerate: z.number().optional(),       // fps, e.g. 29.97
@@ -1025,6 +1061,7 @@ export const configChangePhaseSchema = z.enum([
 ]);
 
 export const changeConfigResultSchema = z.object({
+  locked_size: z.string().optional(),
   attempt_id: z.string(),                 // correlates with every config-change event
   phase: configChangePhaseSchema,         // the TERMINAL phase reached
   state: streamStateSchema,               // engine state at the reply: streaming after applied/reverted, idle after rollback_failed; stopping or idle once a Stop retired the stream
@@ -1230,6 +1267,8 @@ alive).
 
 ```ts
 export const activeEncodeSchema = z.object({
+  picture_shape: z.enum(["widescreen", "vertical", "match-feed"]).optional(),
+  tier: z.string().optional(),
   codec: z.string(),                      // egress codec actually encoding, e.g. "h264"/"h265"
   resolution: z.string(),                 // "WxH" pixels in effect, e.g. "1920x1080"
   framerate: z.number(),                  // fps in effect, e.g. 29.97
@@ -1926,7 +1965,7 @@ this refusal.
 
 | `status` | Meaning |
 | --- | --- |
-| `settled` | The verdict: `phase` (`applied`, `reverted` or `rollback_failed`) and optional `reason`. Only `applied` installed the candidate. |
+| `settled` | The verdict: `phase` (`applied`, `reverted` or `rollback_failed`) and optional `reason` and `locked_size`. Only `applied` installed the candidate. |
 | `pending` | Admitted and not yet decided. |
 | `not_found` | No receipt under this key: never kept, refused before `applying` without a verdict, or already acknowledged. |
 | `instance_mismatch` | The key names another engine process. |
@@ -2360,6 +2399,7 @@ Merge the producer on main before updating the consumer pin. Never link a siblin
 | `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
 | `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. A `change-config` while the SRT input has no video is refused before anything stops, with `cerastream.params.invalid` and `data.reason: "srt-input-unavailable"`. |
+| `0.35.0` (unreleased) | [Picture shape](#picture-shape): optional output lock, active tier and change receipts. |
 | `0.34.0` (unreleased) | [Prepare fence](#prepare-fence): negotiated `prepare_handle`, keyed `prepare-start` and `fence-prepare`. Protocol major unchanged. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |

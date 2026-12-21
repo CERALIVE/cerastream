@@ -161,6 +161,8 @@ pub struct ChangeConfigParams {
     /// Absent keeps the live failover policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_rate_policy: Option<FailoverRatePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_shape: Option<crate::messages::PictureShape>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +219,7 @@ impl ChangeConfigParams {
             && self.input_mode.is_none()
             && self.composition.is_none()
             && self.failover_rate_policy.is_none()
+            && self.picture_shape.is_none()
     }
 
     /// Whether this delta can use composition's live property/rebind path rather
@@ -231,6 +234,7 @@ impl ChangeConfigParams {
             && self.input_id.is_none()
             && self.input_mode.is_none()
             && self.failover_rate_policy.is_none()
+            && self.picture_shape.is_none()
     }
 }
 
@@ -243,6 +247,8 @@ impl ChangeConfigParams {
 /// "nothing happened" from "something happened and here is what".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangeConfigResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_size: Option<String>,
     /// Correlates this result with every `config-change` event of the attempt.
     pub attempt_id: String,
     /// The terminal phase the transaction reached.
@@ -285,6 +291,8 @@ pub enum ChangeReceipt {
     /// The change's one immutable terminal, as its reply and terminal event
     /// carry it; never `applying`.
     Settled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locked_size: Option<String>,
         phase: ConfigChangePhase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -461,6 +469,7 @@ mod tests {
         for (receipt, wire) in [
             (
                 ChangeReceipt::Settled {
+                    locked_size: None,
                     phase: ConfigChangePhase::Applied,
                     reason: None,
                 },
@@ -468,6 +477,7 @@ mod tests {
             ),
             (
                 ChangeReceipt::Settled {
+                    locked_size: None,
                     phase: ConfigChangePhase::RollbackFailed,
                     reason: Some("stopped".into()),
                 },
@@ -497,6 +507,7 @@ mod tests {
     #[test]
     fn result_round_trips_and_omits_absent_reason() {
         let ok = ChangeConfigResult {
+            locked_size: None,
             attempt_id: "cc-1".into(),
             phase: ConfigChangePhase::Applied,
             state: StreamState::Streaming,
@@ -511,6 +522,7 @@ mod tests {
         assert_eq!(back, ok);
 
         let failed = ChangeConfigResult {
+            locked_size: None,
             attempt_id: "cc-2".into(),
             phase: ConfigChangePhase::RollbackFailed,
             state: StreamState::Idle,

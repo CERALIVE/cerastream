@@ -41,7 +41,13 @@ pub fn probe(platform: &str, codec: &str, resolution: &str, framerate: &str) -> 
     let Some(video) = video_codec(codec) else {
         return ExitCode::FAILURE;
     };
-    let Some(res) = parse_resolution(resolution) else {
+    let Some(res) = parse_resolution(resolution)
+        .map(Resolution::dims)
+        .or_else(|| {
+            let size = crate::engine::output_size::pixels(resolution)?;
+            crate::engine::output_size::fits(platform.parse().ok()?, size).then_some(size)
+        })
+    else {
         return ExitCode::FAILURE;
     };
     let Some(fps) = parse_framerate(framerate) else {
@@ -65,27 +71,27 @@ pub fn probe(platform: &str, codec: &str, resolution: &str, framerate: &str) -> 
 fn encoder_probe_spec(
     profile: PlatformProfile,
     video: VideoCodec,
-    res: Resolution,
+    res: (u32, u32),
     fps: Framerate,
 ) -> Result<GraphSpec, ()> {
-    let base = graph::build(
+    let mut base = graph::build(
         profile,
         SourceKind::TestPattern,
         EncodeSpec::new(video, AudioCodec::Aac),
         &Overrides {
-            resolution: Some(res),
             framerate: Some(fps),
             bitrate_overlay: Some(false),
             ..Default::default()
         },
     )
     .map_err(|_| ())?;
+    crate::engine::output_size::configure_encoder(&mut base, res);
     let encoder = base
         .role_index(Role::Encoder)
         .map(|i| base.elements[i].clone())
         .ok_or(())?;
 
-    let (w, h) = res.dims();
+    let (w, h) = res;
     let mut spec = GraphSpec::new();
     let src = spec.push(ElementSpec::new("videotestsrc").prop("num-buffers", FRAMES));
     let caps = spec.push(ElementSpec::new("capsfilter").prop(
@@ -180,7 +186,7 @@ mod tests {
         let spec = encoder_probe_spec(
             PlatformProfile::Rk3588,
             VideoCodec::H265,
-            Resolution::P2160,
+            Resolution::P2160.dims(),
             Framerate::F5994,
         )
         .expect("rk3588 h265 builds");
@@ -201,7 +207,7 @@ mod tests {
         let spec = encoder_probe_spec(
             PlatformProfile::Rk3588,
             VideoCodec::H265,
-            Resolution::P2160,
+            Resolution::P2160.dims(),
             Framerate::F5994,
         )
         .expect("rk3588 h265 builds");
@@ -226,7 +232,7 @@ mod tests {
         let spec = encoder_probe_spec(
             PlatformProfile::Rk3588,
             VideoCodec::H264,
-            Resolution::P2160,
+            Resolution::P2160.dims(),
             Framerate::F5994,
         )
         .expect("rk3588 h264 builds");

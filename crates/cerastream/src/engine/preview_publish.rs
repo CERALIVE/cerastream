@@ -924,6 +924,8 @@ mod tests {
     fn a_configured_start_leaves_the_idle_preview_following_720p() {
         let _ = gst::init();
         let params = StartParams {
+            locked_size: None,
+            picture_shape: None,
             pipeline: "libuvch264".to_string(),
             srt: SrtConfig {
                 host: "127.0.0.1".to_string(),

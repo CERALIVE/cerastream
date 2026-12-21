@@ -165,13 +165,17 @@ async fn play_graph(
 }
 
 impl Engine {
-    pub(crate) async fn start_impl(&self, params: StartParams) -> Result<StartResult, EngineError> {
+    pub(crate) async fn start_impl(
+        &self,
+        mut params: StartParams,
+    ) -> Result<StartResult, EngineError> {
         // Serialize against stop()/shutdown() for this whole call so neither the
         // build nor the offloaded connect/play can interleave with a teardown
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
         self.lifecycle_jobs.check_open()?;
+        self.lock_output(&mut params)?;
         {
             let mut inner = self.inner.lock();
             if inner.session.is_none()
@@ -190,7 +194,7 @@ impl Engine {
 
     pub(super) async fn start_attempt_impl(
         &self,
-        params: StartParams,
+        mut params: StartParams,
         id: StartAttemptId,
         connection: StartConnection,
         proofs: Option<Vec<String>>,
@@ -207,9 +211,12 @@ impl Engine {
                 resume.await.expect("resume validation");
             }
         }
-        let binding = match proofs {
-            Some(proofs) => self.bind_mic_start(&params, proofs).await,
-            None => Ok(None),
+        let binding = match self.lock_output(&mut params) {
+            Err(error) => Err(error),
+            Ok(()) => match proofs {
+                Some(proofs) => self.bind_mic_start(&params, proofs).await,
+                None => Ok(None),
+            },
         };
         // Report validation errors before checking ownership again at claim.
         let binding = match binding.and_then(|binding| {
@@ -618,6 +625,7 @@ impl Engine {
         }
         let session_id;
         let session_audio;
+        let locked_size = params.locked_size.clone();
         {
             let mut inner = self.inner.lock();
             if cancelled() {
@@ -696,6 +704,7 @@ impl Engine {
         }
 
         Ok(StartResult {
+            locked_size,
             session_id,
             state: StreamState::Streaming,
             session_audio,

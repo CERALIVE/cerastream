@@ -24,6 +24,7 @@ const ATTEMPT: &str = "cc-1";
 
 fn terminal(phase: ConfigChangePhase, reason: Option<&str>) -> Terminal {
     Terminal {
+        locked_size: None,
         phase,
         reason: reason.map(str::to_string),
     }
@@ -195,6 +196,7 @@ fn the_release_owes_only_what_applying_promised() {
 /// The receipt a settled verdict reads as.
 fn kept(terminal: &Terminal) -> ChangeReceipt {
     ChangeReceipt::Settled {
+        locked_size: terminal.locked_size.clone(),
         phase: terminal.phase,
         reason: terminal.reason.clone(),
     }

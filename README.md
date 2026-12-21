@@ -6,6 +6,9 @@ encoder, and ships the stream off the device over bonded SRT/SRTLA links. It als
 serves the control IPC, the local preview and the audio meter. cerastream is part
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
+[Picture shape and output locks](docs/adr/schema.md#picture-shape) are partial.
+The engine does not yet advertise the feature or measure a feed at Start.
+
 ## Hardware status
 
 Hardware support is recorded per platform and per tested tuple, never as a blanket

@@ -271,6 +271,10 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     if let Some(pipeline) = &delta.pipeline {
         merged.pipeline = pipeline.clone();
     }
+    if delta.picture_shape.is_some() {
+        merged.picture_shape = delta.picture_shape;
+        merged.locked_size = None;
+    }
     if delta.resolution.is_some() {
         merged.resolution = delta.resolution.clone();
     }

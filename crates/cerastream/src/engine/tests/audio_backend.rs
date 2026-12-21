@@ -104,6 +104,8 @@ fn registry() -> Arc<std::sync::Mutex<DeviceRegistry>> {
 
 fn start_params(backend: Option<AudioBackendWire>) -> StartParams {
     StartParams {
+        locked_size: None,
+        picture_shape: None,
         pipeline: "test".to_string(),
         srt: SrtConfig {
             host: "relay".to_string(),

@@ -66,6 +66,8 @@ impl Session {
             SessionMode::Transcode => self.transcode_reason,
         };
         ActiveEncode {
+            picture_shape: self.picture_shape,
+            tier: super::output_size::tier(self.picture_shape, &self.encode_resolution),
             codec: self.encode_codec.clone(),
             resolution: self.encode_resolution.clone(),
             framerate: self.encode_framerate,
