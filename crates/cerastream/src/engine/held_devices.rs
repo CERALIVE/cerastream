@@ -143,6 +143,8 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
+    /// That restore keeps the backup on air while camera recovery is pending.
+    pub(super) backing_up: bool,
 }
 
 impl Session {

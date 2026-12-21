@@ -189,15 +189,19 @@ fn rediscover_rear(engine: &Engine) {
     engine.capture_rebind_tick();
 }
 
-/// `rear` is listed again and rejoins; behind a backup it waits the dwell.
-fn return_rear(engine: &Engine, size: &str, backup: bool) {
+/// The live session's rejoin clock, for a test to move past the promotion dwell.
+fn test_clock(engine: &Engine) -> Arc<parking_lot::Mutex<Instant>> {
     let clock = Arc::new(parking_lot::Mutex::new(Instant::now()));
     let read = Arc::clone(&clock);
-    {
-        let mut inner = engine.inner.lock();
-        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
-        ctx.test_clock = Some(Arc::new(move || *read.lock()));
-    }
+    let mut inner = engine.inner.lock();
+    let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+    ctx.test_clock = Some(Arc::new(move || *read.lock()));
+    clock
+}
+
+/// `rear` is listed again and rejoins; behind a backup it waits the dwell.
+fn return_rear(engine: &Engine, size: &str, backup: bool) {
+    let clock = test_clock(engine);
     rediscover_rear(engine);
     if backup {
         assert_eq!(on_air(engine), air("front", size, &["front", "rear"]));
@@ -304,6 +308,98 @@ async fn re_picking_a_silent_proven_camera_after_a_switch_is_refused() {
         ["front", "rear", "front", "rear", "front", "rear"],
         "the Start, the Apply, then its rollback"
     );
+    engine.stop(None).await.unwrap();
+}
+
+/// The operator's switch to `id`, as CeraUI's Switch button sends it.
+async fn switch_to(engine: &Engine, id: &str) {
+    let switch = SwitchInputParams {
+        input_id: id.into(),
+        mode: InputMode::Manual,
+    };
+    engine.switch_input(switch).await.expect("the switch");
+}
+
+/// The operator's pick: the intent, then the live session's camera to promote.
+fn picks(engine: &Engine) -> (Option<String>, Option<String>) {
+    let inner = engine.inner.lock();
+    let intended = inner.intent.intended.as_ref();
+    let ctx = inner.session.as_ref().and_then(|s| s.rebind.as_ref());
+    (
+        intended.and_then(|params| params.input_id.clone()),
+        ctx.and_then(|ctx| ctx.operator_active.as_ref().map(|a| a.id.clone())),
+    )
+}
+
+/// After a live switch to `front`, a change that is refused or fails goes back to
+/// `front`, the camera on air before it, and the operator's pick stays `front`. The
+/// settings were proven on `rear`; the switch moved the program, not them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_or_failed_change_after_a_switch_keeps_the_switched_camera() {
+    // The Apply opens front 3, rear 4 and side 5, in that order: a new pick that sends
+    // nothing, then a change that keeps the pick and fails to build it.
+    let cases: [(serde_json::Value, &'static [usize], Option<usize>); 2] = [
+        (
+            serde_json::json!({"input_id": "side", "resolution": "1280x720"}),
+            &[5],
+            None,
+        ),
+        (serde_json::json!({"resolution": "1280x720"}), &[], Some(3)),
+    ];
+    for (change, refused, failed) in cases {
+        let fixture = Fixture::new();
+        let cameras = ["front", "rear", "side"];
+        let (engine, _) =
+            streaming_with_error(&fixture, &cameras, Some("rear"), refused, failed).await;
+        switch_to(&engine, "front").await;
+        assert_eq!(on_air(&engine), air("front", "1920x1080", &cameras));
+        let result = engine
+            .change_config(serde_json::from_value(change).unwrap())
+            .await
+            .expect("the Apply runs");
+        assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+        assert_eq!(on_air(&engine), air("front", "1920x1080", &cameras));
+        let front = Some("front".to_string());
+        assert_eq!(picks(&engine), (front.clone(), front));
+        engine.stop(None).await.unwrap();
+    }
+}
+
+/// Re-picking the silent `rear` after switching to `front` is refused, and `front`
+/// stays the operator's pick: `rear` rejoins as a backup when it comes back, and
+/// `front` is still on air after the dwell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_re_pick_leaves_the_returning_camera_a_backup() {
+    let fixture = Fixture::new();
+    let (engine, _) = streaming(&fixture, &["front", "rear"], Some("rear"), &[3, 5]).await;
+    switch_to(&engine, "front").await;
+    let result = engine
+        .change_config(
+            serde_json::from_value(serde_json::json!({
+                "input_id": "rear",
+                "resolution": "1280x720"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("the Apply runs");
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    let front = Some("front".to_string());
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    assert_eq!(picks(&engine), (front.clone(), front.clone()));
+    let clock = test_clock(&engine);
+    rediscover_rear(&engine);
+    assert_eq!(
+        on_air(&engine),
+        air("front", "1920x1080", &["front", "rear"])
+    );
+    *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.capture_rebind_tick();
+    assert_eq!(
+        on_air(&engine),
+        air("front", "1920x1080", &["front", "rear"])
+    );
+    assert_eq!(picks(&engine), (front.clone(), front));
     engine.stop(None).await.unwrap();
 }
 

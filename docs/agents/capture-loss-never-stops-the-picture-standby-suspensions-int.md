@@ -28,7 +28,10 @@ standby carries the stream, and the pick waits in `degraded_inputs` until its ow
 leg delivers a picture, then takes the program back after the dwell. Only a fresh
 Start, or a change to a camera the operator has not picked, refuses an unavailable
 explicit pick, even beside a playable twin; that change rolls back, and its rollback
-restores the stream it replaced without refusing that stream's camera. A change
+restores the stream it replaced without refusing that stream's camera: the proven
+graph, with the operator's current pick back on the program even after a live switch
+away from the camera the settings were proven on, and that pick kept (while camera
+recovery is pending, the backup on air stays). A change
 whose cameras all fail, so that it would stand by on black where the replaced
 stream showed a camera, fails with `no_camera` and rolls back, since black proves
 nothing about the new settings; the rollback may stand by on black, so neither ends

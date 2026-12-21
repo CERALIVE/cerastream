@@ -673,6 +673,9 @@ impl Engine {
             return stopped;
         }
         // The refused graph can hold, through libuvc, the node the old one opens.
+        let proven_pick = previous
+            .as_ref()
+            .and_then(|good| good.params.input_id.clone());
         let barrier = previous.as_ref().and_then(|good| {
             let identity = self.pending_mode_barrier(&good.params)?;
             Some((identity, good.params.input_id.clone()))
@@ -706,6 +709,7 @@ impl Engine {
                 )
                 .await;
         };
+        let backing_up = route.is_some_and(|r| r.is_recovering());
         let (retired, same_binding) = {
             let mut inner = self.inner.lock();
             inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&good.params));
@@ -728,7 +732,11 @@ impl Engine {
             (inner.intent.intended.clone(), same)
         };
         // The proven settings come back as the stream they were: their camera is never refused.
-        self.inner.lock().rebuild.restoring = true;
+        {
+            let mut inner = self.inner.lock();
+            inner.rebuild.restoring = true;
+            inner.rebuild.backing_up = backing_up;
+        }
         let restored = self
             .start_and_gate(
                 attempt_id,
@@ -768,11 +776,16 @@ impl Engine {
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
                     inner.intent.bound_audio.clone_from(&good.bound_audio);
-                    let backing_up = route.is_some_and(|r| r.is_recovering());
                     if let Some(intended) = inner.intent.intended.as_mut() {
                         // Unless the operator switched it while the restore proved itself.
+                        // A live switch away from the proven camera is kept: the restore
+                        // put that pick back on air, and only follows a renumbered one.
                         let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
-                        if !backing_up && intended.input_id.is_some() && as_retired {
+                        let followed = inner.rebuild.followed.as_ref();
+                        let proven_camera = intended.input_id == proven_pick
+                            || followed.is_some_and(|id| good.params.input_id.as_ref() == Some(id));
+                        if !backing_up && intended.input_id.is_some() && as_retired && proven_camera
+                        {
                             intended.input_id = good.params.input_id.clone();
                         }
                         // The picture put back goes with the sound the restored session

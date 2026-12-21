@@ -156,7 +156,13 @@ picks, one the operator has not picked, is held to the fresh Start's rule
 instead: if it cannot play, the change is refused and rolls back. A camera the
 last proven settings were on counts as the pick only for that rollback, which is
 never refused, and under the ID a mode switch followed the operator's pick to; a
-change that re-picks it after a switch away is a new pick.
+change that re-picks it after a switch away is a new pick. The rollback rebuilds the
+proven graph as proven, the proven camera keeping its capture route, and puts the
+operator's current pick back on the program: a live switch moves the program, never
+the proven settings, so the camera on air before the change is on air after it, and
+the pick is not rewritten (`Engine::on_air_request`). While camera recovery is
+pending, the rollback keeps the backup that was on air, its own target; the pick
+returns through Restore.
 A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
@@ -317,7 +323,8 @@ internal test-pattern fallback legs do NOT count as "a playable real source" —
 stream that requested a real capture must not silently become a colour-bars
 stream. This preserves the existing single-device failure semantics exactly.
 
-An internal failure building the selected device remains fatal. An internal
+An internal failure building the picked device remains fatal, even after a pad
+switch left another camera owning the capture preset. An internal
 failure preparing a backup is recorded as `negotiation_failed` and retried
 through the same recovery lane as a failed negotiation.
 
