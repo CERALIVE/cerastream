@@ -449,8 +449,9 @@ impl Engine {
 
     /// Probe and splice the discoverable capture legs, applying the degrade policy
     /// (Todo 35): playable legs are pushed onto `legs`; the signal-less ids are
-    /// returned as the degraded set. A build failure of the explicitly-selected
-    /// device stays fatal; when NO capture leg can play the typed
+    /// returned as the degraded set. A build failure of the `picked` device stays
+    /// fatal, even when a pad switch left another camera owning the capture preset
+    /// (`build.selected`); when NO capture leg can play the typed
     /// `capture-source-unavailable` error is returned (only-source-missing).
     #[allow(
         clippy::too_many_arguments,
@@ -462,6 +463,7 @@ impl Engine {
         pipeline: &gst::Pipeline,
         switch: &gst::Element,
         build: &CaptureLegBuild,
+        picked: Option<&str>,
         devices: &[DiscoveredDevice],
         legs: &mut Vec<Leg>,
         capture_targets: &mut BTreeMap<String, CaptureLegTarget>,
@@ -525,7 +527,7 @@ impl Engine {
                         CaptureLegOutcome::unavailable(device.id.clone(), cause)
                     }
                 }),
-                Err(e) if build.selected == Some(device.id.as_str()) => return Err(e),
+                Err(e) if picked == Some(device.id.as_str()) => return Err(e),
                 Err(EngineError::Internal(detail)) => {
                     cerastream_core::jlog!(
                         Error,

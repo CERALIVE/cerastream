@@ -320,6 +320,23 @@ impl Engine {
         }
     }
 
+    /// The camera a launch asks to put on air. A rollback rebuilds the proven graph as
+    /// proven, its camera keeping the capture route it was proven with, but puts back
+    /// the operator's current pick: a live switch moves the program, never the proven
+    /// settings. While camera recovery is pending, the rollback keeps the backup that
+    /// was on air, its own target. Every other launch asks for its own pick.
+    pub(super) fn on_air_request(&self, requested: Option<&str>) -> Option<String> {
+        let inner = self.inner.lock();
+        let pick = inner
+            .intent
+            .intended
+            .as_ref()
+            .and_then(|p| p.input_id.clone());
+        let restored = inner.rebuild.followed.clone().or(pick);
+        let restored = restored.filter(|_| inner.rebuild.restoring && !inner.rebuild.backing_up);
+        restored.or_else(|| requested.map(str::to_string))
+    }
+
     fn realize_transcode_tail(
         &self,
         tail: &cerastream_core::graph::GraphSpec,
@@ -565,9 +582,9 @@ impl Engine {
             } else if !matches!(intent, CaptureIntent::TestPattern) {
                 let cameras = self.start_cameras(resolved.probed.get());
                 let owner = self.capture_mode_owner(params);
-                let selected = owner
-                    .as_deref()
-                    .or_else(|| cameras.first().map(|device| device.id.as_str()));
+                let first = || cameras.first().map(|device| device.id.as_str());
+                let selected = owner.as_deref().or_else(first);
+                let picked = params.input_id.as_deref().or_else(first);
                 let (lost, devices) = self.split_lost(camera_origin, &cameras);
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
@@ -583,6 +600,7 @@ impl Engine {
                     &pipeline,
                     &switch,
                     &build,
+                    picked,
                     &devices,
                     &mut legs,
                     &mut capture_targets,
@@ -610,7 +628,7 @@ impl Engine {
                     input_mode,
                     &cameras,
                     &lost,
-                    params.input_id.as_deref(),
+                    self.on_air_request(params.input_id.as_deref()).as_deref(),
                     &degraded,
                     spliced,
                 ));
@@ -634,7 +652,7 @@ impl Engine {
             attach_switch_metrics(&switch, &metrics)?;
             let (initial, switch_engine) = initial_selection(
                 camera_origin,
-                params.input_id.as_deref(),
+                self.on_air_request(params.input_id.as_deref()).as_deref(),
                 &switch,
                 &legs,
                 &degraded,
