@@ -115,7 +115,7 @@ impl Engine {
         self.end_current(inner, edge);
     }
 
-    pub(super) fn retire_failed_capture(
+    pub(in crate::engine) fn retire_failed_capture(
         &self,
         release: Arc<crate::engine::mic_routes::CaptureRelease>,
         launch: Launch,

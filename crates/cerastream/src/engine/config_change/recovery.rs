@@ -21,6 +21,7 @@ pub(super) struct Route {
 pub(super) fn select(
     inner: &Inner,
     delta: &ChangeConfigParams,
+    cameras: &[cerastream_core::sources::DiscoveredDevice],
 ) -> Result<Option<Route>, EngineError> {
     let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
     let running = inner
@@ -59,7 +60,7 @@ pub(super) fn select(
         if let Some(id) = pick {
             // A rebuild may open a newly discovered camera. Only a pad switch
             // is restricted to legs already open on this graph.
-            if !inner.rebuild_cameras.iter().any(|camera| camera.id == *id) {
+            if !cameras.iter().any(|camera| camera.id == *id) {
                 return Err(EngineError::DeviceNotFound(id.clone()));
             }
         }

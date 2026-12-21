@@ -315,3 +315,56 @@ fn playable(
 
 #[path = "adapted_output.rs"]
 mod adapted_output;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn match_feed_on_a_held_backup_reads_its_frame_before_scaling() {
+    gst::init().unwrap();
+    let fixture = Fixture::new();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    *engine.device_registry_guard() = registry_with_devices(vec![camera("front"), camera("rear")]);
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+        let mut spec = GraphSpec::new();
+        let raw = if id == "rear" {
+            "video/x-raw,width=320,height=240,pixel-aspect-ratio=1/1"
+        } else {
+            "video/x-raw,width=320,height=180,pixel-aspect-ratio=1/1"
+        };
+        for element in [
+            ElementSpec::new("videotestsrc").prop("is-live", "true"),
+            ElementSpec::caps(raw),
+            ElementSpec::new("videoconvert"),
+            ElementSpec::new("videoscale"),
+            ElementSpec::new("videorate"),
+            ElementSpec::new("queue"),
+        ] {
+            let at = spec.push(element);
+            if at > 0 {
+                spec.link(at - 1, at);
+            }
+        }
+        name_capture_leg_elements(&mut spec, id);
+        realize_capture_leg(pipeline, switch, &spec, index).map(Some)
+    }));
+    let mut params = race_start_params();
+    params.pipeline = "libuvch264".into();
+    params.input_id = Some("front".into());
+    params.picture_shape = Some(cerastream_ipc::messages::PictureShape::Widescreen);
+    engine.start(params).await.unwrap();
+    let apply = |delta| engine.change_config(serde_json::from_value(delta).unwrap());
+    let result = apply(serde_json::json!({"picture_shape":"match-feed","input_id":"rear"}))
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied);
+    assert_eq!(
+        on_air(&engine),
+        air("rear", "1440x1080", &["front", "rear"])
+    );
+    let moved = apply(serde_json::json!({"input_id":"front"}))
+        .await
+        .unwrap();
+    let live = on_air(&engine);
+    engine.stop(None).await.unwrap();
+    assert_eq!(moved.locked_size.as_deref(), Some("1440x1080"));
+    assert_eq!(live, air("front", "1440x1080", &["front", "rear"]));
+}

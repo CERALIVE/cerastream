@@ -316,6 +316,8 @@ pub enum EngineError {
          once its publisher is back"
     )]
     SrtInputUnavailable,
+    #[error("invalid params: no-picture-to-match")]
+    NoPictureToMatch,
     #[error("invalid params: shape-unsupported-with-composition: two cameras require widescreen")]
     ShapeUnsupportedWithComposition,
     /// `switch-input` referenced an unknown input id.
@@ -354,6 +356,7 @@ impl EngineError {
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
             Self::CaptureUnavailable { .. }
             | Self::SrtInputUnavailable
+            | Self::NoPictureToMatch
             | Self::ShapeUnsupportedWithComposition => RpcErrorCode::ParamsInvalid,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
             Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
@@ -374,6 +377,7 @@ impl EngineError {
                 Some(json!({ "reason": "audio-backend-reload-superseded" }))
             }
             Self::SrtInputUnavailable => Some(json!({ "reason": "srt-input-unavailable" })),
+            Self::NoPictureToMatch => Some(json!({"reason":"no-picture-to-match"})),
             Self::ShapeUnsupportedWithComposition => {
                 Some(json!({"reason":"shape-unsupported-with-composition"}))
             }

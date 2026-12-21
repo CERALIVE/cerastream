@@ -34,6 +34,9 @@ struct Stand {
 
 static CAMERA: parking_lot::Mutex<Option<Stand>> = parking_lot::Mutex::new(None);
 
+#[path = "match_feed.rs"]
+mod match_feed;
+
 mod camera {
     use super::*;
 
@@ -92,6 +95,7 @@ mod camera {
                 &encoder.static_pad("src").unwrap(),
             )
             .unwrap();
+            match_feed::silence(&pad);
             bin.add_pad(&pad).unwrap();
         }
     }
@@ -115,6 +119,7 @@ mod camera {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            match_feed::observe(step);
             if step == gst::StateChange::ReadyToPaused {
                 let mut stand = CAMERA.lock();
                 let stand = stand.as_mut().unwrap();

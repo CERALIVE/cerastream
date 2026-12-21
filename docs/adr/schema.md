@@ -319,7 +319,7 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 `7013/234`, 59.94 → `60000/1001`).
 
 <a id="picture-shape"></a>
-**Picture shape (0.35.0, partial, not advertised).** Clients must wait for
+**Picture shape (0.35.0, host-tested).** Clients must wait for
 `picture-shape` in the running engine's features. A converter without fit
 support rejects these requests. Omit both fields for legacy sizing and replies.
 Naming `picture_shape` locks the encoded size before Start, including scoped and
@@ -336,8 +336,30 @@ mismatch reports `route_reason: "caps-change"` and re-encodes.
 A restore may supply `locked_size` on Start only. It overrides the output box,
 not the camera mode. It must match a supported box in the requested orientation,
 or for `match-feed` fit the largest platform box in either orientation. Both
-sides must be even and at least 128 pixels. Match without a lock is not yet
-available. Invalid combinations return `cerastream.params.invalid` before teardown.
+sides must be even and at least 128 pixels. Invalid combinations return
+`cerastream.params.invalid` before teardown.
+
+Without a lock, `match-feed` measures one picture from the selected input
+before scaling. It includes pixel aspect ratio and fits the displayed shape
+inside the resolution tier, transposed for portrait. At 1080p a 1440x1080
+picture with square pixels stays 1440x1080. With 4/3 pixels it fills 1920x1080.
+A later change of proportions adds black borders instead of resizing the stream.
+
+Start reads for up to four seconds, five including opening and closing.
+An absent picture returns `cerastream.params.invalid` with
+`error.data.reason: "no-picture-to-match"`. Send video or choose another shape.
+Audio, codec headers, a test pattern and a working backup do not count. A successful read does
+not replace the normal readiness checks or the SRT first-decoded-picture wait.
+The RTMP program reader aligns its audio and video to the same join time
+so waiting for a keyframe does not make the first pictures late.
+
+An Apply naming `match-feed` observes the chosen leg, including an off-air
+camera, without opening it again. For a new input the engine reads before
+claiming the change. A newer change or camera selection supersedes the read.
+When a held camera must change mode, the engine measures after release and
+any required node check. A failed read then triggers normal rollback with
+reason `no-picture-to-match`. A successful rollback reports `reverted` and
+the prior lock. A restore with a lock never measures.
 
 Independent requests, one per socket session:
 
@@ -1130,7 +1152,10 @@ field. An unscoped reload echoes the signed field without applying or saving it.
 Backend admission precedes live writes in a combined reload. An acknowledged
 live write after Apply begins wins even if it repeats the previous value.
 
-**DECLARED WORST-CASE TRANSACTION BOUND — 65 000 ms.** Every phase carries a
+**Transaction bound: 65 000 ms, plus up to 5 000 ms once for measurement.**
+Allow 70 000 ms for a change that names `match-feed`. The extra time is
+separate from build and does not apply to rollback or internal recovery.
+Every phase carries a
 deadline, including teardown (previously unbounded), so the whole transaction is
 bounded and a client can size its own timeout from a published number rather than
 guessing. The first targeted `stop` for a stream records its match and
@@ -1233,7 +1258,8 @@ stands even if the Stop lands before the Apply reply.
 | `gate` | 3 000 | the outcome-gate window | `DEFAULT_STALL_MS` = 3 000 ms |
 | **one start** | **25 000** | build + connect + play + gate | |
 | **one attempt** | **30 000** | one teardown + one start | |
-| **total budget** | **65 000** | **3** teardowns + **2** starts | |
+| **base budget** | **65 000** | **3** teardowns + **2** starts | |
+| **with measurement** | **70 000** | base + **1** read including open and close | |
 
 The budget is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
 A transaction runs at most two start attempts (the replacement and the single
@@ -2421,7 +2447,7 @@ Merge the producer on main before updating the consumer pin. Never link a siblin
 | `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
 | `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. A `change-config` while the SRT input has no video is refused before anything stops, with `cerastream.params.invalid` and `data.reason: "srt-input-unavailable"`. |
-| `0.35.0` (unreleased) | [Picture shape](#picture-shape): optional output lock, active tier and change receipts. |
+| `0.35.0` (unreleased) | [Picture shape](#picture-shape): fit-gated `picture-shape`, `no-picture-to-match`, optional output lock, active tier and change receipts. |
 | `0.34.0` (unreleased) | [Prepare fence](#prepare-fence): negotiated `prepare_handle`, keyed `prepare-start` and `fence-prepare`. Protocol major unchanged. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |
 | `0.26.0` (package `2026.11.4`, proposed) | `status-snapshot` advertises opt-in, ordered current lifecycle hydration; existing subscriptions are unchanged. |

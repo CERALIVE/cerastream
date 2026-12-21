@@ -664,6 +664,7 @@ impl Engine {
         audio: ReleaseAudio,
     ) {
         self.install_release(inner, audio, move || {
+            capture.wait_jobs();
             if capture.release_all() {
                 Ok(())
             } else {

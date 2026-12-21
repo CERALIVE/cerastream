@@ -442,7 +442,7 @@ pub(crate) fn merge_held(
 /// ago, and discovery lists a camera again only about half a second after its close.
 /// A row that is one of them under a new number is that same camera: it goes, so the
 /// camera is built once, under the ID the build was asked for.
-fn put_back(
+pub(super) fn put_back(
     mut present: Vec<DiscoveredDevice>,
     known: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {

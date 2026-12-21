@@ -124,8 +124,13 @@ pub(crate) fn caps_is_raw(caps: &gst::Caps) -> bool {
     })
 }
 
-/// The RTMP head, mirroring [`SourceSpec`]'s `rtmpsrc ! flvdemux`.
-fn rtmp_source(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineError> {
+/// The same source and demuxer for a short read and a program.
+pub(super) fn reader_head(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineError> {
+    if let InputKind::SrtIngest { port } = kind {
+        let reader =
+            paced_reader::PacedReader::wrap(&srt_source(*port)?, paced_reader::REDIAL_WAIT)?;
+        return Ok((reader.upcast(), make("tsdemux")?));
+    }
     if !matches!(kind, InputKind::RtmpLocalhost) {
         return Err(EngineError::Internal(
             "network ingest called with a non-network kind".to_string(),
@@ -141,6 +146,13 @@ fn rtmp_source(kind: &InputKind) -> Result<(gst::Element, gst::Element), EngineE
 /// `wait-for-connection` off, so the reader keeps dialing while nobody publishes. It
 /// does not wait between redials, so it belongs in a [`paced_reader::PacedReader`].
 pub(crate) fn srt_source(port: u16) -> Result<gst::Element, EngineError> {
+    #[cfg(test)]
+    let port = match super::srt_ingest_standby_tests::match_network::PORT
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        0 => port,
+        test_port => test_port,
+    };
     let src = make("srtsrc")?;
     for (name, value) in [
         ("uri", srt_ingest_uri(port).as_str()),
@@ -369,6 +381,23 @@ pub(crate) fn link_dynamic_source_pad(
     Ok(())
 }
 
+/// An FLV reader starts at zero after waiting for a keyframe. Meanwhile
+/// standby has already advanced the switch's running time. Shift both
+/// segments by the same amount, leaving timestamps and A/V skew intact.
+#[derive(Default)]
+pub(super) struct RtmpOrigin(std::sync::OnceLock<i64>);
+
+impl RtmpOrigin {
+    pub(super) fn align(&self, graph: &impl IsA<gst::Element>, pad: &gst::Pad) {
+        let offset = self.0.get_or_init(|| {
+            graph
+                .current_running_time()
+                .map_or(0, |now| now.nseconds() as i64)
+        });
+        pad.set_offset(*offset);
+    }
+}
+
 /// Realize a network ingest source (rtmp/srt) onto the program pipeline: add the
 /// source + demuxer, pre-build the video branch into a fresh switch sink pad, and
 /// install a demuxer `pad-added` handler routing the dynamic video pad into that
@@ -405,7 +434,7 @@ pub(crate) fn splice_network_leg(
         return Ok((switch_pad, Some(srt)));
     }
     let link_pad = decode_path(plan);
-    let (source, demux) = rtmp_source(kind)?;
+    let (source, demux) = reader_head(kind)?;
     for e in [&source, &demux] {
         pipeline
             .add(e)
@@ -418,10 +447,12 @@ pub(crate) fn splice_network_leg(
 
     let pipeline_weak = pipeline.downgrade();
     let mux = mux.clone();
+    let origin = RtmpOrigin::default();
     demux.connect_pad_added(move |_demux, pad| {
         let Some(pipeline) = pipeline_weak.upgrade() else {
             return;
         };
+        origin.align(&pipeline, pad);
         match network_pad_media(pad) {
             NetworkMedia::Video => {
                 // `flvdemux` exposes the ENCODED video pad directly, so its caps

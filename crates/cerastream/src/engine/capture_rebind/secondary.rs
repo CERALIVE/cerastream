@@ -32,7 +32,7 @@ impl Engine {
             .into_iter()
             .find(|device| device.id == input_id)
             .ok_or_else(|| secondary_unavailable(input_id))?;
-        let (job, custody) = {
+        let (job, custody, inputs) = {
             let inner = self.inner.lock();
             let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
             let composition = session
@@ -77,8 +77,9 @@ impl Engine {
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
             };
-            (job, custody)
+            (job, custody, session.native.inputs.clone())
         };
+        let _input = inputs.try_open().ok_or(EngineError::AlreadyStreaming)?;
 
         #[cfg(test)]
         self.pause_swap_preparation();

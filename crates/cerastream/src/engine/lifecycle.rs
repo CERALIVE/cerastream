@@ -25,7 +25,6 @@ use cerastream_ipc::start_attempt::{StartAttemptId, StartConnection};
 use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
-use super::audio_meter::mode::meter_mode_for;
 use super::authority::CutIn;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::StartOrigin;
@@ -41,6 +40,7 @@ use super::start_attempt::AttemptOwner;
 use super::{Engine, Inner, Session};
 
 mod failed_launch;
+mod handoff;
 mod projection;
 mod stream_exit;
 
@@ -382,7 +382,7 @@ impl Engine {
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     async fn launch_graph(
         &self,
-        params: StartParams,
+        mut params: StartParams,
         origin: StartOrigin,
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
@@ -400,53 +400,15 @@ impl Engine {
                 || cancel.as_ref().is_some_and(|token| token.check().is_err())
         };
         let algo = params.bitrate.balancer;
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        // Release the capture device from any idle-preview pipeline BEFORE the
-        // program graph opens it (Todo 58 device handoff). A bounded NULL join: if
-        // the idle pipeline does not release the device in time we fail the start
-        // closed rather than racing into a probable V4L2 EBUSY (Todo 10 items 2+6).
-        // Symmetric with the leave_session on stop/shutdown/failure.
-        if let Err(error) = self.preview_leg.enter_session() {
-            return Err(self.fail_launch(preview_lease_error(error), None, launch));
-        }
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        let bound = binding.as_ref().and_then(|plan| plan.backend());
-        let audio_backend = match self
-            .prepare_audio_backend(params.audio.as_ref(), bound)
-            .await
-        {
-            Ok(backend) => backend,
-            Err(error) => return Err(self.fail_launch(error, None, launch)),
-        };
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        #[cfg(test)]
-        {
-            let barrier = self.start_meter_barrier.lock().take();
-            if let Some((entered, resume)) = barrier {
-                entered.send(()).expect("meter handoff observer");
-                resume.await.expect("resume meter handoff");
-            }
-        }
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        // Before the program opens its cards, every meter capture that cannot share them
-        // is released and barred (ADR-0007 §14); a PipeWire capture keeps running beside a
-        // PipeWire program (ADR-0010). The meter is told the program's own backend: a
-        // `reload-config` may have moved the meter to another since it was fixed above.
-        let meter_mode = meter_mode_for(&params);
-        if let Err(code) = self.audio_meter_begin_stream(&meter_mode, audio_backend) {
-            return Err(self.fail_launch(EngineError::Internal(code.to_string()), None, launch));
-        }
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
+        let inputs = self
+            .handoff_inputs(
+                &mut params,
+                launch,
+                initial.is_some(),
+                binding.as_deref(),
+                cancelled,
+            )
+            .await?;
         // Start the graph's budget before video preflight, not at its first
         // audio open. Candidate and rollback each reach this same boundary.
         let capture = binding.as_ref().map(|plan| {
@@ -459,7 +421,7 @@ impl Engine {
         let build = || {
             self.make_session(
                 &params,
-                audio_backend,
+                inputs.audio_backend,
                 origin,
                 capture,
                 super::audio::AudioSafety {
@@ -611,7 +573,7 @@ impl Engine {
                     session
                         .audio_mix
                         .as_ref()
-                        .and(meter_mode.alsa_device())
+                        .and(inputs.meter_mode.alsa_device())
                         .map(str::to_string)
                 }),
         );

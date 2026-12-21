@@ -873,6 +873,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             cerastream_ipc::constants::ATTEMPT_SCOPED_START_FEATURE.into(),
             cerastream_ipc::constants::STATUS_SNAPSHOT_FEATURE.into(),
             cerastream_ipc::constants::PREPARE_START_FENCE_FEATURE.into(),
+            cerastream_ipc::constants::PICTURE_SHAPE_FEATURE.into(),
         ]),
         pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
     };

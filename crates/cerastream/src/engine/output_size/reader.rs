@@ -1,0 +1,139 @@
+//! A one-picture input graph. No decoder, converter, clocked output or audio.
+use super::{frame, Size};
+use crate::engine::{
+    capture::{hdmi_capture_route, hdmirx, HdmiCaptureRoute},
+    encode::{link, make, make_from_spec, property_error},
+    mic_routes::CaptureRelease,
+    network,
+    platform_plan::PlatformPlan,
+    probe::run_video_probe,
+};
+use cerastream_core::graph::{apply_properties, ElementSpec, VideoCodec};
+use cerastream_core::sources::{InputKind, SourceSpec};
+use cerastream_ipc::EngineError;
+use gstreamer::{self as gst, prelude::*};
+use gstreamer_app::AppSink;
+use std::time::{Duration, Instant};
+
+const MISSING: EngineError = EngineError::NoPictureToMatch;
+
+pub(super) fn read(
+    plan: PlatformPlan,
+    kind: InputKind,
+    owner: &CaptureRelease,
+) -> Result<Size, EngineError> {
+    owner.admit()?;
+    let pipeline = gst::Pipeline::new();
+    let caps = "video/x-raw;image/jpeg;video/x-h264,stream-format=byte-stream,alignment=au;video/x-h265,stream-format=byte-stream,alignment=au"
+        .parse::<gst::Caps>().map_err(|_| MISSING)?;
+    let sink = AppSink::builder()
+        .caps(&caps)
+        .sync(false)
+        .max_buffers(1)
+        .build();
+    pipeline.add(&sink).map_err(|_| MISSING)?;
+    match kind {
+        InputKind::SrtIngest { .. } | InputKind::RtmpLocalhost => {
+            network_input(&pipeline, &kind, &sink)?;
+        }
+        _ => {
+            let specs = camera_specs(plan, kind)?;
+            let mut previous = None;
+            for spec in specs {
+                let element = make_from_spec(&spec)?;
+                apply_properties(&element, &spec).map_err(property_error)?;
+                pipeline.add(&element).map_err(|_| MISSING)?;
+                if let Some(from) = previous {
+                    link(&from, &element)?;
+                }
+                previous = Some(element);
+            }
+            link(&previous.ok_or(MISSING)?, sink.upcast_ref())?;
+        }
+    }
+    let until = owner.deadline(Duration::from_secs(4));
+    let cancel = owner.cancel();
+    run_video_probe(&pipeline, Some(owner), move |pipeline| {
+        pipeline.set_state(gst::State::Playing).ok()?;
+        while Instant::now() < until && cancel.as_ref().is_none_or(|c| c.check().is_ok()) {
+            let wait = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20));
+            if let Some(sample) = sink.try_pull_sample(gst::ClockTime::try_from(wait).ok()?) {
+                if let Some(size) = frame::aspect(sample.caps()?, sample.buffer()?) {
+                    return Some(size);
+                }
+            } else if sink.is_eos() {
+                break;
+            }
+        }
+        None
+    })?
+    .ok_or(MISSING)
+}
+
+fn camera_specs(plan: PlatformPlan, kind: InputKind) -> Result<Vec<ElementSpec>, EngineError> {
+    if let (HdmiCaptureRoute::Hdmirx, InputKind::HdmiV4l2 { device }) =
+        (hdmi_capture_route(plan, &kind), &kind)
+    {
+        let current = hdmirx::node::probe(device).map_err(|_| MISSING)?;
+        return hdmirx::source(device, &current).map_err(|_| MISSING);
+    }
+    let parser = match &kind {
+        InputKind::UvcH264 { .. } => Some(VideoCodec::H264.info().parser_factory),
+        InputKind::UvcH265 { .. } => Some(VideoCodec::H265.info().parser_factory),
+        InputKind::Mjpeg { .. } => Some("jpegparse"),
+        InputKind::Camlink { .. } | InputKind::HdmiV4l2 { .. } => None,
+        _ => return Err(MISSING),
+    };
+    let mut source = SourceSpec::build(kind);
+    source.elements.extend(parser.map(ElementSpec::new));
+    Ok(source.elements)
+}
+
+fn network_input(
+    pipeline: &gst::Pipeline,
+    kind: &InputKind,
+    sink: &AppSink,
+) -> Result<(), EngineError> {
+    let srt = matches!(kind, InputKind::SrtIngest { .. });
+    let (source, demux) = network::reader_head(kind)?;
+    pipeline.add_many([&source, &demux]).map_err(|_| MISSING)?;
+    link(&source, &demux)?;
+    let weak = pipeline.downgrade();
+    let dest = sink.static_pad("sink").ok_or(MISSING)?;
+    demux.connect_pad_added(move |_, pad| {
+        let Some(pipeline) = weak.upgrade() else {
+            return;
+        };
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let Some(media) = caps.structure(0) else {
+            return;
+        };
+        let parser = match media.name().as_str() {
+            "video/x-h264" => VideoCodec::H264.info().parser_factory,
+            "video/x-h265" if srt => VideoCodec::H265.info().parser_factory,
+            _ => return,
+        };
+        if dest.is_linked() {
+            return;
+        }
+        let attach = || -> Result<(), EngineError> {
+            let parser = make(parser)?;
+            pipeline.add(&parser).map_err(|_| MISSING)?;
+            parser
+                .static_pad("src")
+                .ok_or(MISSING)?
+                .link(&dest)
+                .map_err(|_| MISSING)?;
+            parser.sync_state_with_parent().map_err(|_| MISSING)?;
+            pad.link(&parser.static_pad("sink").ok_or(MISSING)?)
+                .map_err(|_| MISSING)?;
+            Ok(())
+        };
+        if let Err(error) = attach() {
+            gst::element_error!(pipeline, gst::StreamError::Failed, ("{error}"));
+        }
+    });
+    Ok(())
+}

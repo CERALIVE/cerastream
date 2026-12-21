@@ -69,6 +69,7 @@ use cerastream_core::sources::{
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
+mod picture;
 mod recovery;
 /// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
 mod terminal;
@@ -76,9 +77,7 @@ mod terminal;
 pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 
 use super::audio_mix::rebind::copy_bindings;
-use super::capture::{
-    network_leg, requested_capture_mode, resolve_input_kind_in_mode, CaptureIntent,
-};
+use super::capture::{network_leg, CaptureIntent};
 use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
@@ -191,6 +190,7 @@ impl Engine {
         // announces it in its accepting section; the swap then rolls back its
         // capture leg and returns that verdict without writing the layout back.
         let mut lifecycle;
+        let picture = self.read_before_change(&delta).await?;
         let claim = Arc::new(ChangeClaim {
             inner: Arc::clone(&self.inner),
             bus: Arc::clone(&self.bus),
@@ -201,6 +201,9 @@ impl Engine {
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
         let (attempt_id, base, claimed, generation, suspension, live_composition, camera_order) = {
             let mut inner = self.inner.lock();
+            if let Some(read) = &picture {
+                read.check(&inner)?;
+            }
             if inner.stop_cuts_in(super::authority::CutIn::Apply)
                 || delta
                     .stream_id
@@ -276,6 +279,9 @@ impl Engine {
         terminal::reach_claimed(self).await;
         let mut cameras = self.present_devices();
         cameras.retain(|device| device.kind == DeviceKind::Video);
+        if let Some(read) = &picture {
+            cameras = read.cameras(cameras);
+        }
         // Camera-only rebuilds need no composition READY trial. Take lifecycle
         // before selecting the route, so a pick during the wait wins.
         lifecycle = if camera_order.is_some() {
@@ -289,33 +295,19 @@ impl Engine {
                 return Err(EngineError::NotStreaming);
             }
             if camera_order.is_some_and(|order| order != inner.intent.camera_order) {
+                if picture.is_some() {
+                    return Err(EngineError::NotStreaming);
+                }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
             inner.rebuild_cameras = cameras;
-            let route = recovery::select(&inner, &delta)?;
-            inner.intent.route_reserved = route.is_some();
+            let route = recovery::select(&inner, &delta, &inner.rebuild_cameras)?;
+            inner.intent.route_reserved = route.is_some() || picture.is_some();
             route
         };
 
         let mut merged = merge_delta(&base, &delta);
-        if merged.picture_shape.is_some() {
-            if self
-                .inner
-                .lock()
-                .session
-                .as_ref()
-                .and_then(|s| s.srt.as_ref())
-                .is_some_and(|s| s.has_no_video(std::time::Instant::now()))
-            {
-                return Err(EngineError::SrtInputUnavailable);
-            }
-            if delta.picture_shape.is_none() && delta.resolution.is_some() {
-                if let Some(tier) = super::session::resolve_overrides(&merged)?.resolution {
-                    super::output_size::refit(&mut merged, tier)?;
-                }
-            }
-            self.lock_output(&mut merged)?;
-        }
+        self.apply_size(&delta, &mut merged, picture)?;
         let projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
             None => super::intent::project(
@@ -327,7 +319,9 @@ impl Engine {
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
-        resolve_session_encode(self.platform, &projection)?;
+        if !super::output_size::needs_picture(&projection) {
+            resolve_session_encode(self.platform, &projection)?;
+        }
         let primary_input_id = if live_composition {
             self.inner
                 .lock()
@@ -564,6 +558,18 @@ impl Engine {
                         .await;
                 }
             }
+        }
+        if super::output_size::needs_picture(&projection) {
+            if let Err(error) = self
+                .measure_released(&mut projection, super::lifecycle::Launch::Apply)
+                .await
+            {
+                let cause = picture::reason(error);
+                return self
+                    .rollback(attempt_id, &cause, deadlines, previous, route)
+                    .await;
+            }
+            intended.locked_size.clone_from(&projection.locked_size);
         }
         let binding = self.inner.lock().intent.bound_audio.clone();
         match self
@@ -818,33 +824,16 @@ impl Engine {
             let v4l2 = merged.pipeline == "usb_mjpeg";
             return io.barrier.clone().filter(|_| v4l2);
         }
-        let resolved = resolve_session_encode(self.platform, merged).ok()?;
-        if matches!(resolved.intent, CaptureIntent::TestPattern)
-            || network_leg(resolved.intent).is_some()
-        {
-            return None;
-        }
         let mut devices = self.present_devices();
         devices.retain(|device| device.kind == DeviceKind::Video);
         devices.sort_by(|left, right| left.id.cmp(&right.id));
-        let selected = merged
-            .input_id
-            .as_deref()
-            .or_else(|| devices.first().map(|d| d.id.as_str()))?;
-        let device = devices.iter().find(|device| device.id == selected)?;
+        let input = self.picture_input(merged, &devices).ok()?;
+        let device = input.camera?;
         let held = self.inner.lock().session.as_ref()?.held_devices();
-        if !held.iter().any(|held| held.id == selected) {
+        if !held.iter().any(|held| held.id == device.id) {
             return None;
         }
-        let kind = resolve_input_kind_in_mode(
-            resolved.intent,
-            device,
-            &resolved.overrides,
-            resolved.video,
-            requested_capture_mode(merged.input_mode).ok()?,
-        )
-        .ok()?;
-        let to = match kind {
+        let to = match input.kind {
             InputKind::UvcH264 { .. } => CaptureFamily::UvcH264,
             InputKind::UvcH265 { .. } => CaptureFamily::UvcH265,
             InputKind::Mjpeg { .. } => CaptureFamily::Mjpeg,
@@ -861,7 +850,7 @@ impl Engine {
         {
             return None;
         }
-        usb_identity_of(device)
+        usb_identity_of(&device)
     }
 
     /// Bind the selected device while its discovery/held record still names it.

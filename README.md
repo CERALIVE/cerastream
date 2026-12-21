@@ -6,9 +6,12 @@ encoder, and ships the stream off the device over bonded SRT/SRTLA links. It als
 serves the control IPC, the local preview and the audio meter. cerastream is part
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
-[Picture shape and output locks](docs/adr/schema.md#picture-shape) are partial.
+[Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
+When the running engine advertises `picture-shape`, choose widescreen, vertical
+or `match-feed`. Match uses a picture from the selected input, including its
+pixel aspect ratio. If there is no picture, send video or choose a fixed shape.
 On a locked stream, automatic backup adaptation can reduce the output size
-but never enlarge it. The engine does not yet advertise the feature or measure a feed at Start.
+but never enlarge it.
 
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.

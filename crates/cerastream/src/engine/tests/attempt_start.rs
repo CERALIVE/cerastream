@@ -187,6 +187,59 @@ fn start_with(id: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn match_feed_scoped_start_reports_the_lock_and_missing_picture_on_the_wire() {
+    use crate::engine::srt_ingest_standby_tests::match_network;
+    const CHILD: &str = "CERASTREAM_SCOPED_MATCH";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let (engine, _, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let caps = peer.call("get-capabilities", Value::Null).await;
+    let mut params = start_with(&peer.prepare().await);
+    params["pipeline"] = json!("auto");
+    params["picture_shape"] = json!("match-feed");
+    let refused = peer.call("start", params.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["reason"], "no-picture-to-match",
+        "{refused}"
+    );
+    params["attempt_id"] = peer.prepare().await;
+    params["pipeline"] = json!("test");
+    params["resolution"] = json!("1280x720");
+    let synthetic = peer.call("start", params.clone()).await;
+    assert_eq!(
+        synthetic["error"]["data"]["code"],
+        "cerastream.params.invalid"
+    );
+    assert_eq!(synthetic["error"]["data"]["reason"], "no-picture-to-match");
+    let (_lease, port) = match_network::listener();
+    let _publisher = match_network::white(port, 320, 180);
+    params["attempt_id"] = peer.prepare().await;
+    params["pipeline"] = json!("srt");
+    let result = peer.call("start", params).await;
+    engine.stop(None).await.unwrap();
+    assert_eq!(result["result"]["locked_size"], "1280x720", "{result}");
+    assert!(caps["result"]["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("picture-shape")));
+}
+
+#[tokio::test]
 async fn picture_shape_composition_refusal_keeps_the_running_graph() {
     let (engine, probe, server) = setup();
     let mut peer = Peer::connect(&server).await;

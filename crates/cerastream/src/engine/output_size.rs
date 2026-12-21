@@ -5,6 +5,11 @@ use cerastream_hal::HardwareKind;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{PictureShape, StartParams};
 
+mod frame;
+mod live;
+pub(super) mod measure;
+mod reader;
+
 type Size = (u32, u32);
 const FALLBACK: Size = (640, 480);
 
@@ -124,11 +129,7 @@ pub(super) fn resolve(
             Ok(bounds)
         };
     };
-    let rga = matches!(
-        cerastream_hal::profile(platform).capture_normalization(),
-        cerastream_hal::CaptureNormalization::Rga { .. }
-    );
-    if !normalization::fit_available(rga) {
+    if !available(platform) {
         return Err(invalid("picture shape requires fit support"));
     }
     if incompatible_layout(params) {
@@ -168,6 +169,17 @@ pub(crate) fn configure_encoder(graph: &mut cerastream_core::graph::GraphSpec, (
     }
 }
 
+pub(super) fn available(platform: HardwareKind) -> bool {
+    normalization::fit_available(matches!(
+        cerastream_hal::profile(platform).capture_normalization(),
+        cerastream_hal::CaptureNormalization::Rga { .. }
+    ))
+}
+
+pub(super) fn needs_picture(params: &StartParams) -> bool {
+    params.picture_shape == Some(PictureShape::MatchFeed) && params.locked_size.is_none()
+}
+
 fn incompatible_layout(params: &StartParams) -> bool {
     params.composition.is_some()
         && matches!(
@@ -183,6 +195,13 @@ impl Engine {
         }
         if params.picture_shape.is_none() && params.locked_size.is_none() {
             return Ok(());
+        }
+        if needs_picture(params) {
+            return if available(self.platform) {
+                Ok(())
+            } else {
+                Err(invalid("picture shape requires fit support"))
+            };
         }
         let mut tier = super::session::resolve_overrides(params)?.resolution;
         if tier.is_none() && params.locked_size.is_none() {
