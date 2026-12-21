@@ -207,10 +207,9 @@ impl IntentState {
         self.camera_order = self.camera_order.wrapping_add(1);
         self.clear_transaction();
         if let Some(intended) = self.intended.as_mut() {
-            if intended
-                .orientation_owner
-                .as_ref()
-                .is_some_and(|owner| owner.id != input_id)
+            // The camera-bound preset is resolved by identity at graph build.
+            if intended.orientation_owner.is_some()
+                && intended.input_id.as_deref() != Some(input_id)
             {
                 intended.input_mode = None;
             }

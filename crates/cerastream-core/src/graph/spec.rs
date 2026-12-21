@@ -230,6 +230,7 @@ impl EncodeSpec {
 /// Camera preference carried across leg rebuilds, never an encoder setting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CameraPreference {
+    pub opened: Option<(u32, u32, u32, u32)>,
     pub id: String,
     pub identity: Option<String>,
     pub media: &'static str,

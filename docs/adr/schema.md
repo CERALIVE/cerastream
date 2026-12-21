@@ -344,10 +344,15 @@ dimensions, never the transposed comparison size. No qualifying mode returns
 HDMI and network inputs ignore the option. A switch, Apply or failover does
 not give another camera this preference. A verified rejoin under a different
 device ID keeps the original camera's orientation across later changes.
-Another camera reusing the old ID does not inherit it.
+Another camera reusing the old ID does not inherit it, even if that camera
+arrives first. If the original unit returns under another ID it can rejoin
+without taking the replacement off air. Changing only the output shape
+keeps the established capture tuple. It does not request orientation again.
 
 When an oriented stream selects another USB camera, Apply checks that
-camera's own modes against the requested ceilings before teardown. For
+camera's own modes against the requested ceilings before teardown. This
+includes `input_id: null`: the engine checks the first camera in discovery
+order, not the camera that previously owned the orientation. For
 example, a 720p-only camera opens at 1280x720 even when the output is
 locked to 1080x1920. If no mode fits, Apply returns `cerastream.params.invalid`
 with `capture_causes` for the target and leaves the stream running. A target

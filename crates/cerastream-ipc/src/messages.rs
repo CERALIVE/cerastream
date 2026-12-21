@@ -390,6 +390,8 @@ pub enum SourceOrientation {
 /// Bound on a fresh Start, never supplied by a client or recomputed on Apply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrientationOwner {
+    /// Established width, height and exact frame-rate fraction. Internal only.
+    pub opened: Option<(u32, u32, u32, u32)>,
     pub id: String,
     pub identity: Option<String>,
     pub family: CaptureDeviceKind,

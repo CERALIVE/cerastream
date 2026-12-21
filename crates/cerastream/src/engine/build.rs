@@ -173,14 +173,14 @@ fn build_standby_leg(
 // A synthetic placeholder produces frames too. It cannot prove that a
 // camera Apply succeeded after the requested target failed readiness.
 fn check_selected_capture(
-    params: &StartParams,
+    selected: Option<&str>,
     origin: StartOrigin,
     degraded: &[cerastream_ipc::error::CaptureCauseEntry],
 ) -> Result<(), EngineError> {
-    if params.orientation_owner.is_some() && origin == StartOrigin::Operator {
+    if origin == StartOrigin::Operator {
         if let Some(failed) = degraded
             .iter()
-            .find(|entry| params.input_id.as_ref() == Some(&entry.device))
+            .find(|entry| selected == Some(entry.device.as_str()))
         {
             return Err(super::held_devices::camera_unavailable(
                 &failed.device,
@@ -390,7 +390,10 @@ impl Engine {
         // The original oriented camera already has its own bound preset.
         // A manual pick followed by Apply must resolve the actual on-air input.
         if params.orientation_owner.is_some() {
-            return params.input_id.clone();
+            return params
+                .input_id
+                .clone()
+                .or_else(|| self.selected_capture_device(params).map(|d| d.id));
         }
         self.inner
             .lock()
@@ -556,7 +559,9 @@ impl Engine {
                     &mut capture_targets,
                     resolved.capture_release(),
                 )?;
-                check_selected_capture(params, origin, &degraded_causes)?;
+                if params.orientation_owner.is_some() {
+                    check_selected_capture(selected, origin, &degraded_causes)?;
+                }
                 degraded = degraded_causes
                     .iter()
                     .map(|entry| entry.device.clone())

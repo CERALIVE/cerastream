@@ -21,8 +21,9 @@ With `source-orientation`, request landscape or portrait capture on a USB
 camera at Start or when opening an idle preview. This does not rotate the
 picture or change the output shape. A camera may open at a lower resolution
 or frame rate. Only the chosen camera keeps the preference during recovery,
-even if its device ID changes. Apply checks a replacement camera's own modes
-before stopping the running stream.
+even if another camera takes its old device ID first. Apply checks the
+selected camera's own modes before stopping the running stream, including
+when the engine chooses the camera automatically.
 
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.

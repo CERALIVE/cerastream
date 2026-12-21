@@ -46,12 +46,18 @@ impl Engine {
         if intent == CaptureIntent::TestPattern {
             return Err(EngineError::NoPictureToMatch);
         }
-        let device = cameras
-            .iter()
-            .find(|d| params.input_id.as_ref().is_none_or(|id| id == &d.id))
-            .ok_or(EngineError::NoPictureToMatch)?;
+        let device =
+            capture::orientation::selected(params, cameras).ok_or(EngineError::NoPictureToMatch)?;
         let exact =
-            capture::orientation::configure(self.platform, params, Some(device), &mut requested)?;
+            capture::orientation::configure(self.platform, params, Some(device), &mut requested)
+                .map_err(|error| match error {
+                    EngineError::SourceOrientationUnavailable
+                        if params.orientation_owner.is_some() =>
+                    {
+                        capture::orientation::unavailable_mode(device)
+                    }
+                    other => other,
+                })?;
         let kind = capture::resolve_input_kind_in_mode(
             intent,
             device,

@@ -9,6 +9,7 @@ fn camera(entries: Vec<CapsEntry>) -> DiscoveredDevice {
 }
 fn pref(media: &'static str, portrait: bool) -> CameraPreference {
     CameraPreference {
+        opened: None,
         id: "/dev/video7".into(),
         identity: None,
         media,

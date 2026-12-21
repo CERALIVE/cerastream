@@ -147,6 +147,7 @@ pub(super) fn resolve_key(
                 return Err(Refused);
             }
             let owner = OrientationOwner {
+                opened: None,
                 id: device.id.clone(),
                 identity: identity.clone(),
                 family,
@@ -154,7 +155,7 @@ pub(super) fn resolve_key(
                 framerate: frame.framerate,
             };
             request.camera = Some(
-                orientation::preference(platform.kind, Some(device), &owner, dir)
+                orientation::preference(platform.kind, Some(device), &owner, Some(dir))
                     .map_err(|_| Refused)?,
             );
             let exact = orientation::resolve(device, &request)

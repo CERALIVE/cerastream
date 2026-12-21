@@ -15,6 +15,64 @@ use cerastream_ipc::EngineError::{self, SourceOrientationUnavailable as Unavaila
 
 pub(crate) use cerastream_core::sources::spec::CameraMode as ExactMode;
 
+pub(crate) fn selected<'a>(
+    params: &StartParams,
+    cameras: &'a [DiscoveredDevice],
+) -> Option<&'a DiscoveredDevice> {
+    cameras
+        .iter()
+        .find(|d| params.input_id.as_ref().is_none_or(|id| id == &d.id))
+}
+
+pub(crate) fn apply_camera_delta(
+    params: &mut StartParams,
+    delta: &cerastream_ipc::messages::ChangeConfigParams,
+    cameras: &[DiscoveredDevice],
+) {
+    let Some(device) = selected(params, cameras) else {
+        return;
+    };
+    let Some(owner) = &mut params.orientation_owner else {
+        return;
+    };
+    if !owns(&owner.id, &owner.identity, device) {
+        if device.id == owner.id && delta.input_mode.is_none() {
+            params.input_mode = None;
+        }
+        return;
+    }
+    owner.id.clone_from(&device.id);
+    if delta.resolution.is_some() || delta.framerate.is_some() || delta.input_mode.is_some() {
+        owner.opened = None;
+    }
+    if delta.resolution.is_some() {
+        owner.resolution.clone_from(&delta.resolution);
+    }
+    if delta.framerate.is_some() {
+        owner.framerate = delta.framerate;
+    }
+    if let Some(Some(mode)) = delta.input_mode {
+        owner.family = mode;
+    }
+}
+
+pub(crate) fn owns(id: &str, key: &Option<String>, device: &DiscoveredDevice) -> bool {
+    *key == identity(device)
+        && (id == device.id || device.serial.is_some() || device.hardware_serial.is_some())
+}
+
+pub(crate) fn remember(
+    params: &mut StartParams,
+    device: &DiscoveredDevice,
+    mode: Option<ExactMode>,
+) {
+    if let (Some(owner), Some(m)) = (&mut params.orientation_owner, mode) {
+        if owns(&owner.id, &owner.identity, device) {
+            owner.opened = Some((m.size.0, m.size.1, m.rate.0, m.rate.1));
+        }
+    }
+}
+
 pub(crate) fn matches_output(mode: ExactMode, size: (u32, u32), rate: Framerate) -> bool {
     mode.size == size && Some(mode.fps()) == rate_value(rate.fraction())
 }
@@ -32,16 +90,17 @@ pub(crate) fn preference(
     platform: HardwareKind,
     device: Option<&DiscoveredDevice>,
     owner: &OrientationOwner,
-    direction: SourceOrientation,
+    direction: Option<SourceOrientation>,
 ) -> Result<CameraPreference, EngineError> {
     let media = devices::family_media_type(
         devices::family_from_wire_kind(owner.family).ok_or(Unavailable)?,
     );
     Ok(CameraPreference {
+        opened: owner.opened,
         id: owner.id.clone(),
         identity: owner.identity.clone(),
         media,
-        portrait: direction == SourceOrientation::Portrait,
+        portrait: direction == Some(SourceOrientation::Portrait),
         resolution: owner
             .resolution
             .as_deref()
@@ -87,12 +146,13 @@ impl Engine {
         if params.orientation_owner.is_none() {
             params.source_orientation = None;
         } else {
-            configure(
+            let mode = configure(
                 self.platform,
                 params,
                 Some(device),
                 &mut session::resolve_overrides(params)?,
             )?;
+            remember(params, device, mode);
         }
         Ok(())
     }
@@ -119,6 +179,7 @@ fn owner(
         return Err(Unavailable);
     }
     Ok(Some(OrientationOwner {
+        opened: None,
         id: device.id.clone(),
         identity: identity(device),
         family,
@@ -133,9 +194,9 @@ pub(crate) fn configure(
     device: Option<&DiscoveredDevice>,
     request: &mut Overrides,
 ) -> Result<Option<ExactMode>, EngineError> {
-    let Some(direction) = params.source_orientation else {
+    if params.orientation_owner.is_none() && params.source_orientation.is_none() {
         return Ok(None);
-    };
+    }
     let mut owner = match &params.orientation_owner {
         Some(owner) => owner.clone(),
         None => {
@@ -148,25 +209,23 @@ pub(crate) fn configure(
             owner
         }
     };
-    if params.input_id.as_ref() == Some(&owner.id) {
-        if let Some(family) = params.input_mode {
-            owner.family = family;
-        }
-    }
     let active = device.filter(|d| params.input_id.as_ref().is_none_or(|id| *id == d.id));
-    request.camera = Some(preference(
-        platform,
-        active.filter(|d| d.id == owner.id),
-        &owner,
-        direction,
-    )?);
+    let original = active.filter(|d| owns(&owner.id, &owner.identity, d));
+    if let Some(original) = original {
+        owner.id.clone_from(&original.id);
+    }
+    // Output-only edits keep the established capture, not a new orientation
+    // request. Only a fresh selection needs the direction supplied at Start.
+    let direction = if owner.opened.is_none() {
+        params.source_orientation
+    } else {
+        None
+    };
+    request.camera = Some(preference(platform, original, &owner, direction)?);
     let Some(active) = active else {
         return Ok(None);
     };
-    if active.id == owner.id && identity(active) != owner.identity {
-        return Err(Unavailable);
-    }
-    if active.id == owner.id {
+    if original.is_some() {
         return resolve(active, request);
     }
     let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
@@ -201,7 +260,7 @@ pub(crate) fn target_mode(
     rank(
         device,
         media,
-        None,
+        Selection::Any,
         default,
         request,
         probe_deliverable_modes,
@@ -231,7 +290,7 @@ pub(crate) fn bound<'a>(
     request
         .camera
         .as_ref()
-        .filter(|p| p.id == device.id && p.identity == identity(device))
+        .filter(|p| owns(&p.id, &p.identity, device))
 }
 
 pub(crate) fn resolve(
@@ -270,17 +329,47 @@ fn choose(
     rank(
         device,
         p.media,
-        Some(p.portrait),
+        p.opened.map_or_else(
+            || Selection::Orientation(p.portrait),
+            |(w, h, n, d)| {
+                Selection::Established(ExactMode {
+                    size: (w, h),
+                    rate: (n, d),
+                })
+            },
+        ),
         p.default_size,
         request,
         verdict,
     )
+    .map_err(|error| {
+        if p.opened.is_some() {
+            unavailable_mode(device)
+        } else {
+            error
+        }
+    })
+}
+
+pub(crate) fn unavailable_mode(device: &DiscoveredDevice) -> EngineError {
+    crate::engine::held_devices::camera_unavailable(
+        &device.id,
+        cerastream_ipc::error::CaptureCause::UnsupportedFormat,
+        "does not offer the requested capture mode",
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Any,
+    Orientation(bool),
+    Established(ExactMode),
 }
 
 fn rank(
     device: &DiscoveredDevice,
     media: &str,
-    portrait: Option<bool>,
+    selection: Selection,
     default_size: cerastream_core::graph::Resolution,
     request: &Overrides,
     verdict: impl Fn(&DiscoveredDevice) -> DeliverableModes,
@@ -325,7 +414,7 @@ fn rank(
         if entry.media_type != media
             || w == 0
             || h == 0
-            || portrait.is_some_and(|want| (h > w) != want)
+            || matches!(selection,Selection::Orientation(want) if (h>w)!=want)
         {
             continue;
         }
@@ -344,6 +433,9 @@ fn rank(
         for rate in &entry.framerates {
             let Some(rate) = fraction(rate) else { continue };
             let mode = ExactMode { size: (w, h), rate };
+            if matches!(selection,Selection::Established(opened) if opened!=mode) {
+                continue;
+            }
             if max_rate.is_some_and(|limit| mode.fps() > limit)
                 || !camera.caps_entries.iter().any(|row| {
                     row.width.zip(row.height) == Some(mode.size)

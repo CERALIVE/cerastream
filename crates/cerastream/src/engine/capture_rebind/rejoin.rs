@@ -138,9 +138,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
-                if job.route_id != job.device.id {
-                    self.follow_orientation_owner(&mut inner, job);
-                }
+                self.follow_orientation_owner(&mut inner, job);
                 drop(inner);
                 edits.run(
                     Some(&self.kept_capture),
@@ -158,16 +156,14 @@ impl Engine {
     // Only a successfully attached, identity-verified successor may move
     // the binding. Rebuilds clone stream parameters, not the rejoined leg.
     fn follow_orientation_owner(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
-        let Some(identity) = crate::engine::capture::orientation::identity(&job.device) else {
-            return;
-        };
         let follow = |params: &mut cerastream_ipc::messages::StartParams| {
             let Some(owner) = params.orientation_owner.as_mut() else {
                 return;
             };
-            if owner.id == job.route_id && owner.identity.as_ref() == Some(&identity) {
+            if crate::engine::capture::orientation::owns(&owner.id, &owner.identity, &job.device) {
                 owner.id.clone_from(&job.device.id);
-                if params.input_id.as_ref() == Some(&job.route_id) {
+                if job.route_id != job.device.id && params.input_id.as_ref() == Some(&job.route_id)
+                {
                     params.input_id = Some(job.device.id.clone());
                 }
             }
@@ -184,6 +180,43 @@ impl Engine {
             follow(params);
         }
         self.known_good.lock().update_camera_bindings(follow);
+    }
+}
+
+impl CaptureRebindCtx {
+    // A replacement may already occupy the old route. In that case A is
+    // neither degraded nor a known route. Give only the uniquely identified
+    // returning owner an independent slot in the ordinary rejoin scheduler.
+    pub(super) fn reserve_returning_owner(
+        &mut self,
+        present: &[DiscoveredDevice],
+        degraded: &mut Vec<String>,
+        targets: &mut BTreeMap<String, CaptureLegTarget>,
+        switch: &gst::Element,
+    ) {
+        let Some(template) = self.builds.values().next() else {
+            return;
+        };
+        let build = template.leg_build();
+        let Some(owner) = build.overrides.camera.as_ref() else {
+            return;
+        };
+        if degraded.contains(&owner.id) {
+            return;
+        }
+        let mut matches = present
+            .iter()
+            .filter(|d| crate::engine::capture::orientation::bound(build.overrides, d).is_some());
+        let Some(device) = matches.next() else { return };
+        if matches.next().is_some() || targets.contains_key(&device.id) {
+            return;
+        }
+        let id = device.id.clone();
+        let returning = template.with_selected(id.clone());
+        self.builds.insert(id.clone(), returning);
+        self.identities.insert(id.clone(), stable_identity(device));
+        targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
+        degraded.push(id);
     }
 }
 

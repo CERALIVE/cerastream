@@ -681,6 +681,16 @@ impl Engine {
                     break;
                 }
             }
+            if let (Some(ctx), Some(switch), None) =
+                (&mut session.rebind, &session.switch, &session.composition)
+            {
+                ctx.reserve_returning_owner(
+                    &present,
+                    &mut session.degraded_inputs,
+                    &mut session.capture_targets,
+                    switch,
+                );
+            }
             let rejoins = dedupe_rejoins(plan_rejoins(
                 &session.degraded_inputs,
                 &present_identity,
@@ -718,23 +728,8 @@ impl Engine {
                     selected,
                     ..original
                 };
-                let mut request = original.overrides.clone();
-                if let Some(owner) = request
-                    .camera
-                    .as_mut()
-                    .filter(|p| p.id == route_id && p.id != device.id)
-                {
-                    if owner.identity.is_none()
-                        || owner.identity != super::capture::orientation::identity(device)
-                    {
-                        continue;
-                    }
-                    owner.id.clone_from(&device.id);
-                }
-                let source_build = CaptureLegBuild {
-                    overrides: &request,
-                    ..source_build
-                };
+                // plan_rejoins matched the route's current identity. A prior
+                // occupant's orientation must not veto this camera's move.
                 let (overrides, source_mode) = source_build.per_device(device);
                 let adjusted_build = CaptureLegBuild {
                     overrides: &overrides,

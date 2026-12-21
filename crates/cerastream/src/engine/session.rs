@@ -548,12 +548,9 @@ impl Engine {
 
     /// The capture device a Start selects: its `input_id`, else the first
     /// discovered one.
-    fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
+    pub(super) fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
         let devices = self.start_cameras(None);
-        params
-            .input_id
-            .as_deref()
-            .and_then(|id| devices.iter().find(|d| d.id == id))
+        orientation::selected(params, &devices)
             .or_else(|| devices.first())
             .cloned()
     }

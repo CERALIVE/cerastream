@@ -309,7 +309,7 @@ impl Engine {
 
         let mut merged = merge_delta(&base, &delta);
         self.apply_size(&delta, &mut merged, picture)?;
-        let projection = match &mut route {
+        let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
             None => super::intent::project(
                 &merged,
@@ -323,10 +323,18 @@ impl Engine {
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
         }
-        if projection.orientation_owner.is_some() && projection.input_id.is_some() {
+        if projection.orientation_owner.is_some() {
             let intent = super::capture::capture_intent_from_pipeline(&projection.pipeline)?;
             if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
-                self.picture_input(&projection, &self.build_cameras())?;
+                let cameras = self.build_cameras();
+                super::capture::orientation::apply_camera_delta(&mut projection, &delta, &cameras);
+                let input = self.picture_input(&projection, &cameras)?;
+                if let Some(device) = input.camera.as_ref() {
+                    super::capture::orientation::remember(&mut projection, device, input.exact);
+                }
+                merged
+                    .orientation_owner
+                    .clone_from(&projection.orientation_owner);
             }
         }
         let primary_input_id = if live_composition {

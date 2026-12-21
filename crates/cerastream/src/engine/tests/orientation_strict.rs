@@ -4,12 +4,15 @@ use cerastream_ipc::messages::ConfigChangePhase;
 use serde_json::json;
 use std::sync::OnceLock;
 
+#[path = "orientation_replacement.rs"]
+mod replacement;
+
 pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn native(id: &str) -> String {
-    if id == "rear" {
+    if matches!(id, "rear" | "backup") {
         let (w, h) = if LOST.load(Ordering::SeqCst) {
             (320, 240)
         } else {
@@ -34,6 +37,14 @@ fn device(id: &str, serial: &str, sizes: &[(u32, u32)]) -> DiscoveredDevice {
 const BOTH: [(u32, u32); 2] = [(1080, 1920), (1920, 1080)];
 
 async fn start(fixture: &Fixture, rear: (u32, u32)) -> (Arc<Engine>, DiscoveredDevice) {
+    start_with(fixture, "rear", rear).await
+}
+
+async fn start_with(
+    fixture: &Fixture,
+    backup_id: &str,
+    rear: (u32, u32),
+) -> (Arc<Engine>, DiscoveredDevice) {
     REAR.set(rear).unwrap();
     MODES
         .set(
@@ -53,7 +64,7 @@ async fn start(fixture: &Fixture, rear: (u32, u32)) -> (Arc<Engine>, DiscoveredD
     let mut engine = fixture.routed_engine(AudioBackend::Alsa);
     fixture.set_transport(&mut engine, Arc::new(StubTransport));
     let front = device("front", "serial-A", &BOTH);
-    let rear = device("rear", "serial-B", &[rear]);
+    let rear = device(backup_id, "serial-B", &[rear]);
     *engine.device_registry_guard() = registry_with_devices(vec![front, rear.clone()]);
     let params=serde_json::from_value(json!({
         "pipeline":"v4l_mjpeg","input_id":"front","picture_shape":"vertical","source_orientation":"portrait",
@@ -79,13 +90,17 @@ async fn start(fixture: &Fixture, rear: (u32, u32)) -> (Arc<Engine>, DiscoveredD
 }
 
 async fn check(engine: &Engine, id: &str, size: (u32, u32)) {
+    check_output(engine, id, size, "1080x1920").await
+}
+
+async fn check_output(engine: &Engine, id: &str, size: (u32, u32), output: &str) {
     let mode = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let mode = {
                 let inner = engine.inner.lock();
                 let session = inner.session.as_ref().unwrap();
                 assert_eq!(session.active, id);
-                assert_eq!(session.encode_resolution, "1080x1920");
+                assert_eq!(session.encode_resolution, output);
                 session
                     .legs
                     .iter()
