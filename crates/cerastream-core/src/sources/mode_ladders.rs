@@ -44,16 +44,21 @@ use super::device::{CapsEntry, CapsSummary, DiscoveredDevice};
 /// keeps its advertised ordering — which `modes[0]` precedence depends on —
 /// byte-identical.
 pub fn carry_mode_ladders(fresh: &mut DiscoveredDevice, previous: &DiscoveredDevice) {
-    let restored: Vec<CapsEntry> = previous
-        .caps_entries
-        .iter()
-        .filter(|entry| !advertises(&fresh.caps_entries, &entry.media_type))
-        .cloned()
-        .collect();
-    if restored.is_empty() {
+    let observed = fresh.caps_entries.len();
+    for (index, entry) in previous.caps_entries.iter().enumerate() {
+        if advertises(&fresh.caps_entries[..observed], &entry.media_type) {
+            continue;
+        }
+        if let Some(detail) = previous.caps_details.get(&index) {
+            fresh
+                .caps_details
+                .insert(fresh.caps_entries.len(), detail.clone());
+        }
+        fresh.caps_entries.push(entry.clone());
+    }
+    if fresh.caps_entries.len() == observed {
         return;
     }
-    fresh.caps_entries.extend(restored);
     fresh.caps_summary = CapsSummary::from_entries(&fresh.caps_entries);
 }
 

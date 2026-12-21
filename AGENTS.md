@@ -63,13 +63,13 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
 | Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
-| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest](docs/notes/rtmp-srt-pull.md) |
+| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest return](docs/notes/rtmp-srt-pull.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
 | Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
-| RK3588 normalization [EXISTS] | [Island requirement](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
+| RK3588 normalization [EXISTS] | [Island and picture fit](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
 | Composition graph [EXISTS] | [RK3588 session mode](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
 | Composition primary loss | [Primary-loss fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
@@ -77,7 +77,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
 | Held capture devices | [libuvc presence contract](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
 | Preview errors / timeline | [Idle errors, WebRTC liveness, fMP4 [EXISTS]](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
-| Preview geometry | [IDLE PREVIEW GEOMETRY (2026-07-31) [EXISTS]](docs/agents/idle-preview-geometry-2026-07-31.md) |
+| Output size and idle modes | [Idle preview geometry [EXISTS]](docs/agents/idle-preview-geometry-2026-07-31.md) |
 | Audio-meter stuck release | [Quarantined, never abandoned [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
 | Cross-cutting safety and wire obligations | [ANTI-PATTERNS](docs/agents/anti-patterns.md) |
 | Spool / backlog / live RAM sizing | [Ring sizing](docs/EGRESS.md#ram-catch-up-window), [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](docs/agents/egress-spool-ring-tasks-2932.md) |

@@ -11,7 +11,9 @@ use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::properties::preflight_element;
-use cerastream_core::graph::{ElementSpec, Framerate, Overrides, Resolution};
+use cerastream_core::graph::ElementSpec;
+#[cfg(test)]
+use cerastream_core::graph::{Framerate, Overrides};
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_hal::platform::Slot;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
@@ -372,11 +374,16 @@ pub(in crate::engine) fn reach_ready_trial(engine: &Engine) {
     }
 }
 
-pub(crate) fn composition_caps(overrides: &Overrides, format: &str) -> String {
-    let (width, height) = overrides.resolution.map_or((640, 480), Resolution::dims);
-    let framerate = overrides.framerate.map_or("30/1", Framerate::fraction);
+pub(crate) fn composition_caps(
+    output: impl Into<super::encode::OutputGeometry>,
+    format: &str,
+) -> String {
+    let output = output.into();
+    let (width, height) = output.size;
+    let framerate = output.framerate.fraction();
+    let par = cerastream_core::graph::normalization::pixel_aspect(true);
     format!(
-        "video/x-raw(memory:DMABuf),format={format},width={width},height={height},framerate={framerate},interlace-mode=progressive"
+        "video/x-raw(memory:DMABuf),format={format}{par},width={width},height={height},framerate={framerate},interlace-mode=progressive"
     )
 }
 

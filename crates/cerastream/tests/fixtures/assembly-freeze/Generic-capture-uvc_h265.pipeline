@@ -4,9 +4,9 @@
 #2 h265parse config-interval=-1
 #3 avdec_h265
 #4 videoconvert
-#5 videoscale
+#5 videoscale add-borders=true
 #6 videorate
-#7 capsfilter caps=video/x-raw,format=I420,width=1920,height=1080,framerate=30/1
+#7 capsfilter caps=video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1920,height=1080,framerate=30/1
 #8 queue
 # links (from[:pad] -> to[:pad])
 0 -> 1

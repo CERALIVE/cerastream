@@ -1,9 +1,9 @@
 # elements (index: factory [name=…] [role=…] props…)
 #0 v4l2src role=video_source device=/dev/video0
 #1 videoconvert
-#2 videoscale
+#2 videoscale add-borders=true
 #3 videorate
-#4 capsfilter caps=video/x-raw,format=I420,width=1920,height=1080,framerate=30/1
+#4 capsfilter caps=video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1920,height=1080,framerate=30/1
 #5 queue
 # links (from[:pad] -> to[:pad])
 0 -> 1

@@ -1402,6 +1402,10 @@ mod spool_coordination_tests;
 #[path = "engine/tests/capture_source.rs"]
 mod capture_source_tests;
 
+#[cfg(test)]
+#[path = "engine/tests/picture_shape.rs"]
+mod picture_shape;
+
 /// Todo 35 (L6) — capture-leg resilience. The characterization proves the
 /// fatal-signal-less-leg bug (one `not-negotiated` leg fails the whole switched
 /// pipeline); the behavior tests prove the probe-before-splice degrade policy

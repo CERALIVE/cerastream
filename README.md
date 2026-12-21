@@ -48,6 +48,8 @@ shutdown, is in [docs/SERVICE.md](docs/SERVICE.md).
 - [docs/PIPELINES.md](docs/PIPELINES.md): the generated pipeline catalog.
 - [docs/PIPELINE-GRAPH-BUILDER.md](docs/PIPELINE-GRAPH-BUILDER.md): how the typed graph builder assembles pipelines.
 - [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery.
+- [Capture and output sizes](docs/agents/idle-preview-geometry-2026-07-31.md): how idle preview checks the saved mode against the camera's deliverable modes.
+- [Picture shape](docs/agents/rk3588-capture-normalization-requires-the-island.md): black borders preserve input proportions on software scalers and on RK3588 with a fit-capable converter. Older plugins keep their previous behavior.
 - [docs/PREVIEW.md](docs/PREVIEW.md): CeraUI proxies the loopback preview WebSocket (16 connections across all tiers).
 - [docs/EGRESS.md](docs/EGRESS.md): the egress spool ring.
 - [docs/adr/](docs/adr/): architecture decision records.
@@ -99,7 +101,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 | [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory |
 | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
-| [`docs/notes/rtmp-srt-pull.md`](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest from the on-device gateway: SRT redials, and black standby until an SRT publisher returns |
+| [`docs/notes/rtmp-srt-pull.md`](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, black standby and how a returning publisher keeps its own color labels |
 | [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
 | [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |
 | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |

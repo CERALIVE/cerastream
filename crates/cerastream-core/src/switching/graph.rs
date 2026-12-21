@@ -418,6 +418,7 @@ fn build_leg(
 ) -> Result<Leg, GraphError> {
     let convert = make("videoconvert")?;
     let scale = make("videoscale")?;
+    scale.set_property_checked("add-borders", true)?;
     let rate = make("videorate")?;
     let capsfilter = make("capsfilter")?;
     let caps = gst::Caps::from_str_checked(output_caps)?;

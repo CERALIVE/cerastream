@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gstreamer as gst;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::{Overrides, Resolution, VideoCodec};
+use cerastream_core::graph::{Overrides, VideoCodec};
 use cerastream_core::sources::{DiscoveredDevice, InputKind};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
@@ -37,8 +37,8 @@ impl Engine {
         resolved: &ResolvedEncode,
         input_mode: Option<CaptureFamily>,
     ) -> Result<CompositionInputs, EngineError> {
-        let primary_caps = composition_caps(&resolved.overrides, COMPOSITOR_PIXEL_FORMAT);
-        let secondary_caps = composition_caps(&resolved.overrides, SECONDARY_PIXEL_FORMAT);
+        let primary_caps = composition_caps(resolved.output, COMPOSITOR_PIXEL_FORMAT);
+        let secondary_caps = composition_caps(resolved.output, SECONDARY_PIXEL_FORMAT);
         let primary_build = CaptureLegBuild {
             out_caps: &primary_caps,
             intent: resolved.intent,
@@ -59,10 +59,7 @@ impl Engine {
             video: resolved.video,
             input_mode: None,
         };
-        let frame = resolved
-            .overrides
-            .resolution
-            .map_or((640, 480), Resolution::dims);
+        let frame = resolved.output.size;
         let primary_target = CaptureLegTarget::Compositor {
             element: compositor.clone(),
             pad_index: PRIMARY_PAD_INDEX,

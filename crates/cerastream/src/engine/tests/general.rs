@@ -395,7 +395,7 @@ fn unsupported_resolution_or_framerate_is_typed_params_invalid() {
 fn absent_encode_fields_keep_prior_defaults() {
     assert_eq!(
         leg_output_caps(&Overrides::default(), HardwareKind::Generic),
-        OUTPUT_CAPS
+        "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=640,height=480,framerate=30/1"
     );
     assert_eq!(
         default_video_codec(PlatformProfile::Generic),
@@ -2886,7 +2886,7 @@ fn network_video_branch_requests_a_switch_sink_pad() {
     let caps = gstreamer::Caps::from_str(OUTPUT_CAPS).expect("output caps");
 
     let before = switch.sink_pads().len();
-    let (head, switch_pad) = super::build_network_video_branch(
+    let (head, switch_pad, rate) = super::build_network_video_branch(
         &pipeline,
         &switch,
         &caps,
@@ -2894,6 +2894,11 @@ fn network_video_branch_requests_a_switch_sink_pad() {
         super::platform_plan::PlatformPlan::new(HardwareKind::Generic),
     )
     .expect("network video branch splices into the switch");
+    assert_eq!(rate.factory().unwrap().name(), "videorate");
+    assert_eq!(
+        rate.parent().unwrap(),
+        pipeline.clone().upcast::<gstreamer::Object>()
+    );
 
     assert_eq!(
         switch.sink_pads().len(),

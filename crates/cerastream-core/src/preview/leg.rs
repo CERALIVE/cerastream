@@ -195,14 +195,15 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     spec.link(tee, valve);
     let queue = spec.push(leaky_queue(names::QUEUE));
     spec.link(valve, queue);
-    let scale = spec.push(named(opts.scaler, names::SCALE));
+    let scale = spec.push(crate::graph::normalization::scaler(opts.scaler).with_name(names::SCALE));
     spec.link(queue, scale);
     let caps = spec.push({
         let format = matches!(&opts.encode, PreviewEncode::Hardware { .. })
             .then_some(",format=NV12")
             .unwrap_or_default();
+        let par = crate::graph::normalization::pixel_aspect(opts.scaler == "rgaconvert");
         let mut c = ElementSpec::caps(&format!(
-            "video/x-raw,width={},height={}{}",
+            "video/x-raw,width={},height={}{}{par}",
             opts.width, opts.height, format
         ));
         c.name = Some(names::CAPS.to_string());

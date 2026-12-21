@@ -109,6 +109,7 @@ pub(in crate::engine) struct SrtLeg {
     unit: SrtUnit,
     flow: Arc<VideoFlow>,
     video: gst::Pad,
+    rate: gst::Element,
     audio: Option<gst::Pad>,
     lost: bool,
     rebuild: bool,
@@ -122,6 +123,7 @@ impl SrtLeg {
         id: String,
         input: SrtInput,
         video: gst::Pad,
+        rate: gst::Element,
     ) -> Result<Self, EngineError> {
         let flow = Arc::new(VideoFlow::default());
         let frames = Arc::clone(&flow);
@@ -138,6 +140,7 @@ impl SrtLeg {
             unit,
             flow,
             video,
+            rate,
             audio: None,
             lost: false,
             rebuild: false,
@@ -182,6 +185,11 @@ impl SrtLeg {
     }
 
     #[cfg(test)]
+    pub(in crate::engine) fn replace_rate(&mut self, rate: gst::Element) -> gst::Element {
+        std::mem::replace(&mut self.rate, rate)
+    }
+
+    #[cfg(test)]
     pub(in crate::engine) fn is_lost(&self) -> bool {
         self.lost
     }
@@ -214,6 +222,7 @@ struct SrtJob {
     input: SrtInput,
     flow: Arc<VideoFlow>,
     video: gst::Pad,
+    rate: gst::Element,
     audio: Option<gst::Pad>,
 }
 
@@ -346,6 +355,7 @@ impl Engine {
             input: srt.input.clone(),
             flow: Arc::clone(&srt.flow),
             video: srt.video.clone(),
+            rate: srt.rate.clone(),
             audio: srt.audio.clone(),
         });
         session.srt = Some(srt);
@@ -401,6 +411,7 @@ impl Engine {
             codec.forget();
         }
         let unit = match SrtUnit::build(&job.input).and_then(|unit| {
+            reset_video_rate(&job.rate)?;
             add_unit(&job.pipeline, &unit, &job.video, job.audio.as_ref())?;
             Ok(unit)
         }) {
@@ -441,6 +452,15 @@ impl Engine {
     }
 }
 
+// Across a long gap videorate can push the new picture under the held
+// picture's caps. Clear both while the reader is disconnected.
+fn reset_video_rate(rate: &gst::Element) -> Result<(), EngineError> {
+    rate.set_state(gst::State::Ready)
+        .map_err(|error| EngineError::Internal(format!("reset SRT video rate: {error}")))?;
+    rate.sync_state_with_parent()
+        .map_err(|error| EngineError::Internal(format!("resume SRT video rate: {error}")))
+}
+
 /// Added and linked before it starts, so nothing it sends can find an open end.
 fn add_unit(
     pipeline: &gst::Pipeline,
@@ -470,6 +490,48 @@ fn link_output(unit: &SrtUnit, name: &str, sink: &gst::Pad) -> Result<(), Engine
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_rate_reset_or_resume_refuses_the_return() {
+        gst::init().unwrap();
+        for failure in ["paused-to-ready", "ready-to-paused"] {
+            let pipeline = gst::Pipeline::new();
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("async", false)
+                .build()
+                .unwrap();
+            pipeline.add(&sink).unwrap();
+            pipeline.set_state(gst::State::Playing).unwrap();
+            sink.set_property_from_str_checked("state-error", failure)
+                .unwrap();
+            let result = reset_video_rate(&sink);
+            sink.set_property_from_str_checked("state-error", "none")
+                .unwrap();
+            pipeline.set_state(gst::State::Null).unwrap();
+            assert!(matches!(result, Err(EngineError::Internal(_))), "{failure}");
+        }
+    }
+
+    #[test]
+    fn rate_reset_keeps_the_adapter_open_and_matches_its_parent() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .build()
+            .unwrap();
+        pipeline.add(&sink).unwrap();
+        pipeline.set_state(gst::State::Paused).unwrap();
+        sink.set_property_from_str_checked("state-error", "ready-to-null")
+            .unwrap();
+        let result = reset_video_rate(&sink);
+        let state = sink.current_state();
+        sink.set_property_from_str_checked("state-error", "none")
+            .unwrap();
+        pipeline.set_state(gst::State::Null).unwrap();
+        result.unwrap();
+        assert_eq!(state, gst::State::Paused);
+    }
 
     fn at(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)

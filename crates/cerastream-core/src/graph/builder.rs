@@ -342,7 +342,7 @@ pub fn build_capture_leg(
         }
         s.push(norm.converter_element());
         if norm.converter == "videoconvert" {
-            s.push(ElementSpec::new("videoscale"));
+            s.push(super::normalization::scaler("videoscale"));
         }
         s.push(ElementSpec::new("videorate"));
         s.caps(norm.out_caps);

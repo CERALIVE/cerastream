@@ -223,7 +223,7 @@ fn output_caps(platform: HardwareKind) -> String {
     )
 }
 
-fn capture_kinds() -> [InputKind; 5] {
+pub(super) fn capture_kinds() -> [InputKind; 5] {
     [
         InputKind::HdmiV4l2 {
             device: "/dev/video0".to_string(),
@@ -250,7 +250,7 @@ fn capture_kinds() -> [InputKind; 5] {
     ]
 }
 
-fn decoders(platform: HardwareKind) -> Vec<DetectedDecoder> {
+pub(super) fn decoders(platform: HardwareKind) -> Vec<DetectedDecoder> {
     use DecoderClass::{Hardware, Software};
     let candidates: &[(&str, DecoderClass)] = match platform {
         HardwareKind::Generic => &[

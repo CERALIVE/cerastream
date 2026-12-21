@@ -98,6 +98,10 @@ impl Gateway {
     }
 
     fn publish(&mut self, media: Media) -> bool {
+        self.publish_size(media, (320, 180))
+    }
+
+    fn publish_size(&mut self, media: Media, (width, height): (u32, u32)) -> bool {
         let video = if media.h265 {
             "x265enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bitrate=500 ! h265parse config-interval=-1"
         } else {
@@ -113,7 +117,7 @@ impl Gateway {
         let listed = if late { "" } else { "! mux." };
         let description = format!(
             "videotestsrc is-live=true pattern=white \
-               ! video/x-raw,format=I420,width=320,height=180,framerate=30/1 \
+               ! video/x-raw,format=I420,width={width},height={height},framerate=30/1 \
                ! {video} ! valve name=video drop={late} ! queue name=listed {listed} {sound} \
              mpegtsmux name=mux alignment=7 ! valve name=media \
                ! srtsink uri=srt://127.0.0.1:{}?mode=listener wait-for-connection=false",
@@ -300,8 +304,15 @@ impl Program {
     }
 
     async fn try_start(port: u16) -> Result<Self, EngineError> {
+        Self::start_with(port, params("srt"), None).await
+    }
+
+    async fn start_with(
+        port: u16,
+        params: StartParams,
+        samples: Option<mpsc::Sender<(gst::Caps, [u8; 3])>>,
+    ) -> Result<Self, EngineError> {
         let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
-        let params = params("srt");
         let (picture, pictures) = mpsc::channel();
         let (sound, sounds) = mpsc::channel();
         let (delay, delays) = mpsc::channel();
@@ -313,6 +324,7 @@ impl Program {
             session.transport = Arc::new(NullTransport);
             session.srt.as_mut().expect("an SRT input").retarget(port);
             let (picture, delay) = (picture.clone(), delay.clone());
+            let samples = samples.clone();
             session
                 .pipeline
                 .by_name(VIDEO_SWITCH_NAME)
@@ -330,7 +342,16 @@ impl Program {
                         .unwrap();
                     let _ = delay.send(now.mseconds() as i64 - stamp.mseconds() as i64);
                     let frame = buffer.map_readable().unwrap();
-                    let luma = &frame[..4096];
+                    // The first rows may be a letterbox, not standby.
+                    let caps = pad.current_caps().unwrap();
+                    let video = gstreamer_video::VideoInfo::from_caps(&caps).unwrap();
+                    let middle = video.height() as usize / 2 * video.stride()[0] as usize;
+                    if let Some(samples) = &samples {
+                        let width = video.width() as usize;
+                        let row = &frame[middle..middle + width];
+                        let _ = samples.send((caps, [row[0], row[width / 2], row[width - 1]]));
+                    }
+                    let luma = &frame[middle..middle + 4096];
                     let mean = luma.iter().map(|y| u32::from(*y)).sum::<u32>() / 4096;
                     let _ = picture.send(match mean {
                         200.. => Picture::Publisher,
@@ -505,6 +526,197 @@ impl Drop for Program {
             let _ = session.pipeline.set_state(gst::State::Null);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_returning_frame_has_the_new_colour_before_switch_selection() {
+    let mut gateway = Gateway::publishing();
+    let mut request = params("srt");
+    request.resolution = Some("1280x720".into());
+    let (send, frames) = mpsc::channel();
+    let program = Program::start_with(gateway.port, request, Some(send))
+        .await
+        .unwrap();
+    let publisher = |color| {
+        format!("video/x-raw,format=I420,width=1280,height=720,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive,multiview-mode=mono,colorimetry={color},multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff")
+            .parse::<gst::Caps>()
+            .unwrap()
+    };
+    assert_eq!(
+        frames.recv_timeout(BOUND).unwrap(),
+        (publisher("bt601"), [235; 3])
+    );
+    gateway.leave();
+    program.wait_for(Picture::Black, "standby after the SD publisher");
+
+    // The inactive switch may discard this frame. Observe the first buffer
+    // entering its SRT pad, not whichever one happens to win the switch.
+    let input = program.in_session(|session| session.leg_pad(SRT_LEG).unwrap().clone());
+    let (tx, first) = mpsc::channel();
+    input
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let buffer = info.buffer().unwrap();
+            let image = buffer.map_readable().unwrap();
+            let row = &image[360 * 1280..361 * 1280];
+            let _ = tx.send((pad.current_caps(), [row[0], row[640], row[1279]]));
+            gst::PadProbeReturn::Remove
+        })
+        .unwrap();
+    assert!(gateway.publish_size(H264_WITH_SOUND, (1080, 1920)));
+    let observed = first.recv_timeout(BOUND);
+    program.stop().await;
+    let (caps, luma) = observed.unwrap();
+    assert_eq!(luma, [16, 235, 16]);
+    assert_eq!(caps, Some(publisher("bt709")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_adapter_without_a_parent_cannot_admit_the_next_reader() {
+    gst::init().unwrap();
+    let rate = gst::ElementFactory::make("videorate").build().unwrap();
+    refused_return(rate, |rate| {
+        rate.set_state(gst::State::Null).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_adapter_that_fails_to_reset_cannot_admit_the_next_reader() {
+    use cerastream_core::graph::properties::CheckedPropertyExt;
+
+    gst::init().unwrap();
+    let parent = gst::Pipeline::new();
+    let rate = gst::ElementFactory::make("fakesink")
+        .property("async", false)
+        .build()
+        .unwrap();
+    parent.add(&rate).unwrap();
+    parent.set_state(gst::State::Playing).unwrap();
+    rate.set_property_from_str_checked("state-error", "paused-to-ready")
+        .unwrap();
+    refused_return(rate, |rate| {
+        rate.set_property_from_str_checked("state-error", "none")
+            .unwrap();
+        parent.set_state(gst::State::Null).unwrap();
+    })
+    .await;
+}
+
+async fn refused_return(rate: gst::Element, cleanup: impl FnOnce(gst::Element)) {
+    let gateway = Gateway::publishing();
+    let mut program = Program::start(&gateway).await;
+    program.end_ticks();
+    let old = program.unit();
+    let original =
+        program.change_session(|session| session.srt.as_mut().unwrap().replace_rate(rate.clone()));
+    let video = old.static_pad("video").unwrap();
+    let inlet = video.peer().unwrap();
+    let readers = || {
+        program.in_session(|session| {
+            session
+                .pipeline
+                .children()
+                .into_iter()
+                .filter_map(|child| child.downcast::<SrtUnit>().ok())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(readers(), std::slice::from_ref(&old));
+    let tick_until = |done: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + BOUND;
+        loop {
+            program.engine.network_ingest_tick();
+            if done() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero());
+            program.pictures.recv_timeout(left).unwrap();
+        }
+    };
+    // Pre-release the barrier so the synchronous tick returns after exactly
+    // one attach attempt, even if closing the old reader took several ticks.
+    let next_attach = || {
+        let (mut entered, resume) = program.hold("srt-attach", true);
+        resume.send(()).unwrap();
+        tick_until(&mut || entered.try_recv().is_ok());
+    };
+    let target = video.downcast::<gst::GhostPad>().unwrap().target().unwrap();
+    target.push_event(gst::event::Eos::new());
+    next_attach();
+    program.change_session(|session| session.srt.as_mut().unwrap().replace_rate(original));
+    cleanup(rate);
+    let unit = program.unit();
+    let closed = old.parent().is_none();
+    let rebuilding = program.in_session(|session| session.srt.as_ref().unwrap().is_rebuilding());
+    let active = program.active().0;
+    assert!(inlet.peer().is_none());
+    assert!(readers().is_empty());
+    assert_eq!(unit, old);
+    assert!(closed);
+    assert!(rebuilding);
+    assert_eq!(active, STANDBY_LEG_ID);
+    program.wait_for(Picture::Black, "the refused reader is off air");
+    next_attach();
+    let replacement = program.unit();
+    assert_ne!(replacement, old);
+    assert_eq!(readers(), std::slice::from_ref(&replacement));
+    assert_eq!(inlet.peer(), Some(replacement.static_pad("video").unwrap()));
+    assert!(!program.in_session(|session| session.srt.as_ref().unwrap().is_rebuilding()));
+    tick_until(&mut || program.active().0 == SRT_LEG);
+    program.forget_pictures();
+    program.wait_for(Picture::Publisher, "the retry reaches the program");
+    assert_eq!(program.unit(), replacement);
+    program.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picture_shape_survives_a_portrait_publisher_return() {
+    let mut gateway = Gateway::publishing();
+    let mut request = params("srt");
+    request.resolution = Some("1280x720".into());
+    let (send, frames) = mpsc::channel();
+    let program = Program::start_with(gateway.port, request, Some(send))
+        .await
+        .unwrap();
+    // Program fields stay fixed. Source metadata is not interchangeable:
+    // the SD publisher is BT.601, the HD publisher and standby are BT.709.
+    let output = "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1280,height=720,framerate=30/1,interlace-mode=progressive,multiview-mode=mono";
+    let publisher = |color| {
+        format!(
+            "{output},colorimetry={color},multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff"
+        )
+        .parse::<gst::Caps>()
+        .unwrap()
+    };
+    let standby = format!("{output},colorimetry=bt709")
+        .parse::<gst::Caps>()
+        .unwrap();
+    let (initial, picture) = frames.recv_timeout(BOUND).unwrap();
+    assert_eq!(picture, [235; 3]);
+    assert_eq!(initial, publisher("bt601"));
+    let until =
+        |target: [u8; 3], previous: [u8; 3], previous_caps: &gst::Caps, next_caps: &gst::Caps| {
+            let deadline = std::time::Instant::now() + BOUND;
+            loop {
+                let (caps, pixels) = frames
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap();
+                if pixels == target {
+                    assert_eq!(&caps, next_caps);
+                    break;
+                }
+                assert_eq!(&caps, previous_caps);
+                assert_eq!(pixels, previous);
+            }
+        };
+    gateway.leave();
+    until([16; 3], [235; 3], &initial, &standby);
+    assert_eq!(program.active().0, STANDBY_LEG_ID);
+    assert!(gateway.publish_size(H264_WITH_SOUND, (1080, 1920)));
+    until([16, 235, 16], [16; 3], &standby, &publisher("bt709"));
+    assert_eq!(program.active().0, SRT_LEG);
+    program.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -931,7 +1143,7 @@ fn a_ten_minute_gap_is_not_filled_with_copies() {
     pipeline.add_many([&switch, &sink]).unwrap();
     switch.link(&sink).unwrap();
     let caps = "video/x-raw,format=I420,width=320,height=180,framerate=30/1";
-    let (head, pad) = super::network::build_network_video_branch(
+    let (head, pad, _) = super::network::build_network_video_branch(
         &pipeline,
         &switch,
         &caps.parse().unwrap(),

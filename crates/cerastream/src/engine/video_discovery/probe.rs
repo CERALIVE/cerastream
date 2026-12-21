@@ -9,8 +9,7 @@ use std::os::{
 };
 
 use cerastream_core::sources::{
-    any_degenerate, dv_timings::probe_dv_timings_fd, monitor::caps_to_entries, DiscoveredDevice,
-    DvProbe,
+    any_degenerate, dv_timings::probe_dv_timings_fd, DiscoveredDevice, DvProbe,
 };
 use gst::prelude::*;
 use gstreamer as gst;
@@ -121,7 +120,7 @@ fn query(
         }
         row.platform_hints.driver = text(&native.driver);
         row.platform_hints.bus = text(&native.bus);
-        let mut row = row.with_caps_entries(caps_to_entries(&caps));
+        let mut row = row.with_probed_caps(&caps);
         if any_degenerate(&row.caps_entries) {
             // SAFETY: src owns this descriptor and stays READY until the query returns.
             row.dv_timings = Some(probe_dv_timings_fd(unsafe { BorrowedFd::borrow_raw(fd) }));

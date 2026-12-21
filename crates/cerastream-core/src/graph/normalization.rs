@@ -3,11 +3,50 @@
 //! `fallbackswitch` requires every leg to present identical caps, so each leg
 //! ends in convert → scale → rate → capsfilter. This type carries WHICH
 //! converter that chain uses, on which memory path, and to which caps. The
-//! values are opaque here on purpose: the platform half of the decision lives in
-//! `cerastream-hal` (`CaptureNormalization`), and this crate never names a board
-//! or a vendor element.
+//! platform selects the converter; its installed version determines whether
+//! square output pixels are safe.
 
 use super::spec::{ElementSpec, GraphSpec};
+
+// An older converter stretches the frame. Never pin square pixels on that
+// path: the caps and the converter property must change together.
+#[cfg(feature = "gst")]
+static RGA_FIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    use gstreamer::prelude::*;
+    let available = gstreamer::init().is_ok()
+        && gstreamer::ElementFactory::make("rgaconvert")
+            .build()
+            .is_ok_and(|element| element.find_property("fit").is_some());
+    if !available {
+        crate::jlog!(
+            Info,
+            "rgaconvert fit unavailable; retaining legacy picture scaling"
+        );
+    }
+    available
+});
+
+#[cfg(not(feature = "gst"))]
+static RGA_FIT: &bool = &false;
+
+#[must_use]
+pub fn pixel_aspect(rga: bool) -> &'static str {
+    if rga && !*RGA_FIT {
+        ""
+    } else {
+        ",pixel-aspect-ratio=1/1"
+    }
+}
+
+#[must_use]
+pub fn scaler(factory: &str) -> ElementSpec {
+    let element = ElementSpec::new(factory);
+    match factory {
+        "videoscale" => element.prop("add-borders", "true"),
+        "rgaconvert" if *RGA_FIT => element.prop("fit", "true"),
+        _ => element,
+    }
+}
 
 /// The converter, memory contract, and shared output caps one capture leg is
 /// reconciled to.
@@ -40,7 +79,7 @@ impl<'a> LegNormalization<'a> {
     pub(crate) fn converter_element(&self) -> ElementSpec {
         self.converter_properties
             .iter()
-            .fold(ElementSpec::new(self.converter), |element, (key, value)| {
+            .fold(scaler(self.converter), |element, (key, value)| {
                 element.prop(key, (*value).to_string())
             })
     }

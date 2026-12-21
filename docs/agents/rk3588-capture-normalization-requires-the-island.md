@@ -2,6 +2,17 @@
 
 ## RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND [EXISTS]
 
+**Picture shape [PARTIAL: host graphs and software pixels].** Capture, network,
+standby, composition and preview use square output pixels when the installed
+`rgaconvert` exposes `fit`. A single process-wide property check gates both
+`fit=true` and the pixel aspect field. Older plugins keep their previous caps
+and scaling. The READY trial below still controls converter admission.
+Exact-match HDMI still bypasses conversion. Each composition input fits before
+layout, not inside the final window. Portable `videoscale` paths explicitly
+enable black borders. Source color metadata remains independent of geometry.
+See `engine/tests/picture_shape.rs`, `picture_shape_rga.rs` and
+`srt_ingest_standby.rs`. The fake converter does not qualify board pixels.
+
 The appsink-terminated capture probe has no downstream encoder pool. Its
 `capture/probe_caps.rs` adapter requests explicit DMA-BUF output after RGA in a
 cloned graph, so the converter creates its own pool. Source caps, software legs
