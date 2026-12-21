@@ -24,6 +24,8 @@ or frame rate. Only the chosen camera keeps the preference during recovery,
 even if another camera takes its old device ID first. Apply checks the
 selected camera's own modes before stopping the running stream, including
 when the engine chooses the camera automatically.
+After a manual switch, changing the output shape keeps the camera format,
+size and frame rate already on air.
 
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.

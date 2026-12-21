@@ -148,6 +148,7 @@ impl Engine {
             if let Some(mut route) = recovery::select(&inner, delta, &cameras)? {
                 merged = route.candidate(delta, &mut merged)?;
             }
+            session.remember_running_cameras(&mut merged);
             (picture, merged)
         };
         capture::orientation::apply_camera_delta(&mut params, delta, &cameras);

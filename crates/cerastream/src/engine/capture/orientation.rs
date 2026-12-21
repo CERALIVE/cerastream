@@ -14,6 +14,7 @@ use cerastream_ipc::messages::{
 use cerastream_ipc::EngineError::{self, SourceOrientationUnavailable as Unavailable};
 
 pub(crate) use cerastream_core::sources::spec::CameraMode as ExactMode;
+mod running;
 
 pub(crate) fn selected<'a>(
     params: &StartParams,
@@ -35,6 +36,7 @@ pub(crate) fn apply_camera_delta(
     let Some(owner) = &mut params.orientation_owner else {
         return;
     };
+    running::apply_delta(owner, delta, device);
     if !owns(&owner.id, &owner.identity, device) {
         if device.id == owner.id && delta.input_mode.is_none() {
             params.input_mode = None;
@@ -179,6 +181,7 @@ fn owner(
         return Err(Unavailable);
     }
     Ok(Some(OrientationOwner {
+        running: Vec::new(),
         opened: None,
         id: device.id.clone(),
         identity: identity(device),
@@ -222,10 +225,11 @@ pub(crate) fn configure(
         None
     };
     request.camera = Some(preference(platform, original, &owner, direction)?);
+    request.running_cameras = running::bindings(&owner);
     let Some(active) = active else {
         return Ok(None);
     };
-    if original.is_some() {
+    if bound(request, active).is_some() {
         return resolve(active, request);
     }
     let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
@@ -288,9 +292,10 @@ pub(crate) fn bound<'a>(
     device: &DiscoveredDevice,
 ) -> Option<&'a CameraPreference> {
     request
-        .camera
-        .as_ref()
-        .filter(|p| owns(&p.id, &p.identity, device))
+        .running_cameras
+        .iter()
+        .chain(request.camera.iter())
+        .find(|p| owns(&p.id, &p.identity, device))
 }
 
 pub(crate) fn resolve(

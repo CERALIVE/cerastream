@@ -327,6 +327,9 @@ impl Engine {
             let intent = super::capture::capture_intent_from_pipeline(&projection.pipeline)?;
             if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
                 let cameras = self.build_cameras();
+                if let Some(session) = self.inner.lock().session.as_ref() {
+                    session.remember_running_cameras(&mut projection);
+                }
                 super::capture::orientation::apply_camera_delta(&mut projection, &delta, &cameras);
                 let input = self.picture_input(&projection, &cameras)?;
                 if let Some(device) = input.camera.as_ref() {
@@ -496,6 +499,10 @@ impl Engine {
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
         let mut previous = self.rollback_target(route);
+        if let (Some(session), Some(good)) = (self.inner.lock().session.as_ref(), previous.as_mut())
+        {
+            session.remember_running_cameras(&mut good.params);
+        }
         let mut barrier = self.pending_mode_barrier(&projection);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;

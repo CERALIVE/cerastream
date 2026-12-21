@@ -147,6 +147,7 @@ pub(super) fn resolve_key(
                 return Err(Refused);
             }
             let owner = OrientationOwner {
+                running: Vec::new(),
                 opened: None,
                 id: device.id.clone(),
                 identity: identity.clone(),

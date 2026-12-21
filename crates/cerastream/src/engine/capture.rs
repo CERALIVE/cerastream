@@ -597,7 +597,12 @@ pub(crate) struct CaptureLegBuild<'a> {
 impl CaptureLegBuild<'_> {
     pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
         let mut overrides = self.overrides.clone();
-        if orientation::bound(self.overrides, device).is_some() {
+        if self
+            .overrides
+            .camera
+            .as_ref()
+            .is_some_and(|owner| orientation::owns(&owner.id, &owner.identity, device))
+        {
             return (overrides, None);
         }
         let kind = match super::held_devices::leg_input_kind(self, device) {

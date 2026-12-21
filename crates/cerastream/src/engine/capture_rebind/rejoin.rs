@@ -206,7 +206,7 @@ impl CaptureRebindCtx {
         }
         let mut matches = present
             .iter()
-            .filter(|d| crate::engine::capture::orientation::bound(build.overrides, d).is_some());
+            .filter(|d| crate::engine::capture::orientation::owns(&owner.id, &owner.identity, d));
         let Some(device) = matches.next() else { return };
         if matches.next().is_some() || targets.contains_key(&device.id) {
             return;
@@ -284,6 +284,11 @@ pub(super) fn record_attached(
     session.degraded_inputs.retain(|d| d != &job.device.id);
     session.degraded_inputs.retain(|d| d != &job.route_id);
     if let Some(ctx) = session.rebind.as_mut() {
+        ctx.capture_keys.remove(&job.route_id);
+        ctx.capture_keys.insert(
+            job.device.id.clone(),
+            crate::engine::capture::orientation::identity(&job.device),
+        );
         let now = ctx.now();
         ctx.committed_at.insert(job.device.id.clone(), now);
         if job.route_id == job.device.id {

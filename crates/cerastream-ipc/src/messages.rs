@@ -390,6 +390,8 @@ pub enum SourceOrientation {
 /// Bound on a fresh Start, never supplied by a client or recomputed on Apply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrientationOwner {
+    /// Source-pad observations from the outgoing graph, not client presets.
+    pub running: Vec<RunningCamera>,
     /// Established width, height and exact frame-rate fraction. Internal only.
     pub opened: Option<(u32, u32, u32, u32)>,
     pub id: String,
@@ -397,6 +399,14 @@ pub struct OrientationOwner {
     pub family: CaptureDeviceKind,
     pub resolution: Option<String>,
     pub framerate: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningCamera {
+    pub id: String,
+    pub identity: Option<String>,
+    pub family: CaptureDeviceKind,
+    pub mode: (u32, u32, u32, u32),
 }
 
 /// `start` params == the unified engine config (`cerastreamConfigSchema`), so the

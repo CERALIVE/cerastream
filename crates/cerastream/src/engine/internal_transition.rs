@@ -328,7 +328,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         #[cfg(test)]
         clear_barrier: None,
     };
-    let (request, camera_order) = {
+    let (mut request, camera_order) = {
         let mut inner = engine.inner.lock();
         inner.transition_scheduled = false;
         if inner.change_in_flight || inner.retiring.is_some() || inner.operator_stop_matched() {
@@ -388,6 +388,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             inner.rate_adapt_restore_pending = false;
             return;
         }
+        session.remember_running_cameras(&mut request.projection);
         let held = session.held_devices();
         // Admit teardown under the same lock as reload. Once admitted, the
         // transaction must finish normally rather than discard its replacement.

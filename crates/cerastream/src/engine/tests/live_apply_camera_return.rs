@@ -264,7 +264,7 @@ pub(super) async fn rebuild(engine: &Arc<Engine>) {
     run_pending(engine).await;
 }
 
-async fn run_pending(engine: &Arc<Engine>) {
+pub(super) async fn run_pending(engine: &Arc<Engine>) {
     let (ended, end) = tokio::sync::oneshot::channel();
     let (resume, held) = std::sync::mpsc::channel();
     *engine.recovery_clear_barrier.lock() = Some((ended, held));

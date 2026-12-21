@@ -7,11 +7,21 @@ use std::sync::OnceLock;
 #[path = "orientation_replacement.rs"]
 mod replacement;
 
+#[path = "orientation_matrix.rs"]
+mod matrix;
+
 pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn native(id: &str) -> String {
+    if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
+        matrix::FAIL_NEXT.lock().take();
+        return "image/jpeg,width=320,height=240,framerate=30/1".into();
+    }
+    if id == "rear" && matrix::DUAL.load(Ordering::SeqCst) {
+        return "image/jpeg,width=1280,height=720,framerate=30/1;image/jpeg,width=1080,height=1920,framerate=30/1".into();
+    }
     if matches!(id, "rear" | "backup") {
         let (w, h) = if LOST.load(Ordering::SeqCst) {
             (320, 240)
@@ -46,6 +56,19 @@ async fn start_with(
     rear: (u32, u32),
 ) -> (Arc<Engine>, DiscoveredDevice) {
     REAR.set(rear).unwrap();
+    recordings();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    let front = device("front", "serial-A", &BOTH);
+    let rear = device(backup_id, "serial-B", &[rear]);
+    *engine.device_registry_guard() = registry_with_devices(vec![front, rear.clone()]);
+    let engine = Arc::new(engine);
+    launch(&engine, "portrait").await;
+    check(&engine, "front", (1080, 1920)).await;
+    (engine, rear)
+}
+
+fn recordings() {
     MODES
         .set(
             [(1080, 1920), (1920, 1080), (1280, 720), (320, 240)]
@@ -61,18 +84,15 @@ async fn start_with(
                 .collect(),
         )
         .unwrap();
-    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
-    fixture.set_transport(&mut engine, Arc::new(StubTransport));
-    let front = device("front", "serial-A", &BOTH);
-    let rear = device(backup_id, "serial-B", &[rear]);
-    *engine.device_registry_guard() = registry_with_devices(vec![front, rear.clone()]);
+}
+
+async fn launch(engine: &Arc<Engine>, direction: &str) {
     let params=serde_json::from_value(json!({
-        "pipeline":"v4l_mjpeg","input_id":"front","picture_shape":"vertical","source_orientation":"portrait",
+        "pipeline":"v4l_mjpeg","input_id":"front","picture_shape":"vertical","source_orientation":direction,
         "resolution":"1920x1080","framerate":30,"video_passthrough":"off","failover_rate_policy":"adapt",
         "audio":{"mode":"none"},"srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
         "bitrate":{"min_bitrate":500,"max_bitrate":3000,"balancer":"fixed"}
     })).unwrap();
-    let engine = Arc::new(engine);
     engine.start(params).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -85,8 +105,6 @@ async fn start_with(
     })
     .await
     .unwrap();
-    check(&engine, "front", (1080, 1920)).await;
-    (engine, rear)
 }
 
 async fn check(engine: &Engine, id: &str, size: (u32, u32)) {
