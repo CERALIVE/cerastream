@@ -442,7 +442,8 @@ impl Engine {
         }
         self.inner
             .lock()
-            .rebuild_mode_owner
+            .rebuild
+            .mode_owner
             .clone()
             .or_else(|| params.input_id.clone())
     }

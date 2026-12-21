@@ -145,6 +145,8 @@ pub(super) struct Rebuild {
     pub(super) restoring: bool,
     /// That restore keeps the backup on air while camera recovery is pending.
     pub(super) backing_up: bool,
+    /// During Apply on a fallback, the primary still owns the capture preset.
+    pub(super) mode_owner: Option<String>,
 }
 
 impl Session {
