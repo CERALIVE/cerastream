@@ -130,26 +130,25 @@ impl Route {
         if !self.same_family {
             return Ok(intended.clone());
         }
-        let mut next = if self.retain {
-            merge_delta(&self.previous, delta)
-        } else {
-            intended.clone()
-        };
+        if !self.retain {
+            // Once a pick ends recovery, the working preset belongs to that
+            // camera. A picture lock or a shape edit is not a capture request.
+            if delta.resolution.is_none() {
+                intended.resolution.clone_from(&self.previous.resolution);
+                if delta.picture_shape.is_none() {
+                    intended.locked_size.clone_from(&self.previous.locked_size);
+                }
+            }
+            return Ok(intended.clone());
+        }
+
+        // A temporary backup still has a separate future primary.
+        let mut next = merge_delta(&self.previous, delta);
+        next.input_id.clone_from(&self.previous.input_id);
         if delta.picture_shape.is_some() || delta.resolution.is_some() {
             next.locked_size.clone_from(&intended.locked_size);
-        } else if !self.retain {
-            intended.locked_size.clone_from(&self.previous.locked_size);
-            next.locked_size.clone_from(&self.previous.locked_size);
-            if self.previous.locked_size.is_none() {
-                next.resolution.clone_from(&self.previous.resolution);
-            }
         }
-        // The intended selection (including explicit auto) already came from
-        // merge_delta. Only a temporary recovery projection needs a pinned leg.
-        if self.retain {
-            next.input_id.clone_from(&self.previous.input_id);
-        }
-        if let Some(queued) = self.queued_backup.as_mut().filter(|_| self.retain) {
+        if let Some(queued) = &mut self.queued_backup {
             let mode = super::super::session::resolve_overrides(queued)?;
             let mut backup = next.clone();
             if let Some(tier) = mode.resolution {

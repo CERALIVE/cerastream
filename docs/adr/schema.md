@@ -1105,7 +1105,10 @@ completed at least one successful egress send.
 **Rollback, exactly once.** The rollback target ("known-good") is the last
 config that satisfied that same gate *this process lifetime*; it is held in
 memory and never persisted, because a config that was good on the last boot
-(different cable, different camera) is not proven on this one. If no config has
+(different cable, different camera) is not proven on this one. Before retiring
+a live camera graph, Apply checks the same outcome gate as the supervision tick.
+This lets a producing camera qualify even before its first tick. Start alone
+does not prove a rollback target. If no config has
 ever satisfied the gate, a failing change goes STRAIGHT to `rollback_failed` —
 restarting against never-proven params would be a second guess dressed up as a
 recovery. Otherwise the known-good config is restarted **once**; if that also

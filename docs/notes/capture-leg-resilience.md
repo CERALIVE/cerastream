@@ -80,6 +80,11 @@ outcome gate, the rebuild owns camera selection and rejects competing switches.
 A full rebuild uses discovery plus held devices, not just the open pads. With
 no requested resolution, a camera pick uses that camera's default for unlocked
 output. Encoded dimensions are never a request to capture at that size.
+After a manual pick ends adaptation, Apply keeps the current capture preset
+unless the edit explicitly requests a resolution. For example, a 720p-only
+backup stays at 1280x720 capture when changing to 25 fps, even when the output
+is locked at 720x1280 or 960x720. While automatic recovery is still pending,
+the primary keeps its separate intended preset.
 
 On a stream with a picture lock, a slower backup never enlarges the output.
 An edit that keeps the backup applies to its running camera and to the future

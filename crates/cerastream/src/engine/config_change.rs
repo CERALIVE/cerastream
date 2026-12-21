@@ -455,10 +455,13 @@ impl Engine {
         &self,
         route: Option<&recovery::Route>,
     ) -> Option<super::change_policy::KnownGoodTarget> {
-        let confirmed = self.known_good.lock().confirmed_target();
         let Some(route) = route else {
-            return confirmed;
+            return self.known_good.lock().confirmed_target();
         };
+        // A camera may already be delivering before the first supervision tick.
+        // Apply owns lifecycle here, so sample it before retiring its graph.
+        self.confirm_live_candidate();
+        let confirmed = self.known_good.lock().confirmed_target();
         let inner = self.inner.lock();
         if inner.adapted_backup().is_none()
             && confirmed
@@ -1030,6 +1033,10 @@ impl Engine {
         let Some(_lifecycle) = self.lifecycle.try_lock_quiet() else {
             return;
         };
+        self.confirm_live_candidate();
+    }
+
+    fn confirm_live_candidate(&self) {
         if !self.known_good.lock().has_candidate() {
             return;
         }

@@ -692,8 +692,8 @@ impl Engine {
             self.publish_lifecycle(&inner, status);
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
-        // become known-good only once the run loop sees this session satisfy the
-        // outcome gate (`known_good_tick`).
+        // become known-good only once supervision or a camera Apply observes
+        // this session satisfying the outcome gate.
         if origin == StartOrigin::Operator {
             let input_identity = self.capture_input_identity(&params);
             let mut known_good = self.known_good.lock();

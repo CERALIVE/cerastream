@@ -63,6 +63,149 @@ async fn manual_pick_is_the_rollback_camera() {
     }
 }
 
+async fn unconfirmed_camera_start(
+    fixture: &Fixture,
+    shape: Option<&str>,
+    lock: Option<&str>,
+    transport: Arc<RejectOnce>,
+) -> Backup {
+    gst::init().unwrap();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, transport);
+    let camera = |id: &str, w, h| {
+        DiscoveredDevice::video(id, id).with_caps_entries(
+            ["30/1", "25/1"]
+                .into_iter()
+                .map(|fps| CapsEntry::new("image/jpeg").dims(w, h).framerate(fps))
+                .collect(),
+        )
+    };
+    let front = camera("front", 1920, 1080);
+    let rear = camera("rear", 1280, 720);
+    *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+    engine.set_test_leg_realizer(Arc::new(playable));
+    let params = serde_json::from_value(json!({
+        "pipeline":"v4l_mjpeg","input_id":"front","resolution":"1920x1080",
+        "picture_shape":shape,"locked_size":lock,"failover_rate_policy":"adapt",
+        "framerate":30,"video_passthrough":"off","audio":{"mode":"none"},
+        "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+        "bitrate":{"min_bitrate":500,"max_bitrate":3000,"balancer":"fixed"}
+    }))
+    .unwrap();
+    let engine = Arc::new(engine);
+    engine.start(params).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .gate_sample()
+            .satisfied()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(engine.known_good_confirmed().is_none());
+    Backup {
+        engine,
+        front,
+        rear,
+        refuse: Arc::default(),
+    }
+}
+
+async fn keep_adapted_camera(shape: Option<&str>, lock: Option<&str>, pixels: &str) {
+    use crate::engine::capture::{capture_leg_spec, source_mode::SourceModeClass, CaptureLegBuild};
+    let fixture = Fixture::new();
+    let pair = unconfirmed_camera_start(&fixture, shape, lock, Arc::default()).await;
+    let engine = &pair.engine;
+    engine.known_good_tick();
+    let since = pair.lose_front();
+    engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    run_pending(engine).await;
+    pair.rejoin();
+    pair.queue_restore();
+    assert_eq!(queue(engine).unwrap().0, TransitionKind::Restore);
+    pick(engine, "rear").await;
+    assert!(queue(engine).is_none());
+    let result = apply(engine, json!({"framerate":25})).await;
+    assert_eq!(result.phase, ConfigChangePhase::Applied);
+    let live = on_air(engine).unwrap();
+    let (caps, mode, intended) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let build = session.rebind.as_ref().unwrap().builds["rear"].leg_build();
+        let (overrides, mode) = build.per_device(&pair.rear);
+        let spec = capture_leg_spec(
+            &CaptureLegBuild {
+                overrides: &overrides,
+                ..build
+            },
+            &pair.rear,
+        )
+        .unwrap();
+        let caps = spec
+            .elements
+            .iter()
+            .flat_map(|el| &el.props)
+            .map(|(_, v)| v)
+            .find(|v| v.starts_with("image/jpeg"))
+            .unwrap()
+            .clone();
+        (
+            caps,
+            mode.unwrap(),
+            inner.intent.intended.as_ref().unwrap().resolution.clone(),
+        )
+    };
+    engine.stop(None).await.unwrap();
+    assert_eq!(live.0, "rear");
+    assert_eq!(live.1, pixels);
+    assert_eq!(caps, "image/jpeg,width=1280,height=720,framerate=25/1");
+    assert_eq!(mode.class, SourceModeClass::Native);
+    assert_eq!(intended.as_deref(), Some("1280x720"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_backup_omitted_shape() {
+    keep_adapted_camera(None, None, "1280x720").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_backup_widescreen() {
+    keep_adapted_camera(Some("widescreen"), None, "1280x720").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_backup_vertical() {
+    keep_adapted_camera(Some("vertical"), None, "720x1280").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kept_backup_explicit_lock() {
+    keep_adapted_camera(Some("match-feed"), Some("1440x1080"), "960x720").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_apply_before_first_tick_rechecks_live_proof() {
+    let fixture = Fixture::new();
+    let transport = Arc::new(RejectOnce::default());
+    let pair = unconfirmed_camera_start(&fixture, None, None, transport.clone()).await;
+    let engine = &pair.engine;
+    let before = on_air(engine).unwrap();
+    transport.0.store(true, Ordering::SeqCst);
+    let result = apply(engine, json!({"framerate":25})).await;
+    let after = on_air(engine);
+    if after.is_some() {
+        engine.stop(None).await.unwrap();
+    }
+    assert!(!transport.0.load(Ordering::SeqCst));
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(result.state, StreamState::Streaming);
+    assert_eq!(after, Some(before));
+}
+
 async fn competing_pick(adapt: bool) {
     for vertical in [false, true] {
         let fixture = Fixture::new();
