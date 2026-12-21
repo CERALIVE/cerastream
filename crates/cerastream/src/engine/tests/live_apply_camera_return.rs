@@ -255,7 +255,7 @@ async fn picture_shape_rollback_restores_the_previous_vertical_size() {
     assert_eq!(after.1, "1080x1920");
 }
 
-async fn rebuild(engine: &Arc<Engine>) {
+pub(super) async fn rebuild(engine: &Arc<Engine>) {
     {
         let mut inner = engine.inner.lock();
         let params = inner.current_params.clone().unwrap();

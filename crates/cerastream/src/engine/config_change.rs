@@ -323,6 +323,12 @@ impl Engine {
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
         }
+        if projection.orientation_owner.is_some() && projection.input_id.is_some() {
+            let intent = super::capture::capture_intent_from_pipeline(&projection.pipeline)?;
+            if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
+                self.picture_input(&projection, &self.build_cameras())?;
+            }
+        }
         let primary_input_id = if live_composition {
             self.inner
                 .lock()

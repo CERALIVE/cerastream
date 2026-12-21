@@ -204,6 +204,15 @@ impl KnownGoodTarget {
 }
 
 impl KnownGood {
+    pub(super) fn update_camera_bindings(&mut self, follow: impl Fn(&mut StartParams)) {
+        for target in [&mut self.candidate, &mut self.confirmed]
+            .into_iter()
+            .flatten()
+        {
+            follow(&mut target.params);
+        }
+    }
+
     /// A session was just committed; it is not proven yet.
     pub(super) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
         self.propose_target(KnownGoodTarget {

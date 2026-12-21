@@ -342,7 +342,17 @@ dimensions, never the transposed comparison size. No qualifying mode returns
 `cerastream.params.invalid` with `error.data.reason` set to
 `source-orientation-unavailable`. Do not retry with a different picture shape.
 HDMI and network inputs ignore the option. A switch, Apply or failover does
-not give another camera this preference.
+not give another camera this preference. A verified rejoin under a different
+device ID keeps the original camera's orientation across later changes.
+Another camera reusing the old ID does not inherit it.
+
+When an oriented stream selects another USB camera, Apply checks that
+camera's own modes against the requested ceilings before teardown. For
+example, a 720p-only camera opens at 1280x720 even when the output is
+locked to 1080x1920. If no mode fits, Apply returns `cerastream.params.invalid`
+with `capture_causes` for the target and leaves the stream running. A target
+that fails the readiness probe after teardown triggers the normal rollback
+path. Frames from a test pattern cannot confirm the camera change.
 
 Orientation never sets `picture_shape` or changes `locked_size`. Only fresh
 `match-feed` measures the selected mode. With explicit orientation and

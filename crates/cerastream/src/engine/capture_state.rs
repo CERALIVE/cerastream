@@ -101,13 +101,7 @@ impl Session {
             .as_ref()
             .and_then(|ctx| ctx.builds.get(&leg.id))
             .and_then(|b| b.leg_build().overrides.camera.as_ref())
-            .is_some_and(|p| {
-                p.id == leg.id
-                    || leg.held_device.as_deref().is_some_and(|d| {
-                        p.identity.is_some()
-                            && p.identity == super::capture::orientation::identity(d)
-                    })
-            })
+            .is_some()
         {
             let (width, height, framerate) = super::session_switch::negotiated_capture_mode(leg)?;
             return Some(ActiveSourceMode {

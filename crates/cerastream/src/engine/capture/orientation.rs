@@ -166,7 +166,54 @@ pub(crate) fn configure(
     if active.id == owner.id && identity(active) != owner.identity {
         return Err(Unavailable);
     }
-    resolve(active, request)
+    if active.id == owner.id {
+        return resolve(active, request);
+    }
+    let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
+    if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
+        return Ok(None);
+    }
+    let kind = super::resolve_input_kind_in_mode(
+        intent,
+        active,
+        request,
+        hardware::resolve_video_codec(params.codec, hardware::platform_profile(platform))?,
+        super::requested_capture_mode(params.input_mode)?,
+    )?;
+    target_mode(platform, active, &kind, request)
+}
+
+/// A newly selected camera inherits the program ceilings, never the original
+/// camera's orientation. Use the same tuple ranking for preflight and open.
+pub(crate) fn target_mode(
+    platform: HardwareKind,
+    device: &DiscoveredDevice,
+    kind: &InputKind,
+    request: &Overrides,
+) -> Result<Option<ExactMode>, EngineError> {
+    let Some(family) = family(kind) else {
+        return Ok(None);
+    };
+    let media = devices::family_media_type(
+        super::requested_capture_mode(Some(family))?.ok_or(Unavailable)?,
+    );
+    let default = capture_default_resolution(platform, None, Some(device), Some(family));
+    rank(
+        device,
+        media,
+        None,
+        default,
+        request,
+        probe_deliverable_modes,
+    )
+    .map(Some)
+    .map_err(|_| {
+        crate::engine::held_devices::camera_unavailable(
+            &device.id,
+            cerastream_ipc::error::CaptureCause::UnsupportedFormat,
+            "offers no deliverable mode within the requested resolution and frame rate",
+        )
+    })
 }
 
 pub(crate) fn identity(device: &DiscoveredDevice) -> Option<String> {
@@ -220,13 +267,31 @@ fn choose(
     request: &Overrides,
     verdict: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> Result<ExactMode, EngineError> {
+    rank(
+        device,
+        p.media,
+        Some(p.portrait),
+        p.default_size,
+        request,
+        verdict,
+    )
+}
+
+fn rank(
+    device: &DiscoveredDevice,
+    media: &str,
+    portrait: Option<bool>,
+    default_size: cerastream_core::graph::Resolution,
+    request: &Overrides,
+    verdict: impl Fn(&DiscoveredDevice) -> DeliverableModes,
+) -> Result<ExactMode, EngineError> {
     // Split lists before asking the plugin. A verdict on one size or rate
     // cannot authorize another, even within a single caps structure.
     let expanded = preview_publish::idle_camera(device, |_| DeliverableModes::Unknown);
     let entries = expanded
         .caps_entries
         .iter()
-        .filter(|e| e.media_type == p.media)
+        .filter(|e| e.media_type == media)
         .flat_map(|entry| {
             entry
                 .framerates
@@ -241,8 +306,8 @@ fn choose(
         .collect();
     let camera = expanded.with_caps_entries(entries);
     let answer = verdict(&camera);
-    if is_uvc_compressed(p.media)
-        && !matches!(&answer,DeliverableModes::Accepted(v) if v.judges(p.media))
+    if is_uvc_compressed(media)
+        && !matches!(&answer,DeliverableModes::Accepted(v) if v.judges(media))
     {
         return Err(Unavailable);
     }
@@ -257,7 +322,11 @@ fn choose(
         let (Some(w), Some(h)) = (entry.width, entry.height) else {
             continue;
         };
-        if entry.media_type != p.media || w == 0 || h == 0 || (h > w) != p.portrait {
+        if entry.media_type != media
+            || w == 0
+            || h == 0
+            || portrait.is_some_and(|want| (h > w) != want)
+        {
             continue;
         }
         let Some(tier) = RESOLUTIONS.into_iter().find(|r| {
@@ -287,7 +356,7 @@ fn choose(
                 continue;
             }
             let key = (
-                request.resolution.is_none() && tier == p.default_size,
+                request.resolution.is_none() && tier == default_size,
                 tier.dims(),
                 w * h,
                 w,

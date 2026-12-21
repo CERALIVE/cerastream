@@ -138,6 +138,9 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
+                if job.route_id != job.device.id {
+                    self.follow_orientation_owner(&mut inner, job);
+                }
                 drop(inner);
                 edits.run(
                     Some(&self.kept_capture),
@@ -150,6 +153,37 @@ impl Engine {
             }
         }
         notices
+    }
+
+    // Only a successfully attached, identity-verified successor may move
+    // the binding. Rebuilds clone stream parameters, not the rejoined leg.
+    fn follow_orientation_owner(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
+        let Some(identity) = crate::engine::capture::orientation::identity(&job.device) else {
+            return;
+        };
+        let follow = |params: &mut cerastream_ipc::messages::StartParams| {
+            let Some(owner) = params.orientation_owner.as_mut() else {
+                return;
+            };
+            if owner.id == job.route_id && owner.identity.as_ref() == Some(&identity) {
+                owner.id.clone_from(&job.device.id);
+                if params.input_id.as_ref() == Some(&job.route_id) {
+                    params.input_id = Some(job.device.id.clone());
+                }
+            }
+        };
+        for params in [
+            inner.current_params.as_mut(),
+            inner.intent.intended.as_mut(),
+            inner.intent.pending.as_mut().map(|r| &mut r.projection),
+            inner.rate_adapt_projection.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            follow(params);
+        }
+        self.known_good.lock().update_camera_bindings(follow);
     }
 }
 

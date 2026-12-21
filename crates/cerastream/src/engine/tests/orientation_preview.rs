@@ -10,10 +10,15 @@ static RECORDING: std::sync::OnceLock<super::recorded_camera::Recording> =
     std::sync::OnceLock::new();
 static REQUESTS: parking_lot::Mutex<Vec<(u32, u32, f64)>> = parking_lot::Mutex::new(Vec::new());
 
+#[path = "orientation_strict.rs"]
+mod strict;
+
 mod camera {
     use super::*;
     #[derive(Default)]
-    pub struct Camera;
+    pub struct Camera {
+        native: parking_lot::Mutex<Option<String>>,
+    }
     #[glib::object_subclass]
     impl ObjectSubclass for Camera {
         const NAME: &'static str = "CerastreamOrientationMjpegSource";
@@ -25,7 +30,12 @@ mod camera {
             static PROPS: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
             PROPS.get_or_init(|| vec![glib::ParamSpecString::builder("device").build()])
         }
-        fn set_property(&self, _: usize, _: &glib::Value, _: &glib::ParamSpec) {}
+        fn set_property(&self, _: usize, value: &glib::Value, _: &glib::ParamSpec) {
+            if strict::MODES.get().is_some() {
+                let id = value.get::<String>().unwrap();
+                *self.native.lock() = Some(strict::native(&id));
+            }
+        }
         fn property(&self, _: usize, _: &glib::ParamSpec) -> glib::Value {
             None::<String>.to_value()
         }
@@ -36,8 +46,12 @@ mod camera {
                 .build()
                 .unwrap();
             let bin = self.obj();
-            let jpeg = if let Some(recording) = RECORDING.get() {
-                let jpeg = super::super::recorded_camera::replaying(vec![recording.clone()], false);
+            let recordings = RECORDING
+                .get()
+                .map(|one| vec![one.clone()])
+                .or_else(|| strict::MODES.get().cloned());
+            let jpeg = if let Some(recordings) = recordings {
+                let jpeg = super::super::recorded_camera::replaying(recordings, false);
                 let tick = gst::ElementFactory::make("capsfilter")
                     .property_from_str("caps", super::super::recorded_camera::TICK)
                     .build()
@@ -49,6 +63,17 @@ mod camera {
                 let jpeg = gst::ElementFactory::make("jpegenc").build().unwrap();
                 bin.add_many([&source, &jpeg]).unwrap();
                 source.link(&jpeg).unwrap();
+                jpeg
+            };
+            let jpeg = if strict::MODES.get().is_some() {
+                let filter = gst::ElementFactory::make("capsfilter")
+                    .name("native")
+                    .build()
+                    .unwrap();
+                bin.add(&filter).unwrap();
+                jpeg.link(&filter).unwrap();
+                filter
+            } else {
                 jpeg
             };
             let pad = gst::GhostPad::from_template_with_target(
@@ -78,6 +103,14 @@ mod camera {
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if step == gst::StateChange::ReadyToPaused {
+                // Like the device, reject an unsupported tuple on activation,
+                // not while the graph is still linking the source pad.
+                if let Some(caps) = self.native.lock().as_deref() {
+                    self.obj()
+                        .by_name("native")
+                        .unwrap()
+                        .set_property_from_str("caps", caps);
+                }
                 OPENS.fetch_add(1, Ordering::SeqCst);
                 let caps = self
                     .obj()
@@ -119,7 +152,9 @@ fn isolated() -> bool {
         .unwrap();
     assert!(
         result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-        "{result:?}"
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
     );
     false
 }
