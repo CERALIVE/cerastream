@@ -692,9 +692,9 @@ pub(crate) struct Inner {
     rebuild_cameras: Vec<DiscoveredDevice>,
     /// During Apply on a fallback, the primary still owns the capture preset.
     rebuild_mode_owner: Option<String>,
-    /// Cameras the stream had lost when the change in flight claimed it, each with the
-    /// identity a rejoin matches its return by. Empty when no change is in flight.
-    rebuild_lost: Vec<(String, Option<String>)>,
+    /// What the change in flight carries over from the stream it replaces. Empty when
+    /// no change is in flight.
+    rebuild: held_devices::Rebuild,
     stop_ledger: stop_ledger::StopLedger,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
@@ -891,7 +891,7 @@ impl Engine {
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
                 rebuild_mode_owner: None,
-                rebuild_lost: Vec::new(),
+                rebuild: held_devices::Rebuild::default(),
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
                 change_counter: 0,

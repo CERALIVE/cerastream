@@ -26,8 +26,9 @@ transition's (`Engine::camera_origin`, keyed on the shared `change_in_flight`
 claim): a pick the stream already had is never refused there, the ranked backup or else black
 standby carries the stream, and the pick waits in `degraded_inputs` until its own
 leg delivers a picture, then takes the program back after the dwell. Only a fresh
-Start, or a change to a camera the stream did not already have, refuses an
-unavailable explicit pick, even beside a playable twin; that change rolls back. A change
+Start, or a change to a camera the operator has not picked, refuses an unavailable
+explicit pick, even beside a playable twin; that change rolls back, and its rollback
+restores the stream it replaced without refusing that stream's camera. A change
 whose cameras all fail, so that it would stand by on black where the replaced
 stream showed a camera, fails with `no_camera` and rolls back, since black proves
 nothing about the new settings; the rollback may stand by on black, so neither ends

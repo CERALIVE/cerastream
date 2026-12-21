@@ -152,8 +152,11 @@ test pattern or a different camera on air. A rebuild of a stream already on air
 rollback; `Engine::camera_origin`) uses the next ranked camera, or black standby if
 none can play. The named camera waits in `degraded_inputs` and takes the program
 back once it returns and holds for the promotion dwell. A camera the change newly
-picks, one the stream did not already intend or prove, is held to the fresh
-Start's rule instead: if it cannot play, the change is refused and rolls back.
+picks, one the operator has not picked, is held to the fresh Start's rule
+instead: if it cannot play, the change is refused and rolls back. A camera the
+last proven settings were on counts as the pick only for that rollback, which is
+never refused, and under the ID a mode switch followed the operator's pick to; a
+change that re-picks it after a switch away is a new pick.
 A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves

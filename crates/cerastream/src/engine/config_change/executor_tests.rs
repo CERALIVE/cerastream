@@ -171,6 +171,57 @@ async fn automatic_selection_binds_the_fresh_runtime_target_without_pinning_inte
     assert_resolved_target("/dev/video7", false).await;
 }
 
+/// A mode switch that renumbers the operator's pick keeps it the operator's pick: the
+/// candidate built at the new node takes a silent camera as a live loss, while any
+/// other camera is still a new pick there.
+#[tokio::test]
+async fn a_renumbered_pick_stays_the_operators_pick() {
+    use crate::engine::capture_resilience::StartOrigin;
+    let node = "/dev/video7";
+    let (engine, _) = fixture(node, BarrierOutcome::Resolved { node: node.into() });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo {
+        retire: false,
+        barrier: Some(UsbIdentity {
+            vendor_id: Some("2ca3".into()),
+            product_id: Some("0023".into()),
+            serial: Some("camera-A".into()),
+        }),
+        outcome: BarrierOutcome::Resolved { node: node.into() },
+        start: Box::new(move |engine, params| {
+            let picked = params.input_id.as_deref();
+            record.lock().push((
+                picked.map(str::to_string),
+                engine.camera_origin(StartOrigin::Operator, picked),
+                engine.camera_origin(StartOrigin::Operator, Some("/dev/video9")),
+            ));
+            let mut inner = engine.inner.lock();
+            inner.current_params = Some(params.clone());
+            inner.state = StreamState::Streaming;
+            Ok(())
+        }),
+    }));
+    let intended = request();
+    let change = PreparedChange {
+        intended: intended.clone(),
+        projection: intended,
+        claimed: None,
+    };
+    let result = engine
+        .run_change("renumbered-pick", change, ChangeDeadlines::PRODUCTION)
+        .await;
+    assert_eq!(result.phase, ConfigChangePhase::Applied);
+    assert_eq!(
+        *seen.lock(),
+        [(
+            Some(node.to_string()),
+            StartOrigin::Internal,
+            StartOrigin::Operator
+        )]
+    );
+}
+
 #[tokio::test]
 async fn an_unavailable_fresh_target_never_falls_back_to_the_reused_node() {
     let (engine, opened) = fixture(
