@@ -304,6 +304,7 @@ impl CaptureRebindCtx {
         video: VideoCodec,
         input_mode: Option<CaptureFamily>,
         devices: &[DiscoveredDevice],
+        lost: &[(String, Option<String>)],
         requested: Option<&str>,
         degraded: &[String],
         spliced: super::capture_rebind::SplicedCapture,
@@ -313,10 +314,15 @@ impl CaptureRebindCtx {
             .into_iter()
             .map(|entry| (entry.device, entry.cause))
             .collect();
-        let ordered: Vec<(String, Option<String>)> = devices
+        let mut ordered: Vec<(String, Option<String>)> = devices
             .iter()
             .map(|d| (d.id.clone(), stable_identity(d)))
             .collect();
+        // A camera known lost without a record here waits under its remembered identity.
+        let unlisted = lost
+            .iter()
+            .filter(|(id, _)| devices.iter().all(|d| &d.id != id));
+        ordered.extend(unlisted.cloned());
         let operator_active = resolve_operator_active(requested, &ordered, degraded);
         // The camera already known lost was never probed, so it has no cause: last.
         let is_lost = |id: &String| degraded.contains(id) && !capture_causes.contains_key(id);
@@ -333,9 +339,9 @@ impl CaptureRebindCtx {
         };
         Self {
             codecs: spliced.codecs,
-            builds: devices
+            builds: ordered
                 .iter()
-                .map(|device| (device.id.clone(), build.clone()))
+                .map(|(id, _)| (id.clone(), build.clone()))
                 .collect(),
             source_changes: CaptureRebindCtx::watch_sources(
                 devices.iter().map(|device| (device, &build)),
@@ -364,10 +370,16 @@ impl CaptureRebindCtx {
         cameras: &[DiscoveredDevice],
         degraded: &[String],
     ) {
-        let ordered: Vec<(String, Option<String>)> = cameras
+        let mut ordered: Vec<(String, Option<String>)> = cameras
             .iter()
             .map(|device| (device.id.clone(), stable_identity(device)))
             .collect();
+        // A camera known lost without a record waits under its remembered identity.
+        let unlisted = self.identities.iter().filter(|(id, _)| {
+            let id: &String = id;
+            cameras.iter().all(|camera| &camera.id != id)
+        });
+        ordered.extend(unlisted.map(|(id, identity)| (id.clone(), identity.clone())));
         self.operator_active = resolve_operator_active(requested, &ordered, degraded);
     }
 

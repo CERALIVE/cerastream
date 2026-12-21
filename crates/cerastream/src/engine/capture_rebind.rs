@@ -890,4 +890,15 @@ impl Session {
             .and_then(|c| c.identities.get(id).cloned())
             .flatten()
     }
+
+    /// The cameras this stream lost, each with the identity its return is matched by.
+    /// A composition hands over none: its own suspend and resume bring them back.
+    pub(super) fn lost_cameras(&self) -> Vec<(String, Option<String>)> {
+        if self.composition.is_some() {
+            return Vec::new();
+        }
+        let lost = self.degraded_inputs.iter();
+        lost.map(|id| (id.clone(), self.remembered_identity(id)))
+            .collect()
+    }
 }
