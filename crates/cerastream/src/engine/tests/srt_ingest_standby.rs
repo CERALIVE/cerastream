@@ -572,32 +572,102 @@ async fn first_returning_frame_has_the_new_colour_before_switch_selection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rate_adapter_without_a_parent_cannot_admit_the_next_reader() {
+    gst::init().unwrap();
+    let rate = gst::ElementFactory::make("videorate").build().unwrap();
+    refused_return(rate, |rate| {
+        rate.set_state(gst::State::Null).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_adapter_that_fails_to_reset_cannot_admit_the_next_reader() {
+    use cerastream_core::graph::properties::CheckedPropertyExt;
+
+    gst::init().unwrap();
+    let parent = gst::Pipeline::new();
+    let rate = gst::ElementFactory::make("fakesink")
+        .property("async", false)
+        .build()
+        .unwrap();
+    parent.add(&rate).unwrap();
+    parent.set_state(gst::State::Playing).unwrap();
+    rate.set_property_from_str_checked("state-error", "paused-to-ready")
+        .unwrap();
+    refused_return(rate, |rate| {
+        rate.set_property_from_str_checked("state-error", "none")
+            .unwrap();
+        parent.set_state(gst::State::Null).unwrap();
+    })
+    .await;
+}
+
+async fn refused_return(rate: gst::Element, cleanup: impl FnOnce(gst::Element)) {
     let gateway = Gateway::publishing();
     let mut program = Program::start(&gateway).await;
+    program.end_ticks();
     let old = program.unit();
-    let detached = gst::ElementFactory::make("videorate").build().unwrap();
-    let original = program
-        .change_session(|session| session.srt.as_mut().unwrap().replace_rate(detached.clone()));
+    let original =
+        program.change_session(|session| session.srt.as_mut().unwrap().replace_rate(rate.clone()));
     let video = old.static_pad("video").unwrap();
+    let inlet = video.peer().unwrap();
+    let readers = || {
+        program.in_session(|session| {
+            session
+                .pipeline
+                .children()
+                .into_iter()
+                .filter_map(|child| child.downcast::<SrtUnit>().ok())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(readers(), std::slice::from_ref(&old));
+    let tick_until = |done: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + BOUND;
+        loop {
+            program.engine.network_ingest_tick();
+            if done() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero());
+            program.pictures.recv_timeout(left).unwrap();
+        }
+    };
+    // Pre-release the barrier so the synchronous tick returns after exactly
+    // one attach attempt, even if closing the old reader took several ticks.
+    let next_attach = || {
+        let (mut entered, resume) = program.hold("srt-attach", true);
+        resume.send(()).unwrap();
+        tick_until(&mut || entered.try_recv().is_ok());
+    };
     let target = video.downcast::<gst::GhostPad>().unwrap().target().unwrap();
     target.push_event(gst::event::Eos::new());
-    // Closing the old reader may itself take more than one tick. Wait for
-    // the reset attempt, then join the tick before inspecting its result.
-    program.wait_until("rate reset attempted", |session| {
-        detached.current_state() == gst::State::Ready || session.srt.as_ref().unwrap().unit() != old
-    });
-    program.end_ticks();
+    next_attach();
     program.change_session(|session| session.srt.as_mut().unwrap().replace_rate(original));
-    detached.set_state(gst::State::Null).unwrap();
+    cleanup(rate);
     let unit = program.unit();
     let closed = old.parent().is_none();
     let rebuilding = program.in_session(|session| session.srt.as_ref().unwrap().is_rebuilding());
     let active = program.active().0;
-    program.stop().await;
+    assert!(inlet.peer().is_none());
+    assert!(readers().is_empty());
     assert_eq!(unit, old);
     assert!(closed);
     assert!(rebuilding);
     assert_eq!(active, STANDBY_LEG_ID);
+    program.wait_for(Picture::Black, "the refused reader is off air");
+    next_attach();
+    let replacement = program.unit();
+    assert_ne!(replacement, old);
+    assert_eq!(readers(), std::slice::from_ref(&replacement));
+    assert_eq!(inlet.peer(), Some(replacement.static_pad("video").unwrap()));
+    assert!(!program.in_session(|session| session.srt.as_ref().unwrap().is_rebuilding()));
+    tick_until(&mut || program.active().0 == SRT_LEG);
+    program.forget_pictures();
+    program.wait_for(Picture::Publisher, "the retry reaches the program");
+    assert_eq!(program.unit(), replacement);
+    program.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
