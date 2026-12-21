@@ -158,11 +158,15 @@ A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
 nothing about the new settings. The rollback itself may stand by on black, so
-neither ends the stream. Choosing the test pattern is not such a failure. Such a
-rebuild also carries every camera the replaced stream had lost. One that discovery
-does not list is never opened: it waits in `degraded_inputs` under its remembered
-identity, with its switch target, and rejoins like any lost camera
-(`Engine::split_lost`, the path the camera whose loss suspended passthrough takes).
+neither ends the stream. Choosing the test pattern is not such a failure. Every
+such rebuild, a change that picks another camera included, also carries every
+camera the replaced stream had lost. A settings change while every camera is lost
+and the program is already black is refused before teardown instead (camera Apply
+rules above), so the lost camera rejoins at the settings it had. One that discovery does not list is never
+opened: it waits in `degraded_inputs` under its remembered identity, with its
+switch target, and rejoins like any lost camera (`Engine::split_lost`, the path
+the camera whose loss suspended passthrough takes). If a change newly picks one
+of them, it is refused as unavailable and the change rolls back.
 A composition hands over none: its own suspend and resume bring its cameras back.
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
