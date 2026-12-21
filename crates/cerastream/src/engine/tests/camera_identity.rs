@@ -1557,8 +1557,9 @@ async fn a_rebuild_that_loses_both_cameras_comes_back_on_the_first() {
 }
 
 /// Every event published so far, without what differs from run to run: sequence
-/// numbers, attempts and durations, and each random stream ID made its order of first
-/// appearance.
+/// numbers, attempts and durations, each random stream ID made its order of first
+/// appearance, and each frame count only whether it was reported. A stream goes live
+/// with the count its encoder has reached, which races the first picture.
 fn published(events: &mut Events) -> Vec<serde_json::Value> {
     fn settle(value: &mut serde_json::Value, streams: &mut Vec<serde_json::Value>) {
         let Some(fields) = value.as_object_mut() else {
@@ -1574,6 +1575,9 @@ fn published(events: &mut Events) -> Vec<serde_json::Value> {
                     streams.len() - 1
                 });
                 *value = nth.into();
+            }
+            if name == "frames_emitted" {
+                *value = value.is_u64().into();
             }
             settle(value, streams);
         }
