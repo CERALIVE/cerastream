@@ -6,6 +6,7 @@
 //! back by the time the rest of the Start looks the camera up.
 
 use super::passthrough_start::uvc_start;
+use super::recorded_camera::{record, replaying, Recording, TICK};
 use super::*;
 use gstreamer::glib;
 use gstreamer::subclass::prelude::*;
@@ -30,6 +31,8 @@ struct Stand {
     returns_as: Option<DiscoveredDevice>,
     /// It is unplugged: opening it fails.
     gone: bool,
+    /// Pictures encoded before the test, sent at the camera's pace.
+    recorded: Option<Recording>,
 }
 
 static CAMERA: parking_lot::Mutex<Option<Stand>> = parking_lot::Mutex::new(None);
@@ -69,21 +72,24 @@ mod camera {
                 .property("is-live", stand.live)
                 .build()
                 .unwrap();
-            let raw = gst::ElementFactory::make("capsfilter")
-                .property_from_str(
-                    "caps",
+            let (caps, encoder) = match &stand.recorded {
+                Some(recording) => (TICK, replaying(vec![recording.clone()], false)),
+                None => (
                     stand
                         .raw_caps
                         .as_deref()
                         .unwrap_or("video/x-raw,format=I420,width=640,height=360,framerate=30/1"),
-                )
-                .build()
-                .unwrap();
-            let encoder = gst::ElementFactory::make(stand.encoder)
-                .property_from_str("tune", "zerolatency")
-                .property_from_str("speed-preset", "ultrafast")
-                .property_from_str("key-int-max", &stand.keyframe_every.to_string())
-                .property_from_str("option-string", "scenecut=0")
+                    gst::ElementFactory::make(stand.encoder)
+                        .property_from_str("tune", "zerolatency")
+                        .property_from_str("speed-preset", "ultrafast")
+                        .property_from_str("key-int-max", &stand.keyframe_every.to_string())
+                        .property_from_str("option-string", "scenecut=0")
+                        .build()
+                        .unwrap(),
+                ),
+            };
+            let raw = gst::ElementFactory::make("capsfilter")
+                .property_from_str("caps", caps)
                 .build()
                 .unwrap();
             let chain = [&source, &raw, &encoder];
@@ -211,6 +217,7 @@ fn the_probe_measures_the_keyframe_interval_of_the_camera_it_opens() {
                     row: None,
                     returns_as: None,
                     gone: false,
+                    recorded: None,
                 });
                 let probe = probe_gop(&kind, owner, None).expect("the probe runs");
                 let case = format!("{encoder}, a keyframe every {keyframe_every} frames");
@@ -246,6 +253,7 @@ fn two_cameras(fixture: &Fixture, opened: &str, keyframe_every: u32, live: bool)
         row: Some((engine.device_registry(), opened.into())),
         returns_as: None,
         gone: false,
+        recorded: None,
     });
     engine
 }

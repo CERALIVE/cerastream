@@ -87,10 +87,20 @@ fn camera(
     *engine.device_registry_guard() = registry_with_devices(vec![device]);
     let mut stand = CAMERA.lock();
     let source = stand.as_mut().unwrap();
-    source.raw_caps = Some(format!(
-        "video/x-raw,format=I420,framerate=30/1,{dimensions}"
+    let media = if encoder == "x265enc" {
+        "video/x-h265"
+    } else {
+        "video/x-h264"
+    };
+    let frames = source.keyframe_every;
+    source.recorded = Some(record(
+        &format!(
+            "video/x-raw,format=I420,framerate=30/1,{dimensions} ! {encoder} \
+             tune=zerolatency speed-preset=ultrafast key-int-max={frames} \
+             option-string=\"scenecut=0\" ! {media},stream-format=byte-stream,alignment=au"
+        ),
+        usize::try_from(frames).unwrap(),
     ));
-    source.encoder = encoder;
     let mut params = start_params(Some("rear"));
     params.picture_shape = Some(PictureShape::MatchFeed);
     params.video_passthrough = Some(VideoPassthrough::Off);

@@ -242,6 +242,8 @@ mod passthrough_probe;
 mod passthrough_start;
 #[path = "locked_output.rs"]
 mod picture_shape;
+#[path = "recorded_camera.rs"]
+mod recorded_camera;
 
 #[tokio::test]
 async fn cancel_unknown_attempt_cannot_stop_a_live_legacy_stream() {
