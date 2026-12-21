@@ -168,7 +168,7 @@ impl super::Inner {
         if session.active == STANDBY_LEG_ID {
             session.leave_standby();
         }
-        session.active = params.input_id.clone();
+        session.record_active_input(&params.input_id);
         session.note_operator_switch(&params.input_id);
         let metrics = Arc::clone(&session.metrics);
         self.intent.on_switch_input(&params.input_id);

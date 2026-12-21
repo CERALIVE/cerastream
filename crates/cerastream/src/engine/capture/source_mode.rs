@@ -1,3 +1,4 @@
+use cerastream_core::graph::config_mapping::framerate_from_wire;
 use cerastream_core::graph::{Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 
@@ -102,7 +103,8 @@ pub(crate) fn resolve_source_mode(
         candidate_value.is_some_and(|value| ceiling.is_some_and(|limit| value <= limit))
             && advertised
                 .iter()
-                .any(|rate| rate_value(rate) == candidate_value)
+                .filter_map(|rate| rate_value(rate))
+                .any(|fps| framerate_from_wire(fps).ok() == Some(*candidate))
     });
     let Some(framerate) = framerate else {
         return requested;
@@ -215,6 +217,41 @@ mod tests {
                 framerate: Framerate::F25,
                 class: SourceModeClass::RetimedRescaled,
             }
+        );
+    }
+
+    #[test]
+    fn fractional_backups_keep_the_advertised_preset_above_25() {
+        let actual = [
+            (Framerate::F2997, "30000/1001"),
+            (Framerate::F5994, "10000000/166833"),
+            (Framerate::F2997, "30/1"),
+            (Framerate::F5994, "60/1"),
+        ]
+        .map(|(ceiling, rate)| {
+            let device = camera(vec![
+                CapsEntry::new("video/x-h264")
+                    .dims(1920, 1080)
+                    .framerate(rate),
+                CapsEntry::new("video/x-h264")
+                    .dims(1920, 1080)
+                    .framerate("25/1"),
+            ]);
+            resolve_source_mode(
+                &device,
+                "video/x-h264",
+                &session(Resolution::P1080, ceiling),
+            )
+            .framerate
+        });
+        assert_eq!(
+            actual,
+            [
+                Framerate::F2997,
+                Framerate::F5994,
+                Framerate::F25,
+                Framerate::F25
+            ]
         );
     }
 

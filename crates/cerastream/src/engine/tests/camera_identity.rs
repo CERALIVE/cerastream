@@ -56,6 +56,9 @@ struct Bus {
     on_build: Option<(usize, Hook)>,
     /// Runs once, when the transport connects: legs built, not yet opened.
     on_connect: Option<Hook>,
+    transport_stops: usize,
+    first_payload: Option<tokio::sync::oneshot::Sender<usize>>,
+    silence_next_decoder: bool,
     /// The pacing floor the transport was last given, kbps.
     paced: Option<u32>,
 }
@@ -481,6 +484,12 @@ mod decoder {
             let bin = self.obj();
             bin.add_many([&sink, &source, &raw]).unwrap();
             source.link(&raw).unwrap();
+            // This stand-in makes its own pictures independently of the fake camera.
+            if std::mem::take(&mut BUS.lock().as_mut().unwrap().silence_next_decoder) {
+                raw.static_pad("src")
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+            }
             for (template, target) in [
                 ("sink", sink.static_pad("sink").unwrap()),
                 ("src", raw.static_pad("src").unwrap()),
@@ -651,6 +660,10 @@ impl Transport for Connecting {
         Ok(())
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        let first = BUS.lock().as_mut().unwrap().first_payload.take();
+        if let Some(sent) = first {
+            sent.send(payload.len()).unwrap();
+        }
         Ok(payload.len())
     }
     /// No statistics: the bitrate loop leaves the floor the launch set in place.
@@ -660,7 +673,9 @@ impl Transport for Connecting {
     fn set_input_rate_floor(&self, kbps: u32) {
         BUS.lock().as_mut().unwrap().paced = Some(kbps);
     }
-    fn stop(&self) {}
+    fn stop(&self) {
+        BUS.lock().as_mut().unwrap().transport_stops += 1;
+    }
 }
 
 fn engine_with(fixture: &Fixture, cameras: Vec<DiscoveredDevice>) -> Engine {
@@ -863,6 +878,29 @@ fn input_codec(engine: &Engine) -> Option<String> {
     session.active_encode().input_codec
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_switch_reports_the_new_camera_codec() {
+    if !in_own_process(module_path!(), "live_switch_reports_the_new_camera_codec") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = engine_with(&fixture, vec![bench(fixture.root()), h265_camera()]);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.unwrap();
+    assert_eq!(input_codec(&engine).as_deref(), Some("h264"));
+    engine
+        .switch_input(SwitchInputParams {
+            input_id: C.into(),
+            mode: InputMode::Manual,
+        })
+        .await
+        .unwrap();
+    let switched = (active_input(&engine), input_codec(&engine));
+    engine.stop(None).await.unwrap();
+    assert_eq!(switched, (Some(C.into()), Some("h265".into())));
+}
+
 type Events = tokio::sync::broadcast::Receiver<Arc<cerastream_ipc::EventEnvelope>>;
 
 fn events_of(engine: &Engine) -> Events {
@@ -909,12 +947,66 @@ fn rebind_clock(engine: &Engine) -> Arc<parking_lot::Mutex<Instant>> {
     now
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_start_refuses_a_moved_pick_even_with_a_playable_twin() {
+    if !in_own_process(
+        module_path!(),
+        "prepared_start_refuses_a_moved_pick_even_with_a_playable_twin",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let mut twin = discovered(C, "6-1", &plug("6-1", "6", "9", SERIAL, true));
+    twin.serial.clone_from(&a.serial);
+    let engine = Arc::new(engine_with(&fixture, vec![a, twin]));
+    schedule(When::DuringConnect, renumber_a);
+    let (sent, mut payload) = tokio::sync::oneshot::channel();
+    BUS.lock().as_mut().unwrap().first_payload = Some(sent);
+    let params = serde_json::json!({
+        "pipeline": "libuvch264", "input_id": A, "codec": "h264",
+        "framerate": 30, "resolution": "1920x1080", "video_passthrough": "auto",
+        "srt": {"host":"127.0.0.1", "port":9000, "latency_ms":200},
+        "bitrate": {"min_bitrate":300, "max_bitrate":6000, "balancer":"adaptive"},
+        "audio":{"mode":"none"}
+    });
+    let reply = super::attempt_start::prepared_start(Arc::clone(&engine), params).await;
+    if reply["result"]["state"] == "streaming" {
+        let bytes = tokio::time::timeout(Duration::from_secs(3), &mut payload)
+            .await
+            .unwrap()
+            .unwrap();
+        let active = active_input(&engine).unwrap();
+        let selected = {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let switch = session.switch.as_ref().unwrap();
+            switch.property::<Option<gst::Pad>>("active-pad") == session.leg_pad(&active).cloned()
+        };
+        engine.stop(None).await.unwrap();
+        panic!("refused pick streamed {bytes} bytes on {active}, pad matches: {selected}: {reply}");
+    }
+    engine
+        .teardown_bounded(Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["error"]["data"]["capture_causes"],
+        serde_json::json!([{"device": A, "cause": "source-changed"}]),
+        "{reply}"
+    );
+    assert_eq!(opened_ports(), [Some("5-1"), Some("6-1")]);
+    assert_eq!(BUS.lock().as_ref().unwrap().transport_stops, 1);
+    assert!(matches!(
+        payload.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+}
+
 /// A Start with camera C, which sends H.265, also listed; the operator picks A, or
 /// leaves the pick to the engine. A moving while the transport connects leaves the
-/// Start exactly as A refused at its probe does: the same input on air, A waiting
-/// as `source-changed`, C's codec reported, and the notice that says the operator's own
-/// pick is unavailable only when it picked A. Once A rejoins and the promotion dwell has
-/// passed, A goes back on air only when the operator picked it.
+/// Start exactly as A refused at its probe does: a typed failure if A was picked,
+/// otherwise C on air with its own codec, even after A rejoins and the dwell passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_does() {
     if !in_own_process(
@@ -925,7 +1017,7 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
     }
     let mut outcomes = Vec::new();
     let mut expected = Vec::new();
-    for (picked, on_air, after_dwell) in [(Some(A), crate::engine::LEG_A.0, A), (None, C, C)] {
+    for picked in [Some(A), None] {
         for (when, opened) in [
             (When::BeforeStart, vec![Some("7-1"); 2]),
             (
@@ -942,6 +1034,16 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
             let mut params = uvc_start(&dual_codec_device(), "fixed", None);
             params.input_id = picked.map(str::to_string);
             let started = engine.start(params).await;
+            if picked.is_some() {
+                let Err(EngineError::CaptureUnavailable { capture_causes, .. }) = started else {
+                    panic!("refused pick must fail Start: {started:?}");
+                };
+                assert_eq!(Verdict::Unavailable(capture_causes), changed());
+                assert_eq!(opened_ports(), opened[..opened.len() - 1]);
+                assert!(camera_notices(&mut events).is_empty());
+                assert_eq!(engine.inner.lock().state, StreamState::Idle);
+                continue;
+            }
             let at_start = started
                 .as_ref()
                 .map(|_| {
@@ -961,7 +1063,9 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
                 *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
                 engine.capture_rebind_tick();
                 let back = active_input(&engine);
+                let codec = input_codec(&engine);
                 engine.stop(None).await.expect("the stream stops");
+                assert_eq!(codec.as_deref(), Some("h265"));
                 back
             } else {
                 None
@@ -972,11 +1076,76 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
             let refused = (vec![A.to_string()], vec![Some(CaptureCause::SourceChanged)]);
             let told: Vec<_> = vec![(picked.is_some(), Some(CaptureCause::SourceChanged))];
             let status = (Some("h265".to_string()), opened, told);
-            let start = Ok((Some(on_air.to_string()), refused, status));
-            expected.push((case, start, Some(after_dwell.to_string())));
+            let start = Ok((Some(C.to_string()), refused, status));
+            expected.push((case, start, Some(C.to_string())));
         }
     }
     assert_eq!(outcomes, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_refusals_hold_the_pick_even_with_a_playable_third_camera() {
+    if !in_own_process(
+        module_path!(),
+        "two_refusals_hold_the_pick_even_with_a_playable_third_camera",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let c = h265_camera();
+    let third = discovered(
+        "/dev/video4",
+        "9-1",
+        &plug("9-1", "9", "2", "E5E6E7E8E9", false),
+    );
+    let cameras = [a, c, third];
+    let engine = engine_with(&fixture, cameras.to_vec());
+    let mut events = events_of(&engine);
+    renumber_a();
+    schedule(When::DuringConnect, renumber_c);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    let Err(EngineError::CaptureUnavailable { capture_causes, .. }) =
+        engine.start(params.clone()).await
+    else {
+        panic!("a playable third camera cannot substitute for A");
+    };
+    assert_eq!(
+        capture_causes,
+        [A, C].map(|id| CaptureCauseEntry {
+            device: id.into(),
+            cause: CaptureCause::SourceChanged,
+        })
+    );
+    assert!(camera_notices(&mut events).is_empty());
+    params.input_id = None;
+    engine
+        .start(params)
+        .await
+        .expect("Auto can use the third camera");
+    assert_eq!(active_input(&engine).as_deref(), Some("/dev/video4"));
+    assert_eq!(
+        waiting(&engine),
+        (
+            vec![A.into(), C.into()],
+            vec![Some(CaptureCause::SourceChanged); 2]
+        )
+    );
+    let told: Vec<_> = camera_notices(&mut events)
+        .into_iter()
+        .map(|(own, _, _)| own)
+        .collect();
+    assert_eq!(told, [false, false]);
+    let clock = rebind_clock(&engine);
+    rediscover(&engine, &cameras);
+    engine.capture_rebind_tick();
+    assert!(waiting(&engine).0.is_empty());
+    *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.capture_rebind_tick();
+    let back = active_input(&engine);
+    engine.stop(None).await.unwrap();
+    assert_eq!(back.as_deref(), Some("/dev/video4"));
 }
 
 /// An operator Start whose other camera was refused at its probe, and whose pick
@@ -998,6 +1167,12 @@ async fn an_operator_start_left_with_no_camera_names_every_cause() {
     renumber_c();
     schedule(When::DuringConnect, renumber_a);
     let verdict = start(&engine, None).await;
+    // A plain failed launch would drop the built graph without stopping its transport.
+    assert_eq!(BUS.lock().as_ref().unwrap().transport_stops, 1);
+    let inner = engine.inner.lock();
+    assert_eq!(inner.state, StreamState::Idle);
+    assert!(inner.session.is_none() && inner.assembling.is_none() && inner.retiring.is_none());
+    drop(inner);
     let changed = |device: &str| CaptureCauseEntry {
         device: device.into(),
         cause: CaptureCause::SourceChanged,
@@ -1216,6 +1391,27 @@ async fn launch_refusing(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_rebuild_uses_the_backup_without_a_selected_notice() {
+    if !in_own_process(
+        module_path!(),
+        "internal_rebuild_uses_the_backup_without_a_selected_notice",
+    ) {
+        return;
+    }
+    let refused = [Refused::AtActivation, Refused::Never];
+    let rebuilt = launch_refusing(StartOrigin::Internal, Some(A), false, refused).await;
+    let Launched::Live { left, .. } = rebuilt else {
+        panic!("the backup can play");
+    };
+    assert_eq!(left.on_air.as_deref(), Some(C));
+    assert_eq!(left.notices.len(), 1);
+    let (selected, cause, reason) = &left.notices[0];
+    assert!(!selected);
+    assert_eq!(*cause, Some(CaptureCause::SourceChanged));
+    assert!(reason.contains(A));
+}
+
 /// Every launch of `origin` that refuses a camera ends, and recovers, as the one that
 /// refuses the same cameras at their probes. Returns those all-at-probe launches.
 async fn stage_never_shows(origin: StartOrigin, lost: &[bool]) -> Vec<(String, Launched)> {
@@ -1283,7 +1479,7 @@ async fn an_internal_rebuild_recovers_alike_wherever_each_camera_was_refused() {
     }
 }
 
-/// The same for an operator's Start, which fails when no camera is left.
+/// An operator's Start fails with no camera or with its own pick refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_operator_start_ends_alike_wherever_each_camera_was_refused() {
     if !in_own_process(
@@ -1296,7 +1492,7 @@ async fn an_operator_start_ends_alike_wherever_each_camera_was_refused() {
     let failed = references
         .iter()
         .filter(|(_, launched)| matches!(launched, Launched::Failed(_)));
-    assert_eq!(failed.count(), 2, "{references:?}");
+    assert_eq!(failed.count(), 3, "{references:?}");
 }
 
 /// A live stream rebuilt by an internal transition: C has moved when its leg is probed,
@@ -1487,8 +1683,11 @@ async fn a_live_stream_keeps_no_discovery_snapshot() {
             schedule(When::DuringConnect, change);
         }
         let mut params = uvc_start(&dual_codec_device(), "fixed", None);
-        params.input_id = Some(A.into());
+        // Only Auto may proceed on C when A moves during the connect.
+        params.input_id = change.is_none().then(|| A.into());
         engine.start(params).await.expect("the Start goes live");
+        let expected = if change.is_some() { C } else { A };
+        assert_eq!(active_input(&engine).as_deref(), Some(expected));
         {
             let inner = engine.inner.lock();
             let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
@@ -1526,6 +1725,85 @@ async fn standing_by(fixture: &Fixture) -> Engine {
         .route(Some(source.upcast_ref()), "read failed");
     assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
     engine
+}
+
+async fn silent_reopen(backup: bool) {
+    let fixture = Fixture::new();
+    let mut cameras = vec![bench(fixture.root())];
+    if backup {
+        cameras.push(h265_camera());
+    }
+    let engine = engine_with(&fixture, cameras);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.unwrap();
+    let name = capture_leg_element_name(A, 0);
+    let pipeline = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .pipeline
+        .clone();
+    let source = pipeline.by_name(&name).unwrap();
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "read failed");
+    let fallback = if backup { C } else { STANDBY_LEG_ID };
+    assert_eq!(active_input(&engine).as_deref(), Some(fallback));
+    let mut events = events_of(&engine);
+    let clock = rebind_clock(&engine);
+    let probe = opened_ports().len();
+    on_close(probe, || {
+        BUS.lock().as_mut().unwrap().silence_next_decoder = true;
+    });
+    let began = Instant::now();
+    engine.capture_rebind_tick();
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
+    let refused = left(&engine, &mut events);
+    let removed = pipeline.by_name(&name).is_none();
+    // The following open is healthy. It must still be a retry, not a promotion
+    // of the silent leg after the original dwell.
+    *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.capture_rebind_tick();
+    let recovered = (active_input(&engine), waiting(&engine).0);
+    let codec = input_codec(&engine);
+    *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.capture_rebind_tick();
+    let promoted = (active_input(&engine), input_codec(&engine));
+    engine.stop(None).await.unwrap();
+    assert_eq!(
+        refused.waiting,
+        (vec![A.into()], vec![Some(CaptureCause::NoSignal)])
+    );
+    assert!(removed);
+    assert_eq!(refused.on_air.as_deref(), Some(fallback));
+    assert_eq!(refused.codec.as_deref(), backup.then_some("h265"));
+    assert_eq!(refused.lanes[0].1.fast_attempts, 1);
+    assert_eq!(refused.notices.len(), 1);
+    assert_eq!(refused.notices[0].1, Some(CaptureCause::NoSignal));
+    assert_eq!(recovered.0.as_deref(), Some(if backup { C } else { A }));
+    assert_eq!(codec.as_deref(), Some(if backup { "h265" } else { "h264" }));
+    assert!(recovered.1.is_empty());
+    assert_eq!(promoted, (Some(A.into()), Some("h264".into())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_second_open_keeps_standby() {
+    if in_own_process(module_path!(), "silent_second_open_keeps_standby") {
+        silent_reopen(false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_second_open_keeps_the_healthy_backup() {
+    if in_own_process(
+        module_path!(),
+        "silent_second_open_keeps_the_healthy_backup",
+    ) {
+        silent_reopen(true).await;
+    }
 }
 
 /// A rejoin probes the returned camera, then activates it in the live graph. A twin

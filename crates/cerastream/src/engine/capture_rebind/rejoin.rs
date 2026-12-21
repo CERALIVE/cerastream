@@ -71,6 +71,15 @@ impl Engine {
         // The probe's checks ran before this leg was built: a camera that has left
         // its verified attachment since is refused before it opens.
         let mut refused = moved_leg(&leg.elements, &job.device);
+        // Observe this open, not the throwaway probe or the program's backup.
+        // Arm before activation: the first push can precede sync's return.
+        let (sent, picture) = std::sync::mpsc::sync_channel(1);
+        let watch = leg
+            .sink_pad
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let _ = sent.try_send(());
+                gst::PadProbeReturn::Ok
+            });
         // Activate consumers before a live source can push into an inactive pad.
         // Each start is its own admission: once a Stop matches, none follows. A
         // leg that fails to start is not brought back.
@@ -78,12 +87,27 @@ impl Engine {
             if refused.is_some() {
                 break;
             }
-            let Ok(_start) = custody.next::<op::Activate>("rejoin-activate") else {
-                break;
+            let _start = match custody.next::<op::Activate>("rejoin-activate") {
+                Ok(start) => start,
+                Err(error) => {
+                    discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                    return Err(error);
+                }
             };
             if element.sync_state_with_parent().is_err() {
                 refused = Some(CaptureCause::NegotiationFailed);
             }
+        }
+        // A graph still assembled in NULL has no running sources. Every live
+        // graph must deliver a buffer to this exact input before it can rejoin.
+        if refused.is_none()
+            && job.pipeline.current_state() != gst::State::Null
+            && picture.recv_timeout(REBIND_PROBE_TIMEOUT).is_err()
+        {
+            refused = Some(CaptureCause::NoSignal);
+        }
+        if let Some(watch) = watch {
+            leg.sink_pad.remove_probe(watch);
         }
         match refused {
             Some(cause) => {
@@ -203,12 +227,16 @@ pub(super) fn record_attached(
     leg: RealizedCaptureLeg,
     edits: &mut CameraEdits,
 ) {
+    let held_device = session.rebind.as_mut().and_then(|ctx| {
+        ctx.codecs.remove(&job.route_id);
+        track_camera(&mut ctx.codecs, &job.build.leg_build(), &job.device)
+    });
     session.legs.push(Leg {
         id: job.device.id.clone(),
         sink_pad: leg.sink_pad,
         elements: leg.elements,
         is_capture: true,
-        held_device: held_for(&job.build.leg_build(), &job.device),
+        held_device,
         source_mode: job.source_mode,
     });
     session

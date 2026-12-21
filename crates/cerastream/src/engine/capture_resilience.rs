@@ -21,8 +21,7 @@ use cerastream_ipc::error::{
 };
 use cerastream_ipc::events::Event;
 
-use super::capture::resolve::active_capture_kind;
-use super::capture::{capture_input_codec_token, CaptureIntent, CaptureLegBuild};
+use super::capture::{CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::CaptureRebindCtx;
 use super::devices::CaptureFamily;
 use super::platform_plan::PlatformPlan;
@@ -296,7 +295,7 @@ impl CaptureRebindCtx {
     /// Build the rebind context at start: leg params, the id→stable-id map, and the
     /// operator's intended active (the raw request, else first playable capture).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_start(
+    pub(super) fn for_start(
         out_caps: String,
         intent: CaptureIntent,
         selected: Option<String>,
@@ -307,8 +306,13 @@ impl CaptureRebindCtx {
         devices: &[DiscoveredDevice],
         requested: Option<&str>,
         degraded: &[String],
-        capture_causes: BTreeMap<String, CaptureCause>,
+        spliced: super::capture_rebind::SplicedCapture,
     ) -> Self {
+        let capture_causes: BTreeMap<_, _> = spliced
+            .causes
+            .into_iter()
+            .map(|entry| (entry.device, entry.cause))
+            .collect();
         let ordered: Vec<(String, Option<String>)> = devices
             .iter()
             .map(|d| (d.id.clone(), stable_identity(d)))
@@ -328,6 +332,7 @@ impl CaptureRebindCtx {
             input_mode,
         };
         Self {
+            codecs: spliced.codecs,
             builds: devices
                 .iter()
                 .map(|device| (device.id.clone(), build.clone()))
@@ -352,26 +357,18 @@ impl CaptureRebindCtx {
         }
     }
 
-    /// The camera the operator intends and the incoming codec reported, decided
-    /// again once `degraded` changed before the program played, as [`Self::for_start`]
-    /// and the build decide them: a camera refused at activation then counts as one
-    /// refused at its probe. Returns the codec of the camera the stream carries.
+    /// Recompute intent when the last check refuses another camera.
     pub(crate) fn restart_intent(
         &mut self,
         requested: Option<&str>,
         cameras: &[DiscoveredDevice],
         degraded: &[String],
-    ) -> Option<String> {
+    ) {
         let ordered: Vec<(String, Option<String>)> = cameras
             .iter()
             .map(|device| (device.id.clone(), stable_identity(device)))
             .collect();
         self.operator_active = resolve_operator_active(requested, &ordered, degraded);
-        let build = cameras
-            .first()
-            .and_then(|camera| self.builds.get(&camera.id))?;
-        let kind = active_capture_kind(&build.leg_build(), cameras, degraded)?;
-        capture_input_codec_token(&kind)
     }
 
     /// The build context a rebind probes against, OWNED — so it can be carried
@@ -401,6 +398,7 @@ impl CaptureRebindCtx {
             .collect();
         Self {
             builds,
+            codecs: BTreeMap::new(),
             source_changes,
             lanes: BTreeMap::new(),
             previous_present,

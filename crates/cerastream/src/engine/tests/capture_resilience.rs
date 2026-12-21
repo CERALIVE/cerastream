@@ -452,9 +452,8 @@ fn a_start_on_the_second_leg_streams_the_second_leg() {
 /// Todo 16: the operator EXPLICITLY selected a source and it is signal-less at
 /// start. The stream must not silently continue on a DIFFERENT camera — that is
 /// the "it tries to fall back to HDMI" report: from the operator's seat the
-/// engine quietly streamed something they did not pick. The honest start holds
-/// the neutral placeholder leg, records the selection degraded, and leaves the
-/// other camera spliced so an EXPLICIT switch still works.
+/// engine quietly streamed something they did not pick. The unplayed graph
+/// reserves a placeholder pad, but activation must fail before it goes on air.
 #[test]
 fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
     if gst::init().is_err() {
@@ -472,7 +471,7 @@ fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
 
     let mut session = engine
         .build_session(&params)
-        .expect("a degraded SELECTION still builds a live session — degraded, not dead");
+        .expect("the provisional graph builds before the activation check");
 
     assert_ne!(
         session.active, "usb",
@@ -481,16 +480,26 @@ fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
     );
     assert_eq!(
         session.active, "a",
-        "an honest degraded-selected start holds the neutral placeholder leg",
+        "the provisional graph holds the placeholder pad",
     );
     assert!(
         session.degraded_inputs.iter().any(|d| d == "hdmi"),
-        "the selected signal-less input is recorded degraded so its return re-promotes it",
+        "the selected signal-less input is recorded for the final check",
     );
     assert!(
         session.legs.iter().any(|l| l.id == "usb" && l.is_capture),
-        "the other camera stays spliced — an EXPLICIT operator switch still reaches it",
+        "another camera really is available",
     );
+    let refusal = session.refuse_moved_cameras(
+        super::capture_resilience::StartOrigin::Operator,
+        params.input_id.as_deref(),
+    );
+    let Err(EngineError::CaptureUnavailable { capture_causes, .. }) = refusal else {
+        panic!("the unplayed placeholder must not pass activation");
+    };
+    assert_eq!(capture_causes.len(), 1);
+    assert_eq!(capture_causes[0].device, "hdmi");
+    assert_eq!(capture_causes[0].cause, CaptureCause::NoSignal);
     let _ = session.pipeline.set_state(gst::State::Null);
     session.teardown();
 }
@@ -578,6 +587,50 @@ fn only_source_missing_carries_no_signal_in_structured_error_data() {
         Err(other) => panic!("expected structured capture error, got {other:?}"),
         Ok(_) => panic!("only-source-missing must NOT build a session"),
     }
+}
+
+#[test]
+fn unselected_probe_error_rejoins_without_a_hotplug() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    *engine.device_registry_guard() = registry(vec![
+        DiscoveredDevice::video("Program", "program"),
+        DiscoveredDevice::video("Backup", "backup"),
+    ]);
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+        if id == "backup" {
+            return Err(EngineError::Internal("probe failed".into()));
+        }
+        realize_fake_playable(pipeline, switch, id, index).map(Some)
+    }));
+    let mut params = capture_start_params();
+    params.input_id = Some("program".into());
+    let session = engine.build_session(&params).unwrap();
+    let waiting = session.degraded_inputs.clone();
+    let cause = session
+        .rebind
+        .as_ref()
+        .unwrap()
+        .capture_causes
+        .get("backup")
+        .copied();
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.state = StreamState::Streaming;
+    }
+    engine.set_test_leg_realizer(realizer_marking(&[]));
+    engine.capture_rebind_tick();
+    let mut session = engine.inner.lock().session.take().unwrap();
+    let rejoined = session.switch_target_pad("backup").is_some();
+    let active = session.active.clone();
+    let remaining = session.degraded_inputs.clone();
+    session.teardown();
+    assert_eq!(waiting, ["backup"]);
+    assert_eq!(cause, Some(CaptureCause::NegotiationFailed));
+    assert!(rejoined);
+    assert_eq!(active, "program");
+    assert!(remaining.is_empty());
 }
 
 #[test]

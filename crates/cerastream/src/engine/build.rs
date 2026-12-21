@@ -39,10 +39,8 @@ use super::audio::{
 };
 use super::audio_mix::ProgramAudioBuild;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
-use super::capture::resolve::active_capture_kind;
 use super::capture::{
-    capture_input_codec_token, network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild,
-    CaptureLegTarget,
+    network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::capture_start_policy::{plan_initial_active, InitialActive};
@@ -184,7 +182,7 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
     Ok(engine)
 }
 
-/// An operator's Start holds the placeholder when the camera it picked cannot play.
+/// A refused pick gets a provisional pad only until the final check rejects Start.
 /// An automatic rebuild is already live, so it goes on as after any camera loss: on
 /// the ranked backup, else on standby.
 fn initial_leg_for_origin(
@@ -519,7 +517,7 @@ impl Engine {
                     video,
                     input_mode,
                 };
-                let degraded_causes = self.splice_capture_legs(
+                let spliced = self.splice_capture_legs(
                     origin,
                     &pipeline,
                     &switch,
@@ -529,13 +527,11 @@ impl Engine {
                     &mut capture_targets,
                     resolved.capture_release(),
                 )?;
-                degraded = degraded_causes
+                degraded = spliced
+                    .causes
                     .iter()
                     .map(|entry| entry.device.clone())
                     .collect();
-                if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
-                    *input_codec.lock() = capture_input_codec_token(&kind);
-                }
                 if let Some(id) = lost {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
                     degraded.push(id);
@@ -551,10 +547,7 @@ impl Engine {
                     &cameras,
                     params.input_id.as_deref(),
                     &degraded,
-                    degraded_causes
-                        .into_iter()
-                        .map(|entry| (entry.device, entry.cause))
-                        .collect(),
+                    spliced,
                 ));
             }
             for ((id, pattern), colorimetry) in [(LEG_A, "bt709"), (LEG_B, "2:4:7:1")] {
@@ -582,6 +575,9 @@ impl Engine {
                 &degraded,
                 rebind.as_mut(),
             )?;
+            if let Some(ctx) = &rebind {
+                *input_codec.lock() = ctx.codecs.get(&initial).cloned();
+            }
             (
                 Some(switch),
                 None,
