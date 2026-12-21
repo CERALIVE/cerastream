@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
@@ -81,6 +81,40 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
         is_capture: false,
         held_device: None,
         source_mode: None,
+    }
+}
+
+fn buffer_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<gst::ClockTime> {
+    let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+    segment
+        .segment()
+        .downcast_ref::<gst::ClockTime>()?
+        .to_running_time(info.buffer()?.pts()?)
+}
+
+// An earlier inactive buffer arms a timeout that can discard the first SRT
+// picture. Queue black from that picture's running time, not its output time:
+// it must already be waiting if the reader fails as the picture goes on air.
+fn prime_srt_fallbacks(legs: &[Leg], initial: &str) {
+    let first = Arc::new(OnceLock::new());
+    for leg in legs {
+        let first = Arc::clone(&first);
+        let publisher = leg.id == initial;
+        leg.sink_pad
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                if publisher {
+                    let Some(time) = buffer_time(pad, info) else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    first.get_or_init(|| time);
+                } else if !first
+                    .get()
+                    .is_some_and(|start| buffer_time(pad, info) >= Some(*start))
+                {
+                    return gst::PadProbeReturn::Drop;
+                }
+                gst::PadProbeReturn::Remove
+            });
     }
 }
 
@@ -507,19 +541,7 @@ impl Engine {
                 rebind.as_mut(),
             )?;
             if srt.is_some() && initial == SourceKind::SrtPort4000.as_str() {
-                // Even in manual mode an inactive buffer arms fallbackswitch's timeout.
-                // Let the publisher establish output time before black or patterns can.
-                for leg in legs.iter().filter(|leg| leg.id != initial) {
-                    let output = Arc::clone(&metrics);
-                    leg.sink_pad
-                        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                            if output.lock().last_buffer.is_some() {
-                                gst::PadProbeReturn::Remove
-                            } else {
-                                gst::PadProbeReturn::Drop
-                            }
-                        });
-                }
+                prime_srt_fallbacks(&legs, &initial);
             }
             (
                 Some(switch),

@@ -784,6 +784,50 @@ fn silence_cannot_displace_the_first_srt_sound() {
     assert_eq!(frames.last(), Some(&first));
 }
 
+#[test]
+fn black_is_ready_if_the_reader_fails_on_its_first_picture() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let session = engine
+        .build_session_with_audio_backend(&params("srt"), AudioBackend::Alsa)
+        .unwrap();
+    let switch = session.switch.as_ref().unwrap();
+    let publisher = session.leg_pad(SRT_LEG).unwrap();
+    let black = session.leg_pad(STANDBY_LEG_ID).unwrap();
+    let first = gst::ClockTime::from_mseconds(365);
+    let next = gst::ClockTime::from_mseconds(400);
+    let clock = gstreamer_check::TestClock::with_start_time(first);
+    let frames = observe_switch(switch, &clock);
+    let caps = "video/x-raw,format=I420,width=640,height=480,framerate=30/1";
+    for pad in [publisher, black] {
+        assert!(pad.send_event(gst::event::StreamStart::new(&pad.name())));
+        assert!(pad.send_event(gst::event::Caps::new(&caps.parse().unwrap())));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+    }
+    let push = |pad: &gst::Pad, pts| {
+        let mut buffer = gst::Buffer::with_size(640 * 480 * 3 / 2).unwrap();
+        buffer.get_mut().unwrap().set_pts(pts);
+        pad.chain(buffer).unwrap();
+    };
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| push(publisher, first));
+        let (waiting, _) = clock.timed_wait_for_multiple_pending_ids(1, 5000);
+        assert!(waiting);
+        // A black frame is produced while the first picture waits for its due time.
+        let standby = scope.spawn(|| push(black, next));
+        // Both buffer waits and the inactive pad's timeout must be registered.
+        let (queued, _) = clock.timed_wait_for_multiple_pending_ids(3, 5000);
+        assert!(clock.crank());
+        live.join().unwrap();
+        switch.set_property("active-pad", black);
+        standby.join().unwrap();
+        switch.set_state(gst::State::Null).unwrap();
+        assert!(queued, "standby discarded the next picture during startup");
+    });
+    assert_eq!(frames.try_iter().collect::<Vec<_>>(), [first, next]);
+}
+
 fn start_switch(name: &str, caps: &str, first: gst::ClockTime) -> Vec<gst::ClockTime> {
     gst::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -793,20 +837,7 @@ fn start_switch(name: &str, caps: &str, first: gst::ClockTime) -> Vec<gst::Clock
     // Drive only the production switch. The fallback arrives first, then the publisher.
     let switch = session.pipeline.by_name(name).unwrap();
     let clock = gstreamer_check::TestClock::with_start_time(gst::ClockTime::from_seconds(2));
-    switch.set_clock(Some(&clock)).unwrap();
-    switch.set_base_time(gst::ClockTime::ZERO);
-    switch.set_state(gst::State::Playing).unwrap();
-    let src = switch.static_pad("src").unwrap();
-    // Query before the tracks exist, as the pipeline does on Start.
-    src.query(&mut gst::query::Latency::new());
-    src.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, _| {
-        gst::PadProbeReturn::Drop
-    });
-    let (sent, frames) = mpsc::channel();
-    src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        sent.send(info.buffer().unwrap().pts().unwrap()).unwrap();
-        gst::PadProbeReturn::Drop
-    });
+    let frames = observe_switch(&switch, &clock);
     let offer = |pad: &gst::Pad, pts| {
         let id = pad.name();
         assert!(pad.send_event(gst::event::StreamStart::new(&id)));
@@ -835,6 +866,27 @@ fn start_switch(name: &str, caps: &str, first: gst::ClockTime) -> Vec<gst::Clock
     offer(&switch.static_pad("sink_0").unwrap(), first);
     switch.set_state(gst::State::Null).unwrap();
     frames.try_iter().collect()
+}
+
+fn observe_switch(
+    switch: &gst::Element,
+    clock: &gstreamer_check::TestClock,
+) -> mpsc::Receiver<gst::ClockTime> {
+    switch.set_clock(Some(clock)).unwrap();
+    switch.set_base_time(gst::ClockTime::ZERO);
+    switch.set_state(gst::State::Playing).unwrap();
+    let src = switch.static_pad("src").unwrap();
+    // Query before the tracks exist, as the pipeline does on Start.
+    src.query(&mut gst::query::Latency::new());
+    src.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, _| {
+        gst::PadProbeReturn::Drop
+    });
+    let (sent, frames) = mpsc::channel();
+    src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        sent.send(info.buffer().unwrap().pts().unwrap()).unwrap();
+        gst::PadProbeReturn::Drop
+    });
+    frames
 }
 
 #[tokio::test(flavor = "multi_thread")]

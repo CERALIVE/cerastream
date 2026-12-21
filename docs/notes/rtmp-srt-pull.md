@@ -48,12 +48,12 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   also one to another source: if that source failed, the engine would have to come back to
   a publisher that is not there, and the stream would end.
 - Both switches are told the input's latency up front (`min-upstream-latency`) so the
-  first pictures have the same pacing as later ones. When starting on SRT, the video
-  switch receives pattern and black buffers only after it forwards the first publisher
-  frame. Otherwise an inactive input
-  starts a timeout that advances output time past the first pictures even in manual mode.
-  The temporary probes pass caps and other events throughout and remove themselves on
-  the next buffer after that first output. The automatic embedded audio switch can
+  first pictures have the same pacing as later ones. On SRT Start, pattern and black
+  buffers enter the switch from the first publisher picture's running time onward.
+  Earlier buffers can start a timeout that discards the first pictures even in manual
+  mode. Waiting until that picture leaves the switch instead would leave no black
+  frame ready for an immediate reader error. The temporary probes pass caps and
+  other events throughout. The automatic embedded audio switch can
   use silence immediately once video is decoded, without waiting for a sound track
   or starting a timeout at time zero. Neither startup guard is reinstalled on a rebuild.
 
