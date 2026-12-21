@@ -37,7 +37,23 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   the encoder labeled BT.601 instead of BT.709. If either step fails, the reader
   stays disconnected and the engine retries the rebuild.
 - **Back** after 500 ms of unbroken video, if the program is still on standby. Until then
-  the input is not offered as a switch target.
+  the input is not offered as a switch target. The embedded switch keeps producing
+  samples, but the program sends silence while waiting for video. A missing track
+  needs no wait. A stalled track gets one input latency window from the first
+  decoded picture. Only fresh PCM accumulating behind the selector's clock wait
+  can use a second window. The first publisher buffer at the audio output wakes
+  the same return check immediately; selecting a pad alone proves nothing.
+- **One presentation cut** (`engine/network/standby/cut.rs`). Both raw switches
+  convert PTS through their own time segments. At rejoin, use the first publisher
+  picture on the output cadence at or after the silence already sent. Discard
+  earlier pictures and zero the PCM prefix before that same running time, including
+  a partial audio buffer. Leave subsequent timestamps and configured audio delay
+  alone. Another loss closes the cut again. A switch by hand leaves this automatic
+  return path. Startup does not pass through a return cut.
+- `tests/srt_return_output.rs` in the engine tests audio-first, video-first and
+  ordinary rejoins in one received MPEG-TS. It decodes with original timestamps
+  and compares tone onset to the first white frame, not callback wall time or
+  the timestamp of the last black frame.
 - Sound that cannot be decoded is drained and logged. It never takes the video down. A
   replaced sound track hands over to the next one inside the same unit: some publishers
   repeat an outdated track list to every new reader, so reconnecting would never end.
@@ -47,9 +63,16 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
 - A `change-config` is refused with `srt-input-unavailable` while the input has no video,
   also one to another source: if that source failed, the engine would have to come back to
   a publisher that is not there, and the stream would end.
-- Both switches are told the input's latency up front (`min-upstream-latency`). Silence
-  flows before the publisher's tracks exist, and without it the first pictures would leave
-  that much early.
+- Both switches are told the input's latency up front (`min-upstream-latency`) so the
+  first pictures have the same pacing as later ones. On SRT Start, pattern and black
+  buffers enter the switch from the first publisher picture's running time onward.
+  Earlier buffers can start a timeout that discards the first pictures even in manual
+  mode. Waiting until that picture leaves the switch instead would leave no black
+  frame ready for an immediate reader error. The temporary probes pass caps and
+  other events throughout. The automatic embedded audio switch can
+  use silence once video is decoded or one input latency window has elapsed,
+  whichever comes first. This keeps silence flowing even without a reader.
+  Neither startup guard is reinstalled on a rebuild.
 
 `status.active_encode.capture.network_auto_resume` tells CeraUI which advice is right:
 `true` here, `false` for RTMP, whose ended ingest stays ended until the next Start.

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 #[cfg(test)]
 use cerastream_core::config::AudioBackend;
-use cerastream_core::graph::RealizedGraph;
+use cerastream_core::graph::{RealizedGraph, SourceKind};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewLeg, PreviewSourceFailure};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
@@ -81,6 +81,40 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
         is_capture: false,
         held_device: None,
         source_mode: None,
+    }
+}
+
+fn buffer_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<gst::ClockTime> {
+    let segment = pad.sticky_event::<gst::event::Segment>(0)?;
+    segment
+        .segment()
+        .downcast_ref::<gst::ClockTime>()?
+        .to_running_time(info.buffer()?.pts()?)
+}
+
+// An earlier inactive buffer arms a timeout that can discard the first SRT
+// picture. Queue black from that picture's running time, not its output time:
+// it must already be waiting if the reader fails as the picture goes on air.
+fn prime_srt_fallbacks(legs: &[Leg], initial: &str) {
+    let first = Arc::new(OnceLock::new());
+    for leg in legs {
+        let first = Arc::clone(&first);
+        let publisher = leg.id == initial;
+        leg.sink_pad
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                if publisher {
+                    let Some(time) = buffer_time(pad, info) else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    first.get_or_init(|| time);
+                } else if first
+                    .get()
+                    .is_none_or(|start| buffer_time(pad, info) < Some(*start))
+                {
+                    return gst::PadProbeReturn::Drop;
+                }
+                gst::PadProbeReturn::Remove
+            });
     }
 }
 
@@ -154,6 +188,9 @@ fn initial_leg_for_origin(
 }
 
 pub(super) fn finish_standby_start(session: &mut Session) {
+    if session.srt.is_some() && session.active == SourceKind::SrtPort4000.as_str() {
+        prime_srt_fallbacks(&session.legs, &session.active);
+    }
     if session.active == STANDBY_LEG_ID {
         session.standby_since = Some(std::time::SystemTime::now());
         session.enter_standby_bitrate_floor();

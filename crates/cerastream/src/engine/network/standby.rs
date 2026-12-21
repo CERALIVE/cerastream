@@ -19,16 +19,21 @@ use super::super::encode::property_error;
 use super::super::{Engine, Session, STANDBY_LEG_ID};
 use super::srt_unit::{SrtInput, SrtUnit, AUDIO, VIDEO};
 
+mod cut;
+
 /// Longer than any gap between live frames, short enough for black within two seconds.
 pub(super) const LOST_AFTER: Duration = Duration::from_millis(1500);
 const STEADY_AFTER: Duration = Duration::from_millis(500);
 const REBUILD_EVERY: Duration = Duration::from_secs(1);
+pub(in crate::engine) const SOUND_READY: &str = "cerastream-srt-sound-ready";
 
 /// The decoded frames of one unit.
 #[derive(Default)]
 pub(in crate::engine) struct VideoFlow {
     run: Mutex<Option<Run>>,
     arrived: Condvar,
+    pending_sound: Mutex<Option<(gst::Seqnum, Duration)>>,
+    cut: Mutex<cut::ReturnCut>,
 }
 
 struct Run {
@@ -57,6 +62,8 @@ impl VideoFlow {
 
     fn reset(&self) {
         *self.run.lock() = None;
+        *self.pending_sound.lock() = None;
+        self.cut.lock().reset_reader();
     }
 
     fn lost(&self, now: Instant) -> bool {
@@ -78,6 +85,18 @@ impl VideoFlow {
                 .lock()
                 .as_ref()
                 .is_some_and(|run| run.last.duration_since(run.first) >= STEADY_AFTER)
+    }
+
+    fn waiting_for_sound(&self, now: Instant) -> bool {
+        let Some((_, budget)) = *self.pending_sound.lock() else {
+            return false;
+        };
+        // A track that never produces usable sound cannot hold video indefinitely.
+        let Some(first) = self.run.lock().as_ref().map(|run| run.first) else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(first);
+        elapsed < budget || (elapsed < budget * 2 && self.cut.lock().buffered(now))
     }
 
     /// `check` ends the wait early; it is asked again at least every 20 ms.
@@ -126,6 +145,9 @@ impl SrtLeg {
         rate: gst::Element,
     ) -> Result<Self, EngineError> {
         let flow = Arc::new(VideoFlow::default());
+        if input.audio {
+            cut::watch_video(switch, &flow)?;
+        }
         let frames = Arc::clone(&flow);
         video.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
             frames.note(Instant::now());
@@ -158,6 +180,28 @@ impl SrtLeg {
         sink: gst::Pad,
     ) -> Result<(), EngineError> {
         self.unit.announce_latency(switch)?;
+        // Silence at time zero would arm a timeout ahead of the first sound.
+        // Start it with decoded video, but never hold it beyond one input
+        // latency window: the mux needs silence even before a reader connects.
+        let latency = switch.property::<u64>("min-upstream-latency");
+        cut::watch_sound(switch, &self.flow, Duration::from_nanos(latency))?;
+        let silence = switch
+            .sink_pads()
+            .into_iter()
+            .find(|pad| pad.property::<u32>("priority") == 1)
+            .ok_or_else(|| EngineError::Internal("SRT audio has no silence pad".into()))?;
+        let flow = self.flow();
+        silence.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let pts = info.buffer().and_then(|buffer| buffer.pts());
+            if flow.run.lock().is_some() || pts.is_some_and(|time| time.nseconds() >= latency) {
+                gst::PadProbeReturn::Remove
+            } else {
+                gst::PadProbeReturn::Drop
+            }
+        });
+        switch
+            .set_property_checked("immediate-fallback", true)
+            .map_err(property_error)?;
         link_output(&self.unit, AUDIO, &sink)?;
         self.audio = Some(sink);
         Ok(())
@@ -245,6 +289,9 @@ impl Session {
     }
 
     pub(in crate::engine) fn leave_standby(&mut self) {
+        if let Some(srt) = &self.srt {
+            srt.flow.cut.lock().cancel();
+        }
         self.standby_since = None;
         self.exit_standby_bitrate_floor();
     }
@@ -262,7 +309,9 @@ impl Session {
         );
         let mut on_air = self.active == srt.id;
         if on_air {
+            srt.flow.cut.lock().close();
             if let Err(error) = self.show(STANDBY_LEG_ID) {
+                srt.flow.cut.lock().cancel();
                 cerastream_core::jlog!(Error, "SRT input standby refused: {error}");
                 on_air = false;
             } else {
@@ -281,6 +330,22 @@ impl Session {
         })
     }
 
+    pub(in crate::engine) fn try_srt_return(&mut self, now: Instant) -> Option<Event> {
+        let mut srt = self.srt.take()?;
+        let notice = if srt.lost
+            && !srt.rebuild
+            && !srt.unit.broken()
+            && srt.flow.steady(now)
+            && (self.active != STANDBY_LEG_ID || !srt.flow.waiting_for_sound(now))
+        {
+            self.return_srt(&mut srt)
+        } else {
+            None
+        };
+        self.srt = Some(srt);
+        notice
+    }
+
     fn return_srt(&mut self, srt: &mut SrtLeg) -> Option<Event> {
         let mut next = self.switch_engine.clone();
         if let Err(error) = next
@@ -293,7 +358,9 @@ impl Session {
         let lost = std::mem::replace(&mut self.switch_engine, next);
         let on_air = self.active == STANDBY_LEG_ID;
         if on_air {
+            srt.flow.cut.lock().arm();
             if let Err(error) = self.show(&srt.id) {
+                srt.flow.cut.lock().close();
                 cerastream_core::jlog!(Error, "SRT input return refused, trying again: {error}");
                 self.switch_engine = lost;
                 return None;
@@ -337,8 +404,6 @@ impl Engine {
         // A decoder never runs across a gap, so every end of the video needs a new unit.
         if srt.unit.broken() || (srt.lost && srt.flow.stopped(now)) {
             srt.rebuild = true;
-        } else if srt.lost && !srt.rebuild && srt.flow.steady(now) {
-            notice = session.return_srt(&mut srt);
         }
         let due = srt.rebuild
             && srt
@@ -359,6 +424,9 @@ impl Engine {
             audio: srt.audio.clone(),
         });
         session.srt = Some(srt);
+        if notice.is_none() {
+            notice = session.try_srt_return(now);
+        }
         (notice, job)
     }
 
@@ -490,6 +558,82 @@ fn link_output(unit: &SrtUnit, name: &str, sink: &gst::Pad) -> Result<(), Engine
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steady_return_waits_for_the_publisher_sound_not_silence() {
+        use crate::engine::srt_ingest_standby_tests::{observe_switch, params};
+        use cerastream_core::config::{AudioBackend, Config};
+        use cerastream_hal::HardwareKind;
+
+        gst::init().unwrap();
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let mut session = engine
+            .build_session_with_audio_backend(&params("srt"), AudioBackend::Alsa)
+            .unwrap();
+        let mut srt = session.srt.take().unwrap();
+        let id = srt.id.clone();
+        let start = Instant::now();
+        session.lose_srt(&mut srt).unwrap();
+        srt.flow.reset();
+        srt.flow.note(start);
+        srt.flow.note(start + STEADY_AFTER);
+        let audio = session.pipeline.by_name("a_in_embedded_switch").unwrap();
+        let bus = session.pipeline.bus().unwrap();
+        bus.set_flushing(false);
+        session.srt = Some(srt);
+        engine.inner.lock().session = Some(session);
+        let clock = gstreamer_check::TestClock::with_start_time(gst::ClockTime::from_seconds(2));
+        let output = observe_switch(&audio, &clock);
+        let track = |name: &str| {
+            let pad = audio.static_pad(name).unwrap();
+            let caps = "audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2";
+            assert!(pad.send_event(gst::event::StreamStart::new(name)));
+            assert!(pad.send_event(gst::event::Caps::new(&caps.parse().unwrap())));
+            let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+            assert!(pad.send_event(gst::event::Segment::new(&segment)));
+            pad
+        };
+        let push = |pad: &gst::Pad, ms| {
+            let mut buffer = gst::Buffer::with_size(3840).unwrap();
+            let time = gst::ClockTime::from_mseconds(ms);
+            buffer.get_mut().unwrap().set_pts(time);
+            pad.chain(buffer).unwrap();
+            assert_eq!(output.try_recv(), Ok(time));
+        };
+        let active = || engine.inner.lock().session.as_ref().unwrap().active.clone();
+        let silence = track("sink_1");
+        let sound = track("sink_0");
+        push(&silence, 0);
+        engine.follow_srt(start + STEADY_AFTER);
+        let before = active();
+        push(&sound, 1100);
+        audio.set_state(gst::State::Null).unwrap();
+        assert_eq!(before, STANDBY_LEG_ID, "sound is still queued");
+        let notice = bus.pop_filtered(&[gst::MessageType::Element]).unwrap();
+        assert!(notice.structure().unwrap().has_name(SOUND_READY));
+        let router = crate::engine::capture_rebind::bus_error::CaptureErrorRouter::live(
+            Arc::clone(&engine.inner),
+        );
+        assert!(router.route_srt_sound().is_some());
+        assert_eq!(active(), id, "the matching sound released the picture");
+    }
+
+    #[test]
+    fn missing_or_stalled_sound_cannot_keep_a_reader_on_black() {
+        gst::init().unwrap();
+        let flow = VideoFlow::default();
+        let start = Instant::now();
+        let budget = Duration::from_millis(825);
+        flow.note(start);
+        flow.note(start + STEADY_AFTER);
+        assert!(!flow.waiting_for_sound(start + STEADY_AFTER));
+        *flow.pending_sound.lock() = Some((gst::Seqnum::next(), budget));
+        assert!(flow.waiting_for_sound(start + STEADY_AFTER));
+        assert!(!flow.waiting_for_sound(start + budget));
+        flow.reset();
+        flow.note(start);
+        assert!(!flow.waiting_for_sound(start + STEADY_AFTER));
+    }
 
     #[test]
     fn failed_rate_reset_or_resume_refuses_the_return() {

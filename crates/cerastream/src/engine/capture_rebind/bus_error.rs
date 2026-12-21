@@ -304,6 +304,18 @@ impl CaptureErrorRouter {
         bus.publish(Event::status(StreamState::Idle, false, None));
     }
 
+    pub(in crate::engine) fn route_srt_sound(&self) -> Option<Event> {
+        let mut guard = self.inner.as_ref()?.lock();
+        if guard.change_in_flight || guard.operator_stop_matched() {
+            return None;
+        }
+        let session = guard.session.as_mut()?;
+        if session.pipeline.bus() != self.graph {
+            return None;
+        }
+        session.try_srt_return(std::time::Instant::now())
+    }
+
     pub(in crate::engine) fn route_ingest_end(&self, src: Option<&gst::Object>) -> Option<Event> {
         let pad = src?.downcast_ref::<gst::Pad>()?;
         let inner = self.inner.as_ref()?;

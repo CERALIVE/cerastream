@@ -476,6 +476,17 @@ pub(crate) fn bus_loop(
             gst::MessageView::Element(message) => {
                 if message
                     .structure()
+                    .is_some_and(|s| s.has_name(super::network::standby::SOUND_READY))
+                {
+                    // Do not wait another supervision tick to select the queued picture.
+                    if let Some(event) = capture_errors.route_srt_sound() {
+                        if let Some(bus) = &bus {
+                            bus.publish(event);
+                        }
+                    }
+                }
+                if message
+                    .structure()
                     .is_some_and(|s| s.has_name(super::network::INGEST_ENDED))
                 {
                     if let Some(event) = capture_errors.route_ingest_end(msg.src()) {
