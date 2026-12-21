@@ -385,19 +385,18 @@ impl Engine {
     /// `cameras` as the cameras a live rebuild knows are lost, each with the identity
     /// its return is matched by, and the ones to open. None is opened before discovery
     /// lists it: the stream that stands in starts with it degraded, and the ordinary
-    /// rejoin brings it back. One is the camera whose loss suspended passthrough; the
-    /// others are the cameras the replaced stream had lost.
+    /// rejoin brings it back. One is the camera whose loss suspended passthrough, for a
+    /// rebuild that stands in for that stream; the others are the cameras the replaced
+    /// stream had lost, carried by every live rebuild whatever camera it picks.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
         cameras: &[DiscoveredDevice],
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
-        if origin != StartOrigin::Internal {
-            return (Vec::new(), cameras.to_vec());
-        }
         let (suspended, carried) = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_ref();
+            let camera = camera.filter(|_| origin == StartOrigin::Internal);
             (
                 camera.map(|camera| camera.id.clone()),
                 inner.rebuild_lost.clone(),

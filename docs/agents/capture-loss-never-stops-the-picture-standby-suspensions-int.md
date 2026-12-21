@@ -16,7 +16,9 @@ The operator-visible contract is now one sentence: **an operator start with zero
 playable cameras still fails typed; a mid-stream loss of every real camera keeps
 the SRT stream alive on a black frame, keeps every lost camera rejoinable, and
 ends the moment any real camera returns.** Everything below is mechanism in
-service of that sentence.
+service of that sentence. Policy record:
+[`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
+Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
 
 A settings change is mid-stream too. `change-config` and its single rollback rebuild
 a stream already on air, so their camera decisions follow the internal
@@ -29,12 +31,13 @@ unavailable explicit pick, even beside a playable twin; that change rolls back. 
 whose cameras all fail, so that it would stand by on black where the replaced
 stream showed a camera, fails with `no_camera` and rolls back, since black proves
 nothing about the new settings; the rollback may stand by on black, so neither ends
-the stream. Every live rebuild also carries the cameras the replaced stream had
-lost: one discovery does not list waits unopened under its remembered identity and
-rejoins like any other (`Engine::split_lost`). A composition hands over none; its
-suspend and resume (section 3) own its cameras. Policy record:
-[`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
-Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
+the stream. Every live rebuild, a change that picks another camera included, also
+carries the cameras the replaced stream had lost: one discovery does not list waits
+unopened under its remembered identity and rejoins like any other
+(`Engine::split_lost`). With every camera lost and the program already black, a
+settings change is refused before teardown, so the camera rejoins at the settings it
+had. A composition hands over none; its suspend and resume
+(section 3) own its cameras.
 
 ### 1. Standby: a black leg that is always there and never selectable
 

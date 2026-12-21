@@ -392,6 +392,43 @@ async fn an_unplugged_pick_stays_rejoinable_across_an_apply() {
     engine.stop(None).await.unwrap();
 }
 
+/// A camera unplugged before a change that picks another one is carried too: it waits,
+/// unopened, and rejoins as a backup instead of being lost until the stream restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplugged_camera_stays_rejoinable_when_a_change_picks_another() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["front", "rear"], Some("rear"), &[]).await;
+    unplug(&engine, "rear");
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    let change = serde_json::json!({"input_id": "front", "resolution": "1280x720"});
+    let applied = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .expect("the Apply runs");
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    assert_eq!(on_air(&engine), air("front", "1280x720", &["front"]));
+    assert_eq!(
+        *opened.lock(),
+        ["front", "rear", "front"],
+        "never open an unplugged camera"
+    );
+    let waiting = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .degraded_inputs
+        .clone();
+    assert_eq!(waiting, ["rear"]);
+    rediscover_rear(&engine);
+    assert_eq!(
+        on_air(&engine),
+        air("front", "1280x720", &["front", "rear"])
+    );
+    engine.stop(None).await.unwrap();
+}
+
 /// The engine's own rebuild carries an unplugged pick the same way, behind the backup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unplugged_pick_stays_rejoinable_across_an_automatic_rebuild() {
