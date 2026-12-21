@@ -66,10 +66,9 @@ use cerastream_ipc::messages::{
 use cerastream_core::sources::mode_barrier::{
     REASON_MODE_BARRIER_IDENTITY, REASON_MODE_BARRIER_TIMEOUT,
 };
-use cerastream_core::sources::{
-    BarrierOutcome, DeviceKind, DiscoveredDevice, InputKind, UsbIdentity,
-};
+use cerastream_core::sources::{BarrierOutcome, DeviceKind, DiscoveredDevice, UsbIdentity};
 
+mod barrier;
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
@@ -86,12 +85,11 @@ use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_CAMERA, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
 };
-use super::devices::CaptureFamily;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session};
-use mode_switch::{await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan};
+use mode_switch::usb_identity_of;
 
 #[cfg(test)]
 #[path = "config_change/executor_tests.rs"]
@@ -154,19 +152,6 @@ fn shows_camera(session: &Session) -> bool {
 /// Whether `session` asked for cameras and stands by on black for lack of one.
 fn camera_standby(session: &Session) -> bool {
     session.rebind.is_some() && session.active == super::STANDBY_LEG_ID
-}
-
-/// The camera a barrier waits for. Every unit of a model can share its `identity`, so
-/// the input picked decides between them.
-fn released_camera<'a>(
-    cameras: &'a mut [DiscoveredDevice],
-    identity: &UsbIdentity,
-    input_id: Option<&str>,
-) -> Option<&'a mut DiscoveredDevice> {
-    cameras.iter_mut().find(|camera| {
-        input_id.is_none_or(|id| id == camera.id)
-            && usb_identity_of(camera).as_ref() == Some(identity)
-    })
 }
 
 impl Drop for ChangeClaim {
@@ -883,46 +868,6 @@ impl Engine {
             .ok_or(EngineError::NotStreaming)
     }
 
-    /// The re-enumeration barrier this change needs, resolved against the LIVE
-    /// session, or `None` when the ordinary teardown → rebuild path is safe.
-    ///
-    /// Returns the held destination's stable USB identity, including when its
-    /// node has vanished from the registry. Wire omission/null is not ownership.
-    fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
-        #[cfg(test)]
-        if let Some(io) = self.test_change_io.lock().as_ref() {
-            let v4l2 = merged.pipeline == "usb_mjpeg";
-            return io.barrier.clone().filter(|_| v4l2);
-        }
-        let mut devices = self.present_devices();
-        devices.retain(|device| device.kind == DeviceKind::Video);
-        devices.sort_by(|left, right| left.id.cmp(&right.id));
-        let input = self.picture_input(merged, &devices).ok()?;
-        let device = input.camera?;
-        let held = self.inner.lock().session.as_ref()?.held_devices();
-        if !held.iter().any(|held| held.id == device.id) {
-            return None;
-        }
-        let to = match input.kind {
-            InputKind::UvcH264 { .. } => CaptureFamily::UvcH264,
-            InputKind::UvcH265 { .. } => CaptureFamily::UvcH265,
-            InputKind::Mjpeg { .. } => CaptureFamily::Mjpeg,
-            InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => CaptureFamily::Raw,
-            InputKind::RtmpLocalhost
-            | InputKind::SrtIngest { .. }
-            | InputKind::TestPattern { .. }
-            | InputKind::Audio { .. } => return None,
-        };
-        // A held-device receipt proves libuvc ownership; both libuvc families
-        // have the same release policy, independent of the outgoing wire mode.
-        if plan_mode_switch(Some(CaptureFamily::UvcH264), Some(to))
-            != ModeSwitchPlan::ReleaseThenBarrier
-        {
-            return None;
-        }
-        usb_identity_of(&device)
-    }
-
     /// Bind the selected device while its discovery/held record still names it.
     pub(super) fn capture_input_identity(&self, params: &StartParams) -> Option<UsbIdentity> {
         let intent = super::capture::capture_intent_from_pipeline(&params.pipeline).ok()?;
@@ -945,63 +890,6 @@ impl Engine {
         };
         let device = held.or_else(|| self.device_registry_guard().get(&selected).cloned())?;
         usb_identity_of(&device)
-    }
-
-    /// The camera is proven back at `node`, which can be another number than it left:
-    /// what is built next, and the rollback target, follow it there.
-    fn follow_camera(
-        &self,
-        identity: &UsbIdentity,
-        input_id: Option<&str>,
-        node: String,
-        previous: Option<&mut super::change_policy::KnownGoodTarget>,
-    ) -> String {
-        // Use discovery's node -> id owner; never alias the stale path.
-        let fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
-        if let Some(previous) = previous {
-            previous.relocate(identity, input_id, &fresh.id);
-        }
-        self.known_good
-            .lock()
-            .relocate_confirmed_input(identity, input_id, &fresh.id);
-        let mut inner = self.inner.lock();
-        if let Some(camera) = released_camera(&mut inner.rebuild_cameras, identity, input_id) {
-            camera.id.clone_from(&fresh.id);
-            camera.path = fresh.path;
-        }
-        let intended = inner.intent.intended.as_ref();
-        if input_id.is_some() && intended.and_then(|p| p.input_id.as_deref()) == input_id {
-            inner.rebuild.followed = Some(fresh.id.clone());
-        }
-        fresh.id
-    }
-
-    async fn await_change_barrier(
-        &self,
-        attempt: &str,
-        identity: &UsbIdentity,
-        input_id: Option<&str>,
-    ) -> BarrierOutcome {
-        #[cfg(test)]
-        if let Some(io) = self.test_change_io.lock().as_ref() {
-            return io.outcome.clone();
-        }
-        let port = released_camera(&mut self.inner.lock().rebuild_cameras, identity, input_id)
-            .and_then(|camera| camera.physical_group_id.clone());
-        let identity = identity.clone();
-        let mut wait =
-            tokio::task::spawn_blocking(move || await_mode_switch_node(&identity, port.as_deref()));
-        loop {
-            tokio::select! {
-                outcome = &mut wait => return outcome.unwrap_or(BarrierOutcome::Timeout),
-                () = tokio::time::sleep(GATE_POLL) => {
-                    if !self.inner.lock().stop_ledger.change.is_open(attempt) {
-                        // This task only polls sysfs and holds no capture.
-                        return BarrierOutcome::Timeout;
-                    }
-                }
-            }
-        }
     }
 
     /// Release the live session under the teardown deadline. Mirrors `stop`'s
