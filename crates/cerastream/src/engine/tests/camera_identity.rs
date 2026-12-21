@@ -1564,7 +1564,8 @@ fn published(events: &mut Events) -> Vec<serde_json::Value> {
         let Some(fields) = value.as_object_mut() else {
             return;
         };
-        fields.retain(|name, _| !["seq", "attempt_id", "live_ms"].contains(&name.as_str()));
+        let per_run = ["seq", "attempt_id", "live_ms", "standby_since_ms"];
+        fields.retain(|name, _| !per_run.contains(&name.as_str()));
         for (name, value) in fields {
             if name == "stream_id" {
                 let seen = streams.iter().position(|id| id == value);

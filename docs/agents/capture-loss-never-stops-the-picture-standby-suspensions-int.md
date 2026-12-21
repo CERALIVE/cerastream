@@ -16,7 +16,20 @@ The operator-visible contract is now one sentence: **an operator start with zero
 playable cameras still fails typed; a mid-stream loss of every real camera keeps
 the SRT stream alive on a black frame, keeps every lost camera rejoinable, and
 ends the moment any real camera returns.** Everything below is mechanism in
-service of that sentence. Policy record:
+service of that sentence.
+
+A settings change is mid-stream too. `change-config` and its single rollback rebuild
+a stream already on air, so their camera decisions follow the internal
+transition's (`Engine::camera_origin`, keyed on the shared `change_in_flight`
+claim): a pick the stream already had is never refused there, the ranked backup or else black
+standby carries the stream, and the pick waits in `degraded_inputs` until its own
+leg delivers a picture, then takes the program back after the dwell. Only a fresh
+Start, or a change to a camera the stream did not already have, refuses an
+unavailable explicit pick, even beside a playable twin; that change rolls back. A change
+whose cameras all fail, so that it would stand by on black where the replaced
+stream showed a camera, fails with `no_camera` and rolls back, since black proves
+nothing about the new settings; the rollback may stand by on black, so neither ends
+the stream. Policy record:
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
 

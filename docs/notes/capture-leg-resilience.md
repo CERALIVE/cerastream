@@ -145,10 +145,20 @@ PLAYING while emitting no frames (confirmed on the board), so a "reached PLAYING
 check alone would mis-classify a dead HDMI input as playable and leave the stream
 frozen on it. A leg that yields no frame is not spliced into the live graph.
 Auto can use another playable camera. If the operator named the refused camera,
-the last check before PLAYING fails the Start with `capture-source-unavailable`
+the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
 and the ordered causes. The provisional pad in the unstarted graph never puts a
-test pattern or a different camera on air. An internal rebuild of an existing
-stream uses the next ranked camera, or black standby if none can play.
+test pattern or a different camera on air. A rebuild of a stream already on air
+(an internal rebuild, a settings change through `change-config`, or that change's
+rollback; `Engine::camera_origin`) uses the next ranked camera, or black standby if
+none can play. The named camera waits in `degraded_inputs` and takes the program
+back once it returns and holds for the promotion dwell. A camera the change newly
+picks, one the stream did not already intend or prove, is held to the fresh
+Start's rule instead: if it cannot play, the change is refused and rolls back.
+A settings change whose
+cameras all fail, so that it would stand by on black where the replaced stream
+showed a camera, fails with `no_camera` and rolls back, because black proves
+nothing about the new settings. The rollback itself may stand by on black, so
+neither ends the stream. Choosing the test pattern is not such a failure.
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
 capture leg's readiness (`engine/capture_resilience.rs`):
