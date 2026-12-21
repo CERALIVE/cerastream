@@ -690,8 +690,6 @@ pub(crate) struct Inner {
     /// those the old graph held through libuvc. Discovery lists one of these again
     /// only after the new graph has looked for it. Empty when no change is in flight.
     rebuild_cameras: Vec<DiscoveredDevice>,
-    /// During Apply on a fallback, the primary still owns the capture preset.
-    rebuild_mode_owner: Option<String>,
     /// What the change in flight carries over from the stream it replaces. Empty when
     /// no change is in flight.
     rebuild: held_devices::Rebuild,
@@ -890,7 +888,6 @@ impl Engine {
                 proofs: lifecycle::Proofs::default(),
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
-                rebuild_mode_owner: None,
                 rebuild: held_devices::Rebuild::default(),
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,

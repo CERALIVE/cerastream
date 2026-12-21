@@ -412,7 +412,8 @@ impl Engine {
     fn capture_mode_owner(&self, params: &StartParams) -> Option<String> {
         self.inner
             .lock()
-            .rebuild_mode_owner
+            .rebuild
+            .mode_owner
             .clone()
             .or_else(|| params.input_id.clone())
     }

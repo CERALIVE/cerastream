@@ -164,7 +164,6 @@ impl Drop for ChangeClaim {
         inner.change_in_flight = false;
         inner.intent.route_reserved = false;
         inner.rebuild_cameras = Vec::new();
-        inner.rebuild_mode_owner = None;
         inner.rebuild = Default::default();
         super::authority::publish_authority(&self.bus, &inner);
     }
@@ -503,7 +502,7 @@ impl Engine {
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
             let mut inner = self.inner.lock();
-            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&projection));
+            inner.rebuild.mode_owner = route.and_then(|r| r.mode_owner(&projection));
             let planned = projection.input_id.clone();
             for params in [&mut intended, &mut projection] {
                 inner.intent.carry_live(claimed.as_ref(), params);
@@ -697,7 +696,7 @@ impl Engine {
         let backing_up = route.is_some_and(|r| r.is_recovering());
         let (retired, same_binding) = {
             let mut inner = self.inner.lock();
-            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&good.params));
+            inner.rebuild.mode_owner = route.and_then(|r| r.mode_owner(&good.params));
             let current = &inner.intent.bound_audio;
             let same = match (current, &good.bound_audio) {
                 (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
