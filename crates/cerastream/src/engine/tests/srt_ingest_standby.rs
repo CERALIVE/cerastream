@@ -762,6 +762,81 @@ async fn a_publisher_that_leaves_is_covered_by_black_and_comes_back() {
     program.stop().await;
 }
 
+#[test]
+fn standby_cannot_displace_the_first_srt_picture() {
+    let first = gst::ClockTime::from_mseconds(365);
+    let frames = start_switch(
+        VIDEO_SWITCH_NAME,
+        "video/x-raw,format=I420,width=640,height=480,framerate=30/1",
+        first,
+    );
+    assert_eq!(frames, [first]);
+}
+
+#[test]
+fn silence_cannot_displace_the_first_srt_sound() {
+    let first = gst::ClockTime::from_mseconds(365);
+    let frames = start_switch(
+        "a_in_embedded_switch",
+        "audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2",
+        first,
+    );
+    assert_eq!(frames.last(), Some(&first));
+}
+
+fn start_switch(name: &str, caps: &str, first: gst::ClockTime) -> Vec<gst::ClockTime> {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    let session = engine
+        .build_session_with_audio_backend(&params("srt"), AudioBackend::Alsa)
+        .unwrap();
+    // Drive only the production switch. The fallback arrives first, then the publisher.
+    let switch = session.pipeline.by_name(name).unwrap();
+    let clock = gstreamer_check::TestClock::with_start_time(gst::ClockTime::from_seconds(2));
+    switch.set_clock(Some(&clock)).unwrap();
+    switch.set_base_time(gst::ClockTime::ZERO);
+    switch.set_state(gst::State::Playing).unwrap();
+    let src = switch.static_pad("src").unwrap();
+    // Query before the tracks exist, as the pipeline does on Start.
+    src.query(&mut gst::query::Latency::new());
+    src.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, _| {
+        gst::PadProbeReturn::Drop
+    });
+    let (sent, frames) = mpsc::channel();
+    src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        sent.send(info.buffer().unwrap().pts().unwrap()).unwrap();
+        gst::PadProbeReturn::Drop
+    });
+    let offer = |pad: &gst::Pad, pts| {
+        let id = pad.name();
+        assert!(pad.send_event(gst::event::StreamStart::new(&id)));
+        assert!(pad.send_event(gst::event::Caps::new(&caps.parse().unwrap())));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(pad.send_event(gst::event::Segment::new(&segment)));
+        let bytes = if name == VIDEO_SWITCH_NAME {
+            640 * 480 * 3 / 2
+        } else {
+            960 * 4
+        };
+        let mut buffer = gst::Buffer::with_size(bytes).unwrap();
+        buffer.get_mut().unwrap().set_pts(pts);
+        pad.chain(buffer).unwrap();
+    };
+    let fallback = if name == VIDEO_SWITCH_NAME {
+        session.leg_pad(STANDBY_LEG_ID).unwrap().clone()
+    } else {
+        switch.static_pad("sink_1").unwrap()
+    };
+    offer(&fallback, gst::ClockTime::ZERO);
+    // Dispatch any timeout armed by the inactive pad before the first picture.
+    if clock.peek_next_pending_id().is_some() {
+        clock.process_next_clock_id().unwrap();
+    }
+    offer(&switch.static_pad("sink_0").unwrap(), first);
+    switch.set_state(gst::State::Null).unwrap();
+    frames.try_iter().collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_pictures_are_not_sent_ahead_of_the_rest() {
     let gateway = Gateway::publishing();

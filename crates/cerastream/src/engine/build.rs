@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 #[cfg(test)]
 use cerastream_core::config::AudioBackend;
-use cerastream_core::graph::RealizedGraph;
+use cerastream_core::graph::{RealizedGraph, SourceKind};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewLeg, PreviewSourceFailure};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
@@ -506,6 +506,21 @@ impl Engine {
                 &degraded,
                 rebind.as_mut(),
             )?;
+            if srt.is_some() && initial == SourceKind::SrtPort4000.as_str() {
+                // Even in manual mode an inactive buffer arms fallbackswitch's timeout.
+                // Let the publisher establish output time before black or patterns can.
+                for leg in legs.iter().filter(|leg| leg.id != initial) {
+                    let output = Arc::clone(&metrics);
+                    leg.sink_pad
+                        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                            if output.lock().last_buffer.is_some() {
+                                gst::PadProbeReturn::Remove
+                            } else {
+                                gst::PadProbeReturn::Drop
+                            }
+                        });
+                }
+            }
             (
                 Some(switch),
                 None,

@@ -158,6 +158,24 @@ impl SrtLeg {
         sink: gst::Pad,
     ) -> Result<(), EngineError> {
         self.unit.announce_latency(switch)?;
+        // Silence at time zero would arm a timeout ahead of the first sound.
+        // Start it with decoded video, even if the publisher has no sound.
+        let silence = switch
+            .sink_pads()
+            .into_iter()
+            .find(|pad| pad.property::<u32>("priority") == 1)
+            .ok_or_else(|| EngineError::Internal("SRT audio has no silence pad".into()))?;
+        let flow = self.flow();
+        silence.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if flow.run.lock().is_some() {
+                gst::PadProbeReturn::Remove
+            } else {
+                gst::PadProbeReturn::Drop
+            }
+        });
+        switch
+            .set_property_checked("immediate-fallback", true)
+            .map_err(property_error)?;
         link_output(&self.unit, AUDIO, &sink)?;
         self.audio = Some(sink);
         Ok(())
