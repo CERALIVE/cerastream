@@ -7,7 +7,9 @@ serves the control IPC, the local preview and the audio meter. cerastream is par
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) are partial.
-The engine does not yet advertise the feature or measure a feed at Start.
+On a locked stream, automatic backup adaptation can reduce the output size
+but never enlarge it. An edit that keeps the backup preserves the primary for
+a later return. The engine does not yet advertise the feature or measure a feed at Start.
 
 ## Hardware status
 

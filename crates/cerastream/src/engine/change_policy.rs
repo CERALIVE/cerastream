@@ -191,6 +191,18 @@ pub(crate) struct KnownGoodTarget {
     pub(super) bound_audio: Option<std::sync::Arc<super::mic_routes::BoundAudio>>,
 }
 
+impl KnownGoodTarget {
+    pub(super) fn relocate(&mut self, identity: &UsbIdentity, from: Option<&str>, input_id: &str) {
+        let picked = self.params.input_id.as_deref();
+        let other = from
+            .zip(picked)
+            .is_some_and(|(from, picked)| from != picked);
+        if !other && self.input_identity.as_ref() == Some(identity) {
+            self.params.input_id = Some(input_id.to_owned());
+        }
+    }
+}
+
 impl KnownGood {
     /// A session was just committed; it is not proven yet.
     pub(super) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
@@ -245,13 +257,7 @@ impl KnownGood {
         input_id: &str,
     ) {
         if let Some(target) = self.confirmed.as_mut() {
-            let picked = target.params.input_id.as_deref();
-            let other = from
-                .zip(picked)
-                .is_some_and(|(from, picked)| from != picked);
-            if !other && target.input_identity.as_ref() == Some(identity) {
-                target.params.input_id = Some(input_id.to_owned());
-            }
+            target.relocate(identity, from, input_id);
         }
     }
 

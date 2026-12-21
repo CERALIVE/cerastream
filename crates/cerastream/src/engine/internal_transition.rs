@@ -367,7 +367,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
     // A stop() may have won the lifecycle race while we waited for it.
-    {
+    let on_air = {
         let mut inner = engine.inner.lock();
         if inner.state != StreamState::Streaming || inner.counter != request.generation {
             return;
@@ -396,7 +396,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         // Every other camera is still in discovery, which must not delay the teardown.
         inner.rebuild_cameras = held;
-    }
+        inner.locked_backup().cloned()
+    };
     let deadlines = *engine.change_deadlines.lock();
     let since_ms = engine.now_ms();
     if let Some(status) = transition_status_event(&engine, request.kind, since_ms) {
@@ -438,7 +439,18 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 && intended.composition.is_none()
         })
     };
-    let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await;
+    // A different playable camera can satisfy the ordinary frame gate. It
+    // cannot prove a return to the primary at the original output size.
+    let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await
+        && (on_air.is_none()
+            || request.restore_input_id.as_ref().is_none_or(|id| {
+                engine
+                    .inner
+                    .lock()
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| &s.active == id)
+            }));
 
     if handover(&engine) {
         return;
@@ -461,13 +473,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         inner.intent.suspension =
             suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
-        let capture_suspension = inner
-            .intent
-            .suspension
-            .map(|s| s.on_wire(inner.intent.resume_attempts));
-        if let Some(session) = inner.session.as_mut() {
-            session.capture_suspension = capture_suspension;
-        }
+        inner.report_suspension();
         inner.intent.projection_diverged = inner
             .current_params
             .as_ref()
@@ -503,6 +509,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         ));
         return;
     };
+    let intended = on_air.unwrap_or(intended);
     let source_default = match engine.source_default_resolution(&intended) {
         Ok(source_default) => source_default,
         Err(error) => {
@@ -540,13 +547,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             }
             suspension
         });
-        let capture_suspension = inner
-            .intent
-            .suspension
-            .map(|s| s.on_wire(inner.intent.resume_attempts));
-        if let Some(session) = inner.session.as_mut() {
-            session.capture_suspension = capture_suspension;
-        }
+        inner.report_suspension();
         inner.intent.projection_diverged = inner
             .current_params
             .as_ref()

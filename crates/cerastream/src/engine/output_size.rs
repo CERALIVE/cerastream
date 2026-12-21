@@ -41,6 +41,21 @@ pub(super) fn tier(shape: Option<PictureShape>, value: &str) -> Option<String> {
         .map(|(_, lines)| format!("{lines}p"))
 }
 
+/// A capture mode is a ceiling, not a request to enlarge the program.
+pub(super) fn limit_to_backup(
+    params: &mut StartParams,
+    tier: Resolution,
+) -> Result<(), EngineError> {
+    if let Some(size) = params.locked_size.as_deref().and_then(pixels) {
+        let (w, h) = landscape(size);
+        let (max_w, max_h) = tier.dims();
+        if w > max_w || h > max_h {
+            refit(params, tier)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn fits(platform: HardwareKind, size: Size) -> bool {
     let max = cerastream_hal::profile(platform)
         .capabilities()

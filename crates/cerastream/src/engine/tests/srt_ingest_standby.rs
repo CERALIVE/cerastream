@@ -66,6 +66,9 @@ const H264_WITH_SOUND: Media = Media {
 };
 
 struct Gateway {
+    // Keep this port out of wildcard caller allocation and other Gateways
+    // even after the publisher exits. The listener itself binds 127.0.0.1.
+    _lease: UdpSocket,
     port: u16,
     publisher: Option<Child>,
 }
@@ -86,13 +89,10 @@ impl Gateway {
         }
         (0..5)
             .find_map(|_| {
-                let port = UdpSocket::bind("127.0.0.1:0")
-                    .unwrap()
-                    .local_addr()
-                    .unwrap()
-                    .port();
+                let lease = UdpSocket::bind("127.0.0.2:0").unwrap();
                 let mut gateway = Self {
-                    port,
+                    port: lease.local_addr().unwrap().port(),
+                    _lease: lease,
                     publisher: None,
                 };
                 gateway.publish(media).then_some(gateway)
@@ -1427,4 +1427,17 @@ async fn a_refused_switch_back_is_tried_again() {
     program.change_session(|session| session.switch = switch);
     program.wait_for(Picture::Publisher, "the switch works again");
     program.stop().await;
+}
+
+#[test]
+fn publisher_port_cannot_be_taken_by_a_wildcard_caller_between_publishers() {
+    let mut gateway = Gateway::publishing();
+    gateway.leave();
+    let other = UdpSocket::bind(("0.0.0.0", gateway.port));
+    let restarted = gateway.publish(H264_WITH_SOUND);
+    assert!(
+        restarted,
+        "another caller acquired the port during standby: {other:?}"
+    );
+    assert_eq!(other.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
 }

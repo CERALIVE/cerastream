@@ -497,6 +497,21 @@ impl Engine {
             return Err(EngineError::StartCancelled);
         }
 
+        // During a locked Restore, a fallback leg would send the backup at
+        // the primary's size. Reject it before connecting or playing.
+        if origin == StartOrigin::Internal
+            && params.locked_size.is_some()
+            && params
+                .input_id
+                .as_ref()
+                .is_some_and(|id| id != &session.active)
+            && self.inner.lock().rate_adapt_restore_pending
+        {
+            self.retire_failed_start(session, launch);
+            return Err(EngineError::Internal(
+                "primary unavailable during restore".into(),
+            ));
+        }
         session.pace_from_ceiling();
 
         // Offload the transport connect off the async worker: the SRT/SRTLA
@@ -637,7 +652,9 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
                 inner.intent.bound_audio.clone_from(&binding);
             }
-            if origin == StartOrigin::Internal {
+            if origin == StartOrigin::Internal
+                || (params.locked_size.is_some() && inner.intent.suspension.is_some())
+            {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
             }
             session.failover_rate_policy = inner.failover_rate_policy;

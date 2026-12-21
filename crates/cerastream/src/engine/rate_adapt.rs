@@ -130,11 +130,13 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         && !capture_loss_observed(engine, session, id)
                     {
                         inner.rate_adapt_restore_pending = true;
-                        inner.intent.set_pending_rate_restore(
-                            intended.clone(),
-                            inner.counter,
-                            id.clone(),
-                        );
+                        let mut primary = intended.clone();
+                        if primary.locked_size.is_some() {
+                            primary.input_id = Some(id.clone());
+                        }
+                        inner
+                            .intent
+                            .set_pending_rate_restore(primary, inner.counter, id.clone());
                     }
                     None
                 }
@@ -238,6 +240,17 @@ pub(super) fn preserve_intended_route(inner: &Inner, session: &mut Session) {
         return;
     };
     if ctx.builds.contains_key(&origin.id) {
+        // A rebuild may itself have reopened the primary before the next tick.
+        if projection.locked_size.is_some()
+            && session
+                .legs
+                .iter()
+                .any(|leg| leg.is_capture && leg.id == origin.id)
+        {
+            ctx.committed_at
+                .entry(origin.id.clone())
+                .or_insert_with(Instant::now);
+        }
         return;
     }
     let Some(build) = ctx.builds.get(&session.active).cloned() else {
@@ -270,7 +283,9 @@ fn backup_projection(
         return None;
     }
     let mut projection = intended.clone();
-    super::output_size::refit(&mut projection, mode.resolution).ok()?;
+    if actual != requested {
+        super::output_size::limit_to_backup(&mut projection, mode.resolution).ok()?;
+    }
     projection.input_id = Some(backup_id.to_string());
     projection.resolution = Some(format!("{}x{}", actual.0, actual.1));
     projection.framerate = Some(framerate_to_wire(mode.framerate));
@@ -305,6 +320,10 @@ mod picture_shape_tests {
         for (shape, size, before, adapted) in [
             ("vertical", "1080x1920", (1080, 1920), (720, 1280)),
             ("match-feed", "1440x1080", (1440, 1080), (960, 720)),
+            // The 720p backup is smaller than the 1080p capture preset,
+            // but still larger than the restored program.
+            ("vertical", "480x852", (480, 852), (480, 852)),
+            ("match-feed", "640x480", (640, 480), (640, 480)),
         ] {
             let params = original(shape, size);
             assert_eq!(output(&params), before);

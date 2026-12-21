@@ -1,0 +1,269 @@
+//! Use the real Start, dwell, rejoin, Apply and rollback. Only the camera and
+//! transport IO are synthetic. No operator snapshot is injected.
+use super::*;
+use serde_json::json;
+
+fn device(id: &str, w: u32, h: u32, fps: &str) -> DiscoveredDevice {
+    DiscoveredDevice::video(id, id)
+        .with_caps_entries(vec![CapsEntry::new("image/jpeg").dims(w, h).framerate(fps)])
+}
+
+struct Backup {
+    engine: Arc<Engine>,
+    refuse: Arc<parking_lot::Mutex<Option<&'static str>>>,
+    front: DiscoveredDevice,
+    rear: DiscoveredDevice,
+}
+
+impl Backup {
+    async fn start(fixture: &Fixture, selected: bool, rate_only: bool) -> Self {
+        gst::init().unwrap();
+        let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+        fixture.set_transport(&mut engine, Arc::new(StubTransport));
+        let front = device("front", 1920, 1080, if rate_only { "60/1" } else { "30/1" });
+        let rear = if rate_only {
+            device("rear", 1920, 1080, "30/1")
+        } else {
+            device("rear", 1280, 720, "30/1")
+        };
+        *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+        let refuse = Arc::new(parking_lot::Mutex::new(None));
+        let next = Arc::clone(&refuse);
+        engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+            if next.lock().take_if(|target| *target == id).is_some() {
+                return Ok(None);
+            }
+            playable(pipeline, switch, id, index)
+        }));
+        let params = serde_json::from_value(json!({
+            "pipeline":"v4l_mjpeg","input_id":selected.then_some("front"),"picture_shape":"vertical",
+            "resolution":"1920x1080","framerate":if rate_only {60}else{30},"locked_size":rate_only.then_some("720x1280"),
+            "video_passthrough":"off","failover_rate_policy":"adapt","audio":{"mode":"none"},
+            "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+            "bitrate":{"min_bitrate":500,"max_bitrate":3000,"balancer":"fixed"}
+        })).unwrap();
+        let engine = Arc::new(engine);
+        engine.start(params).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                engine.known_good_tick();
+                if engine.known_good_confirmed().is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("operator start passed the outcome gate");
+        let original = if rate_only { "720x1280" } else { "1080x1920" };
+        assert_eq!(on_air(&engine).unwrap().1, original);
+        *engine.device_registry_guard() = registry_with_devices(vec![rear.clone()]);
+        engine.capture_rebind_tick();
+        let since = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .automatic_failover
+            .as_ref()
+            .unwrap()
+            .since;
+        assert_eq!(on_air(&engine).unwrap().1, original);
+        engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+        run_pending(&engine).await;
+        Self {
+            engine,
+            refuse,
+            front,
+            rear,
+        }
+    }
+
+    fn check(&self, id: &str, size: &str, fps: u32) {
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().expect("program still live");
+        let active = session.active_encode();
+        assert_eq!(session.active, id);
+        assert_eq!(active.resolution, size);
+        assert_eq!(
+            active.capture.unwrap().suspension.is_some(),
+            id != "front",
+            "suspension for {id}"
+        );
+        assert_eq!(active.framerate, f64::from(fps));
+        assert_eq!(
+            inner
+                .current_params
+                .as_ref()
+                .unwrap()
+                .locked_size
+                .as_deref(),
+            Some(size)
+        );
+        if id != "standby" {
+            let (w, h) = size.split_once('x').unwrap();
+            let builds = &session.rebind.as_ref().unwrap().builds;
+            let expected=format!(
+                "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width={w},height={h},framerate={fps}/1"
+            );
+            assert_eq!(builds[id].leg_build().out_caps, expected);
+        }
+    }
+
+    fn rejoin(&self) {
+        *self.engine.device_registry_guard() =
+            registry_with_devices(vec![self.front.clone(), self.rear.clone()]);
+        self.engine.capture_rebind_tick();
+    }
+    async fn restore(&self, fail: bool) {
+        self.rejoin();
+        if fail {
+            *self.refuse.lock() = Some("front");
+        }
+        self.run_restore().await;
+    }
+    async fn run_restore(&self) {
+        let returned = self
+            .engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .rebind
+            .as_ref()
+            .unwrap()
+            .committed_at["front"];
+        self.engine
+            .rate_adapt_tick_at(returned + Duration::from_secs(3));
+        run_pending(&self.engine).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fps_apply_on_backup_keeps_primary_for_restore() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, false).await;
+    backup.check("rear", "720x1280", 30);
+    let result = backup
+        .engine
+        .change_config(serde_json::from_value(json!({"framerate":25})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+    backup.check("rear", "720x1280", 25);
+    assert_eq!(result.locked_size.as_deref(), Some("1080x1920"));
+    backup.restore(false).await;
+    backup.check("front", "1080x1920", 25);
+    backup.engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_source_apply_and_rollback_keep_backup_pixels() {
+    for fail in [true, false] {
+        let fixture = Fixture::new();
+        let backup = Backup::start(&fixture, false, false).await;
+        backup.check("rear", "720x1280", 30);
+        if fail {
+            *backup.refuse.lock() = Some("rear");
+        }
+        let result = backup
+            .engine
+            .change_config(serde_json::from_value(json!({"pipeline":"auto"})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.phase,
+            if fail {
+                ConfigChangePhase::Reverted
+            } else {
+                ConfigChangePhase::Applied
+            },
+            "{result:?}"
+        );
+        backup.check("rear", "720x1280", 30);
+        backup.restore(false).await;
+        backup.check("front", "1080x1920", 30);
+        backup.engine.stop(None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_restore_keeps_backup_pixels_through_harbor() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, false).await;
+    backup.check("rear", "720x1280", 30);
+    backup.restore(true).await;
+    backup.check("standby", "720x1280", 30);
+    backup.engine.rate_adapt_tick_at(Instant::now());
+    run_pending(&backup.engine).await;
+    backup.check("rear", "720x1280", 30);
+    backup.run_restore().await;
+    backup.check("front", "1080x1920", 30);
+    backup.engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_only_backup_never_enlarges_restored_lock() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, true).await;
+    backup.check("rear", "720x1280", 30);
+    backup.restore(false).await;
+    backup.check("front", "720x1280", 60);
+    backup.engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_primary_build_keeps_backup_pixels_through_harbor() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, false).await;
+    backup.check("rear", "720x1280", 30);
+    backup.rejoin();
+    refuse_primary_build(&backup);
+    backup.run_restore().await;
+    backup.check("standby", "720x1280", 30);
+    backup.engine.rate_adapt_tick_at(Instant::now());
+    run_pending(&backup.engine).await;
+    backup.check("rear", "720x1280", 30);
+    backup.run_restore().await;
+    backup.check("front", "1080x1920", 30);
+    backup.engine.stop(None).await.unwrap();
+}
+
+fn refuse_primary_build(backup: &Backup) {
+    let fail = AtomicBool::new(true);
+    backup
+        .engine
+        .set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+            if id == "front" && fail.swap(false, Ordering::SeqCst) {
+                return Err(EngineError::Internal("primary build refused".into()));
+            }
+            playable(pipeline, switch, id, index)
+        }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_after_rate_only_restore_uses_the_primary_not_a_previous_backup_edit() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, true).await;
+    let delta = serde_json::from_value(json!({"framerate":25})).unwrap();
+    assert_eq!(
+        backup.engine.change_config(delta).await.unwrap().phase,
+        ConfigChangePhase::Applied
+    );
+    backup.restore(false).await;
+    backup.check("front", "720x1280", 25);
+    refuse_primary_build(&backup);
+    assert_eq!(
+        backup
+            .engine
+            .change_config(serde_json::from_value(json!({"framerate":30})).unwrap())
+            .await
+            .unwrap()
+            .phase,
+        ConfigChangePhase::Reverted
+    );
+    backup.check("front", "720x1280", 25);
+    backup.engine.stop(None).await.unwrap();
+}

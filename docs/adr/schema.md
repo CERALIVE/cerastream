@@ -345,7 +345,9 @@ A shape change computes a new lock. Changing only the resolution refits the
 locked shape into the new tier, rounding down to even pixels and filling the
 box if the shortfall is strictly less than 0.5% of a side. Other changes,
 rebuilds and rollback preserve the lock. Backup adaptation temporarily fits
-the same shape to the backup tier. Start replies, applied and reverted results
+the same shape to a smaller backup tier. A frame-rate change alone never
+enlarges a restored lock. While adapted, `active_encode.resolution` shows the
+working pixels, not the primary size kept for Restore. Start replies, applied and reverted results
 and their settled receipts carry the corresponding `locked_size`. On these
 streams `active_encode` reports the shape, actual pixels and smallest enclosing
 `tier` (for example `1080p` for 1080x1920).

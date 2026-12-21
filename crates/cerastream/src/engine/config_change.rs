@@ -284,11 +284,33 @@ impl Engine {
             }
             self.lock_output(&mut merged)?;
         }
-        let projection = super::intent::project(
+        let backup = self.inner.lock().locked_backup().cloned();
+        let mut projection = super::intent::project(
             &merged,
             suspension,
             self.source_default_resolution(&merged)?,
         );
+        if let Some(running) = backup {
+            // A delta edits both the future primary and the current program.
+            // Only an explicit source selection ends backup routing.
+            let keep_route = delta.input_id.is_none()
+                && merged.composition.is_none()
+                && (delta.pipeline.is_none()
+                    || merged.pipeline == base.pipeline
+                    || matches!(
+                        super::capture::capture_intent_from_pipeline(&merged.pipeline)?,
+                        CaptureIntent::Auto
+                    ));
+            if keep_route {
+                projection = merge_delta(&running, &delta);
+                if delta.picture_shape.is_some() || delta.resolution.is_some() {
+                    projection.locked_size.clone_from(&merged.locked_size);
+                }
+            } else if delta.picture_shape.is_none() && delta.resolution.is_none() {
+                merged.locked_size.clone_from(&running.locked_size);
+                projection.locked_size = running.locked_size;
+            }
+        }
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
@@ -411,6 +433,33 @@ impl Engine {
         result
     }
 
+    /// Keep the last gated camera for this Apply only. Internal transitions
+    /// deliberately never replace the operator's known-good snapshot.
+    fn rollback_target(&self) -> Option<super::change_policy::KnownGoodTarget> {
+        let confirmed = self.known_good.lock().confirmed_target();
+        let (params, bound_audio) = {
+            let inner = self.inner.lock();
+            let Some(running) = inner.current_params.as_ref() else {
+                return confirmed;
+            };
+            // A successful Restore can also have superseded a confirmed edit
+            // made on the backup. Never promote an unproven initial Start.
+            let restored = running.locked_size.is_some()
+                && confirmed
+                    .as_ref()
+                    .is_some_and(|good| good.params != *running);
+            if inner.locked_backup().is_none() && !restored {
+                return confirmed;
+            }
+            (running.clone(), inner.intent.bound_audio.clone())
+        };
+        Some(super::change_policy::KnownGoodTarget {
+            input_identity: self.capture_input_identity(&params),
+            params,
+            bound_audio,
+        })
+    }
+
     async fn apply_change(
         &self,
         attempt_id: &str,
@@ -425,6 +474,7 @@ impl Engine {
         // Resolved BEFORE the teardown, while the outgoing session's device is
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
+        let mut previous = self.rollback_target();
         let mut barrier = self.pending_mode_barrier(&projection);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
@@ -459,8 +509,12 @@ impl Engine {
             }
             match outcome {
                 BarrierOutcome::Resolved { node } => {
-                    let input_id =
-                        self.follow_camera(&identity, projection.input_id.as_deref(), node);
+                    let input_id = self.follow_camera(
+                        &identity,
+                        projection.input_id.as_deref(),
+                        node,
+                        previous.as_mut(),
+                    );
                     if intended.input_id.is_some() && intended.input_id == projection.input_id {
                         intended.input_id = Some(input_id.clone());
                     }
@@ -468,12 +522,17 @@ impl Engine {
                 }
                 BarrierOutcome::Timeout => {
                     return self
-                        .rollback(attempt_id, REASON_MODE_BARRIER_TIMEOUT, deadlines)
+                        .rollback(attempt_id, REASON_MODE_BARRIER_TIMEOUT, deadlines, previous)
                         .await;
                 }
                 BarrierOutcome::IdentityChanged => {
                     return self
-                        .rollback(attempt_id, REASON_MODE_BARRIER_IDENTITY, deadlines)
+                        .rollback(
+                            attempt_id,
+                            REASON_MODE_BARRIER_IDENTITY,
+                            deadlines,
+                            previous,
+                        )
                         .await;
                 }
             }
@@ -522,7 +581,8 @@ impl Engine {
                     if let Some(running) = inner.current_params.as_mut() {
                         running.failover_rate_policy = intended.failover_rate_policy;
                     }
-                    inner.intent.set_intended(intended, &projection);
+                    inner.install_change(intended, &projection);
+                    inner.report_suspension();
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
                 }
@@ -532,7 +592,10 @@ impl Engine {
                 }
                 self.finish_change(&mut self.inner.lock(), attempt_id, applied)
             }
-            Err(reason) => self.rollback(attempt_id, &reason, deadlines).await,
+            Err(reason) => {
+                self.rollback(attempt_id, &reason, deadlines, previous)
+                    .await
+            }
         }
     }
 
@@ -544,15 +607,15 @@ impl Engine {
         attempt_id: &str,
         cause: &str,
         deadlines: ChangeDeadlines,
+        mut previous: Option<super::change_policy::KnownGoodTarget>,
     ) -> ChangeConfigResult {
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
         // The refused graph can hold, through libuvc, the node the old one opens.
-        let proven = self.known_good.lock().confirmed_target();
-        let barrier = proven.and_then(|good| {
+        let barrier = previous.as_ref().and_then(|good| {
             let identity = self.pending_mode_barrier(&good.params)?;
-            Some((identity, good.params.input_id))
+            Some((identity, good.params.input_id.clone()))
         });
         let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
             return self
@@ -571,11 +634,10 @@ impl Engine {
             }
             // Without the node the old graph's own open fails, and says why.
             if let BarrierOutcome::Resolved { node } = outcome {
-                self.follow_camera(&identity, input_id.as_deref(), node);
+                self.follow_camera(&identity, input_id.as_deref(), node, previous.as_mut());
             }
         }
-        let confirmed = self.known_good.lock().confirmed_target();
-        let Some(mut good) = confirmed else {
+        let Some(mut good) = previous else {
             return self
                 .terminal_idle(
                     attempt_id,
@@ -615,7 +677,10 @@ impl Engine {
         {
             Ok(()) => {
                 let reverted = Terminal {
-                    locked_size: good.params.locked_size.clone(),
+                    locked_size: retired
+                        .as_ref()
+                        .and_then(|p| p.locked_size.clone())
+                        .or_else(|| good.params.locked_size.clone()),
                     phase: ConfigChangePhase::Reverted,
                     reason: Some(cause.to_string()),
                 };
@@ -638,10 +703,11 @@ impl Engine {
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
                     inner.intent.bound_audio.clone_from(&good.bound_audio);
+                    let backing_up = inner.locked_backup().is_some();
                     if let Some(intended) = inner.intent.intended.as_mut() {
                         // Unless the operator switched it while the restore proved itself.
                         let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
-                        if intended.input_id.is_some() && as_retired {
+                        if !backing_up && intended.input_id.is_some() && as_retired {
                             intended.input_id = good.params.input_id.clone();
                         }
                         // The picture put back goes with the sound the restored session
@@ -659,6 +725,7 @@ impl Engine {
                         .intended
                         .as_ref()
                         .is_some_and(|intended| intended != &good.params);
+                    inner.report_suspension();
                     inner.settle_claimed();
                     self.finish_change(inner, attempt_id, reverted)
                 }
@@ -790,9 +857,13 @@ impl Engine {
         identity: &UsbIdentity,
         input_id: Option<&str>,
         node: String,
+        previous: Option<&mut super::change_policy::KnownGoodTarget>,
     ) -> String {
         // Use discovery's node -> id owner; never alias the stale path.
         let fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
+        if let Some(previous) = previous {
+            previous.relocate(identity, input_id, &fresh.id);
+        }
         self.known_good
             .lock()
             .relocate_confirmed_input(identity, input_id, &fresh.id);

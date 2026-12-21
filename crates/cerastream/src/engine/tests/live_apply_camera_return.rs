@@ -78,21 +78,7 @@ async fn streaming_with_shape(
             if refused.contains(&leg) {
                 return Ok(None);
             }
-            let mut spec = GraphSpec::new();
-            for element in [
-                ElementSpec::new("videotestsrc").prop("is-live", "true"),
-                ElementSpec::new("videoconvert"),
-                ElementSpec::new("videoscale"),
-                ElementSpec::new("videorate"),
-                ElementSpec::new("queue"),
-            ] {
-                let at = spec.push(element);
-                if at > 0 {
-                    spec.link(at - 1, at);
-                }
-            }
-            name_capture_leg_elements(&mut spec, id);
-            realize_capture_leg(pipeline, switch, &spec, index).map(Some)
+            playable(pipeline, switch, id, index)
         }
     }));
     let mut start: StartParams = serde_json::from_value(serde_json::json!({
@@ -270,14 +256,18 @@ async fn picture_shape_rollback_restores_the_previous_vertical_size() {
 }
 
 async fn rebuild(engine: &Arc<Engine>) {
-    let (ended, end) = tokio::sync::oneshot::channel();
-    let (resume, held) = std::sync::mpsc::channel();
-    *engine.recovery_clear_barrier.lock() = Some((ended, held));
     {
         let mut inner = engine.inner.lock();
         let params = inner.current_params.clone().unwrap();
         Engine::request_internal_transition(&mut inner, TransitionKind::Adapt, params);
     }
+    run_pending(engine).await;
+}
+
+async fn run_pending(engine: &Arc<Engine>) {
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    *engine.recovery_clear_barrier.lock() = Some((ended, held));
     assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
     tokio::time::timeout(Duration::from_secs(20), end)
         .await
@@ -299,3 +289,29 @@ async fn picture_shape_internal_rebuild_preserves_vertical_output() {
     assert_eq!(before.1, "1080x1920");
     assert_eq!(after.1, "1080x1920");
 }
+
+fn playable(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    id: &str,
+    index: usize,
+) -> Result<Option<crate::engine::capture::RealizedCaptureLeg>, EngineError> {
+    let mut spec = GraphSpec::new();
+    for element in [
+        ElementSpec::new("videotestsrc").prop("is-live", "true"),
+        ElementSpec::new("videoconvert"),
+        ElementSpec::new("videoscale"),
+        ElementSpec::new("videorate"),
+        ElementSpec::new("queue"),
+    ] {
+        let at = spec.push(element);
+        if at > 0 {
+            spec.link(at - 1, at);
+        }
+    }
+    name_capture_leg_elements(&mut spec, id);
+    realize_capture_leg(pipeline, switch, &spec, index).map(Some)
+}
+
+#[path = "adapted_output.rs"]
+mod adapted_output;

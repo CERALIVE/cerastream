@@ -12,9 +12,8 @@
 //!
 //! - **Operator transactions** (`start`/`stop`/`change-config`/`switch-input`,
 //!   driven from `lifecycle.rs` and `config_change.rs`) write [`Self::intended`]
-//!   and always clear [`Self::pending`]/[`Self::suspension`] — an operator action
-//!   is a fresh instruction that supersedes whatever an internal transition was
-//!   mid-flight on.
+//!   and clear pending work. A live edit that still runs on the adapted
+//!   backup retains its suspension until the primary returns.
 //! - **The internal transition executor** (`internal_transition.rs`) writes
 //!   [`Self::pending`] (via [`Engine::request_internal_transition`]) and, on a
 //!   terminal outcome, [`Self::suspension`] — it NEVER touches [`Self::intended`].
@@ -34,6 +33,48 @@ use std::sync::Arc;
 use super::{mic_routes::BoundAudio, Inner};
 
 impl Inner {
+    /// A gated backup (or the black picture covering its restore) owns the
+    /// current camera parameters and pixels. Intent still owns the return.
+    pub(super) fn locked_backup(&self) -> Option<&StartParams> {
+        let suspension = self.intent.suspension?;
+        if suspension.suspension_kind != SuspensionKind::RateAdapted {
+            return None;
+        }
+        self.current_params
+            .as_ref()
+            .filter(|p| p.locked_size.is_some())
+    }
+
+    /// A replacement session starts without any suspension metadata.
+    /// Report the transaction that survives the outcome gate, not its candidate.
+    pub(super) fn report_suspension(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.capture_suspension = self
+                .intent
+                .suspension
+                .map(|s| s.on_wire(self.intent.resume_attempts));
+        }
+    }
+
+    /// An edit which still targets the temporary backup must not disarm
+    /// the primary's rejoin route or undo the edited controls on retry.
+    pub(super) fn install_change(&mut self, intended: StartParams, projection: &StartParams) {
+        if self.locked_backup().is_some() && projection.input_id != intended.input_id {
+            self.intent.pending = None;
+            self.intent.projection_diverged = true;
+            self.intent.intended = Some(intended);
+            if self
+                .intent
+                .suspension
+                .is_some_and(|s| s.kind == TransitionKind::Adapt)
+            {
+                self.rate_adapt_projection = Some(projection.clone());
+            }
+        } else {
+            self.intent.set_intended(intended, projection);
+        }
+    }
+
     /// Record a live write in both projections. Call only at the actuator's
     /// commit point, never with fields copied from an RPC's echoed reply.
     pub(super) fn remember_live_params(
