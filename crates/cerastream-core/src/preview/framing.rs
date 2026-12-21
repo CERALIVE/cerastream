@@ -8,6 +8,8 @@
 
 use base64::Engine as _;
 
+pub(super) mod timeline;
+
 /// One encoded H.264 access unit destined for a preview consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessUnit {
@@ -140,6 +142,27 @@ pub enum CodecConfig {
 }
 
 impl CodecConfig {
+    pub(super) fn same_decoder(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        match (self, other) {
+            (
+                Self::Mse { mime, init_segment },
+                Self::Mse {
+                    mime: next,
+                    init_segment: bytes,
+                },
+            ) => {
+                mime == next
+                    && sample_description(init_segment)
+                        .zip(sample_description(bytes))
+                        .is_some_and(|(a, b)| a == b)
+            }
+            _ => false,
+        }
+    }
+
     /// Build the WebCodecs config from a keyframe access unit (Annex-B) and the
     /// known coded dimensions. Returns `None` if SPS/PPS are absent.
     #[must_use]
@@ -159,6 +182,10 @@ impl CodecConfig {
     /// blobs (`description` / `init_segment`) are base64-encoded.
     #[must_use]
     pub fn to_json(&self) -> String {
+        self.decoder_json(false)
+    }
+
+    pub(super) fn decoder_json(&self, annex_b: bool) -> String {
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         let value = match self {
             CodecConfig::WebCodecs {
@@ -166,14 +193,21 @@ impl CodecConfig {
                 description,
                 coded_width,
                 coded_height,
-            } => serde_json::json!({
-                "type": "codec-config",
-                "tier": "webcodecs",
-                "codec": codec,
-                "description": b64(description),
-                "coded_width": coded_width,
-                "coded_height": coded_height,
-            }),
+            } => {
+                let mut config = serde_json::json!({
+                    "type": "codec-config",
+                    "tier": "webcodecs",
+                    "codec": codec,
+                    "coded_width": coded_width,
+                    "coded_height": coded_height,
+                });
+                // WebCodecs interprets a description as length-prefixed AVC.
+                // Annex-B carries SPS/PPS in-band; retain them for change detection.
+                if !annex_b {
+                    config["description"] = b64(description).into();
+                }
+                config
+            }
             CodecConfig::Mse { mime, init_segment } => serde_json::json!({
                 "type": "codec-config",
                 "tier": "mse",
@@ -266,22 +300,11 @@ impl Fmp4Segmenter {
     /// bytes are needed.
     fn take_unit(&mut self) -> Option<Fmp4Unit> {
         if !self.init_done {
-            // The init segment is every box before the first `moof` (`ftyp`+`moov`,
-            // robust to a leading-box variation). We know it is complete once the
-            // `moof` box header is buffered.
-            let mut off = 0usize;
-            loop {
-                let (ty, size) = read_box(&self.buf, off)?;
-                if &ty == b"moof" {
-                    if off == 0 {
-                        return None; // no init boxes buffered yet
-                    }
-                    let init: Vec<u8> = self.buf.drain(0..off).collect();
-                    self.init_done = true;
-                    return Some(Fmp4Unit::Init(init));
-                }
-                off = off.checked_add(size)?;
-            }
+            // Let the browser open its SourceBuffer while mp4mux collects
+            // the first fragment, rather than waiting for that fragment.
+            let end = payload(&self.buf, b"moov")?.end;
+            self.init_done = true;
+            return Some(Fmp4Unit::Init(self.buf.drain(..end).collect()));
         }
         // A media segment is a `moof` immediately followed by its `mdat`.
         let (_moof_ty, moof_size) = read_box(&self.buf, 0)?;
@@ -294,6 +317,35 @@ impl Fmp4Segmenter {
         let seg: Vec<u8> = self.buf.drain(0..seg_end).collect();
         Some(Fmp4Unit::Segment(seg))
     }
+}
+
+// Our video-only mp4mux uses four-byte AVC lengths. Inspect the first
+// slice, not just any IDR later in the same fragment.
+pub(super) fn starts_with_idr(fragment: &[u8]) -> bool {
+    let Some((_, off)) = read_box(fragment, 0) else {
+        return false;
+    };
+    let Some((ty, size)) = read_box(fragment, off) else {
+        return false;
+    };
+    let Some(mut data) = fragment.get(off + 8..off + size) else {
+        return false;
+    };
+    if &ty != b"mdat" {
+        return false;
+    }
+    while let [a, b, c, d, rest @ ..] = data {
+        let n = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        let Some((nal, tail)) = rest.split_at_checked(n) else {
+            return false;
+        };
+        match nal_type(nal) {
+            NAL_IDR => return true,
+            1..=4 => return false,
+            _ => data = tail,
+        }
+    }
+    false
 }
 
 /// Read the top-level box at `off`: `(4-byte type, total size including the
@@ -312,6 +364,32 @@ fn read_box(buf: &[u8], off: usize) -> Option<([u8; 4], usize)> {
     let mut ty = [0u8; 4];
     ty.copy_from_slice(&buf[off + 4..off + 8]);
     Some((ty, size))
+}
+
+fn payload(boxes: &[u8], wanted: &[u8; 4]) -> Option<std::ops::Range<usize>> {
+    let mut offset = 0;
+    loop {
+        let (kind, size) = read_box(boxes, offset)?;
+        let end = offset.checked_add(size)?;
+        if end > boxes.len() {
+            return None;
+        }
+        if &kind == wanted {
+            return Some(offset + 8..end);
+        }
+        offset = end;
+    }
+}
+
+// Our single video track's stsd contains the codec, dimensions and avcC,
+// without the muxer's creation and modification times in mvhd/tkhd/mdhd.
+// Unknown layouts fail closed: a different init must then be forwarded.
+fn sample_description(mut boxes: &[u8]) -> Option<&[u8]> {
+    for wanted in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        boxes = &boxes[payload(boxes, wanted)?];
+    }
+    let (kind, size) = read_box(boxes, 8)?;
+    (&kind == b"avc1" && size == boxes.len() - 8).then_some(boxes)
 }
 
 /// The MSE MIME type (`video/mp4; codecs="avc1.PPCCLL"`) for an H.264 fragmented
@@ -366,6 +444,18 @@ mod tests {
         let mut seg = moof;
         seg.extend_from_slice(&mdat);
         seg
+    }
+
+    #[test]
+    fn segmenter_releases_decoder_init_before_the_first_fragment() {
+        let init = synthetic_init();
+        let mut seg = Fmp4Segmenter::default();
+        let last = init.len() - 1;
+        assert!(seg.push(&init[..last]).is_empty());
+        let ready = seg.push(&init[last..]);
+        assert_eq!(ready, [Fmp4Unit::Init(init)]);
+        let fragment = synthetic_fragment(0xa1);
+        assert_eq!(seg.push(&fragment), [Fmp4Unit::Segment(fragment)]);
     }
 
     #[test]

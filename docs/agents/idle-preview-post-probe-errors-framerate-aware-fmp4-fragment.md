@@ -48,3 +48,7 @@ framerate-independent. A source that negotiates no framerate keeps the historica
 publish `framerate` on those caps — without it every source would silently take
 the fallback and nothing would change on the board.
 
+That clock belongs to one muxer. A viewer can outlive it. For the separate
+per-viewer decode clock across live and idle rebuilds, see
+[MSE playback](../PREVIEW.md).
+

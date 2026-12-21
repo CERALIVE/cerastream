@@ -12,7 +12,7 @@ use cerastream_hal::HardwareKind;
 use gstreamer::{self as gst, prelude::*};
 
 #[path = "picture_shape_rga.rs"]
-mod rga;
+pub(super) mod rga;
 
 #[path = "picture_shape_switch.rs"]
 mod switching;
@@ -40,6 +40,15 @@ fn camera() -> InputKind {
 // Replace only the device with a deterministic test card. The reference is the
 // original software ladder, including its unconstrained output pixel aspect.
 fn pixels(input: &str, pattern: &str, reference: bool) -> (gst::Caps, Vec<u8>) {
+    pixels_at(input, pattern, reference, (1920, 1080))
+}
+
+fn pixels_at(
+    input: &str,
+    pattern: &str,
+    reference: bool,
+    size: (u32, u32),
+) -> (gst::Caps, Vec<u8>) {
     gst::init().unwrap();
     let pipeline = gst::parse::launch(&format!(
         "videotestsrc num-buffers=3 pattern={pattern} ! video/x-raw,format=I420,{input},framerate=30/1 ! identity name=head"
@@ -58,7 +67,9 @@ fn pixels(input: &str, pattern: &str, reference: bool) -> (gst::Caps, Vec<u8>) {
             ElementSpec::new("queue"),
         ]
     } else {
-        let caps = leg_output_caps(&output(), plan.kind);
+        let mut geometry = super::encode::OutputGeometry::from(&output());
+        geometry.size = size;
+        let caps = leg_output_caps(geometry, plan.kind);
         let leg = build_capture_leg_spec_with_probes(&camera(), &caps, plan, true, &[]).unwrap();
         leg.elements.into_iter().skip(1).collect()
     };
@@ -202,4 +213,25 @@ fn portable_legs_and_previews_request_square_pixels_and_borders() {
         .map(|e| e.property::<bool>("add-borders"))
         .collect();
     assert_eq!(scales, [true]);
+}
+
+#[test]
+fn landscape_gets_black_above_and_below_in_vertical_output() {
+    let (caps, frame) = pixels_at(
+        "width=1920,height=1080,pixel-aspect-ratio=1/1",
+        "white",
+        false,
+        (1080, 1920),
+    );
+    let expected="video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1080,height=1920,framerate=30/1,multiview-mode=mono,interlace-mode=progressive".parse::<gst::Caps>().unwrap();
+    assert_eq!(caps, expected);
+    let column: Vec<_> = frame[..1080 * 1920]
+        .as_chunks::<1080>()
+        .0
+        .iter()
+        .map(|row| row[540])
+        .collect();
+    assert_eq!(column.iter().take_while(|&&y| y == 16).count(), 656);
+    assert_eq!(column.iter().rev().take_while(|&&y| y == 16).count(), 657);
+    assert!(column[656..1263].iter().all(|&y| y == 235));
 }

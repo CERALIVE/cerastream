@@ -55,6 +55,9 @@ impl PassthroughIneligible {
 /// the probe spent observing the capture, recorded in `active_encode.gop_probe_ms`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum GopProbe {
+    CapsChange {
+        duration_ms: u64,
+    },
     /// Observed keyframe interval ≤ 2 s with in-band parameter sets — passthrough OK.
     /// `mode` is the width, height and frame rate the capture's caps carried.
     Eligible {
@@ -62,12 +65,18 @@ pub(crate) enum GopProbe {
         mode: Option<(u32, u32, f64)>,
     },
     /// Observed keyframe interval > 2 s (`gop-too-long`).
-    Ineligible { duration_ms: u64 },
+    Ineligible {
+        duration_ms: u64,
+    },
     /// Could not observe a cadence (build/timeout/error) — `gop-unknown`, fail-closed.
-    Unknown { duration_ms: u64 },
+    Unknown {
+        duration_ms: u64,
+    },
     /// The camera confirmed its close only after `RELEASE_WAIT` — `camera-close-slow`:
     /// it re-encodes, as a Start did before the probe existed.
-    ReleaseLate { duration_ms: u64 },
+    ReleaseLate {
+        duration_ms: u64,
+    },
 }
 
 /// The resolved passthrough decision (layer C). Either build a passthrough graph
@@ -121,6 +130,9 @@ pub(crate) fn decide_passthrough(
         Ok(_) if adaptive_active => transcode("skipped", None, "adaptive-active"),
         Ok(_) if mode != VideoPassthrough::On => transcode("skipped", None, "passthrough-off"),
         Ok(kind) => match probe() {
+            GopProbe::CapsChange { duration_ms } => {
+                transcode("ineligible", Some(duration_ms), "caps-change")
+            }
             GopProbe::Eligible { duration_ms, mode } => PassthroughDecision::Passthrough {
                 kind,
                 gop_probe_ms: duration_ms,

@@ -34,7 +34,7 @@ publishes a capture transition status but never a `config-change` event. Its
 one scheduled flag prevents duplicate workers before the spawned task acquires
 the transaction claim. A reverted operator change leaves the previous intent
 untouched; an applied change that still runs a reduced projection keeps a
-separate divergence marker even after clearing the old suspension, so the next
+separate divergence marker, so the next
 delta continues to merge onto the operator's intent instead of the projection.
 The computed worst-case bound is three 5 s teardowns plus two 25 s start/gate
 sequences, 65 s, matching the IPC constant. The current host tests prove this
@@ -63,8 +63,40 @@ configured ceilings. The internal `Adapt` request selects that backup at its
 actual mode. Operator intent remains unchanged, and capture status reports a
 `rate_adapted` suspension once the transition commits.
 
+Camera Apply uses the active leg, not the input ID from the last Start. This
+also applies when the client never sent a picture shape. The camera that was
+playing and its output size are the rollback target. A missing camera pick is
+refused before teardown. A successful explicit pick wins over automatic return;
+an ordinary edit keeps the dwell and carries forward queued recovery on the new
+session generation. Rollback keeps the old settings. While loss leaves the
+program black, including safe harbor, Apply refuses before teardown without
+touching the queue or the rejoin roster. Initial Start still requires a camera.
+These rules do not turn a failed teardown or an unplayable rollback into success.
+
+A pad switch writes the live camera and operator choice together. Repeating
+that choice still supersedes a waiting Adapt or Restore. Apply takes the live
+camera snapshot after acquiring lifecycle. From route admission through the
+outcome gate, the rebuild owns camera selection and rejects competing switches.
+A full rebuild uses discovery plus held devices, not just the open pads. With
+no requested resolution, a camera pick uses that camera's default for unlocked
+output. Encoded dimensions are never a request to capture at that size.
+After a manual pick ends adaptation, Apply keeps the current capture preset
+unless the edit explicitly requests a resolution. For example, a 720p-only
+backup stays at 1280x720 capture when changing to 25 fps, even when the output
+is locked at 720x1280 or 960x720. While automatic recovery is still pending,
+the primary keeps its separate intended preset.
+
+On a stream with a picture lock, a slower backup never enlarges the output.
+An edit that keeps the backup applies to its running camera and to the future
+primary separately. The backup stays rejoinable and the primary remains the
+Restore target. The last working projection supplies rollback and the black
+picture during a failed Restore. For example, a 1080x1920 stream adapted to
+720x1280 stays at 720x1280 through a frame-rate edit and a failed return.
+Only a working primary restores 1080x1920. The saved lock in the receipt is
+for restarting the primary, not a measurement of the temporary backup.
+
 The originally intended device's committed, stable three-second return queues
-`Restore` with the *entire* original operator request. A physically missing
+`Restore` with the operator settings including subsequent edits. A physically missing
 device would otherwise disappear from the rebuilt session's discovery roster;
 the adapted session retains its identity and rejoin route so its eventual
 return can be seen. Failed restores take the internal standby safe harbor,

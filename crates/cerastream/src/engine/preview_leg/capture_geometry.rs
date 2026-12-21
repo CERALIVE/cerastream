@@ -60,12 +60,14 @@ pub(crate) struct CaptureGeometryStore {
 #[derive(Default)]
 struct Geometry {
     value: Overrides,
+    // Never persist the program lock as a camera mode.
+    program: Option<(u32, u32)>,
     apply: Option<((StartAttemptId, String), Apply)>,
 }
 
 enum Apply {
     Pending,
-    Applied(Overrides),
+    Applied(Overrides, Option<(u32, u32)>),
     Discarded,
 }
 
@@ -86,6 +88,7 @@ impl CaptureGeometryStore {
             persisted: Mutex::new(current.clone()),
             current: Mutex::new(Geometry {
                 value: current,
+                program: None,
                 apply: None,
             }),
             path,
@@ -107,9 +110,24 @@ impl CaptureGeometryStore {
 
     /// Record the geometry resolved for a session build. Writing the file is
     /// skipped when nothing changed, so a reconnect storm does not hammer /var.
+    #[cfg(test)]
     pub(crate) fn record(&self, resolved: &Overrides) {
+        self.record_program(resolved, None);
+    }
+
+    pub(in crate::engine) fn snapshot(&self) -> (Overrides, Option<(u32, u32)>) {
+        let current = self.current.lock();
+        (current.value.clone(), current.program)
+    }
+
+    pub(in crate::engine) fn record_program(
+        &self,
+        resolved: &Overrides,
+        program: Option<(u32, u32)>,
+    ) {
         let mut current = self.current.lock();
         current.apply = None;
+        current.program = program;
         current.value = geometry_only(resolved);
         drop(current);
         self.persist();
@@ -125,15 +143,24 @@ impl CaptureGeometryStore {
         self.current.lock().apply = None;
     }
 
-    pub(in crate::engine) fn apply(&self, resolved: &Overrides) {
+    pub(in crate::engine) fn apply(
+        &self,
+        resolved: &Overrides,
+        intended: &cerastream_ipc::messages::StartParams,
+    ) {
         let mut current = self.current.lock();
         let value = geometry_only(resolved);
         if let Some((_, Apply::Discarded)) = current.apply {
             return;
         }
         let previous = std::mem::replace(&mut current.value, value);
+        let program = intended
+            .locked_size
+            .as_deref()
+            .and_then(crate::engine::output_size::pixels);
+        let old_program = std::mem::replace(&mut current.program, program);
         if let Some((_, state @ Apply::Pending)) = current.apply.as_mut() {
-            *state = Apply::Applied(previous);
+            *state = Apply::Applied(previous, old_program);
         }
     }
 
@@ -146,8 +173,9 @@ impl CaptureGeometryStore {
             return false;
         }
         match std::mem::replace(state, Apply::Discarded) {
-            Apply::Applied(previous) => {
+            Apply::Applied(previous, program) => {
                 current.value = previous;
+                current.program = program;
                 true
             }
             Apply::Pending | Apply::Discarded => false,

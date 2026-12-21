@@ -93,12 +93,14 @@ impl Engine {
         let plan = self.plan;
         let builder_publisher = publisher.clone();
         self.preview_leg.set_idle_builder(Box::new(move |input_id| {
+            let (capture, program) = geometry.snapshot();
             build_idle_preview_pipeline(
                 &registry,
                 plan,
                 &builder_publisher,
                 input_id,
-                &geometry.current(),
+                &capture,
+                program,
             )
         }));
         let _ = self.preview_publisher.set(publisher);

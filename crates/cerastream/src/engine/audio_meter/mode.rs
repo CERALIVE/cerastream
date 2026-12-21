@@ -96,6 +96,8 @@ mod tests {
 
     fn start(pipeline: &str, audio: Option<AudioConfig>) -> StartParams {
         StartParams {
+            locked_size: None,
+            picture_shape: None,
             pipeline: pipeline.to_string(),
             srt: SrtConfig {
                 host: "127.0.0.1".to_string(),

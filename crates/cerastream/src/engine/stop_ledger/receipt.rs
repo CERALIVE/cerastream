@@ -101,6 +101,7 @@ impl Receipts {
                 terminal: Some(terminal),
                 ..
             }) => ChangeReceipt::Settled {
+                locked_size: terminal.locked_size.clone(),
                 phase: terminal.phase,
                 reason: terminal.reason.clone(),
             },

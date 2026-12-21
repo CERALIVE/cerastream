@@ -2,6 +2,11 @@
 
 ## SAME-CODEC PASSTHROUGH (Todo 16) [EXISTS]
 
+With `video_passthrough: "on"`, vertical bypasses the probe and re-encodes.
+For `match-feed`, each observed sample must confirm the locked width and
+height and a 1/1 pixel aspect ratio. A mismatch selects `caps-change`.
+Widescreen and requests without a shape keep the existing policy below.
+
 A same-codec passthrough graph muxes a compressed UVC capture straight into the
 program with **no decoder and no encoder** — `source → h26xparse(config-interval=-1)
 → queue → mpegtsmux → appsink` (`graph::build_passthrough`). It replaces today's

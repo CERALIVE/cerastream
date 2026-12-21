@@ -69,15 +69,15 @@ use cerastream_core::sources::{
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
+mod picture;
+mod recovery;
 /// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
 mod terminal;
 #[cfg(test)]
 pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 
 use super::audio_mix::rebind::copy_bindings;
-use super::capture::{
-    network_leg, requested_capture_mode, resolve_input_kind_in_mode, CaptureIntent,
-};
+use super::capture::{network_leg, CaptureIntent};
 use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
@@ -163,7 +163,9 @@ impl Drop for ChangeClaim {
         let mut inner = self.inner.lock();
         terminal::release_change(&self.bus, &mut inner, attempt);
         inner.change_in_flight = false;
+        inner.intent.route_reserved = false;
         inner.rebuild_cameras = Vec::new();
+        inner.rebuild_mode_owner = None;
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -172,7 +174,7 @@ impl Engine {
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     pub(crate) async fn change_config_impl(
         &self,
-        delta: ChangeConfigParams,
+        mut delta: ChangeConfigParams,
     ) -> Result<ChangeConfigResult, EngineError> {
         if delta.is_empty() {
             return Err(EngineError::ParamsInvalid(
@@ -188,6 +190,7 @@ impl Engine {
         // announces it in its accepting section; the swap then rolls back its
         // capture leg and returns that verdict without writing the layout back.
         let mut lifecycle;
+        let picture = self.read_before_change(&delta).await?;
         let claim = Arc::new(ChangeClaim {
             inner: Arc::clone(&self.inner),
             bus: Arc::clone(&self.bus),
@@ -196,8 +199,11 @@ impl Engine {
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
-        let (attempt_id, base, claimed, generation, suspension, live_composition) = {
+        let (attempt_id, base, claimed, generation, suspension, live_composition, camera_order) = {
             let mut inner = self.inner.lock();
+            if let Some(read) = &picture {
+                read.check(&inner)?;
+            }
             if inner.stop_cuts_in(super::authority::CutIn::Apply)
                 || delta
                     .stream_id
@@ -216,6 +222,15 @@ impl Engine {
                 return Err(EngineError::NotStreaming);
             };
             let base = inner.intent.merge_base(running);
+            let camera_order = inner
+                .session
+                .as_ref()
+                .and_then(|s| s.rebind.as_ref())
+                .filter(|_| {
+                    base.composition.is_none()
+                        && delta.composition.as_ref().is_none_or(Option::is_none)
+                })
+                .map(|_| inner.intent.camera_order);
             let suspension = inner.intent.suspension;
             let live_composition =
                 suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
@@ -257,24 +272,57 @@ impl Engine {
                 inner.counter,
                 suspension,
                 live_composition,
+                camera_order,
             )
         };
         #[cfg(test)]
         terminal::reach_claimed(self).await;
+        self.await_picture_release().await?;
         let mut cameras = self.present_devices();
         cameras.retain(|device| device.kind == DeviceKind::Video);
-        self.inner.lock().rebuild_cameras = cameras;
+        if let Some(read) = &picture {
+            cameras = read.cameras(cameras);
+        }
+        // Camera-only rebuilds need no composition READY trial. Take lifecycle
+        // before selecting the route, so a pick during the wait wins.
+        lifecycle = if camera_order.is_some() {
+            Some(self.lifecycle.lock().await)
+        } else {
+            None
+        };
+        let mut route = {
+            let mut inner = self.inner.lock();
+            if inner.counter != generation || inner.operator_stop_matched() {
+                return Err(EngineError::NotStreaming);
+            }
+            if camera_order.is_some_and(|order| order != inner.intent.camera_order) {
+                if picture.is_some() {
+                    return Err(EngineError::NotStreaming);
+                }
+                delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
+            }
+            inner.rebuild_cameras = cameras;
+            let route = recovery::select(&inner, &delta, &inner.rebuild_cameras)?;
+            inner.intent.route_reserved = route.is_some() || picture.is_some();
+            route
+        };
 
-        let merged = merge_delta(&base, &delta);
-        let projection = super::intent::project(
-            &merged,
-            suspension,
-            self.source_default_resolution(&merged)?,
-        );
+        let mut merged = merge_delta(&base, &delta);
+        self.apply_size(&delta, &mut merged, picture)?;
+        let projection = match &mut route {
+            Some(route) => route.candidate(&delta, &mut merged)?,
+            None => super::intent::project(
+                &merged,
+                suspension,
+                self.source_default_resolution(&merged)?,
+            ),
+        };
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
-        resolve_session_encode(self.platform, &projection)?;
+        if !super::output_size::needs_picture(&projection) {
+            resolve_session_encode(self.platform, &projection)?;
+        }
         let primary_input_id = if live_composition {
             self.inner
                 .lock()
@@ -305,7 +353,9 @@ impl Engine {
         }
 
         let deadlines = *self.change_deadlines.lock();
-        lifecycle = Some(self.lifecycle.lock().await);
+        if lifecycle.is_none() {
+            lifecycle = Some(self.lifecycle.lock().await);
+        }
         self.lifecycle_jobs.check_open()?;
         // A `stop` may have won the lifecycle race while we waited for it: its
         // verdict refuses `applying`, which otherwise goes out in this section.
@@ -313,15 +363,7 @@ impl Engine {
             let mut inner = self.inner.lock();
             // Even a change to another source may have to come back to this one, which
             // cannot start without its publisher, and then the stream would end.
-            let now = std::time::Instant::now();
-            if inner
-                .session
-                .as_ref()
-                .and_then(|session| session.srt.as_ref())
-                .is_some_and(|srt| srt.has_no_video(now))
-            {
-                return Err(EngineError::SrtInputUnavailable);
-            }
+            picture::check_video(&inner)?;
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming
                 || inner.counter != generation
@@ -363,6 +405,7 @@ impl Engine {
                     claimed,
                 },
                 deadlines,
+                route.as_ref(),
             )
             .await
         };
@@ -386,11 +429,41 @@ impl Engine {
     ) -> ChangeConfigResult {
         self.admit_unclaimed(attempt_id, super::authority::CutIn::Apply);
         self.inner.lock().claim_in_flight();
-        let result = self.apply_change(attempt_id, change, deadlines).await;
+        let result = self.apply_change(attempt_id, change, deadlines, None).await;
         let mut inner = self.inner.lock();
         inner.stop_ledger.change.release(attempt_id);
         inner.change_in_flight = false;
         result
+    }
+
+    /// Keep the last gated camera for this Apply only. Internal transitions
+    /// deliberately never replace the operator's known-good snapshot.
+    fn rollback_target(
+        &self,
+        route: Option<&recovery::Route>,
+    ) -> Option<super::change_policy::KnownGoodTarget> {
+        let Some(route) = route else {
+            return self.known_good.lock().confirmed_target();
+        };
+        // A camera may already be delivering before the first supervision tick.
+        // Apply owns lifecycle here, so sample it before retiring its graph.
+        self.confirm_live_candidate();
+        let confirmed = self.known_good.lock().confirmed_target();
+        let inner = self.inner.lock();
+        if inner.adapted_backup().is_none()
+            && confirmed
+                .as_ref()
+                .is_none_or(|good| good.params == route.previous)
+        {
+            return confirmed;
+        }
+        let bound_audio = inner.intent.bound_audio.clone();
+        drop(inner);
+        Some(super::change_policy::KnownGoodTarget {
+            input_identity: self.capture_input_identity(&route.previous),
+            params: route.previous.clone(),
+            bound_audio,
+        })
     }
 
     async fn apply_change(
@@ -398,6 +471,7 @@ impl Engine {
         attempt_id: &str,
         change: PreparedChange,
         deadlines: ChangeDeadlines,
+        route: Option<&recovery::Route>,
     ) -> ChangeConfigResult {
         let PreparedChange {
             mut intended,
@@ -407,6 +481,7 @@ impl Engine {
         // Resolved BEFORE the teardown, while the outgoing session's device is
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
+        let mut previous = self.rollback_target(route);
         let mut barrier = self.pending_mode_barrier(&projection);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
@@ -421,7 +496,8 @@ impl Engine {
         }
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
+            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&projection));
             let planned = projection.input_id.clone();
             for params in [&mut intended, &mut projection] {
                 inner.intent.carry_live(claimed.as_ref(), params);
@@ -441,8 +517,12 @@ impl Engine {
             }
             match outcome {
                 BarrierOutcome::Resolved { node } => {
-                    let input_id =
-                        self.follow_camera(&identity, projection.input_id.as_deref(), node);
+                    let input_id = self.follow_camera(
+                        &identity,
+                        projection.input_id.as_deref(),
+                        node,
+                        previous.as_mut(),
+                    );
                     if intended.input_id.is_some() && intended.input_id == projection.input_id {
                         intended.input_id = Some(input_id.clone());
                     }
@@ -450,15 +530,39 @@ impl Engine {
                 }
                 BarrierOutcome::Timeout => {
                     return self
-                        .rollback(attempt_id, REASON_MODE_BARRIER_TIMEOUT, deadlines)
+                        .rollback(
+                            attempt_id,
+                            REASON_MODE_BARRIER_TIMEOUT,
+                            deadlines,
+                            previous,
+                            route,
+                        )
                         .await;
                 }
                 BarrierOutcome::IdentityChanged => {
                     return self
-                        .rollback(attempt_id, REASON_MODE_BARRIER_IDENTITY, deadlines)
+                        .rollback(
+                            attempt_id,
+                            REASON_MODE_BARRIER_IDENTITY,
+                            deadlines,
+                            previous,
+                            route,
+                        )
                         .await;
                 }
             }
+        }
+        if super::output_size::needs_picture(&projection) {
+            if let Err(error) = self
+                .measure_released(&mut projection, super::lifecycle::Launch::Apply)
+                .await
+            {
+                let cause = picture::reason(error);
+                return self
+                    .rollback(attempt_id, &cause, deadlines, previous, route)
+                    .await;
+            }
+            intended.locked_size.clone_from(&projection.locked_size);
         }
         let binding = self.inner.lock().intent.bound_audio.clone();
         match self
@@ -468,7 +572,9 @@ impl Engine {
             Ok(()) => {
                 let input_identity = self.capture_input_identity(&projection);
                 let geometry = super::session::resolve_overrides(&projection);
+                let preview = self.preview_leg.capture_geometry();
                 let applied = Terminal {
+                    locked_size: intended.locked_size.clone(),
                     phase: ConfigChangePhase::Applied,
                     reason: None,
                 };
@@ -493,7 +599,7 @@ impl Engine {
                             bound_audio: binding,
                         });
                     if let Ok(geometry) = geometry {
-                        self.preview_leg.capture_geometry().apply(&geometry);
+                        preview.apply(&geometry, &intended);
                     }
                     let policy = intended.failover_rate_policy.unwrap_or_default();
                     inner.failover_rate_policy = policy;
@@ -503,17 +609,25 @@ impl Engine {
                     if let Some(running) = inner.current_params.as_mut() {
                         running.failover_rate_policy = intended.failover_rate_policy;
                     }
-                    inner.intent.set_intended(intended, &projection);
+                    if let Some(route) = route {
+                        route.settle(&mut inner, Some((intended, &projection)));
+                    } else {
+                        inner.intent.set_intended(intended, &projection);
+                    }
+
+                    inner.report_suspension();
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
                 }
-                let preview = self.preview_leg.capture_geometry();
                 if let Err(error) = tokio::task::spawn_blocking(move || preview.persist()).await {
                     cerastream_core::jlog!(Error, "preview persistence worker: {error}");
                 }
                 self.finish_change(&mut self.inner.lock(), attempt_id, applied)
             }
-            Err(reason) => self.rollback(attempt_id, &reason, deadlines).await,
+            Err(reason) => {
+                self.rollback(attempt_id, &reason, deadlines, previous, route)
+                    .await
+            }
         }
     }
 
@@ -525,15 +639,16 @@ impl Engine {
         attempt_id: &str,
         cause: &str,
         deadlines: ChangeDeadlines,
+        mut previous: Option<super::change_policy::KnownGoodTarget>,
+        route: Option<&recovery::Route>,
     ) -> ChangeConfigResult {
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
         // The refused graph can hold, through libuvc, the node the old one opens.
-        let proven = self.known_good.lock().confirmed_target();
-        let barrier = proven.and_then(|good| {
+        let barrier = previous.as_ref().and_then(|good| {
             let identity = self.pending_mode_barrier(&good.params)?;
-            Some((identity, good.params.input_id))
+            Some((identity, good.params.input_id.clone()))
         });
         let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
             return self
@@ -552,11 +667,10 @@ impl Engine {
             }
             // Without the node the old graph's own open fails, and says why.
             if let BarrierOutcome::Resolved { node } = outcome {
-                self.follow_camera(&identity, input_id.as_deref(), node);
+                self.follow_camera(&identity, input_id.as_deref(), node, previous.as_mut());
             }
         }
-        let confirmed = self.known_good.lock().confirmed_target();
-        let Some(mut good) = confirmed else {
+        let Some(mut good) = previous else {
             return self
                 .terminal_idle(
                     attempt_id,
@@ -566,7 +680,8 @@ impl Engine {
                 .await;
         };
         let (retired, same_binding) = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
+            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&good.params));
             let current = &inner.intent.bound_audio;
             let same = match (current, &good.bound_audio) {
                 (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
@@ -596,6 +711,10 @@ impl Engine {
         {
             Ok(()) => {
                 let reverted = Terminal {
+                    locked_size: retired
+                        .as_ref()
+                        .and_then(|p| p.locked_size.clone())
+                        .or_else(|| good.params.locked_size.clone()),
                     phase: ConfigChangePhase::Reverted,
                     reason: Some(cause.to_string()),
                 };
@@ -618,10 +737,11 @@ impl Engine {
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
                     inner.intent.bound_audio.clone_from(&good.bound_audio);
+                    let backing_up = route.is_some_and(|r| r.is_recovering());
                     if let Some(intended) = inner.intent.intended.as_mut() {
                         // Unless the operator switched it while the restore proved itself.
                         let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
-                        if intended.input_id.is_some() && as_retired {
+                        if !backing_up && intended.input_id.is_some() && as_retired {
                             intended.input_id = good.params.input_id.clone();
                         }
                         // The picture put back goes with the sound the restored session
@@ -639,6 +759,10 @@ impl Engine {
                         .intended
                         .as_ref()
                         .is_some_and(|intended| intended != &good.params);
+                    if let Some(route) = route {
+                        route.settle(inner, None);
+                    }
+                    inner.report_suspension();
                     inner.settle_claimed();
                     self.finish_change(inner, attempt_id, reverted)
                 }
@@ -693,33 +817,16 @@ impl Engine {
             let v4l2 = merged.pipeline == "usb_mjpeg";
             return io.barrier.clone().filter(|_| v4l2);
         }
-        let resolved = resolve_session_encode(self.platform, merged).ok()?;
-        if matches!(resolved.intent, CaptureIntent::TestPattern)
-            || network_leg(resolved.intent).is_some()
-        {
-            return None;
-        }
         let mut devices = self.present_devices();
         devices.retain(|device| device.kind == DeviceKind::Video);
         devices.sort_by(|left, right| left.id.cmp(&right.id));
-        let selected = merged
-            .input_id
-            .as_deref()
-            .or_else(|| devices.first().map(|d| d.id.as_str()))?;
-        let device = devices.iter().find(|device| device.id == selected)?;
+        let input = self.picture_input(merged, &devices).ok()?;
+        let device = input.camera?;
         let held = self.inner.lock().session.as_ref()?.held_devices();
-        if !held.iter().any(|held| held.id == selected) {
+        if !held.iter().any(|held| held.id == device.id) {
             return None;
         }
-        let kind = resolve_input_kind_in_mode(
-            resolved.intent,
-            device,
-            &resolved.overrides,
-            resolved.video,
-            requested_capture_mode(merged.input_mode).ok()?,
-        )
-        .ok()?;
-        let to = match kind {
+        let to = match input.kind {
             InputKind::UvcH264 { .. } => CaptureFamily::UvcH264,
             InputKind::UvcH265 { .. } => CaptureFamily::UvcH265,
             InputKind::Mjpeg { .. } => CaptureFamily::Mjpeg,
@@ -736,7 +843,7 @@ impl Engine {
         {
             return None;
         }
-        usb_identity_of(device)
+        usb_identity_of(&device)
     }
 
     /// Bind the selected device while its discovery/held record still names it.
@@ -770,9 +877,13 @@ impl Engine {
         identity: &UsbIdentity,
         input_id: Option<&str>,
         node: String,
+        previous: Option<&mut super::change_policy::KnownGoodTarget>,
     ) -> String {
         // Use discovery's node -> id owner; never alias the stale path.
         let fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
+        if let Some(previous) = previous {
+            previous.relocate(identity, input_id, &fresh.id);
+        }
         self.known_good
             .lock()
             .relocate_confirmed_input(identity, input_id, &fresh.id);
@@ -904,6 +1015,10 @@ impl Engine {
         let Some(_lifecycle) = self.lifecycle.try_lock_quiet() else {
             return;
         };
+        self.confirm_live_candidate();
+    }
+
+    fn confirm_live_candidate(&self) {
         if !self.known_good.lock().has_candidate() {
             return;
         }

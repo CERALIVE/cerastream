@@ -9,7 +9,7 @@
 pub const PROTOCOL_VERSION: &str = "cerastream-ipc/1";
 
 /// Wire schema version defined here and in `docs/adr/schema.md` (ADR-0002 §4).
-pub const SCHEMA_VERSION: &str = "0.34.0";
+pub const SCHEMA_VERSION: &str = "0.35.0";
 
 /// Reserved mix limits; runtime support must be negotiated separately.
 pub const AUDIO_MIX_MAX_INPUTS: u8 = 4;
@@ -153,6 +153,7 @@ pub const CHANGE_RECEIPT_FEATURE: &str = "change-receipt";
 /// The engine honors `start.video_passthrough: "on"`, the only value that can
 /// send a camera's own stream untouched.
 pub const VIDEO_PASSTHROUGH_ON_FEATURE: &str = "video-passthrough-on";
+pub const PICTURE_SHAPE_FEATURE: &str = "picture-shape";
 
 /// Reserved `switch-audio.audio_input_id` that binds the addressed leg to silence.
 pub const AUDIO_SILENCE_INPUT_ID: &str = "silence";
@@ -170,7 +171,7 @@ pub const AUDIO_SILENT_SOURCE_INPUT_ID: &str = "silent-source";
 /// This is the full CATALOG. A token whose capability depends on how the engine is
 /// built and configured is filtered out of the advertised array at request time;
 /// the wire array is the contract, never this constant.
-pub const ENGINE_FEATURES: [&str; 19] = [
+pub const ENGINE_FEATURES: [&str; 20] = [
     "video-passthrough",
     "input-mode",
     "audio-pcm-spec",
@@ -190,6 +191,7 @@ pub const ENGINE_FEATURES: [&str; 19] = [
     CHANGE_RECEIPT_FEATURE,
     VIDEO_PASSTHROUGH_ON_FEATURE,
     PREPARE_START_FENCE_FEATURE,
+    PICTURE_SHAPE_FEATURE,
 ];
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! back by the time the rest of the Start looks the camera up.
 
 use super::passthrough_start::uvc_start;
+use super::recorded_camera::{record, replaying, Recording, TICK};
 use super::*;
 use gstreamer::glib;
 use gstreamer::subclass::prelude::*;
@@ -17,8 +18,10 @@ use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 use crate::engine::probe::probe_gop;
 use crate::engine::STANDBY_LEG_ID;
 
-/// What the next `libuvch264src` delivers, always 640x360 at 30 fps.
+/// What the next `libuvch264src` delivers, by default 640x360 at 30 fps.
 struct Stand {
+    raw_caps: Option<String>,
+    request: Option<gst::Caps>,
     encoder: &'static str,
     keyframe_every: u32,
     live: bool,
@@ -28,9 +31,14 @@ struct Stand {
     returns_as: Option<DiscoveredDevice>,
     /// It is unplugged: opening it fails.
     gone: bool,
+    /// Pictures encoded before the test, sent at the camera's pace.
+    recorded: Option<Recording>,
 }
 
 static CAMERA: parking_lot::Mutex<Option<Stand>> = parking_lot::Mutex::new(None);
+
+#[path = "match_feed.rs"]
+mod match_feed;
 
 mod camera {
     use super::*;
@@ -64,18 +72,24 @@ mod camera {
                 .property("is-live", stand.live)
                 .build()
                 .unwrap();
+            let (caps, encoder) = match &stand.recorded {
+                Some(recording) => (TICK, replaying(vec![recording.clone()], false)),
+                None => (
+                    stand
+                        .raw_caps
+                        .as_deref()
+                        .unwrap_or("video/x-raw,format=I420,width=640,height=360,framerate=30/1"),
+                    gst::ElementFactory::make(stand.encoder)
+                        .property_from_str("tune", "zerolatency")
+                        .property_from_str("speed-preset", "ultrafast")
+                        .property_from_str("key-int-max", &stand.keyframe_every.to_string())
+                        .property_from_str("option-string", "scenecut=0")
+                        .build()
+                        .unwrap(),
+                ),
+            };
             let raw = gst::ElementFactory::make("capsfilter")
-                .property_from_str(
-                    "caps",
-                    "video/x-raw,format=I420,width=640,height=360,framerate=30/1",
-                )
-                .build()
-                .unwrap();
-            let encoder = gst::ElementFactory::make(stand.encoder)
-                .property_from_str("tune", "zerolatency")
-                .property_from_str("speed-preset", "ultrafast")
-                .property_from_str("key-int-max", &stand.keyframe_every.to_string())
-                .property_from_str("option-string", "scenecut=0")
+                .property_from_str("caps", caps)
                 .build()
                 .unwrap();
             let chain = [&source, &raw, &encoder];
@@ -87,6 +101,7 @@ mod camera {
                 &encoder.static_pad("src").unwrap(),
             )
             .unwrap();
+            match_feed::silence(&pad);
             bin.add_pad(&pad).unwrap();
         }
     }
@@ -110,9 +125,17 @@ mod camera {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            match_feed::observe(step);
             if step == gst::StateChange::ReadyToPaused {
-                let stand = CAMERA.lock();
-                let stand = stand.as_ref().unwrap();
+                let mut stand = CAMERA.lock();
+                let stand = stand.as_mut().unwrap();
+                stand.request = self
+                    .obj()
+                    .static_pad("src")
+                    .and_then(|p| p.peer())
+                    .and_then(|p| p.parent_element())
+                    .filter(|e| e.factory().is_some_and(|f| f.name() == "capsfilter"))
+                    .map(|e| e.property("caps"));
                 if stand.gone {
                     return Err(gst::StateChangeError);
                 }
@@ -186,14 +209,17 @@ fn the_probe_measures_the_keyframe_interval_of_the_camera_it_opens() {
             let building = CaptureRelease::building(Instant::now() + GOP_PROBE_MAX * 2, None);
             for owner in [None, Some(&building)] {
                 *CAMERA.lock() = Some(Stand {
+                    raw_caps: None,
+                    request: None,
                     encoder,
                     keyframe_every,
                     live: false,
                     row: None,
                     returns_as: None,
                     gone: false,
+                    recorded: None,
                 });
-                let probe = probe_gop(&kind, owner).expect("the probe runs");
+                let probe = probe_gop(&kind, owner, None).expect("the probe runs");
                 let case = format!("{encoder}, a keyframe every {keyframe_every} frames");
                 match probe {
                     GopProbe::Eligible { mode, .. } if eligible => {
@@ -219,12 +245,15 @@ fn two_cameras(fixture: &Fixture, opened: &str, keyframe_every: u32, live: bool)
     });
     *engine.device_registry_guard() = registry_with_devices(cameras.into());
     *CAMERA.lock() = Some(Stand {
+        raw_caps: None,
+        request: None,
         encoder: "x264enc",
         keyframe_every,
         live,
         row: Some((engine.device_registry(), opened.into())),
         returns_as: None,
         gone: false,
+        recorded: None,
     });
     engine
 }
@@ -257,6 +286,49 @@ fn start_params(picked: Option<&str>) -> StartParams {
     params.input_id = picked.map(str::to_owned);
     params
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picture_shape_passthrough_checks_measured_pixels() {
+    use cerastream_ipc::messages::PictureShape::*;
+    if !in_own_process("picture_shape_passthrough_checks_measured_pixels") {
+        return;
+    }
+    for (shape, size, w, h, par, passes) in [
+        (Widescreen, "1280x720", 640, 360, "1/1", true),
+        (MatchFeed, "640x360", 640, 360, "1/1", true),
+        (Vertical, "720x1280", 640, 360, "1/1", false),
+        (MatchFeed, "1440x1080", 3840, 2160, "1/1", false),
+        (MatchFeed, "640x360", 640, 360, "4/3", false),
+    ] {
+        let fixture = Fixture::new();
+        let engine = two_cameras(&fixture, "front", 2, true);
+        let caps = format!(
+            "video/x-raw,format=I420,width={w},height={h},framerate=30/1,pixel-aspect-ratio={par}"
+        );
+        CAMERA.lock().as_mut().unwrap().raw_caps = Some(caps);
+        engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+            realize_fake_playable(pipeline, switch, id, index).map(Some)
+        }));
+        let mut params = start_params(Some("front"));
+        params.picture_shape = Some(shape);
+        params.locked_size = Some(size.into());
+        engine.start(params).await.unwrap();
+        let encode = started(&engine);
+        engine.stop(None).await.unwrap();
+        assert_eq!(encode.passthrough, Some(passes), "{shape:?}: {encode:?}");
+        eprintln!(
+            "{shape:?} camera {w}x{h} PAR {par}, lock {size}: {:?}",
+            encode.route_reason
+        );
+        if !passes {
+            assert_eq!(encode.route_reason.as_deref(), Some("caps-change"));
+            assert_eq!(encode.resolution, size);
+        }
+    }
+}
+
+#[path = "preview_resize.rs"]
+mod preview_resize;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_passes_the_probed_camera_through_and_keeps_it_listed() {

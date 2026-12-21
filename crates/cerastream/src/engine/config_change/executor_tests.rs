@@ -13,6 +13,9 @@ use crate::engine::capture::{
     capture_intent_from_pipeline, requested_capture_mode, resolve_input_kind_in_mode,
 };
 
+#[path = "executor_tests/match_feed.rs"]
+mod match_feed;
+
 #[derive(Debug, Clone, PartialEq)]
 struct Opened {
     serial: Option<String>,

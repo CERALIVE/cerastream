@@ -12,9 +12,8 @@
 //!
 //! - **Operator transactions** (`start`/`stop`/`change-config`/`switch-input`,
 //!   driven from `lifecycle.rs` and `config_change.rs`) write [`Self::intended`]
-//!   and always clear [`Self::pending`]/[`Self::suspension`] — an operator action
-//!   is a fresh instruction that supersedes whatever an internal transition was
-//!   mid-flight on.
+//!   separately from the active camera. Ordinary edits preserve recovery;
+//!   an accepted camera pick replaces the automatic return.
 //! - **The internal transition executor** (`internal_transition.rs`) writes
 //!   [`Self::pending`] (via [`Engine::request_internal_transition`]) and, on a
 //!   terminal outcome, [`Self::suspension`] — it NEVER touches [`Self::intended`].
@@ -34,6 +33,27 @@ use std::sync::Arc;
 use super::{mic_routes::BoundAudio, Inner};
 
 impl Inner {
+    /// A gated backup (or the black picture covering its restore) owns the
+    /// current camera parameters and pixels. Intent still owns the return.
+    pub(super) fn adapted_backup(&self) -> Option<&StartParams> {
+        let suspension = self.intent.suspension?;
+        if suspension.suspension_kind != SuspensionKind::RateAdapted {
+            return None;
+        }
+        self.current_params.as_ref()
+    }
+
+    /// A replacement session starts without any suspension metadata.
+    /// Report the transaction that survives the outcome gate, not its candidate.
+    pub(super) fn report_suspension(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.capture_suspension = self
+                .intent
+                .suspension
+                .map(|s| s.on_wire(self.intent.resume_attempts));
+        }
+    }
+
     /// Record a live write in both projections. Call only at the actuator's
     /// commit point, never with fields copied from an RPC's echoed reply.
     pub(super) fn remember_live_params(
@@ -124,6 +144,9 @@ impl Suspension {
 #[derive(Debug, Default)]
 pub(crate) struct IntentState {
     live_order: LiveOrder,
+    /// A repeated manual pick is still a new decision, even on the same id.
+    pub(super) camera_order: u64,
+    pub(super) route_reserved: bool,
     /// What the operator most recently asked for, via `start` or `change-config`.
     /// `None` only before the first `start` of this process. NEVER written by an
     /// internal transition.
@@ -166,8 +189,8 @@ impl IntentState {
         self.projection_diverged = false;
     }
 
-    /// Operator `stop`/`change-config`/`switch-input`: an operator action always
-    /// supersedes an in-flight or queued internal transition. `intended` is left
+    /// Stop or a new routing decision supersedes the queued transition.
+    /// `intended` is left
     /// alone here — `stop` does not erase what the operator asked for, it just
     /// means nothing is running right now to deviate from it.
     pub(crate) fn clear_transaction(&mut self) {
@@ -177,11 +200,11 @@ impl IntentState {
         self.suspended_camera = None;
     }
 
-    /// Operator `switch-input`: clears the transaction (as every operator action
-    /// does) AND rewrites `intended.input_id` to the new source, dropping any
+    /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any
     /// composition — a manual source switch is a strictly simpler intent than
     /// whatever composition the operator had configured.
     pub(crate) fn on_switch_input(&mut self, input_id: &str) {
+        self.camera_order = self.camera_order.wrapping_add(1);
         self.clear_transaction();
         if let Some(intended) = self.intended.as_mut() {
             intended.input_id = Some(input_id.to_string());

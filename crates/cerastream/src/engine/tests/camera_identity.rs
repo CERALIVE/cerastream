@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::passthrough_start::uvc_start;
+use super::recorded_camera::{record, replaying, Recording, TICK};
 use super::*;
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry};
@@ -376,7 +377,10 @@ mod camera {
                 .property_from_str("caps", TICK)
                 .build()
                 .unwrap();
-            let encoder = glib::Object::new::<StandInEncoder>().upcast::<gst::Element>();
+            let encoder = replaying(
+                RECORDED.get().expect("recorded before a test runs").clone(),
+                true,
+            );
             let chain = [&source, &raw, &encoder];
             let bin = self.obj();
             bin.add_many(chain).unwrap();
@@ -538,14 +542,8 @@ glib::wrapper! {
         @extends gst::Bin, gst::Element, gst::Object;
 }
 
-/// The camera's pacing frames: tiny, so pacing costs nothing.
-const TICK: &str = "video/x-raw,format=I420,width=16,height=16,framerate=30/1";
-
 /// A camera mode: media type, width, height.
 type Mode = (&'static str, i32, i32);
-
-/// One mode's access units.
-type Recording = (Mode, Vec<gst::Buffer>);
 
 /// The modes the stand-in camera sends. A leg asking for another links, and is
 /// refused once it negotiates, as by a camera without that mode.
@@ -572,154 +570,17 @@ fn record_modes() -> Vec<Recording> {
             } else {
                 "x265enc tune=zerolatency speed-preset=ultrafast key-int-max=10"
             };
-            let pipeline = gst::parse::launch(&format!(
-                "videotestsrc num-buffers=10 ! \
-                 video/x-raw,format=I420,width={width},height={height},framerate=30/1 ! \
-                 {encoder} ! {} ! appsink name=units sync=false",
-                mode_caps(mode)
-            ))
-            .unwrap()
-            .downcast::<gst::Pipeline>()
-            .unwrap();
-            let sink = pipeline
-                .by_name("units")
-                .unwrap()
-                .downcast::<gstreamer_app::AppSink>()
-                .unwrap();
-            pipeline.set_state(gst::State::Playing).unwrap();
-            let units: Vec<gst::Buffer> = std::iter::from_fn(|| sink.pull_sample().ok())
-                .filter_map(|sample| sample.buffer_owned())
-                .collect();
-            pipeline.set_state(gst::State::Null).unwrap();
-            assert_eq!(units.len(), 10, "{mode:?} recorded");
-            (mode, units)
+            let (_, units) = record(
+                &format!(
+                    "video/x-raw,format=I420,width={width},height={height},framerate=30/1 ! \
+                     {encoder} ! {}",
+                    mode_caps(mode)
+                ),
+                10,
+            );
+            (mode_caps(mode).parse().unwrap(), units)
         })
         .collect()
-}
-
-mod encoder {
-    use super::*;
-    use gstreamer_base::subclass::base_transform::{InputBuffer, PrepareOutputBufferSuccess};
-    use gstreamer_base::subclass::prelude::*;
-    use gstreamer_base::subclass::BaseTransformMode;
-
-    /// Sends the recorded access units of the mode the leg negotiated, one per pacing
-    /// frame. Nothing is encoded on the streaming thread, so closing the camera never
-    /// waits on an encoder.
-    #[derive(Default)]
-    pub struct Encoder {
-        units: parking_lot::Mutex<(&'static [gst::Buffer], usize)>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for Encoder {
-        const NAME: &'static str = "CerastreamIdentityStandInEncoder";
-        type Type = super::StandInEncoder;
-        type ParentType = gstreamer_base::BaseTransform;
-    }
-    impl ObjectImpl for Encoder {}
-    impl GstObjectImpl for Encoder {}
-    impl ElementImpl for Encoder {
-        fn pad_templates() -> &'static [gst::PadTemplate] {
-            static TEMPLATES: std::sync::OnceLock<Vec<gst::PadTemplate>> =
-                std::sync::OnceLock::new();
-            TEMPLATES.get_or_init(|| {
-                [
-                    ("sink", gst::PadDirection::Sink, TICK.parse().unwrap()),
-                    ("src", gst::PadDirection::Src, ANY_CODEC.parse().unwrap()),
-                ]
-                .map(|(name, direction, caps): (_, _, gst::Caps)| {
-                    gst::PadTemplate::new(name, direction, gst::PadPresence::Always, &caps).unwrap()
-                })
-                .to_vec()
-            })
-        }
-    }
-
-    const ANY_CODEC: &str = "video/x-h264; video/x-h265";
-
-    /// The recorded modes first, so an open request settles on one of them.
-    fn offered() -> gst::Caps {
-        let modes: Vec<String> = MODES.into_iter().map(mode_caps).collect();
-        format!("{}; {ANY_CODEC}", modes.join("; "))
-            .parse()
-            .unwrap()
-    }
-
-    impl BaseTransformImpl for Encoder {
-        const MODE: BaseTransformMode = BaseTransformMode::NeverInPlace;
-        const PASSTHROUGH_ON_SAME_CAPS: bool = false;
-        const TRANSFORM_IP_ON_PASSTHROUGH: bool = false;
-
-        fn transform_caps(
-            &self,
-            direction: gst::PadDirection,
-            _: &gst::Caps,
-            filter: Option<&gst::Caps>,
-        ) -> Option<gst::Caps> {
-            let other = match direction {
-                gst::PadDirection::Sink => offered(),
-                _ => TICK.parse().unwrap(),
-            };
-            Some(filter.map_or(other.clone(), |filter| {
-                filter.intersect_with_mode(&other, gst::CapsIntersectMode::First)
-            }))
-        }
-
-        fn set_caps(&self, _: &gst::Caps, outcaps: &gst::Caps) -> Result<(), gst::LoggableError> {
-            let mode = outcaps.structure(0).and_then(|mode| {
-                Some((
-                    mode.name().as_str(),
-                    mode.get::<i32>("width").ok()?,
-                    mode.get::<i32>("height").ok()?,
-                ))
-            });
-            let units = RECORDED
-                .get()
-                .into_iter()
-                .flatten()
-                .find(|(recorded, _)| Some(*recorded) == mode)
-                .map(|(_, units)| units.as_slice())
-                .ok_or_else(|| gst::loggable_error!(gst::CAT_RUST, "no recording of {outcaps}"))?;
-            *self.units.lock() = (units, 0);
-            Ok(())
-        }
-
-        fn prepare_output_buffer(
-            &self,
-            frame: InputBuffer,
-        ) -> Result<PrepareOutputBufferSuccess, gst::FlowError> {
-            let frame = match frame {
-                InputBuffer::Writable(frame) => &*frame,
-                InputBuffer::Readable(frame) => frame,
-            };
-            let mut units = self.units.lock();
-            let (recorded, next) = &mut *units;
-            let mut unit = recorded
-                .get(*next % recorded.len().max(1))
-                .ok_or(gst::FlowError::NotNegotiated)?
-                .copy();
-            *next += 1;
-            let timed = unit.make_mut();
-            timed.set_pts(frame.pts());
-            timed.set_dts(frame.dts());
-            timed.set_duration(frame.duration());
-            Ok(PrepareOutputBufferSuccess::Buffer(unit))
-        }
-
-        fn transform(
-            &self,
-            _: &gst::Buffer,
-            _: &mut gst::BufferRef,
-        ) -> Result<gst::FlowSuccess, gst::FlowError> {
-            Ok(gst::FlowSuccess::Ok)
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct StandInEncoder(ObjectSubclass<encoder::Encoder>)
-        @extends gstreamer_base::BaseTransform, gst::Element, gst::Object;
 }
 
 /// How long a child may run before it is killed: plain `cargo test` would wait for a
@@ -1888,6 +1749,7 @@ fn an_idle_preview_opens_its_own_camera_or_nothing() {
             &publisher,
             A,
             &Overrides::default(),
+            None,
         ) {
             IdleBuildOutcome::Built(pipeline, _) => {
                 assert!(pipeline.stop_bounded(Duration::from_secs(5)));

@@ -371,6 +371,15 @@ pub struct AudioConfig {
 
 // ---- 1. start ----
 
+/// Program shape, independent of the camera mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PictureShape {
+    Widescreen,
+    Vertical,
+    MatchFeed,
+}
+
 /// `start` params == the unified engine config (`cerastreamConfigSchema`), so the
 /// wire shape and the persisted profile can never drift.
 ///
@@ -428,11 +437,17 @@ pub struct StartParams {
     /// Absent on start resolves to `retime`; never changes a live policy implicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_rate_policy: Option<FailoverRatePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_shape: Option<PictureShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_size: Option<String>,
 }
 
 /// `start` result (`startResultSchema`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_size: Option<String>,
     /// Id of the started stream session.
     pub session_id: String,
     /// Stream state after `start` (`starting` or `streaming`).

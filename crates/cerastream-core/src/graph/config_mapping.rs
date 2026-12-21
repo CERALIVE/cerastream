@@ -29,7 +29,7 @@ pub enum ParamsInvalid {
 
 /// Every [`Resolution`] preset, in ascending order — the search space for the
 /// pixel-form lookup and the source of truth `dims()` is matched against.
-const RESOLUTIONS: [Resolution; 5] = [
+pub const RESOLUTIONS: [Resolution; 5] = [
     Resolution::P480,
     Resolution::P720,
     Resolution::P1080,

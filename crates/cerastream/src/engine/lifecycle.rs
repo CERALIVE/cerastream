@@ -25,7 +25,6 @@ use cerastream_ipc::start_attempt::{StartAttemptId, StartConnection};
 use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
-use super::audio_meter::mode::meter_mode_for;
 use super::authority::CutIn;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::StartOrigin;
@@ -41,6 +40,7 @@ use super::start_attempt::AttemptOwner;
 use super::{Engine, Inner, Session};
 
 mod failed_launch;
+mod handoff;
 mod projection;
 mod stream_exit;
 
@@ -165,13 +165,17 @@ async fn play_graph(
 }
 
 impl Engine {
-    pub(crate) async fn start_impl(&self, params: StartParams) -> Result<StartResult, EngineError> {
+    pub(crate) async fn start_impl(
+        &self,
+        mut params: StartParams,
+    ) -> Result<StartResult, EngineError> {
         // Serialize against stop()/shutdown() for this whole call so neither the
         // build nor the offloaded connect/play can interleave with a teardown
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
         self.lifecycle_jobs.check_open()?;
+        self.lock_output(&mut params)?;
         {
             let mut inner = self.inner.lock();
             if inner.session.is_none()
@@ -190,7 +194,7 @@ impl Engine {
 
     pub(super) async fn start_attempt_impl(
         &self,
-        params: StartParams,
+        mut params: StartParams,
         id: StartAttemptId,
         connection: StartConnection,
         proofs: Option<Vec<String>>,
@@ -207,9 +211,12 @@ impl Engine {
                 resume.await.expect("resume validation");
             }
         }
-        let binding = match proofs {
-            Some(proofs) => self.bind_mic_start(&params, proofs).await,
-            None => Ok(None),
+        let binding = match self.lock_output(&mut params) {
+            Err(error) => Err(error),
+            Ok(()) => match proofs {
+                Some(proofs) => self.bind_mic_start(&params, proofs).await,
+                None => Ok(None),
+            },
         };
         // Report validation errors before checking ownership again at claim.
         let binding = match binding.and_then(|binding| {
@@ -375,7 +382,7 @@ impl Engine {
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     async fn launch_graph(
         &self,
-        params: StartParams,
+        mut params: StartParams,
         origin: StartOrigin,
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
@@ -393,53 +400,15 @@ impl Engine {
                 || cancel.as_ref().is_some_and(|token| token.check().is_err())
         };
         let algo = params.bitrate.balancer;
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        // Release the capture device from any idle-preview pipeline BEFORE the
-        // program graph opens it (Todo 58 device handoff). A bounded NULL join: if
-        // the idle pipeline does not release the device in time we fail the start
-        // closed rather than racing into a probable V4L2 EBUSY (Todo 10 items 2+6).
-        // Symmetric with the leave_session on stop/shutdown/failure.
-        if let Err(error) = self.preview_leg.enter_session() {
-            return Err(self.fail_launch(preview_lease_error(error), None, launch));
-        }
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        let bound = binding.as_ref().and_then(|plan| plan.backend());
-        let audio_backend = match self
-            .prepare_audio_backend(params.audio.as_ref(), bound)
-            .await
-        {
-            Ok(backend) => backend,
-            Err(error) => return Err(self.fail_launch(error, None, launch)),
-        };
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        #[cfg(test)]
-        {
-            let barrier = self.start_meter_barrier.lock().take();
-            if let Some((entered, resume)) = barrier {
-                entered.send(()).expect("meter handoff observer");
-                resume.await.expect("resume meter handoff");
-            }
-        }
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
-        // Before the program opens its cards, every meter capture that cannot share them
-        // is released and barred (ADR-0007 §14); a PipeWire capture keeps running beside a
-        // PipeWire program (ADR-0010). The meter is told the program's own backend: a
-        // `reload-config` may have moved the meter to another since it was fixed above.
-        let meter_mode = meter_mode_for(&params);
-        if let Err(code) = self.audio_meter_begin_stream(&meter_mode, audio_backend) {
-            return Err(self.fail_launch(EngineError::Internal(code.to_string()), None, launch));
-        }
-        if cancelled() {
-            return Err(self.fail_launch(EngineError::StartCancelled, None, launch));
-        }
+        let inputs = self
+            .handoff_inputs(
+                &mut params,
+                launch,
+                initial.is_some(),
+                binding.as_deref(),
+                cancelled,
+            )
+            .await?;
         // Start the graph's budget before video preflight, not at its first
         // audio open. Candidate and rollback each reach this same boundary.
         let capture = binding.as_ref().map(|plan| {
@@ -452,7 +421,7 @@ impl Engine {
         let build = || {
             self.make_session(
                 &params,
-                audio_backend,
+                inputs.audio_backend,
                 origin,
                 capture,
                 super::audio::AudioSafety {
@@ -490,6 +459,21 @@ impl Engine {
             return Err(EngineError::StartCancelled);
         }
 
+        // During a locked Restore, a fallback leg would send the backup at
+        // the primary's size. Reject it before connecting or playing.
+        if origin == StartOrigin::Internal
+            && params.locked_size.is_some()
+            && params
+                .input_id
+                .as_ref()
+                .is_some_and(|id| id != &session.active)
+            && self.inner.lock().rate_adapt_restore_pending
+        {
+            self.retire_failed_start(session, launch);
+            return Err(EngineError::Internal(
+                "primary unavailable during restore".into(),
+            ));
+        }
         session.pace_from_ceiling();
 
         // Offload the transport connect off the async worker: the SRT/SRTLA
@@ -589,7 +573,7 @@ impl Engine {
                     session
                         .audio_mix
                         .as_ref()
-                        .and(meter_mode.alsa_device())
+                        .and(inputs.meter_mode.alsa_device())
                         .map(str::to_string)
                 }),
         );
@@ -618,6 +602,7 @@ impl Engine {
         }
         let session_id;
         let session_audio;
+        let locked_size = params.locked_size.clone();
         {
             let mut inner = self.inner.lock();
             if cancelled() {
@@ -629,7 +614,7 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
                 inner.intent.bound_audio.clone_from(&binding);
             }
-            if origin == StartOrigin::Internal {
+            if origin == StartOrigin::Internal || inner.intent.suspension.is_some() {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
             }
             session.failover_rate_policy = inner.failover_rate_policy;
@@ -669,8 +654,8 @@ impl Engine {
             self.publish_lifecycle(&inner, status);
         }
         // The committed params are a CANDIDATE, not yet a rollback target: they
-        // become known-good only once the run loop sees this session satisfy the
-        // outcome gate (`known_good_tick`).
+        // become known-good only once supervision or a camera Apply observes
+        // this session satisfying the outcome gate.
         if origin == StartOrigin::Operator {
             let input_identity = self.capture_input_identity(&params);
             let mut known_good = self.known_good.lock();
@@ -696,6 +681,7 @@ impl Engine {
         }
 
         Ok(StartResult {
+            locked_size,
             session_id,
             state: StreamState::Streaming,
             session_audio,

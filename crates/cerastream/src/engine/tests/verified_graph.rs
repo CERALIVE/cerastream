@@ -451,3 +451,108 @@ async fn retained_backend_check_and_start_work_against_opposite_defaults() {
 
 #[path = "verified_graph_release.rs"]
 mod release;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picture_shape_start_forms_and_receipts_are_attempt_scoped() {
+    for form in ["plain", "positional", "scoped", "verified"] {
+        for shaped in [false, true] {
+            let fixture = Fixture::new();
+            let (engine, output) = stall_tolerant_engine(&fixture, AudioBackend::Alsa);
+            fixture.open_with(&engine, |_| Ok(tone()));
+            let engine = Arc::new(engine);
+            let server = Server::new(engine.clone());
+            let (mut peer, instance) = Peer::handshake(&server).await;
+            let mut params = serde_json::to_value(race_start_params()).unwrap();
+            params["resolution"] = json!("852x480");
+            if shaped {
+                params["picture_shape"] = json!("vertical");
+                params["locked_size"] = json!("1080x1920");
+            }
+            if form == "positional" {
+                let mut seq = vec![
+                    params["pipeline"].clone(),
+                    params["srt"].clone(),
+                    params["bitrate"].clone(),
+                    Value::Null,
+                    Value::Null,
+                    params["resolution"].clone(),
+                ];
+                if shaped {
+                    seq.resize(12, Value::Null);
+                    seq.extend([json!("vertical"), json!("1080x1920")]);
+                }
+                params = json!(seq);
+            }
+            if matches!(form, "scoped" | "verified") {
+                params["attempt_id"] = peer.prepare().await;
+            }
+            let method = if form == "verified" {
+                params["audio"] = json!({"device":"hw:CARD=Mic4","codec":"opus"});
+                params["mic_route_proofs"] = json!([FIRST]);
+                "start-verified"
+            } else {
+                "start"
+            };
+            let delivered = output.0.notified();
+            let reply = peer.call(method, params.clone()).await;
+            started(&reply);
+            let result = &reply["result"];
+            if shaped {
+                assert_eq!(result["locked_size"], "1080x1920");
+            } else {
+                assert!(result.get("locked_size").is_none());
+                println!("legacy-{form} {result}");
+            }
+            if matches!(form, "scoped" | "verified") {
+                assert_eq!(result["attempt_id"], params["attempt_id"]);
+            }
+            timeout(Duration::from_secs(5), delivered).await.unwrap();
+            if shaped {
+                let encoder = engine
+                    .inner
+                    .lock()
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .encoder
+                    .clone()
+                    .unwrap();
+                // Transport may deliver audio before the first video frame.
+                let (send, video) = std::sync::mpsc::channel();
+                encoder.static_pad("src").unwrap().add_probe(
+                    gst::PadProbeType::BUFFER,
+                    move |pad, _| {
+                        let _ = send.send(pad.current_caps());
+                        gst::PadProbeReturn::Remove
+                    },
+                );
+                let caps = video
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("encoded video")
+                    .expect("negotiated caps");
+                let encoded = caps.structure(0).unwrap();
+                assert_eq!(encoded.get::<i32>("width").unwrap(), 1080);
+                assert_eq!(encoded.get::<i32>("height").unwrap(), 1920);
+            }
+            if shaped && form == "scoped" {
+                let key = json!({"stream_id":params["attempt_id"],"attempt_id":"resize","instance_id":instance});
+                let mut delta = key.clone();
+                delta.as_object_mut().unwrap().remove("instance_id");
+                delta["receipt"] = json!(true);
+                delta["resolution"] = json!("852x480");
+                let applied = peer.call("change-config", delta).await;
+                assert_eq!(applied["result"]["locked_size"], "480x852", "{applied}");
+                let next = peer
+                    .call("change-config", json!({"picture_shape":"widescreen"}))
+                    .await;
+                assert_eq!(next["result"]["locked_size"], "852x480");
+                let receipt = peer.call("get-change-receipt", key).await;
+                assert_eq!(
+                    receipt["result"],
+                    json!({"status":"settled","phase":"applied","locked_size":"480x852"})
+                );
+            }
+            stop(&mut peer).await;
+        }
+    }
+}

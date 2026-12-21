@@ -52,6 +52,10 @@ impl ChangeFailure {
                 Ok(inner.stop_ledger.change.decide(
                     attempt,
                     Terminal {
+                        locked_size: inner
+                            .current_params
+                            .as_ref()
+                            .and_then(|p| p.locked_size.clone()),
                         phase: ConfigChangePhase::Reverted,
                         reason: Some(self.reason),
                     },

@@ -34,7 +34,7 @@ use super::capture::{resolve_input_kind, CaptureIntent};
 use super::devices::capture_video_devices;
 use super::held_devices::{moved_route, releases_v4l2_node};
 use super::platform_plan::PlatformPlan;
-use super::preview_encode::{preview_capability, resolve_preview_encode};
+use super::preview_encode::{preview_capability, preview_size, resolve_preview_at};
 use super::preview_leg::{describe_geometry, IdleBuildOutcome};
 use super::probe::resolve_leg_decoder;
 
@@ -132,7 +132,21 @@ fn attach_preview_publisher_with_mse_slot(
                         .map(|t| i64::try_from(t.useconds()).unwrap_or(i64::MAX))
                         .unwrap_or(0);
                     if let Ok(map) = buffer.map_readable() {
-                        if let Some(src) = &mse_src {
+                        if keyframe && publisher.receiver_count() != 0 {
+                            if let Some(config) = sample.caps().and_then(|caps| {
+                                let s = caps.structure(0)?;
+                                let width = u32::try_from(s.get::<i32>("width").ok()?).ok()?;
+                                let height = u32::try_from(s.get::<i32>("height").ok()?).ok()?;
+                                CodecConfig::webcodecs_from_keyframe(map.as_slice(), width, height)
+                            }) {
+                                let _ = publisher.send(PreviewEvent::Config(config));
+                            }
+                        }
+                        publish_preview_au(&publisher, keyframe, pts_us, map.as_slice());
+                        // Demand may attach the muxer in the middle of a GOP.
+                        if let Some(src) = mse_src.filter(|_| {
+                            keyframe || mse_frame.load(std::sync::atomic::Ordering::Relaxed) != 0
+                        }) {
                             let step = match mse_step_us.load(std::sync::atomic::Ordering::Relaxed)
                             {
                                 0 => {
@@ -153,7 +167,6 @@ fn attach_preview_publisher_with_mse_slot(
                             }
                             let _ = src.push_buffer(mbuf);
                         }
-                        publish_preview_au(&publisher, keyframe, pts_us, map.as_slice());
                     }
                 }
                 Ok(gst::FlowSuccess::Ok)
@@ -174,7 +187,7 @@ fn attach_mse_preview_publisher(
     publisher: broadcast::Sender<PreviewEvent>,
     init_slot: Option<Arc<Mutex<Option<CodecConfig>>>>,
 ) -> Result<(), cerastream_core::graph::GraphError> {
-    let segmenter = std::sync::Mutex::new(Fmp4Segmenter::default());
+    let segmenter = std::sync::Mutex::new((Fmp4Segmenter::default(), None));
     sink.set_property_checked("emit-signals", false)?;
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -186,9 +199,10 @@ fn attach_mse_preview_publisher(
                 let Ok(map) = buffer.map_readable() else {
                     return Ok(gst::FlowSuccess::Ok);
                 };
-                let Ok(mut seg) = segmenter.lock() else {
+                let Ok(mut state) = segmenter.lock() else {
                     return Ok(gst::FlowSuccess::Ok);
                 };
+                let (seg, init) = &mut *state;
                 for unit in seg.push(map.as_slice()) {
                     match unit {
                         Fmp4Unit::Init(init_segment) => {
@@ -196,15 +210,19 @@ fn attach_mse_preview_publisher(
                                 continue;
                             };
                             let config = CodecConfig::Mse { mime, init_segment };
-                            // `mp4mux` emits this once per session; a dial arriving
-                            // after it must be handed this copy or it never opens a
-                            // `SourceBuffer` (`PreviewActivation::Resumed`).
+                            // Preserve the one-shot init for fixed-size consumers.
                             if let Some(slot) = &init_slot {
                                 *slot.lock() = Some(config.clone());
                             }
-                            let _ = publisher.send(PreviewEvent::Config(config));
+                            let _ = publisher.send(PreviewEvent::Config(config.clone()));
+                            *init = Some(config);
                         }
                         Fmp4Unit::Segment(bytes) => {
+                            // Keep the init with its muxer. A new viewer or a
+                            // lagged viewer can join without replaying stale state.
+                            if let Some(config) = init.as_ref() {
+                                let _ = publisher.send(PreviewEvent::Config(config.clone()));
+                            }
                             let _ = publisher.send(PreviewEvent::MseSegment(bytes));
                         }
                     }
@@ -278,6 +296,7 @@ pub(crate) fn build_idle_preview_pipeline(
     publisher: &broadcast::Sender<PreviewEvent>,
     input_id: &str,
     geometry: &Overrides,
+    program: Option<(u32, u32)>,
 ) -> IdleBuildOutcome {
     let devices = match registry.lock() {
         Ok(guard) => capture_video_devices(&guard),
@@ -287,10 +306,11 @@ pub(crate) fn build_idle_preview_pipeline(
         Ok(device) => device,
         Err(failure) => return IdleBuildOutcome::Failed(failure),
     };
-    let (spec, held_kind) = match plan_idle_preview(device, plan, geometry) {
-        Ok(plan) => plan,
-        Err(failure) => return IdleBuildOutcome::Failed(failure),
-    };
+    let (spec, held_kind) =
+        match plan_idle_preview_with(device, plan, geometry, program, probe_deliverable_modes) {
+            Ok(plan) => plan,
+            Err(failure) => return IdleBuildOutcome::Failed(failure),
+        };
     // A verified camera that has left its attachment is not opened through its old
     // route, which names nothing now or another unit: discovery lists it again.
     if moved_route(&spec, device).is_some() {
@@ -438,6 +458,7 @@ fn idle_geometry(
 /// MAXIMUM mode. That is the whole defect this seam exists to keep fixed — the
 /// resolved `InputKind` being right is not sufficient, the capsfilter is what the
 /// element actually negotiates against.
+#[cfg(test)]
 fn plan_idle_preview(
     device: &DiscoveredDevice,
     plan: PlatformPlan,
@@ -449,13 +470,14 @@ fn plan_idle_preview(
     ),
     PreviewSourceFailure,
 > {
-    plan_idle_preview_with(device, plan, geometry, probe_deliverable_modes)
+    plan_idle_preview_with(device, plan, geometry, None, probe_deliverable_modes)
 }
 
 fn plan_idle_preview_with(
     device: &DiscoveredDevice,
     plan: PlatformPlan,
     geometry: &Overrides,
+    program: Option<(u32, u32)>,
     deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> Result<(cerastream_core::graph::GraphSpec, InputKind), PreviewSourceFailure> {
     // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
@@ -472,10 +494,12 @@ fn plan_idle_preview_with(
         describe_geometry(&adjusted)
     );
     let source = SourceSpec::build(kind.clone());
-    let resolution = resolve_preview_encode(
+    let (width, height) = preview_size(program);
+    let resolution = resolve_preview_at(
         preview_capability(plan.kind),
         cerastream_ipc::messages::PreviewEncodeMode::Hardware,
         IdlePreviewSpec::default().key_int_max,
+        (width, height),
     );
     let hardware = resolution.is_hardware();
     let encode = resolution.encode.map_err(|refusal| {
@@ -492,6 +516,8 @@ fn plan_idle_preview_with(
     }
     let options = IdlePreviewSpec {
         encode,
+        width,
+        height,
         ..IdlePreviewSpec::default()
     };
     let graph = build_idle_preview_spec(&source, decoder.as_deref(), &options);
@@ -758,6 +784,7 @@ mod tests {
             &camera,
             PlatformPlan::new(HardwareKind::Generic),
             &saved,
+            None,
             |_| DeliverableModes::accepted(&["video/x-h264"], vec![offered.clone()]),
         )
         .expect("Osmo preview");
@@ -924,6 +951,8 @@ mod tests {
     fn a_configured_start_leaves_the_idle_preview_following_720p() {
         let _ = gst::init();
         let params = StartParams {
+            locked_size: None,
+            picture_shape: None,
             pipeline: "libuvch264".to_string(),
             srt: SrtConfig {
                 host: "127.0.0.1".to_string(),

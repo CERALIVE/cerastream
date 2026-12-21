@@ -6,6 +6,25 @@ encoder, and ships the stream off the device over bonded SRT/SRTLA links. It als
 serves the control IPC, the local preview and the audio meter. cerastream is part
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
+[Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
+When the running engine advertises `picture-shape`, choose widescreen, vertical
+or `match-feed`. Match uses a picture from the selected input, including its
+pixel aspect ratio. If there is no picture, send video or choose a fixed shape.
+RTMP and SRT can send audio before the first picture. If a camera is still
+closing after a failed read, the stream keeps running. Retry Apply once
+the camera is free.
+On a locked stream, automatic backup adaptation can reduce the output size
+but never enlarge it.
+
+On both normal widescreen and locked camera streams, Apply follows the live
+camera during recovery. A deliberate camera pick replaces the automatic return.
+If you keep the backup and change frame rate, the camera keeps its working
+capture resolution, regardless of the output shape.
+Apply can open a newly listed camera. Clear the selection to let the engine
+choose automatically. A quick switch requires an already open camera.
+While camera loss leaves the program black, Apply asks you to try again and
+keeps the stream waiting for a camera.
+
 ## Hardware status
 
 Hardware support is recorded per platform and per tested tuple, never as a blanket
@@ -50,7 +69,7 @@ shutdown, is in [docs/SERVICE.md](docs/SERVICE.md).
 - [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery.
 - [Capture and output sizes](docs/agents/idle-preview-geometry-2026-07-31.md): how idle preview checks the saved mode against the camera's deliverable modes.
 - [Picture shape](docs/agents/rk3588-capture-normalization-requires-the-island.md): black borders preserve input proportions on software scalers and on RK3588 with a fit-capable converter. Older plugins keep their previous behavior.
-- [docs/PREVIEW.md](docs/PREVIEW.md): CeraUI proxies the loopback preview WebSocket (16 connections across all tiers).
+- [docs/PREVIEW.md](docs/PREVIEW.md): live and idle preview sizes, Annex-B decoding, continuous MSE playback and the loopback WebSocket (16 connections across all tiers).
 - [docs/EGRESS.md](docs/EGRESS.md): the egress spool ring.
 - [docs/adr/](docs/adr/): architecture decision records.
 

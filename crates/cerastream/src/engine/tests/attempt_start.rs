@@ -186,6 +186,102 @@ fn start_with(id: &Value) -> Value {
     params
 }
 
+#[tokio::test]
+async fn match_feed_scoped_start_reports_the_lock_and_missing_picture_on_the_wire() {
+    use crate::engine::srt_ingest_standby_tests::match_network;
+    const CHILD: &str = "CERASTREAM_SCOPED_MATCH";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let (engine, _, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let caps = peer.call("get-capabilities", Value::Null).await;
+    let mut params = start_with(&peer.prepare().await);
+    params["pipeline"] = json!("auto");
+    params["picture_shape"] = json!("match-feed");
+    let refused = peer.call("start", params.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["reason"], "no-picture-to-match",
+        "{refused}"
+    );
+    params["attempt_id"] = peer.prepare().await;
+    params["pipeline"] = json!("test");
+    params["resolution"] = json!("1280x720");
+    let synthetic = peer.call("start", params.clone()).await;
+    assert_eq!(
+        synthetic["error"]["data"]["code"],
+        "cerastream.params.invalid"
+    );
+    assert_eq!(synthetic["error"]["data"]["reason"], "no-picture-to-match");
+    let (_lease, port) = match_network::listener();
+    let _publisher = match_network::white(port, 320, 180);
+    params["attempt_id"] = peer.prepare().await;
+    params["pipeline"] = json!("srt");
+    let result = peer.call("start", params).await;
+    engine.stop(None).await.unwrap();
+    assert_eq!(result["result"]["locked_size"], "1280x720", "{result}");
+    assert!(caps["result"]["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("picture-shape")));
+}
+
+#[tokio::test]
+async fn picture_shape_composition_refusal_keeps_the_running_graph() {
+    let (engine, probe, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    let layout = json!({"secondary_input_id":"rear","layout":"pip-bottom-right"});
+    for shape in ["vertical", "match-feed"] {
+        let mut params = serde_json::to_value(race_start_params()).unwrap();
+        params["picture_shape"] = json!(shape);
+        params["locked_size"] = json!("720x1280");
+        params["composition"] = layout.clone();
+        let refused = peer.call("start", params.clone()).await;
+        assert!(engine.inner.lock().session.is_none());
+        params.as_object_mut().unwrap().remove("composition");
+        let started = peer.call("start", params).await;
+        assert!(started["result"].is_object(), "{started}");
+        let graph = || {
+            engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .unwrap()
+                .pipeline
+                .clone()
+        };
+        let before = graph();
+        let stopped = probe.stopped.load(Ordering::SeqCst);
+        let change = peer
+            .call("change-config", json!({"composition":layout}))
+            .await;
+        assert_eq!(graph(), before);
+        assert_eq!(probe.stopped.load(Ordering::SeqCst), stopped);
+        engine.stop(None).await.unwrap();
+        for reply in [refused, change] {
+            assert_eq!(reply["error"]["data"]["code"], "cerastream.params.invalid");
+            assert_eq!(
+                reply["error"]["data"]["reason"], "shape-unsupported-with-composition",
+                "{reply}"
+            );
+        }
+    }
+}
+
 /// A fresh Start held before its session commit holds the lifecycle lock with
 /// no session and no claim: the ping continues within twice the published
 /// change bound and is withheld past it.
@@ -1838,4 +1934,42 @@ async fn committed_owner_survives_a_config_rebuild_while_cancel_is_waiting() {
     }
     assert_eq!(engine.inner.lock().counter, 2);
     assert_eq!(probe.stopped.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn picture_shape_bad_wire_requests_never_start_a_graph() {
+    let (engine, probe, server) = setup();
+    let mut peer = Peer::connect(&server).await;
+    for fields in [
+        json!({"picture_shape":"diagonal"}),
+        json!({"locked_size":"1280x720"}),
+        json!({"picture_shape":"match-feed"}),
+        json!({"picture_shape":"match-feed","locked_size":"129x480"}),
+        json!({"picture_shape":"match-feed","locked_size":"126x480"}),
+        json!({"picture_shape":"match-feed","locked_size":"5000x5000"}),
+        json!({"picture_shape":"match-feed","locked_size":"1080p"}),
+        json!({"picture_shape":"vertical","locked_size":"1920x1080"}),
+        json!({"picture_shape":"widescreen","locked_size":"1080x1920"}),
+        json!({"picture_shape":"vertical","locked_size":"1080x1920","composition":{"secondary_input_id":"rear","layout":"pip-bottom-right"}}),
+    ] {
+        let mut params = serde_json::to_value(race_start_params()).unwrap();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let reply = peer.call("start", params).await;
+        assert_eq!(
+            reply["error"]["data"]["code"], "cerastream.params.invalid",
+            "{fields}: {reply}"
+        );
+    }
+    let reply = peer
+        .call(
+            "change-config",
+            json!({"locked_size":"1280x720","resolution":"1280x720"}),
+        )
+        .await;
+    assert_eq!(reply["error"]["data"]["code"], "cerastream.params.invalid");
+    assert!(engine.inner.lock().session.is_none());
+    assert_eq!(probe.stopped.load(Ordering::SeqCst), 0);
 }

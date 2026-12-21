@@ -399,6 +399,12 @@ pub(crate) async fn handle_connected_method(
                 .map(Dispatch::Reply)
         }
         "change-config" => {
+            if params
+                .as_ref()
+                .is_some_and(|p| p.get("locked_size").is_some())
+            {
+                return Err(invalid_params("locked_size is only accepted on start"));
+            }
             let p: ChangeConfigParams = required(params)?;
             if p.is_empty() {
                 return Err(DispatchError::application(
@@ -651,6 +657,7 @@ mod tests {
         async fn start(&self, _p: StartParams) -> Result<StartResult, EngineError> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             Ok(StartResult {
+                locked_size: None,
                 session_id: "sess-1".into(),
                 state: StreamState::Starting,
                 session_audio: Default::default(),
@@ -902,7 +909,7 @@ mod tests {
         let wire = serde_json::to_value(err.into_response(None)).unwrap();
         assert_eq!(
             wire["error"]["message"],
-            "invalid length 0, expected struct StartParams with 12 elements"
+            "invalid length 0, expected struct StartParams with 14 elements"
         );
     }
 

@@ -24,7 +24,7 @@ use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, CaptureDeviceKind, StartParams, VideoPassthrough,
+    BalancerAlgorithm, CaptureDeviceKind, PictureShape, StartParams, VideoPassthrough,
 };
 use cerastream_transport::reconnect::ReconnectEpisode;
 
@@ -149,7 +149,8 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         resolution,
         ..requested.clone()
     };
-    let base = graph::build_with_audio_backend(
+    let size = super::output_size::resolve(platform, params, resolution)?;
+    let mut base = graph::build_with_audio_backend(
         profile,
         SourceKind::TestPattern,
         EncodeSpec::new(video, AudioCodec::Aac),
@@ -157,10 +158,16 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         audio_backend,
     )
     .map_err(|e| map_graph_error(e, profile, video))?;
+    if params.picture_shape.is_some() {
+        super::output_size::configure_encoder(&mut base, size);
+    }
     Ok(ResolvedEncode {
         profile,
         video,
-        output: OutputGeometry::from(&overrides),
+        output: OutputGeometry {
+            size,
+            ..OutputGeometry::from(&overrides)
+        },
         overrides,
         requested,
         base,
@@ -336,7 +343,7 @@ impl Engine {
                 EncoderProbeRequest {
                     platform: self.platform,
                     codec: resolved.video,
-                    resolution: resolved.overrides.resolution.unwrap_or(Resolution::P1080),
+                    size: resolved.output.size,
                     framerate: resolved.output.framerate,
                 },
                 resolved.capture_release(),
@@ -347,9 +354,10 @@ impl Engine {
         // follow the configuration even when the stream itself never connects, and
         // it leaves no second fallible resolve for a later caller to swallow.
         if origin == StartOrigin::Operator && !self.inner.lock().change_in_flight {
-            self.preview_leg
-                .capture_geometry()
-                .record(&resolved.requested);
+            self.preview_leg.capture_geometry().record_program(
+                &resolved.requested,
+                params.picture_shape.map(|_| resolved.output.size),
+            );
         }
         #[cfg(test)]
         super::composition::reach_ready_trial(self);
@@ -439,6 +447,15 @@ impl Engine {
                 log_reason: "passthrough-off",
             });
         }
+        if mode == VideoPassthrough::On && params.picture_shape == Some(PictureShape::Vertical) {
+            return Ok(PassthroughDecision::Transcode {
+                gop_probe_outcome: "skipped",
+                gop_probe_ms: None,
+                log_reason: "caps-change",
+            });
+        }
+        let match_size =
+            (params.picture_shape == Some(PictureShape::MatchFeed)).then_some(resolved.output.size);
         // No Start carries an overlay, and the transcode graph's default one draws no
         // text: only an explicit request has a picture for passthrough to lose.
         let overlay = resolved.overrides.bitrate_overlay.unwrap_or(false);
@@ -477,7 +494,7 @@ impl Engine {
                     }
                     resolved.probed.get_or_init(|| device.clone());
                 }
-                match probe_gop(kind, resolved.capture_release()) {
+                match probe_gop(kind, resolved.capture_release(), match_size) {
                     Ok(gop) => return gop,
                     Err(error) => probe_failure = Some(error),
                 }
@@ -672,6 +689,7 @@ impl Engine {
             active: camera.id.clone(),
             active_profile: params.pipeline.clone(),
             encode_codec,
+            picture_shape: params.picture_shape,
             encode_resolution,
             encode_framerate,
             encode_decoder: None,

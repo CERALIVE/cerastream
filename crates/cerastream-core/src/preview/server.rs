@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use tokio_tungstenite::tungstenite::{http::StatusCode, Error as WsError, Message};
 
 use super::config_cache::ConfigCache;
+use super::framing::timeline::Timeline;
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
 use super::leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 use super::levels::AudioLevel;
@@ -125,8 +126,7 @@ impl CodecConfig {
 pub struct PreviewServer {
     connections: Arc<Semaphore>,
     tx: broadcast::Sender<PreviewEvent>,
-    coded_width: u32,
-    coded_height: u32,
+    fixed_size: Option<(u32, u32)>,
     leg: Arc<dyn LegControl>,
     registry: Arc<Mutex<SessionRegistry>>,
     shared: Arc<SyncMutex<PreviewShared>>,
@@ -151,12 +151,21 @@ impl PreviewServer {
     /// As [`PreviewServer::new`], wiring leg activation to session lifecycle.
     #[must_use]
     pub fn with_leg(coded_width: u32, coded_height: u32, leg: Arc<dyn LegControl>) -> Self {
+        Self {
+            fixed_size: Some((coded_width, coded_height)),
+            ..Self::from_leg(leg)
+        }
+    }
+
+    /// The running encoder publishes its current decoder configuration at
+    /// random access points. Never replay the previous graph's cached init.
+    #[must_use]
+    pub fn from_leg(leg: Arc<dyn LegControl>) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             tx,
-            coded_width,
-            coded_height,
+            fixed_size: None,
             leg,
             registry: Arc::new(Mutex::new(SessionRegistry::new())),
             shared: Arc::new(SyncMutex::new(PreviewShared::default())),
@@ -318,17 +327,19 @@ impl PreviewServer {
                 if !write_with_deadline(write.send(Message::text(cfg.to_json()))).await {
                     return;
                 }
-                (true, false)
+                (Some(cfg), false)
             }
             Err(reason) => {
                 if !write_with_deadline(write.send(Message::text(reason.to_json()))).await {
                     return;
                 }
-                (false, true)
+                (None, true)
             }
-            Ok(None) => (false, false),
+            Ok(None) => (None, false),
         };
         let mut seen_keyframe = false;
+        let mut timeline = Timeline::default();
+        let mut missed_config = false;
         let mut level_seq = 0u64;
 
         // Server-issued liveness ping: a healthy viewer is application-silent after
@@ -347,8 +358,15 @@ impl PreviewServer {
                 event = rx.recv() => {
                     match event {
                         Ok(ev) => {
+                            if missed_config {
+                                match &ev {
+                                    PreviewEvent::Config(cfg) if cfg.matches_tier(tier) => missed_config = false,
+                                    PreviewEvent::Au(_) | PreviewEvent::MseSegment(_) => continue,
+                                    _ => {}
+                                }
+                            }
                             let outgoing = self.render(
-                                &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq,
+                                &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq, &mut timeline,
                             );
                             for msg in outgoing {
                                 if !write_with_deadline(write.send(msg)).await {
@@ -356,7 +374,11 @@ impl PreviewServer {
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => seen_keyframe = false,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            seen_keyframe = false;
+                            // A resize may have fallen out of the queue.
+                            missed_config = self.fixed_size.is_none();
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -377,7 +399,7 @@ impl PreviewServer {
                 // A tier still without its decoder init here renders nothing and,
                 // before this, said nothing either. Report it so the ladder can
                 // descend instead of the client waiting on "Connecting…" forever.
-                _ = &mut init_deadline, if !sent_config && !reported => {
+                _ = &mut init_deadline, if sent_config.is_none() && !reported => {
                     reported = true;
                     let frame = PreviewSourceFailure::PipelineFailed.to_json();
                     if !write_with_deadline(write.send(Message::text(frame))).await {
@@ -441,7 +463,7 @@ impl PreviewServer {
             // An already-running publisher never republishes its init, so the
             // activation carries it ([`PreviewActivation::Resumed`]). Cache it too,
             // so consumers joining this same span are opened as well.
-            Ok(PreviewActivation::Resumed(Some(cfg))) => {
+            Ok(PreviewActivation::Resumed(Some(cfg))) if self.fixed_size.is_some() => {
                 self.config_cache.lock().record(&cfg);
                 Ok(cfg.matches_tier(tier).then_some(cfg))
             }
@@ -543,17 +565,26 @@ impl PreviewServer {
         &self,
         event: &PreviewEvent,
         tier: PreviewTier,
-        sent_config: &mut bool,
+        sent_config: &mut Option<CodecConfig>,
         seen_keyframe: &mut bool,
         level_seq: &mut u64,
+        timeline: &mut Timeline,
     ) -> Vec<Message> {
-        if let PreviewEvent::Config(cfg) = event {
+        if let (Some(_), PreviewEvent::Config(cfg)) = (self.fixed_size, event) {
             self.config_cache.lock().record(cfg);
         }
         match event {
-            PreviewEvent::Config(cfg) if !*sent_config && cfg.matches_tier(tier) => {
-                *sent_config = true;
-                vec![Message::text(cfg.to_json())]
+            PreviewEvent::Config(cfg) if cfg.matches_tier(tier) => {
+                if sent_config
+                    .as_ref()
+                    .is_some_and(|old| old.same_decoder(cfg))
+                {
+                    return Vec::new();
+                }
+                *sent_config = Some(cfg.clone());
+                *seen_keyframe = false;
+                *timeline = Timeline::default();
+                vec![Message::text(cfg.decoder_json(self.fixed_size.is_none()))]
             }
             PreviewEvent::Config(_) => Vec::new(),
             PreviewEvent::Level(level) => {
@@ -569,8 +600,22 @@ impl PreviewServer {
             // fMP4 media segments feed the MSE tier only, once its init segment
             // (a `Config`) has opened the browser `SourceBuffer`. They are sent
             // raw — the MSE client appends the bytes straight to the buffer.
-            PreviewEvent::MseSegment(seg) if tier == PreviewTier::Mse && *sent_config => {
-                vec![Message::binary(seg.clone())]
+            PreviewEvent::MseSegment(seg) if tier == PreviewTier::Mse && sent_config.is_some() => {
+                if !*seen_keyframe
+                    && self.fixed_size.is_none()
+                    && !super::framing::starts_with_idr(seg)
+                {
+                    return Vec::new();
+                }
+                let mut bytes = seg.clone();
+                if self.fixed_size.is_none() && timeline.stamp(&mut bytes).is_none() {
+                    *seen_keyframe = false;
+                    return vec![Message::text(
+                        PreviewSourceFailure::PipelineFailed.to_json(),
+                    )];
+                }
+                *seen_keyframe = true;
+                vec![Message::binary(bytes)]
             }
             PreviewEvent::MseSegment(_) => Vec::new(),
             // Tier-independent: a dead source is control-channel news for every
@@ -582,21 +627,22 @@ impl PreviewServer {
     fn render_au(
         &self,
         au: &AccessUnit,
-        sent_config: &mut bool,
+        sent_config: &mut Option<CodecConfig>,
         seen_keyframe: &mut bool,
     ) -> Vec<Message> {
         let mut out = Vec::new();
-        if !*sent_config {
+        if sent_config.is_none() {
             if !au.keyframe {
                 return out;
             }
-            let Some(cfg) =
-                CodecConfig::webcodecs_from_keyframe(&au.data, self.coded_width, self.coded_height)
+            let Some(cfg) = self
+                .fixed_size
+                .and_then(|(w, h)| CodecConfig::webcodecs_from_keyframe(&au.data, w, h))
             else {
                 return out;
             };
             out.push(Message::text(cfg.to_json()));
-            *sent_config = true;
+            *sent_config = Some(cfg);
         }
         if !*seen_keyframe {
             if au.keyframe {

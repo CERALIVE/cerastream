@@ -26,9 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::Config;
-use cerastream_core::preview::{
-    preview_bind_port, PreviewServer, StunConfig, PREVIEW_HEIGHT, PREVIEW_WIDTH,
-};
+use cerastream_core::preview::{preview_bind_port, PreviewServer, StunConfig};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::PreviewAvailability;
 use cerastream_ipc::server::{bind_at, control_socket_path, IpcServer};
@@ -186,12 +184,8 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
         Some(port) => match runtime.block_on(TcpListener::bind(preview_listen_addr(port))) {
             Ok(listener) => {
                 let server = Arc::new(
-                    PreviewServer::with_leg(
-                        PREVIEW_WIDTH,
-                        PREVIEW_HEIGHT,
-                        engine.preview_leg_control(),
-                    )
-                    .with_remote_preview(preview_max_remote, preview_stun),
+                    PreviewServer::from_leg(engine.preview_leg_control())
+                        .with_remote_preview(preview_max_remote, preview_stun),
                 );
                 engine.set_preview_publisher(server.publisher());
                 engine.set_preview_availability(PreviewAvailability {

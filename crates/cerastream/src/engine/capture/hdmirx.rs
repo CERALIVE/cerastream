@@ -45,6 +45,35 @@ impl CurrentFormat {
     }
 }
 
+pub(crate) fn source(
+    device: &str,
+    current: &CurrentFormat,
+) -> Result<Vec<ElementSpec>, CaptureCause> {
+    if current.field != 1 {
+        return Err(CaptureCause::InterlacedUnsupported);
+    }
+    let format = current.format()?;
+    let (width, height, fps) = dimensions(current)?;
+    let (input_color, _) = current
+        .colorimetry
+        .caps_colors(format, "NV12", current.height)?;
+    let input = gst::Caps::builder("video/x-raw")
+        .field("format", format)
+        .field("width", width)
+        .field("height", height)
+        .field("framerate", fps)
+        .field("interlace-mode", "progressive")
+        .field("colorimetry", input_color)
+        .build();
+    Ok(vec![
+        ElementSpec::new("v4l2src")
+            .with_role(cerastream_core::graph::Role::VideoSource)
+            .prop("device", device)
+            .prop("io-mode", "dmabuf"),
+        ElementSpec::caps(&input.to_string()),
+    ])
+}
+
 pub(crate) fn build<'a>(
     device: &str,
     target: impl Into<Target<'a>>,
@@ -80,49 +109,22 @@ pub(crate) fn build<'a>(
     if target_field != "progressive" {
         return Err(CaptureCause::InterlacedUnsupported);
     }
-    let width = i32::try_from(current.width).map_err(|_| CaptureCause::NegotiationFailed)?;
-    let height = i32::try_from(current.height).map_err(|_| CaptureCause::NegotiationFailed)?;
-    let (numer, denom) = current
-        .framerate
-        .split_once('/')
-        .ok_or(CaptureCause::NegotiationFailed)?;
-    let numer: i32 = numer.parse().map_err(|_| CaptureCause::NegotiationFailed)?;
-    let denom: i32 = denom.parse().map_err(|_| CaptureCause::NegotiationFailed)?;
-    if numer <= 0 || denom <= 0 {
-        return Err(CaptureCause::NegotiationFailed);
-    }
-    let fps = gst::Fraction::new(numer, denom);
-    if width <= 0 || height <= 0 || fps.numer() <= 0 {
-        return Err(CaptureCause::NegotiationFailed);
-    }
+    let (width, height, fps) = dimensions(current)?;
     let direct = transform_properties.is_empty()
         && format == "NV12"
         && target_format == "NV12"
         && target.get::<i32>("width") == Ok(width)
         && target.get::<i32>("height") == Ok(height)
         && target.get::<gst::Fraction>("framerate") == Ok(fps);
-    let (input_color, output_color) =
+    let (_, output_color) =
         current
             .colorimetry
             .caps_colors(format, &target_format, current.height)?;
     target.set("colorimetry", output_color);
     target.set("interlace-mode", "progressive");
-    let input = gst::Caps::builder("video/x-raw")
-        .field("format", format)
-        .field("width", width)
-        .field("height", height)
-        .field("framerate", fps)
-        .field("interlace-mode", "progressive")
-        .field("colorimetry", input_color)
-        .build();
     let mut graph = GraphSpec::new();
-    graph.push(
-        ElementSpec::new("v4l2src")
-            .with_role(cerastream_core::graph::Role::VideoSource)
-            .prop("device", device)
-            .prop("io-mode", "dmabuf"),
-    );
-    append(&mut graph, ElementSpec::caps(&input.to_string()));
+    graph.elements = source(device, current)?;
+    graph.link(0, 1);
     if !direct {
         let normalization = resolve_converter()?;
         if !transform_properties.is_empty()
@@ -146,6 +148,21 @@ pub(crate) fn build<'a>(
     append(&mut graph, ElementSpec::new("queue"));
     audit_rk3588_graph(&graph).map_err(|_| CaptureCause::SoftwarePixelPathRejected)?;
     Ok(graph)
+}
+
+fn dimensions(current: &CurrentFormat) -> Result<(i32, i32, gst::Fraction), CaptureCause> {
+    let width = i32::try_from(current.width).map_err(|_| CaptureCause::NegotiationFailed)?;
+    let height = i32::try_from(current.height).map_err(|_| CaptureCause::NegotiationFailed)?;
+    let (numer, denom) = current
+        .framerate
+        .split_once('/')
+        .ok_or(CaptureCause::NegotiationFailed)?;
+    let numer: i32 = numer.parse().map_err(|_| CaptureCause::NegotiationFailed)?;
+    let denom: i32 = denom.parse().map_err(|_| CaptureCause::NegotiationFailed)?;
+    if width <= 0 || height <= 0 || numer <= 0 || denom <= 0 {
+        return Err(CaptureCause::NegotiationFailed);
+    }
+    Ok((width, height, gst::Fraction::new(numer, denom)))
 }
 
 fn append(graph: &mut GraphSpec, element: ElementSpec) {

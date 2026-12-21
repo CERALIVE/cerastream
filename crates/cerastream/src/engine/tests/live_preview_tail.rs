@@ -88,7 +88,7 @@ fn rk3588_live_software_preview_does_not_block_the_program() {
         .enter_session()
         .expect("release idle preview");
     let (publisher, resolution) = engine
-        .prepare_preview_tail(&mut tail)
+        .prepare_preview_tail(&mut tail, (640, 360))
         .expect("a legacy Software preview preference must not veto the RK3588 program");
 
     assert!(!tail.elements.iter().any(|e| e.factory == "videoscale"));
@@ -156,7 +156,7 @@ fn rk3588_live_preview_does_not_bypass_the_program_guard() {
     let engine = engine_with_publisher(platform, PreviewEncodeMode::Software);
 
     assert!(matches!(
-        engine.prepare_preview_tail(&mut tail),
+        engine.prepare_preview_tail(&mut tail, (640,360)),
         Err(EngineError::ParamsInvalid(message))
             if message == "software-pixel-path-rejected: RK3588 graph contains factory 'videoscale'"
     ));
@@ -168,7 +168,9 @@ fn generic_live_preview_keeps_the_software_branch() {
     for requested in [PreviewEncodeMode::Software, PreviewEncodeMode::Hardware] {
         let mut tail = test_tail(platform, "h264");
         let engine = engine_with_publisher(platform, requested);
-        let (publisher, resolution) = engine.prepare_preview_tail(&mut tail).expect("assemble");
+        let (publisher, resolution) = engine
+            .prepare_preview_tail(&mut tail, (640, 360))
+            .expect("assemble");
         assert!(publisher.is_some());
         assert_eq!(factory(&tail, "preview_scale"), Some("videoscale"));
         let actual = resolution.realized().expect("software preview");
@@ -185,7 +187,7 @@ fn rk3588_live_hardware_preview_attaches_only_after_preflight() {
     let hardware = hardware_preview_available(&engine);
 
     let (publisher, resolution) = engine
-        .prepare_preview_tail(&mut tail)
+        .prepare_preview_tail(&mut tail, (640, 360))
         .expect("unavailable hardware preview must not veto the RK3588 program");
 
     if hardware {
@@ -218,7 +220,7 @@ fn rk3588_late_encoder_property_refusal_leaves_program_without_preview() {
     let mut observer = engine.preview_publisher.get().unwrap().subscribe();
     let mut tail = test_tail(platform, "h265");
     let unspliced = render_launch_string(&tail);
-    let (publisher, resolution) = engine.prepare_preview_tail(&mut tail).unwrap();
+    let (publisher, resolution) = engine.prepare_preview_tail(&mut tail, (640, 360)).unwrap();
 
     assert_eq!(
         resolution.encode,
@@ -261,7 +263,7 @@ fn a_refused_hardware_preview_encoder_is_never_replaced_by_software() {
         .expect("release idle preview");
 
     let (publisher, resolution) = engine
-        .prepare_preview_tail(&mut tail)
+        .prepare_preview_tail(&mut tail, (640, 360))
         .expect("a refused preview encoder must not veto the program");
 
     assert!(publisher.is_none());

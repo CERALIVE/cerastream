@@ -158,6 +158,10 @@ impl CaptureRelease {
         }
     }
 
+    pub(in crate::engine) fn jobs_idle(&self) -> bool {
+        *self.jobs.lock() == 0
+    }
+
     pub(in crate::engine) fn building(
         until: Instant,
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,

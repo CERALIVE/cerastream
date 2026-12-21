@@ -26,6 +26,7 @@ use crate::engine::{Engine, Inner};
 #[derive(Default)]
 pub(in crate::engine) struct NativeOwner {
     steps: Arc<Fence>,
+    pub(in crate::engine) inputs: crate::engine::output_size::measure::InputSlot,
 }
 
 impl NativeOwner {

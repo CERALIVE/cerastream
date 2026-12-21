@@ -24,7 +24,6 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
@@ -100,6 +99,7 @@ mod encoder_health;
 #[cfg(test)]
 #[path = "engine/tests/encoder_health.rs"]
 mod encoder_health_tests;
+pub(crate) mod output_size;
 mod retime_watch;
 
 mod hardware;
@@ -454,6 +454,7 @@ pub(crate) struct Session {
     /// Realized resolution as wire `"WxH"` pixels (the [`leg_output_caps`] value,
     /// default `640x480` when unset) — `active_encode.resolution`.
     encode_resolution: String,
+    picture_shape: Option<cerastream_ipc::messages::PictureShape>,
     /// Realized framerate in fps (the leg caps, default `30.0`) —
     /// `active_encode.framerate`.
     encode_framerate: f64,
@@ -584,6 +585,7 @@ impl Session {
             active: LEG_A.0.to_string(),
             active_profile: String::new(),
             encode_codec: "h264".to_string(),
+            picture_shape: None,
             encode_resolution: "640x480".to_string(),
             encode_framerate: 30.0,
             encode_decoder: None,
@@ -688,6 +690,8 @@ pub(crate) struct Inner {
     /// those the old graph held through libuvc. Discovery lists one of these again
     /// only after the new graph has looked for it. Empty when no change is in flight.
     rebuild_cameras: Vec<DiscoveredDevice>,
+    /// During Apply on a fallback, the primary still owns the capture preset.
+    rebuild_mode_owner: Option<String>,
     stop_ledger: stop_ledger::StopLedger,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
@@ -883,6 +887,7 @@ impl Engine {
                 proofs: lifecycle::Proofs::default(),
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
+                rebuild_mode_owner: None,
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
                 change_counter: 0,
@@ -1163,53 +1168,7 @@ impl EngineControl for Engine {
         // lock (or every other IPC call and the watchdog ping block on it) and
         // off the async worker (it sleeps), hence the metrics Arc extraction
         // and spawn_blocking.
-        let metrics = {
-            let mut inner = self.inner.lock();
-            let session = inner.session.as_mut().ok_or(EngineError::NotStreaming)?;
-            // Passthrough and composition deliberately have no program switch;
-            // each refuses this unrelated actuator with its own stable remedy.
-            let Some(switch) = session.switch.clone() else {
-                let reason = match session.mode {
-                    SessionMode::Passthrough => {
-                        "passthrough-restart-required: switch-input is unavailable during a \
-                         same-codec passthrough stream; restart the stream to change source"
-                    }
-                    SessionMode::Composition => {
-                        "composition-restart-required: switch-input does not change composition; \
-                         use change-config.composition to replace the secondary input"
-                    }
-                    SessionMode::Transcode => {
-                        "switch-input unavailable: transcode session has no video switch"
-                    }
-                };
-                return Err(EngineError::ParamsInvalid(reason.to_string()));
-            };
-            let pad = session
-                .switch_target_pad(&params.input_id)
-                .cloned()
-                .ok_or_else(|| EngineError::DeviceNotFound(params.input_id.clone()))?;
-            let mut next_switch = session.switch_engine.clone();
-            next_switch
-                .switch_to(&params.input_id)
-                .map_err(|e| EngineError::Internal(format!("switch: {e}")))?;
-            {
-                let mut m = session.metrics.lock();
-                let pre = m.last_buffer.unwrap_or_else(Instant::now);
-                switch
-                    .set_property_checked("active-pad", &pad)
-                    .map_err(encode::property_error)?;
-                m.pending = Some((params.input_id.clone(), pre));
-            }
-            session.switch_engine = next_switch;
-            if session.active == STANDBY_LEG_ID {
-                session.leave_standby();
-            }
-            session.active = params.input_id.clone();
-            session.note_operator_switch(&params.input_id);
-            let metrics = Arc::clone(&session.metrics);
-            inner.intent.on_switch_input(&params.input_id);
-            metrics
-        };
+        let metrics = self.inner.lock().switch_live_input(&params)?;
         let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
             .await
             .unwrap_or(None);

@@ -316,6 +316,10 @@ pub enum EngineError {
          once its publisher is back"
     )]
     SrtInputUnavailable,
+    #[error("invalid params: no-picture-to-match")]
+    NoPictureToMatch,
+    #[error("invalid params: shape-unsupported-with-composition: two cameras require widescreen")]
+    ShapeUnsupportedWithComposition,
     /// `switch-input` referenced an unknown input id.
     #[error("device not found: {0}")]
     DeviceNotFound(String),
@@ -350,9 +354,10 @@ impl EngineError {
             Self::ChangeReceiptCapacity => RpcErrorCode::StateChangeReceiptCapacity,
             Self::StopRetiring(_) => RpcErrorCode::StateStopRetiring,
             Self::ParamsInvalid(_) => RpcErrorCode::ParamsInvalid,
-            Self::CaptureUnavailable { .. } | Self::SrtInputUnavailable => {
-                RpcErrorCode::ParamsInvalid
-            }
+            Self::CaptureUnavailable { .. }
+            | Self::SrtInputUnavailable
+            | Self::NoPictureToMatch
+            | Self::ShapeUnsupportedWithComposition => RpcErrorCode::ParamsInvalid,
             Self::DeviceNotFound(_) => RpcErrorCode::DeviceNotFound,
             Self::AudioDeviceNotFound(_) => RpcErrorCode::AudioDeviceNotFound,
             Self::BitrateOutOfRange { .. } => RpcErrorCode::BitrateOutOfRange,
@@ -372,6 +377,10 @@ impl EngineError {
                 Some(json!({ "reason": "audio-backend-reload-superseded" }))
             }
             Self::SrtInputUnavailable => Some(json!({ "reason": "srt-input-unavailable" })),
+            Self::NoPictureToMatch => Some(json!({"reason":"no-picture-to-match"})),
+            Self::ShapeUnsupportedWithComposition => {
+                Some(json!({"reason":"shape-unsupported-with-composition"}))
+            }
             Self::StopRetiring(attempt_id) => Some(json!({ "attempt_id": attempt_id })),
             Self::ChangeReceiptCapacity => Some(json!({
                 "reason": crate::config_change::CHANGE_RECEIPT_CAPACITY

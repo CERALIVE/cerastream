@@ -550,7 +550,7 @@ impl Engine {
         for job in work {
             // Custody of the job on its exact graph: refused once a matched Stop
             // cuts into camera work, and that graph's teardown waits for it.
-            let (_release_owner, custody) = {
+            let (_release_owner, custody, inputs) = {
                 let inner = self.inner.lock();
                 let Some(session) = inner
                     .session
@@ -564,7 +564,14 @@ impl Engine {
                 else {
                     continue;
                 };
-                (self.kept_capture.hold_job(), custody)
+                (
+                    self.kept_capture.hold_job(),
+                    custody,
+                    session.native.inputs.clone(),
+                )
+            };
+            let Some(_input) = inputs.try_open() else {
+                continue;
             };
             let outcome = self.realize_rebind_job(&job, &custody);
             notices.extend(self.commit_rebind_job(&job, outcome));

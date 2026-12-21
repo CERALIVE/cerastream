@@ -21,6 +21,7 @@ pub(in crate::engine) const REASON_INTERNAL_ERROR: &str = "internal_error";
 /// How a change ended: the phase and reason its RPC and its event both carry.
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::engine) struct Terminal {
+    pub(in crate::engine) locked_size: Option<String>,
     pub(in crate::engine) phase: ConfigChangePhase,
     pub(in crate::engine) reason: Option<String>,
 }
@@ -29,6 +30,7 @@ impl Terminal {
     /// An accepted Stop won the change.
     pub(in crate::engine) fn stopped() -> Self {
         Self {
+            locked_size: None,
             phase: ConfigChangePhase::RollbackFailed,
             reason: Some("stopped".into()),
         }
@@ -36,6 +38,7 @@ impl Terminal {
 
     pub(in crate::engine) fn internal_error() -> Self {
         Self {
+            locked_size: None,
             phase: ConfigChangePhase::RollbackFailed,
             reason: Some(REASON_INTERNAL_ERROR.into()),
         }

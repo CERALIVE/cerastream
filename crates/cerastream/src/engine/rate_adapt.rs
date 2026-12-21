@@ -20,6 +20,7 @@ pub(super) const ADAPT_DWELL_MS: u64 = 5_000;
 
 /// Set only by the successful automatic active-pad actuator, never by the
 /// operator's `switch-input` path. It is session-scoped and cannot outlive a rebuild.
+#[derive(Clone)]
 pub(super) struct AutomaticFailover {
     pub(super) input_id: String,
     pub(super) since: Instant,
@@ -130,11 +131,13 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         && !capture_loss_observed(engine, session, id)
                     {
                         inner.rate_adapt_restore_pending = true;
-                        inner.intent.set_pending_rate_restore(
-                            intended.clone(),
-                            inner.counter,
-                            id.clone(),
-                        );
+                        let mut primary = intended.clone();
+                        if primary.locked_size.is_some() {
+                            primary.input_id = Some(id.clone());
+                        }
+                        inner
+                            .intent
+                            .set_pending_rate_restore(primary, inner.counter, id.clone());
                     }
                     None
                 }
@@ -234,10 +237,27 @@ pub(super) fn preserve_intended_route(inner: &Inner, session: &mut Session) {
     if projection.input_id.as_deref() != Some(&session.active) || origin.id == session.active {
         return;
     }
+    preserve_route(origin, session);
+}
+
+pub(super) fn preserve_route(
+    origin: &super::capture_resilience::ActiveIntent,
+    session: &mut Session,
+) {
     let Some(ctx) = session.rebind.as_mut() else {
         return;
     };
     if ctx.builds.contains_key(&origin.id) {
+        // A rebuild may itself have reopened the primary before the next tick.
+        if session
+            .legs
+            .iter()
+            .any(|leg| leg.is_capture && leg.id == origin.id)
+        {
+            ctx.committed_at
+                .entry(origin.id.clone())
+                .or_insert_with(Instant::now);
+        }
         return;
     }
     let Some(build) = ctx.builds.get(&session.active).cloned() else {
@@ -270,8 +290,87 @@ fn backup_projection(
         return None;
     }
     let mut projection = intended.clone();
+    if actual != requested {
+        super::output_size::limit_to_backup(&mut projection, mode.resolution).ok()?;
+    }
     projection.input_id = Some(backup_id.to_string());
     projection.resolution = Some(format!("{}x{}", actual.0, actual.1));
     projection.framerate = Some(framerate_to_wire(mode.framerate));
     Some(projection)
+}
+
+#[cfg(test)]
+mod picture_shape_tests {
+    use super::*;
+    use crate::engine::intent::{project, suspension_after_success};
+    use crate::engine::session::resolve_session_encode;
+    use cerastream_core::graph::{Framerate, Resolution};
+    use cerastream_hal::HardwareKind;
+
+    fn output(params: &StartParams) -> (u32, u32) {
+        resolve_session_encode(HardwareKind::Generic, params)
+            .unwrap()
+            .output
+            .size
+    }
+    fn original(shape: &str, size: &str) -> StartParams {
+        serde_json::from_value(serde_json::json!({
+            "pipeline":"libuvch264","input_id":"front","picture_shape":shape,"locked_size":size,
+            "resolution":"1920x1080","framerate":30,"failover_rate_policy":"adapt",
+            "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+            "bitrate":{"min_bitrate":500,"max_bitrate":3000}
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn backup_only_refits_the_projection_and_restore_uses_the_original_lock() {
+        for (shape, size, before, adapted) in [
+            ("vertical", "1080x1920", (1080, 1920), (720, 1280)),
+            ("match-feed", "1440x1080", (1440, 1080), (960, 720)),
+            // The 720p backup is smaller than the 1080p capture preset,
+            // but still larger than the restored program.
+            ("vertical", "480x852", (480, 852), (480, 852)),
+            ("match-feed", "640x480", (640, 480), (640, 480)),
+        ] {
+            let params = original(shape, size);
+            assert_eq!(output(&params), before);
+            let backup = backup_projection(
+                &params,
+                "rear",
+                SourceMode {
+                    resolution: Resolution::P720,
+                    framerate: Framerate::F30,
+                    class: SourceModeClass::Rescaled,
+                },
+            )
+            .unwrap();
+            assert_eq!(output(&backup), adapted);
+            assert_eq!(params.locked_size.as_deref(), Some(size));
+            let mut intent = super::super::intent::IntentState::default();
+            intent.on_operator_start(params.clone());
+            intent.suspension = suspension_after_success(TransitionKind::Adapt, 0, Some(&params));
+            assert_eq!(output(&intent.merge_base(&backup)), before);
+        }
+    }
+    #[test]
+    fn safe_harbor_suspend_resume_and_profile_restore_keep_the_same_pixels() {
+        let mut params = original("match-feed", "1080x1440");
+        params.resolution = None;
+        assert_eq!(output(&params), (1080, 1440));
+        for kind in [
+            TransitionKind::SafeHarbor,
+            TransitionKind::Suspend,
+            TransitionKind::Resume,
+            TransitionKind::Restore,
+        ] {
+            let next = project(
+                &params,
+                suspension_after_success(kind, 0, Some(&params)),
+                Some(Resolution::P720),
+            );
+            assert_eq!(output(&next), (1080, 1440), "{kind:?}");
+        }
+        params.pipeline = "test".into();
+        assert_eq!(output(&params), (1080, 1440));
+    }
 }

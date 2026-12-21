@@ -157,12 +157,14 @@ name = "cerastream"
 version = "2026.12.0"
 dependencies = [
  "async-trait",
+ "base64",
  "cerastream-bitrate",
  "cerastream-core",
  "cerastream-hal",
  "cerastream-ipc",
  "cerastream-transport",
  "clap",
+ "futures-util",
  "gstreamer",
  "gstreamer-allocators",
  "gstreamer-app",
@@ -179,6 +181,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

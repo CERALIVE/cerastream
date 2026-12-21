@@ -1,5 +1,31 @@
 ## Local preview (WebCodecs + WebRTC)
 
+The shared preview fits the program inside 640x360, or 360x640 for a
+portrait program. A 1440x1080 program previews at 480x360. Without a shape
+request the preview keeps its original 640x360 box. The idle preview uses
+the last program shape in memory, separately from the camera mode.
+
+On a resize, connected WebCodecs viewers receive a new `codec-config`
+with the negotiated dimensions. The engine omits `description`: the
+Annex-B chunks carry parameter sets in-band, while an avcC description
+would tell the browser to expect length-prefixed chunks. WebRTC uses
+the same in-band parameter sets.
+
+MSE viewers receive a new init segment when the MIME type or video
+sample description changes. The server sends the complete `moov` as soon
+as it is available so the browser can open a SourceBuffer while the muxer
+collects the first fragment. A rebuild that only changes MP4 creation
+and modification times leaves the viewer's MediaSource in place.
+Both WebSocket tiers wait for a keyframe after a decoder change.
+
+Each MSE viewer starts at decode time zero. The server sets each fragment's
+`tfdt` to the end of the previous fragment delivered to that viewer, using
+sample durations from `trun` or the `tfhd` default. Apply, Stop to idle and
+restart can replace the muxer without rewinding playback. Late viewers
+and viewers recovering from a broadcast overrun start on a keyframe without
+inheriting another viewer's position. Only a new decoder configuration starts
+a new timeline on an open socket.
+
 Idle-preview teardown owns one NULL worker across retries, releases its pipeline
 reference before acknowledgement, and joins completed cleanup before reporting
 success. The director retains a timed-out pipeline rather than dropping it and

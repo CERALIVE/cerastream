@@ -53,6 +53,7 @@ impl EngineControl for DemoEngine {
         }
         self.streaming.store(true, Ordering::SeqCst);
         Ok(StartResult {
+            locked_size: None,
             session_id: "demo-session".into(),
             state: StreamState::Streaming,
             session_audio: Default::default(),
@@ -106,6 +107,7 @@ impl EngineControl for DemoEngine {
         _p: ChangeConfigParams,
     ) -> Result<ChangeConfigResult, EngineError> {
         Ok(ChangeConfigResult {
+            locked_size: None,
             attempt_id: "demo-change-1".into(),
             phase: ConfigChangePhase::Applied,
             state: StreamState::Streaming,

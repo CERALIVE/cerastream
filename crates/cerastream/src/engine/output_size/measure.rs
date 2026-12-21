@@ -1,0 +1,257 @@
+use super::{compute, needs_picture, reader, wire, Size, FALLBACK};
+use crate::engine::{
+    capture::{self, CaptureIntent},
+    hardware::{platform_profile, resolve_video_codec},
+    held_devices::{attachment_moved, releases_v4l2_node},
+    lifecycle::Launch,
+    mic_routes::CaptureRelease,
+    session::resolve_overrides,
+    Engine, Inner,
+};
+use cerastream_core::graph::Resolution;
+use cerastream_core::sources::{DiscoveredDevice, InputKind};
+use cerastream_ipc::{
+    messages::{PictureShape, StartParams},
+    EngineError,
+};
+use cerastream_transport::ReconnectCancel;
+use std::sync::{atomic::Ordering, Arc};
+use std::time::{Duration, Instant};
+
+// Leave time to publish a refusal before the five-second wire deadline.
+const WINDOW: Duration = Duration::from_millis(4850);
+pub(in crate::engine) const SLICE: Duration = Duration::from_millis(15);
+
+pub(in crate::engine) struct Input {
+    pub kind: InputKind,
+    pub camera: Option<DiscoveredDevice>,
+}
+
+impl Engine {
+    pub(in crate::engine) fn picture_input(
+        &self,
+        params: &StartParams,
+        cameras: &[DiscoveredDevice],
+    ) -> Result<Input, EngineError> {
+        let intent = capture::capture_intent_from_pipeline(&params.pipeline)?;
+        let requested = resolve_overrides(params)?;
+        if let Some((_, kind)) = capture::network_leg(intent) {
+            return Ok(Input { kind, camera: None });
+        }
+        if intent == CaptureIntent::TestPattern {
+            return Err(EngineError::NoPictureToMatch);
+        }
+        let device = cameras
+            .iter()
+            .find(|d| params.input_id.as_ref().is_none_or(|id| id == &d.id))
+            .ok_or(EngineError::NoPictureToMatch)?;
+        let kind = capture::resolve_input_kind_in_mode(
+            intent,
+            device,
+            &requested,
+            resolve_video_codec(params.codec, platform_profile(self.platform))?,
+            capture::requested_capture_mode(params.input_mode)?,
+        )?;
+        Ok(Input {
+            kind,
+            camera: Some(device.clone()),
+        })
+    }
+
+    pub(in crate::engine) fn lock_picture(
+        &self,
+        params: &mut StartParams,
+        feed: Size,
+    ) -> Result<(), EngineError> {
+        let tier = match resolve_overrides(params)?.resolution {
+            Some(tier) => Some(tier),
+            None => self.source_default_resolution(params)?,
+        };
+        let size = compute(
+            PictureShape::MatchFeed,
+            tier.map_or(FALLBACK, Resolution::dims),
+            Some(feed),
+        )?;
+        params.locked_size = Some(wire(size));
+        self.lock_output(params)
+    }
+
+    // Called only under lifecycle, after idle handoff or the change's release
+    // barrier. A failed close transfers the entire read to normal retirement.
+    pub(in crate::engine) async fn measure_released(
+        &self,
+        params: &mut StartParams,
+        launch: Launch,
+    ) -> Result<(), EngineError> {
+        if !needs_picture(params) {
+            return Ok(());
+        }
+        let input = self.picture_input(params, &self.start_cameras(None))?;
+        if input
+            .camera
+            .as_ref()
+            .is_some_and(|d| self.camera_held(d) || attachment_moved(d))
+        {
+            return Err(EngineError::NoPictureToMatch);
+        }
+        let probe = Probe::new();
+        let feed = probe
+            .run(self, input.kind, || {
+                let inner = self.inner.lock();
+                inner
+                    .current_record()
+                    .is_some_and(|record| record.cause().is_some())
+                    || inner
+                        .attempt_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.cancelled.load(Ordering::Acquire))
+            })
+            .await;
+        if !probe.released() {
+            self.retire_failed_capture(probe.owner, launch);
+        }
+        self.lock_picture(params, feed?)
+    }
+}
+
+pub(in crate::engine) struct Probe {
+    pub owner: Arc<CaptureRelease>,
+    cancel: Arc<ReconnectCancel>,
+    end: Instant,
+}
+
+/// The short reader and a rejoining camera must not race to open a device.
+/// An unconfirmed close remains owned by this session, not by the Apply task.
+#[derive(Default, Clone)]
+pub(in crate::engine) struct InputSlot {
+    opening: Arc<tokio::sync::RwLock<()>>,
+    retained: Arc<parking_lot::Mutex<Option<Arc<CaptureRelease>>>>,
+}
+
+impl InputSlot {
+    pub(in crate::engine) fn try_measure(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        Arc::clone(&self.opening).try_write_owned().ok()
+    }
+
+    pub(in crate::engine) fn try_open(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let guard = Arc::clone(&self.opening).try_read_owned().ok()?;
+        self.released().then_some(guard)
+    }
+
+    // A close may finish after the request was refused. Check NULL only
+    // outside the state lock, with the session still held by native custody.
+    pub(in crate::engine) fn released(&self) -> bool {
+        let mut held = self.retained.lock();
+        if held
+            .as_ref()
+            .is_some_and(|owner| !owner.jobs_idle() || !owner.can_open())
+        {
+            return false;
+        }
+        *held = None;
+        true
+    }
+
+    pub(in crate::engine) fn release(&self) -> bool {
+        let retained = self.retained.lock().clone();
+        retained.is_none_or(|owner| {
+            owner.wait_jobs();
+            owner.release_all()
+        })
+    }
+
+    pub(in crate::engine) async fn read(
+        &self,
+        engine: &Engine,
+        kind: InputKind,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Size, EngineError> {
+        let probe = Probe::new();
+        *self.retained.lock() = Some(Arc::clone(&probe.owner));
+        let result = probe.run(engine, kind, cancelled).await;
+        self.released();
+        result
+    }
+}
+
+impl Probe {
+    pub(in crate::engine) fn new() -> Self {
+        let end = Instant::now() + WINDOW;
+        let cancel = Arc::new(ReconnectCancel::default());
+        Self {
+            owner: Arc::new(CaptureRelease::building(end, Some(Arc::clone(&cancel)))),
+            cancel,
+            end,
+        }
+    }
+
+    pub(in crate::engine) fn released(&self) -> bool {
+        self.owner.jobs_idle() && self.owner.can_open()
+    }
+
+    pub(in crate::engine) async fn run(
+        &self,
+        engine: &Engine,
+        kind: InputKind,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Size, EngineError> {
+        if cancelled() {
+            return Err(EngineError::StartCancelled);
+        }
+        let plan = engine.plan;
+        let owner = Arc::clone(&self.owner);
+        let job = owner.hold_job();
+        let mut work = tokio::task::spawn_blocking(move || {
+            let _job = job;
+            reader::read(plan, kind, &owner)
+        });
+        loop {
+            tokio::select! {
+                result = &mut work => {
+                    if cancelled() { return Err(EngineError::StartCancelled); }
+                    return result.ok().and_then(Result::ok).filter(|_|self.released() && Instant::now()<self.end)
+                        .ok_or(EngineError::NoPictureToMatch)
+                }
+                () = tokio::time::sleep_until((Instant::now()+SLICE).min(self.end).into()) => {
+                    if cancelled() {
+                        self.cancel.cancel();
+                        return Err(EngineError::StartCancelled);
+                    }
+                    if Instant::now() >= self.end {
+                        self.cancel.cancel();
+                        return Err(EngineError::NoPictureToMatch);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// libuvc hides its discovery row until after the short read closes. A fresh
+/// Start carries that row through its build only, just like a GOP probe.
+pub(in crate::engine) struct StartCamera(Arc<parking_lot::Mutex<Inner>>);
+
+impl Drop for StartCamera {
+    fn drop(&mut self) {
+        self.0.lock().rebuild_cameras.clear();
+    }
+}
+
+impl Engine {
+    pub(in crate::engine) fn keep_start_camera(&self, params: &StartParams) -> Option<StartCamera> {
+        if !needs_picture(params) {
+            return None;
+        }
+        let cameras = self
+            .present_devices()
+            .into_iter()
+            .filter(|d| d.kind == cerastream_core::sources::DeviceKind::Video)
+            .collect::<Vec<_>>();
+        let input = self.picture_input(params, &cameras).ok()?;
+        if !releases_v4l2_node(&input.kind) {
+            return None;
+        }
+        self.inner.lock().rebuild_cameras.push(input.camera?);
+        Some(StartCamera(Arc::clone(&self.inner)))
+    }
+}
