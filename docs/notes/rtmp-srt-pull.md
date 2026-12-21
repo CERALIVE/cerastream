@@ -37,7 +37,12 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   the encoder labeled BT.601 instead of BT.709. If either step fails, the reader
   stays disconnected and the engine retries the rebuild.
 - **Back** after 500 ms of unbroken video, if the program is still on standby. Until then
-  the input is not offered as a switch target.
+  the input is not offered as a switch target. If the returning embedded sound is
+  still queued, keep black until its first buffer leaves the audio switch. A bus
+  message rechecks the same return conditions without waiting another supervision
+  tick. Silence cannot release the picture. A missing track needs no wait, and
+  a stalled track cannot hold video beyond one input latency window from the
+  first decoded picture.
 - Sound that cannot be decoded is drained and logged. It never takes the video down. A
   replaced sound track hands over to the next one inside the same unit: some publishers
   repeat an outdated track list to every new reader, so reconnecting would never end.
@@ -54,8 +59,9 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   mode. Waiting until that picture leaves the switch instead would leave no black
   frame ready for an immediate reader error. The temporary probes pass caps and
   other events throughout. The automatic embedded audio switch can
-  use silence immediately once video is decoded, without waiting for a sound track
-  or starting a timeout at time zero. Neither startup guard is reinstalled on a rebuild.
+  use silence once video is decoded or one input latency window has elapsed,
+  whichever comes first. This keeps silence flowing even without a reader.
+  Neither startup guard is reinstalled on a rebuild.
 
 `status.active_encode.capture.network_auto_resume` tells CeraUI which advice is right:
 `true` here, `false` for RTMP, whose ended ingest stays ended until the next Start.

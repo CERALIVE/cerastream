@@ -107,9 +107,9 @@ fn prime_srt_fallbacks(legs: &[Leg], initial: &str) {
                         return gst::PadProbeReturn::Ok;
                     };
                     first.get_or_init(|| time);
-                } else if !first
+                } else if first
                     .get()
-                    .is_some_and(|start| buffer_time(pad, info) >= Some(*start))
+                    .is_none_or(|start| buffer_time(pad, info) < Some(*start))
                 {
                     return gst::PadProbeReturn::Drop;
                 }
@@ -188,6 +188,9 @@ fn initial_leg_for_origin(
 }
 
 pub(super) fn finish_standby_start(session: &mut Session) {
+    if session.srt.is_some() && session.active == SourceKind::SrtPort4000.as_str() {
+        prime_srt_fallbacks(&session.legs, &session.active);
+    }
     if session.active == STANDBY_LEG_ID {
         session.standby_since = Some(std::time::SystemTime::now());
         session.enter_standby_bitrate_floor();
@@ -540,9 +543,6 @@ impl Engine {
                 &degraded,
                 rebind.as_mut(),
             )?;
-            if srt.is_some() && initial == SourceKind::SrtPort4000.as_str() {
-                prime_srt_fallbacks(&legs, &initial);
-            }
             (
                 Some(switch),
                 None,

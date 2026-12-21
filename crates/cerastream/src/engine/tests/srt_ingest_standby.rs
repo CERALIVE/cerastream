@@ -268,7 +268,7 @@ fn wait_for<T: PartialEq + std::fmt::Debug>(seen: &mpsc::Receiver<T>, expected: 
     }
 }
 
-fn params(pipeline: &str) -> StartParams {
+pub(super) fn params(pipeline: &str) -> StartParams {
     serde_json::from_value(json!({
         "pipeline": pipeline,
         "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
@@ -868,7 +868,7 @@ fn start_switch(name: &str, caps: &str, first: gst::ClockTime) -> Vec<gst::Clock
     frames.try_iter().collect()
 }
 
-fn observe_switch(
+pub(super) fn observe_switch(
     switch: &gst::Element,
     clock: &gstreamer_check::TestClock,
 ) -> mpsc::Receiver<gst::ClockTime> {
