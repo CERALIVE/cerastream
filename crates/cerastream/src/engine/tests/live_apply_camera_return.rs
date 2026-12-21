@@ -492,6 +492,47 @@ async fn an_automatic_rebuild_keeps_the_cameras_discovery_has_not_listed_again()
     assert_eq!(live, air("rear", "1920x1080", &["front", "rear"]));
 }
 
+/// A refused Apply never runs the rebuild gate. Prove the existing graph is
+/// still producing and sending on standby, not just before the unplug.
+async fn await_standby_output(engine: &Engine) {
+    let (sink, before) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (session.program_sink.clone(), session.gate_sample())
+    };
+    let sample = || engine.inner.lock().session.as_ref().unwrap().gate_sample();
+    let pad = sink.static_pad("sink").unwrap();
+    let output = Arc::new(Notify::new());
+    let wake = Arc::clone(&output);
+    let buffers = gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST;
+    let probe = pad
+        .add_probe(buffers, move |_, _| {
+            wake.notify_one();
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    let bound = engine.change_deadlines.lock().gate();
+    let progress = tokio::time::timeout(bound, async {
+        loop {
+            output.notified().await;
+            let now = sample();
+            if now.satisfied()
+                && now.frames > before.frames
+                && now.egress_frames > before.egress_frames
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    pad.remove_probe(probe);
+    assert!(
+        progress.is_ok(),
+        "standby stalled: {before:?} -> {:?}",
+        sample()
+    );
+}
+
 /// With its only camera unplugged the program is black, so an Apply is refused before
 /// anything restarts. The pick still waits, never opened while gone, and goes back on
 /// air at the settings it had once plugged in again.
@@ -512,6 +553,7 @@ async fn an_unplugged_pick_stays_rejoinable_across_an_apply() {
     );
     assert_eq!(on_air(&engine), air(STANDBY_LEG_ID, "1920x1080", &[]));
     assert_eq!(*opened.lock(), ["rear"], "never open an unplugged camera");
+    await_standby_output(&engine).await;
     waiting_for_rear(&engine);
     return_rear(&engine, "1920x1080", false);
     engine.stop(None).await.unwrap();
