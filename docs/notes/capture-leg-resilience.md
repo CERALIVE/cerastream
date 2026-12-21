@@ -162,7 +162,10 @@ operator's current pick back on the program: a live switch moves the program, ne
 the proven settings, so the camera on air before the change is on air after it, and
 the pick is not rewritten (`Engine::on_air_request`). While camera recovery is
 pending, the rollback keeps the backup that was on air, its own target; the pick
-returns through Restore.
+returns through Restore. On a stream with a camera orientation, an Apply whose
+selected camera fails the readiness check is refused and rolls back even when a
+backup can play ([orientation](../adr/schema.md#source-orientation)); its rollback,
+like every rollback, is never refused.
 A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
