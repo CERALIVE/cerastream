@@ -153,7 +153,9 @@ impl Session {
     /// refusal pass over the same cameras gives (which one leaves standby first
     /// follows from it), and the camera the operator intends, the codec reported, the
     /// leg on air and the transport's pace are decided again; or the launch fails when
-    /// no camera is left.
+    /// no camera is left. `origin` is the launch's [`Engine::camera_origin`]: only a
+    /// fresh Start, or a change to a new camera, refuses its unavailable pick or fails
+    /// with no camera left.
     pub(super) fn refuse_moved_cameras(
         &mut self,
         origin: StartOrigin,

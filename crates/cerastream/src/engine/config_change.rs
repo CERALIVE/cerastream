@@ -35,7 +35,11 @@
 //!    long before anyone knows whether the capture device honours the requested
 //!    mode; a camera asked for a format it cannot produce sits in PLAYING emitting
 //!    nothing. `applied`/`reverted` are published only after the session PRODUCES
-//!    frames — see [`super::change_policy::GateSample`].
+//!    frames — see [`super::change_policy::GateSample`]. A new config whose cameras
+//!    all fail, so that it stands by on black where the replaced stream showed a
+//!    camera, is refused the same way: black frames prove nothing about it. The
+//!    rollback, like any live rebuild, may stand by on black
+//!    ([`Engine::camera_origin`]).
 //! 2. **No blind rollback.** The rollback target is a config that satisfied that
 //!    same gate this process lifetime. With no such config, a failure goes STRAIGHT
 //!    to `rollback_failed` — restarting against never-proven params would just be a
@@ -79,7 +83,7 @@ pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 use super::audio_mix::rebind::copy_bindings;
 use super::capture::{network_leg, CaptureIntent};
 use super::change_policy::{
-    merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
+    merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_CAMERA, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
 };
 use super::devices::CaptureFamily;
@@ -140,6 +144,16 @@ pub(in crate::engine) struct ChangeClaim {
     /// Set in the section that claims: the guard exists before the claim, so an
     /// unwind anywhere after it drops `inner` first and then releases it here.
     attempt: std::sync::OnceLock<String>,
+}
+
+/// Whether `session` shows a camera: one on its switch, or the one passthrough carries.
+fn shows_camera(session: &Session) -> bool {
+    session.is_passthrough() || session.legs.iter().any(|leg| leg.is_capture)
+}
+
+/// Whether `session` asked for cameras and stands by on black for lack of one.
+fn camera_standby(session: &Session) -> bool {
+    session.rebind.is_some() && session.active == super::STANDBY_LEG_ID
 }
 
 /// The camera a barrier waits for. Every unit of a model can share its `identity`, so
@@ -483,6 +497,7 @@ impl Engine {
         // only record of which physical unit was being held.
         let mut previous = self.rollback_target(route);
         let mut barrier = self.pending_mode_barrier(&projection);
+        let had_camera = self.inner.lock().session.as_ref().is_some_and(shows_camera);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
@@ -566,7 +581,13 @@ impl Engine {
         }
         let binding = self.inner.lock().intent.bound_audio.clone();
         match self
-            .start_and_gate(attempt_id, &projection, binding.clone(), deadlines)
+            .start_and_gate(
+                attempt_id,
+                &projection,
+                binding.clone(),
+                deadlines,
+                had_camera,
+            )
             .await
         {
             Ok(()) => {
@@ -706,6 +727,7 @@ impl Engine {
                 &good.params,
                 good.bound_audio.clone(),
                 deadlines,
+                false,
             )
             .await
         {
@@ -953,13 +975,14 @@ impl Engine {
 
     /// Build → connect → PLAYING through the SAME proven start path (device
     /// handoff, audio-meter lease, control threads), then hold the result against
-    /// the outcome gate.
+    /// the outcome gate. With `needs_camera`, a result with no camera playing fails.
     async fn start_and_gate(
         &self,
         attempt: &str,
         params: &StartParams,
         binding: Option<Arc<super::mic_routes::BoundAudio>>,
         deadlines: ChangeDeadlines,
+        needs_camera: bool,
     ) -> Result<(), String> {
         #[cfg(test)]
         {
@@ -975,6 +998,15 @@ impl Engine {
         )
         .await
         .map_err(|e| e.to_string())?;
+        let blank = self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(camera_standby);
+        if needs_camera && blank {
+            return Err(REASON_NO_CAMERA.to_string());
+        }
         self.await_gate(attempt, deadlines).await
     }
 

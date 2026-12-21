@@ -182,9 +182,10 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
     Ok(engine)
 }
 
-/// A refused pick gets a provisional pad only until the final check rejects Start.
-/// An automatic rebuild is already live, so it goes on as after any camera loss: on
-/// the ranked backup, else on standby.
+/// A refused pick of a fresh Start, or of a change to a new camera, gets a provisional
+/// pad only until the final check rejects the launch. A rebuild of a live stream
+/// ([`Engine::camera_origin`]) goes on as after any camera loss: on the ranked backup,
+/// else on standby.
 fn initial_leg_for_origin(
     origin: StartOrigin,
     has_capture_context: bool,
@@ -268,6 +269,40 @@ impl ResolvedEncode {
 }
 
 impl Engine {
+    /// The origin a launch's camera decisions follow. A settings change rebuilds a
+    /// stream already on air, as the engine's own rebuilds do, so a camera it cannot
+    /// play is a live loss there too: the ranked backup, else black standby, carries
+    /// the stream while that camera stays rejoinable. A fresh Start refuses an
+    /// unavailable pick, and so does a change to a camera the stream did not already
+    /// intend or prove, which then rolls back.
+    pub(super) fn camera_origin(
+        &self,
+        origin: StartOrigin,
+        requested: Option<&str>,
+    ) -> StartOrigin {
+        let (live, intended) = {
+            let inner = self.inner.lock();
+            let intended = inner.intent.intended.as_ref();
+            (
+                inner.change_in_flight,
+                intended.and_then(|p| p.input_id.clone()),
+            )
+        };
+        if !live || origin == StartOrigin::Internal {
+            return origin;
+        }
+        let proven = || {
+            let target = self.known_good.lock().confirmed_target();
+            target.and_then(|target| target.params.input_id)
+        };
+        let had = |id: &str| intended.as_deref() == Some(id) || proven().as_deref() == Some(id);
+        if requested.is_none_or(had) {
+            StartOrigin::Internal
+        } else {
+            origin
+        }
+    }
+
     fn realize_transcode_tail(
         &self,
         tail: &cerastream_core::graph::GraphSpec,
@@ -458,6 +493,7 @@ impl Engine {
             })?;
             let caps = gst::Caps::from_str(&out_caps)
                 .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+            let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
             let mut legs = Vec::new();
             let mut capture_targets = BTreeMap::new();
             let mut degraded: Vec<String> = Vec::new();
@@ -507,7 +543,7 @@ impl Engine {
                 let selected = owner
                     .as_deref()
                     .or_else(|| cameras.first().map(|device| device.id.as_str()));
-                let (lost, devices) = self.split_lost(origin, &cameras);
+                let (lost, devices) = self.split_lost(camera_origin, &cameras);
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
                     intent,
@@ -518,7 +554,7 @@ impl Engine {
                     input_mode,
                 };
                 let spliced = self.splice_capture_legs(
-                    origin,
+                    camera_origin,
                     &pipeline,
                     &switch,
                     &build,
@@ -568,7 +604,7 @@ impl Engine {
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
             let (initial, switch_engine) = initial_selection(
-                origin,
+                camera_origin,
                 params.input_id.as_deref(),
                 &switch,
                 &legs,

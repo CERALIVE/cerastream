@@ -129,10 +129,11 @@ after everything that runs between the probe and the live open.
 
 A camera that no longer stands is refused with `source-changed`, never opened by
 another match. At a Start or a rebuild the last check's refusal ends as its probe's
-would have: with no other camera the Start fails (an internal rebuild stands by
-instead). If another camera can play, an explicit Start still fails when its pick
-is refused, even beside an identical twin. Auto uses a playable camera and an
-internal rebuild goes to the next ranked camera. A passthrough Start fails even
+would have: with no other camera a fresh Start fails (a rebuild of a live stream,
+including a settings change and its rollback, stands by instead). If another camera
+can play, an explicit fresh Start, or a change to a newly picked camera, still fails
+when its pick is refused, even beside an identical twin; that change rolls back. Auto uses a playable camera, and a rebuild of a live stream goes
+to the next ranked camera while the pick waits to rejoin. A passthrough Start fails even
 with other cameras listed, since it carries one; a composition primary fails the
 Start and a secondary is degraded. The
 camera the operator intends, the incoming codec reported, the leg on air, the notices

@@ -11,8 +11,11 @@ use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
 use crate::engine::capture::realize_capture_leg;
 use crate::engine::capture_rebind::bus_error::name_capture_leg_elements;
+use crate::engine::capture_resilience::recovery_lanes::REPROMOTE_DWELL_MS;
+use crate::engine::change_policy::REASON_NO_CAMERA;
 use crate::engine::devices::capture_video_devices;
 use crate::engine::mic_routes::tests::Fixture;
+use crate::engine::STANDBY_LEG_ID;
 
 /// The legs built so far, as discovery IDs.
 type Opened = Arc<parking_lot::Mutex<Vec<String>>>;
@@ -44,7 +47,18 @@ async fn streaming(
     picked: Option<&str>,
     refused: &'static [usize],
 ) -> (Engine, Opened) {
-    streaming_with_shape(fixture, cameras, picked, refused, None, Some("1920x1080")).await
+    streaming_with_error(fixture, cameras, picked, refused, None).await
+}
+
+async fn streaming_with_error(
+    fixture: &Fixture,
+    cameras: &[&str],
+    picked: Option<&str>,
+    refused: &'static [usize],
+    build_error: Option<usize>,
+) -> (Engine, Opened) {
+    let full = Some("1920x1080");
+    start_streaming(fixture, cameras, picked, refused, build_error, None, full).await
 }
 
 async fn streaming_with_shape(
@@ -52,6 +66,18 @@ async fn streaming_with_shape(
     cameras: &[&str],
     picked: Option<&str>,
     refused: &'static [usize],
+    shape: Option<&str>,
+    resolution: Option<&str>,
+) -> (Engine, Opened) {
+    start_streaming(fixture, cameras, picked, refused, None, shape, resolution).await
+}
+
+async fn start_streaming(
+    fixture: &Fixture,
+    cameras: &[&str],
+    picked: Option<&str>,
+    refused: &'static [usize],
+    build_error: Option<usize>,
     shape: Option<&str>,
     resolution: Option<&str>,
 ) -> (Engine, Opened) {
@@ -74,6 +100,9 @@ async fn streaming_with_shape(
                 let now = Instant::now();
                 registry.observe_removed(id, now);
                 registry.flush(now);
+            }
+            if build_error == Some(leg) {
+                return Err(EngineError::Internal("candidate build failed".into()));
             }
             if refused.contains(&leg) {
                 return Ok(None);
@@ -129,6 +158,149 @@ fn on_air(engine: &Engine) -> Option<(String, String, Vec<String>)> {
 fn air(input: &str, size: &str, cameras: &[&str]) -> Option<(String, String, Vec<String>)> {
     let cameras = cameras.iter().map(|id| (*id).to_string()).collect();
     Some((input.into(), size.into(), cameras))
+}
+
+fn waiting_for_rear(engine: &Engine) {
+    let inner = engine.inner.lock();
+    assert_eq!(inner.state, StreamState::Streaming);
+    let session = inner.session.as_ref().unwrap();
+    assert_eq!(session.degraded_inputs, ["rear"]);
+    let ctx = session.rebind.as_ref().unwrap();
+    assert_eq!(ctx.operator_active.as_ref().unwrap().id, "rear");
+    assert!(session.gate_sample().satisfied());
+}
+
+fn rediscover_rear(engine: &Engine) {
+    *engine.device_registry_guard() = registry_with_devices(vec![camera("rear")]);
+    engine.capture_rebind_tick();
+}
+
+/// `rear` is listed again and rejoins; behind a backup it waits the dwell.
+fn return_rear(engine: &Engine, size: &str, backup: bool) {
+    let clock = Arc::new(parking_lot::Mutex::new(Instant::now()));
+    let read = Arc::clone(&clock);
+    {
+        let mut inner = engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        ctx.test_clock = Some(Arc::new(move || *read.lock()));
+    }
+    rediscover_rear(engine);
+    if backup {
+        assert_eq!(on_air(engine), air("front", size, &["front", "rear"]));
+        *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+        engine.capture_rebind_tick();
+    }
+    let cameras: &[&str] = if backup {
+        &["front", "rear"]
+    } else {
+        &["rear"]
+    };
+    assert_eq!(on_air(engine), air("rear", size, cameras));
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    assert!(session.degraded_inputs.is_empty());
+    assert!(session.standby_since.is_none());
+}
+
+/// The reviewer's probe: the pick sends nothing through the Apply while another camera
+/// plays. The change goes on air on that backup, never the test picture, and the pick
+/// takes the program back once it returns and holds for the dwell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dark_pick_during_apply_uses_backup_until_stable_return() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["front", "rear"], Some("rear"), &[3, 5]).await;
+    let applied = apply_720p(&engine).await;
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    assert_eq!(applied.state, StreamState::Streaming);
+    assert_eq!(*opened.lock(), ["front", "rear", "front", "rear"]);
+    assert_eq!(on_air(&engine), air("front", "1280x720", &["front"]));
+    waiting_for_rear(&engine);
+    return_rear(&engine, "1280x720", true);
+    engine.stop(None).await.unwrap();
+}
+
+/// The probe's control: the only camera sends nothing through the Apply and its
+/// rollback. Black proves nothing about the new settings, so the change is refused;
+/// the proven settings stand by on black, never ending the stream, until the camera
+/// returns to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_dark_camera_reverts_the_apply_onto_black_standby() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["rear"], Some("rear"), &[1, 2]).await;
+    let result = apply_720p(&engine).await;
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(result.state, StreamState::Streaming);
+    assert_eq!(result.reason.as_deref(), Some(REASON_NO_CAMERA));
+    assert_eq!(
+        *opened.lock(),
+        ["rear", "rear", "rear"],
+        "the Start, the Apply, then its rollback"
+    );
+    assert_eq!(on_air(&engine), air(STANDBY_LEG_ID, "1920x1080", &[]));
+    waiting_for_rear(&engine);
+    return_rear(&engine, "1920x1080", false);
+    engine.stop(None).await.unwrap();
+}
+
+/// A camera the change newly picks is held to the fresh Start's rule: unavailable, the
+/// change is refused and the stream it replaced comes back, never another camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newly_picked_dark_camera_is_refused_by_the_apply() {
+    let fixture = Fixture::new();
+    let (engine, opened) = streaming(&fixture, &["front", "rear"], Some("front"), &[3]).await;
+    let change = serde_json::json!({"input_id": "rear", "resolution": "1280x720"});
+    let result = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .expect("the Apply runs");
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(
+        on_air(&engine),
+        air("front", "1920x1080", &["front", "rear"])
+    );
+    assert_eq!(
+        *opened.lock(),
+        ["front", "rear", "front", "rear", "front", "rear"],
+        "the Start, the Apply, then its rollback"
+    );
+    engine.stop(None).await.unwrap();
+}
+
+/// The test pattern is a picture the operator asked for, not a lost camera: a change to
+/// it applies though no camera plays afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_to_the_test_pattern_is_not_a_lost_camera() {
+    let fixture = Fixture::new();
+    let (engine, _) = streaming(&fixture, &["rear"], Some("rear"), &[]).await;
+    let result = engine
+        .change_config(
+            serde_json::from_value(
+                serde_json::json!({"pipeline": "test", "input_id": null, "input_mode": null}),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("the Apply runs");
+    let state = engine.inner.lock().state;
+    engine.stop(None).await.expect("the stream stops");
+    assert_eq!(
+        (result.phase, result.reason, state),
+        (ConfigChangePhase::Applied, None, StreamState::Streaming)
+    );
+}
+
+/// A failed Apply's rollback meets the dark pick: the proven settings go on air on
+/// the backup, and the pick waits to rejoin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dark_pick_during_rollback_keeps_the_proven_settings_on_air() {
+    let fixture = Fixture::new();
+    let (engine, _) =
+        streaming_with_error(&fixture, &["front", "rear"], Some("rear"), &[5], Some(3)).await;
+    let result = apply_720p(&engine).await;
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    waiting_for_rear(&engine);
+    engine.stop(None).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
