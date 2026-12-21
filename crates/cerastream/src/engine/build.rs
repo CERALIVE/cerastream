@@ -347,6 +347,15 @@ impl Engine {
         ))
     }
 
+    // A temporary on-air backup must not inherit the primary's capture preset.
+    fn capture_mode_owner(&self, params: &StartParams) -> Option<String> {
+        self.inner
+            .lock()
+            .rebuild_mode_owner
+            .clone()
+            .or_else(|| params.input_id.clone())
+    }
+
     pub(super) fn build_transcode_session(
         &self,
         params: &StartParams,
@@ -484,8 +493,8 @@ impl Engine {
                 srt = leg;
             } else if !matches!(intent, CaptureIntent::TestPattern) {
                 let cameras = self.start_cameras(resolved.probed.get());
-                let selected = params
-                    .input_id
+                let owner = self.capture_mode_owner(params);
+                let selected = owner
                     .as_deref()
                     .or_else(|| cameras.first().map(|device| device.id.as_str()));
                 let (lost, devices) = self.split_lost(origin, &cameras);

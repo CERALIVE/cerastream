@@ -652,9 +652,7 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
                 inner.intent.bound_audio.clone_from(&binding);
             }
-            if origin == StartOrigin::Internal
-                || (params.locked_size.is_some() && inner.intent.suspension.is_some())
-            {
+            if origin == StartOrigin::Internal || inner.intent.suspension.is_some() {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
             }
             session.failover_rate_policy = inner.failover_rate_policy;

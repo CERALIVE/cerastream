@@ -69,6 +69,7 @@ use cerastream_core::sources::{
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
+mod recovery;
 /// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
 mod terminal;
 #[cfg(test)]
@@ -164,6 +165,7 @@ impl Drop for ChangeClaim {
         terminal::release_change(&self.bus, &mut inner, attempt);
         inner.change_in_flight = false;
         inner.rebuild_cameras = Vec::new();
+        inner.rebuild_mode_owner = None;
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -196,7 +198,7 @@ impl Engine {
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
-        let (attempt_id, base, claimed, generation, suspension, live_composition) = {
+        let (attempt_id, base, claimed, generation, suspension, live_composition, mut route) = {
             let mut inner = self.inner.lock();
             if inner.stop_cuts_in(super::authority::CutIn::Apply)
                 || delta
@@ -215,6 +217,7 @@ impl Engine {
             let Some(running) = inner.current_params.as_ref() else {
                 return Err(EngineError::NotStreaming);
             };
+            let route = recovery::select(&inner, &delta)?;
             let base = inner.intent.merge_base(running);
             let suspension = inner.intent.suspension;
             let live_composition =
@@ -257,6 +260,7 @@ impl Engine {
                 inner.counter,
                 suspension,
                 live_composition,
+                route,
             )
         };
         #[cfg(test)]
@@ -284,33 +288,14 @@ impl Engine {
             }
             self.lock_output(&mut merged)?;
         }
-        let backup = self.inner.lock().locked_backup().cloned();
-        let mut projection = super::intent::project(
-            &merged,
-            suspension,
-            self.source_default_resolution(&merged)?,
-        );
-        if let Some(running) = backup {
-            // A delta edits both the future primary and the current program.
-            // Only an explicit source selection ends backup routing.
-            let keep_route = delta.input_id.is_none()
-                && merged.composition.is_none()
-                && (delta.pipeline.is_none()
-                    || merged.pipeline == base.pipeline
-                    || matches!(
-                        super::capture::capture_intent_from_pipeline(&merged.pipeline)?,
-                        CaptureIntent::Auto
-                    ));
-            if keep_route {
-                projection = merge_delta(&running, &delta);
-                if delta.picture_shape.is_some() || delta.resolution.is_some() {
-                    projection.locked_size.clone_from(&merged.locked_size);
-                }
-            } else if delta.picture_shape.is_none() && delta.resolution.is_none() {
-                merged.locked_size.clone_from(&running.locked_size);
-                projection.locked_size = running.locked_size;
-            }
-        }
+        let projection = match &mut route {
+            Some(route) => route.candidate(&delta, &mut merged)?,
+            None => super::intent::project(
+                &merged,
+                suspension,
+                self.source_default_resolution(&merged)?,
+            ),
+        };
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
@@ -403,6 +388,7 @@ impl Engine {
                     claimed,
                 },
                 deadlines,
+                route.as_ref(),
             )
             .await
         };
@@ -426,7 +412,7 @@ impl Engine {
     ) -> ChangeConfigResult {
         self.admit_unclaimed(attempt_id, super::authority::CutIn::Apply);
         self.inner.lock().claim_in_flight();
-        let result = self.apply_change(attempt_id, change, deadlines).await;
+        let result = self.apply_change(attempt_id, change, deadlines, None).await;
         let mut inner = self.inner.lock();
         inner.stop_ledger.change.release(attempt_id);
         inner.change_in_flight = false;
@@ -435,27 +421,27 @@ impl Engine {
 
     /// Keep the last gated camera for this Apply only. Internal transitions
     /// deliberately never replace the operator's known-good snapshot.
-    fn rollback_target(&self) -> Option<super::change_policy::KnownGoodTarget> {
+    fn rollback_target(
+        &self,
+        route: Option<&recovery::Route>,
+    ) -> Option<super::change_policy::KnownGoodTarget> {
         let confirmed = self.known_good.lock().confirmed_target();
-        let (params, bound_audio) = {
-            let inner = self.inner.lock();
-            let Some(running) = inner.current_params.as_ref() else {
-                return confirmed;
-            };
-            // A successful Restore can also have superseded a confirmed edit
-            // made on the backup. Never promote an unproven initial Start.
-            let restored = running.locked_size.is_some()
-                && confirmed
-                    .as_ref()
-                    .is_some_and(|good| good.params != *running);
-            if inner.locked_backup().is_none() && !restored {
-                return confirmed;
-            }
-            (running.clone(), inner.intent.bound_audio.clone())
+        let Some(route) = route else {
+            return confirmed;
         };
+        let inner = self.inner.lock();
+        if inner.adapted_backup().is_none()
+            && confirmed
+                .as_ref()
+                .is_none_or(|good| good.params == route.previous)
+        {
+            return confirmed;
+        }
+        let bound_audio = inner.intent.bound_audio.clone();
+        drop(inner);
         Some(super::change_policy::KnownGoodTarget {
-            input_identity: self.capture_input_identity(&params),
-            params,
+            input_identity: self.capture_input_identity(&route.previous),
+            params: route.previous.clone(),
             bound_audio,
         })
     }
@@ -465,6 +451,7 @@ impl Engine {
         attempt_id: &str,
         change: PreparedChange,
         deadlines: ChangeDeadlines,
+        route: Option<&recovery::Route>,
     ) -> ChangeConfigResult {
         let PreparedChange {
             mut intended,
@@ -474,7 +461,7 @@ impl Engine {
         // Resolved BEFORE the teardown, while the outgoing session's device is
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
-        let mut previous = self.rollback_target();
+        let mut previous = self.rollback_target(route);
         let mut barrier = self.pending_mode_barrier(&projection);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
@@ -489,7 +476,8 @@ impl Engine {
         }
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
+            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(false));
             let planned = projection.input_id.clone();
             for params in [&mut intended, &mut projection] {
                 inner.intent.carry_live(claimed.as_ref(), params);
@@ -522,7 +510,13 @@ impl Engine {
                 }
                 BarrierOutcome::Timeout => {
                     return self
-                        .rollback(attempt_id, REASON_MODE_BARRIER_TIMEOUT, deadlines, previous)
+                        .rollback(
+                            attempt_id,
+                            REASON_MODE_BARRIER_TIMEOUT,
+                            deadlines,
+                            previous,
+                            route,
+                        )
                         .await;
                 }
                 BarrierOutcome::IdentityChanged => {
@@ -532,6 +526,7 @@ impl Engine {
                             REASON_MODE_BARRIER_IDENTITY,
                             deadlines,
                             previous,
+                            route,
                         )
                         .await;
                 }
@@ -581,7 +576,12 @@ impl Engine {
                     if let Some(running) = inner.current_params.as_mut() {
                         running.failover_rate_policy = intended.failover_rate_policy;
                     }
-                    inner.install_change(intended, &projection);
+                    if let Some(route) = route {
+                        route.settle(&mut inner, Some((intended, &projection)));
+                    } else {
+                        inner.intent.set_intended(intended, &projection);
+                    }
+
                     inner.report_suspension();
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
@@ -593,7 +593,7 @@ impl Engine {
                 self.finish_change(&mut self.inner.lock(), attempt_id, applied)
             }
             Err(reason) => {
-                self.rollback(attempt_id, &reason, deadlines, previous)
+                self.rollback(attempt_id, &reason, deadlines, previous, route)
                     .await
             }
         }
@@ -608,6 +608,7 @@ impl Engine {
         cause: &str,
         deadlines: ChangeDeadlines,
         mut previous: Option<super::change_policy::KnownGoodTarget>,
+        route: Option<&recovery::Route>,
     ) -> ChangeConfigResult {
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
@@ -647,7 +648,8 @@ impl Engine {
                 .await;
         };
         let (retired, same_binding) = {
-            let inner = self.inner.lock();
+            let mut inner = self.inner.lock();
+            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(true));
             let current = &inner.intent.bound_audio;
             let same = match (current, &good.bound_audio) {
                 (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
@@ -703,7 +705,7 @@ impl Engine {
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
                     inner.intent.bound_audio.clone_from(&good.bound_audio);
-                    let backing_up = inner.locked_backup().is_some();
+                    let backing_up = route.is_some_and(|r| r.is_recovering());
                     if let Some(intended) = inner.intent.intended.as_mut() {
                         // Unless the operator switched it while the restore proved itself.
                         let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
@@ -725,6 +727,9 @@ impl Engine {
                         .intended
                         .as_ref()
                         .is_some_and(|intended| intended != &good.params);
+                    if let Some(route) = route {
+                        route.settle(inner, None);
+                    }
                     inner.report_suspension();
                     inner.settle_claimed();
                     self.finish_change(inner, attempt_id, reverted)

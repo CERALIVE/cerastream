@@ -341,6 +341,14 @@ Independent requests, one per socket session:
 {"jsonrpc":"2.0","id":1,"method":"start","params":{"pipeline":"test","srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},"bitrate":{"min_bitrate":500,"max_bitrate":3000},"resolution":"1920x1080","picture_shape":"match-feed","locked_size":"1440x1080"}}
 ```
 
+Camera recovery also applies to clients that omit both picture fields. While
+camera loss leaves the stream on black standby, `change-config` fails before
+teardown with `cerastream.params.invalid` and the message `no camera is
+available; try again when video returns`. The stream keeps waiting. An accepted
+camera pick replaces automatic return to another camera; other edits preserve
+recovery with the accepted settings. Rollback restores the prior live camera
+and output size.
+
 A shape change computes a new lock. Changing only the resolution refits the
 locked shape into the new tier, rounding down to even pixels and filling the
 box if the shortfall is strictly less than 0.5% of a side. Other changes,

@@ -17,9 +17,35 @@ struct Backup {
 
 impl Backup {
     async fn start(fixture: &Fixture, selected: bool, rate_only: bool) -> Self {
+        let pair = Self::live(
+            fixture,
+            selected,
+            rate_only,
+            true,
+            Arc::new(StubTransport),
+            device,
+        )
+        .await;
+        let engine = &pair.engine;
+        let original = if rate_only { "720x1280" } else { "1080x1920" };
+        assert_eq!(on_air(engine).unwrap().1, original);
+        let since = pair.lose_front();
+        assert_eq!(on_air(engine).unwrap().1, original);
+        engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+        run_pending(engine).await;
+        pair
+    }
+    async fn live(
+        fixture: &Fixture,
+        selected: bool,
+        rate_only: bool,
+        vertical: bool,
+        transport: Arc<dyn Transport>,
+        device: fn(&str, u32, u32, &str) -> DiscoveredDevice,
+    ) -> Self {
         gst::init().unwrap();
         let mut engine = fixture.routed_engine(AudioBackend::Alsa);
-        fixture.set_transport(&mut engine, Arc::new(StubTransport));
+        fixture.set_transport(&mut engine, transport);
         let front = device("front", 1920, 1080, if rate_only { "60/1" } else { "30/1" });
         let rear = if rate_only {
             device("rear", 1920, 1080, "30/1")
@@ -36,7 +62,7 @@ impl Backup {
             playable(pipeline, switch, id, index)
         }));
         let params = serde_json::from_value(json!({
-            "pipeline":"v4l_mjpeg","input_id":selected.then_some("front"),"picture_shape":"vertical",
+            "pipeline":"v4l_mjpeg","input_id":selected.then_some("front"),"picture_shape":vertical.then_some("vertical"),
             "resolution":"1920x1080","framerate":if rate_only {60}else{30},"locked_size":rate_only.then_some("720x1280"),
             "video_passthrough":"off","failover_rate_policy":"adapt","audio":{"mode":"none"},
             "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
@@ -55,11 +81,18 @@ impl Backup {
         })
         .await
         .expect("operator start passed the outcome gate");
-        let original = if rate_only { "720x1280" } else { "1080x1920" };
-        assert_eq!(on_air(&engine).unwrap().1, original);
-        *engine.device_registry_guard() = registry_with_devices(vec![rear.clone()]);
+        Self {
+            engine,
+            refuse,
+            front,
+            rear,
+        }
+    }
+    fn lose_front(&self) -> Instant {
+        let engine = &self.engine;
+        *engine.device_registry_guard() = registry_with_devices(vec![self.rear.clone()]);
         engine.capture_rebind_tick();
-        let since = engine
+        engine
             .inner
             .lock()
             .session
@@ -68,18 +101,8 @@ impl Backup {
             .automatic_failover
             .as_ref()
             .unwrap()
-            .since;
-        assert_eq!(on_air(&engine).unwrap().1, original);
-        engine.rate_adapt_tick_at(since + Duration::from_secs(5));
-        run_pending(&engine).await;
-        Self {
-            engine,
-            refuse,
-            front,
-            rear,
-        }
+            .since
     }
-
     fn check(&self, id: &str, size: &str, fps: u32) {
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().expect("program still live");
@@ -123,7 +146,7 @@ impl Backup {
         }
         self.run_restore().await;
     }
-    async fn run_restore(&self) {
+    fn queue_restore(&self) {
         let returned = self
             .engine
             .inner
@@ -137,6 +160,9 @@ impl Backup {
             .committed_at["front"];
         self.engine
             .rate_adapt_tick_at(returned + Duration::from_secs(3));
+    }
+    async fn run_restore(&self) {
+        self.queue_restore();
         run_pending(&self.engine).await;
     }
 }
@@ -267,3 +293,6 @@ async fn rollback_after_rate_only_restore_uses_the_primary_not_a_previous_backup
     backup.check("front", "720x1280", 25);
     backup.engine.stop(None).await.unwrap();
 }
+
+#[path = "apply_recovery.rs"]
+mod capture_failover_matrix;

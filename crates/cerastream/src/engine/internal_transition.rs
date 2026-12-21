@@ -396,7 +396,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         // Every other camera is still in discovery, which must not delay the teardown.
         inner.rebuild_cameras = held;
-        inner.locked_backup().cloned()
+        inner
+            .adapted_backup()
+            .filter(|p| p.locked_size.is_some())
+            .cloned()
     };
     let deadlines = *engine.change_deadlines.lock();
     let since_ms = engine.now_ms();

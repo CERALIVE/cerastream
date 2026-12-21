@@ -8,8 +8,12 @@ of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) are partial.
 On a locked stream, automatic backup adaptation can reduce the output size
-but never enlarge it. An edit that keeps the backup preserves the primary for
-a later return. The engine does not yet advertise the feature or measure a feed at Start.
+but never enlarge it. The engine does not yet advertise the feature or measure a feed at Start.
+
+On both normal widescreen and locked camera streams, Apply follows the live
+camera during recovery. A deliberate camera pick replaces the automatic return.
+While camera loss leaves the program black, Apply asks you to try again and
+keeps the stream waiting for a camera.
 
 ## Hardware status
 

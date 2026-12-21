@@ -20,6 +20,7 @@ pub(super) const ADAPT_DWELL_MS: u64 = 5_000;
 
 /// Set only by the successful automatic active-pad actuator, never by the
 /// operator's `switch-input` path. It is session-scoped and cannot outlive a rebuild.
+#[derive(Clone)]
 pub(super) struct AutomaticFailover {
     pub(super) input_id: String,
     pub(super) since: Instant,
@@ -236,16 +237,22 @@ pub(super) fn preserve_intended_route(inner: &Inner, session: &mut Session) {
     if projection.input_id.as_deref() != Some(&session.active) || origin.id == session.active {
         return;
     }
+    preserve_route(origin, session);
+}
+
+pub(super) fn preserve_route(
+    origin: &super::capture_resilience::ActiveIntent,
+    session: &mut Session,
+) {
     let Some(ctx) = session.rebind.as_mut() else {
         return;
     };
     if ctx.builds.contains_key(&origin.id) {
         // A rebuild may itself have reopened the primary before the next tick.
-        if projection.locked_size.is_some()
-            && session
-                .legs
-                .iter()
-                .any(|leg| leg.is_capture && leg.id == origin.id)
+        if session
+            .legs
+            .iter()
+            .any(|leg| leg.is_capture && leg.id == origin.id)
         {
             ctx.committed_at
                 .entry(origin.id.clone())

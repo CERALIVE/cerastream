@@ -63,6 +63,16 @@ configured ceilings. The internal `Adapt` request selects that backup at its
 actual mode. Operator intent remains unchanged, and capture status reports a
 `rate_adapted` suspension once the transition commits.
 
+Camera Apply uses the active leg, not the input ID from the last Start. This
+also applies when the client never sent a picture shape. The camera that was
+playing and its output size are the rollback target. A missing camera pick is
+refused before teardown. A successful explicit pick wins over automatic return;
+an ordinary edit keeps the dwell and carries forward queued recovery on the new
+session generation. Rollback keeps the old settings. While loss leaves the
+program black, including safe harbor, Apply refuses before teardown without
+touching the queue or the rejoin roster. Initial Start still requires a camera.
+These rules do not turn a failed teardown or an unplayable rollback into success.
+
 On a stream with a picture lock, a slower backup never enlarges the output.
 An edit that keeps the backup applies to its running camera and to the future
 primary separately. The backup stays rejoinable and the primary remains the
