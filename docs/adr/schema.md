@@ -352,10 +352,15 @@ Audio, codec headers, a test pattern and a working backup do not count. A succes
 not replace the normal readiness checks or the SRT first-decoded-picture wait.
 The RTMP program reader aligns its audio and video to the same join time
 so waiting for a keyframe does not make the first pictures late.
+For RTMP and SRT, the short reader discards audio and other unselected tracks
+even if they arrive before the first video packet. This does not mute program audio.
 
 An Apply naming `match-feed` observes the chosen leg, including an off-air
 camera, without opening it again. For a new input the engine reads before
 claiming the change. A newer change or camera selection supersedes the read.
+If the previous reader still holds a camera after the 250 ms release wait,
+Apply returns `cerastream.state.already_streaming` before `applying` or teardown.
+The current graph stays live. Retry after the camera closes.
 When a held camera must change mode, the engine measures after release and
 any required node check. A failed read then triggers normal rollback with
 reason `no-picture-to-match`. A successful rollback reports `reverted` and

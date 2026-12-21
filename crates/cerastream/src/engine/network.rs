@@ -32,6 +32,15 @@ pub(in crate::engine) mod standby;
 type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
 pub(super) const INGEST_ENDED: &str = "cerastream-ingest-ended";
 
+/// An unconsumed track must not return `not-linked` to the demuxer.
+/// The first audio buffer can arrive before there is a video pad to link.
+pub(super) fn drain(pad: &gst::Pad) -> Option<gst::PadProbeId> {
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        |_, _| gst::PadProbeReturn::Drop,
+    )
+}
+
 fn decode_path(
     plan: PlatformPlan,
 ) -> impl Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError> {
@@ -471,19 +480,23 @@ pub(crate) fn splice_network_leg(
                 }
             }
             NetworkMedia::Audio => {
-                if let Some(branch) = audio.as_ref() {
-                    let delay_ms = audio_delay_ms.lock();
-                    if let Err(e) = attach_embedded_audio_with(
-                        &pipeline, &mux, branch, pad, *delay_ms, &link_pad,
-                    ) {
-                        cerastream_core::jlog!(Error, "embedded audio pad link failed: {e}");
-                        if plan.sealed() {
-                            gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
-                        }
+                let Some(branch) = audio.as_ref() else {
+                    drain(pad);
+                    return;
+                };
+                let delay_ms = audio_delay_ms.lock();
+                if let Err(e) =
+                    attach_embedded_audio_with(&pipeline, &mux, branch, pad, *delay_ms, &link_pad)
+                {
+                    cerastream_core::jlog!(Error, "embedded audio pad link failed: {e}");
+                    if plan.sealed() {
+                        gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
                     }
                 }
             }
-            NetworkMedia::Unknown => {}
+            NetworkMedia::Unknown => {
+                drain(pad);
+            }
         }
     });
 

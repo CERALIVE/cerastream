@@ -9,6 +9,92 @@ fn change() -> cerastream_ipc::messages::ChangeConfigParams {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_extra_reader_cannot_retire_the_working_camera_on_apply() {
+    if !in_own_process(
+        "match_feed::overlap::a_failed_extra_reader_cannot_retire_the_working_camera_on_apply",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, mut params) = camera(&fixture, "width=320,height=240", "x264enc");
+    params.picture_shape = Some(PictureShape::Widescreen);
+    CAMERA.lock().as_mut().unwrap().row = None;
+    engine.start(params).await.unwrap();
+    let (before, video) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (
+            session.pipeline.clone(),
+            session.switch.as_ref().unwrap().static_pad("src").unwrap(),
+        )
+    };
+    let rear = engine.device_registry_guard().get("rear").unwrap().clone();
+    let extra = DiscoveredDevice {
+        id: "extra".into(),
+        ..rear.clone()
+    };
+    *engine.device_registry_guard() = registry_with_devices(vec![rear, extra]);
+    let (seen, release) = block(gst::StateChange::PausedToReady);
+    let read = engine.change_config(
+        serde_json::from_value(json!({"input_id":"extra","picture_shape":"match-feed"})).unwrap(),
+    );
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("no extra reader: {result:?}"),
+        result = timeout(LIMIT,seen) => result.unwrap().unwrap(),
+    }
+    let error = timeout(LIMIT, read).await.unwrap().unwrap_err();
+    assert_eq!(
+        error.rpc_data(),
+        Some(json!({"reason":"no-picture-to-match"}))
+    );
+    let opens = OPENS.load(Ordering::SeqCst);
+    let vertical = || {
+        engine.change_config(serde_json::from_value(json!({"picture_shape":"vertical"})).unwrap())
+    };
+    let refused = vertical().await;
+    let preserved = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .is_some_and(|s| s.pipeline == before && s.active == "rear");
+    let (sent, frame) = tokio::sync::oneshot::channel();
+    let sent = parking_lot::Mutex::new(Some(sent));
+    video
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let _ = sent.lock().take().unwrap().send(());
+            gst::PadProbeReturn::Remove
+        })
+        .unwrap();
+    let flowing = timeout(Duration::from_secs(1), frame).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(refused, Err(EngineError::AlreadyStreaming)),
+        "later Apply: {refused:?}, graph preserved: {preserved}"
+    );
+    assert!(preserved && matches!(flowing, Ok(Ok(()))));
+    assert_eq!(OPENS.load(Ordering::SeqCst), opens);
+    let applied = timeout(LIMIT, async {
+        loop {
+            match vertical().await {
+                Err(EngineError::AlreadyStreaming) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let active = started(&engine);
+    engine.stop(None).await.unwrap();
+    assert_eq!(applied.phase, ConfigChangePhase::Applied);
+    assert_eq!(active.active_input.as_deref(), Some("rear"));
+    assert_eq!(active.resolution, "1080x1920");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_close_refuses_before_teardown_then_allows_a_fresh_read() {
     if !in_own_process(
         "match_feed::overlap::delayed_close_refuses_before_teardown_then_allows_a_fresh_read",

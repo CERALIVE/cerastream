@@ -16,7 +16,7 @@ use super::super::encode::{link, make, property_error};
 use super::super::platform_plan::PlatformPlan;
 use super::super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::paced_reader::{PacedReader, REDIAL_WAIT};
-use super::{declared, network_pad_media, srt_source, NetworkMedia};
+use super::{declared, drain, network_pad_media, srt_source, NetworkMedia};
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_hal::platform::{Provider, Slot};
 use parking_lot::Mutex;
@@ -433,14 +433,6 @@ impl SrtUnit {
             .ok_or_else(|| EngineError::Internal("decodebin has no sink pad".into()))?;
         feed(&sink)
     }
-}
-
-/// A track nobody takes must not answer `not-linked`: with no other track that ends the reader.
-fn drain(pad: &gst::Pad) -> Option<gst::PadProbeId> {
-    pad.add_probe(
-        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
-        |_, _| gst::PadProbeReturn::Drop,
-    )
 }
 
 fn internal(what: &str, error: &dyn std::fmt::Display) -> EngineError {

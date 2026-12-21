@@ -10,6 +10,9 @@ of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 When the running engine advertises `picture-shape`, choose widescreen, vertical
 or `match-feed`. Match uses a picture from the selected input, including its
 pixel aspect ratio. If there is no picture, send video or choose a fixed shape.
+RTMP and SRT can send audio before the first picture. If a camera is still
+closing after a failed read, the stream keeps running. Retry Apply once
+the camera is free.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it.
 

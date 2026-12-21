@@ -107,17 +107,15 @@ fn network_input(
             return;
         };
         let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-        let Some(media) = caps.structure(0) else {
+        let parser = match caps.structure(0).map(|s| s.name().as_str()) {
+            Some("video/x-h264") => Some(VideoCodec::H264.info().parser_factory),
+            Some("video/x-h265") if srt => Some(VideoCodec::H265.info().parser_factory),
+            _ => None,
+        };
+        let Some(parser) = parser.filter(|_| !dest.is_linked()) else {
+            network::drain(pad);
             return;
         };
-        let parser = match media.name().as_str() {
-            "video/x-h264" => VideoCodec::H264.info().parser_factory,
-            "video/x-h265" if srt => VideoCodec::H265.info().parser_factory,
-            _ => return,
-        };
-        if dest.is_linked() {
-            return;
-        }
         let attach = || -> Result<(), EngineError> {
             let parser = make(parser)?;
             pipeline.add(&parser).map_err(|_| MISSING)?;
@@ -136,4 +134,57 @@ fn network_input(
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_feed_audio_before_video_keeps_both_demuxers_reading() {
+        gst::init().unwrap();
+        let mut results = Vec::new();
+        for (kind, factory) in [
+            (InputKind::RtmpLocalhost, "flvdemux"),
+            (InputKind::SrtIngest { port: 4001 }, "tsdemux"),
+        ] {
+            let pipeline = gst::Pipeline::new();
+            let sink = AppSink::builder().build();
+            pipeline.add(&sink).unwrap();
+            network_input(&pipeline, &kind, &sink).unwrap();
+            let demux = pipeline
+                .children()
+                .into_iter()
+                .find(|e| e.factory().is_some_and(|f| f.name() == factory))
+                .unwrap();
+            // Deliver the first AAC payload before a video pad exists, as
+            // happens when the publisher is waiting for its next keyframe.
+            let audio = gst::Pad::builder(gst::PadDirection::Src)
+                .name("audio")
+                .build();
+            audio.set_active(true).unwrap();
+            audio.push_event(gst::event::StreamStart::new("audio"));
+            audio.push_event(gst::event::Caps::new(
+                &gst::Caps::builder("audio/mpeg")
+                    .field("mpegversion", 4)
+                    .build(),
+            ));
+            demux.add_pad(&audio).unwrap();
+            audio.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+                gst::ClockTime,
+            >::new()));
+            results.push((
+                factory,
+                audio.push(gst::Buffer::from_slice([0x21_u8, 0x10])),
+            ));
+            assert!(!sink.static_pad("sink").unwrap().is_linked());
+        }
+        assert_eq!(
+            results,
+            [
+                ("flvdemux", Ok(gst::FlowSuccess::Ok)),
+                ("tsdemux", Ok(gst::FlowSuccess::Ok))
+            ]
+        );
+    }
 }

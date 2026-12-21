@@ -277,6 +277,7 @@ impl Engine {
         };
         #[cfg(test)]
         terminal::reach_claimed(self).await;
+        self.await_picture_release().await?;
         let mut cameras = self.present_devices();
         cameras.retain(|device| device.kind == DeviceKind::Video);
         if let Some(read) = &picture {
@@ -362,15 +363,7 @@ impl Engine {
             let mut inner = self.inner.lock();
             // Even a change to another source may have to come back to this one, which
             // cannot start without its publisher, and then the stream would end.
-            let now = std::time::Instant::now();
-            if inner
-                .session
-                .as_ref()
-                .and_then(|session| session.srt.as_ref())
-                .is_some_and(|srt| srt.has_no_video(now))
-            {
-                return Err(EngineError::SrtInputUnavailable);
-            }
+            picture::check_video(&inner)?;
             if inner.session.is_none()
                 || inner.state != StreamState::Streaming
                 || inner.counter != generation

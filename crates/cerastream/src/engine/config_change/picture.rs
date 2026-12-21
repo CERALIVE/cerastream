@@ -18,7 +18,7 @@ pub(super) struct Picture {
     aspect: Option<(u32, u32)>,
 }
 
-fn check_video(inner: &Inner) -> Result<(), EngineError> {
+pub(super) fn check_video(inner: &Inner) -> Result<(), EngineError> {
     if inner
         .session
         .as_ref()
@@ -67,6 +67,25 @@ pub(super) fn reason(error: EngineError) -> String {
 }
 
 impl Engine {
+    /// Claim first so a superseded measurement can cancel. A native call may
+    /// outlive that cancellation, or even a previous refusal. Do not make
+    /// teardown of the working program the first place we wait for it.
+    pub(super) async fn await_picture_release(&self) -> Result<(), EngineError> {
+        let inputs = {
+            let inner = self.inner.lock();
+            let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
+            session.native.inputs.clone()
+        };
+        // The claim excludes new measurements until we return or settle.
+        tokio::time::timeout(crate::engine::mic_routes::RELEASE_WAIT, async {
+            while inputs.try_open().is_none() {
+                tokio::time::sleep(output_size::measure::SLICE).await;
+            }
+        })
+        .await
+        .map_err(|_| EngineError::AlreadyStreaming)
+    }
+
     pub(super) fn apply_size(
         &self,
         delta: &ChangeConfigParams,
