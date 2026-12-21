@@ -128,9 +128,52 @@ async fn check_muxer_restart(ws: &mut Viewer, config: &Value, server: &PreviewSe
     }
 }
 
+async fn fragment_time(ws: &mut Viewer) -> (u32, u64) {
+    loop {
+        match ws.next().await.unwrap().unwrap() {
+            Message::Text(_) => panic!("unexpected second configuration"),
+            Message::Binary(bytes) => {
+                let field = |tag: &[u8]| {
+                    let at = bytes.windows(4).position(|v| v == tag).unwrap();
+                    &bytes[at + 4..]
+                };
+                let sequence = u32::from_be_bytes(field(b"mfhd")[4..8].try_into().unwrap());
+                let time = field(b"tfdt");
+                let ticks = match time[0] {
+                    0 => u64::from(u32::from_be_bytes(time[4..8].try_into().unwrap())),
+                    1 => u64::from_be_bytes(time[4..12].try_into().unwrap()),
+                    version => panic!("unexpected tfdt version {version}"),
+                };
+                return (sequence, ticks);
+            }
+            _ => {}
+        }
+    }
+}
+
+// A new muxer starts its fragment sequence at one. Drain any queued old
+// fragments and check across that exact boundary, not just a receipt.
+async fn check_continuity(ws: &mut Viewer, previous: &mut u64, action: &str) {
+    let mut restarted = false;
+    loop {
+        let (sequence, time) = fragment_time(ws).await;
+        assert!(
+            time > *previous,
+            "{action}: decode time regressed from {previous} to {time}"
+        );
+        *previous = time;
+        restarted |= sequence == 1;
+        if restarted && sequence >= 4 {
+            return;
+        }
+    }
+}
+
 async fn exercise(tier: &str, idle: bool) {
     let fixture = Fixture::new();
     let engine = two_cameras(&fixture, "front", 10, true);
+    // Keep the camera listed across the two idle opens.
+    CAMERA.lock().as_mut().unwrap().row = None;
     CAMERA.lock().as_mut().unwrap().raw_caps =
         Some("video/x-raw,format=I420,width=1280,height=720,framerate=30/1".into());
     let camera = DiscoveredDevice {
@@ -164,6 +207,19 @@ async fn exercise(tier: &str, idle: bool) {
         let wide = decode(&mut ws, tier, (640, 360), false).await;
         if tier == "mse" {
             check_muxer_restart(&mut ws, &wide, &server).await;
+            let mut previous = fragment_time(&mut ws).await.1;
+            let same = serde_json::from_value(json!({"picture_shape":"widescreen"})).unwrap();
+            engine.change_config(same).await.unwrap();
+            check_continuity(&mut ws, &mut previous, "Apply").await;
+            engine.stop(None).await.unwrap();
+            check_continuity(&mut ws, &mut previous, "Stop to idle").await;
+            let mut restart = start_params(None);
+            restart.pipeline = "generic_test_pattern".into();
+            restart.video_passthrough = Some(VideoPassthrough::Off);
+            restart.resolution = Some("1280x720".into());
+            restart.picture_shape = Some(cerastream_ipc::messages::PictureShape::Widescreen);
+            engine.start(restart).await.unwrap();
+            check_continuity(&mut ws, &mut previous, "restart").await;
         }
         engine.stop(None).await.unwrap();
         let mut warm = connect(addr, tier).await;

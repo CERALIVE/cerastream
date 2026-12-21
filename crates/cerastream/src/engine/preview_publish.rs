@@ -214,6 +214,7 @@ fn attach_mse_preview_publisher(
                             if let Some(slot) = &init_slot {
                                 *slot.lock() = Some(config.clone());
                             }
+                            let _ = publisher.send(PreviewEvent::Config(config.clone()));
                             *init = Some(config);
                         }
                         Fmp4Unit::Segment(bytes) => {

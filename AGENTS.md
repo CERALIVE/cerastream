@@ -76,7 +76,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | Live capture loss / standby | [Standby, suspensions and transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
 | UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
 | Held capture devices | [libuvc presence contract](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
-| Preview sizes and errors | [Decoder resets](docs/PREVIEW.md), [timing](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
+| Preview sizes and errors | [MSE playback](docs/PREVIEW.md), [timing](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
 | Output size | [Lock, partial](docs/adr/schema.md#picture-shape), [idle](docs/agents/idle-preview-geometry-2026-07-31.md) |
 | Audio-meter stuck release | [Quarantined, never abandoned [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
 | Cross-cutting safety and wire obligations | [ANTI-PATTERNS](docs/agents/anti-patterns.md) |

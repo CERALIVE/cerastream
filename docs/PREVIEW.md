@@ -12,9 +12,19 @@ would tell the browser to expect length-prefixed chunks. WebRTC uses
 the same in-band parameter sets.
 
 MSE viewers receive a new init segment when the MIME type or video
-sample description changes. A rebuild that only changes MP4 creation
+sample description changes. The server sends the complete `moov` as soon
+as it is available so the browser can open a SourceBuffer while the muxer
+collects the first fragment. A rebuild that only changes MP4 creation
 and modification times leaves the viewer's MediaSource in place.
 Both WebSocket tiers wait for a keyframe after a decoder change.
+
+Each MSE viewer starts at decode time zero. The server sets each fragment's
+`tfdt` to the end of the previous fragment delivered to that viewer, using
+sample durations from `trun` or the `tfhd` default. Apply, Stop to idle and
+restart can replace the muxer without rewinding playback. Late viewers
+and viewers recovering from a broadcast overrun start on a keyframe without
+inheriting another viewer's position. Only a new decoder configuration starts
+a new timeline on an open socket.
 
 Idle-preview teardown owns one NULL worker across retries, releases its pipeline
 reference before acknowledgement, and joins completed cleanup before reporting

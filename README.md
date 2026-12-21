@@ -63,7 +63,7 @@ shutdown, is in [docs/SERVICE.md](docs/SERVICE.md).
 - [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery.
 - [Capture and output sizes](docs/agents/idle-preview-geometry-2026-07-31.md): how idle preview checks the saved mode against the camera's deliverable modes.
 - [Picture shape](docs/agents/rk3588-capture-normalization-requires-the-island.md): black borders preserve input proportions on software scalers and on RK3588 with a fit-capable converter. Older plugins keep their previous behavior.
-- [docs/PREVIEW.md](docs/PREVIEW.md): live and idle preview sizes, Annex-B decoding, MSE resets and the loopback WebSocket (16 connections across all tiers).
+- [docs/PREVIEW.md](docs/PREVIEW.md): live and idle preview sizes, Annex-B decoding, continuous MSE playback and the loopback WebSocket (16 connections across all tiers).
 - [docs/EGRESS.md](docs/EGRESS.md): the egress spool ring.
 - [docs/adr/](docs/adr/): architecture decision records.
 

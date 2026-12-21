@@ -8,6 +8,8 @@
 
 use base64::Engine as _;
 
+pub(super) mod timeline;
+
 /// One encoded H.264 access unit destined for a preview consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessUnit {
@@ -298,22 +300,11 @@ impl Fmp4Segmenter {
     /// bytes are needed.
     fn take_unit(&mut self) -> Option<Fmp4Unit> {
         if !self.init_done {
-            // The init segment is every box before the first `moof` (`ftyp`+`moov`,
-            // robust to a leading-box variation). We know it is complete once the
-            // `moof` box header is buffered.
-            let mut off = 0usize;
-            loop {
-                let (ty, size) = read_box(&self.buf, off)?;
-                if &ty == b"moof" {
-                    if off == 0 {
-                        return None; // no init boxes buffered yet
-                    }
-                    let init: Vec<u8> = self.buf.drain(0..off).collect();
-                    self.init_done = true;
-                    return Some(Fmp4Unit::Init(init));
-                }
-                off = off.checked_add(size)?;
-            }
+            // Let the browser open its SourceBuffer while mp4mux collects
+            // the first fragment, rather than waiting for that fragment.
+            let end = payload(&self.buf, b"moov")?.end;
+            self.init_done = true;
+            return Some(Fmp4Unit::Init(self.buf.drain(..end).collect()));
         }
         // A media segment is a `moof` immediately followed by its `mdat`.
         let (_moof_ty, moof_size) = read_box(&self.buf, 0)?;
@@ -375,20 +366,27 @@ fn read_box(buf: &[u8], off: usize) -> Option<([u8; 4], usize)> {
     Some((ty, size))
 }
 
+fn payload(boxes: &[u8], wanted: &[u8; 4]) -> Option<std::ops::Range<usize>> {
+    let mut offset = 0;
+    loop {
+        let (kind, size) = read_box(boxes, offset)?;
+        let end = offset.checked_add(size)?;
+        if end > boxes.len() {
+            return None;
+        }
+        if &kind == wanted {
+            return Some(offset + 8..end);
+        }
+        offset = end;
+    }
+}
+
 // Our single video track's stsd contains the codec, dimensions and avcC,
 // without the muxer's creation and modification times in mvhd/tkhd/mdhd.
 // Unknown layouts fail closed: a different init must then be forwarded.
 fn sample_description(mut boxes: &[u8]) -> Option<&[u8]> {
     for wanted in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
-        loop {
-            let (kind, size) = read_box(boxes, 0)?;
-            let (current, rest) = boxes.split_at_checked(size)?;
-            if &kind == wanted {
-                boxes = &current[8..];
-                break;
-            }
-            boxes = rest;
-        }
+        boxes = &boxes[payload(boxes, wanted)?];
     }
     let (kind, size) = read_box(boxes, 8)?;
     (&kind == b"avc1" && size == boxes.len() - 8).then_some(boxes)
@@ -446,6 +444,18 @@ mod tests {
         let mut seg = moof;
         seg.extend_from_slice(&mdat);
         seg
+    }
+
+    #[test]
+    fn segmenter_releases_decoder_init_before_the_first_fragment() {
+        let init = synthetic_init();
+        let mut seg = Fmp4Segmenter::default();
+        let last = init.len() - 1;
+        assert!(seg.push(&init[..last]).is_empty());
+        let ready = seg.push(&init[last..]);
+        assert_eq!(ready, [Fmp4Unit::Init(init)]);
+        let fragment = synthetic_fragment(0xa1);
+        assert_eq!(seg.push(&fragment), [Fmp4Unit::Segment(fragment)]);
     }
 
     #[test]

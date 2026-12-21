@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use tokio_tungstenite::tungstenite::{http::StatusCode, Error as WsError, Message};
 
 use super::config_cache::ConfigCache;
+use super::framing::timeline::Timeline;
 use super::framing::{encode_au_frame, AccessUnit, CodecConfig};
 use super::leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 use super::levels::AudioLevel;
@@ -337,6 +338,7 @@ impl PreviewServer {
             Ok(None) => (None, false),
         };
         let mut seen_keyframe = false;
+        let mut timeline = Timeline::default();
         let mut missed_config = false;
         let mut level_seq = 0u64;
 
@@ -364,7 +366,7 @@ impl PreviewServer {
                                 }
                             }
                             let outgoing = self.render(
-                                &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq,
+                                &ev, tier, &mut sent_config, &mut seen_keyframe, &mut level_seq, &mut timeline,
                             );
                             for msg in outgoing {
                                 if !write_with_deadline(write.send(msg)).await {
@@ -566,6 +568,7 @@ impl PreviewServer {
         sent_config: &mut Option<CodecConfig>,
         seen_keyframe: &mut bool,
         level_seq: &mut u64,
+        timeline: &mut Timeline,
     ) -> Vec<Message> {
         if let (Some(_), PreviewEvent::Config(cfg)) = (self.fixed_size, event) {
             self.config_cache.lock().record(cfg);
@@ -580,6 +583,7 @@ impl PreviewServer {
                 }
                 *sent_config = Some(cfg.clone());
                 *seen_keyframe = false;
+                *timeline = Timeline::default();
                 vec![Message::text(cfg.decoder_json(self.fixed_size.is_none()))]
             }
             PreviewEvent::Config(_) => Vec::new(),
@@ -603,8 +607,15 @@ impl PreviewServer {
                 {
                     return Vec::new();
                 }
+                let mut bytes = seg.clone();
+                if self.fixed_size.is_none() && timeline.stamp(&mut bytes).is_none() {
+                    *seen_keyframe = false;
+                    return vec![Message::text(
+                        PreviewSourceFailure::PipelineFailed.to_json(),
+                    )];
+                }
                 *seen_keyframe = true;
-                vec![Message::binary(seg.clone())]
+                vec![Message::binary(bytes)]
             }
             PreviewEvent::MseSegment(_) => Vec::new(),
             // Tier-independent: a dead source is control-channel news for every
