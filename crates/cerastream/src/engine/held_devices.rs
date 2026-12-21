@@ -178,7 +178,17 @@ impl Session {
             .filter(|leg| leg.held_device.as_deref().is_some_and(attachment_moved))
             .map(|leg| leg.id.clone())
             .collect();
-        if moved.is_empty() {
+        // The placeholder used to assemble a graph is never program content.
+        // Decide over both checks so the failure names every refused camera.
+        let refused_pick = self.switch.is_some()
+            && origin == StartOrigin::Operator
+            && requested.is_some_and(|id| {
+                self.degraded_inputs
+                    .iter()
+                    .chain(&moved)
+                    .any(|lost| lost == id)
+            });
+        if moved.is_empty() && !refused_pick {
             return Ok(());
         }
         if let Some(primary) = self.composition.as_ref().map(|c| &c.primary_input_id) {
@@ -198,7 +208,7 @@ impl Session {
         let playable = |leg: &Leg| leg.is_capture && !moved.contains(&leg.id);
         if self.switch.is_some()
             && origin == StartOrigin::Operator
-            && !self.legs.iter().any(playable)
+            && (refused_pick || !self.legs.iter().any(playable))
         {
             let causes = self.rebind.as_ref().map(|ctx| &ctx.capture_causes);
             let refused = refused.into_iter().filter_map(|device| {
@@ -207,7 +217,14 @@ impl Session {
                 let cause = at_probe.or(changed.then_some(CaptureCause::SourceChanged))?;
                 Some(CaptureCauseEntry { device, cause })
             });
-            return Err(none_reached_playing(refused.collect()));
+            return Err(if refused_pick && self.legs.iter().any(playable) {
+                EngineError::CaptureUnavailable {
+                    message: "capture-source-unavailable: selected camera unavailable".into(),
+                    capture_causes: refused.collect(),
+                }
+            } else {
+                none_reached_playing(refused.collect())
+            });
         }
         self.degraded_inputs = refused;
         if let Some(ctx) = self.rebind.as_mut() {
@@ -228,8 +245,7 @@ impl Session {
             return Ok(());
         };
         if let Some(ctx) = self.rebind.as_mut() {
-            *self.input_codec.lock() =
-                ctx.restart_intent(requested, &cameras, &self.degraded_inputs);
+            ctx.restart_intent(requested, &cameras, &self.degraded_inputs);
         }
         let (active, switch_engine) = initial_selection(
             origin,
@@ -239,7 +255,7 @@ impl Session {
             &self.degraded_inputs,
             self.rebind.as_mut(),
         )?;
-        self.active = active;
+        self.record_active_input(&active);
         self.switch_engine = switch_engine;
         finish_standby_start(self);
         self.pace_from_ceiling();

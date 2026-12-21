@@ -130,9 +130,11 @@ after everything that runs between the probe and the live open.
 A camera that no longer stands is refused with `source-changed`, never opened by
 another match. At a Start or a rebuild the last check's refusal ends as its probe's
 would have: with no other camera the Start fails (an internal rebuild stands by
-instead); with another camera it proceeds, and the operator's own pick holds the
-placeholder; a passthrough Start fails even with other cameras listed, since it
-carries one; a composition primary fails the Start and a secondary is degraded. The
+instead). If another camera can play, an explicit Start still fails when its pick
+is refused, even beside an identical twin. Auto uses a playable camera and an
+internal rebuild goes to the next ranked camera. A passthrough Start fails even
+with other cameras listed, since it carries one; a composition primary fails the
+Start and a secondary is degraded. The
 camera the operator intends, the incoming codec reported, the leg on air, the notices
 and the transport's pace are decided over the same set of refused cameras either way.
 So is the order they wait in: discovery order, then a camera already known lost,

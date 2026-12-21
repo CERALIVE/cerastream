@@ -36,7 +36,7 @@ use super::capture_resilience::{
 };
 use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
-use super::held_devices::{held_for, merge_held, moved_leg, moved_route};
+use super::held_devices::{leg_input_kind, merge_held, moved_leg, moved_route, releases_v4l2_node};
 use super::mic_routes::CaptureRelease;
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
@@ -117,6 +117,25 @@ pub(super) enum ProbedCaptureLeg {
     Unavailable(CaptureCause),
 }
 
+pub(super) struct SplicedCapture {
+    pub causes: Vec<CaptureCauseEntry>,
+    pub codecs: BTreeMap<String, String>,
+}
+
+/// One resolution for the leg's codec and the device it holds. No selector
+/// lookup on a switch, when discovery may no longer list this camera.
+fn track_camera(
+    codecs: &mut BTreeMap<String, String>,
+    build: &CaptureLegBuild,
+    device: &DiscoveredDevice,
+) -> Option<Box<DiscoveredDevice>> {
+    let kind = leg_input_kind(build, device).ok()?;
+    if let Some(token) = super::capture::capture_input_codec_token(&kind) {
+        codecs.insert(device.id.clone(), token);
+    }
+    releases_v4l2_node(&kind).then(|| Box::new(device.clone()))
+}
+
 /// The owned build context a capture-leg transcode session keeps so the rebind can
 /// re-splice a returned device's leg with the same parameters the start used, plus
 /// the per-device recovery lane that bounds the rebind loop.
@@ -124,6 +143,8 @@ pub(crate) struct CaptureRebindCtx {
     pub source_changes:
         BTreeMap<String, std::sync::Arc<super::capture::hdmirx::node::SourceChanges>>,
     pub builds: BTreeMap<String, OwnedCaptureLegBuild>,
+    /// Compressed inputs only. Raw cameras and black standby have no input codec.
+    pub codecs: BTreeMap<String, String>,
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
     pub last_self_release: BTreeMap<String, Instant>,
@@ -194,6 +215,7 @@ impl CaptureRebindCtx {
         Self {
             source_changes: BTreeMap::new(),
             builds: BTreeMap::new(),
+            codecs: BTreeMap::new(),
             lanes: BTreeMap::new(),
             previous_present: BTreeSet::new(),
             last_self_release: BTreeMap::new(),
@@ -444,7 +466,8 @@ impl Engine {
         legs: &mut Vec<Leg>,
         capture_targets: &mut BTreeMap<String, CaptureLegTarget>,
         owner: Option<&CaptureRelease>,
-    ) -> Result<Vec<CaptureCauseEntry>, EngineError> {
+    ) -> Result<SplicedCapture, EngineError> {
+        let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
         for device in devices {
@@ -482,7 +505,7 @@ impl Engine {
                         sink_pad: realized.sink_pad,
                         elements: realized.elements,
                         is_capture: true,
-                        held_device: held_for(&device_build, device),
+                        held_device: track_camera(&mut codecs, &device_build, device),
                         source_mode,
                     });
                     outcomes.push(CaptureLegOutcome::playable(device.id.clone()));
@@ -503,6 +526,17 @@ impl Engine {
                     }
                 }),
                 Err(e) if build.selected == Some(device.id.as_str()) => return Err(e),
+                Err(EngineError::Internal(detail)) => {
+                    cerastream_core::jlog!(
+                        Error,
+                        "capture device '{}' failed to start, keeping for rejoin: {detail}",
+                        device.id
+                    );
+                    outcomes.push(CaptureLegOutcome::unavailable(
+                        device.id.clone(),
+                        CaptureCause::NegotiationFailed,
+                    ));
+                }
                 Err(e) => cerastream_core::jlog!(
                     Error,
                     "capture device '{}' unavailable, skipping: {e}",
@@ -516,12 +550,15 @@ impl Engine {
                 capture_causes: Vec::new(),
             });
         }
-        match plan_capture_start_with_origin(origin, &outcomes) {
-            CaptureStartPlan::Fatal { unavailable } => Err(none_reached_playing(unavailable)),
-            CaptureStartPlan::StandbyStart { unavailable } => Ok(unavailable),
-            CaptureStartPlan::Degraded { degraded } => Ok(degraded),
-            CaptureStartPlan::Proceed => Ok(Vec::new()),
-        }
+        let causes = match plan_capture_start_with_origin(origin, &outcomes) {
+            CaptureStartPlan::Fatal { unavailable } => {
+                return Err(none_reached_playing(unavailable))
+            }
+            CaptureStartPlan::StandbyStart { unavailable } => unavailable,
+            CaptureStartPlan::Degraded { degraded } => degraded,
+            CaptureStartPlan::Proceed => Vec::new(),
+        };
+        Ok(SplicedCapture { causes, codecs })
     }
 
     #[cfg(test)]
@@ -798,12 +835,21 @@ impl Session {
             return false;
         }
         self.switch_engine = next_switch;
-        self.active = id.to_string();
+        self.record_active_input(id);
         self.automatic_failover = Some(super::rate_adapt::AutomaticFailover {
             input_id: id.to_string(),
             since: Instant::now(),
         });
         true
+    }
+
+    /// Commit the input and its codec together after switch admission. Network
+    /// sessions have no capture routes and keep their asynchronous codec cell.
+    pub(super) fn record_active_input(&mut self, id: &str) {
+        if let Some(ctx) = &self.rebind {
+            *self.input_codec.lock() = ctx.codecs.get(id).cloned();
+        }
+        id.clone_into(&mut self.active);
     }
 
     /// Record an operator `switch-input` as the new intended active source (a
