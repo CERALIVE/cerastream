@@ -43,6 +43,20 @@ impl Backup {
         transport: Arc<dyn Transport>,
         device: fn(&str, u32, u32, &str) -> DiscoveredDevice,
     ) -> Self {
+        Self::with_orientation(
+            fixture, selected, rate_only, vertical, transport, device, None,
+        )
+        .await
+    }
+    async fn with_orientation(
+        fixture: &Fixture,
+        selected: bool,
+        rate_only: bool,
+        vertical: bool,
+        transport: Arc<dyn Transport>,
+        device: fn(&str, u32, u32, &str) -> DiscoveredDevice,
+        orientation: Option<&str>,
+    ) -> Self {
         gst::init().unwrap();
         let mut engine = fixture.routed_engine(AudioBackend::Alsa);
         fixture.set_transport(&mut engine, transport);
@@ -62,6 +76,7 @@ impl Backup {
             playable(pipeline, switch, id, index)
         }));
         let params = serde_json::from_value(json!({
+            "source_orientation":orientation,
             "pipeline":"v4l_mjpeg","input_id":selected.then_some("front"),"picture_shape":vertical.then_some("vertical"),
             "resolution":"1920x1080","framerate":if rate_only {60}else{30},"locked_size":rate_only.then_some("720x1280"),
             "video_passthrough":"off","failover_rate_policy":"adapt","audio":{"mode":"none"},
@@ -296,3 +311,6 @@ async fn rollback_after_rate_only_restore_uses_the_primary_not_a_previous_backup
 
 #[path = "apply_recovery.rs"]
 mod capture_failover_matrix;
+
+#[path = "orientation_recovery.rs"]
+mod orientation_recovery;

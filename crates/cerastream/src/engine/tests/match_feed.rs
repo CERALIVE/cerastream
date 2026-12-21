@@ -8,6 +8,41 @@ use tokio::time::timeout;
 mod overlap;
 
 const LIMIT: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orientation_measures_the_recorded_portrait_tuple() {
+    use crate::engine::{
+        capture::orientation::ExactMode,
+        output_size::measure::{Input, Probe},
+    };
+    if !in_own_process("match_feed::orientation_measures_the_recorded_portrait_tuple") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, mut params) = camera(
+        &fixture,
+        "width=1080,height=1920,pixel-aspect-ratio=1/1",
+        "x264enc",
+    );
+    params.resolution = Some("1920x1080".into());
+    let mode = ExactMode {
+        size: (1080, 1920),
+        rate: (30, 1),
+    };
+    let input = Input {
+        kind: uvc_h264(),
+        exact: Some(mode),
+        camera: None,
+    };
+    let feed = Probe::new().run(&engine, input, || false).await.unwrap();
+    engine.lock_picture(&mut params, feed).unwrap();
+    assert_eq!(params.locked_size.as_deref(), Some("1080x1920"));
+    let request = CAMERA.lock().as_ref().unwrap().request.clone().unwrap();
+    assert_eq!(
+        crate::engine::probe::caps_mode(&request),
+        Some((1080, 1920, 30.0))
+    );
+}
 static OPENS: AtomicUsize = AtomicUsize::new(0);
 static MUTE: AtomicBool = AtomicBool::new(false);
 struct Block {

@@ -72,7 +72,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 fn additive_schema_keeps_the_protocol_major() {
     assert_eq!(PROTOCOL_VERSION, "cerastream-ipc/1");
-    assert_eq!(SCHEMA_VERSION, "0.35.0");
+    assert_eq!(SCHEMA_VERSION, "0.36.0");
 }
 
 struct Emitter {
@@ -179,6 +179,8 @@ impl Emitter {
 
 fn sample_start_params() -> StartParams {
     StartParams {
+        source_orientation: None,
+        orientation_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "h264_camlink_1080p".into(),
@@ -874,6 +876,7 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
             cerastream_ipc::constants::STATUS_SNAPSHOT_FEATURE.into(),
             cerastream_ipc::constants::PREPARE_START_FENCE_FEATURE.into(),
             cerastream_ipc::constants::PICTURE_SHAPE_FEATURE.into(),
+            cerastream_ipc::constants::SOURCE_ORIENTATION_FEATURE.into(),
         ]),
         pixel_paths: Some(cerastream_ipc::messages::PixelPaths::SiliconOnly),
     };
@@ -904,7 +907,9 @@ fn emit_and_round_trip_every_message_event_and_envelope() {
 
     assert_eq!(e.manifest.len(), 106, "fixture corpus count drifted");
     emit_picture_shape(&mut e);
-    assert_eq!(e.finish(), 111, "picture shape fixture count drifted");
+    assert_eq!(e.manifest.len(), 111, "picture shape fixture count drifted");
+    emit_orientation(&mut e);
+    assert_eq!(e.finish(), 112, "orientation fixture count drifted");
 }
 
 fn emit_subscribe_events(e: &mut Emitter) {
@@ -1225,6 +1230,21 @@ fn emit_attempt_methods(e: &mut Emitter) {
             "no matching Start attempt",
             None,
         ),
+    );
+}
+
+fn emit_orientation(e: &mut Emitter) {
+    e.emit(
+        "start.orientation-params",
+        json!({"group":"method-params","method":"start"}),
+        &StartParams {
+            pipeline: "auto".into(),
+            source_orientation: Some(cerastream_ipc::messages::SourceOrientation::Portrait),
+            input_mode: Some(CaptureDeviceKind::Mjpeg),
+            resolution: Some("1920x1080".into()),
+            composition: None,
+            ..sample_start_params()
+        },
     );
 }
 

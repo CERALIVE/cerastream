@@ -318,6 +318,42 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 `framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
 `7013/234`, 59.94 → `60000/1001`).
 
+<a id="source-orientation"></a>
+**Camera orientation (0.36.0, host-tested).** Wait for `source-orientation`
+in `get-capabilities.features`. Like `picture-shape`, it requires a converter
+with fit support. Omission keeps the previous camera selection and Start reply.
+Plain, scoped and verified Start accept optional `source_orientation`:
+`landscape` (including square) or `portrait` (height greater than width).
+It is positional Start element 15, after `locked_size`. Never include it in
+`change-config`. Its presence, even null or beside a valid change, rejects
+the whole delta as `cerastream.params.invalid` before teardown.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"start","params":{"pipeline":"auto","input_id":"front","input_mode":"mjpeg","source_orientation":"portrait","resolution":"3840x2160","framerate":60,"srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},"bitrate":{"min_bitrate":500,"max_bitrate":3000}}}
+```
+
+Use the existing device list. Only a complete, deliverable mode in the chosen
+family qualifies. H.264 and H.265 require the plugin verdict; MJPEG is
+independent. Compare the longer side to the tier width and the shorter to
+its height. Discard modes above either requested ceiling. Rank by highest
+enclosing tier, largest area, greatest width, then highest rate. An omitted
+axis prefers the source default if available. The camera opens at its actual
+dimensions, never the transposed comparison size. No qualifying mode returns
+`cerastream.params.invalid` with `error.data.reason` set to
+`source-orientation-unavailable`. Do not retry with a different picture shape.
+HDMI and network inputs ignore the option. A switch, Apply or failover does
+not give another camera this preference.
+
+Orientation never sets `picture_shape` or changes `locked_size`. Only fresh
+`match-feed` measures the selected mode. With explicit orientation and
+passthrough on, any mismatch against output dimensions or rate, including
+implicit widescreen, reports `caps-change` and re-encodes. For example,
+3840x2160 at 30 fps cannot pass through as 3840x2160 at 60 fps. On a
+transcoded camera leg, read negotiated width, height and frame rate from
+`active_encode.capture.active_source` when present. `active_encode.resolution`
+and `framerate` describe output. See [idle preview](../PREVIEW.md) for the
+WebSocket Start frame.
+
 <a id="picture-shape"></a>
 **Picture shape (0.35.0, host-tested).** Clients must wait for
 `picture-shape` in the running engine's features. A converter without fit
@@ -2452,6 +2488,7 @@ Merge the producer on main before updating the consumer pin. Never link a siblin
 | `0.31.0` (bindings `2026.12.2`) | Full change receipt tables use `cerastream.state.change_receipt_capacity` (-32011), distinct from Start reservation exhaustion. |
 | `0.32.0` (bindings `2026.12.3`, unreleased) | `start.video_passthrough: "on"` and feature `video-passthrough-on`: only `on` passes through; `auto`, `force` and `off` transcode, as every released engine did; no value fails a Start. Route reason `camera-close-slow`. |
 | `0.33.0` (unreleased) | `status.active_encode.capture.network_auto_resume?: boolean`, present only while the program is on standby for a network input: `true` for SRT, which is rebuilt until its publisher returns, `false` for an ended RTMP ingest. SRT sessions now report `capture` while they run, with `state` `normal` or `standby`. A `change-config` while the SRT input has no video is refused before anything stops, with `cerastream.params.invalid` and `data.reason: "srt-input-unavailable"`. |
+| `0.36.0` (unreleased) | [Camera orientation](#source-orientation): fit-gated `source-orientation` and Start-only `source_orientation`. |
 | `0.35.0` (unreleased) | [Picture shape](#picture-shape): fit-gated `picture-shape`, `no-picture-to-match`, optional output lock, active tier and change receipts. |
 | `0.34.0` (unreleased) | [Prepare fence](#prepare-fence): negotiated `prepare_handle`, keyed `prepare-start` and `fence-prepare`. Protocol major unchanged. |
 | `0.27.0` (package not yet assigned) | Wire types for idle per-input meter targets, per-target meter states, mix leg re-binding, the Source and silent Source Start legs, `get-audio-mix` and the session audio report; both feature tokens defined and unadvertised. |

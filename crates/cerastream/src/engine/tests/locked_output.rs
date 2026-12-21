@@ -175,6 +175,13 @@ async fn picture_shape_unavailable_refuses_before_teardown() {
         .unwrap()
         .iter()
         .any(|token| token == "picture-shape"));
+    assert!(!engine
+        .capabilities_impl()
+        .unwrap()
+        .features
+        .unwrap()
+        .iter()
+        .any(|token| token == "source-orientation"));
     let (probe, factory) = lifecycle_probe(Duration::ZERO);
     engine.set_test_session_factory(factory);
     engine.start(race_start_params()).await.unwrap();

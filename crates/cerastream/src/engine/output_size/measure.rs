@@ -23,6 +23,7 @@ const WINDOW: Duration = Duration::from_millis(4850);
 pub(in crate::engine) const SLICE: Duration = Duration::from_millis(15);
 
 pub(in crate::engine) struct Input {
+    pub exact: Option<capture::orientation::ExactMode>,
     pub kind: InputKind,
     pub camera: Option<DiscoveredDevice>,
 }
@@ -34,9 +35,13 @@ impl Engine {
         cameras: &[DiscoveredDevice],
     ) -> Result<Input, EngineError> {
         let intent = capture::capture_intent_from_pipeline(&params.pipeline)?;
-        let requested = resolve_overrides(params)?;
+        let mut requested = resolve_overrides(params)?;
         if let Some((_, kind)) = capture::network_leg(intent) {
-            return Ok(Input { kind, camera: None });
+            return Ok(Input {
+                kind,
+                camera: None,
+                exact: None,
+            });
         }
         if intent == CaptureIntent::TestPattern {
             return Err(EngineError::NoPictureToMatch);
@@ -45,6 +50,8 @@ impl Engine {
             .iter()
             .find(|d| params.input_id.as_ref().is_none_or(|id| id == &d.id))
             .ok_or(EngineError::NoPictureToMatch)?;
+        let exact =
+            capture::orientation::configure(self.platform, params, Some(device), &mut requested)?;
         let kind = capture::resolve_input_kind_in_mode(
             intent,
             device,
@@ -53,6 +60,7 @@ impl Engine {
             capture::requested_capture_mode(params.input_mode)?,
         )?;
         Ok(Input {
+            exact,
             kind,
             camera: Some(device.clone()),
         })
@@ -96,7 +104,7 @@ impl Engine {
         }
         let probe = Probe::new();
         let feed = probe
-            .run(self, input.kind, || {
+            .run(self, input, || {
                 let inner = self.inner.lock();
                 inner
                     .current_record()
@@ -163,12 +171,12 @@ impl InputSlot {
     pub(in crate::engine) async fn read(
         &self,
         engine: &Engine,
-        kind: InputKind,
+        input: Input,
         cancelled: impl Fn() -> bool,
     ) -> Result<Size, EngineError> {
         let probe = Probe::new();
         *self.retained.lock() = Some(Arc::clone(&probe.owner));
-        let result = probe.run(engine, kind, cancelled).await;
+        let result = probe.run(engine, input, cancelled).await;
         self.released();
         result
     }
@@ -192,7 +200,7 @@ impl Probe {
     pub(in crate::engine) async fn run(
         &self,
         engine: &Engine,
-        kind: InputKind,
+        input: Input,
         cancelled: impl Fn() -> bool,
     ) -> Result<Size, EngineError> {
         if cancelled() {
@@ -203,7 +211,7 @@ impl Probe {
         let job = owner.hold_job();
         let mut work = tokio::task::spawn_blocking(move || {
             let _job = job;
-            reader::read(plan, kind, &owner)
+            reader::read(plan, input, &owner)
         });
         loop {
             tokio::select! {
@@ -239,7 +247,7 @@ impl Drop for StartCamera {
 
 impl Engine {
     pub(in crate::engine) fn keep_start_camera(&self, params: &StartParams) -> Option<StartCamera> {
-        if !needs_picture(params) {
+        if !needs_picture(params) && params.orientation_owner.is_none() {
             return None;
         }
         let cameras = self

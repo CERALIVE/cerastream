@@ -5,6 +5,14 @@
 
 use super::framing::CodecConfig;
 
+#[derive(Clone, Default, Debug, PartialEq, serde::Deserialize)]
+pub struct PreviewCapture {
+    pub source_orientation: Option<String>,
+    pub input_mode: Option<String>,
+    pub resolution: Option<String>,
+    pub framerate: Option<f64>,
+}
+
 /// A typed reason the on-demand idle preview could not produce frames for a
 /// connecting client. Emitted as a `{"type":"preview-error","reason":...}` text
 /// frame on the same control channel as `codec-config`; CeraUI (Todo 11) switches
@@ -12,6 +20,7 @@ use super::framing::CodecConfig;
 /// "Connecting…".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewSourceFailure {
+    SourceOrientationUnavailable,
     /// CeraUI has applied no capture device (`start` never carried an `input_id`).
     NoSourceApplied,
     /// The applied `input_id` matches no discovered device — an unknown id, or the
@@ -35,6 +44,7 @@ impl PreviewSourceFailure {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            PreviewSourceFailure::SourceOrientationUnavailable => "source-orientation-unavailable",
             PreviewSourceFailure::NoSourceApplied => "no-source-applied",
             PreviewSourceFailure::SourceUnavailable => "source-unavailable",
             PreviewSourceFailure::DeviceBusy => "device-busy",
@@ -85,6 +95,19 @@ pub enum PreviewActivation {
 /// Activation hook for the shared encode leg. Implemented by the gst director
 /// ([`super::leg`] / the engine's preview director); a no-op in headless tests.
 pub trait LegControl: Send + Sync {
+    /// A warm dial may reuse cached configuration only if its source still matches.
+    fn open_preview(
+        &self,
+        input_id: Option<&str>,
+        _capture: PreviewCapture,
+        activate: bool,
+    ) -> Option<PreviewActivation> {
+        if activate {
+            Some(self.activate(input_id))
+        } else {
+            self.session_failure().map(PreviewActivation::Failed)
+        }
+    }
     /// A consumer connected: bring the shared preview up, previewing the applied
     /// capture device `input_id` (the client's resolved device id, or `None` when
     /// none was applied / a reconnect omitted it). Returns a typed outcome so the

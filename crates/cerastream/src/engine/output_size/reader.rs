@@ -19,7 +19,7 @@ const MISSING: EngineError = EngineError::NoPictureToMatch;
 
 pub(super) fn read(
     plan: PlatformPlan,
-    kind: InputKind,
+    input: super::measure::Input,
     owner: &CaptureRelease,
 ) -> Result<Size, EngineError> {
     owner.admit()?;
@@ -32,12 +32,13 @@ pub(super) fn read(
         .max_buffers(1)
         .build();
     pipeline.add(&sink).map_err(|_| MISSING)?;
+    let kind = input.kind;
     match kind {
         InputKind::SrtIngest { .. } | InputKind::RtmpLocalhost => {
             network_input(&pipeline, &kind, &sink)?;
         }
         _ => {
-            let specs = camera_specs(plan, kind)?;
+            let specs = camera_specs(plan, kind, input.exact)?;
             let mut previous = None;
             for spec in specs {
                 let element = make_from_spec(&spec)?;
@@ -72,7 +73,11 @@ pub(super) fn read(
     .ok_or(MISSING)
 }
 
-fn camera_specs(plan: PlatformPlan, kind: InputKind) -> Result<Vec<ElementSpec>, EngineError> {
+fn camera_specs(
+    plan: PlatformPlan,
+    kind: InputKind,
+    exact: Option<crate::engine::capture::orientation::ExactMode>,
+) -> Result<Vec<ElementSpec>, EngineError> {
     if let (HdmiCaptureRoute::Hdmirx, InputKind::HdmiV4l2 { device }) =
         (hdmi_capture_route(plan, &kind), &kind)
     {
@@ -86,7 +91,7 @@ fn camera_specs(plan: PlatformPlan, kind: InputKind) -> Result<Vec<ElementSpec>,
         InputKind::Camlink { .. } | InputKind::HdmiV4l2 { .. } => None,
         _ => return Err(MISSING),
     };
-    let mut source = SourceSpec::build(kind);
+    let mut source = SourceSpec::build_camera(kind, exact);
     source.elements.extend(parser.map(ElementSpec::new));
     Ok(source.elements)
 }

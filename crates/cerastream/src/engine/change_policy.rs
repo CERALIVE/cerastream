@@ -296,6 +296,21 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     if let Some(input_mode) = delta.input_mode {
         merged.input_mode = input_mode;
     }
+    if let Some(owner) = &mut merged.orientation_owner {
+        if merged.input_id.as_ref().is_none_or(|id| id == &owner.id) {
+            if delta.resolution.is_some() {
+                owner.resolution.clone_from(&delta.resolution);
+            }
+            if delta.framerate.is_some() {
+                owner.framerate = delta.framerate;
+            }
+            if let Some(Some(mode)) = delta.input_mode {
+                owner.family = mode;
+            }
+        } else if delta.input_id.is_some() && delta.input_mode.is_none() {
+            merged.input_mode = None;
+        }
+    }
     if let Some(composition) = &delta.composition {
         merged.composition = composition.clone();
     }

@@ -207,6 +207,13 @@ impl IntentState {
         self.camera_order = self.camera_order.wrapping_add(1);
         self.clear_transaction();
         if let Some(intended) = self.intended.as_mut() {
+            if intended
+                .orientation_owner
+                .as_ref()
+                .is_some_and(|owner| owner.id != input_id)
+            {
+                intended.input_mode = None;
+            }
             intended.input_id = Some(input_id.to_string());
             intended.composition = None;
             self.projection_diverged = true;

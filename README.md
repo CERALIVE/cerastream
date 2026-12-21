@@ -16,6 +16,12 @@ the camera is free.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it.
 
+[Camera orientation](docs/adr/schema.md#source-orientation) [EXISTS; host tests only].
+With `source-orientation`, request landscape or portrait capture on a USB
+camera at Start or when opening an idle preview. This does not rotate the
+picture or change the output shape. A camera may open at a lower resolution
+or frame rate. Only the chosen camera keeps the preference during recovery.
+
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.
 If you keep the backup and change frame rate, the camera keeps its working

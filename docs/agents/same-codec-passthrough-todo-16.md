@@ -5,7 +5,9 @@
 With `video_passthrough: "on"`, vertical bypasses the probe and re-encodes.
 For `match-feed`, each observed sample must confirm the locked width and
 height and a 1/1 pixel aspect ratio. A mismatch selects `caps-change`.
-Widescreen and requests without a shape keep the existing policy below.
+With [source orientation](../adr/schema.md#source-orientation), both camera
+dimensions and rate must match the output, including implicit widescreen.
+Otherwise widescreen and requests without a shape keep the policy below.
 
 A same-codec passthrough graph muxes a compressed UVC capture straight into the
 program with **no decoder and no encoder** — `source → h26xparse(config-interval=-1)

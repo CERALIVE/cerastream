@@ -19,7 +19,7 @@ use cerastream_ipc::messages::{
     PreviewAvailability, PreviewSessionResult, PreviewTier, PreviewTransport,
 };
 
-use super::preview_publish::build_idle_preview_pipeline;
+use super::preview_publish::IdlePlanner;
 use super::Engine;
 
 /// Map a typed remote-session error onto the IPC Tier-1 surface. The frozen
@@ -91,18 +91,12 @@ impl Engine {
         let registry = Arc::clone(&self.device_registry);
         let geometry = self.preview_leg.capture_geometry();
         let plan = self.plan;
-        let builder_publisher = publisher.clone();
-        self.preview_leg.set_idle_builder(Box::new(move |input_id| {
-            let (capture, program) = geometry.snapshot();
-            build_idle_preview_pipeline(
-                &registry,
-                plan,
-                &builder_publisher,
-                input_id,
-                &capture,
-                program,
-            )
-        }));
+        self.preview_leg.set_planner(IdlePlanner {
+            registry,
+            platform: plan,
+            publisher: publisher.clone(),
+            geometry,
+        });
         let _ = self.preview_publisher.set(publisher);
     }
 

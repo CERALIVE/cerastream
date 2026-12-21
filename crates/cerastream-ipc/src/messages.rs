@@ -380,6 +380,23 @@ pub enum PictureShape {
     MatchFeed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceOrientation {
+    Landscape,
+    Portrait,
+}
+
+/// Bound on a fresh Start, never supplied by a client or recomputed on Apply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrientationOwner {
+    pub id: String,
+    pub identity: Option<String>,
+    pub family: CaptureDeviceKind,
+    pub resolution: Option<String>,
+    pub framerate: Option<f64>,
+}
+
 /// `start` params == the unified engine config (`cerastreamConfigSchema`), so the
 /// wire shape and the persisted profile can never drift.
 ///
@@ -441,6 +458,10 @@ pub struct StartParams {
     pub picture_shape: Option<PictureShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_orientation: Option<SourceOrientation>,
+    #[serde(skip)]
+    pub orientation_owner: Option<OrientationOwner>,
 }
 
 /// `start` result (`startResultSchema`).

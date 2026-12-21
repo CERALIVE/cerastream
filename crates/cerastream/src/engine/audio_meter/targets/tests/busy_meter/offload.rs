@@ -57,6 +57,8 @@ fn start_request() -> Value {
 
 fn start_params() -> StartParams {
     StartParams {
+        source_orientation: None,
+        orientation_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "rtmp".to_string(),

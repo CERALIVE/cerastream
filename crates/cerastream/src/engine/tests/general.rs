@@ -196,6 +196,8 @@ fn lifecycle_probe(connect_delay: Duration) -> (LifecycleProbe, Arc<SessionFacto
 
 fn race_start_params() -> StartParams {
     StartParams {
+        source_orientation: None,
+        orientation_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "generic_test_pattern".to_string(),
@@ -228,6 +230,7 @@ fn race_start_params() -> StartParams {
 
 #[path = "attempt_start.rs"]
 mod attempt_start;
+
 #[path = "camera_identity.rs"]
 mod camera_identity;
 #[path = "capture_default_geometry.rs"]
@@ -236,6 +239,8 @@ mod capture_default_geometry;
 mod live_apply_camera_return;
 #[path = "network_default_geometry.rs"]
 mod network_default_geometry;
+#[path = "orientation_preview.rs"]
+mod orientation_preview;
 #[path = "passthrough_probe.rs"]
 mod passthrough_probe;
 #[path = "passthrough_start.rs"]

@@ -25,7 +25,9 @@ use cerastream_core::sources::DiscoveredDevice;
 
 pub(crate) use self::capture_geometry::{describe_geometry, CaptureGeometryStore};
 use super::devices::capture_video_devices;
+use super::preview_publish::{IdleKey, IdlePlanner};
 use super::Engine;
+use cerastream_core::preview::leg_control::PreviewCapture;
 
 /// Builds a fresh standalone idle-preview pipeline (Todo 58) for a specific applied
 /// capture-device id — realized, publisher-attached, and PLAYING — or a typed
@@ -72,15 +74,13 @@ const IDLE_SUSPEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// A capture device opens once, so the two sources never coexist: the engine
 /// calls [`SharedPreviewLeg::enter_session`] before a stream opens the device
 /// (tearing down the idle pipeline) and [`SharedPreviewLeg::leave_session`] after
-/// it stops (re-arming the idle pipeline if a consumer still wants it). Every
-/// method takes the one state lock, so `set_active` (WS thread) and the session
-/// transitions (engine `lifecycle`) are fully serialized — the device handoff has
-/// no race.
+/// it stops (re-arming the idle pipeline if a consumer still wants it).
+/// `idle_ops` serializes handoff and redial while `state` is unlocked for
+/// inventory checks and camera opens.
 pub(crate) struct SharedPreviewLeg {
+    idle_ops: Mutex<()>,
     state: Mutex<SharedPreviewLegState>,
-    /// The capture geometry the idle builder constrains its source to. Behind its
-    /// OWN lock, never [`Self::state`]: `reconcile_idle` invokes the builder WITH
-    /// `state` held, so a geometry read sharing that lock would self-deadlock.
+    /// Independent of camera lifetime so geometry can be read during an open.
     geometry: Arc<CaptureGeometryStore>,
     /// The fMP4 init the LIVE session's sidecar muxer already published. Its
     /// `mp4mux` emits `ftyp`+`moov` once per session, so every preview dial after
@@ -95,6 +95,10 @@ pub(crate) struct SharedPreviewLeg {
 
 #[derive(Default)]
 struct SharedPreviewLegState {
+    planner: Option<Arc<IdlePlanner>>,
+    frame: PreviewCapture,
+    idle_key: Option<IdleKey>,
+    generation: u64,
     /// The program-tap leg (session mode); `None` while idle.
     leg: Option<PreviewLeg>,
     /// The standalone capture pipeline (idle mode); `None` while streaming.
@@ -145,6 +149,7 @@ impl SharedPreviewLeg {
     /// the operator's configuration.
     pub(crate) fn new() -> Self {
         Self {
+            idle_ops: Mutex::default(),
             state: Mutex::default(),
             geometry: Arc::new(CaptureGeometryStore::for_process()),
             session_mse_init: Arc::new(Mutex::new(None)),
@@ -163,6 +168,11 @@ impl SharedPreviewLeg {
     }
 
     /// Wire the idle-pipeline builder (called once the preview publisher is known).
+    pub(super) fn set_planner(&self, planner: IdlePlanner) {
+        self.state.lock().planner = Some(Arc::new(planner));
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_idle_builder(&self, builder: IdlePreviewBuilder) {
         self.state.lock().builder = Some(builder);
     }
@@ -175,6 +185,7 @@ impl SharedPreviewLeg {
     /// is set under the lock first (blocking any concurrent idle rebuild), then the
     /// lock is released for the possibly-blocking NULL join.
     pub(crate) fn enter_session(&self) -> Result<(), CaptureLeaseError> {
+        let _ops = self.idle_ops.lock();
         let idle = {
             let mut state = self.state.lock();
             state.session_active = true;
@@ -228,6 +239,7 @@ impl SharedPreviewLeg {
     /// leg, leave session mode, and re-arm the idle pipeline if a consumer is still
     /// connected. Replaces the old `clear()` — always call this after teardown.
     pub(crate) fn leave_session(&self) {
+        let _ops = self.idle_ops.lock();
         let mut state = self.state.lock();
         state.leg = None;
         state.session_active = false;
@@ -238,6 +250,7 @@ impl SharedPreviewLeg {
     }
 
     pub(in crate::engine) fn refresh_idle(&self) {
+        let _ops = self.idle_ops.lock();
         let mut state = self.state.lock();
         if !state.session_active && state.release_idle() {
             let _ = Self::reconcile_idle(&mut state);
@@ -250,7 +263,9 @@ impl SharedPreviewLeg {
     /// down when no consumer wants frames. Returns the typed failure to surface, or
     /// `None` on success/no-op. A no-op in session mode (the program tap serves
     /// preview then, and the device is unavailable for a second pipeline).
-    fn reconcile_idle(state: &mut SharedPreviewLegState) -> Option<PreviewSourceFailure> {
+    fn reconcile_idle(
+        state: &mut parking_lot::MutexGuard<'_, SharedPreviewLegState>,
+    ) -> Option<PreviewSourceFailure> {
         if state.session_active {
             return None;
         }
@@ -268,16 +283,55 @@ impl SharedPreviewLeg {
             return Some(PreviewSourceFailure::NoSourceApplied);
         };
         // Already previewing exactly this source — keep the warm pipeline.
-        if state.idle.is_some() && state.idle_source.as_deref() == Some(id.as_str()) {
+        let planned = if let Some(planner) = state.planner.clone() {
+            let frame = state.frame.clone();
+            let held = state.idle_held.clone();
+            let previous = state.idle_key.clone();
+            let result = parking_lot::MutexGuard::unlocked(state, || {
+                planner.resolve(&id, &frame, held.as_deref(), previous.as_ref())
+            });
+            match result {
+                Ok((key, device)) => {
+                    if state.idle.is_some() && state.idle_key.as_ref() == Some(&key) {
+                        return None;
+                    }
+                    Some((planner, key, device))
+                }
+                Err(reason) => {
+                    state.idle_key = None;
+                    state.frame = PreviewCapture::default();
+                    if !state.release_idle() {
+                        return state.release_failure();
+                    }
+                    state.last_failure = Some(reason);
+                    return Some(reason);
+                }
+            }
+        } else {
+            None
+        };
+        if planned.is_none()
+            && state.idle.is_some()
+            && state.idle_source.as_deref() == Some(id.as_str())
+        {
             return None;
         }
         // (Re)build for the applied source. Tear down any stale pipeline first.
         if !state.release_idle() {
             return state.release_failure();
         }
-        let builder = state.builder.as_ref()?;
-        match builder(&id) {
+        let outcome = if let Some((planner, key, device)) = planned {
+            let frame = state.frame.clone();
+            let outcome =
+                parking_lot::MutexGuard::unlocked(state, || planner.open(&key, &device, &frame));
+            state.idle_key = Some(key);
+            outcome
+        } else {
+            state.builder.as_ref()?(&id)
+        };
+        match outcome {
             IdleBuildOutcome::Built(pipeline, held) => {
+                state.generation = state.generation.wrapping_add(1);
                 state.idle = Some(pipeline);
                 state.idle_source = Some(id);
                 state.idle_held = held;
@@ -310,6 +364,7 @@ impl SharedPreviewLeg {
     /// own doing (see `engine::held_devices`), it holds no v4l2 fd to leak, and
     /// tearing down on it would kill every healthy UVC preview.
     pub(crate) fn release_vanished_idle(&self, present: &[String]) -> bool {
+        let _ops = self.idle_ops.lock();
         let idle = {
             let mut state = self.state.lock();
             state.poll_retiring();
@@ -402,9 +457,30 @@ impl LegControl for SharedPreviewLeg {
     }
 
     fn activate(&self, input_id: Option<&str>) -> PreviewActivation {
+        self.open_preview(input_id, PreviewCapture::default(), true)
+            .unwrap_or(PreviewActivation::Active)
+    }
+
+    fn open_preview(
+        &self,
+        input_id: Option<&str>,
+        capture: PreviewCapture,
+        activate: bool,
+    ) -> Option<PreviewActivation> {
+        let _ops = self.idle_ops.lock();
         let mut state = self.state.lock();
+        if state.session_active && !activate {
+            return state.session_failure.map(PreviewActivation::Failed);
+        }
+        let generation = state.generation;
+        if !state.session_active {
+            state.frame = capture;
+        }
         if let Some(id) = input_id {
             if state.applied_source.as_deref() != Some(id) {
+                if state.session_active {
+                    state.frame = PreviewCapture::default();
+                }
                 state.applied_source = Some(id.to_owned());
             }
             state.last_failure = None;
@@ -414,10 +490,12 @@ impl LegControl for SharedPreviewLeg {
         // rather than an empty feed or a spurious idle-pipeline build.
         if state.passthrough_active {
             state.last_failure = Some(PreviewSourceFailure::PassthroughActive);
-            return PreviewActivation::Failed(PreviewSourceFailure::PassthroughActive);
+            return Some(PreviewActivation::Failed(
+                PreviewSourceFailure::PassthroughActive,
+            ));
         }
         if let Some(reason) = state.session_failure {
-            return PreviewActivation::Failed(reason);
+            return Some(PreviewActivation::Failed(reason));
         }
         // A live session's program tap is already publishing: this only re-opens
         // the valve in front of it, and its sidecar muxer will not emit a second
@@ -426,13 +504,18 @@ impl LegControl for SharedPreviewLeg {
             if let Err(error) = leg.activate() {
                 cerastream_core::jlog!(Error, "preview activation refused: {error}");
                 state.last_failure = Some(PreviewSourceFailure::PipelineFailed);
-                return PreviewActivation::Failed(PreviewSourceFailure::PipelineFailed);
+                return Some(PreviewActivation::Failed(
+                    PreviewSourceFailure::PipelineFailed,
+                ));
             }
-            return PreviewActivation::Resumed(self.session_mse_init.lock().clone());
+            return Some(PreviewActivation::Resumed(
+                self.session_mse_init.lock().clone(),
+            ));
         }
         match Self::reconcile_idle(&mut state) {
-            Some(failure) => PreviewActivation::Failed(failure),
-            None => PreviewActivation::Active,
+            Some(failure) => Some(PreviewActivation::Failed(failure)),
+            None if !activate && generation == state.generation => None,
+            None => Some(PreviewActivation::Active),
         }
     }
 
@@ -441,6 +524,7 @@ impl LegControl for SharedPreviewLeg {
     }
 
     fn deactivate(&self) {
+        let _ops = self.idle_ops.lock();
         let mut state = self.state.lock();
         state.active = false;
         if let Some(leg) = state.leg.as_mut() {

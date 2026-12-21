@@ -5,6 +5,19 @@ portrait program. A 1440x1080 program previews at 480x360. Without a shape
 request the preview keeps its original 640x360 box. The idle preview uses
 the last program shape in memory, separately from the camera mode.
 
+With the `source-orientation` feature the idle WebSocket accepts the current
+camera settings before the first stream. For example:
+
+```json
+{"action":"start","tier":"webcodecs","input_id":"front","input_mode":"mjpeg","source_orientation":"portrait","resolution":"1920x1080","framerate":60}
+```
+
+Use the same [camera ceilings](adr/schema.md#source-orientation) as Start.
+The server checks the device and deliverable mode again on a warm redial.
+Only the same camera, format, orientation, size and rate can reuse the open
+camera. If the family has no mode in the requested orientation, the server
+reports `source-orientation-unavailable`. These fields never edit a stream.
+
 On a resize, connected WebCodecs viewers receive a new `codec-config`
 with the negotiated dimensions. The engine omits `description`: the
 Annex-B chunks carry parameter sets in-band, while an avcC description

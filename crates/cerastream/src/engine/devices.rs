@@ -532,8 +532,11 @@ impl Engine {
                 )
                 .into_iter()
                 .filter(|feature| {
-                    feature != cerastream_ipc::constants::PICTURE_SHAPE_FEATURE
-                        || super::output_size::available(self.platform)
+                    !matches!(
+                        feature.as_str(),
+                        cerastream_ipc::constants::PICTURE_SHAPE_FEATURE
+                            | cerastream_ipc::constants::SOURCE_ORIENTATION_FEATURE
+                    ) || super::output_size::available(self.platform)
                 })
                 .filter(|feature| {
                     audio_mix_ready

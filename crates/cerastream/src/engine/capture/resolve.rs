@@ -78,7 +78,12 @@ pub(crate) fn resolve_input_kind_in_mode(
     video: VideoCodec,
     mode: Option<CaptureFamily>,
 ) -> Result<InputKind, EngineError> {
-    if let Some(family) = mode {
+    let bound = super::orientation::bound(overrides, device).map(|p| match p.media {
+        "video/x-h264" => CaptureFamily::UvcH264,
+        "video/x-h265" => CaptureFamily::UvcH265,
+        _ => CaptureFamily::Mjpeg,
+    });
+    if let Some(family) = bound.or(mode) {
         if matches!(intent, CaptureIntent::TestPattern) {
             return Err(EngineError::ParamsInvalid(
                 "test-pattern intent has no discoverable capture device".to_string(),

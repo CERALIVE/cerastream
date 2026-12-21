@@ -56,6 +56,8 @@ fn composition(secondary_input_id: &str, layout: CompositionLayout) -> Compositi
 
 fn start_params(composition: CompositionConfig) -> StartParams {
     StartParams {
+        source_orientation: None,
+        orientation_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "hdmi".to_string(),

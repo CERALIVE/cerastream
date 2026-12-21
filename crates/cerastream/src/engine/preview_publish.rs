@@ -30,7 +30,7 @@ use cerastream_core::sources::{
 #[cfg(test)]
 use cerastream_hal::HardwareKind;
 
-use super::capture::{resolve_input_kind, CaptureIntent};
+use super::capture::CaptureIntent;
 use super::devices::capture_video_devices;
 use super::held_devices::{moved_route, releases_v4l2_node};
 use super::platform_plan::PlatformPlan;
@@ -290,6 +290,10 @@ pub(crate) fn select_idle_device<'a>(
 /// elsewhere is [`PreviewSourceFailure::DeviceBusy`]; any other build/PLAYING error
 /// is [`PreviewSourceFailure::PipelineFailed`] — the connecting client sees a typed
 /// failure frame, never a silent first-device fallback.
+mod request;
+pub(super) use request::{IdleKey, IdlePlanner};
+
+#[cfg(test)]
 pub(crate) fn build_idle_preview_pipeline(
     registry: &std::sync::Mutex<DeviceRegistry>,
     plan: PlatformPlan,
@@ -313,6 +317,15 @@ pub(crate) fn build_idle_preview_pipeline(
         };
     // A verified camera that has left its attachment is not opened through its old
     // route, which names nothing now or another unit: discovery lists it again.
+    open_idle(publisher, device, spec, held_kind)
+}
+
+fn open_idle(
+    publisher: &broadcast::Sender<PreviewEvent>,
+    device: &DiscoveredDevice,
+    spec: cerastream_core::graph::GraphSpec,
+    held_kind: InputKind,
+) -> IdleBuildOutcome {
     if moved_route(&spec, device).is_some() {
         return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable);
     }
@@ -344,7 +357,7 @@ pub(crate) fn build_idle_preview_pipeline(
 
 /// Present the shared resolver with scalar modes from individual structures.
 /// Never borrow a rate from another size to fill in a width list.
-fn idle_camera(
+pub(super) fn idle_camera(
     device: &DiscoveredDevice,
     deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> DiscoveredDevice {
@@ -473,6 +486,7 @@ fn plan_idle_preview(
     plan_idle_preview_with(device, plan, geometry, None, probe_deliverable_modes)
 }
 
+#[cfg(test)]
 fn plan_idle_preview_with(
     device: &DiscoveredDevice,
     plan: PlatformPlan,
@@ -480,20 +494,37 @@ fn plan_idle_preview_with(
     program: Option<(u32, u32)>,
     deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> Result<(cerastream_core::graph::GraphSpec, InputKind), PreviewSourceFailure> {
-    // Idle preview always re-encodes to H.264 for the WS tap, so the output codec
-    // here does not affect the picked capture kind; H.264 keeps the prior behavior.
-    let mut kind = resolve_input_kind(CaptureIntent::Auto, device, geometry, VideoCodec::H264)
-        .map_err(|_| PreviewSourceFailure::SourceUnavailable)?;
-    let adjusted = idle_geometry(device, &mut kind, geometry, deliverable);
+    let key = request::resolve_key(
+        device,
+        plan,
+        &Default::default(),
+        geometry.clone(),
+        program,
+        deliverable,
+    )?;
+    finish_plan(device, plan, program, key.kind, key.adjusted, key.exact)
+}
+
+fn finish_plan(
+    device: &DiscoveredDevice,
+    plan: PlatformPlan,
+    program: Option<(u32, u32)>,
+    kind: InputKind,
+    adjusted: Overrides,
+    exact: Option<super::capture::orientation::ExactMode>,
+) -> Result<(cerastream_core::graph::GraphSpec, InputKind), PreviewSourceFailure> {
     let decoder =
         resolve_leg_decoder(&kind, plan.kind).map_err(|_| PreviewSourceFailure::PipelineFailed)?;
     cerastream_core::jlog!(
         Info,
         "idle preview on {}: capture geometry {}",
         device.id,
-        describe_geometry(&adjusted)
+        exact.map_or_else(
+            || describe_geometry(&adjusted),
+            |mode| format!("{}x{}@{}", mode.size.0, mode.size.1, mode.fps())
+        )
     );
-    let source = SourceSpec::build(kind.clone());
+    let source = SourceSpec::build_camera(kind.clone(), exact);
     let (width, height) = preview_size(program);
     let resolution = resolve_preview_at(
         preview_capability(plan.kind),
@@ -951,6 +982,8 @@ mod tests {
     fn a_configured_start_leaves_the_idle_preview_following_720p() {
         let _ = gst::init();
         let params = StartParams {
+            source_orientation: None,
+            orientation_owner: None,
             locked_size: None,
             picture_shape: None,
             pipeline: "libuvch264".to_string(),

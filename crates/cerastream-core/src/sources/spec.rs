@@ -147,6 +147,11 @@ impl SourceSpec {
     /// Build the source leg for `kind`.
     #[must_use]
     pub fn build(kind: InputKind) -> Self {
+        Self::build_camera(kind, None)
+    }
+
+    #[must_use]
+    pub fn build_camera(kind: InputKind, mode: Option<CameraMode>) -> Self {
         match &kind {
             InputKind::HdmiV4l2 { device } => {
                 let src = ElementSpec::new("v4l2src")
@@ -170,7 +175,10 @@ impl SourceSpec {
                 if let Some(dev) = device {
                     src = src.prop("device", dev.clone());
                 }
-                let caps = ElementSpec::caps(&jpeg_caps(*resolution, *framerate));
+                let caps = ElementSpec::caps(&mode.map_or_else(
+                    || jpeg_caps(*resolution, *framerate),
+                    |m| m.caps("image/jpeg"),
+                ));
                 Self {
                     kind: kind.clone(),
                     elements: vec![src, caps],
@@ -189,7 +197,10 @@ impl SourceSpec {
                 if let Some(i) = index {
                     src = src.prop("index", i.clone());
                 }
-                match h264_caps(*resolution, *framerate, *profile_high) {
+                match mode
+                    .map(|m| m.caps("video/x-h264"))
+                    .or_else(|| h264_caps(*resolution, *framerate, *profile_high))
+                {
                     Some(caps) => Self {
                         kind: kind.clone(),
                         elements: vec![src, ElementSpec::caps(&caps)],
@@ -209,7 +220,10 @@ impl SourceSpec {
                 if let Some(i) = index {
                     src = src.prop("index", i.clone());
                 }
-                match h265_caps(*resolution, *framerate) {
+                match mode
+                    .map(|m| m.caps("video/x-h265"))
+                    .or_else(|| h265_caps(*resolution, *framerate))
+                {
                     Some(caps) => Self {
                         kind: kind.clone(),
                         elements: vec![src, ElementSpec::caps(&caps)],
@@ -373,6 +387,26 @@ fn link(from: usize, to: usize) -> Link {
         from_pad: None,
         to,
         to_pad: None,
+    }
+}
+
+/// An advertised tuple, independent of the program resolution ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraMode {
+    pub size: (u32, u32),
+    pub rate: (u32, u32),
+}
+
+impl CameraMode {
+    fn caps(self, media: &str) -> String {
+        let (w, h) = self.size;
+        let (n, d) = self.rate;
+        format!("{media},width={w},height={h},framerate={n}/{d}")
+    }
+
+    #[must_use]
+    pub fn fps(self) -> f64 {
+        f64::from(self.rate.0) / f64::from(self.rate.1)
     }
 }
 

@@ -479,6 +479,8 @@ fn planned_factory(plans: Vec<SessionPlan>) -> (Arc<SessionFactory>, Arc<Counts>
 
 fn start_params() -> StartParams {
     StartParams {
+        source_orientation: None,
+        orientation_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "generic_test_pattern".to_string(),

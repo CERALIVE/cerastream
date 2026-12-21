@@ -91,10 +91,33 @@ impl Session {
     /// The active leg's real source mode, when it is a real capture leg. Absent
     /// for standby, synthetic and network legs (none of which carry a
     /// [`super::capture::source_mode::SourceMode`]).
-    fn active_source_mode(&self) -> Option<ActiveSourceMode> {
+    pub(super) fn active_source_mode(&self) -> Option<ActiveSourceMode> {
         let leg = self.legs.iter().find(|leg| leg.id == self.active)?;
         if !leg.is_capture {
             return None;
+        }
+        if self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.builds.get(&leg.id))
+            .and_then(|b| b.leg_build().overrides.camera.as_ref())
+            .is_some_and(|p| {
+                p.id == leg.id
+                    || leg.held_device.as_deref().is_some_and(|d| {
+                        p.identity.is_some()
+                            && p.identity == super::capture::orientation::identity(d)
+                    })
+            })
+        {
+            let (width, height, framerate) = super::session_switch::negotiated_capture_mode(leg)?;
+            return Some(ActiveSourceMode {
+                input_id: leg.id.clone(),
+                width,
+                height,
+                framerate,
+                retimed: (framerate - self.encode_framerate).abs() > 0.01,
+                rescaled: self.encode_resolution != format!("{width}x{height}"),
+            });
         }
         let mode = leg.source_mode?;
         let (width, height) = mode.resolution.dims();

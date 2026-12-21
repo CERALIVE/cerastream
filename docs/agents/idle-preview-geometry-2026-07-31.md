@@ -60,14 +60,12 @@ and the difference is intentional: a rollback target must have proven itself on
 THIS boot, a preview hint need not. A missing or unwritable state directory is
 never fatal — it degrades to in-memory and says so on stderr.
 
-### The gap this does NOT close
+### First preview and warm redial
 
-The engine only learns geometry from `start`/`change-config`, and `change-config`
-requires `Streaming`. An operator who changes resolution while IDLE and never
-streams leaves the engine on the previous value (stale, but still far closer to
-intent than camera-maximum). Closing it needs `resolution`/`framerate` on a wire
-message the engine accepts while idle — `reload-config` is the natural home — plus
-the matching CeraUI emit. Additive on both sides; not done here.
+The [WebSocket Start frame](../PREVIEW.md) can supply the camera settings
+directly. `preview_publish/request.rs` resolves them against current inventory
+before opening or reusing a camera. The legacy geometry store remains the
+fallback for a client that sends no settings.
 
 ### Proving it
 

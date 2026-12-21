@@ -29,6 +29,34 @@ fn portrait(engine: &Engine, params: &StartParams) -> Result<Session, EngineErro
 }
 
 #[test]
+fn orientation_selects_exact_mjpeg_portrait_without_changing_the_program() {
+    let (engine, mut params, _) = fixture();
+    let device = camera(
+        "/dev/video7",
+        &[("image/jpeg", 1080, 1920), ("video/x-h264", 1920, 1080)],
+    );
+    discover(&engine, &[&device]);
+    params.input_mode = Some(CaptureDeviceKind::Mjpeg);
+    let mut wire = serde_json::to_value(params).unwrap();
+    wire["source_orientation"] = serde_json::json!("portrait");
+    let mut session = engine
+        .build_session(&serde_json::from_value(wire).unwrap())
+        .unwrap();
+    let build = session.rebind.as_ref().unwrap().builds[&device.id].leg_build();
+    let spec = capture_leg_spec(&build, &device).unwrap();
+    let output = session.encode_resolution.clone();
+    session.pipeline.set_state(gst::State::Null).unwrap();
+    session.teardown();
+    let src = spec.role_index(Role::VideoSource).unwrap();
+    let filter = spec.links.iter().find(|link| link.from == src).unwrap().to;
+    assert_eq!(
+        spec.elements[filter].prop_value("caps"),
+        Some("image/jpeg,width=1080,height=1920,framerate=30/1")
+    );
+    assert_eq!(output, "1920x1080");
+}
+
+#[test]
 fn portrait_output_preserves_camera_caps_and_idle_geometry() {
     let (engine, params, device) = fixture();
     let mut session = portrait(&engine, &params).expect("camera build");

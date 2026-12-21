@@ -175,6 +175,7 @@ impl Engine {
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
         self.lifecycle_jobs.check_open()?;
+        self.prepare_orientation(&mut params)?;
         self.lock_output(&mut params)?;
         {
             let mut inner = self.inner.lock();
@@ -211,7 +212,10 @@ impl Engine {
                 resume.await.expect("resume validation");
             }
         }
-        let binding = match self.lock_output(&mut params) {
+        let binding = match self
+            .prepare_orientation(&mut params)
+            .and_then(|()| self.lock_output(&mut params))
+        {
             Err(error) => Err(error),
             Ok(()) => match proofs {
                 Some(proofs) => self.bind_mic_start(&params, proofs).await,

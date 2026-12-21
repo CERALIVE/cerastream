@@ -71,7 +71,11 @@ mod encoder {
             TEMPLATES.get_or_init(|| {
                 [
                     ("sink", gst::PadDirection::Sink, TICK.parse().unwrap()),
-                    ("src", gst::PadDirection::Src, ANY_CODEC.parse().unwrap()),
+                    (
+                        "src",
+                        gst::PadDirection::Src,
+                        "video/x-h264;video/x-h265;image/jpeg".parse().unwrap(),
+                    ),
                 ]
                 .map(|(name, direction, caps): (_, _, gst::Caps)| {
                     gst::PadTemplate::new(name, direction, gst::PadPresence::Always, &caps).unwrap()

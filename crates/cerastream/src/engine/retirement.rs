@@ -856,6 +856,17 @@ pub(super) struct SessionPreviewControl {
 }
 
 impl LegControl for SessionPreviewControl {
+    fn open_preview(
+        &self,
+        input_id: Option<&str>,
+        capture: cerastream_core::preview::leg_control::PreviewCapture,
+        activate: bool,
+    ) -> Option<PreviewActivation> {
+        if self.inner.lock().retiring.is_some() {
+            return Some(PreviewActivation::Failed(PreviewSourceFailure::DeviceBusy));
+        }
+        self.preview.open_preview(input_id, capture, activate)
+    }
     fn activate(&self, input_id: Option<&str>) -> PreviewActivation {
         if self.inner.lock().retiring.is_some() {
             return PreviewActivation::Failed(PreviewSourceFailure::DeviceBusy);

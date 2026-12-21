@@ -718,6 +718,23 @@ impl Engine {
                     selected,
                     ..original
                 };
+                let mut request = original.overrides.clone();
+                if let Some(owner) = request
+                    .camera
+                    .as_mut()
+                    .filter(|p| p.id == route_id && p.id != device.id)
+                {
+                    if owner.identity.is_none()
+                        || owner.identity != super::capture::orientation::identity(device)
+                    {
+                        continue;
+                    }
+                    owner.id.clone_from(&device.id);
+                }
+                let source_build = CaptureLegBuild {
+                    overrides: &request,
+                    ..source_build
+                };
                 let (overrides, source_mode) = source_build.per_device(device);
                 let adjusted_build = CaptureLegBuild {
                     overrides: &overrides,

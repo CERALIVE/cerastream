@@ -71,7 +71,7 @@ impl DeliverableVerdict {
     /// returned nothing for is NOT a verdict that it has no modes, and applying
     /// the module's asymmetry per media type keeps its advertised ladder.
     #[must_use]
-    fn judges(&self, media_type: &str) -> bool {
+    pub fn judges(&self, media_type: &str) -> bool {
         self.scope.iter().any(|m| m == media_type)
             && self.accepted.iter().any(|e| e.media_type == media_type)
     }
