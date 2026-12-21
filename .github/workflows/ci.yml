@@ -163,7 +163,7 @@ jobs:
       # ~73s → ~27s in PR-fast mode. `.config/nextest.toml` pins the timing-sensitive
       # engine soaks to a single-threaded group and retries them under load. Prebuilt
       # binary (not `cargo install` from source) — fast, reproducible.
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-nextest
 
@@ -493,7 +493,7 @@ jobs:
           cache: false
 
       # Prebuilt binaries (NOT `cargo install` from source) — fast, reproducible.
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit,cargo-deny
 
