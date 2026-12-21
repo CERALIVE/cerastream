@@ -8,8 +8,9 @@ use cerastream_ipc::events::{FailoverRatePolicy, TransitionKind};
 
 pub(super) struct Route {
     pub previous: StartParams,
-    destination: Option<String>,
+    same_family: bool,
     previous_origin: Option<ActiveIntent>,
+    preset_owner: Option<String>,
     rejoined: Option<(ActiveIntent, std::time::Instant)>,
     failover: Option<rate_adapt::AutomaticFailover>,
     recovering: bool,
@@ -56,22 +57,29 @@ pub(super) fn select(
     let pick = delta.input_id.as_ref().and_then(|pick| pick.as_ref());
     if same_family {
         if let Some(id) = pick {
-            if !session
-                .legs
-                .iter()
-                .any(|leg| leg.is_capture && leg.id == *id)
-            {
+            // A rebuild may open a newly discovered camera. Only a pad switch
+            // is restricted to legs already open on this graph.
+            if !inner.rebuild_cameras.iter().any(|camera| camera.id == *id) {
                 return Err(EngineError::DeviceNotFound(id.clone()));
             }
         }
     }
-    let recovering = adapted || session.automatic_failover.is_some();
+    let failover = session.automatic_failover.as_ref().filter(|event| {
+        event.input_id == session.active
+            && ctx
+                .operator_active
+                .as_ref()
+                .is_some_and(|origin| origin.id != session.active)
+    });
+    let recovering = adapted || failover.is_some();
     let mut previous = running.clone();
-    if recovering {
+    // switch-input changes the pad without rebuilding current_params.
+    if session
+        .legs
+        .iter()
+        .any(|leg| leg.is_capture && leg.id == session.active)
+    {
         previous.input_id = Some(session.active.clone());
-        if previous.locked_size.is_none() && previous.resolution.is_none() {
-            previous.resolution = Some(session.encode_resolution.clone());
-        }
     }
     Ok(Some(Route {
         queued_backup: inner
@@ -82,13 +90,17 @@ pub(super) fn select(
             .map(|r| r.projection.clone()),
         recovering,
         previous,
-        destination: same_family.then(|| pick.cloned().unwrap_or_else(|| session.active.clone())),
+        same_family,
         previous_origin: ctx.operator_active.clone(),
+        preset_owner: ctx
+            .builds
+            .get(&session.active)
+            .and_then(|build| build.leg_build().selected.map(str::to_owned)),
         rejoined: inner
             .rate_adapt_origin
             .as_ref()
             .and_then(|origin| Some((origin.clone(), *ctx.committed_at.get(&origin.id)?))),
-        failover: session.automatic_failover.clone(),
+        failover: failover.cloned(),
         retain: recovering && same_family && pick.is_none(),
     }))
 }
@@ -97,14 +109,17 @@ impl Route {
     pub(super) fn is_recovering(&self) -> bool {
         self.recovering
     }
-    // In the five-second dwell the active camera still needs its own
-    // (smaller) source mode, not the missing primary's requested preset.
-    pub(super) fn mode_owner(&self, rollback: bool) -> Option<String> {
-        self.failover.as_ref()?;
-        self.previous_origin
+    // A pad switch changes the live input, not the leg's capture preset.
+    // Keep its proven per-device negotiation when rebuilding the same leg.
+    pub(super) fn mode_owner(&self, params: &StartParams) -> Option<String> {
+        self.preset_owner
             .as_ref()
-            .filter(|_| rollback || self.retain)
-            .map(|origin| origin.id.clone())
+            .filter(|_| {
+                params.input_id == self.previous.input_id
+                    && params.input_mode == self.previous.input_mode
+                    && params.pipeline == self.previous.pipeline
+            })
+            .cloned()
     }
 
     pub(super) fn candidate(
@@ -112,9 +127,9 @@ impl Route {
         delta: &ChangeConfigParams,
         intended: &mut StartParams,
     ) -> Result<StartParams, EngineError> {
-        let Some(destination) = &self.destination else {
+        if !self.same_family {
             return Ok(intended.clone());
-        };
+        }
         let mut next = if self.retain {
             merge_delta(&self.previous, delta)
         } else {
@@ -129,8 +144,10 @@ impl Route {
                 next.resolution.clone_from(&self.previous.resolution);
             }
         }
-        if self.retain || delta.input_id.is_some() {
-            next.input_id = Some(destination.clone());
+        // The intended selection (including explicit auto) already came from
+        // merge_delta. Only a temporary recovery projection needs a pinned leg.
+        if self.retain {
+            next.input_id.clone_from(&self.previous.input_id);
         }
         if let Some(queued) = self.queued_backup.as_mut().filter(|_| self.retain) {
             let mode = super::super::session::resolve_overrides(queued)?;

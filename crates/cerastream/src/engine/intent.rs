@@ -144,6 +144,9 @@ impl Suspension {
 #[derive(Debug, Default)]
 pub(crate) struct IntentState {
     live_order: LiveOrder,
+    /// A repeated manual pick is still a new decision, even on the same id.
+    pub(super) camera_order: u64,
+    pub(super) route_reserved: bool,
     /// What the operator most recently asked for, via `start` or `change-config`.
     /// `None` only before the first `start` of this process. NEVER written by an
     /// internal transition.
@@ -201,6 +204,7 @@ impl IntentState {
     /// composition — a manual source switch is a strictly simpler intent than
     /// whatever composition the operator had configured.
     pub(crate) fn on_switch_input(&mut self, input_id: &str) {
+        self.camera_order = self.camera_order.wrapping_add(1);
         self.clear_transaction();
         if let Some(intended) = self.intended.as_mut() {
             intended.input_id = Some(input_id.to_string());

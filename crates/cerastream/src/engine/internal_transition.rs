@@ -165,6 +165,7 @@ impl Drop for InternalClaim<'_> {
             return;
         }
         inner.capture_transition = None;
+        inner.intent.route_reserved = false;
         inner.change_in_flight = false;
         inner.rebuild_cameras = Vec::new();
         super::authority::publish_authority(&self.bus, &inner);
@@ -327,7 +328,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         #[cfg(test)]
         clear_barrier: None,
     };
-    let request = {
+    let (request, camera_order) = {
         let mut inner = engine.inner.lock();
         inner.transition_scheduled = false;
         if inner.change_in_flight || inner.retiring.is_some() || inner.operator_stop_matched() {
@@ -356,7 +357,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         engine.publish_authority(&inner);
         #[cfg(test)]
         super::config_change::change_panic(&engine, "internal-claimed");
-        request
+        (request, inner.intent.camera_order)
     };
     #[cfg(test)]
     {
@@ -369,7 +370,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     // A stop() may have won the lifecycle race while we waited for it.
     let on_air = {
         let mut inner = engine.inner.lock();
-        if inner.state != StreamState::Streaming || inner.counter != request.generation {
+        if inner.state != StreamState::Streaming
+            || inner.counter != request.generation
+            || inner.intent.camera_order != camera_order
+        {
             return;
         }
         let Some(session) = inner.session.as_ref() else {
@@ -395,6 +399,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             return;
         }
         // Every other camera is still in discovery, which must not delay the teardown.
+        inner.intent.route_reserved = true;
         inner.rebuild_cameras = held;
         inner
             .adapted_backup()

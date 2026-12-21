@@ -73,6 +73,14 @@ program black, including safe harbor, Apply refuses before teardown without
 touching the queue or the rejoin roster. Initial Start still requires a camera.
 These rules do not turn a failed teardown or an unplayable rollback into success.
 
+A pad switch writes the live camera and operator choice together. Repeating
+that choice still supersedes a waiting Adapt or Restore. Apply takes the live
+camera snapshot after acquiring lifecycle. From route admission through the
+outcome gate, the rebuild owns camera selection and rejects competing switches.
+A full rebuild uses discovery plus held devices, not just the open pads. With
+no requested resolution, a camera pick uses that camera's default for unlocked
+output. Encoded dimensions are never a request to capture at that size.
+
 On a stream with a picture lock, a slower backup never enlarges the output.
 An edit that keeps the backup applies to its running camera and to the future
 primary separately. The backup stays rejoinable and the primary remains the

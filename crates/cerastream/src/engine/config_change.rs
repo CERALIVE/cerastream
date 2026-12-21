@@ -164,6 +164,7 @@ impl Drop for ChangeClaim {
         let mut inner = self.inner.lock();
         terminal::release_change(&self.bus, &mut inner, attempt);
         inner.change_in_flight = false;
+        inner.intent.route_reserved = false;
         inner.rebuild_cameras = Vec::new();
         inner.rebuild_mode_owner = None;
         super::authority::publish_authority(&self.bus, &inner);
@@ -174,7 +175,7 @@ impl Engine {
     /// Awaited straight through: never wrap it in a `timeout`, `select!` or abort.
     pub(crate) async fn change_config_impl(
         &self,
-        delta: ChangeConfigParams,
+        mut delta: ChangeConfigParams,
     ) -> Result<ChangeConfigResult, EngineError> {
         if delta.is_empty() {
             return Err(EngineError::ParamsInvalid(
@@ -198,7 +199,7 @@ impl Engine {
         // Claim the transaction BEFORE reaching for the lifecycle mutex. Queueing a
         // second change behind the first would double the worst-case bound the
         // orchestrator sizes on, so a concurrent change is refused, not delayed.
-        let (attempt_id, base, claimed, generation, suspension, live_composition, mut route) = {
+        let (attempt_id, base, claimed, generation, suspension, live_composition, camera_order) = {
             let mut inner = self.inner.lock();
             if inner.stop_cuts_in(super::authority::CutIn::Apply)
                 || delta
@@ -217,8 +218,16 @@ impl Engine {
             let Some(running) = inner.current_params.as_ref() else {
                 return Err(EngineError::NotStreaming);
             };
-            let route = recovery::select(&inner, &delta)?;
             let base = inner.intent.merge_base(running);
+            let camera_order = inner
+                .session
+                .as_ref()
+                .and_then(|s| s.rebind.as_ref())
+                .filter(|_| {
+                    base.composition.is_none()
+                        && delta.composition.as_ref().is_none_or(Option::is_none)
+                })
+                .map(|_| inner.intent.camera_order);
             let suspension = inner.intent.suspension;
             let live_composition =
                 suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
@@ -260,14 +269,33 @@ impl Engine {
                 inner.counter,
                 suspension,
                 live_composition,
-                route,
+                camera_order,
             )
         };
         #[cfg(test)]
         terminal::reach_claimed(self).await;
         let mut cameras = self.present_devices();
         cameras.retain(|device| device.kind == DeviceKind::Video);
-        self.inner.lock().rebuild_cameras = cameras;
+        // Camera-only rebuilds need no composition READY trial. Take lifecycle
+        // before selecting the route, so a pick during the wait wins.
+        lifecycle = if camera_order.is_some() {
+            Some(self.lifecycle.lock().await)
+        } else {
+            None
+        };
+        let mut route = {
+            let mut inner = self.inner.lock();
+            if inner.counter != generation || inner.operator_stop_matched() {
+                return Err(EngineError::NotStreaming);
+            }
+            if camera_order.is_some_and(|order| order != inner.intent.camera_order) {
+                delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
+            }
+            inner.rebuild_cameras = cameras;
+            let route = recovery::select(&inner, &delta)?;
+            inner.intent.route_reserved = route.is_some();
+            route
+        };
 
         let mut merged = merge_delta(&base, &delta);
         if merged.picture_shape.is_some() {
@@ -330,7 +358,9 @@ impl Engine {
         }
 
         let deadlines = *self.change_deadlines.lock();
-        lifecycle = Some(self.lifecycle.lock().await);
+        if lifecycle.is_none() {
+            lifecycle = Some(self.lifecycle.lock().await);
+        }
         self.lifecycle_jobs.check_open()?;
         // A `stop` may have won the lifecycle race while we waited for it: its
         // verdict refuses `applying`, which otherwise goes out in this section.
@@ -477,7 +507,7 @@ impl Engine {
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
             let mut inner = self.inner.lock();
-            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(false));
+            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&projection));
             let planned = projection.input_id.clone();
             for params in [&mut intended, &mut projection] {
                 inner.intent.carry_live(claimed.as_ref(), params);
@@ -649,7 +679,7 @@ impl Engine {
         };
         let (retired, same_binding) = {
             let mut inner = self.inner.lock();
-            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(true));
+            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&good.params));
             let current = &inner.intent.bound_audio;
             let same = match (current, &good.bound_audio) {
                 (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),

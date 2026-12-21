@@ -12,6 +12,8 @@ but never enlarge it. The engine does not yet advertise the feature or measure a
 
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.
+Apply can open a newly listed camera. Clear the selection to let the engine
+choose automatically. A quick switch requires an already open camera.
 While camera loss leaves the program black, Apply asks you to try again and
 keeps the stream waiting for a camera.
 

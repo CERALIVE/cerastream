@@ -347,7 +347,10 @@ teardown with `cerastream.params.invalid` and the message `no camera is
 available; try again when video returns`. The stream keeps waiting. An accepted
 camera pick replaces automatic return to another camera; other edits preserve
 recovery with the accepted settings. Rollback restores the prior live camera
-and output size.
+and output size. `change-config` can select a newly listed device before it has
+an open leg. `input_id: null` clears the explicit choice. `switch-input` needs
+an open leg and returns `cerastream.state.already_streaming` if a rebuild
+already owns the camera route. Retry after the rebuild settles.
 
 A shape change computes a new lock. Changing only the resolution refits the
 locked shape into the new tier, rounding down to even pixels and filling the

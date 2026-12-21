@@ -389,3 +389,6 @@ async fn accepted_pick_survives_the_restore_deadline() {
         engine.stop(None).await.unwrap();
     }
 }
+
+#[path = "camera_selection.rs"]
+mod camera_selection;

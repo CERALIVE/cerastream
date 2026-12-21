@@ -113,3 +113,69 @@ impl Session {
         }
     }
 }
+
+impl super::Inner {
+    /// A switch is acknowledged only if it owns the live pad. Once teardown
+    /// is admitted the replacement owns it through its outcome gate.
+    pub(super) fn switch_live_input(
+        &mut self,
+        params: &super::SwitchInputParams,
+    ) -> Result<std::sync::Arc<parking_lot::Mutex<super::SwitchMetrics>>, super::EngineError> {
+        use super::{encode, EngineError, SessionMode};
+        use cerastream_core::graph::properties::CheckedPropertyExt;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        if self.intent.route_reserved {
+            return Err(EngineError::AlreadyStreaming);
+        }
+        let session = self.session.as_mut().ok_or(EngineError::NotStreaming)?;
+        // Passthrough and composition deliberately have no program switch;
+        // each refuses this unrelated actuator with its own stable remedy.
+        let Some(switch) = session.switch.clone() else {
+            let reason = match session.mode {
+                SessionMode::Passthrough => {
+                    "passthrough-restart-required: switch-input is unavailable during a \
+                     same-codec passthrough stream; restart the stream to change source"
+                }
+                SessionMode::Composition => {
+                    "composition-restart-required: switch-input does not change composition; \
+                     use change-config.composition to replace the secondary input"
+                }
+                SessionMode::Transcode => {
+                    "switch-input unavailable: transcode session has no video switch"
+                }
+            };
+            return Err(EngineError::ParamsInvalid(reason.to_string()));
+        };
+        let pad = session
+            .switch_target_pad(&params.input_id)
+            .cloned()
+            .ok_or_else(|| EngineError::DeviceNotFound(params.input_id.clone()))?;
+        let mut next_switch = session.switch_engine.clone();
+        next_switch
+            .switch_to(&params.input_id)
+            .map_err(|e| EngineError::Internal(format!("switch: {e}")))?;
+        {
+            let mut m = session.metrics.lock();
+            let pre = m.last_buffer.unwrap_or_else(Instant::now);
+            switch
+                .set_property_checked("active-pad", &pad)
+                .map_err(encode::property_error)?;
+            m.pending = Some((params.input_id.clone(), pre));
+        }
+        session.switch_engine = next_switch;
+        if session.active == STANDBY_LEG_ID {
+            session.leave_standby();
+        }
+        session.active = params.input_id.clone();
+        session.note_operator_switch(&params.input_id);
+        let metrics = Arc::clone(&session.metrics);
+        self.intent.on_switch_input(&params.input_id);
+        self.rate_adapt_restore_pending = false;
+        self.rate_adapt_projection = None;
+        self.rate_adapt_origin = None;
+        self.rate_adapt_dwell = None;
+        Ok(metrics)
+    }
+}
