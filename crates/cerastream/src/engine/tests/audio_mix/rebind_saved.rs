@@ -23,10 +23,12 @@ also_on_pipewire!(
     audio_mix_config_change_at_every_step_never_saves_an_unanswered_rebind,
     audio_mix_rollback_at_every_step_never_saves_an_unanswered_rebind,
     audio_mix_rollback_puts_the_sound_back_with_the_picture,
+    audio_mix_rollback_under_another_mic_authorization_restores_the_proven_sound,
     audio_mix_rollback_keeps_the_operators_levels_as_intent,
     audio_mix_switch_made_while_a_change_waits_reaches_its_graph,
     audio_mix_switch_made_while_a_candidate_proves_itself_outlives_it,
     audio_mix_switch_made_while_a_rollback_proves_itself_outlives_it,
+    audio_mix_rollback_during_camera_recovery_keeps_the_backups_sound,
 );
 
 type Opened = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
@@ -157,17 +159,40 @@ async fn audio_mix_rollback_puts_the_sound_back_with_the_picture() {
     assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
     let first = live.h.engine.change_config(resize()).await.unwrap();
     assert_eq!(first.phase, ConfigChangePhase::Reverted);
-    assert_eq!(intended(&live), pair("video-A", "hw:CARD=A"));
+    assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
     let second = live.h.engine.change_config(resize()).await.unwrap();
     assert_eq!(second.phase, ConfigChangePhase::Applied);
+    // The rollback rebuilds the proven graph on A and puts the switched C back on air,
+    // with the sound C had live.
     assert_eq!(
         *opened.lock(),
         [
             pair("video-C", "hw:CARD=C"),
-            pair("video-A", "hw:CARD=A"),
-            pair("video-A", "hw:CARD=A"),
+            pair("video-A", "hw:CARD=C"),
+            pair("video-C", "hw:CARD=C"),
         ]
     );
+}
+
+/// The switched C stays the pick the rollback puts on air, but its live sound comes
+/// with it only under the microphone authorization the proven graph ran with. Once the
+/// stream requires proof the proven graph never had, the proven sound comes back.
+#[tokio::test]
+async fn audio_mix_rollback_under_another_mic_authorization_restores_the_proven_sound() {
+    let live = proven();
+    let opened = changes(&live, 1, |_, _| ());
+    live.h.engine.inner.lock().intent.on_switch_input("video-C");
+    live.rebind("source", "hw:CARD=C").await.unwrap();
+    let required = super::super::super::mic_routes::BoundAudio::no_local();
+    live.h.engine.inner.lock().intent.bound_audio = Some(Arc::new(required));
+    let result = live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted);
+    assert_eq!(
+        *opened.lock(),
+        [pair("video-C", "hw:CARD=C"), pair("video-A", "hw:CARD=A")]
+    );
+    assert_eq!(intended(&live), pair("video-C", "hw:CARD=A"));
+    assert_eq!(live.h.engine.inner.lock().state, StreamState::Streaming);
 }
 
 /// The operator's gain, mute and delay are intent, and stay it.
@@ -261,4 +286,48 @@ async fn audio_mix_switch_made_while_a_rollback_proves_itself_outlives_it() {
             pair("video-C", "hw:CARD=C"),
         ]
     );
+}
+
+/// During camera recovery the stream runs adapted on the backup C while the pick stays
+/// A. A change that fails there rolls back onto C, and C keeps the sound it had before
+/// the change: a sound re-bound while the failed candidate proved itself went with that
+/// candidate, not with the backup's picture.
+#[tokio::test]
+async fn audio_mix_rollback_during_camera_recovery_keeps_the_backups_sound() {
+    use cerastream_ipc::events::{SuspensionKind, TransitionKind};
+    let live = proven();
+    {
+        let mut inner = live.h.engine.inner.lock();
+        inner.current_params.as_mut().unwrap().input_id = Some("video-C".into());
+        inner.intent.suspension = Some(super::super::super::intent::Suspension {
+            kind: TransitionKind::Adapt,
+            suspension_kind: SuspensionKind::RateAdapted,
+            since_ms: 0,
+        });
+        let ctx = super::super::super::capture_rebind::CaptureRebindCtx::fake_degraded_selected(
+            "video-A",
+        );
+        inner.session.as_mut().unwrap().rebind = Some(ctx);
+    }
+    let next = Harness::new(source_and_mic("hw:CARD=A"));
+    next.play();
+    assert!(goertzel(&next.window(1, 200, 500), 440.0) > -30.0);
+    let candidate = Mutex::new(Some(next.session()));
+    let opened = changes(&live, 1, move |engine, call| {
+        if call == 0 {
+            engine.inner.lock().session = candidate.lock().take();
+            std::thread::scope(|scope| {
+                let client = scope.spawn(|| switch_source(engine, "hw:CARD=C"));
+                client.join().unwrap().unwrap();
+            });
+        }
+    });
+    let result = live.h.engine.change_config(resize()).await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted);
+    assert_eq!(
+        *opened.lock(),
+        [pair("video-C", "hw:CARD=A"), pair("video-C", "hw:CARD=A")]
+    );
+    assert_eq!(intended(&live), pair("video-A", "hw:CARD=A"));
+    assert_eq!(live.h.engine.inner.lock().state, StreamState::Streaming);
 }

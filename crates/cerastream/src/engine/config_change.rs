@@ -35,7 +35,11 @@
 //!    long before anyone knows whether the capture device honours the requested
 //!    mode; a camera asked for a format it cannot produce sits in PLAYING emitting
 //!    nothing. `applied`/`reverted` are published only after the session PRODUCES
-//!    frames — see [`super::change_policy::GateSample`].
+//!    frames — see [`super::change_policy::GateSample`]. A new config whose cameras
+//!    all fail, so that it stands by on black where the replaced stream showed a
+//!    camera, is refused the same way: black frames prove nothing about it. The
+//!    rollback, like any live rebuild, may stand by on black
+//!    ([`Engine::camera_origin`]).
 //! 2. **No blind rollback.** The rollback target is a config that satisfied that
 //!    same gate this process lifetime. With no such config, a failure goes STRAIGHT
 //!    to `rollback_failed` — restarting against never-proven params would just be a
@@ -62,10 +66,9 @@ use cerastream_ipc::messages::{
 use cerastream_core::sources::mode_barrier::{
     REASON_MODE_BARRIER_IDENTITY, REASON_MODE_BARRIER_TIMEOUT,
 };
-use cerastream_core::sources::{
-    BarrierOutcome, DeviceKind, DiscoveredDevice, InputKind, UsbIdentity,
-};
+use cerastream_core::sources::{BarrierOutcome, DeviceKind, DiscoveredDevice, UsbIdentity};
 
+mod barrier;
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
@@ -79,15 +82,14 @@ pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 use super::audio_mix::rebind::copy_bindings;
 use super::capture::{network_leg, CaptureIntent};
 use super::change_policy::{
-    merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
+    merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_CAMERA, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
 };
-use super::devices::CaptureFamily;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session};
-use mode_switch::{await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan};
+use mode_switch::usb_identity_of;
 
 #[cfg(test)]
 #[path = "config_change/executor_tests.rs"]
@@ -142,17 +144,14 @@ pub(in crate::engine) struct ChangeClaim {
     attempt: std::sync::OnceLock<String>,
 }
 
-/// The camera a barrier waits for. Every unit of a model can share its `identity`, so
-/// the input picked decides between them.
-fn released_camera<'a>(
-    cameras: &'a mut [DiscoveredDevice],
-    identity: &UsbIdentity,
-    input_id: Option<&str>,
-) -> Option<&'a mut DiscoveredDevice> {
-    cameras.iter_mut().find(|camera| {
-        input_id.is_none_or(|id| id == camera.id)
-            && usb_identity_of(camera).as_ref() == Some(identity)
-    })
+/// Whether `session` shows a camera: one on its switch, or the one passthrough carries.
+fn shows_camera(session: &Session) -> bool {
+    session.is_passthrough() || session.legs.iter().any(|leg| leg.is_capture)
+}
+
+/// Whether `session` asked for cameras and stands by on black for lack of one.
+fn camera_standby(session: &Session) -> bool {
+    session.rebind.is_some() && session.active == super::STANDBY_LEG_ID
 }
 
 impl Drop for ChangeClaim {
@@ -165,7 +164,7 @@ impl Drop for ChangeClaim {
         inner.change_in_flight = false;
         inner.intent.route_reserved = false;
         inner.rebuild_cameras = Vec::new();
-        inner.rebuild_mode_owner = None;
+        inner.rebuild = Default::default();
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -301,6 +300,11 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
+            let lost = inner.session.as_ref().map(Session::lost_cameras);
+            inner.rebuild = super::held_devices::Rebuild {
+                lost: lost.unwrap_or_default(),
+                ..Default::default()
+            };
             inner.rebuild_cameras = cameras;
             let route = recovery::select(&inner, &delta, &inner.rebuild_cameras)?;
             inner.intent.route_reserved = route.is_some() || picture.is_some();
@@ -504,6 +508,7 @@ impl Engine {
             session.remember_running_cameras(&mut good.params);
         }
         let mut barrier = self.pending_mode_barrier(&projection);
+        let had_camera = self.inner.lock().session.as_ref().is_some_and(shows_camera);
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
@@ -518,7 +523,7 @@ impl Engine {
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
             let mut inner = self.inner.lock();
-            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&projection));
+            inner.rebuild.mode_owner = route.and_then(|r| r.mode_owner(&projection));
             let planned = projection.input_id.clone();
             for params in [&mut intended, &mut projection] {
                 inner.intent.carry_live(claimed.as_ref(), params);
@@ -587,7 +592,13 @@ impl Engine {
         }
         let binding = self.inner.lock().intent.bound_audio.clone();
         match self
-            .start_and_gate(attempt_id, &projection, binding.clone(), deadlines)
+            .start_and_gate(
+                attempt_id,
+                &projection,
+                binding.clone(),
+                deadlines,
+                had_camera,
+            )
             .await
         {
             Ok(()) => {
@@ -667,6 +678,9 @@ impl Engine {
             return stopped;
         }
         // The refused graph can hold, through libuvc, the node the old one opens.
+        let proven_pick = previous
+            .as_ref()
+            .and_then(|good| good.params.input_id.clone());
         let barrier = previous.as_ref().and_then(|good| {
             let identity = self.pending_mode_barrier(&good.params)?;
             Some((identity, good.params.input_id.clone()))
@@ -700,9 +714,10 @@ impl Engine {
                 )
                 .await;
         };
+        let backing_up = route.is_some_and(|r| r.is_recovering());
         let (retired, same_binding) = {
             let mut inner = self.inner.lock();
-            inner.rebuild_mode_owner = route.and_then(|r| r.mode_owner(&good.params));
+            inner.rebuild.mode_owner = route.and_then(|r| r.mode_owner(&good.params));
             let current = &inner.intent.bound_audio;
             let same = match (current, &good.bound_audio) {
                 (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
@@ -718,18 +733,38 @@ impl Engine {
                 // The failed candidate never installed its intent. Restore the
                 // proven graph with the tuning that really took effect live.
                 super::intent::copy_live_controls(intended, &mut good.params);
+                // A live switch away from the proven camera stays on air, and that
+                // picture keeps the sound it had live, under the same authorization.
+                // A backup kept on air during recovery keeps the restored sound.
+                let pick = inner
+                    .rebuild
+                    .followed
+                    .as_ref()
+                    .or(intended.input_id.as_ref())
+                    .filter(|_| !backing_up);
+                if same && pick.is_some_and(|pick| good.params.input_id.as_ref() != Some(pick)) {
+                    copy_bindings(intended, &mut good.params);
+                }
             }
             (inner.intent.intended.clone(), same)
         };
-        match self
+        // The proven settings come back as the stream they were: their camera is never refused.
+        {
+            let mut inner = self.inner.lock();
+            inner.rebuild.restoring = true;
+            inner.rebuild.backing_up = backing_up;
+        }
+        let restored = self
             .start_and_gate(
                 attempt_id,
                 &good.params,
                 good.bound_audio.clone(),
                 deadlines,
+                false,
             )
-            .await
-        {
+            .await;
+        self.inner.lock().rebuild.restoring = false;
+        match restored {
             Ok(()) => {
                 let reverted = Terminal {
                     locked_size: retired
@@ -758,11 +793,16 @@ impl Engine {
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
                     inner.intent.bound_audio.clone_from(&good.bound_audio);
-                    let backing_up = route.is_some_and(|r| r.is_recovering());
                     if let Some(intended) = inner.intent.intended.as_mut() {
                         // Unless the operator switched it while the restore proved itself.
+                        // A live switch away from the proven camera is kept: the restore
+                        // put that pick back on air, and only follows a renumbered one.
                         let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
-                        if !backing_up && intended.input_id.is_some() && as_retired {
+                        let followed = inner.rebuild.followed.as_ref();
+                        let proven_camera = intended.input_id == proven_pick
+                            || followed.is_some_and(|id| good.params.input_id.as_ref() == Some(id));
+                        if !backing_up && intended.input_id.is_some() && as_retired && proven_camera
+                        {
                             intended.input_id = good.params.input_id.clone();
                         }
                         // The picture put back goes with the sound the restored session
@@ -827,46 +867,6 @@ impl Engine {
             .ok_or(EngineError::NotStreaming)
     }
 
-    /// The re-enumeration barrier this change needs, resolved against the LIVE
-    /// session, or `None` when the ordinary teardown → rebuild path is safe.
-    ///
-    /// Returns the held destination's stable USB identity, including when its
-    /// node has vanished from the registry. Wire omission/null is not ownership.
-    fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
-        #[cfg(test)]
-        if let Some(io) = self.test_change_io.lock().as_ref() {
-            let v4l2 = merged.pipeline == "usb_mjpeg";
-            return io.barrier.clone().filter(|_| v4l2);
-        }
-        let mut devices = self.present_devices();
-        devices.retain(|device| device.kind == DeviceKind::Video);
-        devices.sort_by(|left, right| left.id.cmp(&right.id));
-        let input = self.picture_input(merged, &devices).ok()?;
-        let device = input.camera?;
-        let held = self.inner.lock().session.as_ref()?.held_devices();
-        if !held.iter().any(|held| held.id == device.id) {
-            return None;
-        }
-        let to = match input.kind {
-            InputKind::UvcH264 { .. } => CaptureFamily::UvcH264,
-            InputKind::UvcH265 { .. } => CaptureFamily::UvcH265,
-            InputKind::Mjpeg { .. } => CaptureFamily::Mjpeg,
-            InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => CaptureFamily::Raw,
-            InputKind::RtmpLocalhost
-            | InputKind::SrtIngest { .. }
-            | InputKind::TestPattern { .. }
-            | InputKind::Audio { .. } => return None,
-        };
-        // A held-device receipt proves libuvc ownership; both libuvc families
-        // have the same release policy, independent of the outgoing wire mode.
-        if plan_mode_switch(Some(CaptureFamily::UvcH264), Some(to))
-            != ModeSwitchPlan::ReleaseThenBarrier
-        {
-            return None;
-        }
-        usb_identity_of(&device)
-    }
-
     /// Bind the selected device while its discovery/held record still names it.
     pub(super) fn capture_input_identity(&self, params: &StartParams) -> Option<UsbIdentity> {
         let intent = super::capture::capture_intent_from_pipeline(&params.pipeline).ok()?;
@@ -889,59 +889,6 @@ impl Engine {
         };
         let device = held.or_else(|| self.device_registry_guard().get(&selected).cloned())?;
         usb_identity_of(&device)
-    }
-
-    /// The camera is proven back at `node`, which can be another number than it left:
-    /// what is built next, and the rollback target, follow it there.
-    fn follow_camera(
-        &self,
-        identity: &UsbIdentity,
-        input_id: Option<&str>,
-        node: String,
-        previous: Option<&mut super::change_policy::KnownGoodTarget>,
-    ) -> String {
-        // Use discovery's node -> id owner; never alias the stale path.
-        let fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
-        if let Some(previous) = previous {
-            previous.relocate(identity, input_id, &fresh.id);
-        }
-        self.known_good
-            .lock()
-            .relocate_confirmed_input(identity, input_id, &fresh.id);
-        let mut inner = self.inner.lock();
-        if let Some(camera) = released_camera(&mut inner.rebuild_cameras, identity, input_id) {
-            camera.id.clone_from(&fresh.id);
-            camera.path = fresh.path;
-        }
-        fresh.id
-    }
-
-    async fn await_change_barrier(
-        &self,
-        attempt: &str,
-        identity: &UsbIdentity,
-        input_id: Option<&str>,
-    ) -> BarrierOutcome {
-        #[cfg(test)]
-        if let Some(io) = self.test_change_io.lock().as_ref() {
-            return io.outcome.clone();
-        }
-        let port = released_camera(&mut self.inner.lock().rebuild_cameras, identity, input_id)
-            .and_then(|camera| camera.physical_group_id.clone());
-        let identity = identity.clone();
-        let mut wait =
-            tokio::task::spawn_blocking(move || await_mode_switch_node(&identity, port.as_deref()));
-        loop {
-            tokio::select! {
-                outcome = &mut wait => return outcome.unwrap_or(BarrierOutcome::Timeout),
-                () = tokio::time::sleep(GATE_POLL) => {
-                    if !self.inner.lock().stop_ledger.change.is_open(attempt) {
-                        // This task only polls sysfs and holds no capture.
-                        return BarrierOutcome::Timeout;
-                    }
-                }
-            }
-        }
     }
 
     /// Release the live session under the teardown deadline. Mirrors `stop`'s
@@ -974,13 +921,14 @@ impl Engine {
 
     /// Build → connect → PLAYING through the SAME proven start path (device
     /// handoff, audio-meter lease, control threads), then hold the result against
-    /// the outcome gate.
+    /// the outcome gate. With `needs_camera`, a result with no camera playing fails.
     async fn start_and_gate(
         &self,
         attempt: &str,
         params: &StartParams,
         binding: Option<Arc<super::mic_routes::BoundAudio>>,
         deadlines: ChangeDeadlines,
+        needs_camera: bool,
     ) -> Result<(), String> {
         #[cfg(test)]
         {
@@ -996,6 +944,15 @@ impl Engine {
         )
         .await
         .map_err(|e| e.to_string())?;
+        let blank = self
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .is_some_and(camera_standby);
+        if needs_camera && blank {
+            return Err(REASON_NO_CAMERA.to_string());
+        }
         self.await_gate(attempt, deadlines).await
     }
 

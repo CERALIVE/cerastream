@@ -7,7 +7,10 @@ supported frame rate no faster than the session. The verdict distinguishes Nativ
 Retimed, Rescaled, RetimedRescaled, and Unusable. Unusable retains both session
 values rather than concealing a source-negotiation refusal.
 
-Rate selection first reads entries at the selected resolution. If no scalar
+Rate selection first reads entries at the selected resolution. Backup and
+secondary rates use the same preset tolerance as the configuration (less than
+0.01 fps), so rounded fractions match 29.97 or 59.94 without admitting 30 or
+60 above those ceilings. If no scalar
 entry spells it, it judges the selected media type's whole rate ladder, as the
 existing BRIO composition rate ceiling did. The device advertises a width list
 `{4096,3840}` at height 2160; discovery stores that structure with `width=None`,

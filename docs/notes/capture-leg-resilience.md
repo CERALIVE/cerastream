@@ -143,12 +143,43 @@ actual FRAME within a bound — NOT merely the PLAYING state. This is load-beari
 a signal-less `rk_hdmirx` v4l2src negotiates its advertised caps and reaches
 PLAYING while emitting no frames (confirmed on the board), so a "reached PLAYING"
 check alone would mis-classify a dead HDMI input as playable and leave the stream
-frozen on it. A leg that yields no frame is NOT spliced into the live graph — it
-degrades to a placeholder. The always-present test-pattern fallback legs
-(`LEG_A`/`LEG_B`) provide pattern fill per the current mixer semantics, so the
-stream continues on the remaining legs. Because only frame-producing legs ever
-enter the program pipeline, the whole-pipeline PLAYING transition can no longer
-fail (or freeze) on a dead leg.
+frozen on it. A leg that yields no frame is not spliced into the live graph.
+Auto can use another playable camera. If the operator named the refused camera,
+the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
+and the ordered causes. The provisional pad in the unstarted graph never puts a
+test pattern or a different camera on air. A rebuild of a stream already on air
+(an internal rebuild, a settings change through `change-config`, or that change's
+rollback; `Engine::camera_origin`) uses the next ranked camera, or black standby if
+none can play. The named camera waits in `degraded_inputs` and takes the program
+back once it returns and holds for the promotion dwell. A camera the change newly
+picks, one the operator has not picked, is held to the fresh Start's rule
+instead: if it cannot play, the change is refused and rolls back. A camera the
+last proven settings were on counts as the pick only for that rollback, which is
+never refused, and under the ID a mode switch followed the operator's pick to; a
+change that re-picks it after a switch away is a new pick. The rollback rebuilds the
+proven graph as proven, the proven camera keeping its capture route, and puts the
+operator's current pick back on the program: a live switch moves the program, never
+the proven settings, so the camera on air before the change is on air after it, and
+the pick is not rewritten (`Engine::on_air_request`). While camera recovery is
+pending, the rollback keeps the backup that was on air, its own target; the pick
+returns through Restore. On a stream with a camera orientation, an Apply whose
+selected camera fails the readiness check is refused and rolls back even when a
+backup can play ([orientation](../adr/schema.md#source-orientation)); its rollback,
+like every rollback, is never refused.
+A settings change whose
+cameras all fail, so that it would stand by on black where the replaced stream
+showed a camera, fails with `no_camera` and rolls back, because black proves
+nothing about the new settings. The rollback itself may stand by on black, so
+neither ends the stream. Choosing the test pattern is not such a failure. Every
+such rebuild, a change that picks another camera included, also carries every
+camera the replaced stream had lost. A settings change while every camera is lost
+and the program is already black is refused before teardown instead (camera Apply
+rules above), so the lost camera rejoins at the settings it had. One that discovery does not list is never
+opened: it waits in `degraded_inputs` under its remembered identity, with its
+switch target, and rejoins like any lost camera (`Engine::split_lost`, the path
+the camera whose loss suspended passthrough takes). If a change newly picks one
+of them, it is refused as unavailable and the change rolls back.
+A composition hands over none: its own suspend and resume bring its cameras back.
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
 capture leg's readiness (`engine/capture_resilience.rs`):
@@ -295,10 +326,10 @@ internal test-pattern fallback legs do NOT count as "a playable real source" —
 stream that requested a real capture must not silently become a colour-bars
 stream. This preserves the existing single-device failure semantics exactly.
 
-Build/splice failures (element construction, unresolvable format/decoder) keep
-their current behavior: a splice failure of the explicitly-selected device is
-still fatal, a non-selected one is still skipped. The probe is additive — it only
-adds the PLAYING-readiness gate on top.
+An internal failure building the picked device remains fatal, even after a pad
+switch left another camera owning the capture preset. An internal
+failure preparing a backup is recorded as `negotiation_failed` and retried
+through the same recovery lane as a failed negotiation.
 
 Capture intent is also per-device at this boundary. The explicit pipeline family
 is used for the effective selected device (the requested `input_id`, or the first
@@ -316,10 +347,15 @@ SAME device-monitor stream `list-devices` and the audio meter already consume, n
 parallel mechanism):
 
 - a live leg whose device VANISHED from the registry is torn down and recorded as
-  degraded (the fallbackswitch fails over to a remaining leg / pattern fill);
+  degraded (the switch uses another camera or black standby);
 - a previously-degraded device that RETURNS and probes playable is re-spliced onto
   the live switch, under a bounded per-device attempt budget so a device that
   flaps on the edge of readiness can never spin the loop.
+
+After the probe closes, the live input gets up to 500 ms after activation to
+deliver its own first buffer. On silence the engine removes that leg, records
+`no_signal` and leaves the current picture alone. A switch updates `input_codec`
+from the newly selected leg, including after rejoin. Raw and standby omit it.
 
 The commit lock also covers the completed recovery transition. A known ID passes
 `Lost → Probing → Standby`; a new ID passes `add_source → pre_rolled` to reach the

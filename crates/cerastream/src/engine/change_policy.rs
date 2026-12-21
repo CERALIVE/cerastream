@@ -20,6 +20,10 @@ pub(crate) const GATE_MIN_FRAMES: u64 = 2;
 /// The new config reached PLAYING but never produced frames inside the gate window.
 pub(crate) const REASON_GATE_TIMEOUT: &str = "gate_timeout";
 
+/// The new config's cameras all failed, so it stood by on black where the stream it
+/// replaced showed a camera. Black frames prove nothing about settings for a camera.
+pub(crate) const REASON_NO_CAMERA: &str = "no_camera";
+
 /// The live session disappeared mid-transaction (a supervision teardown raced us).
 pub(crate) const REASON_SESSION_VANISHED: &str = "session_vanished";
 

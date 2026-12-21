@@ -284,6 +284,13 @@ async fn picture_shape_composition_refusal_keeps_the_running_graph() {
     }
 }
 
+pub(super) async fn prepared_start(engine: Arc<Engine>, mut params: Value) -> Value {
+    let server = Server::new(engine);
+    let mut peer = Peer::connect(&server).await;
+    params["attempt_id"] = peer.prepare().await;
+    peer.call("start", params).await
+}
+
 /// A fresh Start held before its session commit holds the lifecycle lock with
 /// no session and no claim: the ping continues within twice the published
 /// change bound and is withheld past it.

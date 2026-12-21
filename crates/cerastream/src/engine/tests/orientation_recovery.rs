@@ -109,3 +109,41 @@ async fn orientation_survives_backup_adapt_restore_and_rollback() {
     check_camera(&pair, &pair.front, FRONT);
     engine.stop(None).await.unwrap();
 }
+
+/// An Apply whose oriented camera sends nothing is refused. When that camera still
+/// sends nothing for the rollback, the rollback is never refused: the backup carries
+/// the proven settings, and the camera keeps its orientation when it rejoins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orientation_rollback_with_a_silent_pick_stays_on_the_backup() {
+    let fixture = Fixture::new();
+    let pair = portrait(&fixture).await;
+    let engine = &pair.engine;
+    let silent = parking_lot::Mutex::new(2_u8);
+    engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+        if id == "front" {
+            let mut left = silent.lock();
+            if *left > 0 {
+                *left -= 1;
+                return Ok(None);
+            }
+        }
+        playable(pipeline, switch, id, index)
+    }));
+    let result = engine
+        .change_config(serde_json::from_value(json!({"framerate":30})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(result.state, StreamState::Streaming);
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(session.active, "rear");
+        assert_eq!(session.degraded_inputs, ["front"]);
+        let pick = inner.intent.intended.as_ref().unwrap().input_id.as_deref();
+        assert_eq!(pick, Some("front"));
+    }
+    pair.rejoin();
+    check_camera(&pair, &pair.front, FRONT);
+    engine.stop(None).await.unwrap();
+}

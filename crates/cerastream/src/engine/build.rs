@@ -39,10 +39,8 @@ use super::audio::{
 };
 use super::audio_mix::ProgramAudioBuild;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
-use super::capture::resolve::active_capture_kind;
 use super::capture::{
-    capture_input_codec_token, network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild,
-    CaptureLegTarget,
+    network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::capture_start_policy::{plan_initial_active, InitialActive};
@@ -206,9 +204,10 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
     Ok(engine)
 }
 
-/// An operator's Start holds the placeholder when the camera it picked cannot play.
-/// An automatic rebuild is already live, so it goes on as after any camera loss: on
-/// the ranked backup, else on standby.
+/// A refused pick of a fresh Start, or of a change to a new camera, gets a provisional
+/// pad only until the final check rejects the launch. A rebuild of a live stream
+/// ([`Engine::camera_origin`]) goes on as after any camera loss: on the ranked backup,
+/// else on standby.
 fn initial_leg_for_origin(
     origin: StartOrigin,
     has_capture_context: bool,
@@ -292,6 +291,52 @@ impl ResolvedEncode {
 }
 
 impl Engine {
+    /// The origin a launch's camera decisions follow. A settings change rebuilds a
+    /// stream already on air, as the engine's own rebuilds do, so a camera it cannot
+    /// play is a live loss there too: the ranked backup, else black standby, carries
+    /// the stream while that camera stays rejoinable. A fresh Start refuses an
+    /// unavailable pick, and so does a change to a camera the operator has not picked,
+    /// which then rolls back. Its rollback restores the stream it replaced and is never
+    /// refused; a camera proven earlier counts nowhere else, except as the operator's
+    /// pick under the ID a mode switch followed it to.
+    pub(super) fn camera_origin(
+        &self,
+        origin: StartOrigin,
+        requested: Option<&str>,
+    ) -> StartOrigin {
+        let inner = self.inner.lock();
+        if !inner.change_in_flight || origin == StartOrigin::Internal {
+            return origin;
+        }
+        let intended = inner.intent.intended.as_ref();
+        let picked = |id: &str| {
+            intended.and_then(|p| p.input_id.as_deref()) == Some(id)
+                || inner.rebuild.followed.as_deref() == Some(id)
+        };
+        if inner.rebuild.restoring || requested.is_none_or(picked) {
+            StartOrigin::Internal
+        } else {
+            origin
+        }
+    }
+
+    /// The camera a launch asks to put on air. A rollback rebuilds the proven graph as
+    /// proven, its camera keeping the capture route it was proven with, but puts back
+    /// the operator's current pick: a live switch moves the program, never the proven
+    /// settings. While camera recovery is pending, the rollback keeps the backup that
+    /// was on air, its own target. Every other launch asks for its own pick.
+    pub(super) fn on_air_request(&self, requested: Option<&str>) -> Option<String> {
+        let inner = self.inner.lock();
+        let pick = inner
+            .intent
+            .intended
+            .as_ref()
+            .and_then(|p| p.input_id.clone());
+        let restored = inner.rebuild.followed.clone().or(pick);
+        let restored = restored.filter(|_| inner.rebuild.restoring && !inner.rebuild.backing_up);
+        restored.or_else(|| requested.map(str::to_string))
+    }
+
     fn realize_transcode_tail(
         &self,
         tail: &cerastream_core::graph::GraphSpec,
@@ -397,7 +442,8 @@ impl Engine {
         }
         self.inner
             .lock()
-            .rebuild_mode_owner
+            .rebuild
+            .mode_owner
             .clone()
             .or_else(|| params.input_id.clone())
     }
@@ -490,6 +536,7 @@ impl Engine {
             })?;
             let caps = gst::Caps::from_str(&out_caps)
                 .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+            let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
             let mut legs = Vec::new();
             let mut capture_targets = BTreeMap::new();
             let mut degraded: Vec<String> = Vec::new();
@@ -536,10 +583,10 @@ impl Engine {
             } else if !matches!(intent, CaptureIntent::TestPattern) {
                 let cameras = self.start_cameras(resolved.probed.get());
                 let owner = self.capture_mode_owner(params);
-                let selected = owner
-                    .as_deref()
-                    .or_else(|| cameras.first().map(|device| device.id.as_str()));
-                let (lost, devices) = self.split_lost(origin, &cameras);
+                let first = || cameras.first().map(|device| device.id.as_str());
+                let selected = owner.as_deref().or_else(first);
+                let picked = params.input_id.as_deref().or_else(first);
+                let (lost, devices) = self.split_lost(camera_origin, &cameras);
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
                     intent,
@@ -549,29 +596,30 @@ impl Engine {
                     video,
                     input_mode,
                 };
-                let degraded_causes = self.splice_capture_legs(
-                    origin,
+                let spliced = self.splice_capture_legs(
+                    camera_origin,
                     &pipeline,
                     &switch,
                     &build,
+                    picked,
                     &devices,
                     &mut legs,
                     &mut capture_targets,
                     resolved.capture_release(),
                 )?;
-                if params.orientation_owner.is_some() {
-                    check_selected_capture(selected, origin, &degraded_causes)?;
+                // A rollback restores the stream it replaced and is never refused
+                // (`Engine::camera_origin`); like any live rebuild it stands by.
+                if params.orientation_owner.is_some() && !self.inner.lock().rebuild.restoring {
+                    check_selected_capture(selected, origin, &spliced.causes)?;
                 }
-                degraded = degraded_causes
+                degraded = spliced
+                    .causes
                     .iter()
                     .map(|entry| entry.device.clone())
                     .collect();
-                if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
-                    *input_codec.lock() = capture_input_codec_token(&kind);
-                }
-                if let Some(id) = lost {
+                for (id, _) in &lost {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
-                    degraded.push(id);
+                    degraded.push(id.clone());
                 }
                 rebind = Some(CaptureRebindCtx::for_start(
                     out_caps.clone(),
@@ -582,12 +630,10 @@ impl Engine {
                     video,
                     input_mode,
                     &cameras,
-                    params.input_id.as_deref(),
+                    &lost,
+                    self.on_air_request(params.input_id.as_deref()).as_deref(),
                     &degraded,
-                    degraded_causes
-                        .into_iter()
-                        .map(|entry| (entry.device, entry.cause))
-                        .collect(),
+                    spliced,
                 ));
             }
             for ((id, pattern), colorimetry) in [(LEG_A, "bt709"), (LEG_B, "2:4:7:1")] {
@@ -608,13 +654,16 @@ impl Engine {
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
             let (initial, switch_engine) = initial_selection(
-                origin,
-                params.input_id.as_deref(),
+                camera_origin,
+                self.on_air_request(params.input_id.as_deref()).as_deref(),
                 &switch,
                 &legs,
                 &degraded,
                 rebind.as_mut(),
             )?;
+            if let Some(ctx) = &rebind {
+                *input_codec.lock() = ctx.codecs.get(&initial).cloned();
+            }
             (
                 Some(switch),
                 None,

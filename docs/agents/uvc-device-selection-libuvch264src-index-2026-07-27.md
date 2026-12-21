@@ -129,13 +129,16 @@ after everything that runs between the probe and the live open.
 
 A camera that no longer stands is refused with `source-changed`, never opened by
 another match. At a Start or a rebuild the last check's refusal ends as its probe's
-would have: with no other camera the Start fails (an internal rebuild stands by
-instead); with another camera it proceeds, and the operator's own pick holds the
-placeholder; a passthrough Start fails even with other cameras listed, since it
-carries one; a composition primary fails the Start and a secondary is degraded. The
+would have: with no other camera a fresh Start fails (a rebuild of a live stream,
+including a settings change and its rollback, stands by instead). If another camera
+can play, an explicit fresh Start, or a change to a newly picked camera, still fails
+when its pick is refused, even beside an identical twin; that change rolls back. Auto uses a playable camera, and a rebuild of a live stream goes
+to the next ranked camera while the pick waits to rejoin. A passthrough Start fails even
+with other cameras listed, since it carries one; a composition primary fails the
+Start and a secondary is degraded. The
 camera the operator intends, the incoming codec reported, the leg on air, the notices
 and the transport's pace are decided over the same set of refused cameras either way.
-So is the order they wait in: discovery order, then a camera already known lost,
+So is the order they wait in: discovery order, then the cameras already known lost,
 whichever check refused each (`Session::refuse_moved_cameras`). That order picks the
 first camera back on air when several return to a stream on standby. Cameras lost
 while the stream is live still wait in the order they were lost. Live, the stream

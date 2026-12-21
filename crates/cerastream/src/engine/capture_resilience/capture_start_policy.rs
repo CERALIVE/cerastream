@@ -5,7 +5,8 @@
 //! Pure — no GStreamer. The readiness that produced `degraded` comes from the
 //! probe seam in `engine::capture`; the ordered legs come from the caller. The
 //! rule this module exists for: an operator who explicitly picked a source and
-//! got no signal is never quietly moved onto a different camera.
+//! got no signal is never quietly moved onto a different camera. The placeholder
+//! is a provisional pad only: `refuse_moved_cameras` rejects that Start before PLAYING.
 
 use crate::engine::Leg;
 

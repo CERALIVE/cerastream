@@ -498,8 +498,10 @@ impl Engine {
             self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);
         }
+        let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
+        let on_air = self.on_air_request(params.input_id.as_deref());
         let refused = blocking_launch_work(rebuilding, || {
-            session.refuse_moved_cameras(origin, params.input_id.as_deref())
+            session.refuse_moved_cameras(camera_origin, on_air.as_deref())
         });
         if let Err(error) = refused {
             return Err(self.fail_built(error, session, launch).await);

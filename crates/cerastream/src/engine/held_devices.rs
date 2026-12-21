@@ -133,6 +133,22 @@ pub(crate) fn held_for(
         .map(|_| Box::new(device.clone()))
 }
 
+/// What a live rebuild carries over from the stream it replaces, for the change in
+/// flight only.
+#[derive(Default)]
+pub(super) struct Rebuild {
+    /// The cameras the stream had lost, each with the identity its return is matched by.
+    pub(super) lost: Vec<(String, Option<String>)>,
+    /// The operator's pick under the ID a mode switch followed it to.
+    pub(super) followed: Option<String>,
+    /// The change is restoring its proven settings, which never refuse their camera.
+    pub(super) restoring: bool,
+    /// That restore keeps the backup on air while camera recovery is pending.
+    pub(super) backing_up: bool,
+    /// During Apply on a fallback, the primary still owns the capture preset.
+    pub(super) mode_owner: Option<String>,
+}
+
 impl Session {
     /// Every device this session currently holds open through libuvc. Derived
     /// from the live legs, or the passthrough session itself, so it can never
@@ -153,7 +169,9 @@ impl Session {
     /// refusal pass over the same cameras gives (which one leaves standby first
     /// follows from it), and the camera the operator intends, the codec reported, the
     /// leg on air and the transport's pace are decided again; or the launch fails when
-    /// no camera is left.
+    /// no camera is left. `origin` is the launch's [`Engine::camera_origin`]: only a
+    /// fresh Start, or a change to a new camera, refuses its unavailable pick or fails
+    /// with no camera left.
     pub(super) fn refuse_moved_cameras(
         &mut self,
         origin: StartOrigin,
@@ -178,7 +196,17 @@ impl Session {
             .filter(|leg| leg.held_device.as_deref().is_some_and(attachment_moved))
             .map(|leg| leg.id.clone())
             .collect();
-        if moved.is_empty() {
+        // The placeholder used to assemble a graph is never program content.
+        // Decide over both checks so the failure names every refused camera.
+        let refused_pick = self.switch.is_some()
+            && origin == StartOrigin::Operator
+            && requested.is_some_and(|id| {
+                self.degraded_inputs
+                    .iter()
+                    .chain(&moved)
+                    .any(|lost| lost == id)
+            });
+        if moved.is_empty() && !refused_pick {
             return Ok(());
         }
         if let Some(primary) = self.composition.as_ref().map(|c| &c.primary_input_id) {
@@ -198,7 +226,7 @@ impl Session {
         let playable = |leg: &Leg| leg.is_capture && !moved.contains(&leg.id);
         if self.switch.is_some()
             && origin == StartOrigin::Operator
-            && !self.legs.iter().any(playable)
+            && (refused_pick || !self.legs.iter().any(playable))
         {
             let causes = self.rebind.as_ref().map(|ctx| &ctx.capture_causes);
             let refused = refused.into_iter().filter_map(|device| {
@@ -207,7 +235,14 @@ impl Session {
                 let cause = at_probe.or(changed.then_some(CaptureCause::SourceChanged))?;
                 Some(CaptureCauseEntry { device, cause })
             });
-            return Err(none_reached_playing(refused.collect()));
+            return Err(if refused_pick && self.legs.iter().any(playable) {
+                EngineError::CaptureUnavailable {
+                    message: "capture-source-unavailable: selected camera unavailable".into(),
+                    capture_causes: refused.collect(),
+                }
+            } else {
+                none_reached_playing(refused.collect())
+            });
         }
         self.degraded_inputs = refused;
         if let Some(ctx) = self.rebind.as_mut() {
@@ -228,8 +263,7 @@ impl Session {
             return Ok(());
         };
         if let Some(ctx) = self.rebind.as_mut() {
-            *self.input_codec.lock() =
-                ctx.restart_intent(requested, &cameras, &self.degraded_inputs);
+            ctx.restart_intent(requested, &cameras, &self.degraded_inputs);
         }
         let (active, switch_engine) = initial_selection(
             origin,
@@ -239,7 +273,7 @@ impl Session {
             &self.degraded_inputs,
             self.rebind.as_mut(),
         )?;
-        self.active = active;
+        self.record_active_input(&active);
         self.switch_engine = switch_engine;
         finish_standby_start(self);
         self.pace_from_ceiling();
@@ -364,26 +398,42 @@ impl Engine {
         put_back(present, known.as_slice())
     }
 
-    /// `cameras` as the ID of the lost one and the ones to open. The camera whose loss
-    /// suspended passthrough is not opened before discovery lists it: the stream that
-    /// stands in starts with it degraded, and the ordinary rejoin brings it back.
+    /// `cameras` as the cameras a live rebuild knows are lost, each with the identity
+    /// its return is matched by, and the ones to open. None is opened before discovery
+    /// lists it: the stream that stands in starts with it degraded, and the ordinary
+    /// rejoin brings it back. One is the camera whose loss suspended passthrough, for a
+    /// rebuild that stands in for that stream; the others are the cameras the replaced
+    /// stream had lost, carried by every live rebuild whatever camera it picks.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
         cameras: &[DiscoveredDevice],
-    ) -> (Option<String>, Vec<DiscoveredDevice>) {
-        let suspended = {
+    ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
+        let (suspended, carried) = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_ref();
-            camera.map(|camera| camera.id.clone())
+            let camera = camera.filter(|_| origin == StartOrigin::Internal);
+            (
+                camera.map(|camera| camera.id.clone()),
+                inner.rebuild.lost.clone(),
+            )
         };
-        let lost = cameras
+        let mut lost: Vec<(String, Option<String>)> = cameras
             .iter()
-            .filter(|_| origin == StartOrigin::Internal)
-            .find(|camera| Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera))
-            .map(|camera| camera.id.clone());
+            .filter(|camera| {
+                Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera)
+            })
+            .map(|camera| (camera.id.clone(), stable_identity(camera)))
+            .collect();
+        // A camera listed again, under any ID, is opened as itself instead.
+        let listed = |(id, identity): &(String, Option<String>)| {
+            cameras.iter().any(|camera| {
+                &camera.id == id || (identity.is_some() && stable_identity(camera) == *identity)
+            })
+        };
+        lost.extend(carried.into_iter().filter(|camera| !listed(camera)));
         let mut open = cameras.to_vec();
-        open.retain(|camera| Some(&camera.id) != lost.as_ref());
+        open.retain(|camera| lost.iter().all(|(id, _)| *id != camera.id));
         (lost, open)
     }
 

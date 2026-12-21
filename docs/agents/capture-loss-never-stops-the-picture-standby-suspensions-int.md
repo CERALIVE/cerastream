@@ -20,6 +20,29 @@ service of that sentence. Policy record:
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
 
+A settings change is mid-stream too. `change-config` and its single rollback rebuild
+a stream already on air, so their camera decisions follow the internal
+transition's (`Engine::camera_origin`, keyed on the shared `change_in_flight`
+claim): a pick the stream already had is never refused there, the ranked backup or else black
+standby carries the stream, and the pick waits in `degraded_inputs` until its own
+leg delivers a picture, then takes the program back after the dwell. Only a fresh
+Start, or a change to a camera the operator has not picked, refuses an unavailable
+explicit pick, even beside a playable twin; that change rolls back, and its rollback
+restores the stream it replaced without refusing that stream's camera: the proven
+graph, with the operator's current pick back on the program even after a live switch
+away from the camera the settings were proven on, and that pick kept (while camera
+recovery is pending, the backup on air stays). A change
+whose cameras all fail, so that it would stand by on black where the replaced
+stream showed a camera, fails with `no_camera` and rolls back, since black proves
+nothing about the new settings; the rollback may stand by on black, so neither ends
+the stream. Every live rebuild, a change that picks another camera included, also
+carries the cameras the replaced stream had lost: one discovery does not list waits
+unopened under its remembered identity and rejoins like any other
+(`Engine::split_lost`). With every camera lost and the program already black, a
+settings change is refused before teardown, so the camera rejoins at the settings it
+had. A composition hands over none; its suspend and resume
+(section 3) own its cameras.
+
 ### 1. Standby: a black leg that is always there and never selectable
 
 `build_transcode_session` always builds a third passive leg beside `a`/`b`
