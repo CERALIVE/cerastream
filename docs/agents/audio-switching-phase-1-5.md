@@ -218,7 +218,9 @@ reopens a released one or re-selects a re-bound leg.
 The saved binding follows the picture. A config change builds its graph from what was
 changed live up to the moment the old session retired, keeps a switch or re-bind made
 while the candidate proves itself, and on a rollback puts the legs' bindings back together
-with the picture. A live gain, mute or delay is not on the graph a rollback restores; it
+with the picture. A rollback that keeps a camera the operator switched to live keeps the
+sound bound live with it, under the same microphone authorization; otherwise it restores
+the proven sound. A live gain, mute or delay is not on the graph a rollback restores; it
 stays operator intent and comes back with the next applied change.
 
 A program level names the first leg's card only when that card is all Track 1 carried for

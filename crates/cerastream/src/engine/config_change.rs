@@ -749,6 +749,18 @@ impl Engine {
                 // The failed candidate never installed its intent. Restore the
                 // proven graph with the tuning that really took effect live.
                 super::intent::copy_live_controls(intended, &mut good.params);
+                // A live switch away from the proven camera stays on air, and that
+                // picture keeps the sound it had live, under the same authorization.
+                // A backup kept on air during recovery keeps the restored sound.
+                let pick = inner
+                    .rebuild
+                    .followed
+                    .as_ref()
+                    .or(intended.input_id.as_ref())
+                    .filter(|_| !backing_up);
+                if same && pick.is_some_and(|pick| good.params.input_id.as_ref() != Some(pick)) {
+                    copy_bindings(intended, &mut good.params);
+                }
             }
             (inner.intent.intended.clone(), same)
         };
