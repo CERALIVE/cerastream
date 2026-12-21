@@ -390,5 +390,47 @@ async fn accepted_pick_survives_the_restore_deadline() {
     }
 }
 
+/// A failed edit during recovery reverts to the camera on air and keeps recovery,
+/// whatever failed: here the backup itself cannot play the new settings, with the
+/// primary still lost or already back. The edit is not a pick, so it never ends
+/// recovery early on the primary, which returns only through Restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_the_backup_cannot_play_reverts_and_keeps_recovery() {
+    let mut failures = Vec::new();
+    for stage in [BackupLive, Both] {
+        for vertical in [true, false] {
+            let fixture = Fixture::new();
+            let pair = arrange(&fixture, stage, vertical, Arc::default()).await;
+            let engine = &pair.engine;
+            let (camera, size) = initial(stage, vertical);
+            let pending = queue(engine).map(|(kind, _, _)| kind);
+            *pair.refuse.lock() = Some("rear");
+            let reply = engine
+                .change_config(serde_json::from_value(json!({"framerate":25})).unwrap())
+                .await;
+            let live = on_air(engine);
+            let queued = queue(engine).map(|(kind, _, _)| kind);
+            let state = engine.inner.lock().state;
+            if live.is_some() {
+                engine.stop(None).await.unwrap();
+            }
+            let correct = reply
+                .as_ref()
+                .is_ok_and(|r| r.phase == ConfigChangePhase::Reverted)
+                && state == StreamState::Streaming
+                && live
+                    .as_ref()
+                    .is_some_and(|(id, pixels, _)| id == camera && pixels == size)
+                && queued == pending;
+            if !correct {
+                failures.push(format!(
+                    "{stage:?} vertical={vertical}: {reply:?}, air={live:?}, queue={queued:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[path = "camera_selection.rs"]
 mod camera_selection;
