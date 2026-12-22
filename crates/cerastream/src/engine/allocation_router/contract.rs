@@ -53,6 +53,7 @@ impl Contract {
         pipeline: &gst::Pipeline,
         encoder: &gst::Element,
         caps: &gst::Caps,
+        preview: (u32, u32),
     ) -> Result<Self, gst::glib::BoolError> {
         if !matches!(factory(encoder).as_str(), "mpph264enc" | "mpph265enc") {
             return Err(gst::glib::bool_error!(
@@ -96,7 +97,7 @@ impl Contract {
                 if consumer == *encoder {
                     program_found = true;
                 } else {
-                    inspect_preview(consumer, &mut edges, &mut filters)?;
+                    inspect_preview(consumer, preview, &mut edges, &mut filters)?;
                 }
             }
             if !program_found {
@@ -137,6 +138,7 @@ impl Contract {
 
 fn inspect_preview(
     mut element: gst::Element,
+    (width, height): (u32, u32),
     edges: &mut Vec<(gst::Pad, gst::Pad)>,
     filters: &mut Vec<(gst::Element, gst::Caps)>,
 ) -> Result<(), gst::glib::BoolError> {
@@ -165,9 +167,9 @@ fn inspect_preview(
                     .parent_element()
                     .is_some_and(|e| factory(&e) == "rgaconvert")
             {
-                "video/x-raw,format=NV12,width=640,height=360"
+                format!("video/x-raw,format=NV12,width={width},height={height}")
             } else {
-                "video/x-h264,stream-format=byte-stream,alignment=au"
+                "video/x-h264,stream-format=byte-stream,alignment=au".to_string()
             }
             .parse()
             .map_err(|_| gst::glib::bool_error!("allocation route: invalid preview contract"))?;

@@ -3,7 +3,8 @@
 **Status:** shipped as the RK3588 default for both live and idle preview. The idle
 pipeline releases its encoder synchronously before stream graph construction.
 
-The preview branch encodes a 640×360 copy of the tapped program video. That
+The preview branch encodes a small copy of the tapped program video, sized as
+[Local preview](../PREVIEW.md) describes. That
 encode has always been software `x264enc`: cheap, portable, and correct on every
 board. A board with a spare hardware encode session can now be told to use it
 instead, through one config knob.
