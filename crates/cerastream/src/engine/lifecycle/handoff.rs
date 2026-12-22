@@ -8,6 +8,7 @@ use crate::engine::{
     output_size::{measure::StartCamera, needs_picture},
 };
 use cerastream_core::config::AudioBackend;
+use std::time::Instant;
 
 pub(super) struct Inputs {
     // The short libuvc open can hide the camera from discovery for the
@@ -24,6 +25,7 @@ impl Engine {
         launch: Launch,
         scoped: bool,
         binding: Option<&BoundAudio>,
+        requested: Instant,
         cancelled: impl Fn() -> bool,
     ) -> Result<Inputs, EngineError> {
         let check = || {
@@ -47,7 +49,7 @@ impl Engine {
             .map_err(|error| self.fail_launch(preview_lease_error(error), None, launch))?;
         check()?;
         if measure {
-            if let Err(error) = self.measure_released(params, launch).await {
+            if let Err(error) = self.measure_released(params, launch, requested).await {
                 if self.inner.lock().retiring.is_some() {
                     return Err(error);
                 }

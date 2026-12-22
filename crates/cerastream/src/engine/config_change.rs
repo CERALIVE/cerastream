@@ -583,7 +583,11 @@ impl Engine {
         }
         if super::output_size::needs_picture(&projection) {
             if let Err(error) = self
-                .measure_released(&mut projection, super::lifecycle::Launch::Apply)
+                .measure_released(
+                    &mut projection,
+                    super::lifecycle::Launch::Apply,
+                    std::time::Instant::now(),
+                )
                 .await
             {
                 let cause = picture::reason(error);

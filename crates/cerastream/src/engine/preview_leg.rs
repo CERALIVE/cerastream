@@ -239,6 +239,12 @@ impl SharedPreviewLeg {
     /// leg, leave session mode, and re-arm the idle pipeline if a consumer is still
     /// connected. Replaces the old `clear()` — always call this after teardown.
     pub(crate) fn leave_session(&self) {
+        self.end_session();
+        self.rearm_idle();
+    }
+
+    /// The first half of [`Self::leave_session`]: opens nothing.
+    pub(in crate::engine) fn end_session(&self) {
         let _ops = self.idle_ops.lock();
         let mut state = self.state.lock();
         state.leg = None;
@@ -246,7 +252,12 @@ impl SharedPreviewLeg {
         state.passthrough_active = false;
         state.session_failure = None;
         *self.session_mse_init.lock() = None;
-        let _ = Self::reconcile_idle(&mut state);
+    }
+
+    /// The second half: may wait for the camera. A no-op once a session is back.
+    pub(in crate::engine) fn rearm_idle(&self) {
+        let _ops = self.idle_ops.lock();
+        let _ = Self::reconcile_idle(&mut self.state.lock());
     }
 
     pub(in crate::engine) fn refresh_idle(&self) {

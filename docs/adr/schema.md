@@ -404,7 +404,9 @@ inside the resolution tier, transposed for portrait. At 1080p a 1440x1080
 picture with square pixels stays 1440x1080. With 4/3 pixels it fills 1920x1080.
 A later change of proportions adds black borders instead of resizing the stream.
 
-Start reads for up to four seconds, five including opening and closing.
+Start reads for up to four seconds and refuses within five of the request.
+Releasing an idle preview counts toward those five and can shorten the read.
+A connected preview returns after the refusal, not before it.
 An absent picture returns `cerastream.params.invalid` with
 `error.data.reason: "no-picture-to-match"`. Send video or choose another shape.
 Audio, codec headers, a test pattern and a working backup do not count. A successful read does

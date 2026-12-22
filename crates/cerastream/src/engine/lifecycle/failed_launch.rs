@@ -90,13 +90,35 @@ impl Engine {
         self.end_current(&mut inner, Some(edge));
         let handed_back = inner.retiring.is_some();
         drop(inner);
-        // Re-arm the idle preview (leave_session rebuilds it if a consumer is still
-        // connected), mirroring the stop teardown. Nothing verified that the failed
-        // graph released its devices, so this waits until no Stop can claim it.
+        // Re-arm the idle preview if a consumer is still connected, mirroring the
+        // stop teardown. Nothing verified that the failed graph released its
+        // devices, so this waits until no Stop can claim it.
         if !handed_back {
-            self.preview_leg.leave_session();
+            self.rearm_preview_after_reply();
         }
         err
+    }
+
+    /// Opening the preview's camera can take 1.5 s, and the refusal has a deadline.
+    /// The reopen queues for lifecycle behind the Start that failed, so the next
+    /// Start finds that camera open or untouched, never halfway.
+    fn rearm_preview_after_reply(&self) {
+        self.preview_leg.end_session();
+        let Ok(permit) = self.lifecycle_jobs.admit() else {
+            return; // shutting down
+        };
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let preview = Arc::downgrade(&self.preview_leg);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _lifecycle = lifecycle.lock().await;
+            let Some(preview) = preview.upgrade() else {
+                return;
+            };
+            if let Err(error) = tokio::task::spawn_blocking(move || preview.rearm_idle()).await {
+                cerastream_core::jlog!(Error, "idle preview rearm failed: {error}");
+            }
+        });
     }
 
     /// A failed launch's graph is in its slot. A rebuild's identity stays with the
