@@ -70,6 +70,9 @@ type SingleProgramAudio = (Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String
 #[cfg(test)]
 #[path = "tests/live_preview_tail.rs"]
 mod live_preview_tail_tests;
+#[cfg(test)]
+#[path = "tests/preview_router.rs"]
+mod preview_router_tests;
 
 fn network_encode(
     params: &StartParams,
@@ -713,7 +716,7 @@ impl Engine {
         let mut session = Session {
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
-            allocation_router: self.build_allocation_router(&pipeline, &encoder, &out_caps)?,
+            allocation_router: self.route_allocations(&pipeline, &encoder, &out_caps, size)?,
             pipeline,
             program_sink: appsink,
             mode: SessionMode::transcode(composition.is_some()),
@@ -803,11 +806,12 @@ impl Engine {
         }
     }
 
-    fn build_allocation_router(
+    fn route_allocations(
         &self,
         pipeline: &gst::Pipeline,
         encoder: &gst::Element,
         caps: &str,
+        preview: (u32, u32),
     ) -> Result<Option<super::allocation_router::AllocationRouter>, EngineError> {
         if !self
             .plan
@@ -819,7 +823,7 @@ impl Engine {
         let caps = caps
             .parse()
             .map_err(|error| EngineError::Internal(format!("allocation route caps: {error}")))?;
-        super::allocation_router::AllocationRouter::install(pipeline, encoder, &caps)
+        super::allocation_router::AllocationRouter::install(pipeline, encoder, &caps, preview)
             .map(Some)
             .map_err(|error| EngineError::Internal(error.to_string()))
     }

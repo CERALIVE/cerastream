@@ -25,12 +25,16 @@ pub(crate) struct AllocationRouter {
 }
 
 impl AllocationRouter {
+    /// `preview` is the size the session spliced its preview branch at. It cannot
+    /// be read back from `caps`: without a picture shape a 4:3 program still
+    /// previews at 640x360.
     pub(crate) fn install(
         pipeline: &gst::Pipeline,
         encoder: &gst::Element,
         caps: &gst::Caps,
+        preview: (u32, u32),
     ) -> Result<Self, gst::glib::BoolError> {
-        Self::attach(Contract::inspect(pipeline, encoder, caps)?)
+        Self::attach(Contract::inspect(pipeline, encoder, caps, preview)?)
     }
 
     fn attach(contract: Contract) -> Result<Self, gst::glib::BoolError> {

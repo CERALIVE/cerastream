@@ -125,6 +125,7 @@ fn run_hardware_pipeline(switch_after_toggles: bool) {
             &pipeline,
             &program,
             &caps.parse().unwrap(),
+            (640, 360),
         )
         .unwrap();
         let running = Running { pipeline, router };

@@ -185,7 +185,9 @@ normal teardown or failed-start cleanup drives the pipeline to NULL. It does
 not acquire the preview director's mutex.
 
 `contract.rs` admits the fixed switch → program queue → MPP encoder topology,
-optionally with the known tee/valve/queue/RGA/640×360 NV12/H.264 preview branch.
+optionally with the known tee/valve/queue/RGA/NV12/H.264 preview branch.
+The session passes in the exact size it spliced that branch at, for example
+360×640 for a 1080×1920 program, and any other preview size is refused.
 It rechecks saved edges, tee outputs and preview caps, never the valve's `drop`
 property. `proposal.rs` checks fixed progressive NV12 caps, a real DMA-BUF
 allocator and pool, sizes/bounds, allocator parameters, pool configuration and
@@ -218,6 +220,12 @@ test-only and do not establish hardware importability.
 | `rate::videorate_preserves_the_full_proposal_and_increases_minimum` | Pool/allocator/meta survive; minimum increases from two to three |
 | `validation::contradictory_video_meta_alignment_is_refused` | Conflicting padding is refused; captured failing-first assertion |
 | `validation::consistent_nonzero_alignment_is_preserved` | Valid eight-row padding survives unchanged |
+
+`engine/tests/preview_router.rs` builds the whole RK3588 session with its
+preview branch for every shape, tier and match-feed preview size, on stand-in
+Rockchip elements. It checks the routed pool's size and padding, and that a
+transposed, undersized, misaligned or too small pool never reaches a producer.
+It does not prove that the hardware accepts a size.
 
 Recorded source gates: workspace/all-targets Clippy with WebRTC and warnings
 denied, nextest **1295 passed / 8 skipped**, doctests and format passed. The ARM64

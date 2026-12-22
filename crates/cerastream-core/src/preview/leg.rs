@@ -16,9 +16,10 @@ use super::mpp_tap::{splice_program_tap, ProgramTapRequest};
 use crate::graph::spec::{ElementSpec, GraphSpec, Role};
 use crate::graph::GraphError;
 
-/// Preview output width (downscale target).
+/// Long side of the box a preview fits in, and the default preview width. A
+/// portrait program turns the box, so this is not every preview's width.
 pub const PREVIEW_WIDTH: u32 = 640;
-/// Preview output height (downscale target).
+/// Short side of the preview box, and the default preview height.
 pub const PREVIEW_HEIGHT: u32 = 360;
 
 /// Preview-branch bitrate target, in bits/second.

@@ -38,7 +38,8 @@ fn hardware_router_serves_initial_inactive_and_rebound_pads() {
         let first = switch.request_pad_simple("sink_%u").unwrap();
         let second = switch.request_pad_simple("sink_%u").unwrap();
         let router =
-            allocation_router::AllocationRouter::install(&pipeline, &encoder, &caps).unwrap();
+            allocation_router::AllocationRouter::install(&pipeline, &encoder, &caps, (640, 360))
+                .unwrap();
         pipeline.set_state(gst::State::Paused).unwrap();
         switch.set_property("active-pad", &first);
         let rebound = switch.request_pad_simple("sink_%u").unwrap();
