@@ -121,6 +121,32 @@ fn make_source_live(pipeline: &gst::Pipeline) {
     }
 }
 
+/// Block until the program encoder has delivered and is handed a frame less than one
+/// frame late: the program then runs in step with its clock.
+fn wait_until_steady(pipeline: &gst::Pipeline, encoder: &gst::Element, frames: &Arc<AtomicUsize>) {
+    let (steady_tx, steady) = mpsc::channel();
+    let (frames, clock) = (Arc::clone(frames), pipeline.downgrade());
+    encoder
+        .static_pad("sink")
+        .expect("program encoder sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let due = info.buffer().and_then(|buffer| buffer.pts());
+            let now = clock.upgrade().and_then(|p| p.current_running_time());
+            let on_time = due
+                .zip(now)
+                .is_some_and(|(due, now)| now.saturating_sub(due) < gst::ClockTime::SECOND / 30);
+            if !on_time || frames.load(Ordering::Relaxed) == 0 {
+                return gst::PadProbeReturn::Ok;
+            }
+            let _ = steady_tx.send(());
+            gst::PadProbeReturn::Remove
+        })
+        .expect("program steady probe");
+    steady
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the program never ran in step with its clock");
+}
+
 struct Window {
     frames: usize,
     packets: usize,
@@ -246,29 +272,6 @@ fn preview_idle_return_and_program_isolation() {
             })
             .expect("program frame probe");
     }
-    // The source starts its timeline only once the encoder is open, and the encoder keeps
-    // its first frames back; how long both take is up to the host. The program is steady
-    // once the encoder has delivered and is handed a frame less than one frame late.
-    let (steady_tx, steady) = mpsc::channel();
-    {
-        let (frames, pipeline) = (Arc::clone(&program_frames), pipeline.downgrade());
-        encoder
-            .static_pad("sink")
-            .expect("program encoder sink pad")
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let due = info.buffer().and_then(|buffer| buffer.pts());
-                let now = pipeline.upgrade().and_then(|p| p.current_running_time());
-                let on_time = due.zip(now).is_some_and(|(due, now)| {
-                    now.saturating_sub(due) < gst::ClockTime::SECOND / 30
-                });
-                if !on_time || frames.load(Ordering::Relaxed) == 0 {
-                    return gst::PadProbeReturn::Ok;
-                }
-                let _ = steady_tx.send(());
-                gst::PadProbeReturn::Remove
-            })
-            .expect("program steady probe");
-    }
     let program_count = Arc::new(AtomicUsize::new(0));
     let program_sink = realized
         .program_sink()
@@ -325,10 +328,10 @@ fn preview_idle_return_and_program_isolation() {
     leg.deactivate().expect("writable preview valve");
     pipeline.set_state(gst::State::Playing).expect("PLAYING");
 
-    // Let the program reach steady state, then sample the idle window.
-    steady
-        .recv_timeout(Duration::from_secs(20))
-        .expect("the program never ran in step with its clock");
+    // Let the program reach steady state, then sample the idle window. The source
+    // starts its timeline only once the encoder is open, and the encoder keeps its
+    // first frames back; how long both take is up to the host.
+    wait_until_steady(pipeline, &encoder, &program_frames);
     let idle_state = leg.encoder_state();
     let off = measure(&program_frames, &program_count, secs);
     assert_ne!(
@@ -344,7 +347,12 @@ fn preview_idle_return_and_program_isolation() {
 
     // Activate the leg (a session starts) and sample the active window.
     leg.activate().expect("writable preview valve");
-    std::thread::sleep(Duration::from_millis(700));
+    // The new sink takes the pipeline back to PAUSED until the first preview frame
+    // reaches it, and the encoder follows. The program waits while the preview encoder
+    // opens, then catches up. How long that takes is up to the host as well.
+    let (settled, ..) = pipeline.state(gst::ClockTime::from_seconds(20));
+    settled.expect("the preview leg never settled");
+    wait_until_steady(pipeline, &encoder, &program_frames);
     let active_state = leg.encoder_state();
     let on = measure(&program_frames, &program_count, secs);
     let preview_aus = preview_count.load(Ordering::Relaxed);

@@ -1,6 +1,6 @@
 //! Live-graph integration test (the `gst` feature): build the generic
 //! `test_pattern` graph programmatically, realize it into a `gst::Pipeline`, run
-//! it for 5 s, and assert the program appsink delivers buffers while the typed
+//! it for 5 s of output, and assert the program appsink delivers buffers while the typed
 //! encoder handle drives the live `bitrate` property — the exact touchpoints the
 //! transport and the bitrate controller use.
 //!
@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cerastream_core::graph::{
     self, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link, Overrides,
@@ -193,11 +193,17 @@ fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
         .set_state(gst::State::Playing)
         .expect("set PLAYING");
 
-    // Run ~5 s, draining the bus so errors surface.
+    // Run ~5 s from the first buffer, draining the bus so errors surface. The encoder
+    // opens before that buffer, and how long it takes is up to the host.
     let bus = pipeline.bus().expect("bus");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut deadline = Instant::now() + Duration::from_secs(20);
+    let mut flowing = false;
     let mut bus_error = None;
-    while std::time::Instant::now() < deadline {
+    while Instant::now() < deadline {
+        if !flowing && count.load(Ordering::Relaxed) > 0 {
+            flowing = true;
+            deadline = Instant::now() + Duration::from_secs(5);
+        }
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
             match msg.view() {
                 gst::MessageView::Error(e) => {
