@@ -236,6 +236,8 @@ mod attempt_start;
 mod camera_identity;
 #[path = "capture_default_geometry.rs"]
 mod capture_default_geometry;
+#[path = "hdmi_capture_size.rs"]
+mod hdmi_capture_size;
 #[path = "live_apply_camera_return.rs"]
 mod live_apply_camera_return;
 #[path = "network_default_geometry.rs"]

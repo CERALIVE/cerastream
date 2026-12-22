@@ -423,6 +423,32 @@ fn the_switch_roster_omits_unknown_hdmi_mode() {
 }
 
 #[test]
+fn an_input_that_falls_short_of_the_session_stays_retimed_and_rescaled() {
+    let engine = mode_test_engine(vec![camera(
+        "hdmi",
+        "video/x-raw",
+        Resolution::P1080,
+        "30/1",
+    )]);
+    let mut start = request("hdmi");
+    start.pipeline = "hdmi".into();
+    let session = engine.build_session(&start).expect("fake HDMI session");
+    let planned = session.active_source_mode().expect("the active camera");
+    set_capture_caps(
+        &session,
+        "hdmi",
+        "video/x-raw,width=1920,height=1080,framerate=30/1",
+    );
+    let captured = session.active_source_mode().expect("the active camera");
+    assert_eq!(
+        (captured.width, captured.height, captured.framerate),
+        (1920, 1080, 30.0)
+    );
+    assert!(captured.retimed && captured.rescaled);
+    assert_eq!(planned, captured, "known before the first picture");
+}
+
+#[test]
 fn a_rejoined_backup_recomputes_its_mode() {
     let available = Arc::new(AtomicBool::new(false));
     let engine = fake_engine(

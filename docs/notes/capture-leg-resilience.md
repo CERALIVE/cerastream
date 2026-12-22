@@ -1150,6 +1150,11 @@ previous sample and is false until two polls exist. Status carries
 `retime: {in, out, drop, duplicate}`; switch targets carry `source_width`,
 `source_height` and `source_framerate`. Absent means unknown, not native.
 
+The size and rate in `active_source` are the source's negotiated caps, so an HDMI input
+reports its signal under a smaller output too. The plan's mode stands in until the source
+has negotiated. `retimed` and `rescaled` say that the camera falls short of the session's
+rate or size. A larger or faster signal that is reduced to the output sets neither.
+
 ### `failover_rate_policy`
 
 `start.failover_rate_policy` defaults to `retime`: the backup stays on the

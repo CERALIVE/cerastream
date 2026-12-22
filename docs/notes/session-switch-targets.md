@@ -46,9 +46,10 @@ encoder mode or the device's advertised ladder. All three fields are omitted
 until fixed caps provide positive dimensions and frame rate. Synthetic and
 network targets omit them as before. Absence means unknown, never native: a
 0.20.0 binding strips the fields and keeps the roster. Reading the source pad's
-current caps does not open the device or renegotiate the graph. The capture
-plan's `Leg.source_mode` verdict still feeds failover ranking and
-`active_encode.capture.active_source`; it is not evidence for a roster label. See
+current caps does not open the device or renegotiate the graph.
+`active_encode.capture.active_source` reports the same negotiated size and rate. The
+capture plan's `Leg.source_mode` verdict still feeds failover ranking and that block's
+`retimed` and `rescaled`; it is not evidence for a roster label. See
 [`capture-leg-resilience.md` §12](capture-leg-resilience.md#12-backup-source-modes-and-retime-reporting).
 
 **The standby leg is never a target.** A transcode switching session now always
