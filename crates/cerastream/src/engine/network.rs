@@ -29,6 +29,7 @@ pub(in crate::engine) mod paced_reader;
 #[cfg(test)]
 #[path = "tests/rtmp_ingest.rs"]
 mod rtmp_ingest_tests;
+mod rtmp_reader;
 pub(in crate::engine) mod srt_unit;
 pub(in crate::engine) mod standby;
 
@@ -158,7 +159,8 @@ pub(super) fn reader_head(kind: &InputKind) -> Result<(gst::Element, gst::Elemen
         src.set_property_from_str_checked(name, value)
             .map_err(property_error)?;
     }
-    Ok((src, make("flvdemux")?))
+    let reader = rtmp_reader::RtmpReader::wrap(&src)?;
+    Ok((reader.upcast(), make("flvdemux")?))
 }
 
 /// An `srtsrc` CALLER pulling the pinned loopback MediaMTX URI: `auto-reconnect` on and

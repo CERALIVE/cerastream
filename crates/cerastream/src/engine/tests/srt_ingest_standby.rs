@@ -42,7 +42,7 @@ const SRT_LEG: &str = "srt_port_4000";
 /// Upper bound for an event that must happen; never a delay.
 const BOUND: Duration = Duration::from_secs(30);
 
-struct NullTransport;
+pub(super) struct NullTransport;
 
 impl Transport for NullTransport {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {

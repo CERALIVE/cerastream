@@ -23,6 +23,13 @@ gateway are asymmetric:
   of a still 377 kbit/s picture. Those pictures reached the switch too late, and it
   dropped more than half of them. The reader asks for 512 bytes. At 18 Mbit/s that
   takes under 2 % of one workstation core.
+- MediaMTX closes a reader that comes before a publisher's first pictures, and
+  `rtmpsrc` reports that as an error. `engine/network/rtmp_reader.rs` keeps it from the
+  program and dials again every 250 ms until the first media. The 5 s limit of Start
+  ends the attempts. A connection that is refused is still reported at once, and a
+  publisher that leaves later still ends its input.
+- A reader gets its first picture from the next keyframe, within the same 5 s. A
+  publisher that sends one every 2 s is always in time.
 
 ### When an SRT publisher leaves [EXISTS; host-verified, not yet run on a board]
 

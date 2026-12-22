@@ -1,15 +1,22 @@
-//! The RTMP reader against a gateway that answers like the one on the device, over a
-//! real socket.
+//! The RTMP reader against a gateway that answers like the one on the device: over a
+//! real socket, and closing a reader that comes before there is anything to serve.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use cerastream_core::config::{AudioBackend, Config};
 use cerastream_core::sources::InputKind;
+use cerastream_hal::HardwareKind;
+use cerastream_ipc::engine::EngineControl;
+use cerastream_ipc::error::EngineError;
 use gstreamer::{self as gst, prelude::*};
 
 use super::reader_head;
+use crate::engine::srt_ingest_standby_tests::{params, NullTransport};
+use crate::engine::Engine;
 
 /// Upper bound for an event that must happen; never a delay.
 const BOUND: Duration = Duration::from_secs(30);
@@ -80,6 +87,20 @@ impl Reader {
         self.send(20, 0, &playing).unwrap();
         for (number, picture) in (0..).zip(pictures) {
             self.send(VIDEO, number * 33, picture).unwrap();
+        }
+    }
+
+    /// Goes on like a camera, at 30 pictures a second until Stop.
+    fn serve_until(&mut self, stop: &mpsc::Receiver<()>, pictures: &[Vec<u8>]) {
+        self.serve(pictures);
+        let first = u32::try_from(pictures.len()).unwrap();
+        for (number, picture) in (first..).zip(pictures[1..].iter().cycle()) {
+            let stopped = stop.recv_timeout(Duration::from_millis(33));
+            if stopped != Err(mpsc::RecvTimeoutError::Timeout)
+                || self.send(VIDEO, number * 33, picture).is_err()
+            {
+                return;
+            }
         }
     }
 }
@@ -201,4 +222,154 @@ fn a_small_picture_is_not_held_for_later_ones() {
             assert_eq!(size, PICTURE);
         }
     }
+}
+
+#[test]
+fn a_reader_that_comes_too_early_dials_again() {
+    let (listener, port) = gateway();
+    let served = std::thread::spawn(move || {
+        let stream = pictures(30);
+        for _ in 0..2 {
+            Reader::accept(&listener).unwrap();
+        }
+        let mut reader = Reader::accept(&listener).unwrap();
+        reader.serve(&stream);
+        reader
+    });
+    let (playing, out) = play(port);
+    let first = out.recv_timeout(BOUND);
+    let bus = playing.0.bus().unwrap();
+    let error = bus.pop_filtered(&[gst::MessageType::Error]);
+    assert!(error.is_none(), "{error:?}");
+    first.expect("the third dial is served");
+    served.join().unwrap();
+}
+
+#[test]
+fn a_gateway_that_goes_away_is_reported() {
+    let (listener, port) = gateway();
+    let gone = std::thread::spawn(move || {
+        let reader = Reader::accept(&listener).unwrap();
+        drop(listener);
+        drop(reader);
+    });
+    let (playing, _out) = play(port);
+    gone.join().unwrap();
+    let bus = playing.0.bus().unwrap();
+    let bound = gst::ClockTime::try_from(BOUND).unwrap();
+    let message = bus
+        .timed_pop_filtered(bound, &[gst::MessageType::Error])
+        .expect("nobody listens any more");
+    let gst::MessageView::Error(error) = message.view() else {
+        unreachable!()
+    };
+    assert!(error.error().matches(gst::ResourceError::OpenRead));
+}
+
+#[test]
+fn a_reader_closed_while_it_waits_stays_closed() {
+    let (listener, port) = gateway();
+    let refused = std::thread::spawn(move || {
+        Reader::accept(&listener).unwrap();
+        listener
+    });
+    let (playing, _out) = play(port);
+    let listener = refused.join().unwrap();
+    let (gone, closed) = mpsc::channel();
+    source(playing.0.upcast_ref()).add_weak_ref_notify(move || {
+        let _ = gone.send(());
+    });
+    drop(playing);
+    // A redial on its way keeps its source until it is done.
+    closed.recv_timeout(BOUND).expect("the source is let go of");
+    listener.set_nonblocking(true).unwrap();
+    let dialed = listener.accept().unwrap_err();
+    assert_eq!(dialed.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// Only the next Start brings back a publisher that left.
+#[test]
+fn the_end_of_a_served_stream_is_not_held_back() {
+    let (listener, port) = gateway();
+    std::thread::spawn(move || {
+        Reader::accept(&listener).unwrap().serve(&pictures(30));
+        // `rtmpsrc` looks once more by itself before it ends.
+        while Reader::accept(&listener).is_ok() {}
+    });
+    let (playing, out) = play(port);
+    out.recv_timeout(BOUND).expect("the reader is served");
+    let ended = playing.0.bus().unwrap().timed_pop_filtered(
+        gst::ClockTime::try_from(BOUND).unwrap(),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    );
+    ended.expect("the end reaches the program");
+}
+
+#[test]
+fn the_reader_passes_the_rk3588_audit() {
+    gst::init().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let audit = cerastream_core::graph::Rk3588PipelineAudit::install(&pipeline);
+    let (source, demux) = reader_head(&InputKind::RtmpLocalhost).unwrap();
+    pipeline.add_many([&source, &demux]).unwrap();
+    audit.violation().unwrap();
+}
+
+async fn start(port: u16) -> (Arc<Engine>, Result<(), EngineError>) {
+    gst::init().unwrap();
+    let mut request = params("rtmp");
+    request.resolution = Some("852x480".into());
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let (owner, build) = (Arc::downgrade(&engine), request.clone());
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("engine owns its factory");
+        let mut session = engine.build_session_with_audio_backend(&build, AudioBackend::Alsa)?;
+        session.transport = Arc::new(NullTransport);
+        dial(session.pipeline.upcast_ref(), port);
+        Ok(session)
+    }));
+    let started = engine.start(request).await.map(|_| ());
+    (engine, started)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_just_before_the_first_picture_succeeds() {
+    let (listener, port) = gateway();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let served = std::thread::spawn(move || {
+        let stream = pictures(30);
+        Reader::accept(&listener).unwrap();
+        let mut reader = Reader::accept(&listener).unwrap();
+        reader.serve_until(&stopped, &stream);
+    });
+    let (engine, started) = start(port).await;
+    started.expect("the second dial is served");
+    engine.stop(None).await.unwrap();
+    drop(stop);
+    served.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_nobody_publishing_fails_at_its_limit() {
+    let (listener, port) = gateway();
+    let (closing, closed) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(reader) = Reader::accept(&listener) {
+            let _ = closing.send(Instant::now());
+            drop(reader);
+        }
+    });
+    let started = Instant::now();
+    let (_engine, refused) = start(port).await;
+    let took = started.elapsed();
+    let refused = refused.expect_err("nobody publishes").to_string();
+    assert!(
+        refused.contains("did not reach PLAYING within"),
+        "{refused}"
+    );
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    let dials: Vec<_> = closed.try_iter().collect();
+    assert!(dials.len() > 2, "it dials until then: {dials:?}");
+    let paced = |pair: &[Instant]| pair[1] - pair[0] >= super::rtmp_reader::REDIAL_WAIT;
+    assert!(dials.windows(2).all(paced), "and waits in between");
 }
