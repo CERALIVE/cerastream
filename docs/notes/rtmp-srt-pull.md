@@ -17,6 +17,13 @@ gateway are asymmetric:
   no wait of its own, so `crates/cerastream/src/engine/network/paced_reader.rs` holds
   it for one second between attempts (CERALIVE/CeraUI#812).
 
+### How the RTMP reader keeps up [EXISTS; host-verified, not yet run on a board]
+
+- `rtmpsrc` returns a read only once it is full. Its default 4096 bytes are about 87 ms
+  of a still 377 kbit/s picture. Those pictures reached the switch too late, and it
+  dropped more than half of them. The reader asks for 512 bytes. At 18 Mbit/s that
+  takes under 2 % of one workstation core.
+
 ### When an SRT publisher leaves [EXISTS; host-verified, not yet run on a board]
 
 `srtsrc` retries inside one read and reports nothing useful, so a live input is judged by
