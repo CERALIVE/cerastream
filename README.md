@@ -122,7 +122,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 | Doc | What |
 |-----|------|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate map, threading model, data flow, transition plan (4 diagrams) |
-| [`docs/CRATES.md`](docs/CRATES.md) | The approved six-crate set + the add-a-crate policy |
+| [`docs/CRATES.md`](docs/CRATES.md) | The approved seven-crate set + the add-a-crate policy |
 | [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
 | [Camera recovery](docs/notes/capture-leg-resilience.md) | Explicit Start refusals, live settings changes on the backup or standby, and the first picture required for a live return |
 | [`docs/adding-a-platform.md`](docs/adding-a-platform.md) | Platform layers and identity detection: RK3588/RK3588S require the `rk3588` chip substring; other Rockchip chips resolve to Generic |

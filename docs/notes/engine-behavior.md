@@ -57,7 +57,7 @@ separates the clean packet-arrival floor, existing skip-to-live journal events,
 and the watchdog's last-ping-relative deadline. It changes no runtime policy and
 does not grant the convergence plan a timing PASS.
 
-> **Status:** first boot (Task 29). All six crates are wired: the `cerastream` bin
+> **Status:** first boot (Task 29). All six engine crates are wired: the `cerastream` bin
 > implements `cerastream-ipc::EngineControl` (`src/engine.rs`), composing the live
 > program graph (`videotestsrc` legs → `fallbackswitch` → HAL encoder → `mpegtsmux` →
 > `appsink` → `dyn Transport`/libsrt FFI) with the 20 ms bitrate loop and the JSON-RPC

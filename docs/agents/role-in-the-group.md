@@ -13,7 +13,7 @@ FFI — ADR-0001),
 `fallbackswitch` (gst-plugins-rs).
 **Consumed by:** CeraUI backend via its in-repo client `@ceraui/cerastream` (ARCHITECTURE §7).
 
-> **Status:** first boot (Task 29). All six crates are filled in and wired: the
+> **Status:** first boot (Task 29). All six engine crates are filled in and wired: the
 > `cerastream` bin now implements `cerastream-ipc::EngineControl` (`src/engine.rs`),
 > composing the live program graph — `videotestsrc` legs → `fallbackswitch` →
 > HAL-selected encoder → `mpegtsmux` → `appsink` → `dyn Transport` (libsrt FFI) — with

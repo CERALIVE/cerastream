@@ -1,12 +1,12 @@
 # Approved crate set
 
-cerastream is a Cargo workspace of **exactly six crates** (five libraries + one
-binary). This set is a **guardrail**, fixed at scaffold time (Task 16) and derived
+cerastream is a Cargo workspace of **exactly seven crates** (five libraries, one
+binary and one test-only library). This set is a **guardrail**, fixed at scaffold time (Task 16) and derived
 from the Task 2 PoC crate-boundary analysis — recorded permanently in
 `docs/ARCHITECTURE.md` §1.
 
 > **Adding a crate later requires written justification in the PR description.**
-> Six is the ceiling. A seventh crate is a deliberate architecture change, not a
+> Seven is the ceiling. An eighth crate is a deliberate architecture change, not a
 > convenience — justify the new seam, why it cannot live in an existing crate, and
 > update this file and `docs/ARCHITECTURE.md` §1 in the same PR.
 
@@ -18,6 +18,7 @@ from the Task 2 PoC crate-boundary analysis — recorded permanently in
 | `cerastream-bitrate` | lib | The 20 ms control loop + ported balancers; separated so the bitrate invariant (≥300 Kbps floor, EC8) is testable without the pipeline or transport. |
 | `cerastream-ipc` | lib | The public control plane (ADR-0002): JSON-RPC/NDJSON + Tokio runtime; the only crate whose schema is a public contract. |
 | `cerastream` | bin | Entry point: parses config, wires the five libs, runs `cerastream.service`. The only crate that names every other. |
+| `cerastream-testkit` | lib, test-only | `skip!`: a test that lacks an element, a tool or a kernel module fails in CI and prints `SKIP` elsewhere. The tests of core, transport and the bin share it. Inside one of those crates it would be test code in a shipped library. |
 
 ## Dependency direction
 
@@ -27,11 +28,12 @@ hal, transport, bitrate ─▶ core             (core types only)
 core ─▶ ipc                                 (implements cerastream-ipc::EngineControl, Task 29)
 core ─▶ (nothing else cerastream-specific)
 ipc  ─▶ (nothing internal — standalone public contract)
+core, transport, cerastream (tests only) ─▶ testkit ─▶ (nothing)
 ```
 
 `core` depends on nothing internal except the `cerastream-ipc::EngineControl` seam it
 implements; `hal`/`transport`/`bitrate` depend on `core` types only; the bin is the
-only crate that names all five. `cerastream-ipc` is **standalone** — it is the public
+only crate that names all five. `testkit` is only ever a dev-dependency. `cerastream-ipc` is **standalone** — it is the public
 contract crate and defines `EngineControl`, so the ipc↔core edge points **core → ipc**
 (not ipc → core). That inversion (from the original scaffold's `ipc → core`) is what
 lets the engine implement the trait without a dependency cycle, and keeps the
@@ -102,7 +104,7 @@ Promoting Opus to a first-class output is a future change with its own fixtures.
 
 ## Workspace
 
-Six crates (the approved set — see [`docs/CRATES.md`](CRATES.md)):
+Seven crates (the approved set — see [`docs/CRATES.md`](CRATES.md)):
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
@@ -112,6 +114,7 @@ Six crates (the approved set — see [`docs/CRATES.md`](CRATES.md)):
 | `cerastream-bitrate` | lib | 20 ms bitrate-control loop (adaptive / AIMD / fixed) |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON control plane (ADR-0002) |
 | `cerastream` | bin | Entry point: wires the crates, runs `cerastream.service` |
+| `cerastream-testkit` | lib, test-only | `skip!` for missing test dependencies |
 
 The HAL's static [platform layer model](adding-a-platform.md#staged-layer-model)
 is [PARTIAL]: the four production profiles delegate through private adapters for
