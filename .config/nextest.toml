@@ -111,6 +111,12 @@ filter = 'test(capture_failover_matrix)'
 test-group = "serial-integration"
 retries = 0
 
+# This one passes in CI without its device comparison and says so. nextest hides the
+# output of passing tests, so ask for it (docs/agents/build.md, "Missing test dependencies").
+[[profile.ci.overrides]]
+filter = 'binary_id(=cerastream::restart_completeness) & test(=kill9_restart_exposes_a_complete_device_list_and_accepts_a_start)'
+success-output = "final"
+
 [profile.ci.junit]
 path = "junit.xml"
 

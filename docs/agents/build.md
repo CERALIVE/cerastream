@@ -181,9 +181,25 @@ kernel module calls `cerastream_testkit::skip!` before it returns or runs withou
 part. With `CI` set, as on GitHub Actions, that fails the test. Elsewhere it prints
 `SKIP` with the reason, which nextest shows with `--no-capture`. Set `CI=true` locally to
 see what a host does not cover. `textoverlay` comes from `gstreamer1.0-x`, which is only
-a recommended package on Debian and Ubuntu. Two groups stay outside this rule:
-`meter_sidecar_live` needs a real sound card, and `real_pipewire` is opt-in through
-`CERASTREAM_RUN_REAL_PIPEWIRE=required`.
+a recommended package on Debian and Ubuntu.
+
+These tests stay outside this rule and still pass in CI:
+
+- `meter_sidecar_live` needs a real sound card. Without one it does nothing.
+- `real_pipewire` is opt-in through `CERASTREAM_RUN_REAL_PIPEWIRE=required`. Without it,
+  five of its seven tests do nothing.
+- `restart_completeness` uses the same opt-in session. Without it, the restart, START,
+  STOP and READY order checks run, but
+  `kill9_restart_exposes_a_complete_device_list_and_accepts_a_start` compares empty
+  device lists. CI does **not** check that a restarted engine reports every device. The
+  test prints `RESTART_COMPLETENESS_NOT_CHECKED`, and the CI profile shows it.
+- `passthrough_graph_realizes_with_zero_encoder_elements` checks every element, but
+  realizes the graph only where our own `libuvch264src` is installed.
+
+The PipeWire session needs WirePlumber and `inotifywait`, which the CI job does not install. The
+PipeWire daemon alone, which comes with `gstreamer1.0-pipewire`, is not enough: with no
+policy to link the idle meter to the source, START gets no reply within 10 s and the
+engine does not exit within 10 s of SIGTERM.
 
 The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
 honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, release

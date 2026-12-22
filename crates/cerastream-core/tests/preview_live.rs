@@ -356,7 +356,12 @@ fn preview_idle_return_and_program_isolation() {
     // reaches it, and the encoder follows. The program waits while the preview encoder
     // opens, then catches up. How long that takes is up to the host as well.
     let (settled, ..) = pipeline.state(gst::ClockTime::from_seconds(20));
-    settled.expect("the preview leg never settled");
+    // A timeout is `Ok(Async)`, not an error.
+    assert_eq!(
+        settled,
+        Ok(gst::StateChangeSuccess::Success),
+        "the preview leg never settled"
+    );
     wait_until_steady(pipeline, &encoder, &program_frames);
     let active_state = leg.encoder_state();
     let on = measure(&program_frames, &program_count, secs);

@@ -11,7 +11,7 @@ const BUDGET: Duration = Duration::from_secs(8);
 #[test]
 fn history_write_error_cannot_hold_the_service_open_after_sigterm() {
     with_graph(
-        "history-stderr",
+        "previous_stream::history_write_error_cannot_hold_the_service_open_after_sigterm",
         "history-stderr",
         |dir, plugins, runtime, _| {
             let cfg = config(dir);
@@ -121,7 +121,9 @@ fn start_scoped(peer: &mut IpcClient, port: u16) -> Value {
 
 #[test]
 fn e7_scoped_stop_survives_sigkill_and_is_reported_by_the_replacement() {
-    with_graph("previous-stream", "history", |dir, plugins, runtime, _| {
+    let name =
+        "previous_stream::e7_scoped_stop_survives_sigkill_and_is_reported_by_the_replacement";
+    with_graph(name, "history", |dir, plugins, runtime, _| {
         let cfg = config(dir);
         let notify = NotifySocket::bind(dir);
         let port = free_udp_port();

@@ -19,6 +19,7 @@ const READER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const PRIVATE_TEST_TIMEOUT: Duration = Duration::from_secs(100);
 pub const WIREPLUMBER_CONFIG: &str = "/usr/share/wireplumber/wireplumber.conf";
 pub const RESTART_SOURCE: &str = "cs-silent";
+const COMPLETED: &str = "completed";
 
 #[derive(Clone, Copy)]
 pub enum Fixture {
@@ -229,6 +230,8 @@ pub fn run(name: &str, fixture: Fixture, body: impl FnOnce(&mut Session)) {
         let mut session = Session::start(fixture);
         body(&mut session);
         session.finish();
+        let state = PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
+        File::create(state.join(COMPLETED)).expect("record the completed private test");
         return;
     }
     if let Some(tool) = fixture.missing_tool(&std::env::var_os("PATH").unwrap_or_default()) {
@@ -294,6 +297,11 @@ pub fn run(name: &str, fixture: Fixture, body: impl FnOnce(&mut Session)) {
     assert!(
         status.success(),
         "private test {name} failed (process-group deadline {PRIVATE_TEST_TIMEOUT:?}): {status}"
+    );
+    // The child also exits 0 when `--exact` matches no test.
+    assert!(
+        root.0.join("state").join(COMPLETED).is_file(),
+        "private test {name} never ran: no test has that name"
     );
 }
 
