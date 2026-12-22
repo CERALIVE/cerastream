@@ -10,13 +10,9 @@ use tokio::sync::oneshot;
 
 use super::{CaptureRelease, Instant, RetirementFailure, TaskResult, Unreleased};
 
-pub(super) fn release_detached_capture(
-    kept: Arc<CaptureRelease>,
-    deadline: Instant,
-) -> Result<(), RetirementFailure> {
-    if Instant::now() >= deadline {
-        return Err(RetirementFailure::Deadline);
-    }
+/// Close every camera the graph had already let go. Only the closes decide:
+/// lateness is the slot's to report, and never undoes a verified release.
+pub(super) fn release_detached_capture(kept: Arc<CaptureRelease>) -> Result<(), RetirementFailure> {
     kept.wait_jobs();
     if !kept.release_all() {
         return Err(RetirementFailure::Native {

@@ -143,7 +143,7 @@ enum RetirementFailure {
     Overdue {
         stage: &'static str,
     },
-    /// The work itself gave up at the deadline.
+    /// The audio backend restore gave up at the deadline.
     Deadline,
     NullUnconfirmed,
     /// The task ended without a result: it panicked or never ran.
@@ -537,7 +537,6 @@ impl Engine {
         let preview = Arc::clone(&self.preview_leg);
         let meter = Arc::clone(&self.audio_meter);
         let bus = Arc::clone(&self.bus);
-        let deadline = retiring.native_deadline;
         #[cfg(test)]
         let hold = self.runner.seams.handback.lock().take();
         retiring.spawn_native("capture-preview-handback", move || {
@@ -547,11 +546,8 @@ impl Engine {
                 // The native job itself reports the failure, retaining its resources.
                 return Ok(None);
             }
-            native::release_detached_capture(kept, deadline)?;
+            native::release_detached_capture(kept)?;
             super::meter_bridge::release_stream_meter(&meter, &bus);
-            if Instant::now() >= deadline {
-                return Err(RetirementFailure::Deadline);
-            }
             preview.leave_session();
             Ok(None)
         });
@@ -756,7 +752,6 @@ impl Engine {
             (audio != ReleaseAudio::QuietShutdown).then(|| self.retirement_meter_stop());
         let quiet_capture =
             (audio == ReleaseAudio::QuietShutdown).then(|| Arc::clone(&self.kept_capture));
-        let native_deadline = retiring.native_deadline;
         // A graph handed to its release is no longer a settled live owner: revoke
         // its proof before the release can start, ahead of the caller's projection.
         inner.proofs.revoke();
@@ -768,7 +763,7 @@ impl Engine {
             }
             release(overdue).map_err(|held| RetirementFailure::Native { _held: held })?;
             if let Some(kept) = quiet_capture {
-                native::release_detached_capture(kept, native_deadline)?;
+                native::release_detached_capture(kept)?;
             }
             receipt.0.get_or_init(|| true);
             Ok(None)
