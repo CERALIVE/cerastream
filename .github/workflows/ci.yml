@@ -99,7 +99,8 @@ jobs:
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
       # to compile; runtime plugins + srt-tools/ffmpeg let the gst-dependent tests
-      # run instead of self-skipping.
+      # run instead of self-skipping. gstreamer1.0-x carries `textoverlay` and is only a
+      # recommended package, so --no-install-recommends leaves it out.
       #
       # libsrt-gnutls-dev (NOT -openssl): gstreamer1.0-plugins-bad's srtsrc/srtsink
       # already Depends on libsrt1.5-gnutls. Linking cerastream's own bindgen FFI
@@ -117,7 +118,7 @@ jobs:
             libgstreamer-plugins-bad1.0-dev libsrt-gnutls-dev libgnutls28-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
-            gstreamer1.0-pipewire \
+            gstreamer1.0-pipewire gstreamer1.0-x \
             gstreamer1.0-alsa srt-tools ffmpeg \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
