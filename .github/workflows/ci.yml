@@ -122,6 +122,15 @@ jobs:
             gstreamer1.0-alsa srt-tools ffmpeg \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
+      # udev gives a new camera node to root:video, mode 0660, and GStreamer drops a
+      # node it cannot open. sources_hotplug needs its v4l2loopback camera readable
+      # by the runner user.
+      - name: Let the tests open the loopback camera
+        run: |
+          echo 'SUBSYSTEM=="video4linux", MODE="0666"' |
+            sudo tee /etc/udev/rules.d/99-cerastream-loopback.rules
+          sudo udevadm control --reload
+
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
         with:
           toolchain: stable

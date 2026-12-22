@@ -104,6 +104,11 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
         );
         return;
     }
+    // modprobe returns before udev has handled the new node. Only then does the node
+    // have the `ID_V4L_VERSION` property the provider selects on, and its final mode.
+    let _ = Command::new("udevadm")
+        .args(["settle", "--timeout=10"])
+        .status();
 
     // The factory existing does not mean the device is observable: on PipeWire
     // desktops GstDeviceMonitor hides the v4l2 provider behind
