@@ -19,11 +19,9 @@ impl Engine {
         self.reap_session_retirement(inner);
         if let Some(slot) = inner.retiring.as_mut() {
             let current = slot.retained_id().is_none() && slot.idle_reload.is_none();
-            if !slot.failed() {
-                slot.fail(RetirementFailure::Deadline);
-            }
+            slot.outlast("stop-publication");
             self.reap_session_retirement(inner);
-            if current {
+            if current && inner.retiring.is_some() {
                 self.quarantine_current(inner);
             }
         }
@@ -84,7 +82,8 @@ impl Engine {
                 }
                 _ => false,
             };
-            // Quarantine is final for the process: the slot keeps the identity.
+            // Quarantine is final for the identity: its slot keeps it until the
+            // process ends or overdue work returns a verified release.
             if let Some(identity) = identity {
                 let entering = inner.state != StreamState::Stopping;
                 inner.write_state(StreamState::Stopping);
@@ -109,6 +108,17 @@ impl Engine {
                 return true;
             }
             return false;
+        }
+        if retiring.failed() {
+            // The recorded end stays quarantined; only the fence has gone.
+            cerastream_core::jlog!(
+                Warning,
+                "overdue session retirement released everything it held; lifting the fence"
+            );
+            if retiring.renew() {
+                self.start_handback(retiring);
+                return false;
+            }
         }
         if let Some(IdleReload::Pending { backend, .. }) = &retiring.idle_reload {
             self.cfg.lock().audio.backend = *backend;
@@ -142,9 +152,10 @@ impl Engine {
         if !ended {
             inner.retiring = None;
             if inner.state == StreamState::Stopping {
-                // An identity-less release ends Stopping only when no accepted Stop
-                // still owns the projection: reaping an intermediate graph never
-                // publishes its identity's terminal Idle (model C1).
+                // An identity-less release, or a late one whose end is already
+                // quarantined, ends Stopping only when no accepted Stop still owns
+                // the projection: reaping an intermediate graph never publishes
+                // its identity's terminal Idle (model C1).
                 let step = inner.holding_step();
                 if self.project(inner, StreamState::Idle, step) == StreamState::Idle {
                     self.publish_lifecycle(inner, Self::state_edge(inner, StreamState::Idle));

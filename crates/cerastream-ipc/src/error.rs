@@ -283,8 +283,8 @@ pub enum EngineError {
     /// A command requires an active stream but none is running.
     #[error("no active stream")]
     NotStreaming,
-    /// `start` was called while already streaming.
-    #[error("already streaming")]
+    /// `start` was called while a stream runs or still holds the engine.
+    #[error("already streaming, or the previous stream has not been released yet")]
     AlreadyStreaming,
     #[error("no matching Start attempt")]
     NotOwner,

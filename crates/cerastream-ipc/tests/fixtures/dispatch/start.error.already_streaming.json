@@ -5,7 +5,7 @@
       "data": {
         "code": "cerastream.state.already_streaming"
       },
-      "message": "already streaming"
+      "message": "already streaming, or the previous stream has not been released yet"
     },
     "id": 1,
     "jsonrpc": "2.0"

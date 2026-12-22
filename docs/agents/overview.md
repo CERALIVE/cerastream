@@ -36,7 +36,8 @@ supervision loop reaps it nonblockingly; start stays `AlreadyStreaming`, preview
 activation stays `device-busy`, EDID stays capture-active, and audio-backend reload
 remains next-session-only while retirement is outstanding. The worker includes
 egress completion, Session field destruction and preview/meter handback. A failed
-or panicked unwind remains fenced; watchdog pings are withheld until successful
+or panicked unwind remains fenced; one that only outlasts its limit is fenced until
+it returns a verified release. Watchdog pings are withheld until successful
 release is reaped. The 5,000 ms teardown deadline, `rollback_failed` /
 `teardown_timeout` vocabulary and wire Idle outcome are unchanged. Ordinary stop's
 bounded-egress trade-off is unchanged. Host evidence and limits:

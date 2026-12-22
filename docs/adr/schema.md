@@ -1535,7 +1535,7 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.protocol.unsupported_version` | -32000 | `hello` major not supported |
 | `cerastream.params.invalid` | -32602 | params failed schema validation |
 | `cerastream.state.not_streaming` | -32001 | command needs an active stream |
-| `cerastream.state.already_streaming` | -32002 | `start` while already streaming |
+| `cerastream.state.already_streaming` | -32002 | `start` while a stream runs, or before the previous one has released |
 | `cerastream.state.not_owner` | -32007 | no matching Start attempt at its decision point |
 | `cerastream.state.start_cancelled` | -32008 | matching Cancel aborted an admitted Start |
 | `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free |
@@ -1810,7 +1810,9 @@ Once Stop has reported pending, exactly one terminal `status` edge carries an
 optional `stop_settlement: {attempt_id, outcome}`. `outcome: "released"` is
 published with Idle after the fence clears. `outcome: "quarantined"` is published
 with Stopping while the fence remains. Stopping without this matching receipt
-does not prove quarantine. Idle still omits the top-level `attempt_id`.
+does not prove quarantine. If the held resources are released later, a plain
+Idle edge follows without another receipt. Idle still omits the top-level
+`attempt_id`.
 
 The existing `status-snapshot` opt-in includes the terminal receipt while it is
 current. Ordinary heartbeats do not carry or erase it; a later lifecycle owner
@@ -1951,7 +1953,7 @@ and replies `{state, attempt_id, outcome}`:
 | `not_started` | A prepared ID that never started; its reservation is removed. |
 | `released` | The identity ended and its resources were released. |
 | `retiring` | Its retained release is outstanding, or a Stop for it is already in progress. |
-| `quarantined` | Release failed or could not be verified. The current engine will not admit another Start; the streaming service must restart. |
+| `quarantined` | Release failed or could not be verified in time. The current engine admits no Start until it publishes `vacant: true`, or until the streaming service restarts. |
 | `not_target` | Nothing matches; nothing changed. |
 
 A repeated Stop for the same identity keeps the first recorded cause. An
@@ -1960,7 +1962,7 @@ closes session media admission and cuts into capture recovery. While its stream
 is still held a repeat can return its current outcome without repeating
 teardown, once it can match the owner.
 
-A matching `quarantined` is terminal for that engine instance, whether it
+A matching `quarantined` is the final result for that stream, whether it
 arrives in the targeted reply, `last_end`, or a correlated `stop_settlement`.
 New media sends are closed before publication. This is not proof that a send
 already admitted has returned or that the graph released. If the Stop deadline
@@ -1968,11 +1970,21 @@ expires before teardown can take ownership, a working publication path fences
 the still-held graph and publishes `quarantined`, not release. Stop may get no
 acknowledgement or stay `retiring` if that path stalls. See
 [known Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
-A retry or camera replug does not clear the fence. After the service restarts, use a fresh
-negotiated authority snapshot from the replacement instance and require
-`vacant: true` before offering Start (and finish any client-owned cleanup).
-A changed `hello.instance_id` alone is not readiness, and `previous_stream`
-is history, not evidence of current occupancy or success of the old Stop.
+A retry or camera replug does not clear the fence. Only `vacant: true` does,
+and it can come from either instance:
+
+- **The same instance**, when the native work that outlasted the limit returned
+  and everything it held was verifiably released. The frame is Idle, has no
+  `stream_id`, and `last_end` still reads `quarantined`. A targeted Stop for
+  that stream then answers `not_target`.
+- **A replacement instance**, after the service restarts. Use a fresh
+  negotiated authority snapshot. A changed `hello.instance_id` alone is not
+  readiness, and `previous_stream` is history, not evidence of current
+  occupancy or success of the old Stop.
+
+In both cases finish any client-owned cleanup before offering Start. A client
+that waits only for a new `instance_id` stays blocked after a same-instance
+release, because the engine is healthy again and nothing restarts it.
 An untargeted Stop may instead return `cerastream.internal`; that generic
 error is not by itself proof of quarantine.
 

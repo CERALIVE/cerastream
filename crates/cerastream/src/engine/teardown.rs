@@ -71,6 +71,7 @@ pub(crate) const DRAIN_EOS_MS: u64 = 600;
 
 /// Allow native dispatch/observation more time than the media flush target.
 /// The 304 ms Rock 5B+ maximum was not measured under representative load.
+/// Past it the stream's end is quarantined; the unwind still waits for the work.
 const NATIVE_EOS_LIMIT: Duration = Duration::from_millis(1_500);
 
 /// How long to let the egress worker finish the chunks the EOS flush just handed
@@ -124,6 +125,14 @@ impl DrainOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TeardownTimeout;
 
+/// Native EOS work without a receipt at [`NATIVE_EOS_LIMIT`].
+#[derive(Debug)]
+pub(crate) enum EosUnconfirmed {
+    NotStarted(io::Error),
+    /// The worker still holds the graph. Its receipt arrives once it lets go.
+    Held(mpsc::Receiver<DrainOutcome>),
+}
+
 /// Poll for a drain outcome every [`DRAIN_POLL_MS`] until the budget elapses.
 ///
 /// The outcome is checked BEFORE the first sleep, so a condition that is already
@@ -163,7 +172,7 @@ pub(crate) fn drain_pipeline_eos(
     pipeline: &gst::Pipeline,
     program_sink: &gst::Element,
     deadline: Instant,
-) -> io::Result<DrainOutcome> {
+) -> Result<DrainOutcome, EosUnconfirmed> {
     let Ok(appsink) = program_sink.clone().downcast::<gst_app::AppSink>() else {
         return Ok(DrainOutcome::Skipped("program sink is not an appsink"));
     };
@@ -183,11 +192,12 @@ pub(crate) fn drain_pipeline_eos(
             drop(drain);
             drop((pipeline, appsink));
             let _retirement = complete.send(outcome);
-        })?;
+        })
+        .map_err(EosUnconfirmed::NotStarted)?;
     let extra = NATIVE_EOS_LIMIT.saturating_sub(Duration::from_millis(DRAIN_EOS_MS));
     receipt
         .recv_timeout((deadline + extra).saturating_duration_since(Instant::now()))
-        .map_err(io::Error::other)
+        .map_err(|_| EosUnconfirmed::Held(receipt))
 }
 
 fn observe_eos(appsink: &gst_app::AppSink, deadline: Instant) -> DrainOutcome {
@@ -286,7 +296,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn teardown(&mut self) {
         self.cancel_reconnect();
-        let _ = self.unwind(None);
+        let _ = self.unwind(None, || ());
     }
 
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
@@ -295,11 +305,22 @@ impl Session {
     ///
     /// Each of the three discard points is preceded by its bounded drain, so the
     /// stream ends on an access-unit boundary (see the module header).
-    pub(super) fn teardown_retained(&mut self, kept: &super::mic_routes::CaptureRelease) -> bool {
-        self.unwind(Some(kept))
+    ///
+    /// `overdue` reports native EOS work past its limit; this call then returns
+    /// only once that work has, with the rest of the same unwind done.
+    pub(super) fn teardown_retained(
+        &mut self,
+        kept: &super::mic_routes::CaptureRelease,
+        overdue: impl FnOnce(),
+    ) -> bool {
+        self.unwind(Some(kept), overdue)
     }
 
-    fn unwind(&mut self, kept: Option<&super::mic_routes::CaptureRelease>) -> bool {
+    fn unwind(
+        &mut self,
+        kept: Option<&super::mic_routes::CaptureRelease>,
+        overdue: impl FnOnce(),
+    ) -> bool {
         let retain_egress = kept.is_some();
         let eos_started = Instant::now();
         let eos_budget = eos_started + Duration::from_millis(DRAIN_EOS_MS);
@@ -320,14 +341,32 @@ impl Session {
         // very pads EOS has to travel, so the flush cannot come after them.
         let eos = match drain_pipeline_eos(&self.pipeline, &self.program_sink, eos_budget) {
             Ok(outcome) => outcome,
-            Err(error) => {
-                // NULL would contend for the same native lock. Return the
-                // still-owned session to its retirement slot for quarantine.
+            Err(EosUnconfirmed::NotStarted(error)) => {
                 cerastream_core::jlog!(
                     Error,
-                    "teardown: native EOS work unconfirmed ({error}); skipping pipeline NULL"
+                    "teardown: native EOS work did not start ({error}); skipping pipeline NULL"
                 );
                 return false;
+            }
+            Err(EosUnconfirmed::Held(receipt)) => {
+                // NULL would contend for the same native lock, and a second EOS
+                // would queue behind the first. The slot quarantines the end now;
+                // only this work's own return lets the unwind go on.
+                cerastream_core::jlog!(
+                    Error,
+                    "teardown: native EOS work still running after {}ms; pipeline NULL waits for it",
+                    eos_started.elapsed().as_millis()
+                );
+                overdue();
+                let Ok(outcome) = receipt.recv() else {
+                    return false;
+                };
+                cerastream_core::jlog!(
+                    Warning,
+                    "teardown: native EOS work returned after {}ms; finishing the release",
+                    eos_started.elapsed().as_millis()
+                );
+                outcome
             }
         };
         let eos_ms = eos_started.elapsed().as_millis();
