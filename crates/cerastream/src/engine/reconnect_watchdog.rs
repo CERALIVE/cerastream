@@ -52,6 +52,7 @@ impl Session {
         self.egress.reconnect_cancel.cancel();
         self.reconnect.end();
         self.reconnect_watchdog.clear();
+        super::network::stop_redials(&self.pipeline);
     }
 
     pub(super) fn watchdog_healthy_at(&self, now_ms: u64) -> bool {

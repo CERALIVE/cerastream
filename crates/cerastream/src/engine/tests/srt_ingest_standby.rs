@@ -32,6 +32,9 @@ use super::{Engine, LEG_B, STANDBY_LEG_ID};
 #[path = "srt_return_output.rs"]
 mod return_output;
 
+#[path = "srt_stop_tail.rs"]
+mod stop_tail;
+
 #[path = "match_network.rs"]
 pub(super) mod match_network;
 
@@ -39,7 +42,7 @@ const SRT_LEG: &str = "srt_port_4000";
 /// Upper bound for an event that must happen; never a delay.
 const BOUND: Duration = Duration::from_secs(30);
 
-struct NullTransport;
+pub(super) struct NullTransport;
 
 impl Transport for NullTransport {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {

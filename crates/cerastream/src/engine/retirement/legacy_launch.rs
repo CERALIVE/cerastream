@@ -14,6 +14,7 @@ impl Engine {
     ) -> Option<Session> {
         self.inner.lock().assembling = None;
         let pipeline = session.pipeline.clone();
+        super::super::network::stop_redials(&pipeline);
         let transport = Arc::clone(&session.transport);
         let router = session.allocation_router.take();
         let deadline = SessionRetirement::native_deadline(&self.runner);

@@ -721,11 +721,12 @@ impl Engine {
         let media = super::authority::StopMedia::from_session(&session);
         session.cancel_reconnect();
         let kept = Arc::clone(&self.kept_capture);
+        let stream_ends = audio != ReleaseAudio::KeepBackend;
         self.install_release(inner, audio, move |overdue| {
             let report = move || {
                 let _slot = overdue.send(());
             };
-            if !unwound() || !session.teardown_retained(&kept, report) {
+            if !unwound() || !session.teardown_retained(&kept, stream_ends, report) {
                 return Err(Unreleased::Session {
                     _session: Box::new(session),
                 });

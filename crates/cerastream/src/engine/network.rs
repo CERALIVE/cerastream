@@ -26,6 +26,10 @@ use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
 pub(in crate::engine) mod paced_reader;
+#[cfg(test)]
+#[path = "tests/rtmp_ingest.rs"]
+mod rtmp_ingest_tests;
+mod rtmp_reader;
 pub(in crate::engine) mod srt_unit;
 pub(in crate::engine) mod standby;
 
@@ -146,9 +150,26 @@ pub(super) fn reader_head(kind: &InputKind) -> Result<(gst::Element, gst::Elemen
         ));
     }
     let src = make("rtmpsrc")?;
-    src.set_property_from_str_checked("location", "rtmp://127.0.0.1/publish/live")
-        .map_err(property_error)?;
-    Ok((src, make("flvdemux")?))
+    for (name, value) in [
+        ("location", "rtmp://127.0.0.1/publish/live"),
+        // A read ends only once it is full. The default 4096 bytes hold back a tenth of a
+        // second of a still picture, and the switch drops pictures that arrive that late.
+        ("blocksize", "512"),
+    ] {
+        src.set_property_from_str_checked(name, value)
+            .map_err(property_error)?;
+    }
+    let reader = rtmp_reader::RtmpReader::wrap(&src)?;
+    Ok((reader.upcast(), make("flvdemux")?))
+}
+
+/// This graph is given up: its RTMP reader must not dial again while it is taken down.
+pub(super) fn stop_redials(pipeline: &gst::Pipeline) {
+    for element in pipeline.children() {
+        if let Ok(reader) = element.downcast::<rtmp_reader::RtmpReader>() {
+            reader.retire();
+        }
+    }
 }
 
 /// An `srtsrc` CALLER pulling the pinned loopback MediaMTX URI: `auto-reconnect` on and
