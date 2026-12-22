@@ -179,6 +179,14 @@ impl InputSlot {
         })
     }
 
+    /// Test seam: block until the last reader has closed, `until` at most, then
+    /// whether its camera may be opened again.
+    #[cfg(test)]
+    pub(in crate::engine) fn settle(&self, until: Instant) -> bool {
+        let retained = self.retained.lock().clone();
+        retained.is_none_or(|owner| owner.wait_jobs_until(until) && owner.settle(until))
+    }
+
     pub(in crate::engine) async fn read(
         &self,
         engine: &Engine,

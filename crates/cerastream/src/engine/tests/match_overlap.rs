@@ -8,6 +8,21 @@ fn change() -> cerastream_ipc::messages::ChangeConfigParams {
     .unwrap()
 }
 
+/// Returns once the refused reader has confirmed its close, by `until` at the latest.
+async fn reader_retired(engine: &Engine, until: Instant) {
+    let slot = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .native
+        .inputs
+        .clone();
+    let settled = tokio::task::spawn_blocking(move || slot.settle(until));
+    assert!(settled.await.unwrap(), "the reader never closed its camera");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_extra_reader_cannot_retire_the_working_camera_on_apply() {
     if !in_own_process(
@@ -75,18 +90,12 @@ async fn a_failed_extra_reader_cannot_retire_the_working_camera_on_apply() {
     );
     assert!(preserved && matches!(flowing, Ok(Ok(()))));
     assert_eq!(OPENS.load(Ordering::SeqCst), opens);
-    let applied = timeout(LIMIT, async {
-        loop {
-            match vertical().await {
-                Err(EngineError::AlreadyStreaming) => {
-                    tokio::time::sleep(Duration::from_millis(20)).await
-                }
-                result => break result.unwrap(),
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let until = Instant::now() + LIMIT;
+    reader_retired(&engine, until).await;
+    let applied = tokio::time::timeout_at(until.into(), vertical())
+        .await
+        .unwrap()
+        .unwrap();
     let active = started(&engine);
     engine.stop(None).await.unwrap();
     assert_eq!(applied.phase, ConfigChangePhase::Applied);
@@ -132,22 +141,7 @@ async fn delayed_close_refuses_before_teardown_then_allows_a_fresh_read() {
     assert_eq!(pipeline(), before);
     assert_eq!(OPENS.load(Ordering::SeqCst), 1);
     release.send(()).unwrap();
-    let slot = engine
-        .inner
-        .lock()
-        .session
-        .as_ref()
-        .unwrap()
-        .native
-        .inputs
-        .clone();
-    timeout(LIMIT, async {
-        while !slot.released() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    reader_retired(&engine, Instant::now() + LIMIT).await;
     let result = engine.change_config(change()).await.unwrap();
     engine.stop(None).await.unwrap();
     assert_eq!(result.phase, ConfigChangePhase::Applied);
