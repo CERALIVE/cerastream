@@ -27,6 +27,6 @@
 - [ ] User docs (Rule G): no user-visible change, OR ceralive-docs PR <link> updates English and Spanish, plus ceralive-website PR <link> if a landing claim changed
 - [ ] Started from updated main; branch rebased on latest `main` (Rule B)
 - [ ] Local orchestration scratch dir is referenced in no tracked file but `.gitignore` (Rule D); no `../`-escaping paths
-- [ ] Crate count still ≤ 6 — a 7th crate carries written justification here and updates `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1
+- [ ] Crate count still ≤ 7 — an 8th crate carries written justification here and updates `docs/CRATES.md` + `docs/ARCHITECTURE.md` §1
 - [ ] `tests/fixtures/pipelines/` untouched (or an intentional refresh with regenerated `fixtures.sha256` + new origin SHA)
 - [ ] Full gate green: `cargo test --all`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
