@@ -233,7 +233,8 @@ pub struct CameraPreference {
     pub opened: Option<(u32, u32, u32, u32)>,
     pub id: String,
     pub identity: Option<String>,
-    pub media: &'static str,
+    /// `None` after the format was cleared: the camera opens in its default one.
+    pub media: Option<&'static str>,
     pub portrait: bool,
     pub default_size: Resolution,
     pub resolution: Option<Resolution>,

@@ -7,6 +7,9 @@ use tokio::time::timeout;
 #[path = "match_overlap.rs"]
 mod overlap;
 
+#[path = "match_deadline.rs"]
+mod deadline;
+
 const LIMIT: Duration = Duration::from_secs(5);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

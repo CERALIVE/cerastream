@@ -52,6 +52,14 @@ impl Session {
                 )
             })
             .collect();
+        // This graph was built after the clear, so it shows the default the camera
+        // took. Bind that one: a later change must not choose again.
+        if owner.cleared {
+            let ran = |c: &&RunningCamera| c.id == owner.id && c.identity == owner.identity;
+            if let Some(family) = owner.running.iter().find(ran).map(|c| c.family) {
+                (owner.family, owner.cleared) = (family, false);
+            }
+        }
     }
 }
 
@@ -97,7 +105,7 @@ pub(super) fn bindings(owner: &OrientationOwner) -> Vec<CameraPreference> {
             Some(CameraPreference {
                 id: c.id.clone(),
                 identity: c.identity.clone(),
-                media: super::devices::family_media_type(family),
+                media: Some(super::devices::family_media_type(family)),
                 opened: Some(c.mode),
                 portrait: c.mode.1 > c.mode.0,
                 resolution: None,

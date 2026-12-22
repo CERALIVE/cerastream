@@ -10,6 +10,9 @@ mod replacement;
 #[path = "orientation_matrix.rs"]
 mod matrix;
 
+#[path = "orientation_family.rs"]
+mod family;
+
 pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
@@ -87,13 +90,28 @@ fn recordings() {
 }
 
 async fn launch(engine: &Arc<Engine>, direction: &str) {
-    let params=serde_json::from_value(json!({
-        "pipeline":"v4l_mjpeg","input_id":"front","picture_shape":"vertical","source_orientation":direction,
+    launch_as(
+        engine,
+        json!({"pipeline":"v4l_mjpeg","source_orientation":direction}),
+    )
+    .await;
+}
+
+async fn launch_as(engine: &Arc<Engine>, choice: serde_json::Value) {
+    let mut params = json!({
+        "input_id":"front","picture_shape":"vertical",
         "resolution":"1920x1080","framerate":30,"video_passthrough":"off","failover_rate_policy":"adapt",
         "audio":{"mode":"none"},"srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
         "bitrate":{"min_bitrate":500,"max_bitrate":3000,"balancer":"fixed"}
-    })).unwrap();
-    engine.start(params).await.unwrap();
+    });
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(choice.as_object().unwrap().clone());
+    engine
+        .start(serde_json::from_value(params).unwrap())
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             engine.known_good_tick();

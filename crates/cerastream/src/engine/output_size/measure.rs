@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 // Leave time to publish a refusal before the five-second wire deadline.
 const WINDOW: Duration = Duration::from_millis(4850);
+// The end of a window, kept for closing the camera.
+pub(super) const CLOSE: Duration = Duration::from_millis(500);
 pub(in crate::engine) const SLICE: Duration = Duration::from_millis(15);
 
 pub(in crate::engine) struct Input {
@@ -92,10 +94,13 @@ impl Engine {
 
     // Called only under lifecycle, after idle handoff or the change's release
     // barrier. A failed close transfers the entire read to normal retirement.
+    // The window opens at `since`: for a Start that is the request, so a slow
+    // idle handoff shortens the read instead of delaying the refusal.
     pub(in crate::engine) async fn measure_released(
         &self,
         params: &mut StartParams,
         launch: Launch,
+        since: Instant,
     ) -> Result<(), EngineError> {
         if !needs_picture(params) {
             return Ok(());
@@ -108,7 +113,7 @@ impl Engine {
         {
             return Err(EngineError::NoPictureToMatch);
         }
-        let probe = Probe::new();
+        let probe = Probe::since(since);
         let feed = probe
             .run(self, input, || {
                 let inner = self.inner.lock();
@@ -190,7 +195,11 @@ impl InputSlot {
 
 impl Probe {
     pub(in crate::engine) fn new() -> Self {
-        let end = Instant::now() + WINDOW;
+        Self::since(Instant::now())
+    }
+
+    fn since(start: Instant) -> Self {
+        let end = start + WINDOW;
         let cancel = Arc::new(ReconnectCancel::default());
         Self {
             owner: Arc::new(CaptureRelease::building(end, Some(Arc::clone(&cancel)))),

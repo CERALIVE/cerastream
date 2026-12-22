@@ -152,6 +152,7 @@ pub(super) fn resolve_key(
                 id: device.id.clone(),
                 identity: identity.clone(),
                 family,
+                cleared: false,
                 resolution: frame.resolution.clone(),
                 framerate: frame.framerate,
             };
@@ -159,7 +160,7 @@ pub(super) fn resolve_key(
                 orientation::preference(platform.kind, Some(device), &owner, Some(dir))
                     .map_err(|_| Refused)?,
             );
-            let exact = orientation::resolve(device, &request)
+            let exact = orientation::resolve(device, orientation::media(&kind), &request)
                 .map_err(|_| Refused)?
                 .ok_or(Refused)?;
             // Warm reuse compares the opened mode, not the requested ceilings.

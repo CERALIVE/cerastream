@@ -354,6 +354,10 @@ camera mode even when the camera also offers 1080x1920. The encoder can
 still produce 1920x1080. Apply and rollback use the family, dimensions and
 exact rate observed before decoding. A different requested capture family
 or a ceiling that excludes the running mode requires fresh negotiation.
+`input_mode: null` opens the camera's default family in the orientation given
+at Start. Omission and rollback keep the running family.
+A clear sent with a test pattern or network source counts when the camera next
+opens, including as a backup or after a replug. It then keeps that family.
 
 When an oriented stream selects another USB camera, Apply checks that
 camera's own modes against the requested ceilings before teardown. This
@@ -402,7 +406,9 @@ inside the resolution tier, transposed for portrait. At 1080p a 1440x1080
 picture with square pixels stays 1440x1080. With 4/3 pixels it fills 1920x1080.
 A later change of proportions adds black borders instead of resizing the stream.
 
-Start reads for up to four seconds, five including opening and closing.
+Start reads for up to four seconds and refuses within five of the request.
+Releasing an idle preview counts toward those five and can shorten the read.
+A connected preview returns after the refusal, not before it.
 An absent picture returns `cerastream.params.invalid` with
 `error.data.reason: "no-picture-to-match"`. Send video or choose another shape.
 Audio, codec headers, a test pattern and a working backup do not count. A successful read does

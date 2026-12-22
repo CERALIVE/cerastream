@@ -26,22 +26,32 @@ pub(crate) fn selected<'a>(
 }
 
 pub(crate) fn apply_camera_delta(
+    platform: HardwareKind,
     params: &mut StartParams,
     delta: &cerastream_ipc::messages::ChangeConfigParams,
     cameras: &[DiscoveredDevice],
-) {
+) -> Result<(), EngineError> {
+    let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
+    if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
+        if let (Some(None), Some(owner)) = (delta.input_mode, &mut params.orientation_owner) {
+            owner.cleared = true;
+            owner.opened = None;
+            owner.running.clear();
+        }
+        return Ok(());
+    }
     let Some(device) = selected(params, cameras) else {
-        return;
+        return Ok(());
     };
     let Some(owner) = &mut params.orientation_owner else {
-        return;
+        return Ok(());
     };
     running::apply_delta(owner, delta, device);
     if !owns(&owner.id, &owner.identity, device) {
         if device.id == owner.id && delta.input_mode.is_none() {
             params.input_mode = None;
         }
-        return;
+        return Ok(());
     }
     owner.id.clone_from(&device.id);
     if delta.resolution.is_some() || delta.framerate.is_some() || delta.input_mode.is_some() {
@@ -53,9 +63,30 @@ pub(crate) fn apply_camera_delta(
     if delta.framerate.is_some() {
         owner.framerate = delta.framerate;
     }
-    if let Some(Some(mode)) = delta.input_mode {
-        owner.family = mode;
+    match delta.input_mode {
+        Some(Some(mode)) => (owner.family, owner.cleared) = (mode, false),
+        Some(None) => owner.cleared = true,
+        None => {}
     }
+    if owner.cleared {
+        // Open what a Start without a mode opens. The tuples this camera ran in
+        // belong to the old family; without them the Start's direction applies.
+        owner.running.retain(|c| !owns(&c.id, &c.identity, device));
+        let family = camera_family(platform, params, device)?;
+        params.orientation_owner =
+            family
+                .zip(params.orientation_owner.take())
+                .map(|(family, owner)| OrientationOwner {
+                    family,
+                    cleared: false,
+                    opened: None,
+                    ..owner
+                });
+        if params.orientation_owner.is_none() {
+            params.source_orientation = None;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn owns(id: &str, key: &Option<String>, device: &DiscoveredDevice) -> bool {
@@ -88,15 +119,22 @@ pub(crate) fn family(kind: &InputKind) -> Option<CaptureDeviceKind> {
     }
 }
 
+/// The format `kind` opens a USB camera in; `None` for raw video.
+pub(crate) fn media(kind: &InputKind) -> Option<&'static str> {
+    devices::family_from_wire_kind(family(kind)?).map(devices::family_media_type)
+}
+
 pub(crate) fn preference(
     platform: HardwareKind,
     device: Option<&DiscoveredDevice>,
     owner: &OrientationOwner,
     direction: Option<SourceOrientation>,
 ) -> Result<CameraPreference, EngineError> {
-    let media = devices::family_media_type(
-        devices::family_from_wire_kind(owner.family).ok_or(Unavailable)?,
-    );
+    let family = (!owner.cleared).then_some(owner.family);
+    let media = family
+        .map(|family| devices::family_from_wire_kind(family).ok_or(Unavailable))
+        .transpose()?
+        .map(devices::family_media_type);
     Ok(CameraPreference {
         opened: owner.opened,
         id: owner.id.clone(),
@@ -114,7 +152,7 @@ pub(crate) fn preference(
             .map(cerastream_core::graph::config_mapping::framerate_from_wire)
             .transpose()
             .map_err(|_| Unavailable)?,
-        default_size: capture_default_resolution(platform, None, device, Some(owner.family)),
+        default_size: capture_default_resolution(platform, None, device, family),
     })
 }
 
@@ -160,11 +198,12 @@ impl Engine {
     }
 }
 
-fn owner(
+/// The oriented family these settings open on `device`; `None` for raw video.
+fn camera_family(
     platform: HardwareKind,
     params: &StartParams,
     device: &DiscoveredDevice,
-) -> Result<Option<OrientationOwner>, EngineError> {
+) -> Result<Option<CaptureDeviceKind>, EngineError> {
     let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
     let kind = super::resolve_input_kind_in_mode(
         intent,
@@ -174,7 +213,15 @@ fn owner(
         super::requested_capture_mode(params.input_mode)?,
     )
     .map_err(|_| Unavailable)?;
-    let Some(family) = family(&kind) else {
+    Ok(family(&kind))
+}
+
+fn owner(
+    platform: HardwareKind,
+    params: &StartParams,
+    device: &DiscoveredDevice,
+) -> Result<Option<OrientationOwner>, EngineError> {
+    let Some(family) = camera_family(platform, params, device)? else {
         return Ok(None);
     };
     if !output_size::available(platform) {
@@ -186,6 +233,7 @@ fn owner(
         id: device.id.clone(),
         identity: identity(device),
         family,
+        cleared: false,
         resolution: params.resolution.clone(),
         framerate: params.framerate,
     }))
@@ -229,8 +277,9 @@ pub(crate) fn configure(
     let Some(active) = active else {
         return Ok(None);
     };
-    if bound(request, active).is_some() {
-        return resolve(active, request);
+    let bound = bound(request, active).map(|p| p.media);
+    if let Some(Some(media)) = bound {
+        return resolve(active, Some(media), request);
     }
     let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
     if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
@@ -243,6 +292,9 @@ pub(crate) fn configure(
         hardware::resolve_video_codec(params.codec, hardware::platform_profile(platform))?,
         super::requested_capture_mode(params.input_mode)?,
     )?;
+    if bound.is_some() {
+        return resolve(active, media(&kind), request);
+    }
     target_mode(platform, active, &kind, request)
 }
 
@@ -254,13 +306,10 @@ pub(crate) fn target_mode(
     kind: &InputKind,
     request: &Overrides,
 ) -> Result<Option<ExactMode>, EngineError> {
-    let Some(family) = family(kind) else {
+    let Some(media) = media(kind) else {
         return Ok(None);
     };
-    let media = devices::family_media_type(
-        super::requested_capture_mode(Some(family))?.ok_or(Unavailable)?,
-    );
-    let default = capture_default_resolution(platform, None, Some(device), Some(family));
+    let default = capture_default_resolution(platform, None, Some(device), family(kind));
     rank(
         device,
         media,
@@ -298,24 +347,27 @@ pub(crate) fn bound<'a>(
         .find(|p| owns(&p.id, &p.identity, device))
 }
 
+/// The mode a bound camera opens in, given the format it opens in.
 pub(crate) fn resolve(
     device: &DiscoveredDevice,
+    media: Option<&'static str>,
     request: &Overrides,
 ) -> Result<Option<ExactMode>, EngineError> {
-    bound(request, device)
-        .map(|p| {
-            choose(
-                device,
-                p,
-                &Overrides {
-                    resolution: p.resolution,
-                    framerate: p.framerate,
-                    ..Default::default()
-                },
-                probe_deliverable_modes,
-            )
-        })
-        .transpose()
+    let (Some(p), Some(media)) = (bound(request, device), media) else {
+        return Ok(None);
+    };
+    choose(
+        device,
+        media,
+        p,
+        &Overrides {
+            resolution: p.resolution,
+            framerate: p.framerate,
+            ..Default::default()
+        },
+        probe_deliverable_modes,
+    )
+    .map(Some)
 }
 
 fn fraction(text: &str) -> Option<(u32, u32)> {
@@ -327,13 +379,14 @@ fn fraction(text: &str) -> Option<(u32, u32)> {
 
 fn choose(
     device: &DiscoveredDevice,
+    media: &str,
     p: &CameraPreference,
     request: &Overrides,
     verdict: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> Result<ExactMode, EngineError> {
     rank(
         device,
-        p.media,
+        media,
         p.opened.map_or_else(
             || Selection::Orientation(p.portrait),
             |(w, h, n, d)| {

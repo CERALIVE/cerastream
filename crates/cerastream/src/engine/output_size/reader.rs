@@ -1,5 +1,5 @@
 //! A one-picture input graph. No decoder, converter, clocked output or audio.
-use super::{frame, Size};
+use super::{frame, measure::CLOSE, Size};
 use crate::engine::{
     capture::{hdmi_capture_route, hdmirx, HdmiCaptureRoute},
     encode::{link, make, make_from_spec, property_error},
@@ -52,14 +52,13 @@ pub(super) fn read(
             link(&previous.ok_or(MISSING)?, sink.upcast_ref())?;
         }
     }
-    let until = owner.deadline(Duration::from_secs(4));
+    let until = owner.deadline(Duration::from_secs(4) + CLOSE);
+    let left = move || until.saturating_duration_since(Instant::now() + CLOSE);
     let cancel = owner.cancel();
     run_video_probe(&pipeline, Some(owner), move |pipeline| {
         pipeline.set_state(gst::State::Playing).ok()?;
-        while Instant::now() < until && cancel.as_ref().is_none_or(|c| c.check().is_ok()) {
-            let wait = until
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(20));
+        while !left().is_zero() && cancel.as_ref().is_none_or(|c| c.check().is_ok()) {
+            let wait = left().min(Duration::from_millis(20));
             if let Some(sample) = sink.try_pull_sample(gst::ClockTime::try_from(wait).ok()?) {
                 if let Some(size) = frame::aspect(sample.caps()?, sample.buffer()?) {
                     return Some(size);

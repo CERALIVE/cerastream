@@ -8,7 +8,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -169,6 +169,7 @@ impl Engine {
         &self,
         mut params: StartParams,
     ) -> Result<StartResult, EngineError> {
+        let requested = Instant::now();
         // Serialize against stop()/shutdown() for this whole call so neither the
         // build nor the offloaded connect/play can interleave with a teardown
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
@@ -189,8 +190,15 @@ impl Engine {
         self.validate_start_config(&params, StartOrigin::Operator, None)?;
         self.lifecycle_jobs
             .while_open(|| self.claim_start(&params, StartOrigin::Operator, Launch::Fresh))?;
-        self.launch_graph(params, StartOrigin::Operator, None, None, Launch::Fresh)
-            .await
+        self.launch_graph(
+            params,
+            StartOrigin::Operator,
+            None,
+            None,
+            Launch::Fresh,
+            requested,
+        )
+        .await
     }
 
     pub(super) async fn start_attempt_impl(
@@ -200,6 +208,7 @@ impl Engine {
         connection: StartConnection,
         proofs: Option<Vec<String>>,
     ) -> Result<StartResult, EngineError> {
+        let requested = Instant::now();
         self.inner.lock().reservations.check(&id, connection)?;
         let _lifecycle = self.lifecycle.lock().await;
         self.lifecycle_jobs.check_open()?;
@@ -259,6 +268,7 @@ impl Engine {
             Some(owner),
             binding,
             Launch::Fresh,
+            requested,
         )
         .await
     }
@@ -280,7 +290,7 @@ impl Engine {
             Launch::Recovery
         };
         self.claim_start(&params, origin, launch)?;
-        self.launch_graph(params, origin, None, binding, launch)
+        self.launch_graph(params, origin, None, binding, launch, Instant::now())
             .await
     }
 
@@ -391,6 +401,7 @@ impl Engine {
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
         launch: Launch,
+        requested: Instant,
     ) -> Result<StartResult, EngineError> {
         let attempt_id = self.inner.lock().attempt_id();
         let rebuilding = !launch.owns_identity();
@@ -410,6 +421,7 @@ impl Engine {
                 launch,
                 initial.is_some(),
                 binding.as_deref(),
+                requested,
                 cancelled,
             )
             .await?;
@@ -417,7 +429,7 @@ impl Engine {
         // audio open. Candidate and rollback each reach this same boundary.
         let capture = binding.as_ref().map(|plan| {
             plan.for_graph(
-                std::time::Instant::now() + self.change_deadlines.lock().build(),
+                Instant::now() + self.change_deadlines.lock().build(),
                 cancel.clone(),
             )
         });
@@ -507,7 +519,7 @@ impl Engine {
             return Err(self.fail_built(error, session, launch).await);
         }
 
-        let video_due = std::time::Instant::now() + Duration::from_secs(5);
+        let video_due = Instant::now() + Duration::from_secs(5);
         // Offload the PLAYING transition + its up-to-5 s state wait the same way.
         if let Err(e) = play_graph(
             session.pipeline.clone(),

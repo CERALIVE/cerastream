@@ -78,7 +78,12 @@ pub(crate) fn resolve_input_kind_in_mode(
     video: VideoCodec,
     mode: Option<CaptureFamily>,
 ) -> Result<InputKind, EngineError> {
-    let bound = super::orientation::bound(overrides, device).map(|p| match p.media {
+    let bound = super::orientation::bound(overrides, device).map(|p| p.media);
+    // A cleared binding. `intent` and `mode` can still be another camera's here.
+    if bound == Some(None) && intent != CaptureIntent::TestPattern {
+        return auto_input_kind(device, overrides, video);
+    }
+    let bound = bound.flatten().map(|media| match media {
         "video/x-h264" => CaptureFamily::UvcH264,
         "video/x-h265" => CaptureFamily::UvcH265,
         _ => CaptureFamily::Mjpeg,

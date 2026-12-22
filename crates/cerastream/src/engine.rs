@@ -784,7 +784,8 @@ pub struct Engine {
     /// lifecycle call cannot overlap the next (C4). A legacy `start` holds it for
     /// its whole call; a scoped Start, an untargeted `stop` and `shutdown` take it
     /// after their first steps and hold it until they return; `cancel-start` holds
-    /// it only to retire and tear down. A targeted Stop never takes it: the runner
+    /// it only to retire and tear down. A failed Start's idle preview reopens under
+    /// it, after the reply. A targeted Stop never takes it: the runner
     /// retires its stream under it. The short `inner` critical sections still nest
     /// INSIDE this lock and are never held across an `.await` or the blocking
     /// build/teardown.
@@ -792,7 +793,7 @@ pub struct Engine {
     /// across the `spawn_blocking().await` offloads. The responsive controls
     /// (`list-devices`, `set-bitrate`, `switch-*`) do NOT take it, so they stay
     /// answerable while a `start`/`stop` is mid-flight.
-    lifecycle: runner::Lifecycle,
+    lifecycle: Arc<runner::Lifecycle>,
     runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
     #[cfg(test)]
@@ -921,7 +922,7 @@ impl Engine {
             streaming_levels: meter_bridge::StreamingLevelTap::default(),
             meter_gate: meter_bridge::MeterGate::default(),
             liveness_heartbeat_ms: AtomicU64::new(0),
-            lifecycle: runner::Lifecycle::new(Arc::clone(&runner)),
+            lifecycle: Arc::new(runner::Lifecycle::new(Arc::clone(&runner))),
             runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
             #[cfg(test)]

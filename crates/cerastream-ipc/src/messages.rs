@@ -397,6 +397,8 @@ pub struct OrientationOwner {
     pub id: String,
     pub identity: Option<String>,
     pub family: CaptureDeviceKind,
+    /// `family` was cleared: the camera opens in its default next, on air or not.
+    pub cleared: bool,
     pub resolution: Option<String>,
     pub framerate: Option<f64>,
 }
