@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cerastream_testkit::skip;
 use cerastream_transport::{SrtTransport, Transport, TransportConfig};
 
 fn have(tool: &str) -> bool {
@@ -122,7 +123,7 @@ fn ffprobe_clean(path: &Path) {
 fn srt_live_transmit_60s_ffprobe_clean_and_cadence() {
     for tool in ["ffmpeg", "ffprobe", "srt-live-transmit"] {
         if !have(tool) {
-            eprintln!("SKIP: `{tool}` not on PATH");
+            skip!("`{tool}` not on PATH");
             return;
         }
     }

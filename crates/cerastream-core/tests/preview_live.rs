@@ -10,8 +10,8 @@
 //!
 //! It also validates the real `level`-element → [`AudioLevel`] adapter.
 //!
-//! Runs for real where the encoders are installed; skips (does not fail) when a
-//! required factory is missing. Window length defaults short for CI; set
+//! A missing factory fails the test in CI and skips it elsewhere
+//! (`cerastream_testkit::skip`). Window length defaults short for CI; set
 //! `CERASTREAM_PREVIEW_SOAK_SECS=60` for the strict 60 s soak. Evidence goes to
 //! `CERASTREAM_EVIDENCE_IDLE` when set (never names the scratch dir — Rule D).
 
@@ -26,6 +26,7 @@ use cerastream_core::graph::{
     RealizedGraph, Resolution, Role, SourceKind, VideoCodec,
 };
 use cerastream_core::preview::{splice_preview, AudioLevel, PreviewLeg, PreviewLegSpec};
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -222,7 +223,7 @@ fn sample_audio_level() -> Option<AudioLevel> {
 fn preview_idle_return_and_program_isolation() {
     gst::init().expect("gst init");
     if let Some(m) = missing(PROGRAM_FACTORIES) {
-        eprintln!("SKIP preview_live: required factory '{m}' not installed");
+        skip!("preview_live: required factory '{m}' not installed");
         return;
     }
 
@@ -245,8 +246,12 @@ fn preview_idle_return_and_program_isolation() {
     )
     .expect("build generic test_pattern");
 
-    let audio_ok = missing(&["opusenc", "opusparse", "audiotestsrc"]).is_none();
-    let mut realize_spec = if audio_ok { spec } else { video_only(&spec) };
+    let mut realize_spec = if let Some(m) = missing(&["opusenc", "opusparse", "audiotestsrc"]) {
+        skip!("preview_live audio leg: '{m}' not installed, running video-only program");
+        video_only(&spec)
+    } else {
+        spec
+    };
     splice_preview(&mut realize_spec, &PreviewLegSpec::default()).expect("splice preview leg");
 
     let realized = RealizedGraph::realize(&realize_spec).expect("realize spliced pipeline");
@@ -419,7 +424,8 @@ fn preview_idle_return_and_program_isolation() {
             )
         }
         None => {
-            "live audio level                : (level element unavailable, skipped)".to_string()
+            skip!("preview_live audio level: the `level` pipeline gave no reading");
+            "live audio level                : (no reading, skipped)".to_string()
         }
     };
 

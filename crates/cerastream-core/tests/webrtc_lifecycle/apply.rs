@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use cerastream_testkit::skip;
 
 /// Stop `set-local-description` before `webrtcbin` acts on it and hand the
 /// production apply promise to `answer` instead.
@@ -30,7 +31,7 @@ fn reject(promise: gst::Promise) {
 #[test]
 fn an_unapplied_offer_reports_failure_instead_of_its_sdp() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     for (case, answer) in [
@@ -58,7 +59,7 @@ fn an_unapplied_offer_reports_failure_instead_of_its_sdp() {
 #[test]
 fn a_never_answered_apply_releases_teardown_and_quarantines_the_graph() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     // Given an apply webrtcbin never answers.
@@ -94,7 +95,7 @@ fn a_never_answered_apply_releases_teardown_and_quarantines_the_graph() {
 #[test]
 fn teardown_never_closes_ice_while_the_apply_emits_host_candidates() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     // Given an offer apply parked inside its host-candidate emission: the window

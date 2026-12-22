@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::switching::audio_graph::{AudioSwitchGraph, DEFAULT_AUDIO_CAPS};
 use cerastream_core::switching::AudioSwitchGraphBuilder;
+use cerastream_testkit::skip;
 use gstreamer::prelude::*;
 
 const TIMEOUT_MS: u64 = 200;
@@ -26,7 +27,7 @@ const TIMEOUT_MS: u64 = 200;
 /// Build a two-leg audio graph, skipping the test if a required plugin is absent.
 fn build_two_leg() -> Option<AudioSwitchGraph> {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP switching_audio: gstreamer init failed");
+        skip!("switching_audio: gstreamer init failed");
         return None;
     }
     let built = AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS)
@@ -38,7 +39,7 @@ fn build_two_leg() -> Option<AudioSwitchGraph> {
     match built {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("SKIP switching_audio: cannot build graph ({e})");
+            skip!("switching_audio: cannot build graph ({e})");
             None
         }
     }
@@ -59,7 +60,7 @@ fn wait_until(budget: Duration, cond: impl Fn() -> bool) -> bool {
 #[test]
 fn single_audio_source_does_not_build_a_switcher() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP switching_audio: gstreamer init failed");
+        skip!("switching_audio: gstreamer init failed");
         return;
     }
     let lone = AudioSwitchGraph::builder(DEFAULT_AUDIO_CAPS)

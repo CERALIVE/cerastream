@@ -9,6 +9,7 @@ use cerastream_core::config::Config;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::messages::StreamState;
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
 use super::{
@@ -410,7 +411,7 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
 #[test]
 fn engine_reconnect_then_drain_tick_replays_and_resumes() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP engine_reconnect_then_drain_tick_replays_and_resumes: gst init failed");
+        skip!("engine_reconnect_then_drain_tick_replays_and_resumes: gst init failed");
         return;
     }
     let dir = temp_dir("engine-wiring");
@@ -485,7 +486,7 @@ async fn buffering_tick_publishes_engage_then_recovery_status() {
     use cerastream_ipc::EventBus;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP buffering_tick_publishes_engage_then_recovery_status: gst init failed");
+        skip!("buffering_tick_publishes_engage_then_recovery_status: gst init failed");
         return;
     }
     let dir = temp_dir("buffering-tick");
@@ -563,7 +564,7 @@ async fn streaming_status_reports_resolved_active_encode_and_follows_switch() {
     use cerastream_ipc::EventBus;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP streaming_status_reports_resolved_active_encode: gst init failed");
+        skip!("streaming_status_reports_resolved_active_encode: gst init failed");
         return;
     }
     let dir = temp_dir("active-encode-status");
@@ -694,7 +695,7 @@ async fn idle_status_after_stop_carries_no_active_encode() {
     use cerastream_ipc::EventBus;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP idle_status_after_stop_carries_no_active_encode: gst init failed");
+        skip!("idle_status_after_stop_carries_no_active_encode: gst init failed");
         return;
     }
     let transport: Arc<dyn Transport> = Arc::new(LinkTransport::new(true));
@@ -744,7 +745,7 @@ fn network_input_codec_late_resolution_publishes_once_and_self_repairs() {
     use cerastream_ipc::EventBus;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP network_input_codec_late_resolution: gst init failed");
+        skip!("network_input_codec_late_resolution: gst init failed");
         return;
     }
 
@@ -822,7 +823,7 @@ fn raw_capture_reports_no_input_codec_and_no_extra_publish() {
     use cerastream_ipc::EventBus;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP raw_capture_reports_no_input_codec: gst init failed");
+        skip!("raw_capture_reports_no_input_codec: gst init failed");
         return;
     }
 

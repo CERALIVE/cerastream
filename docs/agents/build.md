@@ -108,7 +108,7 @@ hermetic (no `gstreamer-webrtc`/`-sdp` dev libs required). Build/lint/test with 
 ```bash
 cargo build  -p cerastream-core --features webrtc
 cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
-cargo nextest run -p cerastream-core --features webrtc   # webrtc_live/preview_ws SKIP if webrtcbin absent
+cargo nextest run -p cerastream-core --features webrtc   # webrtc_live/preview_ws: see "Missing test dependencies"
 ```
 
 Signaling rides the **preview WebSocket** (`preview/webrtc/ws.rs`) with the
@@ -175,6 +175,15 @@ cargo-nextest --locked`): it runs test binaries in parallel and is configured in
 tests that enumerate or open real host ALSA capture PCMs share a single-threaded
 group; only the timing-sensitive soaks retry. `cargo test --all` is the documented
 fallback and the doctest path. Same run set in both — see `AGENTS.md` "BUILD".
+
+**Missing test dependencies.** A test that lacks a GStreamer element, a tool or a
+kernel module calls `cerastream_testkit::skip!` before it returns or runs without that
+part. With `CI` set, as on GitHub Actions, that fails the test. Elsewhere it prints
+`SKIP` with the reason, which nextest shows with `--no-capture`. Set `CI=true` locally to
+see what a host does not cover. `textoverlay` comes from `gstreamer1.0-x`, which is only
+a recommended package on Debian and Ubuntu. Two groups stay outside this rule:
+`meter_sidecar_live` needs a real sound card, and `real_pipewire` is opt-in through
+`CERASTREAM_RUN_REAL_PIPEWIRE=required`.
 
 The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
 honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, release

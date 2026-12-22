@@ -5,8 +5,9 @@
 //! `DeviceRemoved` within 2 s. Requires the `v4l2loopback` module, the privilege
 //! to `modprobe` it, and GStreamer's `v4l2deviceprovider` (gst-plugins-good with
 //! gudev — absent on desktops where discovery is PipeWire-mediated, which hides
-//! loopback nodes); when any is missing the test **skips** with a printed reason
-//! rather than failing (CI runners with the module run it for real).
+//! loopback nodes), and read access to the node. When any is missing the test skips
+//! with a printed reason, except in CI: there it fails, because the `rust` job
+//! provides all of them.
 
 #![cfg(feature = "gst")]
 
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerastream_core::sources::{DeviceEvent, DeviceMonitor, DeviceRegistry, MonitorConfig};
+use cerastream_testkit::skip;
 
 const VIDEO_NR: u32 = 33;
 const CARD_LABEL: &str = "QA-Cam";
@@ -75,13 +77,13 @@ fn wait_for(rx: &Receiver<DeviceEvent>, tag: &str, budget: Duration) -> Option<D
 #[test]
 fn v4l2loopback_add_and_remove_detected_within_2s() {
     if !module_available() {
-        eprintln!("SKIP sources_hotplug: v4l2loopback module not installed");
+        skip!("sources_hotplug: v4l2loopback module not installed");
         return;
     }
     gst::init().expect("gst init");
     let Some(factory) = gst::DeviceProviderFactory::find("v4l2deviceprovider") else {
-        eprintln!(
-            "SKIP sources_hotplug: GStreamer 'v4l2deviceprovider' not installed; \
+        skip!(
+            "sources_hotplug: GStreamer 'v4l2deviceprovider' not installed; \
              hotplug registry logic is covered by the unit tests in sources/registry.rs"
         );
         return;
@@ -99,9 +101,7 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
         "exclusive_caps=0",
     ]);
     if !loaded {
-        eprintln!(
-            "SKIP sources_hotplug: cannot modprobe v4l2loopback (need root or passwordless sudo)"
-        );
+        skip!("sources_hotplug: cannot modprobe v4l2loopback (need root or passwordless sudo)");
         return;
     }
     // modprobe returns before udev has handled the new node. Only then does the node
@@ -132,10 +132,9 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
     });
     if !raw_sees_loopback {
         let _ = modprobe(&["-r", "v4l2loopback"]);
-        eprintln!(
-            "SKIP sources_hotplug: v4l2deviceprovider cannot observe the loopback \
-             node in this environment (PipeWire-mediated desktop); CI and device \
-             images exercise this for real"
+        skip!(
+            "sources_hotplug: v4l2deviceprovider cannot observe /dev/video{VIDEO_NR} \
+             (PipeWire-mediated desktop, or no read access to the node)"
         );
         return;
     }

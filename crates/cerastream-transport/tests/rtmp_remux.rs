@@ -3,10 +3,11 @@
 //! without erroring. Network-free (the real RTMP egress is covered by the e2e evidence
 //! flow); self-contained (the TS is generated in-process by GStreamer).
 //!
-//! Skips gracefully when the encode elements needed to synthesize the TS are unavailable,
-//! so the default `cargo test` gate stays green on hosts without gst-plugins — the
-//! authoritative element-availability check is `tests/check-gst-plugins.sh`.
+//! Without the encode elements needed to synthesize the TS it fails in CI and skips
+//! elsewhere (`cerastream_testkit::skip`). `tests/check-gst-plugins.sh` lists what a
+//! host has.
 
+use cerastream_testkit::skip;
 use cerastream_transport::{Rtmp, Transport, TransportConfig};
 
 use gstreamer as gst;
@@ -63,7 +64,7 @@ fn real_ts_remuxes_through_the_mock_rtmp_graph() {
         "flvmux",
         "fakesink",
     ]) {
-        eprintln!("skipping: required gst elements unavailable (see check-gst-plugins.sh)");
+        skip!("required gst elements unavailable (see check-gst-plugins.sh)");
         return;
     }
 

@@ -69,6 +69,7 @@ rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 tempfile = "3"
 
 [dev-dependencies]
+cerastream-testkit.workspace = true
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = "0.30"

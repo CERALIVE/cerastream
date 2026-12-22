@@ -5,9 +5,8 @@
 //! transport and the bitrate controller use.
 //!
 //! Audio uses Opus so the graph realizes on hosts without an AAC encoder (the AAC
-//! encoders are not part of a base GStreamer install). If a required factory is
-//! genuinely missing the test skips rather than fails — CI without `x264enc`
-//! should not break, but a normal install runs it for real.
+//! encoders are not part of a base GStreamer install). A missing factory fails the
+//! test in CI and skips it elsewhere (`cerastream_testkit::skip`).
 
 #![cfg(feature = "gst")]
 
@@ -19,6 +18,7 @@ use cerastream_core::graph::{
     self, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link, Overrides,
     PlatformProfile, RealizedGraph, Resolution, Role, SourceKind, VideoCodec,
 };
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -36,12 +36,6 @@ const VIDEO_REQUIRED: &[&str] = &[
 ];
 
 const AUDIO_REQUIRED: &[&str] = &["audiotestsrc", "opusenc", "opusparse"];
-
-fn all_present(factories: &[&str]) -> bool {
-    factories
-        .iter()
-        .all(|f| gst::ElementFactory::find(f).is_some())
-}
 
 fn missing(factories: &[&str]) -> Option<String> {
     factories
@@ -112,7 +106,7 @@ fn collect_audio_indices(spec: &GraphSpec) -> Vec<usize> {
 fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
     gst::init().expect("gst init");
     if let Some(missing) = missing(VIDEO_REQUIRED) {
-        eprintln!("SKIP live_graph: required video element '{missing}' not installed");
+        skip!("live_graph: required video element '{missing}' not installed");
         return;
     }
 
@@ -132,15 +126,12 @@ fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
 
     // Realize the full A/V graph when the host has an audio encoder/parser pair;
     // otherwise drop to a video-only program (still exercises the program sink).
-    let audio_ok = all_present(AUDIO_REQUIRED);
-    let realize_spec = if audio_ok {
-        spec.clone()
-    } else {
+    let realize_spec = if let Some(missing) = missing(AUDIO_REQUIRED) {
+        skip!("live_graph audio leg: '{missing}' not installed, running video-only program");
         video_only(&spec)
+    } else {
+        spec.clone()
     };
-    if !audio_ok {
-        eprintln!("live_graph: audio leg not realizable here, running video-only program");
-    }
 
     // The spec is realized element-by-element — never gst_parse_launch.
     let realized = RealizedGraph::realize(&realize_spec).expect("realize pipeline");

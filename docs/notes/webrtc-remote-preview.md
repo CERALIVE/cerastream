@@ -310,10 +310,10 @@ idle leg deactivation before the write returns, plus heartbeat and Close deadlin
 `webrtcbin` ships in **gst-plugins-bad** (with `dtls`/`srtp`/libnice for the media
 path). It is a **runtime** dependency: the pure signaling/cap/STUN/ICE logic builds
 and tests under the default features, while the live `WebrtcConsumer` is behind the
-non-default `webrtc` cargo feature. The live test (`tests/webrtc_live.rs`) **skips**
-(does not fail) when the element is absent, mirroring the preview-leg
-factory-missing skip. The `.deb` recipe (Task 37) must add the gst-plugins-bad webrtc
-chain to `Depends` for the remote tier to run on device.
+non-default `webrtc` cargo feature. Without the element the live test
+(`tests/webrtc_live.rs`) fails in CI and skips elsewhere. The `.deb` recipe
+(Task 37) must add the gst-plugins-bad webrtc chain to `Depends` for the remote tier
+to run on device.
 
 ## Evidence & verification
 

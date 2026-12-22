@@ -7,6 +7,7 @@ members = [
     "crates/cerastream-ipc",
     "crates/cerastream-bitrate",
     "crates/cerastream",
+    "crates/cerastream-testkit",
 ]
 
 # CalVer (YYYY.MINOR.PATCH) mirroring the CeraUI Debian package convention
@@ -24,6 +25,7 @@ authors = ["CeraLive"]
 # Internal crate cross-references resolve through the workspace, never sibling paths.
 [workspace.dependencies]
 cerastream-core = { path = "crates/cerastream-core", version = "2026.8.0" }
+cerastream-testkit = { path = "crates/cerastream-testkit" }
 thiserror = "2"
 
 # Complexity ceilings (thresholds in clippy.toml). Enabled by Todo 6 as guardrails

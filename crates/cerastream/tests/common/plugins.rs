@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
+use cerastream_testkit::skip;
+
 use super::TestDir;
 
 const PKG_CONFIG_TIMEOUT_SECS: u64 = 5;
@@ -96,8 +98,9 @@ impl Plugins {
                 installed.join(&name)
             };
             // A missing AAC encoder already degrades to video-only on the
-            // synthetic start path. Do not require it on hosts that lack it.
+            // synthetic start path. Only CI has to have it.
             if matches!(plugin, "pipewire" | "voaacenc") && !source.is_file() {
+                skip!("stream fixture: plugin '{plugin}' is not installed, starting without it");
                 continue;
             }
             let target = source

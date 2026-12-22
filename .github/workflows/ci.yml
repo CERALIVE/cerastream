@@ -98,9 +98,10 @@ jobs:
 
       # The crates link the SYSTEM GStreamer (pkg-config gstreamer-1.0) and SYSTEM
       # libsrt (pkg-config srt + bindgen FFI, ADR-0001). Dev headers are required
-      # to compile; runtime plugins + srt-tools/ffmpeg let the gst-dependent tests
-      # run instead of self-skipping. gstreamer1.0-x carries `textoverlay` and is only a
-      # recommended package, so --no-install-recommends leaves it out.
+      # to compile. The tests also need the runtime plugins and srt-tools/ffmpeg:
+      # a test that lacks one fails here and prints SKIP on a developer machine
+      # (crates/cerastream-testkit). gstreamer1.0-x carries `textoverlay` and is
+      # only a recommended package, so --no-install-recommends leaves it out.
       #
       # libsrt-gnutls-dev (NOT -openssl): gstreamer1.0-plugins-bad's srtsrc/srtsink
       # already Depends on libsrt1.5-gnutls. Linking cerastream's own bindgen FFI
@@ -219,8 +220,8 @@ jobs:
       # default so the gate above stays hermetic, but this runner already installs
       # gst-plugins-bad (webrtcbin/dtls/srtp) + gstreamer1.0-nice + the -bad dev
       # libs, so the feature-gated clippy + real-`webrtcbin` tests (offer/answer
-      # through the FSM, host-only zero-srflx, teardown) run here. The live tests
-      # self-skip only if an element is missing — which it is not on this runner.
+      # through the FSM, host-only zero-srflx, teardown) run here. A missing element
+      # fails them.
       - name: webrtc feature (clippy + real-webrtcbin tests)
         # clippy compiles the whole crate with the feature; the test run is scoped to
         # the webrtc binaries so it does not re-run (and re-flake) the timing-sensitive

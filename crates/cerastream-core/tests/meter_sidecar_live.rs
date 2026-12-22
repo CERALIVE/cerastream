@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use cerastream_core::preview::{
     AudioMeterHost, MeterObservation, MeterSidecar, MeterSidecarPipeline,
 };
+use cerastream_testkit::skip;
 
 use gstreamer as gst;
 
@@ -80,7 +81,7 @@ fn open_sidecar() -> Option<MeterSidecarPipeline> {
     gst::init().expect("gst init");
     for factory in ["alsasrc", "level", "fakesink"] {
         if gst::ElementFactory::find(factory).is_none() {
-            eprintln!("skipping: '{factory}' is not installed");
+            skip!("meter_sidecar_live: '{factory}' is not installed");
             return None;
         }
     }
@@ -96,7 +97,8 @@ fn open_sidecar() -> Option<MeterSidecarPipeline> {
             _ => eprintln!("'{device}' would not open for capture; trying the next card"),
         }
     }
-    eprintln!("skipping: no openable ALSA capture card among {candidates:?}");
+    // Real hardware, so not `skip!`: no CI runner has a capture card.
+    eprintln!("SKIP meter_sidecar_live: no openable ALSA capture card among {candidates:?}");
     None
 }
 

@@ -531,6 +531,7 @@ mod live {
         use crate::graph::spec::ElementSpec;
         use crate::preview::audio_lease::StartFailure;
         use crate::preview::audio_meter::AudioMeterHost;
+        use cerastream_testkit::skip;
 
         /// Enough `audiotestsrc` buffers (1024 samples @ 44.1 kHz ⇒ ~23 ms each) to
         /// cross the `level` element's 100 ms post interval many times over.
@@ -554,7 +555,7 @@ mod live {
                     .prop("num-buffers", TONE_BUFFERS.to_string()),
                 "audiotestsrc",
             )
-            .and_then(|me| me.confirm_initial_open().ok())
+            .map(|me| me.confirm_initial_open().expect("a finite tone opens"))
         }
 
         /// The production sidecar with element 0 swapped for `src`, realized but
@@ -562,16 +563,19 @@ mod live {
         /// outcome. Every other element, link and line of the code under test is
         /// the shipped one.
         fn sidecar_with(src: ElementSpec, device: &str) -> Option<MeterSidecarPipeline> {
-            gst::init().ok()?;
+            if gst::init().is_err() {
+                skip!("meter sidecar: gstreamer init failed");
+                return None;
+            }
             for factory in [src.factory.as_str(), "level", "fakesink"] {
                 if gst::ElementFactory::find(factory).is_none() {
-                    eprintln!("skipping: '{factory}' is not installed");
+                    skip!("meter sidecar: '{factory}' is not installed");
                     return None;
                 }
             }
             let mut spec = build_meter_sidecar_spec("unused");
             spec.elements[0] = src;
-            MeterSidecarPipeline::realize_spec(&spec, device).ok()
+            Some(MeterSidecarPipeline::realize_spec(&spec, device).expect("the sidecar realizes"))
         }
 
         /// The properties must reach `pipewiresrc` as the string fields it copies onto
@@ -582,6 +586,7 @@ mod live {
             use std::str::FromStr;
 
             if gst::init().is_err() {
+                skip!("pinned stream properties: gstreamer init failed");
                 return;
             }
             let spec = build_pinned_meter_sidecar_spec(AudioBackend::Pipewire, "no-such-node");
@@ -597,7 +602,7 @@ mod live {
             let value = spec.elements[0].prop_value("stream-properties");
             check(&gst::Structure::from_str(value.expect("set")).expect("a structure"));
             if gst::ElementFactory::find("pipewiresrc").is_none() {
-                eprintln!("skipping the element read-back: 'pipewiresrc' is not installed");
+                skip!("pinned stream properties read-back: 'pipewiresrc' is not installed");
                 return;
             }
             let sidecar =

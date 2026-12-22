@@ -19,6 +19,7 @@ use cerastream_core::preview::{
     build_idle_preview_spec, IdlePreviewPipeline, IdlePreviewSpec, PlayOutcome,
 };
 use cerastream_core::sources::{InputKind, SourceSpec};
+use cerastream_testkit::skip;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -80,12 +81,12 @@ fn clone_element(e: &ElementSpec) -> ElementSpec {
 #[test]
 fn idle_preview_emits_real_h264_access_units_while_idle() {
     if gst::init().is_err() {
-        eprintln!("SKIP idle_preview_live: gstreamer init failed");
+        skip!("idle_preview_live: gstreamer init failed");
         return;
     }
     for factory in ["videotestsrc", "x264enc", "h264parse", "appsink"] {
         if gst::ElementFactory::find(factory).is_none() {
-            eprintln!("SKIP idle_preview_live: missing element {factory}");
+            skip!("idle_preview_live: missing element {factory}");
             return;
         }
     }
@@ -156,13 +157,13 @@ fn idle_preview_emits_real_h264_access_units_while_idle() {
 #[test]
 fn idle_preview_stops_cleanly_and_is_idempotent() {
     if gst::init().is_err() {
-        eprintln!("SKIP idle_preview_live: gstreamer init failed");
+        skip!("idle_preview_live: gstreamer init failed");
         return;
     }
     if gst::ElementFactory::find("videotestsrc").is_none()
         || gst::ElementFactory::find("x264enc").is_none()
     {
-        eprintln!("SKIP idle_preview_live: missing element");
+        skip!("idle_preview_live: missing element");
         return;
     }
 

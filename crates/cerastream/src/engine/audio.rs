@@ -1002,6 +1002,7 @@ pub(crate) fn audio_actuator_loop(
 #[cfg(test)]
 mod failure_log_tests {
     use super::*;
+    use cerastream_testkit::skip;
 
     #[test]
     fn unchanged_pipewire_bridge_is_reused_over_twenty_retry_intervals() {
@@ -1165,7 +1166,7 @@ mod failure_log_tests {
             .into_iter()
             .any(|factory| gst::ElementFactory::find(factory).is_none())
         {
-            eprintln!("SKIP program-audio backend table: GStreamer test factories unavailable");
+            skip!("program-audio backend table: GStreamer test factories unavailable");
             return;
         }
 
@@ -1301,7 +1302,7 @@ mod failure_log_tests {
             .into_iter()
             .any(|factory| gst::ElementFactory::find(factory).is_none())
         {
-            eprintln!("SKIP cardless PipeWire recovery: GStreamer test factories unavailable");
+            skip!("cardless PipeWire recovery: GStreamer test factories unavailable");
             return;
         }
 

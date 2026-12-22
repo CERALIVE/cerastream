@@ -20,6 +20,8 @@ use cerastream_core::preview::{
     preview_bind_port, AccessUnit, AudioLevel, CodecConfig, LegControl, LevelThrottle,
     PreviewActivation, PreviewEvent, PreviewServer, PreviewSourceFailure, PreviewTimings,
 };
+#[cfg(feature = "webrtc")]
+use cerastream_testkit::skip;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -727,7 +729,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webrtc_start_frame_opens_session_and_emits_offer_frame() {
     if !webrtc_media_path_available() {
-        eprintln!("SKIP webrtc_start_frame_opens_session_and_emits_offer_frame: media path absent");
+        skip!("webrtc_start_frame_opens_session_and_emits_offer_frame: media path absent");
         return;
     }
 
@@ -771,9 +773,7 @@ async fn webrtc_cap_rejection_emits_preview_error_rejected_limit() {
     use cerastream_core::preview::StunConfig;
 
     if !webrtc_media_path_available() {
-        eprintln!(
-            "SKIP webrtc_cap_rejection_emits_preview_error_rejected_limit: media path absent"
-        );
+        skip!("webrtc_cap_rejection_emits_preview_error_rejected_limit: media path absent");
         return;
     }
 

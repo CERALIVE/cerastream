@@ -23,6 +23,7 @@ use cerastream_ipc::error::ProcessErrorCode;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StreamState;
 use cerastream_ipc::EventBus;
+use cerastream_testkit::skip;
 use cerastream_transport::reconnect::{
     ReconnectEpisode, ReconnectState, ReconnectStep, RECONNECT_DEFAULT_MAX_ATTEMPTS,
 };
@@ -216,7 +217,7 @@ fn open_spool(dir: PathBuf, max_bytes: u64) -> DiskSpool {
 
 fn gst_ready(test: &str) -> bool {
     if gst::init().is_err() {
-        eprintln!("SKIP {test}: gst init failed");
+        skip!("{test}: gst init failed");
         return false;
     }
     true

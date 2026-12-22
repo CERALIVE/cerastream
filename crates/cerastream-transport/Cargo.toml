@@ -48,6 +48,7 @@ bindgen = "0.72"
 pkg-config = "0.3"
 
 [dev-dependencies]
+cerastream-testkit.workspace = true
 # Compile-fail proof that the `Rist` seam is uninhabited (cannot be constructed).
 trybuild = "1"
 
