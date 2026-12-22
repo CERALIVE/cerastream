@@ -21,6 +21,7 @@ use cerastream_ipc::messages::{
     SrtConfig, StartParams, StreamState, VideoCodec as WireVideoCodec, REASON_TEARDOWN_TIMEOUT,
 };
 use cerastream_ipc::EventBus;
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
 use super::change_policy::{
@@ -101,7 +102,7 @@ async fn the_longest_path_runs_exactly_the_teardowns_and_starts_the_bound_assume
     ])
     .await
     else {
-        eprintln!("SKIP longest_path_teardown_and_start_count: gstreamer init failed");
+        skip!("longest_path_teardown_and_start_count: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -654,7 +655,7 @@ async fn composition_disable_replaces_the_session_through_the_outcome_gate() {
 async fn change_that_proves_itself_is_applied_and_becomes_known_good() {
     let Some((engine, counts, mut rx)) = streaming_engine(vec![SessionPlan::healthy(); 2]).await
     else {
-        eprintln!("SKIP change_that_proves_itself_is_applied: gstreamer init failed");
+        skip!("change_that_proves_itself_is_applied: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -708,7 +709,7 @@ async fn a_replacement_producing_with_every_link_down_is_applied_not_rolled_back
     ])
     .await
     else {
-        eprintln!("SKIP a_replacement_producing_with_every_link_down: gstreamer init failed");
+        skip!("a_replacement_producing_with_every_link_down: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -752,7 +753,7 @@ async fn playing_but_frozen_replacement_is_not_applied_and_reverts() {
     ])
     .await
     else {
-        eprintln!("SKIP playing_but_frozen_replacement_reverts: gstreamer init failed");
+        skip!("playing_but_frozen_replacement_reverts: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -798,7 +799,7 @@ async fn failing_change_with_no_known_good_never_attempts_a_blind_rollback() {
     let Some((engine, counts, mut rx)) =
         streaming_engine(vec![SessionPlan::healthy(), SessionPlan::frozen()]).await
     else {
-        eprintln!("SKIP no_known_good_never_blind_rolls_back: gstreamer init failed");
+        skip!("no_known_good_never_blind_rolls_back: gstreamer init failed");
         return;
     };
     // Deliberately NO `known_good_tick()`: the first session was committed but
@@ -850,7 +851,7 @@ async fn rollback_that_also_fails_ends_idle_after_exactly_one_attempt() {
     ])
     .await
     else {
-        eprintln!("SKIP rollback_that_also_fails_ends_idle: gstreamer init failed");
+        skip!("rollback_that_also_fails_ends_idle: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -904,7 +905,7 @@ async fn teardown_overrun_escalates_terminally_and_spawns_no_second_session() {
     ])
     .await
     else {
-        eprintln!("SKIP teardown_overrun_escalates_terminally: gstreamer init failed");
+        skip!("teardown_overrun_escalates_terminally: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -953,7 +954,7 @@ async fn replacement_that_cannot_connect_reverts_to_known_good() {
     ])
     .await
     else {
-        eprintln!("SKIP replacement_that_cannot_connect_reverts: gstreamer init failed");
+        skip!("replacement_that_cannot_connect_reverts: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -986,7 +987,7 @@ async fn replacement_that_cannot_connect_reverts_to_known_good() {
 async fn unrealizable_change_is_refused_without_touching_the_live_session() {
     let Some((engine, counts, mut rx)) = streaming_engine(vec![SessionPlan::healthy()]).await
     else {
-        eprintln!("SKIP unrealizable_change_is_refused: gstreamer init failed");
+        skip!("unrealizable_change_is_refused: gstreamer init failed");
         return;
     };
 
@@ -1017,7 +1018,7 @@ async fn unrealizable_change_is_refused_without_touching_the_live_session() {
 async fn unsupported_codec_is_rejected_before_change_config_touches_the_live_session() {
     let Some((engine, counts, mut rx)) = streaming_engine(vec![SessionPlan::healthy()]).await
     else {
-        eprintln!("SKIP unsupported_codec_change: gstreamer init failed");
+        skip!("unsupported_codec_change: gstreamer init failed");
         return;
     };
 
@@ -1042,7 +1043,7 @@ async fn unsupported_codec_is_rejected_before_change_config_touches_the_live_ses
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn empty_delta_is_rejected_before_the_transaction() {
     let Some((engine, counts, _rx)) = streaming_engine(vec![SessionPlan::healthy()]).await else {
-        eprintln!("SKIP empty_delta_is_rejected: gstreamer init failed");
+        skip!("empty_delta_is_rejected: gstreamer init failed");
         return;
     };
     let rejected = engine.change_config(ChangeConfigParams::default()).await;
@@ -1055,7 +1056,7 @@ async fn empty_delta_is_rejected_before_the_transaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn change_config_while_idle_is_not_streaming() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP change_config_while_idle: gstreamer init failed");
+        skip!("change_config_while_idle: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1080,7 +1081,7 @@ async fn concurrent_change_is_refused_with_the_typed_busy_error() {
     ])
     .await
     else {
-        eprintln!("SKIP concurrent_change_is_refused: gstreamer init failed");
+        skip!("concurrent_change_is_refused: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1119,7 +1120,7 @@ async fn ordinary_stop_runs_after_the_failed_replacement_rolls_back() {
     ])
     .await
     else {
-        eprintln!("SKIP ordinary_stop_runs_after_the_failed_replacement_rolls_back: gstreamer init failed");
+        skip!("ordinary_stop_runs_after_the_failed_replacement_rolls_back: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1169,9 +1170,7 @@ async fn ordinary_stop_during_a_progressing_rollback_runs_after_it() {
     ])
     .await
     else {
-        eprintln!(
-            "SKIP ordinary_stop_during_a_progressing_rollback_runs_after_it: gstreamer init failed"
-        );
+        skip!("ordinary_stop_during_a_progressing_rollback_runs_after_it: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1209,7 +1208,7 @@ async fn start_issued_during_a_change_gets_the_typed_busy_error() {
     ])
     .await
     else {
-        eprintln!("SKIP start_during_change_gets_busy: gstreamer init failed");
+        skip!("start_during_change_gets_busy: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1238,7 +1237,7 @@ async fn start_issued_during_a_change_gets_the_typed_busy_error() {
 async fn a_finished_transaction_releases_its_claim() {
     let Some((engine, _counts, _rx)) = streaming_engine(vec![SessionPlan::healthy(); 3]).await
     else {
-        eprintln!("SKIP finished_transaction_releases_claim: gstreamer init failed");
+        skip!("finished_transaction_releases_claim: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1265,7 +1264,7 @@ async fn a_finished_transaction_releases_its_claim() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn known_good_tick_promotes_only_a_session_that_satisfied_the_gate() {
     let Some((engine, _counts, _rx)) = streaming_engine(vec![SessionPlan::frozen()]).await else {
-        eprintln!("SKIP known_good_tick_promotes_only_proven: gstreamer init failed");
+        skip!("known_good_tick_promotes_only_proven: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1282,7 +1281,7 @@ async fn known_good_tick_promotes_only_a_session_that_satisfied_the_gate() {
 async fn stop_forgets_the_candidate_but_keeps_the_proven_config() {
     let Some((engine, _counts, _rx)) = streaming_engine(vec![SessionPlan::healthy(); 2]).await
     else {
-        eprintln!("SKIP stop_keeps_proven_config: gstreamer init failed");
+        skip!("stop_keeps_proven_config: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1301,7 +1300,7 @@ async fn stop_forgets_the_candidate_but_keeps_the_proven_config() {
 async fn successive_deltas_compose_onto_the_live_config() {
     let Some((engine, _counts, _rx)) = streaming_engine(vec![SessionPlan::healthy(); 3]).await
     else {
-        eprintln!("SKIP successive_deltas_compose: gstreamer init failed");
+        skip!("successive_deltas_compose: gstreamer init failed");
         return;
     };
     engine.known_good_tick();
@@ -1332,7 +1331,7 @@ async fn successive_deltas_compose_onto_the_live_config() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_known_good_without_a_live_session_does_not_enable_change_config() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP known_good_without_session: gstreamer init failed");
+        skip!("known_good_without_session: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);

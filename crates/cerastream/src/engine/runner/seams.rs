@@ -25,6 +25,8 @@ pub(in crate::engine) struct Seams {
     pub(in crate::engine) before_requeue: Mutex<Option<Hold>>,
     /// Unwind the next end between preparing and committing its claim.
     pub(in crate::engine) fail_before_claim: Mutex<Option<mpsc::Sender<()>>>,
+    /// Park the next graph release after it is recorded, before its result is stored.
+    pub(in crate::engine) release_recorded: Mutex<Option<Hold>>,
     /// Park the next handback task before it waits for its native release.
     pub(in crate::engine) handback: Mutex<Option<Hold>>,
     /// Short bound for a test that deliberately leaves a native stage blocked.

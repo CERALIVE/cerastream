@@ -10,15 +10,15 @@
 //!
 //! It also validates the real `level`-element → [`AudioLevel`] adapter.
 //!
-//! Runs for real where the encoders are installed; skips (does not fail) when a
-//! required factory is missing. Window length defaults short for CI; set
+//! A missing factory fails the test in CI and skips it elsewhere
+//! (`cerastream_testkit::skip`). Window length defaults short for CI; set
 //! `CERASTREAM_PREVIEW_SOAK_SECS=60` for the strict 60 s soak. Evidence goes to
 //! `CERASTREAM_EVIDENCE_IDLE` when set (never names the scratch dir — Rule D).
 
 #![cfg(all(feature = "preview", feature = "gst"))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use cerastream_core::graph::{
@@ -26,6 +26,7 @@ use cerastream_core::graph::{
     RealizedGraph, Resolution, Role, SourceKind, VideoCodec,
 };
 use cerastream_core::preview::{splice_preview, AudioLevel, PreviewLeg, PreviewLegSpec};
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -121,6 +122,32 @@ fn make_source_live(pipeline: &gst::Pipeline) {
     }
 }
 
+/// Block until the program encoder has delivered and is handed a frame less than one
+/// frame late: the program then runs in step with its clock.
+fn wait_until_steady(pipeline: &gst::Pipeline, encoder: &gst::Element, frames: &Arc<AtomicUsize>) {
+    let (steady_tx, steady) = mpsc::channel();
+    let (frames, clock) = (Arc::clone(frames), pipeline.downgrade());
+    encoder
+        .static_pad("sink")
+        .expect("program encoder sink pad")
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let due = info.buffer().and_then(|buffer| buffer.pts());
+            let now = clock.upgrade().and_then(|p| p.current_running_time());
+            let on_time = due
+                .zip(now)
+                .is_some_and(|(due, now)| now.saturating_sub(due) < gst::ClockTime::SECOND / 30);
+            if !on_time || frames.load(Ordering::Relaxed) == 0 {
+                return gst::PadProbeReturn::Ok;
+            }
+            let _ = steady_tx.send(());
+            gst::PadProbeReturn::Remove
+        })
+        .expect("program steady probe");
+    steady
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the program never ran in step with its clock");
+}
+
 struct Window {
     frames: usize,
     packets: usize,
@@ -196,7 +223,7 @@ fn sample_audio_level() -> Option<AudioLevel> {
 fn preview_idle_return_and_program_isolation() {
     gst::init().expect("gst init");
     if let Some(m) = missing(PROGRAM_FACTORIES) {
-        eprintln!("SKIP preview_live: required factory '{m}' not installed");
+        skip!("preview_live: required factory '{m}' not installed");
         return;
     }
 
@@ -219,8 +246,12 @@ fn preview_idle_return_and_program_isolation() {
     )
     .expect("build generic test_pattern");
 
-    let audio_ok = missing(&["opusenc", "opusparse", "audiotestsrc"]).is_none();
-    let mut realize_spec = if audio_ok { spec } else { video_only(&spec) };
+    let mut realize_spec = if let Some(m) = missing(&["opusenc", "opusparse", "audiotestsrc"]) {
+        skip!("preview_live audio leg: '{m}' not installed, running video-only program");
+        video_only(&spec)
+    } else {
+        spec
+    };
     splice_preview(&mut realize_spec, &PreviewLegSpec::default()).expect("splice preview leg");
 
     let realized = RealizedGraph::realize(&realize_spec).expect("realize spliced pipeline");
@@ -230,12 +261,14 @@ fn preview_idle_return_and_program_isolation() {
     // Count encoded program frames (the cadence) and program appsink packets
     // (the transport's drain point, proof of delivery).
     let program_frames = Arc::new(AtomicUsize::new(0));
+    let encoder = realized
+        .encoder()
+        .expect("program encoder")
+        .element()
+        .clone();
     {
         let c = Arc::clone(&program_frames);
-        realized
-            .encoder()
-            .expect("program encoder")
-            .element()
+        encoder
             .static_pad("src")
             .expect("program encoder src pad")
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
@@ -300,8 +333,10 @@ fn preview_idle_return_and_program_isolation() {
     leg.deactivate().expect("writable preview valve");
     pipeline.set_state(gst::State::Playing).expect("PLAYING");
 
-    // Let the program reach steady state, then sample the idle window.
-    std::thread::sleep(Duration::from_secs(1));
+    // Let the program reach steady state, then sample the idle window. The source
+    // starts its timeline only once the encoder is open, and the encoder keeps its
+    // first frames back; how long both take is up to the host.
+    wait_until_steady(pipeline, &encoder, &program_frames);
     let idle_state = leg.encoder_state();
     let off = measure(&program_frames, &program_count, secs);
     assert_ne!(
@@ -317,7 +352,17 @@ fn preview_idle_return_and_program_isolation() {
 
     // Activate the leg (a session starts) and sample the active window.
     leg.activate().expect("writable preview valve");
-    std::thread::sleep(Duration::from_millis(700));
+    // The new sink takes the pipeline back to PAUSED until the first preview frame
+    // reaches it, and the encoder follows. The program waits while the preview encoder
+    // opens, then catches up. How long that takes is up to the host as well.
+    let (settled, ..) = pipeline.state(gst::ClockTime::from_seconds(20));
+    // A timeout is `Ok(Async)`, not an error.
+    assert_eq!(
+        settled,
+        Ok(gst::StateChangeSuccess::Success),
+        "the preview leg never settled"
+    );
+    wait_until_steady(pipeline, &encoder, &program_frames);
     let active_state = leg.encoder_state();
     let on = measure(&program_frames, &program_count, secs);
     let preview_aus = preview_count.load(Ordering::Relaxed);
@@ -384,7 +429,8 @@ fn preview_idle_return_and_program_isolation() {
             )
         }
         None => {
-            "live audio level                : (level element unavailable, skipped)".to_string()
+            skip!("preview_live audio level: the `level` pipeline gave no reading");
+            "live audio level                : (no reading, skipped)".to_string()
         }
     };
 

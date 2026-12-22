@@ -303,11 +303,11 @@ fn a_plugin_without_kernel_faults_still_reports_restarts() {
 #[test]
 fn an_encoder_with_no_counters_is_not_watched() {
     if !init() {
-        eprintln!("SKIP an_encoder_with_no_counters_is_not_watched: gstreamer init failed");
+        skip!("an_encoder_with_no_counters_is_not_watched: gstreamer init failed");
         return;
     }
     let Ok(software) = gst::ElementFactory::make("identity").build() else {
-        eprintln!("SKIP an_encoder_with_no_counters_is_not_watched: no identity element");
+        skip!("an_encoder_with_no_counters_is_not_watched: no identity element");
         return;
     };
     assert!(
@@ -347,6 +347,7 @@ use cerastream_hal::HardwareKind;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StreamState;
 use cerastream_ipc::EventBus;
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
 use super::buffering::LIVENESS_HEARTBEAT_MS;
@@ -392,7 +393,7 @@ fn install(engine: &Engine, session: Session) {
 #[test]
 fn active_encode_reports_the_counters_and_omits_them_without_an_encoder() {
     if !init() {
-        eprintln!("SKIP active_encode_reports_the_counters: gstreamer init failed");
+        skip!("active_encode_reports_the_counters: gstreamer init failed");
         return;
     }
     let obj = FaultingEncoder::new();
@@ -428,7 +429,7 @@ fn active_encode_reports_the_counters_and_omits_them_without_an_encoder() {
 #[tokio::test]
 async fn the_supervision_heartbeat_polls_the_encoder_and_publishes_the_new_counts() {
     if !init() {
-        eprintln!("SKIP the_supervision_heartbeat_polls_the_encoder: gstreamer init failed");
+        skip!("the_supervision_heartbeat_polls_the_encoder: gstreamer init failed");
         return;
     }
     let obj = FaultingEncoder::new();

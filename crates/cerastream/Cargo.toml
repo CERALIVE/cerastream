@@ -69,6 +69,7 @@ rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 tempfile = "3"
 
 [dev-dependencies]
+cerastream-testkit.workspace = true
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = "0.30"
@@ -88,7 +89,8 @@ parking_lot = "0.12"
 libc = "0.2"
 cerastream-core.workspace = true
 # Process-exit notification, signaling, and tool access for the Linux test harnesses.
-# `net` is for the `MSG_TRUNC` notify-socket reads in `tests/common/mod.rs`.
-rustix = { version = "1.1.6", features = ["event", "fs", "net", "process"] }
+# `net` is for the `MSG_TRUNC` notify-socket reads in `tests/common/mod.rs`; `thread`
+# is for the huge-page switch in the engine test fixture.
+rustix = { version = "1.1.6", features = ["event", "fs", "net", "process", "thread"] }
 [lints]
 workspace = true

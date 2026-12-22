@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use cerastream_testkit::skip;
 use gstreamer_webrtc as gst_webrtc;
 
 use super::*;
@@ -26,7 +27,7 @@ fn tracked_bridges(consumer: &WebrtcConsumer) -> [Arc<()>; 3] {
 #[test]
 fn connected_cycles_release_bin_and_signal_captures() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     let mut observations = Vec::new();
@@ -73,7 +74,7 @@ fn connected_cycles_release_bin_and_signal_captures() {
 #[test]
 fn unanswered_cycles_release_bin_and_signal_captures() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     let mut observations = Vec::new();
@@ -109,7 +110,7 @@ fn unanswered_cycles_release_bin_and_signal_captures() {
 #[test]
 fn offer_reaches_the_caller_only_after_webrtcbin_applies_it() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     // Given a caller that may tear the consumer down as soon as its offer arrives.
@@ -138,7 +139,7 @@ fn offer_reaches_the_caller_only_after_webrtcbin_applies_it() {
 #[test]
 fn detach_interrupts_an_unanswered_offer_promise() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     // Given the real create-offer action with its producer deliberately stalled.
@@ -182,7 +183,7 @@ fn detach_interrupts_an_unanswered_offer_promise() {
 #[test]
 fn replacing_a_pending_offer_releases_the_previous_callback() {
     if !media_path_available() {
-        eprintln!("SKIP: WebRTC media path unavailable");
+        skip!("WebRTC media path unavailable");
         return;
     }
     // Given a producer retaining two actual offer promises without replying.

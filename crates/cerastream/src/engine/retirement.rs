@@ -37,6 +37,8 @@ const STUCK_HOLD_MS: u64 = 2 * super::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
 /// pending reply, but a slot must not retain an unpublished Stop indefinitely.
 pub(super) const NATIVE_RETIREMENT_LIMIT: Duration = Duration::from_secs(15);
 
+const RESTORE_STAGE: &str = "audio-backend-restore";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReleaseAudio {
     KeepBackend,
@@ -44,11 +46,19 @@ pub(super) enum ReleaseAudio {
     QuietShutdown,
 }
 
-type TaskResult = Result<Option<AudioBackend>, RetirementFailure>;
+/// What one slot task settled.
+enum Settled {
+    Released,
+    HandedBack,
+    Applied(AudioBackend),
+}
+
+type TaskResult = Result<Settled, RetirementFailure>;
 type TaskCell = Arc<Mutex<Option<TaskResult>>>;
 
-/// Stores one slot task's result, then signals. Dropped unfinished (a panic, or a
-/// task cancelled before it ran), it reports the task abandoned and still signals.
+/// Stores one slot task's result, then signals. An overdue task signals twice: its
+/// limit, then its result. Dropped unfinished (a panic, or a task cancelled before
+/// it ran), it reports the task abandoned and still signals.
 struct Completion {
     cell: TaskCell,
     runner: Arc<Runner>,
@@ -60,6 +70,12 @@ impl Completion {
         self.finished = true;
         self.runner
             .slot_completed(|| *self.cell.lock() = Some(result));
+    }
+
+    fn overdue(&self, stage: &'static str) {
+        self.runner.slot_completed(|| {
+            *self.cell.lock() = Some(Err(RetirementFailure::Overdue { stage }));
+        });
     }
 }
 
@@ -81,10 +97,12 @@ pub(super) struct SessionRetirement {
     attempt: Option<Arc<AttemptOwner>>,
     /// A legacy identity this slot retired; it keeps the stream named until release.
     legacy: Option<LegacyStream>,
-    /// A failed launch's initial unwind is still in native custody. Never retry NULL.
-    _unconfirmed_launch: Option<Box<Session>>,
     stop_pending: bool,
     restore_audio: bool,
+    /// The meter, camera and preview handback was asked for and has not run. Only
+    /// the handback's own result clears it: a recorded graph release proves
+    /// nothing about a camera the graph had already let go.
+    handback_owed: bool,
     pub(super) quiet_shutdown: bool,
     deadline: Instant,
     native_deadline: Instant,
@@ -131,7 +149,11 @@ enum RetirementFailure {
         reason: &'static str,
         _keep: std::sync::mpsc::Sender<()>,
     },
-    Deadline,
+    /// A limit passed while the slot's work still runs. The one failure that
+    /// lifts: once every task has since returned a verified release.
+    Overdue {
+        stage: &'static str,
+    },
     NullUnconfirmed,
     /// The task ended without a result: it panicked or never ran.
     Abandoned,
@@ -148,19 +170,7 @@ impl SessionRetirement {
     }
 
     fn new(restore_audio: bool, deadline: Instant, runner: &Arc<Runner>) -> Self {
-        let native_limit = NATIVE_RETIREMENT_LIMIT;
-        #[cfg(test)]
-        let native_limit = runner
-            .seams
-            .retirement_limit
-            .lock()
-            .take()
-            .unwrap_or(native_limit);
-        let native_deadline = Instant::now() + native_limit;
-        let deadline_owner = Arc::new(());
-        let owner = Arc::clone(&deadline_owner);
-        let publication_deadline =
-            runner.deadline(native_deadline, move |engine| engine.expire_slot(&owner));
+        let (native_deadline, deadline_owner, publication_deadline) = Self::arm_limit(runner);
         Self {
             task: JoinSet::new(),
             pending: Vec::new(),
@@ -168,9 +178,9 @@ impl SessionRetirement {
             failure: None,
             attempt: None,
             legacy: None,
-            _unconfirmed_launch: None,
             stop_pending: false,
             restore_audio,
+            handback_owed: false,
             quiet_shutdown: false,
             deadline,
             native_deadline,
@@ -182,6 +192,37 @@ impl SessionRetirement {
             idle_reload: None,
             runtime: tokio::runtime::Handle::current(),
         }
+    }
+
+    /// The slot's native deadline, and the timer that publishes it.
+    fn arm_limit(runner: &Arc<Runner>) -> (Instant, Arc<()>, Option<std::sync::mpsc::Sender<()>>) {
+        let deadline = Self::native_deadline(runner);
+        let owner = Arc::new(());
+        let expired = Arc::clone(&owner);
+        let timer = runner.deadline(deadline, move |engine| engine.expire_slot(&expired));
+        (deadline, owner, timer)
+    }
+
+    /// When work that starts now is past its limit.
+    fn native_deadline(runner: &Runner) -> Instant {
+        let limit = NATIVE_RETIREMENT_LIMIT;
+        #[cfg(test)]
+        let limit = runner.seams.retirement_limit.lock().take().unwrap_or(limit);
+        #[cfg(not(test))]
+        let _ = runner;
+        Instant::now() + limit
+    }
+
+    /// Every overdue task has returned a verified release: what the slot still
+    /// owes gets a limit of its own.
+    fn renew(&mut self) {
+        self.failure = None;
+        self.native_released = None;
+        (
+            self.native_deadline,
+            self.deadline_owner,
+            self._publication_deadline,
+        ) = Self::arm_limit(&self.runner);
     }
 
     fn completion(&mut self) -> Completion {
@@ -199,11 +240,25 @@ impl SessionRetirement {
         stage: &'static str,
         body: impl FnOnce() -> TaskResult + Send + 'static,
     ) {
+        let (_, no_cutoff) = oneshot::channel();
+        self.spawn_cut_off(stage, no_cutoff, body);
+    }
+
+    /// `cutoff` fires if the work passes a limit of its own before the slot's.
+    fn spawn_cut_off(
+        &mut self,
+        stage: &'static str,
+        cutoff: oneshot::Receiver<()>,
+        body: impl FnOnce() -> TaskResult + Send + 'static,
+    ) {
         let completion = self.completion();
-        let work = native::run(self.native_deadline, stage, body);
+        let deadline = self.native_deadline;
+        let job = native::Job::start(stage, body);
         self.task.spawn_on(
             async move {
-                let result = work.await;
+                let result = job
+                    .settle(deadline, cutoff, || completion.overdue(stage))
+                    .await;
                 #[cfg(not(test))]
                 completion.finish(result);
                 // The test seam parks after storing the result, before its kick.
@@ -260,7 +315,7 @@ impl SessionRetirement {
                 }
                 runner.quiet().await;
             }
-            native::run(deadline, "audio-backend-restore", move || {
+            native::Job::start(RESTORE_STAGE, move || {
                 // Never wait for a holder of the engine lock on a Tokio worker.
                 drop(inner.lock());
                 super::audio_backend::apply_audio_backend(&monitor, &meter, backend).map_err(
@@ -271,19 +326,25 @@ impl SessionRetirement {
                         RetirementFailure::BackendApply { error, agreement }
                     },
                 )?;
-                Ok(Some(backend))
+                Ok(Settled::Applied(backend))
             })
+            .finish()
             .await?;
             #[cfg(test)]
             passes.fetch_add(1, Ordering::SeqCst);
             before_commit.await;
-            Ok(Some(backend))
+            Ok(Settled::Applied(backend))
         };
         self.task.spawn_on(
             async move {
-                let result = tokio::time::timeout_at(deadline, apply)
-                    .await
-                    .unwrap_or(Err(RetirementFailure::Deadline));
+                tokio::pin!(apply);
+                let result = match tokio::time::timeout_at(deadline, &mut apply).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        completion.overdue(RESTORE_STAGE);
+                        apply.await
+                    }
+                };
                 completion.finish(result);
             },
             &self.runtime,
@@ -335,14 +396,19 @@ impl SessionRetirement {
         self.failure.is_some()
     }
 
+    /// Fence the slot while its work still runs, unless it already failed.
+    fn outlast(&mut self, stage: &'static str) {
+        if !self.failed() {
+            self.fail(RetirementFailure::Overdue { stage });
+        }
+    }
+
     pub(super) fn ready_to_reap(&self) -> bool {
         self.retained_id().is_none() || self.pending.iter().any(|cell| cell.lock().is_some())
     }
 
     pub(super) fn keep_quarantined(&mut self) {
-        if !self.failed() {
-            self.fail(RetirementFailure::Deadline);
-        }
+        self.outlast("stop-publication");
     }
 
     /// Every task stored its result, consumed or not.
@@ -374,8 +440,9 @@ impl SessionRetirement {
 
     /// Complete once every task stored its result, joined or not. The first
     /// failure is kept; later results stay in their cells, held, not dropped.
+    /// An overdue slot keeps collecting: its tasks still decide the release.
     fn poll(&mut self) -> bool {
-        if self.failure.is_some() {
+        if !matches!(self.failure, None | Some(RetirementFailure::Overdue { .. })) {
             return false;
         }
         while self.task.try_join_next().is_some() {}
@@ -384,11 +451,18 @@ impl SessionRetirement {
             let result = self.pending[index].lock().take();
             match result {
                 None => index += 1,
-                Some(Ok(applied)) => {
-                    if let Some(applied) = applied {
-                        self.applied_backend = Some(applied);
+                Some(Ok(settled)) => {
+                    match settled {
+                        Settled::Released => {}
+                        Settled::HandedBack => self.handback_owed = false,
+                        Settled::Applied(backend) => self.applied_backend = Some(backend),
                     }
                     self.pending.remove(index);
+                }
+                Some(Err(RetirementFailure::Overdue { stage })) => {
+                    // The result itself follows in this cell.
+                    self.outlast(stage);
+                    index += 1;
                 }
                 Some(Err(failure)) => {
                     self.pending.remove(index);
@@ -417,9 +491,9 @@ impl SessionRetirement {
                 Error,
                 "session retirement at {stage}: {reason}; lifecycle remains fenced"
             ),
-            RetirementFailure::Deadline => cerastream_core::jlog!(
+            RetirementFailure::Overdue { stage } => cerastream_core::jlog!(
                 Error,
-                "session retirement exceeded the deadline; lifecycle remains fenced"
+                "session retirement at {stage} outlasted its limit; lifecycle is fenced until it releases"
             ),
             RetirementFailure::NullUnconfirmed => cerastream_core::jlog!(
                 Error,
@@ -471,15 +545,21 @@ impl Engine {
     }
 
     fn start_handback(&self, retiring: &mut SessionRetirement) {
-        if std::mem::replace(&mut retiring.restore_audio, true) || retiring.failure.is_some() {
+        if std::mem::replace(&mut retiring.restore_audio, true) {
             return;
         }
+        retiring.handback_owed = true;
+        if !retiring.failed() {
+            self.run_handback(retiring);
+        }
+    }
+
+    fn run_handback(&self, retiring: &mut SessionRetirement) {
         let native = retiring.native_released.clone();
         let kept = Arc::clone(&self.kept_capture);
         let preview = Arc::clone(&self.preview_leg);
         let meter = Arc::clone(&self.audio_meter);
         let bus = Arc::clone(&self.bus);
-        let deadline = retiring.native_deadline;
         #[cfg(test)]
         let hold = self.runner.seams.handback.lock().take();
         retiring.spawn_native("capture-preview-handback", move || {
@@ -487,15 +567,12 @@ impl Engine {
             super::runner::seams::park(hold);
             if native.is_some_and(|released| !*released.wait()) {
                 // The native job itself reports the failure, retaining its resources.
-                return Ok(None);
+                return Ok(Settled::Released);
             }
-            native::release_detached_capture(kept, deadline)?;
+            native::release_detached_capture(kept)?;
             super::meter_bridge::release_stream_meter(&meter, &bus);
-            if Instant::now() >= deadline {
-                return Err(RetirementFailure::Deadline);
-            }
             preview.leave_session();
-            Ok(None)
+            Ok(Settled::HandedBack)
         });
     }
 
@@ -626,14 +703,29 @@ impl Engine {
     pub(super) fn install_retirement(
         &self,
         inner: &mut Inner,
+        session: Session,
+        audio: ReleaseAudio,
+    ) {
+        self.install_retirement_after(inner, session, audio, || true);
+    }
+
+    /// `unwound` runs first, on the release's own thread. Unless it is true the
+    /// graph stays in custody, as after any release that failed.
+    fn install_retirement_after(
+        &self,
+        inner: &mut Inner,
         mut session: Session,
         audio: ReleaseAudio,
+        unwound: impl FnOnce() -> bool + Send + 'static,
     ) {
         let media = super::authority::StopMedia::from_session(&session);
         session.cancel_reconnect();
         let kept = Arc::clone(&self.kept_capture);
-        self.install_release(inner, audio, move || {
-            if !session.teardown_retained(&kept) {
+        self.install_release(inner, audio, move |overdue| {
+            let report = move || {
+                let _slot = overdue.send(());
+            };
+            if !unwound() || !session.teardown_retained(&kept, report) {
                 return Err(Unreleased::Session {
                     _session: Box::new(session),
                 });
@@ -663,7 +755,7 @@ impl Engine {
         capture: Arc<CaptureRelease>,
         audio: ReleaseAudio,
     ) {
-        self.install_release(inner, audio, move || {
+        self.install_release(inner, audio, move |_overdue| {
             capture.wait_jobs();
             if capture.release_all() {
                 Ok(())
@@ -677,7 +769,7 @@ impl Engine {
         &self,
         inner: &mut Inner,
         audio: ReleaseAudio,
-        release: impl FnOnce() -> Result<(), Unreleased> + Send + 'static,
+        release: impl FnOnce(oneshot::Sender<()>) -> Result<(), Unreleased> + Send + 'static,
     ) {
         struct NativeReceipt(Arc<OnceLock<bool>>);
         impl Drop for NativeReceipt {
@@ -695,21 +787,25 @@ impl Engine {
             (audio != ReleaseAudio::QuietShutdown).then(|| self.retirement_meter_stop());
         let quiet_capture =
             (audio == ReleaseAudio::QuietShutdown).then(|| Arc::clone(&self.kept_capture));
-        let native_deadline = retiring.native_deadline;
         // A graph handed to its release is no longer a settled live owner: revoke
         // its proof before the release can start, ahead of the caller's projection.
         inner.proofs.revoke();
-        retiring.spawn_native("session-release", move || {
+        let (overdue, cutoff) = oneshot::channel();
+        #[cfg(test)]
+        let recorded = self.runner.seams.release_recorded.lock().take();
+        retiring.spawn_cut_off("session-release", cutoff, move || {
             let receipt = receipt;
             if let Some(stop_meter) = stop_meter {
                 stop_meter();
             }
-            release().map_err(|held| RetirementFailure::Native { _held: held })?;
+            release(overdue).map_err(|held| RetirementFailure::Native { _held: held })?;
             if let Some(kept) = quiet_capture {
-                native::release_detached_capture(kept, native_deadline)?;
+                native::release_detached_capture(kept)?;
             }
             receipt.0.get_or_init(|| true);
-            Ok(None)
+            #[cfg(test)]
+            super::runner::seams::park(recorded);
+            Ok(Settled::Released)
         });
         if audio == ReleaseAudio::RestoreBackend {
             self.start_handback(&mut retiring);

@@ -1,3 +1,4 @@
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gstreamer as gst;
 use gstreamer::glib;
@@ -98,13 +99,11 @@ fn complete_retime_pipeline(
 #[test]
 fn a_30fps_leg_into_a_60fps_session_reports_duplicates() {
     if !init() {
-        eprintln!(
-            "SKIP a_30fps_leg_into_a_60fps_session_reports_duplicates: GStreamer init failed"
-        );
+        skip!("a_30fps_leg_into_a_60fps_session_reports_duplicates: GStreamer init failed");
         return;
     }
     let Some((pipeline, rate)) = complete_retime_pipeline(30, 60) else {
-        eprintln!("SKIP a_30fps_leg_into_a_60fps_session_reports_duplicates: required GStreamer elements unavailable");
+        skip!("a_30fps_leg_into_a_60fps_session_reports_duplicates: required GStreamer elements unavailable");
         return;
     };
 
@@ -129,13 +128,11 @@ fn a_30fps_leg_into_a_60fps_session_reports_duplicates() {
 #[test]
 fn a_native_leg_reports_no_duplicates() {
     if !init() {
-        eprintln!("SKIP a_native_leg_reports_no_duplicates: GStreamer init failed");
+        skip!("a_native_leg_reports_no_duplicates: GStreamer init failed");
         return;
     }
     let Some((pipeline, rate)) = complete_retime_pipeline(30, 30) else {
-        eprintln!(
-            "SKIP a_native_leg_reports_no_duplicates: required GStreamer elements unavailable"
-        );
+        skip!("a_native_leg_reports_no_duplicates: required GStreamer elements unavailable");
         return;
     };
 
@@ -153,11 +150,11 @@ fn a_native_leg_reports_no_duplicates() {
 #[test]
 fn a_non_capture_active_leg_reports_no_retime_block() {
     if !init() {
-        eprintln!("SKIP a_non_capture_active_leg_reports_no_retime_block: GStreamer init failed");
+        skip!("a_non_capture_active_leg_reports_no_retime_block: GStreamer init failed");
         return;
     }
     let Some((pipeline, rate)) = complete_retime_pipeline(30, 60) else {
-        eprintln!("SKIP a_non_capture_active_leg_reports_no_retime_block: required GStreamer elements unavailable");
+        skip!("a_non_capture_active_leg_reports_no_retime_block: required GStreamer elements unavailable");
         return;
     };
     let mut session = active_capture_session(rate);

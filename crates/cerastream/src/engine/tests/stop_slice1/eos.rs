@@ -7,7 +7,7 @@ mod gated_pipeline {
     #[derive(Default)]
     pub struct Pipeline {
         pub(super) send: parking_lot::Mutex<Option<(Hold, mpsc::Sender<bool>)>>,
-        pub(super) closing: parking_lot::Mutex<Option<Hold>>,
+        pub(in super::super) closing: parking_lot::Mutex<Option<Hold>>,
     }
 
     #[glib::object_subclass]
@@ -169,6 +169,230 @@ async fn stop_quarantines_a_blocked_sink_probe_without_requesting_null() {
     );
 }
 
+/// A real source keeps its stream lock while the encoder holds its picture, so
+/// the EOS send outlasts its cutoff. Start stays refused until the graph is at
+/// NULL, then the same engine takes the next stream and hands preview back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_past_the_eos_cutoff_admits_start_once_the_encoder_lets_go() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, _) = install_playing(&engine, pipeline.upcast_ref(), false).await;
+    let (rearmed, preview) = mpsc::channel();
+    engine.preview_leg.set_idle_builder(Box::new(move |_| {
+        let _observer = rearmed.send(());
+        crate::engine::IdleBuildOutcome::Failed(crate::engine::PreviewSourceFailure::DeviceBusy)
+    }));
+    engine.preview_leg_control().activate(Some("camera"));
+    let encoder = stall_encoder(&engine).await;
+    let (closing, (at_null, allow_null)) = seam();
+    *pipeline.imp().closing.lock() = Some(closing);
+    let (mut observer, _) = observe(&server).await;
+    let mut operator = Peer::connect(&server).await;
+    operator
+        .send("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "operator");
+    assert_view(&end, "stopping", Some(&id), false);
+    assert_eq!(operator.next().await["result"]["outcome"], "quarantined");
+    assert_start_fenced(&mut operator).await;
+    assert!(at_null.try_recv().is_err(), "NULL raced the held encoder");
+    while preview.try_recv().is_ok() {}
+
+    encoder.send(()).unwrap();
+    reached(at_null).await;
+    // The encoder let go, but its graph still owns the devices.
+    assert_start_fenced(&mut operator).await;
+    assert!(!engine.watchdog_healthy());
+    assert!(
+        preview.try_recv().is_err(),
+        "preview reopened a held camera"
+    );
+    allow_null.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "operator");
+    assert_eq!(pipeline.current_state(), gst::State::Null);
+    assert!(preview.try_recv().is_ok(), "preview was never handed back");
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+/// An Apply retires its old graph before anything asks for the handback, and
+/// goes terminal on the held encoder. The late release still owes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_past_the_eos_cutoff_admits_start_once_the_encoder_lets_go() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (session, _eos) = playing_session(pipeline.upcast_ref(), false).await;
+    let held = parking_lot::Mutex::new(Some(session));
+    engine.set_test_session_factory(Arc::new(move || {
+        let held = held.lock().take();
+        Ok(held.unwrap_or_else(|| Session::fake(Arc::new(Counting::default()))))
+    }));
+    let mut operator = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut operator).await;
+    let encoder = stall_encoder(&engine).await;
+    let (mut observer, _) = observe(&server).await;
+    let change = operator
+        .call("change-config", json!({"resolution": "1280x720"}))
+        .await;
+    assert_eq!(change["result"]["reason"], "teardown_timeout", "{change}");
+    // No Stop is owed this end, so the run loop's tick publishes it.
+    engine.session_retirement_tick();
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "engine");
+    assert_start_fenced(&mut operator).await;
+
+    encoder.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "engine");
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+/// The encoder letting go is not the proof; the graph reaching NULL is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_encoder_whose_graph_refuses_null_keeps_start_fenced() {
+    let (engine, _, server) = setup();
+    let pipeline = gst::Pipeline::new();
+    let element = refusing(false);
+    pipeline.add(&element).unwrap();
+    let (id, _) = install_playing(&engine, &pipeline, false).await;
+    let encoder = stall_encoder(&engine).await;
+    let mut operator = Peer::connect(&server).await;
+    let stop = operator
+        .call("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    assert_eq!(stop["result"]["outcome"], "quarantined", "{stop}");
+
+    encoder.send(()).unwrap();
+    assert_release_refused(&engine, &server, &mut operator, &id).await;
+    element.imp().refuse.store(false, Ordering::Release);
+}
+
+/// The release limit follows the same rule as the EOS cutoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_past_the_release_limit_admits_start_once_null_returns() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, _) = install_playing(&engine, pipeline.upcast_ref(), false).await;
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    let (closing, (at_null, allow_null)) = seam();
+    *pipeline.imp().closing.lock() = Some(closing);
+    let (mut observer, _) = observe(&server).await;
+    let mut operator = Peer::connect(&server).await;
+    operator
+        .send("stop", json!({"attempt_id": id, "cause": "operator"}))
+        .await;
+    reached(at_null).await;
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "operator");
+    assert_eq!(operator.next().await["result"]["outcome"], "quarantined");
+    assert_start_fenced(&mut operator).await;
+
+    allow_null.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "operator");
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+/// A camera removed from the stream is still closing in its driver when Stop
+/// lands. Its close outlasts the release limit, then reaches NULL.
+async fn a_camera_close_past_the_release_limit(graph: bool) {
+    let (engine, _, server) = setup();
+    let id = if graph {
+        let pipeline = gst::Pipeline::new();
+        install_playing(&engine, &pipeline, false).await.0
+    } else {
+        install_stream(&engine, None)
+    };
+    let camera: GatedPipeline = glib::Object::new();
+    let (closing, (at_null, allow_null)) = seam();
+    *camera.imp().closing.lock() = Some(closing);
+    let (mut observer, mut operator) =
+        stop_past_a_closing_camera(&engine, &server, &id, &camera, at_null).await;
+
+    allow_null.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "operator");
+    assert_eq!(camera.current_state(), gst::State::Null);
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_camera_close_admits_start_after_the_graph_released() {
+    a_camera_close_past_the_release_limit(true).await;
+}
+
+/// Between two graphs of one stream the camera is all the slot waits for, so
+/// only the lateness of its close can decide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_camera_close_admits_start_with_no_graph_to_release() {
+    a_camera_close_past_the_release_limit(false).await;
+}
+
+/// Returning late is not the proof here either: the camera refused its close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_camera_close_that_is_refused_keeps_start_fenced() {
+    let (engine, _, server) = setup();
+    let id = install_stream(&engine, None);
+    let camera = refusing(false);
+    let (closing, (at_null, allow_null)) = seam();
+    *camera.imp().closing.lock() = Some(closing);
+    let (_, mut operator) =
+        stop_past_a_closing_camera(&engine, &server, &id, &camera, at_null).await;
+
+    allow_null.send(()).unwrap();
+    assert_release_refused(&engine, &server, &mut operator, &id).await;
+    camera.imp().refuse.store(false, Ordering::Release);
+}
+
+/// An Apply asks for the handback only after the limit has passed, and the limit
+/// passes just after the graph's release was recorded. The graph is not all the
+/// slot holds: a removed camera is still closing, and preview is still suspended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handback_asked_for_past_the_limit_still_waits_for_the_camera() {
+    let (engine, _, server) = setup();
+    let mut operator = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut operator).await;
+    let camera: GatedPipeline = glib::Object::new();
+    let (closing, (at_null, allow_null)) = seam();
+    *camera.imp().closing.lock() = Some(closing);
+    camera.set_state(gst::State::Ready).unwrap();
+    assert!(!engine.kept_capture.close(&camera), "the close is held");
+    reached(at_null).await;
+    let (recorded, store) = arm(&engine.runner.seams.release_recorded);
+    let (handing_back, hand_back) = arm(&engine.runner.seams.handback);
+    let (mut observer, _) = observe(&server).await;
+    operator
+        .send("change-config", json!({"resolution": "1280x720"}))
+        .await;
+    reached(recorded).await;
+    engine.expire_matched_slot(&mut engine.inner.lock());
+    let change = operator.next().await;
+    assert_eq!(change["result"]["reason"], "teardown_timeout", "{change}");
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "engine");
+    assert_start_fenced(&mut operator).await;
+
+    store.send(()).unwrap();
+    reached(handing_back).await;
+    assert_start_fenced(&mut operator).await;
+    hand_back.send(()).unwrap();
+    assert_start_fenced(&mut operator).await;
+    assert_ne!(camera.current_state(), gst::State::Null);
+    assert!(engine.preview_leg.session_active());
+    allow_null.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "engine");
+    assert_eq!(camera.current_state(), gst::State::Null);
+    assert!(!engine.preview_leg.session_active());
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_quarantine_closes_media_before_the_end_is_observable() {
     let (engine, _, server) = setup();
@@ -321,6 +545,8 @@ async fn targeted_stop_publishes_quarantine_while_lifecycle_is_held() {
     let (mut observer, _) = observe(&server).await;
     budget(&engine, 50);
     *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    // The release that follows is held, so the fence below never races it.
+    let (handing_back, release) = arm(&engine.runner.seams.handback);
     let lifecycle = engine.lifecycle.lock().await;
     let mut stopper = stop_accepted(&server, &mut observer, &id).await;
     assert_eq!(stopper.next().await["result"]["outcome"], "retiring");
@@ -334,6 +560,8 @@ async fn targeted_stop_publishes_quarantine_while_lifecycle_is_held() {
     assert_end(&end, &id, "quarantined", "operator");
     assert_view(&end, "stopping", Some(&id), false);
     assert_start_fenced(&mut operator).await;
+    reached(handing_back).await;
+    release.send(()).unwrap();
 }
 
 async fn check_release(withhold_eos: bool, disconnect: bool) {
@@ -381,11 +609,133 @@ async fn check_release(withhold_eos: bool, disconnect: bool) {
     }
 }
 
-async fn install_playing(
+/// Park the streaming thread in the next picture it hands the program sink, as a
+/// stalled encoder does. The source keeps its stream lock until the sender fires.
+async fn stall_encoder(engine: &Engine) -> mpsc::Sender<()> {
+    let sink = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .program_sink
+        .clone();
+    let (hold, (entered, release)) = seam();
+    let hold = parking_lot::Mutex::new(Some(hold));
+    sink.static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let stalled = hold.lock().take();
+            if let Some((entered, release)) = stalled {
+                entered.send(()).unwrap();
+                let _released = release.recv();
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .expect("install the encoder stall");
+    reached(entered).await;
+    release
+}
+
+/// Stop stream `id` while `camera` is still closing, held at NULL, and return
+/// once the slot's limit has passed with the close still running. The short limit
+/// is set after the Stop armed its own, longer one, so only the slot's can
+/// publish this quarantine: seeing it proves that limit is behind us.
+async fn stop_past_a_closing_camera(
+    engine: &Engine,
+    server: &Server,
+    id: &Value,
+    camera: &impl IsA<gst::Element>,
+    at_null: mpsc::Receiver<()>,
+) -> (Peer, Peer) {
+    camera.set_state(gst::State::Ready).unwrap();
+    assert!(!engine.kept_capture.close(camera), "the close is held");
+    reached(at_null).await;
+    let (mut observer, _) = observe(server).await;
+    let (parked, go) = arm(&engine.runner.seams.pass_start);
+    let mut operator = stop_accepted(server, &mut observer, id).await;
+    reached(parked).await;
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    go.send(()).unwrap();
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == *id).await;
+    assert_end(&end, id, "quarantined", "operator");
+    assert_view(&end, "stopping", Some(id), false);
+    assert_eq!(operator.next().await["result"]["outcome"], "quarantined");
+    assert_start_fenced(&mut operator).await;
+    assert!(!engine.watchdog_healthy());
+    (observer, operator)
+}
+
+/// The overdue work reported a failed release: the fence never lifts.
+pub(super) async fn assert_release_refused(
+    engine: &Engine,
+    server: &Server,
+    operator: &mut Peer,
+    id: &Value,
+) {
+    timeout(BOUND, async {
+        loop {
+            let changed = engine.runner.changed.notified();
+            let settled = engine
+                .inner
+                .lock()
+                .retiring
+                .as_ref()
+                .expect("an unverified release keeps its slot")
+                .tasks_finished();
+            if settled {
+                return;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("the overdue work reported its refused NULL");
+    engine.session_retirement_tick();
+    assert_start_fenced(operator).await;
+    assert_view(&view(server).await, "stopping", Some(id), false);
+    assert!(!engine.watchdog_healthy());
+}
+
+/// The released engine is healthy, stops as idle, and streams again.
+pub(super) async fn assert_next_stream(engine: &Engine, server: &Server, operator: &mut Peer) {
+    assert!(engine.watchdog_healthy());
+    assert_eq!(
+        operator.call("stop", Value::Null).await["result"],
+        json!({"state": "idle"})
+    );
+    let next = start_legacy(server, operator).await;
+    let stop = operator
+        .call("stop", json!({"attempt_id": next, "cause": "operator"}))
+        .await;
+    assert_eq!(stop["result"]["outcome"], "released", "{stop}");
+}
+
+pub(super) async fn install_playing(
     engine: &Engine,
     pipeline: &gst::Pipeline,
     withhold_eos: bool,
 ) -> (Value, mpsc::Receiver<gst::State>) {
+    let (session, observed) = playing_session(pipeline, withhold_eos).await;
+    (install_stream(engine, Some(session)), observed)
+}
+
+/// A committed legacy stream; with no `session` it is between two graphs.
+pub(super) fn install_stream(engine: &Engine, session: Option<Session>) -> Value {
+    let mut owner = crate::engine::start_attempt::LegacyStream::new().unwrap();
+    owner.mark_committed();
+    let id = json!(owner.id);
+    let mut inner = engine.inner.lock();
+    inner.state = cerastream_ipc::messages::StreamState::Streaming;
+    inner.legacy_stream = Some(owner);
+    inner.session = session;
+    id
+}
+
+async fn playing_session(
+    pipeline: &gst::Pipeline,
+    withhold_eos: bool,
+) -> (Session, mpsc::Receiver<gst::State>) {
     let src = gst::ElementFactory::make("videotestsrc")
         .property("is-live", true)
         .build()
@@ -434,12 +784,5 @@ async fn install_playing(
     let mut session = Session::fake(Arc::new(Counting::default()));
     session.pipeline = pipeline.clone();
     session.program_sink = sink.upcast();
-    let mut owner = crate::engine::start_attempt::LegacyStream::new().unwrap();
-    owner.mark_committed();
-    let id = json!(owner.id);
-    let mut inner = engine.inner.lock();
-    inner.state = cerastream_ipc::messages::StreamState::Streaming;
-    inner.legacy_stream = Some(owner);
-    inner.session = Some(session);
-    (id, observed)
+    (session, observed)
 }

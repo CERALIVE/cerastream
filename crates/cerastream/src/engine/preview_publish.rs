@@ -622,6 +622,7 @@ fn watch_post_probe_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerastream_testkit::skip;
 
     #[test]
     fn failed_play_returns_the_realized_graph_to_the_director_for_cleanup() {
@@ -1187,12 +1188,11 @@ mod tests {
         use cerastream_core::preview::{splice_preview, PreviewLegSpec};
 
         if gst::init().is_err() {
-            eprintln!("SKIP preview_sink_caps_framerate: gstreamer init failed");
+            skip!("preview_sink_caps_framerate: gstreamer init failed");
             return;
         }
         // The graph always includes textoverlay; it is valve-toggled, never absent.
-        // CI once reported both MissingElement and a caps-negotiation timeout on the
-        // same commit, consistent with unreliable textoverlay registration on that runner.
+        // Debian and Ubuntu ship it in gstreamer1.0-x, not in plugins-base.
         for f in [
             "videotestsrc",
             "x264enc",
@@ -1203,7 +1203,7 @@ mod tests {
             "textoverlay",
         ] {
             if gst::ElementFactory::find(f).is_none() {
-                eprintln!("SKIP preview_sink_caps_framerate: '{f}' unavailable");
+                skip!("preview_sink_caps_framerate: '{f}' unavailable");
                 return;
             }
         }
@@ -1282,7 +1282,7 @@ mod tests {
     #[test]
     fn post_probe_pipeline_error_surfaces_as_a_typed_preview_error() {
         let Some(pipeline) = fake_playing_pipeline() else {
-            eprintln!("SKIP post_probe_pipeline_error: gstreamer unavailable");
+            skip!("post_probe_pipeline_error: gstreamer unavailable");
             return;
         };
         let (publisher, mut rx) = broadcast::channel(8);
@@ -1317,7 +1317,7 @@ mod tests {
     #[test]
     fn post_probe_busy_error_surfaces_as_device_busy() {
         let Some(pipeline) = fake_playing_pipeline() else {
-            eprintln!("SKIP post_probe_busy_error: gstreamer unavailable");
+            skip!("post_probe_busy_error: gstreamer unavailable");
             return;
         };
         let (publisher, mut rx) = broadcast::channel(8);
@@ -1408,7 +1408,7 @@ mod tests {
         use cerastream_core::preview::{splice_preview, PreviewLegSpec};
 
         if gst::init().is_err() {
-            eprintln!("SKIP active_session_preview_mse: gstreamer init failed");
+            skip!("active_session_preview_mse: gstreamer init failed");
             return;
         }
         for f in [
@@ -1427,7 +1427,7 @@ mod tests {
             "mp4mux",
         ] {
             if gst::ElementFactory::find(f).is_none() {
-                eprintln!("SKIP active_session_preview_mse: '{f}' unavailable");
+                skip!("active_session_preview_mse: '{f}' unavailable");
                 return;
             }
         }

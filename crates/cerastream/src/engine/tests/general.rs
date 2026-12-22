@@ -26,6 +26,7 @@ use cerastream_ipc::messages::{
     VideoCodec as WireVideoCodec, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -756,7 +757,7 @@ fn encode_tail_spec_uses_codec_parser_and_preserves_terminal_shape() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn long_start_does_not_block_list_devices() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP long_start_does_not_block_list_devices: gstreamer init failed");
+        skip!("long_start_does_not_block_list_devices: gstreamer init failed");
         return;
     }
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
@@ -799,7 +800,7 @@ async fn long_start_does_not_block_list_devices() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_and_stop_blocking_sections_cannot_interleave() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP start_and_stop_blocking_sections_cannot_interleave: gst init failed");
+        skip!("start_and_stop_blocking_sections_cannot_interleave: gst init failed");
         return;
     }
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
@@ -1716,7 +1717,7 @@ fn the_features_array_is_gated_by_the_configured_audio_backend() {
             "a configured pipewire arm on an image carrying pipewiresrc advertises it"
         );
     } else {
-        eprintln!("SKIP pipewire-arm emission: pipewiresrc is not installed");
+        skip!("pipewire-arm emission: pipewiresrc is not installed");
         assert!(
             !pipewire.contains(&PIPEWIRE_CAPTURE_FEATURE.to_string()),
             "without the factory the token is withheld even when configured"
@@ -2530,7 +2531,7 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP program_audio_device_branch: gstreamer init failed");
+        skip!("program_audio_device_branch: gstreamer init failed");
         return;
     }
     for f in [
@@ -2547,7 +2548,7 @@ fn program_audio_device_branch_muxes_device_and_silence_legs() {
         "queue",
     ] {
         if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP program_audio_device_branch: '{f}' unavailable");
+            skip!("program_audio_device_branch: '{f}' unavailable");
             return;
         }
     }
@@ -2600,7 +2601,7 @@ fn opaque_pcm_reaches_program_alsasrc_verbatim() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP opaque_pcm_program_audio: gstreamer init failed");
+        skip!("opaque_pcm_program_audio: gstreamer init failed");
         return;
     }
     for factory in [
@@ -2618,7 +2619,7 @@ fn opaque_pcm_reaches_program_alsasrc_verbatim() {
         "level",
     ] {
         if gstreamer::ElementFactory::find(factory).is_none() {
-            eprintln!("SKIP opaque_pcm_program_audio: '{factory}' unavailable");
+            skip!("opaque_pcm_program_audio: '{factory}' unavailable");
             return;
         }
     }
@@ -2666,7 +2667,7 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP program_audio_level_tap: gstreamer init failed");
+        skip!("program_audio_level_tap: gstreamer init failed");
         return;
     }
     for f in [
@@ -2684,7 +2685,7 @@ fn every_program_audio_shape_carries_the_meter_level_tap() {
         "queue",
     ] {
         if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP program_audio_level_tap: '{f}' unavailable");
+            skip!("program_audio_level_tap: '{f}' unavailable");
             return;
         }
     }
@@ -2760,7 +2761,7 @@ fn silence_only_audio_muxes_a_single_leg() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP silence_only_audio: gstreamer init failed");
+        skip!("silence_only_audio: gstreamer init failed");
         return;
     }
     for f in [
@@ -2775,7 +2776,7 @@ fn silence_only_audio_muxes_a_single_leg() {
         "queue",
     ] {
         if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP silence_only_audio: '{f}' unavailable");
+            skip!("silence_only_audio: '{f}' unavailable");
             return;
         }
     }
@@ -2805,7 +2806,7 @@ fn embedded_audio_pad_links_into_mpegtsmux_request_pad() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP embedded_audio_pad_links_into_mpegtsmux: gstreamer init failed");
+        skip!("embedded_audio_pad_links_into_mpegtsmux: gstreamer init failed");
         return;
     }
     for f in [
@@ -2818,7 +2819,7 @@ fn embedded_audio_pad_links_into_mpegtsmux_request_pad() {
         "opusparse",
     ] {
         if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP embedded_audio_pad_links_into_mpegtsmux: '{f}' unavailable");
+            skip!("embedded_audio_pad_links_into_mpegtsmux: '{f}' unavailable");
             return;
         }
     }
@@ -2874,7 +2875,7 @@ fn network_video_branch_requests_a_switch_sink_pad() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP network_video_branch: gstreamer init failed");
+        skip!("network_video_branch: gstreamer init failed");
         return;
     }
     for f in [
@@ -2886,7 +2887,7 @@ fn network_video_branch_requests_a_switch_sink_pad() {
         "queue",
     ] {
         if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP network_video_branch: '{f}' unavailable");
+            skip!("network_video_branch: '{f}' unavailable");
             return;
         }
     }
@@ -3139,7 +3140,7 @@ async fn bus_loop_publishes_terminal_status_on_eos() {
     use cerastream_ipc::EventBus;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP bus_loop_publishes_terminal_status_on_eos: gstreamer init failed");
+        skip!("bus_loop_publishes_terminal_status_on_eos: gstreamer init failed");
         return;
     }
 
@@ -3664,7 +3665,7 @@ async fn request_keyframe_reports_encoder_refusal() {
 #[tokio::test]
 async fn passthrough_bus_watch_alive_without_a_bitrate_thread() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP passthrough_bus_watch_alive: gstreamer init failed");
+        skip!("passthrough_bus_watch_alive: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);

@@ -357,6 +357,7 @@ mod gst_probe {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use cerastream_testkit::skip;
 
         /// Locks the bug that made the first cut of this module a no-op on real
         /// hardware: the rescan reused the factory's cached provider, which the
@@ -365,10 +366,10 @@ mod gst_probe {
         #[test]
         fn the_rescan_provider_is_not_the_factorys_started_singleton() {
             gst::init().expect("gst init");
-            let Some(factory) = gst::DeviceProviderFactory::find(ALSA_PROVIDER) else {
-                return;
-            };
-            let Some(singleton) = factory.get() else {
+            let Some(singleton) =
+                gst::DeviceProviderFactory::find(ALSA_PROVIDER).and_then(|factory| factory.get())
+            else {
+                skip!("rescan provider: '{ALSA_PROVIDER}' unavailable");
                 return;
             };
             let started = singleton.start().is_ok();

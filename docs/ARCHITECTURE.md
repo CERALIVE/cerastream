@@ -21,7 +21,8 @@ load-bearing boundary decisions, see the ADRs directly:
 
 ## 1. Crate Map
 
-The workspace contains at most six crates. Each owns a single, named concern.
+The workspace contains at most seven crates: six that make up the engine and one for
+its tests. Each owns a single, named concern.
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
@@ -31,6 +32,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 | `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder (one deliberate deviation, listed in the crate README). Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`. See ADR-0002. |
 | `cerastream` | bin | Entry point: parses config, wires crates, starts `cerastream.service`. |
+| `cerastream-testkit` | lib, test-only | What a test does when the machine lacks something it needs: fail in CI, print `SKIP` elsewhere. Only a dev-dependency, never in the shipped binary. |
 
 ### Public contract vs private core
 

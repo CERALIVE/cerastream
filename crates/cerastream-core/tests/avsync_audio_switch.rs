@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::switching::audio_graph::{AudioSwitchGraph, DEFAULT_AUDIO_CAPS};
 use cerastream_core::switching::AudioSwitchGraphBuilder;
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use origin::{Media, OriginProbe};
@@ -789,7 +790,7 @@ fn wait_until(budget: Duration, cond: impl Fn() -> bool) -> bool {
 #[test]
 fn avsync_holds_across_audio_switch() {
     if let Some(reason) = capture_unavailable() {
-        eprintln!("SKIP avsync: {reason}");
+        skip!("avsync: {reason}");
         return;
     }
 
@@ -842,7 +843,7 @@ fn avsync_holds_across_audio_switch() {
 #[test]
 fn desync_is_detected_and_names_threshold() {
     if let Some(reason) = capture_unavailable() {
-        eprintln!("SKIP desync: {reason}");
+        skip!("desync: {reason}");
         return;
     }
 
@@ -897,7 +898,7 @@ fn desync_is_detected_and_names_threshold() {
 #[test]
 fn avsync_holds_when_late_startup_audio_is_dropped() {
     if let Some(reason) = capture_unavailable() {
-        eprintln!("SKIP late audio: {reason}");
+        skip!("late audio: {reason}");
         return;
     }
     let out_ts = target_dir().join("task-21-late-audio.ts");

@@ -17,6 +17,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
 use crate::engine::egress::EgressHandles;
@@ -328,11 +329,11 @@ impl Drop for EosFixture {
 #[test]
 fn the_eos_flush_reaches_the_program_sink_and_releases_what_the_mux_was_holding() {
     let Some(fixture) = EosFixture::muxed() else {
-        eprintln!("skipping: videotestsrc/x264enc/mpegtsmux/appsink not installed");
+        skip!("videotestsrc/x264enc/mpegtsmux/appsink not installed");
         return;
     };
     if !fixture.play_until_flowing() {
-        eprintln!("skipping: fixture pipeline never produced a sample");
+        skip!("fixture pipeline never produced a sample");
         return;
     }
 
@@ -374,7 +375,7 @@ fn the_eos_flush_is_bounded_when_the_graph_cannot_complete_it() {
     // A pipeline that is not even PLAYING cannot carry an EOS to its sink; the
     // drain must give up on its deadline rather than park the whole teardown.
     let Some(sink) = gst::ElementFactory::make("appsink").build().ok() else {
-        eprintln!("skipping: appsink not installed");
+        skip!("appsink not installed");
         return;
     };
     let src = gst::ElementFactory::make("fakesrc")

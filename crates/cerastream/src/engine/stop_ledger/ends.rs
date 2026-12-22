@@ -108,9 +108,6 @@ impl Engine {
     /// claimed now and `edge` is the frame that publishes it.
     pub(in crate::engine) fn end_current(&self, inner: &mut Inner, edge: Option<Event>) {
         let quarantined = inner.quarantined();
-        if quarantined && inner.retiring.is_none() {
-            return;
-        }
         if let Some(slot) = inner.retiring.as_mut() {
             if quarantined {
                 slot.keep_quarantined();
@@ -124,11 +121,14 @@ impl Engine {
         } else {
             // Another identity's unwound end finishes before this one leaves `inner`.
             self.publish_end(inner);
-            if inner.session.is_none() && inner.stop_owed() {
-                // An identity owed an accepted Stop's end never ends without its
-                // release proved, whatever its caller decided before that Stop
-                // was accepted: it moves into the slot that proves it.
+            if inner.session.is_none() && inner.exit_owed().is_some() {
+                // An identity whose exit is owed never ends without its release
+                // proved, whatever its caller decided before that Stop was
+                // accepted: it moves into the slot that proves it.
                 self.leave_to_stop(inner);
+                return;
+            }
+            if quarantined {
                 return;
             }
             if let Some(identity) = inner.current_identity() {

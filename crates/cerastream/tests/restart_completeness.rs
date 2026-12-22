@@ -19,8 +19,6 @@ mod common;
 // This integration binary and real_pipewire share the private session runner.
 #[path = "real_pipewire/graph.rs"]
 pub mod graph;
-#[path = "restart_completeness/plugins.rs"]
-mod plugins;
 #[path = "restart_completeness/previous_stream.rs"]
 mod previous_stream;
 #[path = "real_pipewire/session.rs"]
@@ -41,8 +39,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use child::OwnedChild;
+use common::plugins::Plugins;
 use common::*;
-use plugins::Plugins;
 use rustix::process::Signal;
 use serde_json::{json, Value};
 use session::{Fixture, RESTART_SOURCE, WIREPLUMBER_CONFIG};
@@ -58,6 +56,7 @@ fn with_graph(name: &str, tag: &str, body: impl FnOnce(&TestDir, &Plugins, &Path
     let run = |private_runtime: Option<PathBuf>| {
         let dir = TestDir::new(tag);
         let plugins = Plugins::new(&dir, &installed);
+        plugins.check_providers();
         if let Some(runtime) = private_runtime {
             body(&dir, &plugins, &runtime, FIXTURE_IDS);
         } else {
@@ -66,7 +65,9 @@ fn with_graph(name: &str, tag: &str, body: impl FnOnce(&TestDir, &Plugins, &Path
                 .mode(0o700)
                 .create(&runtime)
                 .expect("create empty private PipeWire runtime");
-            eprintln!("RESTART_COMPLETENESS_EMPTY_GRAPH");
+            // Not `skip!`: CI has no PipeWire session manager, and everything but the
+            // device comparison in `check_restart` still runs.
+            eprintln!("RESTART_COMPLETENESS_EMPTY_GRAPH {name}: the engine sees no devices");
             body(&dir, &plugins, &runtime, &[]);
         }
     };
@@ -561,5 +562,14 @@ fn check_restart(dir: &TestDir, plugins: &Plugins, runtime: &Path, expected_ids:
         "engine shutdown failed"
     );
 
-    println!("RESTART_COMPLETENESS_CHECKED ids={at_ready:?}");
+    if expected_ids.is_empty() {
+        // The CI profile in .config/nextest.toml prints this although the test passes.
+        println!(
+            "RESTART_COMPLETENESS_NOT_CHECKED: there was no private PipeWire session, so all \
+             device lists were empty and a device lost across the restart would go unnoticed. \
+             See \"Missing test dependencies\" in docs/agents/build.md."
+        );
+    } else {
+        println!("RESTART_COMPLETENESS_CHECKED ids={at_ready:?}");
+    }
 }

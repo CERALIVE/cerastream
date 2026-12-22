@@ -291,10 +291,10 @@ impl Inner {
         })
     }
 
-    /// The current identity, if an accepted Stop is still owed its end.
-    pub(super) fn accepted_current(&self) -> Option<Arc<StopRecord>> {
+    /// The current identity, if the runner must still retire it.
+    pub(super) fn exit_owed(&self) -> Option<Arc<StopRecord>> {
         self.current_record()
-            .filter(|record| record.stop_owed())
+            .filter(|record| record.exit_owed())
             .cloned()
     }
 

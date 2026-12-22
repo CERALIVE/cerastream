@@ -162,6 +162,7 @@ dependencies = [
  "cerastream-core",
  "cerastream-hal",
  "cerastream-ipc",
+ "cerastream-testkit",
  "cerastream-transport",
  "clap",
  "futures-util",
@@ -196,6 +197,7 @@ name = "cerastream-core"
 version = "2026.12.0"
 dependencies = [
  "base64",
+ "cerastream-testkit",
  "futures-util",
  "gstreamer",
  "gstreamer-app",
@@ -235,11 +237,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cerastream-testkit"
+version = "2026.12.0"
+
+[[package]]
 name = "cerastream-transport"
 version = "2026.12.0"
 dependencies = [
  "bindgen",
  "cerastream-core",
+ "cerastream-testkit",
  "gstreamer",
  "gstreamer-app",
  "libc",

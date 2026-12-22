@@ -297,6 +297,7 @@ pub(crate) fn audio_device_unavailable(backend: AudioBackend, device: &str) -> E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerastream_testkit::skip;
 
     use std::str::FromStr;
     use std::sync::Arc;
@@ -348,7 +349,7 @@ mod tests {
             .into_iter()
             .any(|factory| gst::ElementFactory::find(factory).is_none())
         {
-            eprintln!("SKIP negotiated PipeWire preflight: GStreamer factories unavailable");
+            skip!("negotiated PipeWire preflight: GStreamer factories unavailable");
             return;
         }
         let factory: Arc<AudioSourceFactory> = Arc::new(fake_daemon_source);
@@ -414,7 +415,7 @@ mod tests {
                 .into_iter()
                 .any(|factory| gst::ElementFactory::find(factory).is_none())
         {
-            eprintln!("SKIP backend preflight table: GStreamer test factories unavailable");
+            skip!("backend preflight table: GStreamer test factories unavailable");
             return;
         }
         let factory: Arc<AudioSourceFactory> = Arc::new(fake_daemon_source);
@@ -456,7 +457,7 @@ mod tests {
     #[test]
     fn an_explicit_absent_pipewire_target_is_rejected_without_substitution() {
         if gst::init().is_err() {
-            eprintln!("SKIP absent PipeWire target: GStreamer init failed");
+            skip!("absent PipeWire target: GStreamer init failed");
             return;
         }
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));

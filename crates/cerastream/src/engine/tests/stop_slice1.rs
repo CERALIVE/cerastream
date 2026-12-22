@@ -23,6 +23,8 @@ mod custody;
 mod ends;
 #[path = "stop_slice1/eos.rs"]
 mod eos;
+#[path = "stop_slice1/late_release.rs"]
+mod late_release;
 #[path = "stop_slice1/paths.rs"]
 mod paths;
 #[path = "stop_slice1/scheduling.rs"]

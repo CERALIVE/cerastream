@@ -19,6 +19,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use cerastream_core::graph::{ElementSpec, GraphSpec, RealizedGraph, Role};
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -189,7 +190,7 @@ fn flvdemux_deferred_link_completes_on_pad_added() {
 fn pad_added_handlers_are_dropped_when_realized_graph_is_dropped() {
     gst::init().expect("gst init");
     if gst::ElementFactory::find("flvdemux").is_none() {
-        eprintln!("SKIP pad_aware_realize teardown: `flvdemux` (gst-plugins-good) not installed");
+        skip!("pad_aware_realize teardown: `flvdemux` (gst-plugins-good) not installed");
         return;
     }
 

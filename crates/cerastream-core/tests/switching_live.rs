@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use cerastream_core::switching::graph::SwitchGraph;
 use cerastream_core::switching::{SwitchEngine, SwitchEvent, SwitchPolicy};
+use cerastream_testkit::skip;
 
 const FRAME_BUDGET_MS: f64 = 67.0;
 const OUTPUT_CAPS: &str = "video/x-raw,format=I420,width=320,height=240,framerate=30/1";
@@ -29,7 +30,7 @@ const TIMEOUT_MS: u64 = 200;
 /// Build the two-leg graph, skipping the test if a required plugin is absent.
 fn build_two_leg() -> Option<SwitchGraph> {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP switching_live: gstreamer init failed");
+        skip!("switching_live: gstreamer init failed");
         return None;
     }
     let built = SwitchGraph::builder(OUTPUT_CAPS)
@@ -41,7 +42,7 @@ fn build_two_leg() -> Option<SwitchGraph> {
     match built {
         Ok(g) => Some(g),
         Err(e) => {
-            eprintln!("SKIP switching_live: cannot build graph ({e})");
+            skip!("switching_live: cannot build graph ({e})");
             None
         }
     }

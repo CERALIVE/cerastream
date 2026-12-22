@@ -10,9 +10,9 @@
 //!   4. **Host-only ICE** — the loop emits ZERO server-reflexive (`srflx`) candidates.
 //!   5. **Teardown** — drop-mid-negotiation leaks nothing; double-close is idempotent.
 //!
-//! Runs for real where `webrtcbin` (gst-plugins-bad + libnice + dtls/srtp) is
-//! installed; **skips** (does not fail) when absent — mirroring the preview-leg
-//! factory-missing skip. Evidence goes to `CERASTREAM_EVIDENCE_WEBRTC_LIVE` when set.
+//! Without `webrtcbin` (gst-plugins-bad + libnice + dtls/srtp) these tests fail in
+//! CI and skip elsewhere (`cerastream_testkit::skip`). Evidence goes to
+//! `CERASTREAM_EVIDENCE_WEBRTC_LIVE` when set.
 
 #![cfg(feature = "webrtc")]
 
@@ -32,6 +32,7 @@ use cerastream_core::preview::{
     IceCandidate, IceConnState, OfferFailure, RemoteSessionManager, SignalingAction,
     SignalingInput, SignalingState, StunConfig, WebrtcConsumer, WEBRTC_ELEMENT_NAMES,
 };
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -254,7 +255,7 @@ fn write_evidence(body: &str) {
 #[test]
 fn webrtc_consumer_attaches_and_detaches_without_leak() {
     if !media_path_available() {
-        eprintln!("SKIP webrtc_live: media path (webrtcbin/dtls/srtp/nice) not installed");
+        skip!("webrtc_live: media path (webrtcbin/dtls/srtp/nice) not installed");
         return;
     }
 
@@ -282,7 +283,7 @@ fn webrtc_consumer_attaches_and_detaches_without_leak() {
 #[test]
 fn webrtcbin_generates_a_real_offer_sdp_not_none() {
     if !media_path_available() {
-        eprintln!("SKIP webrtcbin_generates_a_real_offer_sdp_not_none: media path not installed");
+        skip!("webrtcbin_generates_a_real_offer_sdp_not_none: media path not installed");
         return;
     }
 
@@ -317,7 +318,7 @@ fn webrtcbin_generates_a_real_offer_sdp_not_none() {
 #[test]
 fn real_offer_answer_flows_through_the_session_fsm_end_to_end() {
     if !media_path_available() {
-        eprintln!("SKIP real_offer_answer_flows_through_the_session_fsm_end_to_end: not installed");
+        skip!("real_offer_answer_flows_through_the_session_fsm_end_to_end: not installed");
         return;
     }
 
@@ -369,7 +370,7 @@ fn real_offer_answer_flows_through_the_session_fsm_end_to_end() {
 #[test]
 fn host_only_negotiation_emits_zero_srflx_candidates() {
     if !media_path_available() {
-        eprintln!("SKIP host_only_negotiation_emits_zero_srflx_candidates: not installed");
+        skip!("host_only_negotiation_emits_zero_srflx_candidates: not installed");
         return;
     }
 
@@ -421,7 +422,7 @@ fn host_only_negotiation_emits_zero_srflx_candidates() {
 #[test]
 fn drop_mid_negotiation_leaks_nothing() {
     if !media_path_available() {
-        eprintln!("SKIP drop_mid_negotiation_leaks_nothing: not installed");
+        skip!("drop_mid_negotiation_leaks_nothing: not installed");
         return;
     }
 
@@ -452,7 +453,7 @@ fn drop_mid_negotiation_leaks_nothing() {
 #[test]
 fn double_close_live_webrtc_session_is_idempotent() {
     if !media_path_available() {
-        eprintln!("SKIP double_close_live_webrtc_session_is_idempotent: not installed");
+        skip!("double_close_live_webrtc_session_is_idempotent: not installed");
         return;
     }
 

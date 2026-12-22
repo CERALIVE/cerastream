@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::json;
 
-fn start_streaming(dir: &TestDir, port: u16) -> (std::process::Child, IpcClient) {
+fn start_streaming(dir: &TestDir, port: u16) -> (Spawned, IpcClient) {
     let config_path = dir.join("config.toml");
     let engine = spawn_engine(dir, &config_path, None);
     let sock = control_socket(dir);

@@ -244,7 +244,7 @@ async fn slice1_a_stop_between_the_failed_launch_sections_keeps_custody() {
 // ---- Round 4: one finish decision, custody before handback, admission ----
 
 /// Every build sends through a counting transport; the first also carries `element`.
-fn first_build_carries(
+pub(super) fn first_build_carries(
     engine: &Engine,
     element: &RefusesNull,
 ) -> Arc<parking_lot::Mutex<Vec<Arc<Counting>>>> {

@@ -16,6 +16,7 @@ use cerastream_ipc::messages::{
     ReloadConfigParams, StartParams, StreamState, SwitchInputParams,
 };
 use cerastream_ipc::EventBus;
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 use gstreamer::prelude::*;
 
@@ -620,7 +621,7 @@ fn post_bus_error(
 #[test]
 fn two_cameras_bus_error_in_order_end_in_standby_and_recover() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP two_cameras_bus_error_in_order: gstreamer init failed");
+        skip!("two_cameras_bus_error_in_order: gstreamer init failed");
         return;
     }
     let cam1 = camera("cam1", "image/jpeg", Resolution::P2160, "60000/1001");
@@ -684,7 +685,7 @@ fn two_cameras_bus_error_in_order_end_in_standby_and_recover() {
 #[test]
 fn both_cameras_vanish_in_one_tick_enter_standby() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP both_cameras_vanish_in_one_tick: gstreamer init failed");
+        skip!("both_cameras_vanish_in_one_tick: gstreamer init failed");
         return;
     }
     let cam1 = camera("cam1", "image/jpeg", Resolution::P2160, "60000/1001");
@@ -720,7 +721,7 @@ fn both_cameras_vanish_in_one_tick_enter_standby() {
 #[test]
 fn bus_error_then_vanish_and_vanish_then_bus_error_both_enter_standby() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP bus_error_then_vanish_and_vanish_then_bus_error: gstreamer init failed");
+        skip!("bus_error_then_vanish_and_vanish_then_bus_error: gstreamer init failed");
         return;
     }
     let cam1 = camera("cam1", "image/jpeg", Resolution::P2160, "60000/1001");
@@ -768,7 +769,7 @@ fn bus_error_then_vanish_and_vanish_then_bus_error_both_enter_standby() {
 #[test]
 fn hdmi_source_change_on_the_last_leg_enters_standby() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP hdmi_source_change_on_the_last_leg: gstreamer init failed");
+        skip!("hdmi_source_change_on_the_last_leg: gstreamer init failed");
         return;
     }
     let available = Arc::new(AtomicBool::new(true));
@@ -846,7 +847,7 @@ fn hdmi_source_change_on_the_last_leg_enters_standby() {
 #[tokio::test]
 async fn standby_is_not_a_switch_target_and_switch_input_to_it_is_refused() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP standby_is_not_a_switch_target: gstreamer init failed");
+        skip!("standby_is_not_a_switch_target: gstreamer init failed");
         return;
     }
     let engine = fake_engine(
@@ -973,7 +974,7 @@ async fn a_reload_during_standby_updates_the_restored_bounds() {
 #[test]
 fn standby_never_counts_as_a_live_capture_leg() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP standby_never_counts_as_a_live_capture_leg: gstreamer init failed");
+        skip!("standby_never_counts_as_a_live_capture_leg: gstreamer init failed");
         return;
     }
     let engine = fake_engine(
@@ -1011,7 +1012,7 @@ fn standby_never_counts_as_a_live_capture_leg() {
 #[test]
 fn composition_sessions_build_no_standby_leg() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP composition_sessions_build_no_standby_leg: gstreamer init failed");
+        skip!("composition_sessions_build_no_standby_leg: gstreamer init failed");
         return;
     }
     let primary = camera("primary", "image/jpeg", Resolution::P2160, "60000/1001");
@@ -1057,7 +1058,7 @@ fn composition_sessions_build_no_standby_leg() {
 #[test]
 fn unattributable_errors_still_surface_verbatim() {
     if gstreamer::init().is_err() {
-        eprintln!("SKIP unattributable_errors_still_surface_verbatim: gstreamer init failed");
+        skip!("unattributable_errors_still_surface_verbatim: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming(

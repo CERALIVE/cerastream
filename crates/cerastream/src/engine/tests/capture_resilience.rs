@@ -40,6 +40,7 @@ use cerastream_ipc::messages::{
     InputMode, SrtConfig, StartParams, StreamState, SwitchInputParams, VideoPassthrough,
 };
 use cerastream_ipc::EventBus;
+use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
 use crate::engine::preview_leg::IdleBuildOutcome;
@@ -204,11 +205,11 @@ fn ebusy_resource_probe_error_is_device_busy() {
 #[test]
 fn characterization_signal_less_leg_is_fatal_to_whole_pipeline_current_behavior() {
     if gst::init().is_err() {
-        eprintln!("SKIP capture-resilience characterization: gstreamer init failed");
+        skip!("capture-resilience characterization: gstreamer init failed");
         return;
     }
     let Some((healthy, switch)) = switch_pipeline() else {
-        eprintln!("SKIP capture-resilience characterization: fallbackswitch unavailable");
+        skip!("capture-resilience characterization: fallbackswitch unavailable");
         return;
     };
     // Control: a lone healthy leg reaches PLAYING.
@@ -220,13 +221,11 @@ fn characterization_signal_less_leg_is_fatal_to_whole_pipeline_current_behavior(
 
     // The bug: the SAME healthy leg plus one signal-less leg on the shared
     // switch never reaches PLAYING — the one bad leg is fatal to the whole graph.
-    let Some((mixed, switch)) = switch_pipeline() else {
-        return;
-    };
+    let (mixed, switch) = switch_pipeline().expect("fallbackswitch was available above");
     playable_leg(&mixed, &switch, 0);
     if !signal_less_leg(&mixed, &switch, 1) {
-        eprintln!("SKIP capture-resilience characterization: v4l2src unavailable");
         let _ = mixed.set_state(gst::State::Null);
+        skip!("capture-resilience characterization: v4l2src unavailable");
         return;
     }
     assert!(
@@ -361,7 +360,7 @@ fn drain_error_reasons(
 #[test]
 fn signal_less_start_survives_degraded_with_a_playable_leg() {
     if gst::init().is_err() {
-        eprintln!("SKIP signal_less_start_survives: gstreamer init failed");
+        skip!("signal_less_start_survives: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -402,7 +401,7 @@ fn signal_less_start_survives_degraded_with_a_playable_leg() {
 #[test]
 fn a_start_on_the_second_leg_streams_the_second_leg() {
     if gst::init().is_err() {
-        eprintln!("SKIP a_start_on_the_second_leg_streams_the_second_leg: gstreamer init failed");
+        skip!("a_start_on_the_second_leg_streams_the_second_leg: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -459,7 +458,7 @@ fn a_start_on_the_second_leg_streams_the_second_leg() {
 #[test]
 fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
     if gst::init().is_err() {
-        eprintln!("SKIP selected_source_signal_less_never_repoints: gstreamer init failed");
+        skip!("selected_source_signal_less_never_repoints: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -512,7 +511,7 @@ fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
 #[test]
 fn auto_mode_start_still_fails_over_to_the_playable_camera() {
     if gst::init().is_err() {
-        eprintln!("SKIP auto_mode_start_still_fails_over: gstreamer init failed");
+        skip!("auto_mode_start_still_fails_over: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -543,7 +542,7 @@ fn auto_mode_start_still_fails_over_to_the_playable_camera() {
 #[test]
 fn only_source_missing_keeps_the_typed_start_failure() {
     if gst::init().is_err() {
-        eprintln!("SKIP only_source_missing: gstreamer init failed");
+        skip!("only_source_missing: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -570,7 +569,7 @@ fn only_source_missing_keeps_the_typed_start_failure() {
 #[test]
 fn only_source_missing_carries_no_signal_in_structured_error_data() {
     if gst::init().is_err() {
-        eprintln!("SKIP only_source_missing_structured: gstreamer init failed");
+        skip!("only_source_missing_structured: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -638,7 +637,7 @@ fn unselected_probe_error_rejoins_without_a_hotplug() {
 #[test]
 fn selected_capture_build_error_is_fatal_with_a_playable_fallback() {
     if gst::init().is_err() {
-        eprintln!("SKIP selected_capture_build_error: gstreamer init failed");
+        skip!("selected_capture_build_error: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -671,7 +670,7 @@ fn selected_capture_build_error_is_fatal_with_a_playable_fallback() {
 #[test]
 fn missing_selected_device_remains_a_typed_start_failure() {
     if gst::init().is_err() {
-        eprintln!("SKIP missing_selected_device: gstreamer init failed");
+        skip!("missing_selected_device: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -696,7 +695,7 @@ fn missing_selected_device_remains_a_typed_start_failure() {
 #[test]
 fn mid_stream_vanish_then_return_rejoins_the_leg() {
     if gst::init().is_err() {
-        eprintln!("SKIP mid_stream_vanish_then_return: gstreamer init failed");
+        skip!("mid_stream_vanish_then_return: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -790,7 +789,7 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
 #[test]
 fn same_id_rejoin_repromotes_to_active() {
     if gst::init().is_err() {
-        eprintln!("SKIP same_id_rejoin_repromotes: gstreamer init failed");
+        skip!("same_id_rejoin_repromotes: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1051,7 +1050,7 @@ fn rejected_recovery_transition_keeps_the_leg_degraded_without_success_notices()
 #[test]
 fn renumbered_rejoin_repromotes_to_active() {
     if gst::init().is_err() {
-        eprintln!("SKIP renumbered_rejoin_repromotes: gstreamer init failed");
+        skip!("renumbered_rejoin_repromotes: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1114,7 +1113,7 @@ fn renumbered_rejoin_repromotes_to_active() {
 #[tokio::test]
 async fn operator_switch_away_is_not_clobbered_on_return() {
     if gst::init().is_err() {
-        eprintln!("SKIP operator_switch_away_not_clobbered: gstreamer init failed");
+        skip!("operator_switch_away_not_clobbered: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1326,11 +1325,11 @@ async fn a_degraded_selection_is_flagged_on_the_wire_not_only_in_its_prose() {
 #[test]
 fn the_production_realize_path_names_elements_for_attribution() {
     if gst::init().is_err() {
-        eprintln!("SKIP production_realize_path_names_elements: gstreamer init failed");
+        skip!("production_realize_path_names_elements: gstreamer init failed");
         return;
     }
     let Some((pipeline, switch)) = switch_pipeline() else {
-        eprintln!("SKIP production_realize_path_names_elements: fallbackswitch unavailable");
+        skip!("production_realize_path_names_elements: fallbackswitch unavailable");
         return;
     };
     let source = SourceSpec::build(InputKind::TestPattern {
@@ -1365,7 +1364,7 @@ fn the_production_realize_path_names_elements_for_attribution() {
 #[test]
 fn the_probed_leg_spec_seam_always_stamps_the_names() {
     if gst::init().is_err() {
-        eprintln!("SKIP probed_leg_spec_seam_stamps_names: gstreamer init failed");
+        skip!("probed_leg_spec_seam_stamps_names: gstreamer init failed");
         return;
     }
     let overrides = Overrides::default();
@@ -1530,7 +1529,7 @@ pub(super) fn teardown_live_session(engine: &Engine) {
 #[test]
 fn a_post_splice_capture_error_degrades_while_another_leg_is_live() {
     if gst::init().is_err() {
-        eprintln!("SKIP a_post_splice_capture_error_degrades: gstreamer init failed");
+        skip!("a_post_splice_capture_error_degrades: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -1585,7 +1584,7 @@ fn a_post_splice_capture_error_degrades_while_another_leg_is_live() {
 #[test]
 fn the_only_capture_leg_erroring_enters_standby_and_stays_rejoinable() {
     if gst::init().is_err() {
-        eprintln!("SKIP only_capture_leg_erroring_enters_standby: gstreamer init failed");
+        skip!("only_capture_leg_erroring_enters_standby: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![DiscoveredDevice::video("HDMI", "hdmi")]);
@@ -1632,7 +1631,7 @@ fn the_only_capture_leg_erroring_enters_standby_and_stays_rejoinable() {
 #[test]
 fn a_bus_error_degraded_leg_rejoins_through_the_existing_rebind_tick() {
     if gst::init().is_err() {
-        eprintln!("SKIP bus_error_degraded_leg_rejoins: gstreamer init failed");
+        skip!("bus_error_degraded_leg_rejoins: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -1716,7 +1715,7 @@ fn teardown_session(engine: &Engine) {
 #[test]
 fn a_device_this_engine_holds_through_libuvc_is_not_torn_down_when_its_node_vanishes() {
     if gst::init().is_err() {
-        eprintln!("SKIP libuvc_held_not_torn_down: gstreamer init failed");
+        skip!("libuvc_held_not_torn_down: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1773,7 +1772,7 @@ fn a_device_this_engine_holds_through_libuvc_is_not_torn_down_when_its_node_vani
 #[tokio::test]
 async fn a_device_this_engine_holds_through_libuvc_stays_in_list_devices() {
     if gst::init().is_err() {
-        eprintln!("SKIP libuvc_held_stays_listed: gstreamer init failed");
+        skip!("libuvc_held_stays_listed: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1808,7 +1807,7 @@ async fn a_device_this_engine_holds_through_libuvc_stays_in_list_devices() {
 #[test]
 fn a_v4l2_driven_leg_still_degrades_when_its_node_vanishes() {
     if gst::init().is_err() {
-        eprintln!("SKIP v4l2_leg_still_degrades: gstreamer init failed");
+        skip!("v4l2_leg_still_degrades: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1852,7 +1851,7 @@ fn a_v4l2_driven_leg_still_degrades_when_its_node_vanishes() {
 #[tokio::test]
 async fn a_held_device_stops_being_vouched_for_once_its_leg_is_degraded() {
     if gst::init().is_err() {
-        eprintln!("SKIP held_stops_after_degrade: gstreamer init failed");
+        skip!("held_stops_after_degrade: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1896,11 +1895,11 @@ async fn a_held_device_stops_being_vouched_for_once_its_leg_is_degraded() {
 #[tokio::test]
 async fn a_device_the_idle_preview_holds_stays_in_list_devices() {
     if gst::init().is_err() {
-        eprintln!("SKIP idle_preview_held_stays_listed: gstreamer init failed");
+        skip!("idle_preview_held_stays_listed: gstreamer init failed");
         return;
     }
     let Some(pipeline) = trivial_idle_pipeline() else {
-        eprintln!("SKIP idle_preview_held_stays_listed: missing test elements");
+        skip!("idle_preview_held_stays_listed: missing test elements");
         return;
     };
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1944,11 +1943,11 @@ async fn a_device_the_idle_preview_holds_stays_in_list_devices() {
 #[tokio::test]
 async fn a_v4l2_driven_idle_preview_vouches_for_nothing() {
     if gst::init().is_err() {
-        eprintln!("SKIP v4l2_idle_preview_holds_nothing: gstreamer init failed");
+        skip!("v4l2_idle_preview_holds_nothing: gstreamer init failed");
         return;
     }
     let Some(pipeline) = trivial_idle_pipeline() else {
-        eprintln!("SKIP v4l2_idle_preview_holds_nothing: missing test elements");
+        skip!("v4l2_idle_preview_holds_nothing: missing test elements");
         return;
     };
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -1979,11 +1978,11 @@ async fn a_v4l2_driven_idle_preview_vouches_for_nothing() {
 #[test]
 fn a_v4l2_idle_preview_is_released_when_its_device_vanishes() {
     if gst::init().is_err() {
-        eprintln!("SKIP v4l2_idle_preview_released_on_vanish: gstreamer init failed");
+        skip!("v4l2_idle_preview_released_on_vanish: gstreamer init failed");
         return;
     }
     let Some(pipeline) = trivial_idle_pipeline() else {
-        eprintln!("SKIP v4l2_idle_preview_released_on_vanish: missing test elements");
+        skip!("v4l2_idle_preview_released_on_vanish: missing test elements");
         return;
     };
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -2014,11 +2013,11 @@ fn a_v4l2_idle_preview_is_released_when_its_device_vanishes() {
 #[test]
 fn an_idle_preview_holding_its_camera_through_libuvc_survives_the_vanish_tick() {
     if gst::init().is_err() {
-        eprintln!("SKIP libuvc_idle_preview_survives_vanish: gstreamer init failed");
+        skip!("libuvc_idle_preview_survives_vanish: gstreamer init failed");
         return;
     }
     let Some(pipeline) = trivial_idle_pipeline() else {
-        eprintln!("SKIP libuvc_idle_preview_survives_vanish: missing test elements");
+        skip!("libuvc_idle_preview_survives_vanish: missing test elements");
         return;
     };
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -2079,7 +2078,7 @@ fn trivial_idle_pipeline() -> Option<cerastream_core::preview::IdlePreviewPipeli
 #[test]
 fn a_slow_rebind_probe_does_not_block_list_devices_or_the_watchdog() {
     if gst::init().is_err() {
-        eprintln!("SKIP a_slow_rebind_probe_does_not_block: gstreamer init failed");
+        skip!("a_slow_rebind_probe_does_not_block: gstreamer init failed");
         return;
     }
     const PROBE: Duration = Duration::from_millis(400);
@@ -2169,7 +2168,7 @@ fn a_slow_rebind_probe_does_not_block_list_devices_or_the_watchdog() {
 #[test]
 fn a_probe_that_outlives_its_session_is_discarded_rather_than_committed() {
     if gst::init().is_err() {
-        eprintln!("SKIP a_probe_that_outlives_its_session: gstreamer init failed");
+        skip!("a_probe_that_outlives_its_session: gstreamer init failed");
         return;
     }
     let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
@@ -2240,7 +2239,7 @@ fn a_probe_that_outlives_its_session_is_discarded_rather_than_committed() {
 #[test]
 fn renumber_churn_does_not_grow_the_switch_engine() {
     if gst::init().is_err() {
-        eprintln!("SKIP renumber_churn_does_not_grow_the_switch_engine: gstreamer init failed");
+        skip!("renumber_churn_does_not_grow_the_switch_engine: gstreamer init failed");
         return;
     }
     const CYCLES: usize = 25;
@@ -2323,7 +2322,7 @@ fn renumber_churn_does_not_grow_the_switch_engine() {
 #[test]
 fn teardown_retains_the_capture_target_so_the_route_can_rejoin() {
     if gst::init().is_err() {
-        eprintln!("SKIP teardown_retains_the_capture_target: gstreamer init failed");
+        skip!("teardown_retains_the_capture_target: gstreamer init failed");
         return;
     }
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
@@ -2458,7 +2457,7 @@ const CASCADE: &str = "Internal data stream error.";
 #[test]
 fn a_composition_primary_loss_does_not_report_the_untouched_secondary_as_failed() {
     if gst::init().is_err() {
-        eprintln!("SKIP composition_primary_loss_untouched_secondary: gstreamer init failed");
+        skip!("composition_primary_loss_untouched_secondary: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -2513,7 +2512,7 @@ fn a_composition_primary_loss_does_not_report_the_untouched_secondary_as_failed(
 #[test]
 fn a_composition_primary_loss_is_recorded_so_the_rejoin_loop_can_recover_it() {
     if gst::init().is_err() {
-        eprintln!("SKIP composition_primary_loss_is_recorded: gstreamer init failed");
+        skip!("composition_primary_loss_is_recorded: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -2550,7 +2549,7 @@ fn a_composition_primary_loss_is_recorded_so_the_rejoin_loop_can_recover_it() {
 #[test]
 fn a_composition_primary_leg_error_is_the_same_fault_as_a_compositor_refusal() {
     if gst::init().is_err() {
-        eprintln!("SKIP composition_primary_leg_error_same_fault: gstreamer init failed");
+        skip!("composition_primary_leg_error_same_fault: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -2583,7 +2582,7 @@ fn a_composition_primary_leg_error_is_the_same_fault_as_a_compositor_refusal() {
 #[test]
 fn a_secondary_only_failure_in_a_healthy_composition_still_degrades_the_secondary() {
     if gst::init().is_err() {
-        eprintln!("SKIP secondary_only_failure_still_degrades: gstreamer init failed");
+        skip!("secondary_only_failure_still_degrades: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -2622,7 +2621,7 @@ fn a_secondary_only_failure_in_a_healthy_composition_still_degrades_the_secondar
 #[test]
 fn a_non_capture_error_in_a_composition_session_still_surfaces() {
     if gst::init().is_err() {
-        eprintln!("SKIP non_capture_error_in_composition_surfaces: gstreamer init failed");
+        skip!("non_capture_error_in_composition_surfaces: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -2667,7 +2666,7 @@ fn a_non_capture_error_in_a_composition_session_still_surfaces() {
 #[test]
 fn a_composition_primary_rejoin_clears_the_latch_and_rebuilds_the_stale_secondary() {
     if gst::init().is_err() {
-        eprintln!("SKIP composition_primary_rejoin_rebuilds_secondary: gstreamer init failed");
+        skip!("composition_primary_rejoin_rebuilds_secondary: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![
@@ -2731,7 +2730,7 @@ fn a_composition_primary_rejoin_clears_the_latch_and_rebuilds_the_stale_secondar
 #[test]
 fn the_composition_latch_is_cleared_so_a_later_secondary_failure_still_degrades() {
     if gst::init().is_err() {
-        eprintln!("SKIP composition_latch_is_cleared: gstreamer init failed");
+        skip!("composition_latch_is_cleared: gstreamer init failed");
         return;
     }
     let (engine, mut rx) = streaming_engine(vec![

@@ -379,16 +379,18 @@ publishes). Recorded now so Todo 21 has a decision-complete target:
 - **Late-subscriber hydration**: on subscribe, the server sends one snapshot — the
   last known level, or an `unavailable` event if no owner is live — so a client that
   connects mid-gap renders the correct state immediately.
-  Amended (2026-12-06): the engine reads the snapshot without waiting for the meter
+  Amended (2026-12-06, 2026-12-21): the engine reads the snapshot without waiting for the meter
   lock. A subscriber is never hydrated with a state the connected subscribers were
   not sent, except a newly opened card's `unavailable` before its first report;
   during a launch, right after a roster change, or after a backend change retires the
   idle host, it may get none until the meter next publishes a state. When the meter is busy, or a snapshot is still owed to every
   subscriber, it gets no hydration, and the next meter tick that a Stop does not
   fence publishes the state to every subscriber. While a Stop's release is
-  quarantined, an owed snapshot is never repaid: subscribers already connected keep
+  quarantined, an owed snapshot is not repaid: subscribers already connected keep
   the last state they were sent, and a subscriber that joins while a snapshot is
-  owed gets no meter state until the engine restarts.
+  owed gets no meter state. If the release was only late, the first meter tick after
+  it is verified repays the snapshot. If it failed or never returns, this lasts until
+  the engine restarts.
 - **Throttle**: ≤10 Hz, reusing `LevelThrottle` (`MIN_EMIT_INTERVAL_US = 100_000`).
 
 ### 9. Red-first table tests (this change) [ALSA arm only]

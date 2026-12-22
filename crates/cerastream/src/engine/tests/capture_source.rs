@@ -14,6 +14,7 @@ use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::messages::{AudioConfig, CaptureCap, CaptureDeviceKind, MediaClass};
+use cerastream_testkit::skip;
 
 use crate::engine::devices::{map_devices_with, no_deliverable_verdict};
 
@@ -294,7 +295,7 @@ fn capture_input_codec_token_maps_compressed_and_absent_for_raw() {
 fn network_input_codec_token_maps_encoded_and_rejects_raw() {
     use std::str::FromStr;
     if gstreamer::init().is_err() {
-        eprintln!("SKIP network_input_codec_token: gst init failed");
+        skip!("network_input_codec_token: gst init failed");
         return;
     }
     let cases: &[(&str, Option<&str>)] = &[
@@ -326,12 +327,12 @@ fn srt_predecode_sniffer_captures_both_codecs_not_raw() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP srt_predecode_sniffer: gst init failed");
+        skip!("srt_predecode_sniffer: gst init failed");
         return;
     }
     for f in ["srtsrc", "tsdemux", "decodebin"] {
         if gstreamer::ElementFactory::find(f).is_none() {
-            eprintln!("SKIP srt_predecode_sniffer: '{f}' unavailable");
+            skip!("srt_predecode_sniffer: '{f}' unavailable");
             return;
         }
     }
@@ -819,11 +820,11 @@ fn srt_source_builds_a_caller_for_srt_ingest() {
     use gstreamer::prelude::*;
 
     if gstreamer::init().is_err() {
-        eprintln!("SKIP srt_source_builds_a_caller: gstreamer init failed");
+        skip!("srt_source_builds_a_caller: gstreamer init failed");
         return;
     }
     if gstreamer::ElementFactory::find("srtsrc").is_none() {
-        eprintln!("SKIP srt_source_builds_a_caller: 'srtsrc' unavailable");
+        skip!("srt_source_builds_a_caller: 'srtsrc' unavailable");
         return;
     }
 

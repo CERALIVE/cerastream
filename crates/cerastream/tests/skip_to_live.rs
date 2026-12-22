@@ -1,19 +1,9 @@
 mod common;
 
-use std::process::Child;
 use std::time::{Duration, Instant};
 
 use common::*;
 use serde_json::json;
-
-struct OwnedChild(Child);
-
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn wait_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + budget;
@@ -36,8 +26,8 @@ fn skip_to_live_is_reported_over_real_ipc_during_outage_and_recovery() {
     );
     let port = free_udp_port();
     let pre = dir.join("before.ts");
-    let receiver = OwnedChild(spawn_srt_receiver(port, &pre));
-    let mut engine = OwnedChild(spawn_engine(&dir, &config, None));
+    let receiver = spawn_srt_receiver(port, &pre);
+    let mut engine = spawn_engine(&dir, &config, None);
     let socket = control_socket(&dir);
     assert!(
         wait_for_path(&socket, Duration::from_secs(8)),
@@ -76,14 +66,14 @@ fn skip_to_live_is_reported_over_real_ipc_during_outage_and_recovery() {
         read_log(&dir)
     );
     let post = dir.join("after.ts");
-    let _receiver = OwnedChild(spawn_srt_receiver(port, &post));
+    let _receiver = spawn_srt_receiver(port, &post);
     assert!(
         wait_until(Duration::from_secs(45), || file_len(&post) > 20_000),
         "no receiver recovery\n{}",
         read_log(&dir)
     );
     assert!(
-        engine.0.try_wait().unwrap().is_none(),
+        engine.try_wait().unwrap().is_none(),
         "engine must survive the outage"
     );
 
@@ -102,8 +92,5 @@ fn skip_to_live_is_reported_over_real_ipc_during_outage_and_recovery() {
     );
     let stopped = client.call("stop", None);
     assert_eq!(stopped["result"]["state"], "idle");
-    assert_eq!(
-        sigterm_wait(&mut engine.0, Duration::from_secs(10)),
-        Some(0)
-    );
+    assert_eq!(sigterm_wait(&mut engine, Duration::from_secs(10)), Some(0));
 }

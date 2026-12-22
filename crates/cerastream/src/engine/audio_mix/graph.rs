@@ -2,6 +2,7 @@
 //! embedded audio) opens once per session and feeds a tee; every leg reads one branch.
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, PoisonError, Weak};
 
@@ -63,9 +64,27 @@ impl Capture {
     }
 }
 
+/// A new branch of `tee`, whose capture may be delivering its first events right now. The tee
+/// copies the events it kept to a branch, then adds it, and keeps an event only after forwarding
+/// it: one that arrives in between reaches the branch by neither way. Without its segment a
+/// branch has no running time, and a re-bound leg would stay silent. The next buffer comes
+/// behind those events on the same thread, so hand over there whatever the branch missed.
 pub(super) fn request_branch(tee: &gst::Element) -> Result<gst::Pad, EngineError> {
-    tee.request_pad_simple("src_%u")
-        .ok_or_else(|| EngineError::Internal("audio capture tee denied a pad".into()))
+    let branch = tee
+        .request_pad_simple("src_%u")
+        .ok_or_else(|| EngineError::Internal("audio capture tee denied a pad".into()))?;
+    let joined = branch.downgrade();
+    sink_pad(tee)?.add_probe(gst::PadProbeType::BUFFER, move |sink, _| {
+        if let Some(branch) = joined.upgrade() {
+            sink.sticky_events_foreach(|event| {
+                // An event it has is kept as it is; a branch already released takes none.
+                let _ = branch.store_sticky_event(event);
+                ControlFlow::Continue(gst::EventForeachAction::Keep)
+            });
+        }
+        gst::PadProbeReturn::Remove
+    });
+    Ok(branch)
 }
 
 pub(super) struct Leg {

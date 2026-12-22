@@ -57,7 +57,12 @@ fn e2e_lifecycle_stream_bitrate_switch_stop_clean() {
     std::thread::sleep(Duration::from_millis(700));
 
     let notify = NotifySocket::bind(&dir);
-    let mut engine = spawn_engine(&dir, &config, Some(&notify));
+    // The one stream test that starts with every plugin the host has installed.
+    let mut engine = Spawned(
+        engine_command(&dir, &config, Some(&notify))
+            .spawn()
+            .expect("spawn cerastream run"),
+    );
 
     assert!(
         notify.wait_for("READY=1", Duration::from_secs(10)),

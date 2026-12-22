@@ -481,6 +481,8 @@ mod tests {
                 "a realized passthrough pipeline exposes no encoder handle"
             );
             assert!(realized.program_sink().is_some());
+        } else {
+            eprintln!("NOT CHECKED: 'libuvch264src' is not installed, graph not realized");
         }
     }
 

@@ -52,6 +52,31 @@ and closes media admission before publication, for every cause. A send
 admitted earlier can still return. There is no driver cancellation, parallel
 retry or forced resource reuse. Only verified release clears the fence.
 
+A quarantine is final for the stream's recorded end. Whether it is final for
+the engine depends on what happened to the native work:
+
+| Native work in the slot | Fence |
+| --- | --- |
+| Still running past a limit | Stays closed. The slot keeps the same owner and the same receipt. |
+| Returned late with a verified release: session release, handback, audio backend restore, or the unwind of a failed legacy Start | Lifts. The slot runs the meter, camera and preview handback if it is still owed, restores the audio backend under a fresh 15 s limit, then publishes Idle and `vacant: true`. |
+| Refused NULL, panicked or never started | Stays closed until the service restarts. |
+| Audio backend restore returned an error, in time or late | Stays closed until the service restarts. An idle change that failed lifts if the saved backend is running again, and otherwise once a repeated change succeeds. |
+
+The handback includes the close of a camera the stream had already removed. Its
+close decides, not the clock: one that lands after the limit is a verified
+release like any other. The slot tracks the handback by its own result. A
+recorded graph release never stands in for it, even if the limit passes between
+that record and the release result.
+
+An idle change of the audio backend uses the same slot without a stream. Past the
+limit it is still pending: when it returns, the slot saves the new backend and
+lifts. No stream ended, so `last_end` does not change.
+
+The late release is not a second Stop result: `last_end` and the restart history
+keep `quarantined`, and no second `stop_settlement` is sent. Watchdog pings are
+withheld until the slot is gone, so an encoder that never lets go still ends in
+a watchdog restart.
+
 New program starts remain `AlreadyStreaming`; EDID writes remain capture-active;
 audio-backend reload persists the next-session choice without switching the active
 backend under the old owner. Ordinary Stop may report pending for a committed
@@ -71,8 +96,11 @@ It owns both the synchronous send and every appsink probe. A responsive sink
 that has not seen EOS by the target does not prevent verified NULL and normal
 release. If earlier setup has used the target, there is no EOS send to wait
 for. If an outstanding send or observation has no receipt by the 1,500 ms
-native cutoff, the owner does not attempt NULL. The worker keeps its graph
-references. A late return does not clear quarantine or replay EOS.
+native cutoff, the owner publishes quarantine and does not attempt NULL. The
+worker keeps its graph references. Its late return never replays EOS; it lets
+the same unwind go on to NULL, and only that verified release lifts the fence.
+A camera that has just returned can cause this: its source holds the stream lock
+that EOS needs while its picture waits for the encoder.
 
 The September 19 ROCK 5B+ measurements behind the 600 ms flush target covered
 ten H.264/H.265 sessions at 1080p30/60 and 2160p30/60, with EOS phases of
@@ -88,7 +116,9 @@ engineering margins, not a measured false-quarantine rate.
 Completion wakes the Stop runner. Once armed, the publication timer does not
 need the supervision loop, a native worker, or the lifecycle permit, but still
 needs the engine lock and a working publication path. The timer for a matched
-Stop can quarantine its owner even before custody transfer. A slot's timer
+Stop can quarantine its owner even before custody transfer, while another
+operation holds lifecycle. The runner retires that stream once lifecycle is
+free, and only the verified release then lifts the fence. A slot's timer
 also covers retirement without a matching Stop. In either case quarantine
 closes new media admission without claiming that work stopped. Neither timer
 retries EOS or races an admitted native operation with NULL.
@@ -111,8 +141,10 @@ decides release. A read refused while close owns the node leaves its advertised
 modes alone and does not claim capture. This does not change hotplug probing or
 camera identity matching.
 
-The initial unwind of a failed legacy Start requires verified NULL within its
-native deadline. An error or missing receipt retains custody and fences Start.
+The initial unwind of a failed legacy Start requires verified NULL. An error
+retains custody and fences Start. An unwind still running at its native deadline
+publishes the quarantine and moves the graph into the slot, whose release waits
+for that unwind before it goes on.
 
 ## Retiring during reconnect
 
@@ -171,6 +203,22 @@ all three timeout sites, cancellation, queued start/stop, late reap/reopen, fiel
 destruction, stalled egress, panic and a blocked preview rearm. The latter proves
 that completion polling does not move native finalization onto supervision.
 
+`engine/tests/stop_slice1/eos.rs` holds the picture a real source hands the
+encoder until the EOS cutoff passes. Start is refused until the graph reaches
+NULL, then the same engine streams again, after a Stop and after an Apply. A
+graph that refuses NULL after the encoder lets go stays fenced. The same file
+holds a removed camera's close past the release limit, with and without a graph
+to release, and checks that a late close that is refused stays fenced. It also
+passes the limit just after the graph's release is recorded, with the handback
+asked for afterwards.
+
+`engine/tests/stop_slice1/late_release.rs` covers the work outside the graph's
+own release: a Stop whose limit passes while another operation holds lifecycle,
+the audio backend restore after a Stop and for an idle change, and the unwind of
+a failed legacy Start. Each has a case where the late work fails and Start stays
+fenced, except the idle change, whose failure path is covered by
+`engine/tests/idle_backend_reload.rs`.
+
 Independent mutation controls:
 
 - Discarding the retained owner on timeout restores 1/2/3 graph and 2/4/6 socket
@@ -201,7 +249,8 @@ still be using. A clean shutdown still returns normally.
 | Stop does not acknowledge, stays at `retiring`/Stopping, or returns an error with no matching end. | A native getter can hold the engine lock before Stop is matched or while the deadline is trying to publish. A deadline thread may also fail to start, or publication may stall. If the blocked work returns, the engine can make progress; otherwise use supported service recovery. Do not treat pending, generic failure, or silence as release. |
 | Start, Cancel, settings Apply, or capture recovery stays busy. | These paths can hold lifecycle before any retirement owns the work, or between retiring the old graph and trying a replacement. A failed legacy launch can still wait on audio or preview after program NULL. A separate Stop can only take over publication if it can match the held identity and its timer and publication path work. A stalled operation may need service recovery. |
 | The service disconnects during shutdown or restarts without a matching result for the old stream. | The supervision loop or an already accepted job can stall before graceful shutdown reaches retirement. The signal thread requests `_exit(1)` after 20 s from observing SIGTERM/SIGINT. That cannot prove process exit, resource release, IPC delivery, or saved history. |
-| Stop reports `quarantined` and Start stays blocked. | Release could not be verified. Retrying Stop or reconnecting a camera will not clear the instance fence. A service restart is necessary; confirm fresh authority vacancy and client-owned cleanup before enabling Start. Preserve the old result. |
+| Stop reports `quarantined` and Start stays blocked. | Release was not verified in time. If the work is only late, the engine publishes Idle and `vacant: true` once it has released everything, and Start works again. Retrying Stop or reconnecting a camera does not speed that up. If the release failed or never returns, a service restart is necessary. Either way, wait for authority vacancy and client-owned cleanup before enabling Start. Preserve the old result. |
+| Start stays blocked after a Stop whose deadline passed while another operation held lifecycle. | The stream was quarantined in place, before any slot owned its graph. It is retired once that operation returns. If it never returns, a service restart is necessary. |
 
 The packaged systemd watchdog can restart a failed service after missed pings;
 it is not a per-Stop recovery guarantee. An explicit service stop does not

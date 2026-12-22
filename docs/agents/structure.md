@@ -14,6 +14,7 @@ cerastream/
 │   ├── cerastream-bitrate/          # 20 ms control loop (adaptive/AIMD/fixed)
 │   ├── cerastream-ipc/              # JSON-RPC/NDJSON control plane (ADR-0002)
 │   │   └── tests/fixtures/ipc/      # generated conformance corpus
+│   ├── cerastream-testkit/          # test-only: `skip!` for missing test dependencies
 │   └── cerastream/                  # bin: wires crates → cerastream.service
 │       ├── src/engine.rs            # EngineControl impl — the ≤800-LOC coordinator/facade (delegates to engine/*)
 │       ├── src/engine/             # engine concern modules (one cohesive concern each; Todos 7-9 split)

@@ -35,10 +35,10 @@ sending `subscribe-events` `authority`, a targeted `stop` or `reload-config`
 effect, and a flagged reload writes nothing for another stream. Without those
 parameters every reply and frame is unchanged. See
 [the wire contract](../adr/schema.md#lifecycle-authority-0300).
-A matched `quarantined` end is final for that engine instance. Keep Start
-blocked until the streaming service restarts and a fresh authority snapshot
-from the replacement instance proves vacancy and client-owned cleanup is
-complete. Do not retry Stop to clear it. See the
+A matched `quarantined` end is final for that stream. Keep Start blocked until
+an authority frame proves vacancy, from the same instance after a late verified
+release or from its replacement after a service restart, and client-owned
+cleanup is complete. Do not retry Stop to clear it. See the
 [known Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
 
 **Change receipts (schema 0.30.0) [EXISTS; host tests only].** Require the

@@ -24,6 +24,7 @@ use cerastream_core::preview::{
     PreviewActivation, PreviewEvent, PreviewServer, PreviewSourceFailure, PreviewTimings,
 };
 use cerastream_core::sources::{InputKind, SourceSpec};
+use cerastream_testkit::skip;
 use futures_util::{SinkExt, StreamExt};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -237,7 +238,7 @@ async fn observe_h264(addr: std::net::SocketAddr, input_id: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_preview_ws_connect_flow_disconnect_reconnect() {
     if !required_elements_present() {
-        eprintln!("SKIP idle_preview_ws_live: gstreamer init or a required element is missing");
+        skip!("idle_preview_ws_live: gstreamer init or a required element is missing");
         return;
     }
 

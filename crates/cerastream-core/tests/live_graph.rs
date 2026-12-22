@@ -1,24 +1,24 @@
 //! Live-graph integration test (the `gst` feature): build the generic
 //! `test_pattern` graph programmatically, realize it into a `gst::Pipeline`, run
-//! it for 5 s, and assert the program appsink delivers buffers while the typed
+//! it for 5 s of output, and assert the program appsink delivers buffers while the typed
 //! encoder handle drives the live `bitrate` property — the exact touchpoints the
 //! transport and the bitrate controller use.
 //!
 //! Audio uses Opus so the graph realizes on hosts without an AAC encoder (the AAC
-//! encoders are not part of a base GStreamer install). If a required factory is
-//! genuinely missing the test skips rather than fails — CI without `x264enc`
-//! should not break, but a normal install runs it for real.
+//! encoders are not part of a base GStreamer install). A missing factory fails the
+//! test in CI and skips it elsewhere (`cerastream_testkit::skip`).
 
 #![cfg(feature = "gst")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cerastream_core::graph::{
     self, AudioCodec, ElementSpec, EncodeSpec, Framerate, GraphSpec, Link, Overrides,
     PlatformProfile, RealizedGraph, Resolution, Role, SourceKind, VideoCodec,
 };
+use cerastream_testkit::skip;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -36,12 +36,6 @@ const VIDEO_REQUIRED: &[&str] = &[
 ];
 
 const AUDIO_REQUIRED: &[&str] = &["audiotestsrc", "opusenc", "opusparse"];
-
-fn all_present(factories: &[&str]) -> bool {
-    factories
-        .iter()
-        .all(|f| gst::ElementFactory::find(f).is_some())
-}
 
 fn missing(factories: &[&str]) -> Option<String> {
     factories
@@ -112,7 +106,7 @@ fn collect_audio_indices(spec: &GraphSpec) -> Vec<usize> {
 fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
     gst::init().expect("gst init");
     if let Some(missing) = missing(VIDEO_REQUIRED) {
-        eprintln!("SKIP live_graph: required video element '{missing}' not installed");
+        skip!("live_graph: required video element '{missing}' not installed");
         return;
     }
 
@@ -132,15 +126,12 @@ fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
 
     // Realize the full A/V graph when the host has an audio encoder/parser pair;
     // otherwise drop to a video-only program (still exercises the program sink).
-    let audio_ok = all_present(AUDIO_REQUIRED);
-    let realize_spec = if audio_ok {
-        spec.clone()
-    } else {
+    let realize_spec = if let Some(missing) = missing(AUDIO_REQUIRED) {
+        skip!("live_graph audio leg: '{missing}' not installed, running video-only program");
         video_only(&spec)
+    } else {
+        spec.clone()
     };
-    if !audio_ok {
-        eprintln!("live_graph: audio leg not realizable here, running video-only program");
-    }
 
     // The spec is realized element-by-element — never gst_parse_launch.
     let realized = RealizedGraph::realize(&realize_spec).expect("realize pipeline");
@@ -193,11 +184,17 @@ fn live_test_pattern_graph_streams_and_bitrate_is_settable() {
         .set_state(gst::State::Playing)
         .expect("set PLAYING");
 
-    // Run ~5 s, draining the bus so errors surface.
+    // Run ~5 s from the first buffer, draining the bus so errors surface. The encoder
+    // opens before that buffer, and how long it takes is up to the host.
     let bus = pipeline.bus().expect("bus");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut deadline = Instant::now() + Duration::from_secs(20);
+    let mut flowing = false;
     let mut bus_error = None;
-    while std::time::Instant::now() < deadline {
+    while Instant::now() < deadline {
+        if !flowing && count.load(Ordering::Relaxed) > 0 {
+            flowing = true;
+            deadline = Instant::now() + Duration::from_secs(5);
+        }
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
             match msg.view() {
                 gst::MessageView::Error(e) => {

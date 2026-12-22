@@ -171,8 +171,11 @@ transaction (`engine/audio_mix/rebind.rs`):
 - **Swap.** The leg is relinked at an IDLE point of its old capture, never holding the
   graph lock across that wait. A joining capture is gated on its own tee pad until the
   overlapping mutes are armed, so no buffer reaches two feeds of one track and the
-  capture's owner never waits. Each leg's delay element answers no allocation query: a
-  serialized one would hold a joining capture behind all the audio the delay holds back.
+  capture's owner never waits. The branch can miss an event the capture sends while the pad
+  is being added, and a branch without a segment stays silent, so the first buffer hands it
+  the events its tee holds (`request_branch`). Each leg's delay element answers no
+  allocation query: a serialized one would hold a joining capture behind all the audio the
+  delay holds back.
 - **Drain.** The reply waits for the audio the leg already sent to pass each of its
   encoder inputs and the pipeline clock, bounded by the delays and queues. If that cannot
   be shown, or the old capture never goes idle behind a full queue, the request is refused
