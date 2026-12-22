@@ -7,6 +7,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use common::plugins::Plugins;
+
 struct EngineProcess(Child);
 
 impl Drop for EngineProcess {
@@ -21,10 +23,14 @@ fn default_engine_trims_on_supervision_tick_and_keeps_ipc_responsive() {
     // Given the real engine process with no allocator override and no stream.
     let dir = common::TestDir::new("allocator-maintenance");
     let config = dir.write_config("[preview]\nenabled = false\n");
+    let plugins = Plugins::new(&dir, &Plugins::installed_dir());
     let mut engine = EngineProcess(
-        Command::new(common::BIN)
-            .args(["run", "--config"])
-            .arg(config)
+        plugins
+            .env(
+                Command::new(common::BIN)
+                    .args(["run", "--config"])
+                    .arg(config),
+            )
             .env("CERASTREAM_IPC_DIR", &dir.path)
             .env_remove("CERASTREAM_ALLOCATOR_POLICY")
             .env_remove("NOTIFY_SOCKET")

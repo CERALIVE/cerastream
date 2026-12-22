@@ -71,6 +71,10 @@ engine-lifecycle soaks (`e2e_stream`, `store_and_forward`, `crash_restart`,
 `concurrent_start`, `notify_integration`) are pinned to a single-threaded
 `serial-integration` test-group and retried under CI load. `meter_sidecar_live`
 shares the group because ALSA provider probes can omit an owned PCM.
+`store_and_forward`, `crash_restart`, `concurrent_start`, `skip_to_live` and
+`allocator_maintenance` start the engine with only the plugins a synthetic stream
+uses (`tests/common/plugins.rs`), so their wait for its control socket does not
+depend on what else the host has installed. `e2e_stream` keeps the host's full set.
 `restart_completeness` also stays in the serial group, with zero retries, but
 gives its engines a private GStreamer registry and an isolated PipeWire runtime.
 With `CERASTREAM_RUN_REAL_PIPEWIRE=required` and the fixture tools and provider

@@ -19,8 +19,6 @@ mod common;
 // This integration binary and real_pipewire share the private session runner.
 #[path = "real_pipewire/graph.rs"]
 pub mod graph;
-#[path = "restart_completeness/plugins.rs"]
-mod plugins;
 #[path = "restart_completeness/previous_stream.rs"]
 mod previous_stream;
 #[path = "real_pipewire/session.rs"]
@@ -41,8 +39,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use child::OwnedChild;
+use common::plugins::Plugins;
 use common::*;
-use plugins::Plugins;
 use rustix::process::Signal;
 use serde_json::{json, Value};
 use session::{Fixture, RESTART_SOURCE, WIREPLUMBER_CONFIG};
@@ -58,6 +56,7 @@ fn with_graph(name: &str, tag: &str, body: impl FnOnce(&TestDir, &Plugins, &Path
     let run = |private_runtime: Option<PathBuf>| {
         let dir = TestDir::new(tag);
         let plugins = Plugins::new(&dir, &installed);
+        plugins.check_providers();
         if let Some(runtime) = private_runtime {
             body(&dir, &plugins, &runtime, FIXTURE_IDS);
         } else {

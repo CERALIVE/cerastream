@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{env, fs};
 
-use crate::common::TestDir;
+use super::TestDir;
 
 const PKG_CONFIG_TIMEOUT_SECS: u64 = 5;
 const GST_INSPECT_TIMEOUT_SECS: u64 = 15;
@@ -77,7 +77,7 @@ impl Plugins {
     }
 
     pub fn new(dir: &TestDir, installed: &Path) -> Self {
-        let path = dir.join("plugins");
+        let path = dir.join(&format!("plugins-{}", super::unique()));
         fs::create_dir(&path).expect("create private GStreamer plugin directory");
 
         let mut linked = Vec::new();
@@ -107,13 +107,11 @@ impl Plugins {
                 .unwrap_or_else(|error| panic!("link {}: {error}", source.display()));
             linked.push(name);
         }
-        println!("RESTART_COMPLETENESS_PLUGINS {}", linked.join(" "));
-        let plugins = Self {
+        println!("START_PLUGINS {}", linked.join(" "));
+        Self {
             path,
             registry: dir.join("registry.bin"),
-        };
-        plugins.check_providers();
-        plugins
+        }
     }
 
     pub fn env<'a>(&self, command: &'a mut Command) -> &'a mut Command {
@@ -125,7 +123,7 @@ impl Plugins {
             .env("GST_REGISTRY_1_0", &self.registry)
     }
 
-    fn check_providers(&self) {
+    pub fn check_providers(&self) {
         // Probe in a child: GStreamer initializes its registry once per
         // process, so setting env here must not affect any other Rust test.
         let output = probe_output(

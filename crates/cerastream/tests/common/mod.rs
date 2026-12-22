@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, IoSliceMut, Read, Write};
 use std::net::{Shutdown, UdpSocket};
+use std::ops::{Deref, DerefMut};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvFlags};
 use serde_json::{json, Value};
+
+pub mod plugins;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_cerastream");
 
@@ -96,17 +99,43 @@ pub fn soak_settle(full: Duration) -> Duration {
     full.mul_f64(scale).max(Duration::from_millis(500))
 }
 
+/// A spawned engine or receiver, killed when the test lets go of it, also by a panic.
+pub struct Spawned(pub Child);
+
+impl Deref for Spawned {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for Spawned {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Spawn `srt-live-transmit` as an SRT listener writing the received stream to
 /// `out_path` (`file://con` → our captured stdout).
-pub fn spawn_srt_receiver(port: u16, out_path: &Path) -> Child {
+pub fn spawn_srt_receiver(port: u16, out_path: &Path) -> Spawned {
     let out = File::create(out_path).expect("create receiver output file");
-    Command::new("srt-live-transmit")
-        .arg(format!("srt://:{port}?mode=listener&latency=200"))
-        .arg("file://con")
-        .stdout(Stdio::from(out))
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn srt-live-transmit (is it installed?)")
+    Spawned(
+        Command::new("srt-live-transmit")
+            .arg(format!("srt://:{port}?mode=listener&latency=200"))
+            .arg("file://con")
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn srt-live-transmit (is it installed?)"),
+    )
 }
 
 /// A bound `$NOTIFY_SOCKET` datagram receiver + its path, to assert the systemd
@@ -173,10 +202,18 @@ impl NotifySocket {
 
 /// Spawn `cerastream run --config <cfg>` with control.sock under `dir`, stderr
 /// captured to `dir/engine.log`, and a fast watchdog cadence for tests.
-pub fn spawn_engine(dir: &TestDir, config: &Path, notify: Option<&NotifySocket>) -> Child {
-    engine_command(dir, config, notify)
-        .spawn()
-        .expect("spawn cerastream run")
+///
+/// The engine loads every plugin it can see before it opens control.sock. A desktop has
+/// hundreds, and loading them reads the disk and opens the GPU, so whatever else the host
+/// does there decides how long that takes. Show it only what a synthetic stream uses.
+pub fn spawn_engine(dir: &TestDir, config: &Path, notify: Option<&NotifySocket>) -> Spawned {
+    let plugins = plugins::Plugins::new(dir, &plugins::Plugins::installed_dir());
+    Spawned(
+        plugins
+            .env(&mut engine_command(dir, config, notify))
+            .spawn()
+            .expect("spawn cerastream run"),
+    )
 }
 
 pub fn engine_command(dir: &TestDir, config: &Path, notify: Option<&NotifySocket>) -> Command {
