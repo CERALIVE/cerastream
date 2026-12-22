@@ -7,7 +7,7 @@ mod gated_pipeline {
     #[derive(Default)]
     pub struct Pipeline {
         pub(super) send: parking_lot::Mutex<Option<(Hold, mpsc::Sender<bool>)>>,
-        pub(super) closing: parking_lot::Mutex<Option<Hold>>,
+        pub(in super::super) closing: parking_lot::Mutex<Option<Hold>>,
     }
 
     #[glib::object_subclass]
@@ -545,6 +545,8 @@ async fn targeted_stop_publishes_quarantine_while_lifecycle_is_held() {
     let (mut observer, _) = observe(&server).await;
     budget(&engine, 50);
     *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    // The release that follows is held, so the fence below never races it.
+    let (handing_back, release) = arm(&engine.runner.seams.handback);
     let lifecycle = engine.lifecycle.lock().await;
     let mut stopper = stop_accepted(&server, &mut observer, &id).await;
     assert_eq!(stopper.next().await["result"]["outcome"], "retiring");
@@ -558,6 +560,8 @@ async fn targeted_stop_publishes_quarantine_while_lifecycle_is_held() {
     assert_end(&end, &id, "quarantined", "operator");
     assert_view(&end, "stopping", Some(&id), false);
     assert_start_fenced(&mut operator).await;
+    reached(handing_back).await;
+    release.send(()).unwrap();
 }
 
 async fn check_release(withhold_eos: bool, disconnect: bool) {
@@ -663,7 +667,12 @@ async fn stop_past_a_closing_camera(
 }
 
 /// The overdue work reported a failed release: the fence never lifts.
-async fn assert_release_refused(engine: &Engine, server: &Server, operator: &mut Peer, id: &Value) {
+pub(super) async fn assert_release_refused(
+    engine: &Engine,
+    server: &Server,
+    operator: &mut Peer,
+    id: &Value,
+) {
     timeout(BOUND, async {
         loop {
             let changed = engine.runner.changed.notified();
@@ -689,7 +698,7 @@ async fn assert_release_refused(engine: &Engine, server: &Server, operator: &mut
 }
 
 /// The released engine is healthy, stops as idle, and streams again.
-async fn assert_next_stream(engine: &Engine, server: &Server, operator: &mut Peer) {
+pub(super) async fn assert_next_stream(engine: &Engine, server: &Server, operator: &mut Peer) {
     assert!(engine.watchdog_healthy());
     assert_eq!(
         operator.call("stop", Value::Null).await["result"],
@@ -702,7 +711,7 @@ async fn assert_next_stream(engine: &Engine, server: &Server, operator: &mut Pee
     assert_eq!(stop["result"]["outcome"], "released", "{stop}");
 }
 
-async fn install_playing(
+pub(super) async fn install_playing(
     engine: &Engine,
     pipeline: &gst::Pipeline,
     withhold_eos: bool,
@@ -712,7 +721,7 @@ async fn install_playing(
 }
 
 /// A committed legacy stream; with no `session` it is between two graphs.
-fn install_stream(engine: &Engine, session: Option<Session>) -> Value {
+pub(super) fn install_stream(engine: &Engine, session: Option<Session>) -> Value {
     let mut owner = crate::engine::start_attempt::LegacyStream::new().unwrap();
     owner.mark_committed();
     let id = json!(owner.id);

@@ -1,14 +1,15 @@
 //! One pass: step 0 decides, takes lifecycle and reaps under one `inner` hold;
-//! step 2 runs the exit of the identity an accepted Stop names.
+//! step 2 runs the exit of the current identity, if one is owed.
 
 use super::*;
 
 impl crate::engine::Inner {
     /// What only the runner finalizes: an unwound publication, an end an accepted
-    /// Stop is owed, an identity-less slot.
+    /// Stop is owed, a current identity quarantined in place, an identity-less slot.
     pub(super) fn runner_owned(&self) -> bool {
         self.stop_ledger.pending.is_some()
             || self.stop_owed()
+            || self.exit_owed().is_some()
             || self
                 .retiring
                 .as_ref()
@@ -31,8 +32,8 @@ impl Engine {
         if runner.closing() {
             return;
         }
-        // Step 0: decide, take lifecycle, reap and name the accepted current
-        // identity under one `inner` hold. A pass with work keeps lifecycle to
+        // Step 0: decide, take lifecycle, reap and name the current identity
+        // whose exit is owed under one `inner` hold. A pass with work keeps lifecycle to
         // its end, so the exit below acts on this snapshot and no Start, end or
         // other reap lands in between. A restore this reap schedules therefore
         // runs without this pass retaking `inner`, unless it has an exit to run.
@@ -47,7 +48,7 @@ impl Engine {
                 #[cfg(test)]
                 runner.seams.holding_step0();
                 self.reap_session_retirement(&mut inner);
-                inner.accepted_current()
+                inner.exit_owed()
             });
             (lifecycle, target)
         };

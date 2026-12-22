@@ -217,6 +217,10 @@ async fn a_swap_installed_without_an_exit_replies_streaming() {
 async fn untargeted_stop_quarantine_settles_swap_even_without_lifecycle() {
     let swap = CameraSwap::new(true);
     *swap.engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(1));
+    // The release that follows is held, so the reply's state never races it.
+    let (entered, handing_back) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    *swap.engine.runner.seams.handback.lock() = Some((entered, held));
     let mut status = watch(&swap.server).await;
     let mut apply = Peer::connect(&swap.server).await;
     let mut stopper = Peer::connect(&swap.server).await;
@@ -254,4 +258,6 @@ async fn untargeted_stop_quarantine_settles_swap_even_without_lifecycle() {
     let published = terminals(&frames, "swap");
     assert_eq!(published.len(), 1, "{frames:?}");
     assert_terminal(published[0], "rollback_failed", Some("stopped"));
+    tokio::task::block_in_place(|| handing_back.recv_timeout(BOUND)).expect("the swap was retired");
+    release.send(()).unwrap();
 }

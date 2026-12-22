@@ -121,6 +121,13 @@ impl StopRecord {
         self.accepted() && self.published().is_none()
     }
 
+    /// While `inner` still holds this identity, the runner must retire it: a Stop
+    /// is owed its end, or its limit published a quarantine in place while another
+    /// operation held lifecycle.
+    pub(super) fn exit_owed(&self) -> bool {
+        self.stop_owed() || self.published() == Some(StopOutcome::Quarantined)
+    }
+
     /// What a Stop holding this record reports right now.
     pub(super) fn sample(&self) -> TargetedStopOutcome {
         match self.published() {
@@ -267,7 +274,8 @@ pub(super) struct PendingEnd {
 pub(super) enum Holder {
     /// `inner`'s current identity: it leaves `inner` in the step that stores its end.
     Current,
-    /// Lifecycle is still held; the existing owner stays fenced in place.
+    /// Lifecycle is still held; the existing owner stays fenced in place until
+    /// the runner can retire it.
     KeptCurrent,
     /// A retirement slot, dropped once the end is committed.
     ReleasedSlot,

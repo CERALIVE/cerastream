@@ -58,15 +58,19 @@ the engine depends on what happened to the native work:
 | Native work in the slot | Fence |
 | --- | --- |
 | Still running past a limit | Stays closed. The slot keeps the same owner and the same receipt. |
-| Session release or handback returned late with a verified release | Lifts. The slot runs the meter, camera and preview handback if it is still owed, restores the audio backend under a fresh 15 s limit, then publishes Idle and `vacant: true`. |
+| Returned late with a verified release: session release, handback, audio backend restore, or the unwind of a failed legacy Start | Lifts. The slot runs the meter, camera and preview handback if it is still owed, restores the audio backend under a fresh 15 s limit, then publishes Idle and `vacant: true`. |
 | Refused NULL, panicked or never started | Stays closed until the service restarts. |
-| Audio backend restore, or the unwind of a failed legacy Start, returned late | Stays closed until the service restarts, even if the work succeeded. |
+| Audio backend restore returned an error, in time or late | Stays closed until the service restarts. An idle change that failed lifts if the saved backend is running again, and otherwise once a repeated change succeeds. |
 
 The handback includes the close of a camera the stream had already removed. Its
 close decides, not the clock: one that lands after the limit is a verified
 release like any other. The slot tracks the handback by its own result. A
 recorded graph release never stands in for it, even if the limit passes between
 that record and the release result.
+
+An idle change of the audio backend uses the same slot without a stream. Past the
+limit it is still pending: when it returns, the slot saves the new backend and
+lifts. No stream ended, so `last_end` does not change.
 
 The late release is not a second Stop result: `last_end` and the restart history
 keep `quarantined`, and no second `stop_settlement` is sent. Watchdog pings are
@@ -112,7 +116,9 @@ engineering margins, not a measured false-quarantine rate.
 Completion wakes the Stop runner. Once armed, the publication timer does not
 need the supervision loop, a native worker, or the lifecycle permit, but still
 needs the engine lock and a working publication path. The timer for a matched
-Stop can quarantine its owner even before custody transfer. A slot's timer
+Stop can quarantine its owner even before custody transfer, while another
+operation holds lifecycle. The runner retires that stream once lifecycle is
+free, and only the verified release then lifts the fence. A slot's timer
 also covers retirement without a matching Stop. In either case quarantine
 closes new media admission without claiming that work stopped. Neither timer
 retries EOS or races an admitted native operation with NULL.
@@ -135,8 +141,10 @@ decides release. A read refused while close owns the node leaves its advertised
 modes alone and does not claim capture. This does not change hotplug probing or
 camera identity matching.
 
-The initial unwind of a failed legacy Start requires verified NULL within its
-native deadline. An error or missing receipt retains custody and fences Start.
+The initial unwind of a failed legacy Start requires verified NULL. An error
+retains custody and fences Start. An unwind still running at its native deadline
+publishes the quarantine and moves the graph into the slot, whose release waits
+for that unwind before it goes on.
 
 ## Retiring during reconnect
 
@@ -204,6 +212,13 @@ to release, and checks that a late close that is refused stays fenced. It also
 passes the limit just after the graph's release is recorded, with the handback
 asked for afterwards.
 
+`engine/tests/stop_slice1/late_release.rs` covers the work outside the graph's
+own release: a Stop whose limit passes while another operation holds lifecycle,
+the audio backend restore after a Stop and for an idle change, and the unwind of
+a failed legacy Start. Each has a case where the late work fails and Start stays
+fenced, except the idle change, whose failure path is covered by
+`engine/tests/idle_backend_reload.rs`.
+
 Independent mutation controls:
 
 - Discarding the retained owner on timeout restores 1/2/3 graph and 2/4/6 socket
@@ -235,7 +250,7 @@ still be using. A clean shutdown still returns normally.
 | Start, Cancel, settings Apply, or capture recovery stays busy. | These paths can hold lifecycle before any retirement owns the work, or between retiring the old graph and trying a replacement. A failed legacy launch can still wait on audio or preview after program NULL. A separate Stop can only take over publication if it can match the held identity and its timer and publication path work. A stalled operation may need service recovery. |
 | The service disconnects during shutdown or restarts without a matching result for the old stream. | The supervision loop or an already accepted job can stall before graceful shutdown reaches retirement. The signal thread requests `_exit(1)` after 20 s from observing SIGTERM/SIGINT. That cannot prove process exit, resource release, IPC delivery, or saved history. |
 | Stop reports `quarantined` and Start stays blocked. | Release was not verified in time. If the work is only late, the engine publishes Idle and `vacant: true` once it has released everything, and Start works again. Retrying Stop or reconnecting a camera does not speed that up. If the release failed or never returns, a service restart is necessary. Either way, wait for authority vacancy and client-owned cleanup before enabling Start. Preserve the old result. |
-| Start stays blocked after a Stop whose deadline passed while another operation held lifecycle. | The stream was quarantined in place, before any slot owned its graph. Unless the holder then hands it to a slot, nothing retires it and a service restart is necessary. |
+| Start stays blocked after a Stop whose deadline passed while another operation held lifecycle. | The stream was quarantined in place, before any slot owned its graph. It is retired once that operation returns. If it never returns, a service restart is necessary. |
 
 The packaged systemd watchdog can restart a failed service after missed pings;
 it is not a per-Stop recovery guarantee. An explicit service stop does not

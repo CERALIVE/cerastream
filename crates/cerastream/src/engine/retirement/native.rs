@@ -1,7 +1,6 @@
 //! Native retirement calls cannot be cancelled, joined by Tokio, or dropped on
 //! the control plane. The slot's deadline governs their receipts, not execution.
 
-use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -25,10 +24,33 @@ pub(super) fn release_detached_capture(kept: Arc<CaptureRelease>) -> Result<(), 
 /// One native call on its own thread. It runs until it returns, whatever its
 /// waiter does, and holds what it could not release until `keep` is dropped.
 pub(super) struct Job {
+    call: Call,
+    receipt: oneshot::Receiver<Receipt>,
+}
+
+/// The call's own result, or `None` if it still holds what it could not release.
+type Receipt = Option<TaskResult>;
+
+struct Call {
     stage: &'static str,
     started: bool,
-    receipt: oneshot::Receiver<(Instant, Option<TaskResult>)>,
     keep: mpsc::Sender<()>,
+}
+
+impl Call {
+    fn read(self, received: Result<Receipt, oneshot::error::RecvError>) -> TaskResult {
+        let reason = match received {
+            _ if !self.started => "could not start native worker",
+            Ok(Some(result)) => return result,
+            Ok(None) => "release could not be verified",
+            Err(_) => return Err(RetirementFailure::Abandoned),
+        };
+        Err(RetirementFailure::Unconfirmed {
+            stage: self.stage,
+            reason,
+            _keep: self.keep,
+        })
+    }
 }
 
 impl Job {
@@ -45,40 +67,42 @@ impl Job {
             thread::Builder::new().name(stage.into()).spawn(
                 move || match ManuallyDrop::into_inner(body)() {
                     Err(RetirementFailure::Native { _held: held }) => {
-                        let _waiter = done.send((Instant::now(), None));
+                        let _waiter = done.send(None);
                         let _slot = until_slot_drops.recv();
                         drop(held);
                     }
                     result => {
-                        let _waiter = done.send((Instant::now(), Some(result)));
+                        let _waiter = done.send(Some(result));
                     }
                 },
             );
         Self {
-            stage,
-            started: worker.is_ok(),
+            call: Call {
+                stage,
+                started: worker.is_ok(),
+                keep,
+            },
             receipt,
-            keep,
         }
     }
 
-    /// The call's own result and when it came, or why nothing was released.
-    async fn returned(&mut self) -> Result<(Instant, TaskResult), &'static str> {
-        if !self.started {
-            return Err("could not start native worker");
-        }
-        match (&mut self.receipt).await {
-            Ok((at, Some(result))) => Ok((at, result)),
-            Ok((_, None)) => Err("release could not be verified"),
-            Err(_) => Ok((Instant::now(), Err(RetirementFailure::Abandoned))),
-        }
+    /// What the call returned, however late.
+    pub(super) async fn finish(self) -> TaskResult {
+        let received = self.receipt.await;
+        self.call.read(received)
     }
 
-    fn unconfirmed(self, reason: &'static str) -> RetirementFailure {
-        RetirementFailure::Unconfirmed {
-            stage: self.stage,
-            reason,
-            _keep: self.keep,
+    /// [`Self::finish`] for a caller on a native thread of its own.
+    pub(super) fn wait(self) -> TaskResult {
+        let received = self.receipt.blocking_recv();
+        self.call.read(received)
+    }
+
+    /// What the call returned by `deadline`, or the call, still running.
+    pub(super) async fn by(mut self, deadline: Instant) -> Result<TaskResult, Self> {
+        match tokio::time::timeout_at(deadline, &mut self.receipt).await {
+            Ok(received) => Ok(self.call.read(received)),
+            Err(_) => Err(self),
         }
     }
 
@@ -90,39 +114,13 @@ impl Job {
         cutoff: oneshot::Receiver<()>,
         overdue: impl FnOnce(),
     ) -> TaskResult {
-        let in_time = tokio::select! {
+        tokio::select! {
             biased;
-            returned = self.returned() => Some(returned),
-            Ok(()) = cutoff => None,
-            () = tokio::time::sleep_until(deadline) => None,
-        };
-        let returned = match in_time {
-            Some(returned) => returned,
-            None => {
-                overdue();
-                self.returned().await
-            }
-        };
-        match returned {
-            Ok((_, result)) => result,
-            Err(reason) => Err(self.unconfirmed(reason)),
+            received = &mut self.receipt => return self.call.read(received),
+            Ok(()) = cutoff => {}
+            () = tokio::time::sleep_until(deadline) => {}
         }
-    }
-}
-
-/// Run a call whose result counts only by `deadline`.
-pub(super) fn run(
-    deadline: Instant,
-    stage: &'static str,
-    body: impl FnOnce() -> TaskResult + Send + 'static,
-) -> impl Future<Output = TaskResult> {
-    let mut job = Job::start(stage, body);
-    async move {
-        let reason = match tokio::time::timeout_at(deadline, job.returned()).await {
-            Ok(Ok((at, result))) if at <= deadline => return result,
-            Ok(Err(reason)) => reason,
-            Ok(Ok(_)) | Err(_) => "native worker exceeded the retirement deadline",
-        };
-        Err(job.unconfirmed(reason))
+        overdue();
+        self.finish().await
     }
 }

@@ -151,9 +151,9 @@ impl Engine {
                         }
                     }
                 }
-            } else if inner.stop_owed() {
-                // An identity owed an accepted Stop's end never ends without its
-                // release proved.
+            } else if inner.exit_owed().is_some() {
+                // An identity whose exit is owed never leaves without its release
+                // proved.
                 self.leave_to_stop(&mut inner);
             }
             if !quiet_shutdown {

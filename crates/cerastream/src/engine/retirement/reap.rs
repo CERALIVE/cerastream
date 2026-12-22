@@ -28,13 +28,13 @@ impl Engine {
         self.runner.changed.notify_waiters();
     }
 
-    /// The tick's reap: it never blocks on `inner`, and it leaves an accepted
-    /// current identity's reap and exit to the runner, in one hold.
+    /// The tick's reap: it never blocks on `inner`, and it leaves the reap and
+    /// exit of a current identity the runner owes to the runner, in one hold.
     pub(in crate::engine) fn poll_session_retirement(&self) -> bool {
         let Some(mut inner) = self.inner.try_lock() else {
             return false;
         };
-        if inner.accepted_current().is_some() {
+        if inner.exit_owed().is_some() {
             return false;
         }
         self.reap_session_retirement(&mut inner)
@@ -67,6 +67,8 @@ impl Engine {
             let stop_pending = retiring.stop_pending;
             let quiet_shutdown = std::mem::take(&mut retiring.quiet_shutdown);
             let dropped = match (&retiring.failure, retiring.idle_reload.as_mut()) {
+                // Late is not failed: the apply itself still decides the request.
+                (Some(RetirementFailure::Overdue { .. }), _) => false,
                 (Some(failure), Some(reload)) => {
                     let (error, agreement) = match failure {
                         RetirementFailure::BackendApply { error, agreement } => {

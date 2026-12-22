@@ -345,6 +345,8 @@ impl Engine {
                 )
             },
         );
+        // Lifecycle can already be free, so no release of it is left to kick.
+        self.runner.kick();
     }
 }
 

@@ -37,6 +37,8 @@ const STUCK_HOLD_MS: u64 = 2 * super::CHANGE_CONFIG_WORST_CASE_BOUND_MS;
 /// pending reply, but a slot must not retain an unpublished Stop indefinitely.
 pub(super) const NATIVE_RETIREMENT_LIMIT: Duration = Duration::from_secs(15);
 
+const RESTORE_STAGE: &str = "audio-backend-restore";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReleaseAudio {
     KeepBackend,
@@ -95,8 +97,6 @@ pub(super) struct SessionRetirement {
     attempt: Option<Arc<AttemptOwner>>,
     /// A legacy identity this slot retired; it keeps the stream named until release.
     legacy: Option<LegacyStream>,
-    /// A failed launch's initial unwind is still in native custody. Never retry NULL.
-    _unconfirmed_launch: Option<Box<Session>>,
     stop_pending: bool,
     restore_audio: bool,
     /// The meter, camera and preview handback was asked for and has not run. Only
@@ -154,8 +154,6 @@ enum RetirementFailure {
     Overdue {
         stage: &'static str,
     },
-    /// The audio backend restore gave up at the deadline.
-    Deadline,
     NullUnconfirmed,
     /// The task ended without a result: it panicked or never ran.
     Abandoned,
@@ -180,7 +178,6 @@ impl SessionRetirement {
             failure: None,
             attempt: None,
             legacy: None,
-            _unconfirmed_launch: None,
             stop_pending: false,
             restore_audio,
             handback_owed: false,
@@ -199,14 +196,21 @@ impl SessionRetirement {
 
     /// The slot's native deadline, and the timer that publishes it.
     fn arm_limit(runner: &Arc<Runner>) -> (Instant, Arc<()>, Option<std::sync::mpsc::Sender<()>>) {
-        let limit = NATIVE_RETIREMENT_LIMIT;
-        #[cfg(test)]
-        let limit = runner.seams.retirement_limit.lock().take().unwrap_or(limit);
-        let deadline = Instant::now() + limit;
+        let deadline = Self::native_deadline(runner);
         let owner = Arc::new(());
         let expired = Arc::clone(&owner);
         let timer = runner.deadline(deadline, move |engine| engine.expire_slot(&expired));
         (deadline, owner, timer)
+    }
+
+    /// When work that starts now is past its limit.
+    fn native_deadline(runner: &Runner) -> Instant {
+        let limit = NATIVE_RETIREMENT_LIMIT;
+        #[cfg(test)]
+        let limit = runner.seams.retirement_limit.lock().take().unwrap_or(limit);
+        #[cfg(not(test))]
+        let _ = runner;
+        Instant::now() + limit
     }
 
     /// Every overdue task has returned a verified release: what the slot still
@@ -311,7 +315,7 @@ impl SessionRetirement {
                 }
                 runner.quiet().await;
             }
-            native::run(deadline, "audio-backend-restore", move || {
+            native::Job::start(RESTORE_STAGE, move || {
                 // Never wait for a holder of the engine lock on a Tokio worker.
                 drop(inner.lock());
                 super::audio_backend::apply_audio_backend(&monitor, &meter, backend).map_err(
@@ -324,6 +328,7 @@ impl SessionRetirement {
                 )?;
                 Ok(Settled::Applied(backend))
             })
+            .finish()
             .await?;
             #[cfg(test)]
             passes.fetch_add(1, Ordering::SeqCst);
@@ -332,9 +337,14 @@ impl SessionRetirement {
         };
         self.task.spawn_on(
             async move {
-                let result = tokio::time::timeout_at(deadline, apply)
-                    .await
-                    .unwrap_or(Err(RetirementFailure::Deadline));
+                tokio::pin!(apply);
+                let result = match tokio::time::timeout_at(deadline, &mut apply).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        completion.overdue(RESTORE_STAGE);
+                        apply.await
+                    }
+                };
                 completion.finish(result);
             },
             &self.runtime,
@@ -484,10 +494,6 @@ impl SessionRetirement {
             RetirementFailure::Overdue { stage } => cerastream_core::jlog!(
                 Error,
                 "session retirement at {stage} outlasted its limit; lifecycle is fenced until it releases"
-            ),
-            RetirementFailure::Deadline => cerastream_core::jlog!(
-                Error,
-                "session retirement exceeded the deadline; lifecycle remains fenced"
             ),
             RetirementFailure::NullUnconfirmed => cerastream_core::jlog!(
                 Error,
@@ -697,8 +703,20 @@ impl Engine {
     pub(super) fn install_retirement(
         &self,
         inner: &mut Inner,
+        session: Session,
+        audio: ReleaseAudio,
+    ) {
+        self.install_retirement_after(inner, session, audio, || true);
+    }
+
+    /// `unwound` runs first, on the release's own thread. Unless it is true the
+    /// graph stays in custody, as after any release that failed.
+    fn install_retirement_after(
+        &self,
+        inner: &mut Inner,
         mut session: Session,
         audio: ReleaseAudio,
+        unwound: impl FnOnce() -> bool + Send + 'static,
     ) {
         let media = super::authority::StopMedia::from_session(&session);
         session.cancel_reconnect();
@@ -707,7 +725,7 @@ impl Engine {
             let report = move || {
                 let _slot = overdue.send(());
             };
-            if !session.teardown_retained(&kept, report) {
+            if !unwound() || !session.teardown_retained(&kept, report) {
                 return Err(Unreleased::Session {
                     _session: Box::new(session),
                 });

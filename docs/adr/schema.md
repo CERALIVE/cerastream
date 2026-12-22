@@ -1967,7 +1967,8 @@ arrives in the targeted reply, `last_end`, or a correlated `stop_settlement`.
 New media sends are closed before publication. This is not proof that a send
 already admitted has returned or that the graph released. If the Stop deadline
 expires before teardown can take ownership, a working publication path fences
-the still-held graph and publishes `quarantined`, not release. Stop may get no
+the still-held graph and publishes `quarantined`, not release. The engine then
+retires that graph once the operation in its way returns. Stop may get no
 acknowledgement or stay `retiring` if that path stalls. See
 [known Stop and shutdown limits](../notes/session-retirement.md#known-stop-and-shutdown-limits).
 A retry or camera replug does not clear the fence. Only `vacant: true` does,
