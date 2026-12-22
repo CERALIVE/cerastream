@@ -29,10 +29,8 @@ use super::preview_publish::{IdleKey, IdlePlanner};
 use super::Engine;
 use cerastream_core::preview::leg_control::PreviewCapture;
 
-/// Builds a fresh standalone idle-preview pipeline (Todo 58) for a specific applied
-/// capture-device id — realized, publisher-attached, and PLAYING — or a typed
-/// failure the director surfaces to the client. Set once in
-/// `set_preview_publisher` (which is when the publisher becomes known).
+/// A test's stand-in for the [`IdlePlanner`]: the pipeline for an applied device id.
+#[cfg(test)]
 pub(crate) type IdlePreviewBuilder = Box<dyn Fn(&str) -> IdleBuildOutcome + Send + Sync>;
 
 /// The result of one idle-pipeline build attempt for a resolved applied device id.
@@ -130,6 +128,7 @@ struct SharedPreviewLegState {
     session_failure: Option<PreviewSourceFailure>,
     /// The most recent idle activation failure, surfaced to a late-joining consumer.
     last_failure: Option<PreviewSourceFailure>,
+    #[cfg(test)]
     builder: Option<IdlePreviewBuilder>,
 }
 
@@ -293,53 +292,65 @@ impl SharedPreviewLeg {
             state.last_failure = Some(PreviewSourceFailure::NoSourceApplied);
             return Some(PreviewSourceFailure::NoSourceApplied);
         };
-        // Already previewing exactly this source — keep the warm pipeline.
-        let planned = if let Some(planner) = state.planner.clone() {
-            let frame = state.frame.clone();
-            let held = state.idle_held.clone();
-            let previous = state.idle_key.clone();
-            let result = parking_lot::MutexGuard::unlocked(state, || {
-                planner.resolve(&id, &frame, held.as_deref(), previous.as_ref())
-            });
-            match result {
-                Ok((key, device)) => {
-                    if state.idle.is_some() && state.idle_key.as_ref() == Some(&key) {
-                        return None;
-                    }
-                    Some((planner, key, device))
-                }
-                Err(reason) => {
-                    state.idle_key = None;
-                    state.frame = PreviewCapture::default();
-                    if !state.release_idle() {
-                        return state.release_failure();
-                    }
-                    state.last_failure = Some(reason);
-                    return Some(reason);
-                }
-            }
-        } else {
-            None
+        let Some(planner) = state.planner.clone() else {
+            #[cfg(test)]
+            return Self::reconcile_built(state, id);
+            #[cfg(not(test))]
+            return None;
         };
-        if planned.is_none()
-            && state.idle.is_some()
-            && state.idle_source.as_deref() == Some(id.as_str())
-        {
+        let frame = state.frame.clone();
+        let held = state.idle_held.clone();
+        let previous = state.idle_key.clone();
+        let result = parking_lot::MutexGuard::unlocked(state, || {
+            planner.resolve(&id, &frame, held.as_deref(), previous.as_ref())
+        });
+        let (key, device) = match result {
+            Ok(planned) => planned,
+            Err(reason) => {
+                state.idle_key = None;
+                state.frame = PreviewCapture::default();
+                if !state.release_idle() {
+                    return state.release_failure();
+                }
+                state.last_failure = Some(reason);
+                return Some(reason);
+            }
+        };
+        // Already previewing exactly this source — keep the warm pipeline.
+        if state.idle.is_some() && state.idle_key.as_ref() == Some(&key) {
             return None;
         }
         // (Re)build for the applied source. Tear down any stale pipeline first.
         if !state.release_idle() {
             return state.release_failure();
         }
-        let outcome = if let Some((planner, key, device)) = planned {
-            let frame = state.frame.clone();
-            let outcome =
-                parking_lot::MutexGuard::unlocked(state, || planner.open(&key, &device, &frame));
-            state.idle_key = Some(key);
-            outcome
-        } else {
-            state.builder.as_ref()?(&id)
-        };
+        let frame = state.frame.clone();
+        let outcome =
+            parking_lot::MutexGuard::unlocked(state, || planner.open(&key, &device, &frame));
+        state.idle_key = Some(key);
+        Self::install_idle(state, id, outcome)
+    }
+
+    #[cfg(test)]
+    fn reconcile_built(
+        state: &mut SharedPreviewLegState,
+        id: String,
+    ) -> Option<PreviewSourceFailure> {
+        if state.idle.is_some() && state.idle_source.as_ref() == Some(&id) {
+            return None;
+        }
+        if !state.release_idle() {
+            return state.release_failure();
+        }
+        let outcome = state.builder.as_ref()?(&id);
+        Self::install_idle(state, id, outcome)
+    }
+
+    fn install_idle(
+        state: &mut SharedPreviewLegState,
+        id: String,
+        outcome: IdleBuildOutcome,
+    ) -> Option<PreviewSourceFailure> {
         match outcome {
             IdleBuildOutcome::Built(pipeline, held) => {
                 state.generation = state.generation.wrapping_add(1);
