@@ -27,6 +27,7 @@ also_on_pipewire!(
     audio_mix_failed_open_takes_out_only_what_it_added,
     audio_mix_failed_start_takes_out_only_what_it_added,
     audio_mix_mic_recovery_at_every_step_of_a_rebind_keeps_the_mic,
+    audio_mix_rebind_hears_a_capture_whose_segment_crosses_its_branch_request,
     audio_mix_failed_open_queued_at_every_step_keeps_the_first_rebind,
     audio_mix_rebind_behind_a_full_leg_queue_is_refused_by_its_own_token,
     audio_mix_next_rebind_waits_for_the_first_to_commit,
@@ -299,6 +300,56 @@ async fn audio_mix_mic_recovery_at_every_step_of_a_rebind_keeps_the_mic() {
         heard(&live, 660.0, step);
         live.same_pipeline();
     }
+}
+
+/// The new capture's segment reaches its tee while the leg's branch is being added: after the
+/// branch copied the events the tee already had, and before the tee can forward it there.
+#[tokio::test]
+async fn audio_mix_rebind_hears_a_capture_whose_segment_crosses_its_branch_request() {
+    const WAIT: Duration = Duration::from_secs(5);
+    let live = playing();
+    let (starting, start) = live.h.mix.hold_at("starting-capture");
+    let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+    assert!(!poll_once(request.as_mut()));
+    reached(starting).await;
+    let tee = live.h.pipeline.by_name("a_cap_tee_2").unwrap();
+    let sink = tee.static_pad("sink").unwrap();
+    let (copied, branch_copied) = mpsc::channel();
+    let (passed, segment_passed) = mpsc::channel();
+    let (crossed, crossing) = mpsc::channel();
+    // The hooks run on several threads, so GStreamer wants what they own to be `Sync`.
+    let branch_copied = std::sync::Mutex::new(branch_copied);
+    let segment_passed = std::sync::Mutex::new(segment_passed);
+    sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if info.event().unwrap().type_() != gst::EventType::Segment {
+            return gst::PadProbeReturn::Ok;
+        }
+        let _ = branch_copied.lock().unwrap().recv_timeout(WAIT);
+        gst::PadProbeReturn::Remove
+    });
+    sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let _ = passed.send(());
+        gst::PadProbeReturn::Remove
+    });
+    // GStreamer has no other hook between a tee copying its events to a new branch and
+    // adding that branch.
+    let adding = gst::log::add_log_function(move |_, _, _, function, _, object, _| {
+        if function.as_str() == "gst_element_add_pad"
+            && object.is_some_and(|object| object.to_string().contains("a_cap_tee_2"))
+        {
+            let _ = copied.send(());
+            let _ = crossed.send(segment_passed.lock().unwrap().recv_timeout(WAIT).is_ok());
+        }
+    });
+    gst::log::set_threshold_for_name("GST_ELEMENT_PADS", gst::DebugLevel::Info);
+    drop(start);
+    let outcome = request.await;
+    gst::log::unset_threshold_for_name("GST_ELEMENT_PADS");
+    gst::log::remove_log_function(adding);
+    outcome.unwrap();
+    assert_eq!(crossing.try_recv(), Ok(true), "the segment never crossed");
+    heard(&live, 660.0, "the new camera");
+    live.same_pipeline();
 }
 
 #[tokio::test]
