@@ -114,12 +114,18 @@ impl Session {
             });
         }
         let mode = leg.source_mode?;
-        let (width, height) = mode.resolution.dims();
+        // The plan never exceeds the session, but an HDMI signal can. It says what the input
+        // falls short of, and stands in for the size until the source has negotiated.
+        let (width, height, framerate) = super::session_switch::negotiated_capture_mode(leg)
+            .unwrap_or_else(|| {
+                let (width, height) = mode.resolution.dims();
+                (width, height, framerate_to_wire(mode.framerate))
+            });
         Some(ActiveSourceMode {
             input_id: leg.id.clone(),
             width,
             height,
-            framerate: framerate_to_wire(mode.framerate),
+            framerate,
             retimed: matches!(
                 mode.class,
                 SourceModeClass::Retimed | SourceModeClass::RetimedRescaled
