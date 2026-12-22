@@ -10,7 +10,7 @@
 //! media property and is proven on the board with `ffmpeg -xerror`.
 
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -21,10 +21,12 @@ use cerastream_testkit::skip;
 use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
 use crate::engine::egress::EgressHandles;
+use crate::engine::hardware::VIDEO_SWITCH_NAME;
 use crate::engine::teardown::{
-    drain_egress_ring, drain_pipeline_eos, drain_send_buffer, DrainOutcome, DRAIN_EOS_MS,
-    DRAIN_RING_MS, DRAIN_SEND_BUFFER_MS,
+    drain_egress_ring, drain_pipeline_eos, drain_program_eos, drain_send_buffer, DrainOutcome,
+    EosUnconfirmed, DRAIN_EOS_MS, DRAIN_RING_MS, DRAIN_SEND_BUFFER_MS,
 };
+use crate::engine::PROGRAM_LEVEL_ELEMENT;
 
 fn init_gst() {
     let _ = gst::init();
@@ -439,6 +441,175 @@ fn a_program_sink_that_is_not_an_appsink_is_skipped_rather_than_waited_on() {
 // ---------------------------------------------------------------------------
 // The budgets themselves
 // ---------------------------------------------------------------------------
+
+/// Upper bound for an event that must happen; never a delay.
+const BOUND: Duration = Duration::from_secs(30);
+
+/// A program behind its switches, fed by the test. A pad behaves the same whatever its
+/// element is, so an `identity` stands for each switch.
+struct Switched {
+    pipeline: gst::Pipeline,
+    sink: gst_app::AppSink,
+    input: gst::Pad,
+}
+
+impl Drop for Switched {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+fn caps(width: i32) -> gst::Event {
+    let caps = gst::Caps::builder("video/x-raw").field("width", width);
+    gst::event::Caps::new(&caps.build())
+}
+
+impl Switched {
+    fn playing() -> Self {
+        init_gst();
+        let pipeline = gst::parse::launch(&format!(
+            "identity name={VIDEO_SWITCH_NAME} ! appsink name=sink sync=false async=false wait-on-eos=false \
+             identity name=sound ! queue name=entry ! identity name={PROGRAM_LEVEL_ELEMENT} \
+             ! fakesink sync=false async=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = pipeline.by_name("sink").unwrap().downcast().unwrap();
+        let input = gst::Pad::new(gst::PadDirection::Src);
+        let switch = pipeline.by_name(VIDEO_SWITCH_NAME).unwrap();
+        input.link(&switch.static_pad("sink").unwrap()).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        input.set_active(true).unwrap();
+        assert!(input.push_event(gst::event::StreamStart::new("picture")));
+        assert!(input.push_event(caps(1)));
+        let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+        assert!(input.push_event(gst::event::Segment::new(&segment)));
+        Self {
+            pipeline,
+            sink,
+            input,
+        }
+    }
+
+    fn drain(&self, limit: Duration) -> Result<DrainOutcome, EosUnconfirmed> {
+        drain_program_eos(
+            &self.pipeline,
+            self.sink.upcast_ref(),
+            Instant::now() + limit,
+        )
+    }
+
+    /// Hold the first match on its way into the program sink until told to go on.
+    fn hold(
+        &self,
+        mask: gst::PadProbeType,
+        held: impl Fn(&gst::PadProbeInfo) -> bool + Send + Sync + 'static,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (enter, entered) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = parking_lot::Mutex::new(resumed);
+        let entry = self.sink.static_pad("sink").unwrap();
+        entry.add_probe(mask, move |_, info| {
+            if !held(info) {
+                return gst::PadProbeReturn::Ok;
+            }
+            let _ = enter.send(());
+            let _ = resumed.lock().recv();
+            gst::PadProbeReturn::Remove
+        });
+        (entered, resume)
+    }
+
+    fn push_in_background(&self) -> std::thread::JoinHandle<()> {
+        let input = self.input.clone();
+        std::thread::spawn(move || {
+            let _ = input.push(gst::Buffer::new());
+        })
+    }
+
+    fn ended(&self) -> bool {
+        let entry = self.sink.static_pad("sink").unwrap();
+        entry.sticky_event::<gst::event::Eos>(0).is_some()
+    }
+}
+
+/// An event the ended program refuses would be sent again ahead of the next buffer, and
+/// tell the queue in front of the switch that the program has ended.
+#[test]
+fn nothing_that_follows_the_end_of_the_program_reaches_it() {
+    let program = Switched::playing();
+    let outcome = program.drain(Duration::from_millis(DRAIN_EOS_MS));
+    assert!(matches!(outcome, Ok(DrainOutcome::Complete)), "{outcome:?}");
+
+    let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+    segment.set_start(gst::ClockTime::SECOND);
+    for event in [
+        gst::event::Tag::new(gst::TagList::new()),
+        caps(2),
+        gst::event::Segment::new(&segment),
+        gst::event::StreamStart::new("another picture"),
+        gst::event::FlushStart::new(),
+        gst::event::FlushStop::new(true),
+    ] {
+        let kind = event.type_();
+        program.input.push_event(event);
+        if kind != gst::EventType::FlushStart && kind != gst::EventType::FlushStop {
+            let taken = program.input.push(gst::Buffer::new());
+            assert_eq!(taken, Ok(gst::FlowSuccess::Ok), "after {kind:?}");
+        }
+        assert!(program.sink.is_eos(), "after {kind:?}");
+    }
+}
+
+#[test]
+fn an_end_that_never_got_its_turn_is_called_off() {
+    let program = Switched::playing();
+    let (entered, resume) = program.hold(gst::PadProbeType::BUFFER, |_| true);
+    let push = program.push_in_background();
+    entered.recv_timeout(BOUND).expect("the output is busy");
+    let outcome = program.drain(Duration::from_millis(50));
+    assert!(matches!(outcome, Ok(DrainOutcome::TimedOut)), "{outcome:?}");
+
+    // The output runs what waits for it before this push returns.
+    resume.send(()).unwrap();
+    push.join().unwrap();
+    assert!(
+        !program.ended(),
+        "the graph may be on its way to NULL by now"
+    );
+}
+
+#[test]
+fn an_end_on_its_way_holds_the_receipt() {
+    let program = Switched::playing();
+    let (entered, resume) = program.hold(gst::PadProbeType::BUFFER, |_| true);
+    let (ending, finish) = program.hold(gst::PadProbeType::EVENT_DOWNSTREAM, |info| {
+        info.event()
+            .is_some_and(|event| event.type_() == gst::EventType::Eos)
+    });
+    // The sound ends right after the picture has been told to.
+    let sound = program.pipeline.by_name("entry").unwrap();
+    sound.static_pad("sink").unwrap().add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, _| {
+            let _ = resume.send(());
+            gst::PadProbeReturn::Ok
+        },
+    );
+    let push = program.push_in_background();
+    entered.recv_timeout(BOUND).expect("the output is busy");
+    let outcome = program.drain(Duration::from_secs(2));
+    ending.recv_timeout(BOUND).expect("the end is on its way");
+    let Err(EosUnconfirmed::Held(receipt)) = outcome else {
+        let _ = finish.send(());
+        panic!("the end still runs in the graph: {outcome:?}");
+    };
+    assert!(receipt.try_recv().is_err());
+    finish.send(()).unwrap();
+    receipt.recv_timeout(BOUND).expect("the end is over");
+    push.join().unwrap();
+}
 
 #[test]
 fn the_three_drain_budgets_stay_inside_the_measured_live_switch_time() {

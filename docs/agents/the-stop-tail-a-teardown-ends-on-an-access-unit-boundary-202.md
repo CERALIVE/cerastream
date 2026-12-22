@@ -61,9 +61,11 @@ truncation decodes clean. Seven things are worth knowing before touching any of 
   audio track right behind their switch or mixer instead. What still waits is dropped,
   and NULL stops the sources. The switch must not hear that the program has ended:
   it would tell the queues in front of it, and `queue` then drops a query without
-  answering it. A decoder that asked would wait for good, and hold up its close and NULL. Every other Stop, and every live change, keeps the EOS at
-  the sources. A change goes on with the same stream, so its viewers still get the
-  pictures that wait; on SRT its drain still runs to the ceiling.
+  answering it. A decoder that asked would wait for good, and hold up its close and
+  NULL. Events are therefore dropped like data: GStreamer sends a refused one again
+  ahead of the next buffer, before any buffer probe. Every other Stop, and every live
+  change, keeps the EOS at the sources. A change goes on with the same stream, so its
+  viewers still get the pictures that wait; on SRT its drain still runs to the ceiling.
 - **Video and audio failures are alternatives of ONE defect.** The cut lands in
   whichever elementary stream owned the final partial packet, so a run shows
   either a video `corrupt input packet` or an AAC `Input buffer exhausted`, never

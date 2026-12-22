@@ -96,7 +96,8 @@ It owns both the synchronous send and every appsink probe. On Stop, an SRT strea
 gets its EOS behind the input switches, so neither waiting input nor a blocked idle
 input can hold that send
 ([stop tail](../agents/the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-202.md)).
-A responsive sink
+A switch output that is busy sends its EOS later, on its own thread. The receipt waits
+for one that is being sent, and calls off one that has not started. A responsive sink
 that has not seen EOS by the target does not prevent verified NULL and normal
 release. If earlier setup has used the target, there is no EOS send to wait
 for. If an outstanding send or observation has no receipt by the 1,500 ms

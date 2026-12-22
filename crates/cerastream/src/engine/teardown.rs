@@ -39,7 +39,7 @@
 //! GStreamer `srtsink`, so there is no element property in play here at all.)
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use parking_lot::Mutex;
 
 use cerastream_transport::Transport;
 
@@ -174,32 +175,35 @@ pub(crate) fn drain_pipeline_eos(
     program_sink: &gst::Element,
     deadline: Instant,
 ) -> Result<DrainOutcome, EosUnconfirmed> {
-    drain_eos(pipeline, program_sink, deadline, dispatch_eos)
+    drain_eos(
+        pipeline,
+        program_sink,
+        deadline,
+        |pipeline, appsink, deadline| {
+            let mut drain = super::capture_eos::Drain::begin(pipeline);
+            dispatch_eos(pipeline, appsink, &mut drain)
+                .unwrap_or_else(|| observe_eos(appsink, deadline))
+        },
+    )
 }
 
 /// The same for a stream that ends for good while its input still waits in front of the
 /// program switches. An EOS at the sources would stay behind that input, and behind
 /// every idle input that is blocked, so it enters right after the switches instead.
 /// NULL stops the sources.
-fn drain_program_eos(
+pub(crate) fn drain_program_eos(
     pipeline: &gst::Pipeline,
     program_sink: &gst::Element,
     deadline: Instant,
 ) -> Result<DrainOutcome, EosUnconfirmed> {
-    drain_eos(pipeline, program_sink, deadline, |pipeline, appsink, _| {
-        end_program(pipeline, appsink)
-    })
+    drain_eos(pipeline, program_sink, deadline, end_program)
 }
 
 fn drain_eos(
     pipeline: &gst::Pipeline,
     program_sink: &gst::Element,
     deadline: Instant,
-    dispatch: fn(
-        &gst::Pipeline,
-        &gst_app::AppSink,
-        &mut super::capture_eos::Drain<'_>,
-    ) -> Option<DrainOutcome>,
+    end: fn(&gst::Pipeline, &gst_app::AppSink, Instant) -> DrainOutcome,
 ) -> Result<DrainOutcome, EosUnconfirmed> {
     let Ok(appsink) = program_sink.clone().downcast::<gst_app::AppSink>() else {
         return Ok(DrainOutcome::Skipped("program sink is not an appsink"));
@@ -214,10 +218,7 @@ fn drain_eos(
     let _worker = thread::Builder::new()
         .name("program-eos".into())
         .spawn(move || {
-            let mut drain = super::capture_eos::Drain::begin(&pipeline);
-            let outcome = dispatch(&pipeline, &appsink, &mut drain)
-                .unwrap_or_else(|| observe_eos(&appsink, deadline));
-            drop(drain);
+            let outcome = end(&pipeline, &appsink, deadline);
             drop((pipeline, appsink));
             let _retirement = complete.send(outcome);
         })
@@ -265,36 +266,63 @@ fn dispatch_eos(
     (!(sent || replayed)).then_some(DrainOutcome::Skipped("pipeline refused the EOS event"))
 }
 
-/// Whatever still comes out of a switch afterwards is dropped there. If the switch heard
-/// that the program has ended, so would the queues in front of it, and `queue` then never
-/// answers a decoder that waits on it. The close of that decoder would hold up NULL.
-fn end_program(pipeline: &gst::Pipeline, appsink: &gst_app::AppSink) -> Option<DrainOutcome> {
+/// The end of the program at one switch output.
+enum End {
+    Due,
+    Sent,
+    Refused,
+    CalledOff,
+}
+
+/// Whatever still comes out of a switch afterwards is dropped there, events included: one
+/// that the ended program refuses would be sent again ahead of the next buffer. If the
+/// switch heard that the program has ended, so would the queues in front of it, and
+/// `queue` then never answers a decoder that waits on it. The close of that decoder would
+/// hold up NULL.
+fn end_program(
+    pipeline: &gst::Pipeline,
+    appsink: &gst_app::AppSink,
+    deadline: Instant,
+) -> DrainOutcome {
     if appsink.is_eos() {
-        return Some(DrainOutcome::Skipped("program sink already at EOS"));
+        return DrainOutcome::Skipped("program sink already at EOS");
     }
     let picture = pipeline
         .by_name(VIDEO_SWITCH_NAME)
         .and_then(|switch| switch.static_pad("src"));
-    let outputs: Vec<_> = picture
+    let ends: Vec<_> = picture
         .into_iter()
         .chain(super::audio_mix::program_outputs(pipeline))
+        .map(|output| {
+            let end = Arc::new(Mutex::new(End::Due));
+            let turn = Arc::clone(&end);
+            // Idle, so nothing is already past the probe when the program ends. A busy
+            // output gets its turn later, on its own thread.
+            output.add_probe(gst::PadProbeType::IDLE, move |output, _| {
+                let mut end = turn.lock();
+                if matches!(*end, End::Due) {
+                    let rest = gst::PadProbeType::DATA_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH;
+                    output.add_probe(rest, |_, _| gst::PadProbeReturn::Drop);
+                    let program = output.peer();
+                    let sent = program.is_some_and(|pad| pad.send_event(gst::event::Eos::new()));
+                    *end = if sent { End::Sent } else { End::Refused };
+                }
+                gst::PadProbeReturn::Remove
+            });
+            end
+        })
         .collect();
-    let refused = Arc::new(AtomicUsize::new(0));
-    for output in &outputs {
-        let refused = Arc::clone(&refused);
-        // Idle, so nothing is already past the probe when the program ends.
-        output.add_probe(gst::PadProbeType::IDLE, move |output, _| {
-            let data = gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST;
-            output.add_probe(data, |_, _| gst::PadProbeReturn::Drop);
-            let program = output.peer();
-            if !program.is_some_and(|program| program.send_event(gst::event::Eos::new())) {
-                refused.fetch_add(1, Ordering::AcqRel);
-            }
-            gst::PadProbeReturn::Remove
-        });
+    let outcome = if ends.iter().all(|end| matches!(*end.lock(), End::Refused)) {
+        DrainOutcome::Skipped("program refused the EOS event")
+    } else {
+        observe_eos(appsink, deadline)
+    };
+    // The receipt authorizes NULL. An end still due must not run after it, and one that is
+    // being sent holds its lock, and so the receipt.
+    for end in ends {
+        *end.lock() = End::CalledOff;
     }
-    (refused.load(Ordering::Acquire) == outputs.len())
-        .then_some(DrainOutcome::Skipped("program refused the EOS event"))
+    outcome
 }
 
 /// Stage 2 — let the egress worker send the chunks the EOS flush just produced,
