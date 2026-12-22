@@ -356,6 +356,8 @@ exact rate observed before decoding. A different requested capture family
 or a ceiling that excludes the running mode requires fresh negotiation.
 `input_mode: null` opens the camera's default family in the orientation given
 at Start. Omission and rollback keep the running family.
+A clear sent with a test pattern or network source counts when the camera next
+opens, including as a backup or after a replug. It then keeps that family.
 
 When an oriented stream selects another USB camera, Apply checks that
 camera's own modes against the requested ceilings before teardown. This

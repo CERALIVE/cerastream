@@ -102,10 +102,12 @@ glib::wrapper! {
 }
 
 /// A camera that offers both directions in MJPEG and in H.264, its default format.
-fn dual_format() -> DiscoveredDevice {
-    let rows = [JPEG, AVC]
+fn dual_format(avc: [(u32, u32); 2]) -> DiscoveredDevice {
+    let rows = [(JPEG, BOTH), (AVC, avc)]
         .into_iter()
-        .flat_map(|media| BOTH.map(|(w, h)| CapsEntry::new(media).dims(w, h).framerate("30/1")))
+        .flat_map(|(media, sizes)| {
+            sizes.map(|(w, h)| CapsEntry::new(media).dims(w, h).framerate("30/1"))
+        })
         .collect();
     let mut camera = DiscoveredDevice::video("front", "front").with_caps_entries(rows);
     camera.serial = Some("serial-A".into());
@@ -114,7 +116,7 @@ fn dual_format() -> DiscoveredDevice {
     camera
 }
 
-fn rig(fixture: &Fixture) -> Arc<Engine> {
+fn rig(fixture: &Fixture, avc: [(u32, u32); 2]) -> Arc<Engine> {
     gst::Element::register(
         None,
         UVC_SOURCE_FACTORY,
@@ -133,10 +135,10 @@ fn rig(fixture: &Fixture) -> Arc<Engine> {
             1,
         )
     };
-    AVC_MODES.set(BOTH.map(encode).to_vec()).unwrap();
+    AVC_MODES.set(avc.map(encode).to_vec()).unwrap();
     let mut engine = fixture.routed_engine(AudioBackend::Alsa);
     fixture.set_transport(&mut engine, Arc::new(StubTransport));
-    *engine.device_registry_guard() = registry_with(dual_format());
+    *engine.device_registry_guard() = registry_with(dual_format(avc));
     Arc::new(engine)
 }
 
@@ -172,7 +174,7 @@ async fn clearing_the_format_reopens_the_camera_in_its_default_format() {
         return;
     }
     let fixture = Fixture::new();
-    let engine = rig(&fixture);
+    let engine = rig(&fixture, BOTH);
     for (direction, size) in [("landscape", (1920, 1080)), ("portrait", (1080, 1920))] {
         for clear in [
             json!({"input_mode":null}),
@@ -197,7 +199,7 @@ async fn a_refused_default_format_rolls_back_to_the_running_one() {
         return;
     }
     let fixture = Fixture::new();
-    let engine = rig(&fixture);
+    let engine = rig(&fixture, BOTH);
     start_in_jpeg(&engine, "portrait").await;
     REFUSE.store(true, Ordering::SeqCst);
     let steps = [
@@ -216,18 +218,12 @@ async fn a_format_cleared_on_the_test_pattern_does_not_come_back_with_the_camera
         return;
     }
     let fixture = Fixture::new();
-    let engine = rig(&fixture);
+    let engine = rig(&fixture, BOTH);
     REAR.set((1280, 720)).unwrap();
     let rear = device("rear", "serial-B", &[(1280, 720)]);
-    *engine.device_registry_guard() = registry_with_devices(vec![dual_format(), rear]);
+    *engine.device_registry_guard() = registry_with_devices(vec![dual_format(BOTH), rear]);
     for through_rear in [false, true] {
-        start_in_jpeg(&engine, "portrait").await;
-        apply(&engine, json!({"framerate":30})).await;
-        apply(
-            &engine,
-            json!({"pipeline":"test","input_id":null,"input_mode":null}),
-        )
-        .await;
+        clear_on_the_test_pattern(&engine).await;
         if through_rear {
             apply(&engine, json!({"pipeline":"auto","input_id":"rear"})).await;
             check(&engine, "rear", (1280, 720)).await;
@@ -235,5 +231,62 @@ async fn a_format_cleared_on_the_test_pattern_does_not_come_back_with_the_camera
         let back = json!({"pipeline":"auto","input_id":"front"});
         expect_source(&engine, (1080, 1920), &[("back", back, Applied, AVC)]).await;
         engine.stop(None).await.unwrap();
+    }
+}
+
+async fn clear_on_the_test_pattern(engine: &Arc<Engine>) {
+    start_in_jpeg(engine, "portrait").await;
+    apply(engine, json!({"framerate":30})).await;
+    apply(
+        engine,
+        json!({"pipeline":"test","input_id":null,"input_mode":null}),
+    )
+    .await;
+}
+
+/// No Apply selects the camera again: it is a backup, and `switch-input` picks it.
+/// Its H.264 has no MJPEG size, so neither the old format nor the old size can pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleared_format_does_not_come_back_on_the_backup_feed() {
+    if !isolated() {
+        return;
+    }
+    let avc = [(720, 1280), (1280, 720)];
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, avc);
+    REAR.set((1280, 720)).unwrap();
+    let rear = device("rear", "serial-B", &[(1280, 720)]);
+    let both = || registry_with_devices(vec![dual_format(avc), rear.clone()]);
+    for pipeline in ["auto", "v4l_mjpeg"] {
+        for unplugged in [false, true] {
+            let case = format!("{pipeline} unplugged={unplugged}");
+            *engine.device_registry_guard() = both();
+            clear_on_the_test_pattern(&engine).await;
+            if unplugged {
+                *engine.device_registry_guard() = registry_with(rear.clone());
+            }
+            apply(&engine, json!({"pipeline":pipeline,"input_id":"rear"})).await;
+            check(&engine, "rear", (1280, 720)).await;
+            if unplugged {
+                assert!(pad(&engine, "front").is_none(), "{case}");
+                *engine.device_registry_guard() = both();
+                engine.capture_rebind_tick();
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pad(&engine, "front").is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the backup camera opened");
+            switch(&engine, "front").await;
+            let (media, w, h, _) = pad(&engine, "front").unwrap();
+            assert_eq!((media.as_str(), w, h), (AVC, 720, 1280), "{case}");
+            check(&engine, "front", (720, 1280)).await;
+            let shape = json!({"picture_shape":"widescreen"});
+            let steps = [(case.as_str(), shape, ConfigChangePhase::Applied, AVC)];
+            expect_source(&engine, (720, 1280), &steps).await;
+            engine.stop(None).await.unwrap();
+        }
     }
 }

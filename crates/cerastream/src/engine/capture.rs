@@ -689,7 +689,7 @@ pub(crate) fn capture_leg_spec(
     {
         orientation::target_mode(build.plan.kind, device, &kind, build.overrides)?
     } else {
-        orientation::resolve(device, build.overrides)?
+        orientation::resolve(device, orientation::media(&kind), build.overrides)?
     };
     if let Some(mode) = exact {
         return build_capture_leg_spec_with(

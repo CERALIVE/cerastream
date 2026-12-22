@@ -172,7 +172,8 @@ fn device_offers_requested_caps(
     overrides: &Overrides,
 ) -> bool {
     let want_res = overrides.resolution.map(Resolution::dims);
-    if super::capture::orientation::bound(overrides, device).is_some_and(|p| p.media == media_type)
+    if super::capture::orientation::bound(overrides, device)
+        .is_some_and(|p| p.media.is_none_or(|media| media == media_type))
     {
         // Exact tuple admission already checked the camera and plugin. The
         // resolution override is only a ceiling, not the selected dimensions.

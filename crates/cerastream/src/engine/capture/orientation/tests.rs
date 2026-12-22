@@ -12,7 +12,7 @@ fn pref(media: &'static str, portrait: bool) -> CameraPreference {
         opened: None,
         id: "/dev/video7".into(),
         identity: None,
-        media,
+        media: Some(media),
         portrait,
         default_size: P1080,
         resolution: None,
@@ -65,7 +65,7 @@ fn orientation_matrix_honors_both_ceilings_and_omitted_axes() {
                     Some(F5994),
                     Some(F60),
                 ] {
-                    let result = choose(&d, &pref(JPEG, portrait), &axes(res, fps), |_| {
+                    let result = choose(&d, JPEG, &pref(JPEG, portrait), &axes(res, fps), |_| {
                         DeliverableModes::Unknown
                     });
                     let eligible = !matches!(fps, Some(F25 | F2997))
@@ -114,7 +114,7 @@ fn orientation_pocket_filters_the_plugin_answer_before_ranking_each_family() {
     for fps in [F30, F50, F60] {
         let request = axes(Some(P2160), Some(fps));
         for (portrait, size) in [(true, (1080, 1920)), (false, (3840, 2160))] {
-            let mode = choose(&d, &pref(AVC, portrait), &request, verdict).unwrap();
+            let mode = choose(&d, AVC, &pref(AVC, portrait), &request, verdict).unwrap();
             assert_eq!(mode, at(size, 30));
             assert_eq!(
                 matches_output(mode, (3840, 2160), fps),
@@ -124,7 +124,7 @@ fn orientation_pocket_filters_the_plugin_answer_before_ranking_each_family() {
     }
     let r = axes(Some(P2160), Some(F60));
     assert_eq!(
-        choose(&d, &pref(JPEG, true), &r, verdict).unwrap(),
+        choose(&d, JPEG, &pref(JPEG, true), &r, verdict).unwrap(),
         at((720, 1280), 50)
     );
     for answer in [
@@ -132,7 +132,7 @@ fn orientation_pocket_filters_the_plugin_answer_before_ranking_each_family() {
         DeliverableModes::accepted(&[AVC], vec![]),
     ] {
         assert!(matches!(
-            choose(&d, &pref(AVC, false), &r, |_| answer.clone()),
+            choose(&d, AVC, &pref(AVC, false), &r, |_| answer.clone()),
             Err(Unavailable)
         ));
     }
@@ -142,7 +142,7 @@ fn orientation_pocket_filters_the_plugin_answer_before_ranking_each_family() {
 fn orientation_ranks_complete_tuples_by_tier_area_width_then_rate() {
     let pick = |rows: &[(u32, u32, &str)], request: Overrides| {
         let d = camera(rows.iter().map(|&(w, h, r)| entry(JPEG, w, h, r)).collect());
-        choose(&d, &pref(JPEG, false), &request, |_| {
+        choose(&d, JPEG, &pref(JPEG, false), &request, |_| {
             DeliverableModes::Unknown
         })
         .unwrap()
