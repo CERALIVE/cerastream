@@ -132,6 +132,11 @@ impl Fixture {
     }
 
     fn engine_for(&self, rules: &'static [Qualification]) -> Engine {
+        // Generic encodes the program with x264, which asks for huge pages. When the
+        // host has none free, the kernel compacts memory inside the encoder's first
+        // frames: over a second instead of milliseconds. A Stop that lands there waits
+        // for the encoder and can pass its limit. Supported boards encode in hardware.
+        rustix::thread::disable_transparent_huge_pages(true).unwrap();
         let mut cfg = Config::default();
         cfg.audio.backend = AudioBackend::Alsa;
         let mut engine = Engine::new(cfg, HardwareKind::Generic);
