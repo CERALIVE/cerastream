@@ -625,6 +625,15 @@ impl CaptureRelease {
         }
     }
 
+    /// Test seam: [`Self::wait_jobs`] until `until` at most, then whether none is left.
+    #[cfg(test)]
+    pub(in crate::engine) fn wait_jobs_until(&self, until: Instant) -> bool {
+        let mut jobs = self.jobs.lock();
+        self.jobs_changed
+            .wait_while_until(&mut jobs, |jobs| *jobs != 0, until);
+        *jobs == 0
+    }
+
     /// Test seam: how many capture jobs release is waiting on right now.
     #[cfg(test)]
     pub(in crate::engine) fn jobs_held(&self) -> usize {
