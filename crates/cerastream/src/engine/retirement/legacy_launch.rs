@@ -24,7 +24,7 @@ impl Engine {
                 return Err(RetirementFailure::NullUnconfirmed);
             }
             transport.stop();
-            Ok(None)
+            Ok(Settled::Released)
         })
         .await;
         if let Err(failure) = result {

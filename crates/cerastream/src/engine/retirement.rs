@@ -44,7 +44,14 @@ pub(super) enum ReleaseAudio {
     QuietShutdown,
 }
 
-type TaskResult = Result<Option<AudioBackend>, RetirementFailure>;
+/// What one slot task settled.
+enum Settled {
+    Released,
+    HandedBack,
+    Applied(AudioBackend),
+}
+
+type TaskResult = Result<Settled, RetirementFailure>;
 type TaskCell = Arc<Mutex<Option<TaskResult>>>;
 
 /// Stores one slot task's result, then signals. An overdue task signals twice: its
@@ -92,6 +99,10 @@ pub(super) struct SessionRetirement {
     _unconfirmed_launch: Option<Box<Session>>,
     stop_pending: bool,
     restore_audio: bool,
+    /// The meter, camera and preview handback was asked for and has not run. Only
+    /// the handback's own result clears it: a recorded graph release proves
+    /// nothing about a camera the graph had already let go.
+    handback_owed: bool,
     pub(super) quiet_shutdown: bool,
     deadline: Instant,
     native_deadline: Instant,
@@ -172,6 +183,7 @@ impl SessionRetirement {
             _unconfirmed_launch: None,
             stop_pending: false,
             restore_audio,
+            handback_owed: false,
             quiet_shutdown: false,
             deadline,
             native_deadline,
@@ -198,19 +210,15 @@ impl SessionRetirement {
     }
 
     /// Every overdue task has returned a verified release: what the slot still
-    /// owes gets a limit of its own. True if the quarantine skipped the handback.
-    fn renew(&mut self) -> bool {
+    /// owes gets a limit of its own.
+    fn renew(&mut self) {
         self.failure = None;
+        self.native_released = None;
         (
             self.native_deadline,
             self.deadline_owner,
             self._publication_deadline,
         ) = Self::arm_limit(&self.runner);
-        let skipped = self
-            .native_released
-            .take()
-            .is_some_and(|released| released.get() == Some(&false));
-        skipped && std::mem::take(&mut self.restore_audio)
     }
 
     fn completion(&mut self) -> Completion {
@@ -314,13 +322,13 @@ impl SessionRetirement {
                         RetirementFailure::BackendApply { error, agreement }
                     },
                 )?;
-                Ok(Some(backend))
+                Ok(Settled::Applied(backend))
             })
             .await?;
             #[cfg(test)]
             passes.fetch_add(1, Ordering::SeqCst);
             before_commit.await;
-            Ok(Some(backend))
+            Ok(Settled::Applied(backend))
         };
         self.task.spawn_on(
             async move {
@@ -433,9 +441,11 @@ impl SessionRetirement {
             let result = self.pending[index].lock().take();
             match result {
                 None => index += 1,
-                Some(Ok(applied)) => {
-                    if let Some(applied) = applied {
-                        self.applied_backend = Some(applied);
+                Some(Ok(settled)) => {
+                    match settled {
+                        Settled::Released => {}
+                        Settled::HandedBack => self.handback_owed = false,
+                        Settled::Applied(backend) => self.applied_backend = Some(backend),
                     }
                     self.pending.remove(index);
                 }
@@ -529,9 +539,16 @@ impl Engine {
     }
 
     fn start_handback(&self, retiring: &mut SessionRetirement) {
-        if std::mem::replace(&mut retiring.restore_audio, true) || retiring.failure.is_some() {
+        if std::mem::replace(&mut retiring.restore_audio, true) {
             return;
         }
+        retiring.handback_owed = true;
+        if !retiring.failed() {
+            self.run_handback(retiring);
+        }
+    }
+
+    fn run_handback(&self, retiring: &mut SessionRetirement) {
         let native = retiring.native_released.clone();
         let kept = Arc::clone(&self.kept_capture);
         let preview = Arc::clone(&self.preview_leg);
@@ -544,12 +561,12 @@ impl Engine {
             super::runner::seams::park(hold);
             if native.is_some_and(|released| !*released.wait()) {
                 // The native job itself reports the failure, retaining its resources.
-                return Ok(None);
+                return Ok(Settled::Released);
             }
             native::release_detached_capture(kept)?;
             super::meter_bridge::release_stream_meter(&meter, &bus);
             preview.leave_session();
-            Ok(None)
+            Ok(Settled::HandedBack)
         });
     }
 
@@ -756,6 +773,8 @@ impl Engine {
         // its proof before the release can start, ahead of the caller's projection.
         inner.proofs.revoke();
         let (overdue, cutoff) = oneshot::channel();
+        #[cfg(test)]
+        let recorded = self.runner.seams.release_recorded.lock().take();
         retiring.spawn_cut_off("session-release", cutoff, move || {
             let receipt = receipt;
             if let Some(stop_meter) = stop_meter {
@@ -766,7 +785,9 @@ impl Engine {
                 native::release_detached_capture(kept)?;
             }
             receipt.0.get_or_init(|| true);
-            Ok(None)
+            #[cfg(test)]
+            super::runner::seams::park(recorded);
+            Ok(Settled::Released)
         });
         if audio == ReleaseAudio::RestoreBackend {
             self.start_handback(&mut retiring);

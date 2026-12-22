@@ -349,6 +349,50 @@ async fn a_late_camera_close_that_is_refused_keeps_start_fenced() {
     camera.imp().refuse.store(false, Ordering::Release);
 }
 
+/// An Apply asks for the handback only after the limit has passed, and the limit
+/// passes just after the graph's release was recorded. The graph is not all the
+/// slot holds: a removed camera is still closing, and preview is still suspended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handback_asked_for_past_the_limit_still_waits_for_the_camera() {
+    let (engine, _, server) = setup();
+    let mut operator = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut operator).await;
+    let camera: GatedPipeline = glib::Object::new();
+    let (closing, (at_null, allow_null)) = seam();
+    *camera.imp().closing.lock() = Some(closing);
+    camera.set_state(gst::State::Ready).unwrap();
+    assert!(!engine.kept_capture.close(&camera), "the close is held");
+    reached(at_null).await;
+    let (recorded, store) = arm(&engine.runner.seams.release_recorded);
+    let (handing_back, hand_back) = arm(&engine.runner.seams.handback);
+    let (mut observer, _) = observe(&server).await;
+    operator
+        .send("change-config", json!({"resolution": "1280x720"}))
+        .await;
+    reached(recorded).await;
+    engine.expire_matched_slot(&mut engine.inner.lock());
+    let change = operator.next().await;
+    assert_eq!(change["result"]["reason"], "teardown_timeout", "{change}");
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "engine");
+    assert_start_fenced(&mut operator).await;
+
+    store.send(()).unwrap();
+    reached(handing_back).await;
+    assert_start_fenced(&mut operator).await;
+    hand_back.send(()).unwrap();
+    assert_start_fenced(&mut operator).await;
+    assert_ne!(camera.current_state(), gst::State::Null);
+    assert!(engine.preview_leg.session_active());
+    allow_null.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "engine");
+    assert_eq!(camera.current_state(), gst::State::Null);
+    assert!(!engine.preview_leg.session_active());
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_quarantine_closes_media_before_the_end_is_observable() {
     let (engine, _, server) = setup();

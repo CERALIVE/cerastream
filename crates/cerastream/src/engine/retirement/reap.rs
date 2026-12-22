@@ -115,10 +115,11 @@ impl Engine {
                 Warning,
                 "overdue session retirement released everything it held; lifting the fence"
             );
-            if retiring.renew() {
-                self.start_handback(retiring);
-                return false;
-            }
+            retiring.renew();
+        }
+        if retiring.handback_owed {
+            self.run_handback(retiring);
+            return false;
         }
         if let Some(IdleReload::Pending { backend, .. }) = &retiring.idle_reload {
             self.cfg.lock().audio.backend = *backend;

@@ -58,13 +58,15 @@ the engine depends on what happened to the native work:
 | Native work in the slot | Fence |
 | --- | --- |
 | Still running past a limit | Stays closed. The slot keeps the same owner and the same receipt. |
-| Session release or handback returned late with a verified release | Lifts. The slot runs the meter, camera and preview handback if the quarantine skipped it, restores the audio backend under a fresh 15 s limit, then publishes Idle and `vacant: true`. |
+| Session release or handback returned late with a verified release | Lifts. The slot runs the meter, camera and preview handback if it is still owed, restores the audio backend under a fresh 15 s limit, then publishes Idle and `vacant: true`. |
 | Refused NULL, panicked or never started | Stays closed until the service restarts. |
 | Audio backend restore, or the unwind of a failed legacy Start, returned late | Stays closed until the service restarts, even if the work succeeded. |
 
 The handback includes the close of a camera the stream had already removed. Its
 close decides, not the clock: one that lands after the limit is a verified
-release like any other.
+release like any other. The slot tracks the handback by its own result. A
+recorded graph release never stands in for it, even if the limit passes between
+that record and the release result.
 
 The late release is not a second Stop result: `last_end` and the restart history
 keep `quarantined`, and no second `stop_settlement` is sent. Watchdog pings are
@@ -198,7 +200,9 @@ encoder until the EOS cutoff passes. Start is refused until the graph reaches
 NULL, then the same engine streams again, after a Stop and after an Apply. A
 graph that refuses NULL after the encoder lets go stays fenced. The same file
 holds a removed camera's close past the release limit, with and without a graph
-to release, and checks that a late close that is refused stays fenced.
+to release, and checks that a late close that is refused stays fenced. It also
+passes the limit just after the graph's release is recorded, with the handback
+asked for afterwards.
 
 Independent mutation controls:
 
