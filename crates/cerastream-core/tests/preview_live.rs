@@ -18,7 +18,7 @@
 #![cfg(all(feature = "preview", feature = "gst"))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use cerastream_core::graph::{
@@ -230,12 +230,14 @@ fn preview_idle_return_and_program_isolation() {
     // Count encoded program frames (the cadence) and program appsink packets
     // (the transport's drain point, proof of delivery).
     let program_frames = Arc::new(AtomicUsize::new(0));
+    let encoder = realized
+        .encoder()
+        .expect("program encoder")
+        .element()
+        .clone();
     {
         let c = Arc::clone(&program_frames);
-        realized
-            .encoder()
-            .expect("program encoder")
-            .element()
+        encoder
             .static_pad("src")
             .expect("program encoder src pad")
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
@@ -243,6 +245,29 @@ fn preview_idle_return_and_program_isolation() {
                 gst::PadProbeReturn::Ok
             })
             .expect("program frame probe");
+    }
+    // The source starts its timeline only once the encoder is open, and the encoder keeps
+    // its first frames back; how long both take is up to the host. The program is steady
+    // once the encoder has delivered and is handed a frame less than one frame late.
+    let (steady_tx, steady) = mpsc::channel();
+    {
+        let (frames, pipeline) = (Arc::clone(&program_frames), pipeline.downgrade());
+        encoder
+            .static_pad("sink")
+            .expect("program encoder sink pad")
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let due = info.buffer().and_then(|buffer| buffer.pts());
+                let now = pipeline.upgrade().and_then(|p| p.current_running_time());
+                let on_time = due.zip(now).is_some_and(|(due, now)| {
+                    now.saturating_sub(due) < gst::ClockTime::SECOND / 30
+                });
+                if !on_time || frames.load(Ordering::Relaxed) == 0 {
+                    return gst::PadProbeReturn::Ok;
+                }
+                let _ = steady_tx.send(());
+                gst::PadProbeReturn::Remove
+            })
+            .expect("program steady probe");
     }
     let program_count = Arc::new(AtomicUsize::new(0));
     let program_sink = realized
@@ -301,7 +326,9 @@ fn preview_idle_return_and_program_isolation() {
     pipeline.set_state(gst::State::Playing).expect("PLAYING");
 
     // Let the program reach steady state, then sample the idle window.
-    std::thread::sleep(Duration::from_secs(1));
+    steady
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the program never ran in step with its clock");
     let idle_state = leg.encoder_state();
     let off = measure(&program_frames, &program_count, secs);
     assert_ne!(
