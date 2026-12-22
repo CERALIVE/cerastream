@@ -39,8 +39,8 @@
 //! GStreamer `srtsink`, so there is no element property in play here at all.)
 
 use std::io;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,7 @@ use gstreamer_app as gst_app;
 use cerastream_transport::Transport;
 
 use super::egress::EgressHandles;
+use super::hardware::VIDEO_SWITCH_NAME;
 use super::Session;
 
 /// How long to wait for EOS to travel the graph and leave `mpegtsmux` with a
@@ -173,6 +174,33 @@ pub(crate) fn drain_pipeline_eos(
     program_sink: &gst::Element,
     deadline: Instant,
 ) -> Result<DrainOutcome, EosUnconfirmed> {
+    drain_eos(pipeline, program_sink, deadline, dispatch_eos)
+}
+
+/// The same for a stream that ends for good while its input still waits in front of the
+/// program switches. An EOS at the sources would stay behind that input, and behind
+/// every idle input that is blocked, so it enters right after the switches instead.
+/// NULL stops the sources.
+fn drain_program_eos(
+    pipeline: &gst::Pipeline,
+    program_sink: &gst::Element,
+    deadline: Instant,
+) -> Result<DrainOutcome, EosUnconfirmed> {
+    drain_eos(pipeline, program_sink, deadline, |pipeline, appsink, _| {
+        end_program(pipeline, appsink)
+    })
+}
+
+fn drain_eos(
+    pipeline: &gst::Pipeline,
+    program_sink: &gst::Element,
+    deadline: Instant,
+    dispatch: fn(
+        &gst::Pipeline,
+        &gst_app::AppSink,
+        &mut super::capture_eos::Drain<'_>,
+    ) -> Option<DrainOutcome>,
+) -> Result<DrainOutcome, EosUnconfirmed> {
     let Ok(appsink) = program_sink.clone().downcast::<gst_app::AppSink>() else {
         return Ok(DrainOutcome::Skipped("program sink is not an appsink"));
     };
@@ -187,7 +215,7 @@ pub(crate) fn drain_pipeline_eos(
         .name("program-eos".into())
         .spawn(move || {
             let mut drain = super::capture_eos::Drain::begin(&pipeline);
-            let outcome = dispatch_eos(&pipeline, &appsink, &mut drain)
+            let outcome = dispatch(&pipeline, &appsink, &mut drain)
                 .unwrap_or_else(|| observe_eos(&appsink, deadline));
             drop(drain);
             drop((pipeline, appsink));
@@ -235,6 +263,38 @@ fn dispatch_eos(
     let sent = pipeline.send_event(gst::event::Eos::new());
     let replayed = drain.replay();
     (!(sent || replayed)).then_some(DrainOutcome::Skipped("pipeline refused the EOS event"))
+}
+
+/// Whatever still comes out of a switch afterwards is dropped there. If the switch heard
+/// that the program has ended, so would the queues in front of it, and `queue` then never
+/// answers a decoder that waits on it. The close of that decoder would hold up NULL.
+fn end_program(pipeline: &gst::Pipeline, appsink: &gst_app::AppSink) -> Option<DrainOutcome> {
+    if appsink.is_eos() {
+        return Some(DrainOutcome::Skipped("program sink already at EOS"));
+    }
+    let picture = pipeline
+        .by_name(VIDEO_SWITCH_NAME)
+        .and_then(|switch| switch.static_pad("src"));
+    let outputs: Vec<_> = picture
+        .into_iter()
+        .chain(super::audio_mix::program_outputs(pipeline))
+        .collect();
+    let refused = Arc::new(AtomicUsize::new(0));
+    for output in &outputs {
+        let refused = Arc::clone(&refused);
+        // Idle, so nothing is already past the probe when the program ends.
+        output.add_probe(gst::PadProbeType::IDLE, move |output, _| {
+            let data = gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST;
+            output.add_probe(data, |_, _| gst::PadProbeReturn::Drop);
+            let program = output.peer();
+            if !program.is_some_and(|program| program.send_event(gst::event::Eos::new())) {
+                refused.fetch_add(1, Ordering::AcqRel);
+            }
+            gst::PadProbeReturn::Remove
+        });
+    }
+    (refused.load(Ordering::Acquire) == outputs.len())
+        .then_some(DrainOutcome::Skipped("program refused the EOS event"))
 }
 
 /// Stage 2 — let the egress worker send the chunks the EOS flush just produced,
@@ -296,7 +356,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn teardown(&mut self) {
         self.cancel_reconnect();
-        let _ = self.unwind(None, || ());
+        let _ = self.unwind(None, false, || ());
     }
 
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
@@ -306,19 +366,24 @@ impl Session {
     /// Each of the three discard points is preceded by its bounded drain, so the
     /// stream ends on an access-unit boundary (see the module header).
     ///
+    /// `stream_ends` is false when a change goes on with the same stream: its viewers
+    /// still get the pictures that wait in front of the switch.
+    ///
     /// `overdue` reports native EOS work past its limit; this call then returns
     /// only once that work has, with the rest of the same unwind done.
     pub(super) fn teardown_retained(
         &mut self,
         kept: &super::mic_routes::CaptureRelease,
+        stream_ends: bool,
         overdue: impl FnOnce(),
     ) -> bool {
-        self.unwind(Some(kept), overdue)
+        self.unwind(Some(kept), stream_ends, overdue)
     }
 
     fn unwind(
         &mut self,
         kept: Option<&super::mic_routes::CaptureRelease>,
+        stream_ends: bool,
         overdue: impl FnOnce(),
     ) -> bool {
         let retain_egress = kept.is_some();
@@ -339,7 +404,13 @@ impl Session {
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
         // very pads EOS has to travel, so the flush cannot come after them.
-        let eos = match drain_pipeline_eos(&self.pipeline, &self.program_sink, eos_budget) {
+        // Only an SRT input waits long enough in front of the switch to miss the budget.
+        let drain = if stream_ends && self.srt.is_some() {
+            drain_program_eos
+        } else {
+            drain_pipeline_eos
+        };
+        let eos = match drain(&self.pipeline, &self.program_sink, eos_budget) {
             Ok(outcome) => outcome,
             Err(EosUnconfirmed::NotStarted(error)) => {
                 cerastream_core::jlog!(

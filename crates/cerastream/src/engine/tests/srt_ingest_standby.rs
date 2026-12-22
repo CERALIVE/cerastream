@@ -32,6 +32,9 @@ use super::{Engine, LEG_B, STANDBY_LEG_ID};
 #[path = "srt_return_output.rs"]
 mod return_output;
 
+#[path = "srt_stop_tail.rs"]
+mod stop_tail;
+
 #[path = "match_network.rs"]
 pub(super) mod match_network;
 

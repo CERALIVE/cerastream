@@ -825,6 +825,16 @@ pub(super) fn set_track_delays(pipeline: &gst::Pipeline, offset: i64) -> Result<
     Ok(())
 }
 
+/// What feeds the program of each track, behind every audio input, switch and mixer.
+pub(super) fn program_outputs(pipeline: &gst::Pipeline) -> impl Iterator<Item = gst::Pad> + '_ {
+    (1..=AUDIO_MIX_MAX_TRACKS)
+        .filter_map(|track| pipeline.by_name(&track_name(PROGRAM_LEVEL_ELEMENT, track)))
+        .filter_map(|level| {
+            let queue = level.static_pad("sink")?.peer()?.parent_element()?;
+            queue.static_pad("sink")?.peer()
+        })
+}
+
 pub(super) fn track_delay_pads(pipeline: &gst::Pipeline) -> Result<Vec<gst::Pad>, EngineError> {
     let mut pads = Vec::new();
     for track in 1..=AUDIO_MIX_MAX_TRACKS {

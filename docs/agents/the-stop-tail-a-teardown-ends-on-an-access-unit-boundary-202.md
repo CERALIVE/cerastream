@@ -18,7 +18,7 @@ landed on, and each now has a BOUNDED drain in front of it
 | 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 | `DRAIN_SEND_BUFFER_MS` = 300 |
 
 The requirement is a BOUNDARY, not byte-for-byte delivery: an AU-aligned
-truncation decodes clean. Six things are worth knowing before touching any of it.
+truncation decodes clean. Seven things are worth knowing before touching any of it.
 
 - **The configured tail waits share the teardown budget with the egress join.**
   `the_configured_tail_waits_and_egress_join_fit_the_teardown_budget` verifies
@@ -52,6 +52,18 @@ truncation decodes clean. Six things are worth knowing before touching any of it
   window is spent.** Nothing is leaving the socket in either state, so waiting
   only spends the budget; this is what keeps a stop DURING AN OUTAGE exactly as
   fast as it was before the drain existed.
+- **Stop on an SRT input ends the program behind the input switches.** [EXISTS;
+  host-verified, not yet run on a board] Both switches hold SRT pictures and sound for
+  the input's latency, which is longer than the 600 ms ceiling, and a blocked idle
+  input can hold its own source for almost as long. An EOS at the sources therefore ran
+  out of time, and two blocked idle inputs could pass the 1,500 ms native cutoff and
+  quarantine the stream. `drain_program_eos` sends it to the picture and to every
+  audio track right behind their switch or mixer instead. What still waits is dropped,
+  and NULL stops the sources. The switch must not hear that the program has ended:
+  it would tell the queues in front of it, and `queue` then drops a query without
+  answering it. A decoder that asked would wait for good, and hold up its close and NULL. Every other Stop, and every live change, keeps the EOS at
+  the sources. A change goes on with the same stream, so its viewers still get the
+  pictures that wait; on SRT its drain still runs to the ceiling.
 - **Video and audio failures are alternatives of ONE defect.** The cut lands in
   whichever elementary stream owned the final partial packet, so a run shows
   either a video `corrupt input packet` or an AAC `Input buffer exhausted`, never
