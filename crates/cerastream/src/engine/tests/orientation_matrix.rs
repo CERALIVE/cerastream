@@ -4,7 +4,7 @@ use super::*;
 pub(super) static DUAL: AtomicBool = AtomicBool::new(false);
 pub(super) static FAIL_NEXT: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
-fn pad(engine: &Engine, id: &str) -> Option<(String, i32, i32, gst::Fraction)> {
+pub(super) fn pad(engine: &Engine, id: &str) -> Option<(String, i32, i32, gst::Fraction)> {
     let inner = engine.inner.lock();
     let leg = inner
         .session

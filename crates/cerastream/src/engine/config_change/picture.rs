@@ -151,7 +151,7 @@ impl Engine {
             session.remember_running_cameras(&mut merged);
             (picture, merged)
         };
-        capture::orientation::apply_camera_delta(&mut params, delta, &cameras);
+        capture::orientation::apply_camera_delta(self.platform, &mut params, delta, &cameras)?;
         self.lock_output(&mut params)?;
         let input = self.picture_input(&params, &cameras)?;
         let intent = capture::capture_intent_from_pipeline(&params.pipeline)?;

@@ -152,6 +152,7 @@ pub(super) fn resolve_key(
                 id: device.id.clone(),
                 identity: identity.clone(),
                 family,
+                cleared: false,
                 resolution: frame.resolution.clone(),
                 framerate: frame.framerate,
             };

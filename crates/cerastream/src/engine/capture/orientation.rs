@@ -26,22 +26,31 @@ pub(crate) fn selected<'a>(
 }
 
 pub(crate) fn apply_camera_delta(
+    platform: HardwareKind,
     params: &mut StartParams,
     delta: &cerastream_ipc::messages::ChangeConfigParams,
     cameras: &[DiscoveredDevice],
-) {
+) -> Result<(), EngineError> {
+    let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
+    if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
+        if let (Some(None), Some(owner)) = (delta.input_mode, &mut params.orientation_owner) {
+            owner.cleared = true;
+            owner.running.clear();
+        }
+        return Ok(());
+    }
     let Some(device) = selected(params, cameras) else {
-        return;
+        return Ok(());
     };
     let Some(owner) = &mut params.orientation_owner else {
-        return;
+        return Ok(());
     };
     running::apply_delta(owner, delta, device);
     if !owns(&owner.id, &owner.identity, device) {
         if device.id == owner.id && delta.input_mode.is_none() {
             params.input_mode = None;
         }
-        return;
+        return Ok(());
     }
     owner.id.clone_from(&device.id);
     if delta.resolution.is_some() || delta.framerate.is_some() || delta.input_mode.is_some() {
@@ -53,9 +62,30 @@ pub(crate) fn apply_camera_delta(
     if delta.framerate.is_some() {
         owner.framerate = delta.framerate;
     }
-    if let Some(Some(mode)) = delta.input_mode {
-        owner.family = mode;
+    match delta.input_mode {
+        Some(Some(mode)) => (owner.family, owner.cleared) = (mode, false),
+        Some(None) => owner.cleared = true,
+        None => {}
     }
+    if owner.cleared {
+        // Open what a Start without a mode opens. The tuples this camera ran in
+        // belong to the old family; without them the Start's direction applies.
+        owner.running.retain(|c| !owns(&c.id, &c.identity, device));
+        let family = camera_family(platform, params, device)?;
+        params.orientation_owner =
+            family
+                .zip(params.orientation_owner.take())
+                .map(|(family, owner)| OrientationOwner {
+                    family,
+                    cleared: false,
+                    opened: None,
+                    ..owner
+                });
+        if params.orientation_owner.is_none() {
+            params.source_orientation = None;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn owns(id: &str, key: &Option<String>, device: &DiscoveredDevice) -> bool {
@@ -160,11 +190,12 @@ impl Engine {
     }
 }
 
-fn owner(
+/// The oriented family these settings open on `device`; `None` for raw video.
+fn camera_family(
     platform: HardwareKind,
     params: &StartParams,
     device: &DiscoveredDevice,
-) -> Result<Option<OrientationOwner>, EngineError> {
+) -> Result<Option<CaptureDeviceKind>, EngineError> {
     let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
     let kind = super::resolve_input_kind_in_mode(
         intent,
@@ -174,7 +205,15 @@ fn owner(
         super::requested_capture_mode(params.input_mode)?,
     )
     .map_err(|_| Unavailable)?;
-    let Some(family) = family(&kind) else {
+    Ok(family(&kind))
+}
+
+fn owner(
+    platform: HardwareKind,
+    params: &StartParams,
+    device: &DiscoveredDevice,
+) -> Result<Option<OrientationOwner>, EngineError> {
+    let Some(family) = camera_family(platform, params, device)? else {
         return Ok(None);
     };
     if !output_size::available(platform) {
@@ -186,6 +225,7 @@ fn owner(
         id: device.id.clone(),
         identity: identity(device),
         family,
+        cleared: false,
         resolution: params.resolution.clone(),
         framerate: params.framerate,
     }))

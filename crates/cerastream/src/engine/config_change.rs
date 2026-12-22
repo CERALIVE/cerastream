@@ -80,7 +80,7 @@ mod terminal;
 pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 
 use super::audio_mix::rebind::copy_bindings;
-use super::capture::{network_leg, CaptureIntent};
+use super::capture::{network_leg, orientation, CaptureIntent};
 use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_CAMERA, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
@@ -334,15 +334,18 @@ impl Engine {
                 if let Some(session) = self.inner.lock().session.as_ref() {
                     session.remember_running_cameras(&mut projection);
                 }
-                super::capture::orientation::apply_camera_delta(&mut projection, &delta, &cameras);
+                orientation::apply_camera_delta(self.platform, &mut projection, &delta, &cameras)?;
                 let input = self.picture_input(&projection, &cameras)?;
                 if let Some(device) = input.camera.as_ref() {
-                    super::capture::orientation::remember(&mut projection, device, input.exact);
+                    orientation::remember(&mut projection, device, input.exact);
                 }
-                merged
-                    .orientation_owner
-                    .clone_from(&projection.orientation_owner);
+            } else {
+                orientation::apply_camera_delta(self.platform, &mut projection, &delta, &[])?;
             }
+            merged
+                .orientation_owner
+                .clone_from(&projection.orientation_owner);
+            merged.source_orientation = projection.source_orientation;
         }
         let primary_input_id = if live_composition {
             self.inner

@@ -354,6 +354,8 @@ camera mode even when the camera also offers 1080x1920. The encoder can
 still produce 1920x1080. Apply and rollback use the family, dimensions and
 exact rate observed before decoding. A different requested capture family
 or a ceiling that excludes the running mode requires fresh negotiation.
+`input_mode: null` opens the camera's default family in the orientation given
+at Start. Omission and rollback keep the running family.
 
 When an oriented stream selects another USB camera, Apply checks that
 camera's own modes against the requested ceilings before teardown. This
