@@ -12,6 +12,8 @@ use cerastream_core::sources::InputKind;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::StopCause;
+use cerastream_ipc::messages::{ChangeConfigParams, ChangeConfigResult};
 use gstreamer::{self as gst, prelude::*};
 
 use super::reader_head;
@@ -190,6 +192,12 @@ fn play(port: u16) -> (Playing, mpsc::Receiver<usize>) {
     (playing, pictures)
 }
 
+/// Ends a gateway that answers every reader: one that only connects is its last.
+fn retire_gateway<T>(port: u16, gateway: std::thread::JoinHandle<T>) -> T {
+    drop(TcpStream::connect(("127.0.0.1", port)));
+    gateway.join().unwrap()
+}
+
 fn gateway() -> (TcpListener, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -291,7 +299,7 @@ fn a_reader_closed_while_it_waits_stays_closed() {
 #[test]
 fn the_end_of_a_served_stream_is_not_held_back() {
     let (listener, port) = gateway();
-    std::thread::spawn(move || {
+    let served = std::thread::spawn(move || {
         Reader::accept(&listener).unwrap().serve(&pictures(30));
         // `rtmpsrc` looks once more by itself before it ends.
         while Reader::accept(&listener).is_ok() {}
@@ -303,6 +311,8 @@ fn the_end_of_a_served_stream_is_not_held_back() {
         &[gst::MessageType::Eos, gst::MessageType::Error],
     );
     ended.expect("the end reaches the program");
+    drop(playing);
+    retire_gateway(port, served);
 }
 
 #[test]
@@ -349,16 +359,106 @@ async fn a_start_just_before_the_first_picture_succeeds() {
     served.join().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_with_nobody_publishing_fails_at_its_limit() {
-    let (listener, port) = gateway();
-    let (closing, closed) = mpsc::channel();
+fn refuse_every_reader(
+    listener: TcpListener,
+    closing: mpsc::Sender<Instant>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while let Ok(reader) = Reader::accept(&listener) {
             let _ = closing.send(Instant::now());
             drop(reader);
         }
+    })
+}
+
+type Change = tokio::task::JoinHandle<Result<ChangeConfigResult, EngineError>>;
+
+/// A running stream changes to RTMP. Unlike the graph of a first Start, one that fails here
+/// is told to end and gets time for it before it closes.
+async fn change(port: u16) -> (Arc<Engine>, Change) {
+    gst::init().unwrap();
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let left = parking_lot::Mutex::new(vec!["test", "rtmp", "test"]);
+    let owner = Arc::downgrade(&engine);
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = owner.upgrade().expect("engine owns its factory");
+        let pipeline = left.lock().pop().expect("one change and one way back");
+        let mut session =
+            engine.build_session_with_audio_backend(&params(pipeline), AudioBackend::Alsa)?;
+        session.transport = Arc::new(NullTransport);
+        if pipeline == "rtmp" {
+            dial(session.pipeline.upcast_ref(), port);
+        }
+        Ok(session)
+    }));
+    engine.start(params("test")).await.unwrap();
+    engine.known_good.lock().confirm_candidate();
+    let change = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let change = ChangeConfigParams {
+            pipeline: Some("rtmp".into()),
+            ..Default::default()
+        };
+        async move { engine.change_config(change).await }
     });
+    (engine, change)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_told_to_end_does_not_dial_again() {
+    let (listener, port) = gateway();
+    let gateway = std::thread::spawn(move || {
+        // Nothing comes until the change runs out of time and lets go of this reader.
+        let mut reader = Reader::accept(&listener).unwrap();
+        reader.wait_for("deleteStream").unwrap();
+        drop(reader);
+        std::iter::from_fn(|| Reader::accept(&listener).ok()).count()
+    });
+    let (engine, change) = change(port).await;
+    let _refused = change.await.unwrap();
+    let again = retire_gateway(port, gateway);
+    assert_eq!(again, 0, "dialed again after the change had failed");
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_calls_off_the_next_dial() {
+    let (listener, port) = gateway();
+    let (closing, closed) = mpsc::channel();
+    let gateway = refuse_every_reader(listener, closing);
+    let (engine, change) = change(port).await;
+    closed.recv_timeout(BOUND).expect("the first dial");
+    let stream = engine
+        .inner
+        .lock()
+        .legacy_stream
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let stopping = Instant::now();
+    let stopped = engine
+        .stop_targeted(stream, StopCause::Operator, None)
+        .await;
+    stopped.unwrap();
+    let _cancelled = change.await.unwrap();
+    engine.stop(None).await.unwrap();
+    retire_gateway(port, gateway);
+    // Closer than the wait before a dial, so this can only be one already on its way.
+    let on_its_way = super::rtmp_reader::REDIAL_WAIT / 2;
+    let late: Vec<_> = closed
+        .try_iter()
+        .map(|dialed| dialed.saturating_duration_since(stopping))
+        .filter(|after| *after > on_its_way)
+        .collect();
+    assert!(late.is_empty(), "dialed again after Stop: {late:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_nobody_publishing_fails_at_its_limit() {
+    let (listener, port) = gateway();
+    let (closing, closed) = mpsc::channel();
+    let gateway = refuse_every_reader(listener, closing);
     let started = Instant::now();
     let (_engine, refused) = start(port).await;
     let took = started.elapsed();
@@ -368,8 +468,11 @@ async fn a_start_with_nobody_publishing_fails_at_its_limit() {
         "{refused}"
     );
     assert!(took < Duration::from_secs(15), "{took:?}");
+    retire_gateway(port, gateway);
     let dials: Vec<_> = closed.try_iter().collect();
     assert!(dials.len() > 2, "it dials until then: {dials:?}");
+    let span = dials[dials.len() - 1] - dials[0];
+    assert!(span < Duration::from_secs(6), "and no longer: {span:?}");
     let paced = |pair: &[Instant]| pair[1] - pair[0] >= super::rtmp_reader::REDIAL_WAIT;
     assert!(dials.windows(2).all(paced), "and waits in between");
 }

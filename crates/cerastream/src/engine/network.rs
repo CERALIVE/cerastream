@@ -163,6 +163,15 @@ pub(super) fn reader_head(kind: &InputKind) -> Result<(gst::Element, gst::Elemen
     Ok((reader.upcast(), make("flvdemux")?))
 }
 
+/// This graph is given up: its RTMP reader must not dial again while it is taken down.
+pub(super) fn stop_redials(pipeline: &gst::Pipeline) {
+    for element in pipeline.children() {
+        if let Ok(reader) = element.downcast::<rtmp_reader::RtmpReader>() {
+            reader.retire();
+        }
+    }
+}
+
 /// An `srtsrc` CALLER pulling the pinned loopback MediaMTX URI: `auto-reconnect` on and
 /// `wait-for-connection` off, so the reader keeps dialing while nobody publishes. It
 /// does not wait between redials, so it belongs in a [`paced_reader::PacedReader`].

@@ -26,8 +26,9 @@ gateway are asymmetric:
 - MediaMTX closes a reader that comes before a publisher's first pictures, and
   `rtmpsrc` reports that as an error. `engine/network/rtmp_reader.rs` keeps it from the
   program and dials again every 250 ms until the first media. The 5 s limit of Start
-  ends the attempts. A connection that is refused is still reported at once, and a
-  publisher that leaves later still ends its input.
+  ends the attempts. A Start or change that is given up calls off the next dial before
+  its graph is taken down, so nothing dials while it closes. A connection that is refused
+  is still reported at once, and a publisher that leaves later still ends its input.
 - A reader gets its first picture from the next keyframe, within the same 5 s. A
   publisher that sends one every 2 s is always in time.
 

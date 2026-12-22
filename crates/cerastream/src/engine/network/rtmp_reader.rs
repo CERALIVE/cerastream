@@ -3,7 +3,8 @@
 //! The gateway closes a reader that arrives before a publisher's first pictures.
 //! `rtmpsrc` then reports a read error and an end of stream, and a Start fails at once.
 //! Until the first media this bin keeps both to itself, and `rtmpsrc` connects again in
-//! its next read. Whoever started the reader ends the attempts: they stop with it.
+//! its next read. Whoever started the reader ends the attempts: `stop_redials` in `network`
+//! calls off the next one as soon as the graph is given up, before it is taken down.
 //!
 //! A gateway that refuses the connection itself is a fault, and is still reported.
 
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use cerastream_ipc::error::EngineError;
 use gstreamer::{self as gst, glib, prelude::*, subclass::prelude::*};
+use parking_lot::Mutex;
 
 /// Short, because the first keyframe has to arrive within the same Start as well.
 pub(super) const REDIAL_WAIT: Duration = Duration::from_millis(250);
@@ -23,6 +25,7 @@ mod imp {
     pub struct RtmpReader {
         pub(super) served: AtomicBool,
         told: AtomicBool,
+        pub(super) retired: Mutex<bool>,
     }
 
     #[glib::object_subclass]
@@ -81,7 +84,7 @@ impl RtmpReader {
                 };
                 match event.type_() {
                     gst::EventType::Eos => {
-                        redial(pad);
+                        redial(pad, owner.clone());
                         gst::PadProbeReturn::Drop
                     }
                     // Only `redial` sends these, and nothing left this pad yet.
@@ -99,16 +102,27 @@ impl RtmpReader {
             .map_err(|error| EngineError::Internal(format!("expose RTMP reader: {error}")))?;
         Ok(reader)
     }
+
+    /// No attempt starts after this returns. One that is under way goes on.
+    pub(super) fn retire(&self) {
+        *self.imp().retired.lock() = true;
+    }
 }
 
-/// A flush makes a source that ended read again. It holds no lock while it waits, and a
-/// source that was closed meanwhile stays closed.
-fn redial(pad: &gst::Pad) {
+/// A flush makes a source that ended read again. The source has nothing under way then, so
+/// the flush is short and `retire` can wait for it.
+fn redial(pad: &gst::Pad, reader: glib::WeakRef<RtmpReader>) {
     if let Some(source) = pad.parent_element() {
-        source.call_async(|source| {
+        source.call_async(move |source| {
             std::thread::sleep(REDIAL_WAIT);
-            source.send_event(gst::event::FlushStart::new());
-            source.send_event(gst::event::FlushStop::new(true));
+            let Some(reader) = reader.upgrade() else {
+                return;
+            };
+            let retired = reader.imp().retired.lock();
+            if !*retired {
+                source.send_event(gst::event::FlushStart::new());
+                source.send_event(gst::event::FlushStop::new(true));
+            }
         });
     }
 }
