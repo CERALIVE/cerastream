@@ -21,3 +21,8 @@ export CERASTREAM_TEST_ENGINE="$PWD/target/debug/examples/ipc-echo-server"
   CERASTREAM_REQUIRE_ENGINE=1 bun test ./tests/client-live.test.ts)
 ```
 Use `CERASTREAM_E2E_SECS=5` for PR-fast soaks; unset it for release-full.
+
+`sources_hotplug` reports `SKIP` locally rather than changing kernel modules.
+Only the disposable Rust test slices set `CERASTREAM_CI_HOTPLUG=1` with `CI=true`.
+They install v4l2loopback and configure udev before the test loads the camera
+and unloads it to verify removal. Missing prerequisites fail the CI run.
