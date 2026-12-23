@@ -23,8 +23,10 @@ from typing import Final
 
 ROOT: Final = Path(__file__).resolve().parents[1]
 TEST: Final = "engine::memory_cycles::host_memory_cycles"
+# --workspace, not -p: the same Cargo features as `cargo nextest run --all`, so CI
+# reuses that test binary instead of compiling the engine again.
 COMMAND: Final = (
-    "cargo", "test", "--locked", "-p", "cerastream", "--bin", "cerastream",
+    "cargo", "test", "--locked", "--workspace", "--bin", "cerastream",
     TEST, "--", "--exact", "--ignored", "--nocapture",
 )
 SAMPLE: Final = re.compile(r"^MEMORY-SAMPLE cycle=(\d+) rss_kib=(\d+) elapsed_us=(\d+)$", re.MULTILINE)

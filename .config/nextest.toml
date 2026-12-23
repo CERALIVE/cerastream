@@ -27,6 +27,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # Real-host-audio tests also share exclusive ALSA PCMs: provider enumeration omits
 # a PCM while another process has it open. Both classes are pinned to one group;
 # nextest keeps running the rest of the suite in parallel around them.
+#
+# `priority` starts this group before the parallel tests. It drains one test at a time,
+# so started late it leaves every other slot idle at the end of the run. The
+# four-hour ALSA test takes every slot, so it goes first, before slots fill up.
 [test-groups]
 serial-integration = { max-threads = 1 }
 
@@ -39,6 +43,7 @@ filter = '''
   | binary_id(=cerastream::notify_integration)
 '''
 test-group = "serial-integration"
+priority = 50
 # A flaky timing miss under CI load retries up to twice (3 attempts total) before
 # failing; a deterministic pass still runs exactly once.
 retries = { backoff = "fixed", count = 2, delay = "2s" }
@@ -60,12 +65,14 @@ filter = '''
   | binary_id(=cerastream-core::sources_hotplug)
 '''
 test-group = "serial-integration"
+priority = 50
 
 # Real GStreamer graph transitions share host plugins and are timing-sensitive;
 # the injected clocks make a retry unnecessary, so failures remain first-attempt red.
 [[profile.default.overrides]]
 filter = 'test(capture_failover_matrix)'
 test-group = "serial-integration"
+priority = 50
 retries = 0
 
 # The synthetic-clock watchdog handles capture stalls. Keep a 10 min last-resort
@@ -73,6 +80,7 @@ retries = 0
 [[profile.default.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
 threads-required = "num-test-threads"
+priority = 100
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 # CI profile: report every failure in one run instead of stopping at the first, and
@@ -94,6 +102,7 @@ filter = '''
   | binary_id(=cerastream::notify_integration)
 '''
 test-group = "serial-integration"
+priority = 50
 retries = { backoff = "fixed", count = 2, delay = "2s" }
 slow-timeout = { period = "180s", terminate-after = 4 }
 
@@ -105,10 +114,12 @@ filter = '''
   | binary_id(=cerastream-core::sources_hotplug)
 '''
 test-group = "serial-integration"
+priority = 50
 
 [[profile.ci.overrides]]
 filter = 'test(capture_failover_matrix)'
 test-group = "serial-integration"
+priority = 50
 retries = 0
 
 # This one passes in CI without its device comparison and says so. nextest hides the
@@ -123,4 +134,5 @@ path = "junit.xml"
 [[profile.ci.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
 threads-required = "num-test-threads"
+priority = 100
 slow-timeout = { period = "60s", terminate-after = 10 }

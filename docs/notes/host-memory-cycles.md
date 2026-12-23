@@ -17,6 +17,7 @@ python3 scripts/check_memory_cycles.py check /tmp/cerastream-memory-unique-run
 Use a new output directory per run; existing transcripts are never overwritten.
 The CI Rust job runs this command separately from nextest, because a process-wide
 GStreamer tracer cannot run alongside unrelated tests in a shared libtest process.
+It selects `--workspace`, so CI reuses the test binary nextest has just built.
 It requires Linux procfs, the normal Rust/GStreamer build prerequisites,
 `fallbackswitch`, x264 and the MPEG-TS plugins. Missing prerequisites fail, not skip.
 

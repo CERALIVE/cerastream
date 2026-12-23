@@ -2,7 +2,7 @@
 
 ## CI CACHE CONTRACT
 
-`tests/ci/workflow-cache-contract.sh` is run by the Rust CI gate and must pass before
+`tests/ci/workflow-cache-contract.sh` is run by the `contracts` CI job and must pass before
 the workflow is accepted. `ceraui-client-live` caches `~/.bun/install/cache`
 with a key containing the runner OS and `.ceraui-src/bun.lock`. Rust build jobs
 cache `~/.cargo/registry`, `~/.cargo/git`, and `target/` with a Cargo.lock-derived key.

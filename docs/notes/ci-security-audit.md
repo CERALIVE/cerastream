@@ -10,7 +10,7 @@ medium findings. Line numbers refer to files in `.github/workflows/`.
 
 `unpinned-uses` (34): our policy keeps GitHub's `actions/*` on major tags.
 These tags can move. The cache contract also requires `actions/cache@v6`
-literally. All other action owners use full commit IDs. The Rust job runs
+literally. All other action owners use full commit IDs. The `contracts` job runs
 `tests/ci/third-party-action-pins.sh` to check those IDs and major comments.
 
 | File | Lines |
