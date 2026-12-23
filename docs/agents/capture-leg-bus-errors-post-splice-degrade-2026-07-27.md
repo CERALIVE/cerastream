@@ -83,6 +83,15 @@ registry never changing. Each link fails red when its half of the fix is removed
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md) §6.
 
+### Readiness probe close [EXISTS, host tests]
+
+After the 250 ms close guard, Start can wait for the same worker within
+the original two-second probe window or the earlier build deadline. Stop
+cuts into this wait. Only a confirmed NULL on the probe and all children
+frees the camera. Keep the original frame or failure verdict. A missing
+observation, panic or unconfirmed close cannot authorize another open.
+Live rejoins keep their shorter wait.
+
 ### Live source EOS [EXISTS]
 
 After a fatal read, `GstBaseSrc` can push EOS immediately after posting the

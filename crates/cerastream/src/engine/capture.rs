@@ -23,7 +23,7 @@ use super::encode::{link, make_from_spec};
 use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::mic_routes::CaptureRelease;
 use super::platform_plan::PlatformPlan;
-use super::probe::{resolve_leg_decoder, run_video_probe};
+use super::probe::{observe_then_close, release_unconfirmed, resolve_leg_decoder};
 
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
@@ -34,6 +34,9 @@ mod capture_source_audit_tests;
 /// Which concrete ingest [`InputKind`] a device resolves to under an intent, an
 /// output codec and an explicit capture-MODE family.
 pub(crate) mod default_resolution;
+#[cfg(test)]
+#[path = "capture/tests/guarded_close.rs"]
+mod guarded_close;
 pub(crate) mod hdmirx;
 pub(crate) mod orientation;
 mod probe_caps;
@@ -459,7 +462,20 @@ pub(crate) fn probe_capture_leg_spec(
     timeout: std::time::Duration,
     owner: Option<&CaptureRelease>,
 ) -> Result<LegReadiness, EngineError> {
-    run_capture_probe(build_capture_probe(leg)?, timeout, owner)
+    run_capture_probe(build_capture_probe(leg)?, timeout, owner, None)
+}
+
+pub(super) fn probe_start_leg(
+    leg: &GraphSpec,
+    owner: Option<&CaptureRelease>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<LegReadiness, EngineError> {
+    run_capture_probe(
+        build_capture_probe(leg)?,
+        super::capture_rebind::START_PROBE_TIMEOUT,
+        owner,
+        Some(cancelled),
+    )
 }
 
 fn build_capture_probe(leg: &GraphSpec) -> Result<(gst::Pipeline, gst_app::AppSink), EngineError> {
@@ -514,9 +530,12 @@ fn run_capture_probe(
     (pipeline, appsink): (gst::Pipeline, gst_app::AppSink),
     timeout: std::time::Duration,
     owner: Option<&CaptureRelease>,
+    start_cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<LegReadiness, EngineError> {
+    use std::time::Instant;
+    let probe_end = Instant::now() + timeout;
     let end = owner.and_then(CaptureRelease::build_deadline);
-    run_video_probe(&pipeline, owner, move |pipeline| {
+    let (readiness, released) = observe_then_close(&pipeline, owner, move |pipeline| {
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
         let sample_received = reached_playing && {
             let timeout = end.map_or(timeout, |end| {
@@ -545,7 +564,29 @@ fn run_capture_probe(
             sample_received,
             error,
         })
-    })
+    })?;
+    if released {
+        return Ok(readiness);
+    }
+    // Only Start can spend unused frame time on the same close. A rejoin
+    // must hand the outstanding worker back to supervision immediately.
+    let (Some(owner), Some(cancelled)) = (owner, start_cancelled) else {
+        return Err(release_unconfirmed(owner));
+    };
+    let until = end.map_or(probe_end, |end| end.min(probe_end));
+    let settled = owner.settle_probe(until, cancelled);
+    owner.admit()?;
+    if cancelled() {
+        return Err(EngineError::StartCancelled);
+    }
+    let now = Instant::now();
+    if end.is_some_and(|end| now >= end) {
+        return Err(super::change_policy::build_timeout());
+    }
+    if !settled || now >= until {
+        return Err(release_unconfirmed(Some(owner)));
+    }
+    Ok(readiness)
 }
 
 pub(crate) enum CaptureProbeOutcome<'a> {
@@ -854,14 +895,14 @@ mod tests {
         };
         let control = camera("width=160,height=120");
         assert!(matches!(
-            run_capture_probe(control, START_PROBE_TIMEOUT, None),
+            run_capture_probe(control, START_PROBE_TIMEOUT, None, None),
             Ok(LegReadiness::Playable)
         ));
         let wrong = camera("width=320,height=240");
         let start = std::time::Instant::now();
         let end = start + START_PROBE_TIMEOUT + Duration::from_millis(750);
         let owner = CaptureRelease::building(end, None);
-        let result = run_capture_probe(wrong, START_PROBE_TIMEOUT, Some(&owner));
+        let result = run_capture_probe(wrong, START_PROBE_TIMEOUT, Some(&owner), None);
         let finished = std::time::Instant::now();
         assert!(owner.release_all());
         assert!(

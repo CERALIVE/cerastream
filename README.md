@@ -8,7 +8,10 @@ of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
 [Program picture confirmation](docs/agents/picture.md) [EXISTS; host tests only].
 Start selects the requested camera before pictures can reach preview or
-the stream. A capture Start needs a camera. Once live, losing the last camera
+the stream.
+A capture Start needs a camera. If its readiness probe closes slowly, Start
+can use the remaining probe time but still requires a confirmed close.
+Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. If a settings
 change cannot be confirmed while the stream continues, the engine reports
 `rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
