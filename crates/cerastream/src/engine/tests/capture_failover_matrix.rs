@@ -38,6 +38,8 @@ use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
 mod backup;
 #[path = "capture_failover_progress.rs"]
 mod progress;
+#[path = "capture_renumber.rs"]
+mod renumber;
 
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 

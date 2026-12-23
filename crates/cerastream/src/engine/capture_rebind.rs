@@ -123,6 +123,20 @@ pub(super) struct SplicedCapture {
     pub codecs: BTreeMap<String, String>,
 }
 
+/// A route can move repeatedly while the adaptation origin still names
+/// the original node. Match the returning camera, not just its last slot.
+fn required_camera(
+    device: &DiscoveredDevice,
+    route: &str,
+    picked: Option<&str>,
+    restore: Option<&ActiveIntent>,
+) -> bool {
+    picked == Some(route)
+        || restore.is_some_and(|origin| {
+            origin.matches_route(route, &device.id, stable_identity(device).as_deref())
+        })
+}
+
 /// One resolution for the leg's codec and the device it holds. No selector
 /// lookup on a switch, when discovery may no longer list this camera.
 fn track_camera(
@@ -474,10 +488,7 @@ impl Engine {
         let restore = self.inner.lock().rate_adapt_origin.clone();
         for device in devices {
             capture_targets.insert(device.id.clone(), target.clone());
-            let required = picked == Some(&device.id)
-                || restore.as_ref().is_some_and(|origin| {
-                    origin.matches(&device.id, stable_identity(device).as_deref())
-                });
+            let required = required_camera(device, &device.id, picked, restore.as_ref());
             let (overrides, source_mode) = match build.probe_device(device, required) {
                 Ok(plan) => plan,
                 Err(cause) => {
@@ -798,12 +809,12 @@ impl Engine {
                     selected,
                     ..original
                 };
-                let required = restore.as_ref().is_some_and(|origin| origin.id == route_id)
-                    || session
-                        .rebind
-                        .as_ref()
-                        .and_then(|ctx| ctx.operator_active.as_ref())
-                        .is_some_and(|pick| pick.id == route_id);
+                let picked = session
+                    .rebind
+                    .as_ref()
+                    .and_then(|ctx| ctx.operator_active.as_ref())
+                    .map(|pick| pick.id.as_str());
+                let required = required_camera(device, route_id, picked, restore.as_ref());
                 // plan_rejoins matched the route's current identity. A prior
                 // occupant's orientation must not veto this camera's move.
                 let Ok((overrides, source_mode)) = source_build.probe_device(device, required)

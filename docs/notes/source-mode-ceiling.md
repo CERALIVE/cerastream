@@ -35,10 +35,13 @@ failure. Missing dimensions or rates, ranges, and incomplete lists still get
 the normal probe. A list or array that loses a range when converted to scalar
 rates is incomplete. A renumbered spare keeps the original request for later
 returns, not the smaller size or slower rate chosen for one open.
-The selected camera, bound presets, and a primary waiting
-to return after automatic adaptation keep their existing rules. A temporary
-backup's lower ceiling cannot disqualify that primary. Idle preview treats
-saved sizes as hints, not these ceilings.
+
+The selected camera, bound presets and the primary awaiting Restore are not
+unused spares. After adaptation, match the primary by stable identity across
+node changes. The backup's lower ceiling cannot disqualify it. A reused node
+number alone cannot transfer the preset or prove that the primary returned.
+Only the current open counts toward the three-second Restore dwell.
+Idle preview treats saved sizes as hints, not these ceilings.
 
 ## Composition
 

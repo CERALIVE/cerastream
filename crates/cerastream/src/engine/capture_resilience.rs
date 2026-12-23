@@ -179,6 +179,14 @@ pub(crate) struct ActiveIntent {
 }
 
 impl ActiveIntent {
+    /// A known different camera cannot inherit a role by reusing its node.
+    pub(super) fn matches_route(&self, route: &str, id: &str, identity: Option<&str>) -> bool {
+        match (self.stable_id.as_deref(), identity) {
+            (Some(want), Some(have)) => want == have,
+            _ => self.id == route || self.id == id,
+        }
+    }
+
     /// Whether a present device is the operator's intended source: the
     /// reboot-stable identity wins (survives a renumber), else the literal id.
     pub(crate) fn matches(&self, id: &str, stable_id: Option<&str>) -> bool {
@@ -292,6 +300,23 @@ pub(crate) fn plan_rejoins(
 }
 
 impl CaptureRebindCtx {
+    /// A node can be reused by another camera. Prefer the original route
+    /// only if its identity still agrees, otherwise require a unique move.
+    pub(super) fn current_route(&self, origin: &ActiveIntent) -> Option<&String> {
+        if let Some((id, identity)) = self.identities.get_key_value(&origin.id) {
+            if origin.matches_route(id, id, identity.as_deref()) {
+                return Some(id);
+            }
+        }
+        let stable = origin.stable_id.as_ref()?;
+        let mut routes = self
+            .identities
+            .iter()
+            .filter(|(_, identity)| identity.as_ref() == Some(stable));
+        let (id, _) = routes.next()?;
+        routes.next().is_none().then_some(id)
+    }
+
     /// Build the rebind context at start: leg params, the id→stable-id map, and the
     /// operator's intended active (the raw request, else first playable capture).
     #[allow(clippy::too_many_arguments)]
@@ -439,9 +464,20 @@ impl CaptureRebindCtx {
         &mut self,
         old_id: &str,
         device: &DiscoveredDevice,
-        build: OwnedCaptureLegBuild,
+        mut build: OwnedCaptureLegBuild,
     ) {
-        self.builds.remove(old_id);
+        // All switching recipes name the preset owner. Another job in this
+        // tick may have moved it since this job took its snapshot.
+        if let Some(current) = self.builds.remove(old_id) {
+            if current.selected.as_deref() != Some(old_id) {
+                build.selected = current.selected;
+            }
+        }
+        for recipe in self.builds.values_mut() {
+            if recipe.selected.as_deref() == Some(old_id) {
+                recipe.selected = Some(device.id.clone());
+            }
+        }
         self.identities.remove(old_id);
         self.lanes.remove(old_id);
         self.lanes.entry(device.id.clone()).or_default().reset();

@@ -179,10 +179,10 @@ pub(super) fn select(
         } else {
             session.preset_owner()
         },
-        rejoined: inner
-            .rate_adapt_origin
-            .as_ref()
-            .and_then(|origin| Some((origin.clone(), *ctx.committed_at.get(&origin.id)?))),
+        rejoined: inner.rate_adapt_origin.as_ref().and_then(|origin| {
+            let id = ctx.current_route(origin)?;
+            Some((origin.clone(), *ctx.committed_at.get(id)?))
+        }),
         failover: failover.cloned(),
         retain: if unconfirmed {
             retain
@@ -316,13 +316,14 @@ impl Route {
             // A settings rebuild is not another physical reconnect. Only
             // continue the dwell if this is still the same live primary.
             if let (Some((origin, since)), Some(ctx)) = (&self.rejoined, session.rebind.as_mut()) {
-                if session
-                    .legs
-                    .iter()
-                    .any(|leg| leg.is_capture && leg.id == origin.id)
-                    && ctx.identities.get(&origin.id) == Some(&origin.stable_id)
-                {
-                    ctx.committed_at.insert(origin.id.clone(), *since);
+                if let Some(id) = ctx.current_route(origin).filter(|id| {
+                    session
+                        .legs
+                        .iter()
+                        .any(|leg| leg.is_capture && leg.id == **id)
+                        && ctx.identities.get(*id) == Some(&origin.stable_id)
+                }) {
+                    ctx.committed_at.insert(id.clone(), *since);
                 }
             }
             if let Some(failover) = &self.failover {

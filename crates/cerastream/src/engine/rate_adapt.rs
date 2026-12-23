@@ -120,11 +120,16 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         return None;
                     }
                     let intended = inner.intent.intended.as_ref()?;
-                    let id = intended
+                    let requested = intended
                         .input_id
                         .as_ref()
                         .or(inner.intent.suspended_input_id.as_ref())?;
-                    let committed = session.rebind.as_ref()?.committed_at.get(id)?;
+                    let ctx = session.rebind.as_ref()?;
+                    let id = match &inner.rate_adapt_origin {
+                        Some(origin) => ctx.current_route(origin)?,
+                        None => requested,
+                    };
+                    let committed = ctx.committed_at.get(id)?;
                     if now.saturating_duration_since(*committed)
                         >= Duration::from_millis(RESUME_STABLE_DWELL_MS)
                         && !inner.operator_stop_matched()
@@ -132,7 +137,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                     {
                         inner.rate_adapt_restore_pending = true;
                         let mut primary = intended.clone();
-                        if primary.locked_size.is_some() {
+                        if id != requested || primary.locked_size.is_some() {
                             primary.input_id = Some(id.clone());
                         }
                         inner
@@ -247,17 +252,18 @@ pub(super) fn preserve_route(
     let Some(ctx) = session.rebind.as_mut() else {
         return;
     };
-    if ctx.builds.contains_key(&origin.id) {
+    if let Some(id) = ctx.current_route(origin).cloned() {
         // A rebuild may itself have reopened the primary before the next tick.
         if session
             .legs
             .iter()
-            .any(|leg| leg.is_capture && leg.id == origin.id)
+            .any(|leg| leg.is_capture && leg.id == id)
         {
-            ctx.committed_at
-                .entry(origin.id.clone())
-                .or_insert_with(Instant::now);
+            ctx.committed_at.entry(id).or_insert_with(Instant::now);
         }
+        return;
+    }
+    if ctx.builds.contains_key(&origin.id) {
         return;
     }
     let Some(build) = ctx.builds.get(&session.active).cloned() else {

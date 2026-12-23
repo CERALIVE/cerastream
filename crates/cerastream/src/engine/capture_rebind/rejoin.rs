@@ -186,6 +186,33 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
+                // A queued Restore proved the previous open, not the new one.
+                if inner
+                    .intent
+                    .pending
+                    .as_ref()
+                    .and_then(|request| request.restore_input_id.as_ref())
+                    == Some(&job.route_id)
+                {
+                    inner.intent.pending = None;
+                    inner.rate_adapt_restore_pending = false;
+                }
+                if job.route_id != job.device.id {
+                    // A failed Restore must recover on the backup's current node.
+                    let follow = |params: &mut cerastream_ipc::messages::StartParams| {
+                        if params.input_id.as_ref() == Some(&job.route_id) {
+                            params.input_id = Some(job.device.id.clone());
+                        }
+                    };
+                    if let Some(backup) = &mut inner.rate_adapt_projection {
+                        follow(backup);
+                    }
+                    if let Some(pending) = &mut inner.intent.pending {
+                        if pending.kind == cerastream_ipc::events::TransitionKind::Adapt {
+                            follow(&mut pending.projection);
+                        }
+                    }
+                }
                 self.follow_orientation_owner(&mut inner, job);
                 drop(inner);
                 edits.run(
