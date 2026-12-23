@@ -76,6 +76,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - Set `alsasrc` devices through `graph::properties::set_alsa_device`. Keep [PCM references](docs/SOURCES.md) separate from PipeWire names. Preserve [spool privacy](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md).
 - Missing capability/counter data means unknown, never zero or inferred support; hardware claims need real-board evidence.
 - Preview WebRTC reuses the shared encode; host ICE only by default, no shipped STUN/TURN.
+- Never gate program PLAYING on the [live preview's first frame](docs/PREVIEW.md).
 - Before releasing idle preview, retain the selected camera's discovery row through Start. Verify the same attachment, never a twin reusing its node. Never open the camera or stream graph before preview's bounded NULL acknowledgement; timeout is `preview-encoder-busy`.
 - Reader shutdown must not crash the engine. Use `rtmp2src`, never `rtmpsrc`; cancel redials before graph teardown.
 - Quarantine unresolved GStreamer teardown; never abandon still-owned pipelines or race replacement ownership.

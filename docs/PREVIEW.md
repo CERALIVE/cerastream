@@ -1,5 +1,11 @@
 ## Local preview (WebCodecs + WebRTC)
 
+With a viewer connected at Start, the live `preview_sink` uses `async=false`.
+Otherwise an early audio packet can leave the mux waiting for PLAYING while
+the video encoder waits for the mux to answer an allocation query. No frame
+can reach the preview tee to finish that transition. The program still
+requires [selected video](agents/picture.md); preview is not a readiness check.
+
 The shared preview fits the program inside 640x360, or 360x640 for a
 portrait program. A 1440x1080 program previews at 480x360. Without a shape
 request the preview keeps its original 640x360 box. The idle preview uses

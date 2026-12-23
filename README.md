@@ -8,7 +8,8 @@ of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
 [Program picture confirmation](docs/agents/picture.md) [EXISTS; host tests only].
 Start selects the requested camera before pictures can reach preview or
-the stream. The first MPEG-TS program map lists video and the attached
+the stream. It waits for program video, not the [preview's first frame](docs/PREVIEW.md).
+The first MPEG-TS program map lists video and the attached
 audio tracks so players can discover both even when one starts late.
 A capture Start needs a camera. If its readiness probe closes slowly, Start
 can use the remaining probe time but still requires a confirmed close.
