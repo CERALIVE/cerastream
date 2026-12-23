@@ -5,6 +5,11 @@ portrait program. A 1440x1080 program previews at 480x360. Without a shape
 request the preview keeps its original 640x360 box. The idle preview uses
 the last program shape in memory, separately from the camera mode.
 
+The preview canvas is at least 96 pixels wide and 68 pixels high to meet
+the RK3588 H.264 encoder and RGA fit limits. The scaler adds black bars
+instead of stretching the picture. A locked 1920x128 stream previews at
+640x68 and a 128x1920 stream at 96x640. The stream size stays locked.
+
 With the `source-orientation` feature the idle WebSocket accepts the current
 camera settings before the first stream. For example:
 
