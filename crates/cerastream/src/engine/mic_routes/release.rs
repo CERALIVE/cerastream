@@ -339,7 +339,11 @@ impl CaptureRelease {
         self.close_until(element, self.deadline(wait))
     }
 
-    fn close_until(&self, element: &impl IsA<gst::Element>, until: Instant) -> bool {
+    pub(in crate::engine) fn close_until(
+        &self,
+        element: &impl IsA<gst::Element>,
+        until: Instant,
+    ) -> bool {
         let root = element.upcast_ref();
         self.can_open();
         {
