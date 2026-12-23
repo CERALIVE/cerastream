@@ -256,6 +256,10 @@ impl Route {
         next.input_id.clone_from(&self.previous.input_id);
         if delta.picture_shape.is_some() || delta.resolution.is_some() {
             next.locked_size.clone_from(&intended.locked_size);
+            // Adapt may already have lowered the running tier before this edit.
+            if let Some(tier) = super::super::session::resolve_overrides(&next)?.resolution {
+                super::super::output_size::limit_to_backup(&mut next, tier)?;
+            }
         }
         if let Some(queued) = &mut self.queued_backup {
             *queued = limited(&next, queued)?;
