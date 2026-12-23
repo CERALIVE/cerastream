@@ -215,6 +215,9 @@ async fn exercise(
         (_, true) => size,
         ("tier", false) if vertical => "480x852",
         ("mixed" | "tier", false) => "852x480",
+        ("shape", false) if matches!(stage, BackupLive | Both | FrontOnly | RestoreQueued) => {
+            "1280x720"
+        }
         ("shape", false) => "1920x1080",
         _ => size,
     };
@@ -322,6 +325,57 @@ async fn while_adapted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn while_restoring() {
     matrix(&[FrontOnly, RestoreQueued]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shape_apply_limits_only_the_backup_before_and_after_adapt() {
+    use cerastream_ipc::messages::ChangeReceipt;
+    use ConfigChangePhase::{Applied, Reverted};
+
+    for stage in [AdaptQueued, BackupLive] {
+        for (shape, phase, rear, front) in [
+            ("widescreen", Reverted, "720x1280", "1080x1920"),
+            ("widescreen", Applied, "1280x720", "1920x1080"),
+            ("vertical", Applied, "720x1280", "1080x1920"),
+        ] {
+            let fixture = Fixture::new();
+            let transport = Arc::new(RejectOnce::default());
+            let pair = arrange(&fixture, stage, true, transport.clone()).await;
+            let engine = &pair.engine;
+            let stream = engine.inner.lock().current_stream().unwrap().0;
+            transport.0.store(phase == Reverted, Ordering::SeqCst);
+            let delta = json!({
+                "picture_shape":shape,"stream_id":stream,"attempt_id":"shape","receipt":true
+            });
+            let reply = engine
+                .change_config(serde_json::from_value(delta).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply.phase, phase, "{stage:?} {shape}: {reply:?}");
+            assert_eq!(reply.locked_size.as_deref(), Some(front));
+            assert_eq!(
+                engine
+                    .inner
+                    .lock()
+                    .stop_ledger
+                    .change
+                    .receipts
+                    .lookup(&stream, "shape"),
+                ChangeReceipt::Settled {
+                    phase,
+                    reason: reply.reason,
+                    locked_size: Some(front.into()),
+                }
+            );
+            if stage == AdaptQueued {
+                run_pending(engine).await;
+            }
+            pair.check("rear", rear, 30);
+            pair.restore(false).await;
+            pair.check("front", front, 30);
+            engine.stop(None).await.unwrap();
+        }
+    }
 }
 
 // A pending flag is not enough: execute the work or advance the dwell past
