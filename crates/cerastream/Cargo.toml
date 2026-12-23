@@ -47,6 +47,8 @@ signal-hook = "0.4"
 gstreamer = { version = "0.25", features = ["v1_22"] }
 gstreamer-app = { version = "0.25", features = ["v1_22"] }
 gstreamer-base = { version = "0.25", features = ["v1_22"] }
+# `glib` links GIO already. `engine/network/rtmp_line.rs` watches its connections.
+gio-sys = "0.22"
 gstreamer-video = { version = "0.25", features = ["v1_22"] }
 # The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }

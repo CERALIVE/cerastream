@@ -27,9 +27,15 @@ gateway are asymmetric:
   failed Start and change away from RTMP ends the read this way. GStreamer 1.26.2 to
   1.28.10 all do this, and 1.28 marks `rtmpsrc` as deprecated. `rtmp2src` ends a read under
   a lock and does not touch the connection for it.
-- Known limit of `rtmp2src`: closed before the gateway has answered `play`, it leaves that
-  socket and itself behind until the engine ends (`rtmpconnection.c` cancels the wrong
-  cancellable). Stop still finishes. MediaMTX answers within milliseconds.
+- `rtmp2src` loses a connection that is stopped before the gateway has answered `connect`,
+  `createStream` and `play`: the socket and the source stay behind until the engine ends.
+  `gst_rtmp_connection_set_cancellable` cancels the wrong object, in GStreamer 1.26.2 to
+  1.28.10 and on its main branch. Once the source has stopped, nothing outside can free
+  them, so the reader hangs up just before (`engine/network/rtmp_line.rs`). The source
+  then sees a closed connection and frees everything itself.
+- To find that socket, each reader connects to a name of its own, `rtmp-<n>.localhost`, and
+  GLib reports the connection made for it. GLib takes such a name for this machine without
+  a lookup, and tries `::1` before `127.0.0.1`. The gateway listens on both.
 - `rtmp2src` hands over each picture as soon as it has arrived. (`rtmpsrc` waited until a
   read was full, which made still pictures too late for the switch.)
 - `rtmp2src` counts in bytes by default. The reader sets it to time, so `flvdemux` keeps the

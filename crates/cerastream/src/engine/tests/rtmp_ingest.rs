@@ -13,7 +13,9 @@ use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::StopCause;
-use cerastream_ipc::messages::{ChangeConfigParams, ChangeConfigResult, TargetedStopOutcome};
+use cerastream_ipc::messages::{
+    ChangeConfigParams, ChangeConfigResult, StartParams, TargetedStopOutcome,
+};
 use gstreamer::{self as gst, prelude::*};
 
 use super::reader_head;
@@ -41,21 +43,35 @@ struct Reader(TcpStream);
 
 impl Reader {
     fn accept(listener: &TcpListener) -> std::io::Result<Self> {
+        Self::accept_until(listener, "play")
+    }
+
+    /// Answers everything before `last`, but not `last` itself.
+    fn accept_until(listener: &TcpListener, last: &str) -> std::io::Result<Self> {
         let (mut stream, _) = listener.accept()?;
         stream.set_read_timeout(Some(BOUND))?;
         stream.set_nodelay(true)?;
         let mut hello = [0; 1 + 1536];
         stream.read_exact(&mut hello)?;
+        if last == "hello" {
+            return Ok(Self(stream));
+        }
         stream.write_all(&[&[3][..], &[0; 1536], &hello[1..]].concat())?;
         stream.read_exact(&mut hello[1..])?;
 
         let mut reader = Self(stream);
         reader.wait_for("connect")?;
+        if last == "connect" {
+            return Ok(reader);
+        }
         // One chunk per message from here on.
         reader.send(1, 0, &0x00ff_ffff_u32.to_be_bytes())?;
         let ok = status("NetConnection.Connect.Success");
         reader.send(20, 0, &[text("_result"), number(1.0), vec![5], ok].concat())?;
         reader.wait_for("createStream")?;
+        if last == "createStream" {
+            return Ok(reader);
+        }
         let stream = [text("_result"), number(2.0), vec![5], number(1.0)];
         reader.send(20, 0, &stream.concat())?;
         reader.wait_for("play")?;
@@ -155,8 +171,28 @@ fn source(root: &gst::Bin) -> gst::Element {
 }
 
 fn dial(root: &gst::Bin, port: u16) {
-    let location = format!("rtmp://127.0.0.1:{port}/publish/live");
-    source(root).set_property("location", location);
+    source(root).set_property("port", i32::from(port));
+}
+
+/// The sockets of this process that still lead to the gateway.
+fn open_sockets(port: u16) -> usize {
+    let held: Vec<_> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| std::fs::read_link(fd.unwrap().path()).ok())
+        .collect();
+    let peer = format!(":{port:04X}");
+    ["/proc/self/net/tcp", "/proc/self/net/tcp6"]
+        .iter()
+        .flat_map(|table| {
+            let table = std::fs::read_to_string(table).unwrap();
+            table.lines().map(String::from).collect::<Vec<_>>()
+        })
+        .filter(|row| {
+            let columns: Vec<_> = row.split_whitespace().collect();
+            let socket = format!("socket:[{}]", columns[9]);
+            columns[2].ends_with(&peer) && held.iter().any(|fd| fd.as_os_str() == &socket[..])
+        })
+        .count()
 }
 
 struct Playing(gst::Pipeline);
@@ -300,6 +336,47 @@ fn a_reader_closed_while_it_waits_stays_closed() {
     assert_eq!(dialed.kind(), std::io::ErrorKind::WouldBlock);
 }
 
+/// The gateway stops answering, wherever it was, and keeps its side open. Nobody else can
+/// end these connections.
+#[test]
+fn a_reader_given_up_while_the_gateway_stalls_leaves_nothing_open() {
+    let (listener, port) = gateway();
+    let (gone, released) = mpsc::channel();
+    let mut stalled = Vec::new();
+    for last in ["hello", "connect", "createStream", "play"].repeat(3) {
+        let (playing, _out) = play(port);
+        stalled.push(Reader::accept_until(&listener, last).unwrap());
+        let gone = gone.clone();
+        source(playing.0.upcast_ref()).add_weak_ref_notify(move || {
+            let _ = gone.send(());
+        });
+        playing.0.send_event(gst::event::Eos::new());
+    }
+    assert_eq!(open_sockets(port), 0, "of {} readers", stalled.len());
+    for _ in &stalled {
+        released.recv_timeout(BOUND).expect("a source is let go of");
+    }
+}
+
+/// A Stop can come while the source is still connecting.
+#[test]
+fn a_connection_made_after_the_hang_up_ends_at_once() {
+    gst::init().unwrap();
+    let (listener, port) = gateway();
+    let source = gst::ElementFactory::make("rtmp2src")
+        .property("port", i32::from(port))
+        .build()
+        .unwrap();
+    let line = super::rtmp_line::Line::of(&source);
+    line.hang_up();
+    source.set_state(gst::State::Paused).unwrap();
+    let (mut made, _) = listener.accept().unwrap();
+    made.set_read_timeout(Some(BOUND)).unwrap();
+    std::io::copy(&mut made, &mut std::io::sink()).expect("the connection ends");
+    source.set_state(gst::State::Null).unwrap();
+    assert_eq!(open_sockets(port), 0);
+}
+
 /// The gateway stops in the middle of a picture. Whoever closes the reader, first with an
 /// end of stream like a Stop, must not depend on what its own thread is still waiting for.
 #[test]
@@ -317,6 +394,8 @@ fn a_reader_closes_in_the_middle_of_a_picture() {
     let (playing, out) = play(port);
     out.recv_timeout(BOUND).expect("the reader is served");
     let _silent = served.join().unwrap();
+    // A graph that is quarantined is closed, but not freed.
+    let _held = playing.0.clone();
     let (closed, close) = mpsc::channel();
     std::thread::spawn(move || {
         playing.0.send_event(gst::event::Eos::new());
@@ -324,6 +403,7 @@ fn a_reader_closes_in_the_middle_of_a_picture() {
         let _ = closed.send(());
     });
     close.recv_timeout(BOUND).expect("the reader closes");
+    assert_eq!(open_sockets(port), 0);
 }
 
 /// Only the next Start brings back a publisher that left.
@@ -358,7 +438,7 @@ fn the_reader_passes_the_rk3588_audit() {
     audit.violation().unwrap();
 }
 
-async fn start(port: u16) -> (Arc<Engine>, Result<(), EngineError>) {
+fn rtmp_engine(port: u16) -> (Arc<Engine>, StartParams) {
     gst::init().unwrap();
     let mut request = params("rtmp");
     request.resolution = Some("852x480".into());
@@ -371,8 +451,32 @@ async fn start(port: u16) -> (Arc<Engine>, Result<(), EngineError>) {
         dial(session.pipeline.upcast_ref(), port);
         Ok(session)
     }));
+    (engine, request)
+}
+
+async fn start(port: u16) -> (Arc<Engine>, Result<(), EngineError>) {
+    let (engine, request) = rtmp_engine(port);
     let started = engine.start(request).await.map(|_| ());
     (engine, started)
+}
+
+/// An operator's Stop of whatever the engine is doing.
+async fn stop_now(engine: &Engine) {
+    let stream = engine
+        .inner
+        .lock()
+        .legacy_stream
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let stopped = engine
+        .stop_targeted(stream, StopCause::Operator, None)
+        .await;
+    assert_eq!(
+        stopped.unwrap().outcome,
+        Some(TargetedStopOutcome::Released)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -452,14 +556,15 @@ async fn change(port: u16) -> (Arc<Engine>, Change) {
     (engine, change)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reader_told_to_end_does_not_dial_again() {
+/// Nothing comes until the change runs out of time and lets go of this reader.
+async fn a_change_that_fails_dials_once(answered: bool) {
     let (listener, port) = gateway();
     let gateway = std::thread::spawn(move || {
-        // No picture comes until the change runs out of time and lets go of this reader.
         let mut reader = Reader::accept(&listener).unwrap();
-        reader.serve(&[]);
-        std::io::copy(&mut reader.0, &mut std::io::sink()).unwrap();
+        if answered {
+            reader.serve(&[]);
+        }
+        std::io::copy(&mut reader.0, &mut std::io::sink()).expect("the reader lets go");
         drop(reader);
         std::iter::from_fn(|| Reader::accept(&listener).ok()).count()
     });
@@ -471,6 +576,38 @@ async fn a_reader_told_to_end_does_not_dial_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reader_told_to_end_does_not_dial_again() {
+    a_change_that_fails_dials_once(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_told_to_end_before_a_picture_does_not_dial_again() {
+    a_change_that_fails_dials_once(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_starts_leave_no_socket_open() {
+    let (listener, port) = gateway();
+    let listener = Arc::new(listener);
+    let (engine, request) = rtmp_engine(port);
+    // This direct caller needs the same Stop publication runner as IpcServer.
+    Arc::clone(&engine).serving();
+    let mut stalled = Vec::new();
+    for _ in 0..5 {
+        let starting = tokio::spawn({
+            let (engine, request) = (Arc::clone(&engine), request.clone());
+            async move { engine.start(request).await.map(|_| ()) }
+        });
+        let gateway = Arc::clone(&listener);
+        let reader = tokio::task::spawn_blocking(move || Reader::accept(&gateway));
+        stalled.push(reader.await.unwrap().unwrap());
+        stop_now(&engine).await;
+        starting.await.unwrap().expect_err("the Start is cancelled");
+    }
+    assert_eq!(open_sockets(port), 0, "of {} Starts", stalled.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stop_calls_off_the_next_dial() {
     let (listener, port) = gateway();
     let (closing, closed) = mpsc::channel();
@@ -479,22 +616,8 @@ async fn a_stop_calls_off_the_next_dial() {
     // This direct caller needs the same Stop publication runner as IpcServer.
     Arc::clone(&engine).serving();
     closed.recv_timeout(BOUND).expect("the first dial");
-    let stream = engine
-        .inner
-        .lock()
-        .legacy_stream
-        .as_ref()
-        .unwrap()
-        .id
-        .clone();
     let stopping = Instant::now();
-    let stopped = engine
-        .stop_targeted(stream, StopCause::Operator, None)
-        .await;
-    assert_eq!(
-        stopped.unwrap().outcome,
-        Some(TargetedStopOutcome::Released)
-    );
+    stop_now(&engine).await;
     let _cancelled = change.await.unwrap();
     engine.stop(None).await.unwrap();
     retire_gateway(port, gateway);

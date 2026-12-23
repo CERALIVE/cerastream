@@ -29,6 +29,7 @@ pub(in crate::engine) mod paced_reader;
 #[cfg(test)]
 #[path = "tests/rtmp_ingest.rs"]
 mod rtmp_ingest_tests;
+mod rtmp_line;
 mod rtmp_reader;
 pub(in crate::engine) mod srt_unit;
 pub(in crate::engine) mod standby;

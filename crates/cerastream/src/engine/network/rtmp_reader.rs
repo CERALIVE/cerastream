@@ -11,15 +11,19 @@
 //! Never `rtmpsrc` here. To end a read, it closes its librtmp session on the thread that
 //! asks, while its own thread still uses it. If the gateway closes at that moment too, both
 //! free the same tables and the engine crashes. If the gateway says nothing, the read does
-//! not end, and a Stop waits for it. `rtmp2src` ends its reads under a lock.
+//! not end, and a Stop waits for it. `rtmp2src` ends its reads under a lock. It does lose a
+//! connection that is not answered yet, so this bin hangs up first: see `rtmp_line`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use cerastream_ipc::error::EngineError;
 use gstreamer::{self as gst, glib, prelude::*, subclass::prelude::*};
 use gstreamer_base::{prelude::*, BaseSrc};
 use parking_lot::Mutex;
+
+use super::rtmp_line::Line;
 
 /// Short, because the first keyframe has to arrive within the same Start as well.
 pub(super) const REDIAL_WAIT: Duration = Duration::from_millis(250);
@@ -32,6 +36,7 @@ mod imp {
         pub(super) served: AtomicBool,
         told: AtomicBool,
         pub(super) retired: Mutex<bool>,
+        pub(super) line: OnceLock<Arc<Line>>,
     }
 
     #[glib::object_subclass]
@@ -52,6 +57,11 @@ mod imp {
             // `redial` must not start the source again once this bin has closed it.
             if transition == gst::StateChange::PausedToReady {
                 self.obj().retire();
+                // The source reports the hang-up, but it does not dial again for it.
+                self.told.store(true, Ordering::Release);
+                if let Some(line) = self.line.get() {
+                    line.hang_up();
+                }
             }
             self.parent_change_state(transition)
         }
@@ -88,6 +98,7 @@ impl RtmpReader {
             .ok_or_else(|| EngineError::Internal("RTMP reader is not a source".to_string()))?
             .set_format(gst::Format::Time);
         let reader: Self = glib::Object::new();
+        let line = Arc::clone(reader.imp().line.get_or_init(|| Line::of(source)));
         reader
             .add(source)
             .map_err(|error| EngineError::Internal(format!("add RTMP reader: {error}")))?;
@@ -102,12 +113,14 @@ impl RtmpReader {
                     if let Some(reader) = owner.upgrade() {
                         reader.imp().served.store(true, Ordering::Release);
                     }
+                    // `rtmp2src` ends the connection of a stream it plays by itself.
+                    line.free();
                     return gst::PadProbeReturn::Remove;
                 };
                 if event.type_() != gst::EventType::Eos {
                     return gst::PadProbeReturn::Ok;
                 }
-                redial(pad, owner.clone());
+                redial(pad, owner.clone(), Arc::clone(&line));
                 gst::PadProbeReturn::Drop
             },
         );
@@ -125,9 +138,9 @@ impl RtmpReader {
     }
 }
 
-/// Only a source that starts anew connects again. It has nothing under way when it ended,
-/// so this is short and `retire` can wait for it.
-fn redial(pad: &gst::Pad, reader: glib::WeakRef<RtmpReader>) {
+/// Only a source that starts anew connects again. Nothing here waits for the gateway, so
+/// `retire` can wait for it.
+fn redial(pad: &gst::Pad, reader: glib::WeakRef<RtmpReader>, line: Arc<Line>) {
     if let Some(source) = pad.parent_element() {
         source.call_async(move |source| {
             std::thread::sleep(REDIAL_WAIT);
@@ -135,10 +148,14 @@ fn redial(pad: &gst::Pad, reader: glib::WeakRef<RtmpReader>) {
                 return;
             };
             let retired = reader.imp().retired.lock();
-            if !*retired
-                && (source.set_state(gst::State::Ready).is_err()
-                    || source.sync_state_with_parent().is_err())
-            {
+            if *retired {
+                return;
+            }
+            // An end of stream sent from outside can come while the source still connects.
+            line.hang_up();
+            let stopped = source.set_state(gst::State::Ready);
+            line.free();
+            if stopped.is_err() || source.sync_state_with_parent().is_err() {
                 cerastream_core::jlog!(Warning, "RTMP input could not dial again");
             }
         });
