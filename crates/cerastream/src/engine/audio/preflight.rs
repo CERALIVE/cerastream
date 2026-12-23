@@ -29,7 +29,7 @@ use gstreamer::prelude::*;
 use cerastream_ipc::error::EngineError;
 
 use super::super::encode::{link, make};
-use super::super::mic_routes::CaptureRelease;
+use super::super::mic_routes::{CaptureRelease, RELEASE_WAIT};
 use super::{program_audio_source_spec, AudioSourceFactory};
 use cerastream_core::config::AudioBackend;
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
@@ -191,7 +191,11 @@ fn probe_pipewire(
 
     owner.retain(pipeline);
     let admission = safety.clone();
-    let playing = owner.transition_until(pipeline, deadline, move |element| {
+    // A preceding mix input may have consumed the entire wait. Still try
+    // PLAYING and check its state immediately, as before. The worker and
+    // close share the same outer cutoff; neither extends the buffer wait.
+    let cutoff = deadline + RELEASE_WAIT;
+    let playing = owner.transition_until(pipeline, cutoff, move |element| {
         if admission.admit().is_err() || element.set_state(gst::State::Playing).is_err() {
             return false;
         }
@@ -200,17 +204,16 @@ fn probe_pipewire(
             u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
         ));
         status.is_ok() && current == gst::State::Playing
-    });
-    let delivered = playing == Some(true)
-        && delivery
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .is_ok()
-        && Instant::now() < deadline;
+    }) == Some(true);
+    if playing {
+        // Only the program bridge decides whether delivery is timely.
+        let _ = delivery.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
     // Even on timeout the clear may still be outstanding. Keep the worker
     // and pipeline with the launch owner until NULL is confirmed.
-    let closed = owner.close(pipeline);
+    let closed = owner.close_until(pipeline, cutoff.min(owner.deadline(RELEASE_WAIT)));
     safety.admit()?;
-    Ok(delivered && closed)
+    Ok(playing && closed)
 }
 
 pub(in crate::engine) fn probe_verified_audio(

@@ -13,8 +13,10 @@ branch uses the same constructor for bounded preflight, attach, and rebuild. Bot
 backends keep the three-second open budget. The PipeWire preflight normalizes the
 source through `audioconvert → audioresample →` the program's fixed S16LE/48 kHz/
 stereo caps before `fakesink`; the ALSA preflight keeps its direct source→sink graph.
-Ordinary PipeWire Start requires a first normalized buffer within that same
-budget and a [confirmed probe close](../agents/audio-switching-phase-1-5.md).
+Ordinary PipeWire Start waits for a first normalized buffer within that
+same budget to protect [probe close](../agents/audio-switching-phase-1-5.md).
+PLAYING and a confirmed close suffice even if no buffer arrives. The
+program bridge checks delivery independently.
 PipeWire probes through the daemon's node registry; it never raw-opens ALSA, and an
 explicit selection with no live node requests at most one card re-enumeration
 when the kernel still lists that card and the image helper is executable.

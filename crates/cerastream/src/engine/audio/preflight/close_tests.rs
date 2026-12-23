@@ -211,7 +211,7 @@ fn delivered_audio_does_not_excuse_an_unconfirmed_close() {
 }
 
 #[test]
-fn playing_without_audio_is_only_enough_for_alsa() {
+fn playing_without_audio_passes_after_clean_close_on_both_backends() {
     gst::init().unwrap();
     for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
         let start = Instant::now();
@@ -226,10 +226,75 @@ fn playing_without_audio_is_only_enough_for_alsa() {
                     .upcast())
             }),
         );
-        assert!(start.elapsed() < LIMIT);
-        match backend {
-            AudioBackend::Alsa => result.unwrap(),
-            AudioBackend::Pipewire => assert!(matches!(result, Err(EngineError::ParamsInvalid(_)))),
+        result.unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < LIMIT);
+        if backend == AudioBackend::Pipewire {
+            assert!(
+                elapsed >= Duration::from_millis(100),
+                "closed before the grace period"
+            );
         }
     }
+}
+
+fn open_after_quiet_probe(remaining: Duration, bridge_delivers: bool) -> Result<(), EngineError> {
+    use super::super::{
+        build_pipewire_capture_bridge, fix_clock, pipewire_program_source, ResolvedAudioDevice,
+    };
+
+    gst::init().unwrap();
+    let backend = AudioBackend::Pipewire;
+    let target = "slow";
+    let probe = gstreamer_app::AppSrc::builder().is_live(true).build();
+    let first = probe.clone();
+    // Card recovery has left only a short grace period. No PCM is available
+    // on this open. The independent program open must still get its chance.
+    probe_audio_open_with_factory(
+        backend,
+        target,
+        remaining,
+        Arc::new(move |_| Ok(first.clone().upcast())),
+    )
+    .expect("a PLAYING probe closed at NULL must not veto the program open");
+    assert_eq!(probe.current_state(), gst::State::Null);
+    let program = gst::Pipeline::new();
+    fix_clock(&program);
+    let input = pipewire_program_source(&program, "receiver")?;
+    let device = ResolvedAudioDevice::new(backend, target, target);
+    let factory: Arc<AudioSourceFactory> = Arc::new(move |_| {
+        let source = make(if bridge_delivers {
+            "audiotestsrc"
+        } else {
+            "appsrc"
+        })?;
+        source.set_property("is-live", true);
+        Ok(source)
+    });
+    let _bridge = build_pipewire_capture_bridge(
+        &device,
+        &program_audio_source_spec(backend, target),
+        factory,
+        &input,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn slow_microphone_can_deliver_on_the_program_open() {
+    open_after_quiet_probe(Duration::from_millis(100), true).unwrap();
+}
+
+#[test]
+fn earlier_mix_input_can_use_up_the_wait_but_not_veto_an_immediate_open() {
+    open_after_quiet_probe(Duration::ZERO, true).unwrap();
+}
+
+#[test]
+fn still_quiet_microphone_is_refused_by_the_program_bridge() {
+    let error = open_after_quiet_probe(Duration::from_millis(100), false).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        audio_device_unavailable(AudioBackend::Pipewire, "slow").to_string()
+    );
 }

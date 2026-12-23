@@ -80,7 +80,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - Before releasing idle preview, retain the selected camera's discovery row through Start. Verify the same attachment, never a twin reusing its node. Never open the camera or stream graph before preview's bounded NULL acknowledgement; timeout is `preview-encoder-busy`.
 - Reader shutdown must not crash the engine. Use `rtmp2src`, never `rtmpsrc`; cancel redials before graph teardown.
 - Quarantine unresolved GStreamer teardown; never abandon still-owned pipelines or race replacement ownership.
-- Ordinary PipeWire [preflight](docs/agents/audio-switching-phase-1-5.md) needs audio and confirmed release. Keep ALSA independent of buffer arrival.
+- Ordinary PipeWire [preflight](docs/agents/audio-switching-phase-1-5.md) waits for audio only to protect close. Require PLAYING and confirmed release, not delivery. Keep ALSA independent of buffer arrival.
 - Admit live camera-swap steps separately; same-node inventory DV reads get bounded grace before NULL and never claim capture.
 - No engine await in IPC inbound select!; no engine mutex held across bounded GStreamer probes.
 - Release from canonical main SHA only; immutable tags, target-suite containers, suite-coupled plugin pin and both ELF GLIBC gates.

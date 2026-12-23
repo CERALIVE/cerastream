@@ -130,8 +130,9 @@ With Adaptive or AIMD, editing bitrate limits preserves the controller's
 response to congestion. A higher minimum can still raise the target.
 
 Use the audio identifiers returned by `list-devices`. PipeWire names pass
-through unchanged. Before opening the program microphone, ordinary Start
-checks for a [first PipeWire buffer and confirmed close](docs/agents/audio-switching-phase-1-5.md).
+through unchanged. The [PipeWire check](docs/agents/audio-switching-phase-1-5.md)
+can finish before audio arrives. Once the check closes, the program
+microphone gets its own chance to deliver audio.
 The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts
 ordinary hardware and plugin names without a fixed list of models.
