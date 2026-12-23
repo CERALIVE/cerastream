@@ -228,6 +228,25 @@ fn clean_probe_does_not_admit_truncated_buffers_on_live_reopen() {
 }
 
 #[test]
+fn truncated_scan_then_split_soi_keeps_the_next_picture() {
+    let good = jpeg(WIDE);
+    let truncated = good[..good.len() - 2].to_vec();
+    replay_at(
+        WIDE,
+        WIDE,
+        vec![truncated, good[..1].to_vec(), good[1..].to_vec(), good],
+        &[1, 3],
+    );
+}
+
+#[test]
+fn stale_and_matching_pictures_can_share_the_opening_buffer() {
+    let good = jpeg(WIDE);
+    let packed = [jpeg((1280, 720)), good.clone()].concat();
+    replay_at(WIDE, WIDE, vec![packed, good], &[0, 1]);
+}
+
+#[test]
 fn repeated_fragments_keep_the_first_fragment_timestamp() {
     let good = jpeg(WIDE);
     for at in [good.len() - 2, 1, 5, good.len() / 2, good.len() - 1] {
