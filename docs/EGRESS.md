@@ -48,10 +48,20 @@ connection can still replay earlier retained records, then the marked suffix.
 Records already handed to disk stay outside the RAM replay window.
 
 **Early detection.** An `SRTO_SNDDATA` depth of at least 200 packets and ten
-unchanged RTT samples can pause sends before one fails. Falling depth or
-increasing peer feedback resets the stale run. If the worker reports the link
-down and reconnect is not terminal, an unsent backlog older than the RAM window
-also engages the configured spool. Congestion alone does not.
+unchanged RTT samples 20 ms apart can trigger a link-down alarm. Falling
+depth or increasing peer feedback resets the stale run.
+
+- **No disk spool (default):** keep sending on the original socket. Accepted
+  media counts for liveness but cannot clear `down` or announce a resume
+  until the peer's ACK + NAK count rises. Continue without rewind. Every
+  SRT socket waits at most 250 ms per send on a full buffer (`SRTO_SNDTIMEO`).
+  Retry the same bytes so libsrt can drop late packets and make room.
+  Stop retrying on acceptance, a real error, Stop or retirement. Only a real
+  error triggers reconnect.
+- **Disk spool configured:** pause sends and recheck once after 1000 ms.
+  Keep the socket if the queue shrank, otherwise replace it. There is no
+  send timeout. While down and not terminal, an unsent backlog older than
+  the RAM window also engages the spool. Congestion alone does not.
 
 **Replay.** After recovery, `drain_spool` calls `drain_step` in 50 ms slices,
 moving new RAM data to the disk tail between slices. The worker checks time

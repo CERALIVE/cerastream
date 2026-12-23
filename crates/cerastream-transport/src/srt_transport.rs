@@ -153,6 +153,10 @@ impl SrtHandle {
                     // whose strong_count > 1.
                     match unsafe { srt::send(*socket, part) } {
                         Ok(n) => sent += n as usize,
+                        Err(srt::SEND_TIMED_OUT) if sent == 0 => {
+                            return Err(TransportError::SendBufferFull)
+                        }
+                        Err(srt::SEND_TIMED_OUT) => return Ok(sent),
                         Err(code) => return Err(TransportError::Send(code)),
                     }
                 }

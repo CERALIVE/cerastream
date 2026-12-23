@@ -343,7 +343,11 @@ pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> 
             } else if handles.terminal.load(Ordering::Acquire) {
                 Some(DrainOutcome::Skipped("reconnect window spent"))
             } else if handles.down.load(Ordering::Acquire) {
-                Some(DrainOutcome::Skipped("egress is down"))
+                // Doubt may have started after the first flag read, or ended
+                // after we saw down. Only skip if the link is still unusable.
+                (!handles.reconnect_in_flight.load(Ordering::Acquire)
+                    && handles.down.load(Ordering::Acquire))
+                .then_some(DrainOutcome::Skipped("egress is down"))
             } else {
                 (handles.ring.stats().backlog_chunks == 0).then_some(DrainOutcome::Complete)
             }

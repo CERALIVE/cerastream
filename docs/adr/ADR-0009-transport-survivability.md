@@ -6,6 +6,10 @@ Accepted. **Implemented** — every item of §12's checklist has landed, each wi
 red-first test (`crates/cerastream/src/engine/tests/transport_survivability.rs`).
 The implementation map is §14.
 
+**2026-12-23:** The recovery comparison in §8 used the finished code
+with real SRT and SRTLA on a workstation. The board results below
+predate this change.
+
 Contract cells C5–C7 — the **before**-picture on the shipping stack — are
 **MEASURED** on the board (§2.3): five all-uplinks-down cells at 2 s / 5 s / 15 s
 plus a clean-run rig proof. C1–C4 — the contract this implementation must meet —
@@ -518,6 +522,25 @@ the one-shot decision, signal limitations and separate tuning proposal. This fix
 engine amplification of an interruption; it does not explain the initial Orange Pi
 interruption, and item 28 remains blocked on measuring that trigger.
 
+**Recovery policy (2026-12-23).** The alarm still reports the link down at
+200 or more queued packets with unchanged RTT for ten 20 ms samples. Falling
+depth or advancing peer feedback resets that run. Previously the worker paused
+and checked once after 1000 ms. Unless the queue had shrunk, it replaced the
+socket. A 2 s cut could therefore close a session that would have survived.
+
+- **No disk spool (default):** keep sending on the original socket. Accepted
+  media still records egress liveness but cannot clear `down` or announce a
+  resume while the peer is in doubt. When the peer's cumulative ACK + NAK
+  count rises, clear `down` and announce the resume on the next accepted
+  media send. There is no rewind. A real send error starts normal reconnect.
+  No engine timer decides when to replace the socket. libsrt ends a silent
+  session after its idle limit (5 s by default) and more than 16 expiry checks.
+  If only the uplink fails, keepalives can still reach the sender. The
+  receiver's idle limit then decides when it closes the session. A longer
+  limit or a lost goodbye can extend the wait beyond 5 s.
+- **Disk spool configured:** keep the pause and one-second recheck above.
+  Feeding a silent socket could lose media meant for disk.
+
 ---
 
 ## 4. Decision: a CONTINUOUSLY-RETAINED shadow window
@@ -555,7 +578,14 @@ Adding the `SRTO_SNDDATA` detector (§3.5) collapses the blind spot from ~5200 m
 ~450 ms, and **that is what makes the prescribed window sizing sufficient.** The two
 ship together or neither works.
 
-**What the board's ≈ 5.9 s bond re-formation (§2.3) does to this, stated explicitly.**
+**Amendment (2026-12-23).** The sizing argument above assumed that the
+alarm stopped sends. On the §3.5 rig the alarm reported trouble
+at about 450 ms instead of waiting about 5.2 s for a send error. With a disk
+spool it also stops sends so the backlog can reach disk. Without one it warns
+while the worker keeps sending. The RAM window need not cover the whole outage,
+and the alarm time does not bound media loss.
+
+**Original board projection, before the 2026-12-23 change.**
 Detecting at +450 ms does not make the link return sooner; on the board the bonded
 path is unusable until `srtla_send` re-registers, ≈ 5.9 s after the cut. At the
 shipped `latency = 2000 ms` the window is `clamp(2 s, 2..8) = 2 s`, so a 5.9 s bond
@@ -658,7 +688,7 @@ constant bounding chunks-per-iteration on the egress path and reject it.
 Blind replay of the whole window would duplicate everything already delivered. The
 resume point is derived from a signal we already poll:
 
-> On detection, read `SRTO_SNDDATA` (`send_buf_pkts`). It is the number of packets
+> For a replacement socket only, use `SRTO_SNDDATA` (`send_buf_pkts`). It is the number of packets
 > still sitting unsent/unacknowledged in the socket. **Resume replay from
 > `snd_buf_pkts` chunks back** from the last chunk handed to `send()`, plus a safety
 > margin of `latency_ms` worth of chunks.
@@ -748,8 +778,8 @@ which is pre-existing behaviour and deliberately unchanged. Locked by
 
 This is a second engage site, and it is necessary rather than tidy. The original
 one is a `transport.send` failure inside `egress_chunk` — but §3.5's early detector
-declares the egress down from the **send-buffer signal alone** and then BLOCKS the
-worker, so `egress_chunk` is never called for the whole outage and the only engage
+reports the link down and pauses sends in a disk-spool session,
+so `egress_chunk` is not called during the pause and the original engage
 site is unreachable. Measured on an Orange Pi 5+ (real HDMI-RX, 4500 kbps, 200 s
 all-links-down, spool enabled with 117 MB of effective budget): the detector fired
 **0.361 s** after the cut, the spool absorbed **0 bytes** at every 0.5 s sample for
@@ -798,6 +828,12 @@ Non-negotiable, and validated by the spike (the harness is built this way):
 > **ONLY a successful `transport.send()` — live or replay — records egress
 > liveness. Retained bytes and dropped bytes NEVER do.**
 
+**Full send buffer (2026-12-23).** Without a disk spool, every SRT socket
+sets `SRTO_SNDTIMEO` to 250 ms per send. A timeout accepts nothing and is
+not a failure. The worker offers the same bytes again until accepted, a
+real error, Stop or retirement. Each offer runs libsrt's late-packet drop
+to make room. Disk-spool sessions have no send timeout.
+
 **Supervision follow-up:** [ADR-0005](ADR-0005-supervision.md) now gates watchdog
 eligibility on recent program output plus either recent accepted sends or
 independently expiring reconnect progress. The send-only eligibility used for the
@@ -809,7 +845,15 @@ an accepted send.
 
 ## 8. The declared contract table
 
-**This is the table todo 26's link-drill measures against.** C1–C4 are the declared
+**C1 to C3 amendment (2026-12-23, no disk spool).** The table and board
+drills below record the original policy. For C1 and C2, a peer that answers
+can keep the same session without replay even if the cut exceeds the RAM
+window. Only a real send failure starts reconnect and replacement rewind.
+Skip-to-live depends on backlog age, not cut length. For C3, accepted media
+still counts while `down`. Watchdog eligibility follows §7, not a timer
+started by the alarm. See the [workstation results](../notes/egress-reconnect-recovery.md#workstation-results).
+
+**Original link-drill contract.** C1 to C4 are the declared
 contract for the *implemented* stack, derived from §3. **C5–C7 are the measured
 before-picture** on the shipping stack (§2.3) — they are what the implementation has
 to beat, not predictions.
@@ -1262,7 +1306,7 @@ receiver behaviour beyond what §3.4 measured.
 
 - A reconnect duplicates up to ~4 s of content (§6.4). Accepted, bounded, marked
   with `discontinuity_indicator`, and declared.
-- C1's gap is ~450 ms, not zero. Declared honestly rather than claimed (§8).
+- The original C1 estimate of about 450 ms is not a gap guarantee (§8).
 - One more thread (the egress worker). Justified by §3.3's 2.0 s blocking `send`:
   that work cannot live on the supervision loop.
 - The board's (b1) baseline was taken on a **single-uplink** bond (§2.3), so no
@@ -1323,7 +1367,7 @@ A checklist for the change that follows, and for its reviewer:
 | `ProcessErrorCode::SrtConnectionLost` exists already | `crates/cerastream-ipc/src/error.rs:141` |
 | `DEFAULT_STALL_MS = 3000` | `crates/cerastream-core/src/liveness.rs:43` |
 | `watchdog_healthy()` | `crates/cerastream/src/engine.rs:632-639` |
-| SRT sockopts set at connect (no `SNDSYN`/`SNDTIMEO`/`PEERIDLETIMEO`) | `crates/cerastream-transport/src/srt.rs:232-278` |
+| SRT sockopts at connect: `SRTO_SNDTIMEO` 250 ms without a disk spool, unset with one. No `SNDSYN` or `PEERIDLETIMEO` override. | `crates/cerastream-transport/src/srt.rs` |
 | `SRT_MAX_OHEAD = 20` | `crates/cerastream-transport/src/srt.rs:21` |
 | `SRTO_SNDDATA` read (`send_buf_pkts`) | `crates/cerastream-transport/src/srt.rs:344-358`, `srt_transport.rs:164-187` |
 | `srt_send` framing at `payload_size` (1316 / 1128) | `crates/cerastream-transport/src/srt_transport.rs:133-158` |
@@ -1360,8 +1404,8 @@ and both locked red-first** (the narrative is §8.1.6):
 
 | Defect | Fix | Test |
 |---|---|---|
-| The `SNDDATA` detector declared the egress down but never armed a reconnect episode — a 30 s board outage never recovered | the detector path now sets the session-level `reconnect_request` `reconnect_step` needs to `begin()` (`engine/egress.rs`) | `the_early_detector_alone_arms_a_reconnect_and_the_stream_returns` |
-| A catch-up replay tripped the detector on its own burst, producing a second discontinuity for one outage | drainage discriminates: a stale-RTT run resets whenever depth falls below its peak, because a dead peer's buffer only grows (`engine/egress_signals.rs`) | `a_draining_send_buffer_never_trips_the_detector_during_a_replay_burst`, `a_send_buffer_that_only_grows_still_trips_the_detector` |
+| A 30 s board outage never recovered because the worker paused without requesting reconnect | Only disk-spool sessions pause and set `reconnect_request` on alarm. Otherwise the worker keeps sending (§3.5). | `the_early_detector_alone_arms_a_reconnect_and_the_stream_returns` |
+| A catch-up replay tripped the detector on its own burst, producing a second discontinuity for one outage | A fall in depth resets the stale RTT run. During sends, late drops can also lower depth, so this alone cannot clear `down` (`engine/egress_signals.rs`). | `a_draining_send_buffer_never_trips_the_detector_during_a_replay_burst`, `a_send_buffer_that_only_grows_still_trips_the_detector` |
 
 **Two refinements the implementation made, both deliberate and both tested.**
 
@@ -1369,8 +1413,7 @@ and both locked red-first** (the narrative is §8.1.6):
    `bitrate_loop`.** §3.5 described the signal and its 20 ms cadence, which are
    unchanged; the reader moved because `bitrate_loop` only runs for a *transcode*
    session — a passthrough session has no encoder to drive and would therefore have
-   had no early detection at all. The worker also owns the reconnect it triggers, so
-   the signal and the action it arms no longer live on different threads. No new
+   had no early detection at all. The same worker handles the alarm and any reconnect. No new
    thread: the worker is the one §7 already sanctions.
 
 2. **The RAM ring is not aged out while the disk spool is engaged behind it, and it

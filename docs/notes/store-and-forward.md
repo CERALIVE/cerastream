@@ -2,7 +2,10 @@
 
 **Status:** shipped on generic x86 (Tasks 29–32), **re-based onto [ADR-0009](../adr/ADR-0009-transport-survivability.md)'s RAM catch-up ring** (Todo 21). The RK3588 hardware-encoder path is required-but-unrun; Jetson is DEFERRED — not currently planned; see [`hardware-validation.md`](hardware-validation.md).
 
-The disk spool is no longer the survivability mechanism, and never was the load-bearing part of one: survivability is now unconditional, provided by the appsink never failing and by a bounded RAM window that returns the stream to live without a hole. The disk tier is what an operator opts into when they want **completeness** past that window, at the cost of liveness. It sits **behind** the ring: the ring hands its tail to the spool while the spool is engaged, and the spool replays before the ring does.
+The appsink keeps producing during an outage. The bounded RAM window helps
+the stream return to live but cannot guarantee gapless delivery. The optional
+disk tier trades latency for completeness beyond that window. The ring hands
+its tail to the engaged spool, and the spool replays before the ring does.
 
 ---
 
@@ -32,9 +35,23 @@ The appsink callback does **one** thing: a non-blocking bounded push onto the RA
 
 ## All-links-down detection and engage
 
-Two signals engage the ring, and the early one matters most.
+Two conditions can engage a configured disk spool.
 
-**The `SRTO_SNDDATA` detector (~450 ms).** `transport.send()` does not fail for **~5.2 s** after every link drops — libsrt's default `SRTO_PEERIDLETIMEO` — and ≈99 % of everything it accepts in that window never reaches the receiver (ADR-0009 §3.1–§3.2). Waiting for the error is therefore waiting through the outage. The worker instead polls `SRTO_SNDDATA` at 20 ms: a depth past **200 packets** with a frozen RTT declares the egress down at **t ≈ +0.45 s**, and that is what makes the prescribed window sizing sufficient.
+**An aged backlog.** In the original ADR-0009 §3.1 and §3.2 runs, sends
+continued for about 5.2 s before failing. About 99 % of the bytes accepted
+in that interval never reached the receiver. The `SRTO_SNDDATA` alarm
+fired at about 450 ms on the §3.5 rig. With a disk spool, the
+worker pauses sends and checks once after 1000 ms. It keeps the socket
+if the backlog shrank, otherwise it replaces it. The alarm alone does not
+engage the spool. The worker moves an aged backlog to disk only when it
+exceeds the RAM window, the link is down and reconnect is not terminal.
+There is no send timeout:
+repeated offers could cause libsrt to drop media already taken off disk.
+
+Without a disk spool the alarm still reports the link down, but sends
+continue. A rise in the peer's ACK + NAK count confirms recovery without
+rewind. A 250 ms full-buffer timeout retries the same bytes, not the
+connection. See [recovery policy](egress-reconnect-recovery.md).
 
 **A failed `transport.send()`.** When one does surface, `egress_chunk`:
 
@@ -118,7 +135,8 @@ Legacy INI migration parity is in `config/ini.rs`. The `check-config` subcommand
 
 This inverts the pre-ADR-0009 rule, and deliberately. Counting a spooled chunk as liveness meant that once the bounded reconnect window was exhausted the engine sat *forever* behind a dead transport, still petting `WATCHDOG=1` because retention kept ticking — a zombie with `buffering: true` on the bus and a published error promising a restart that could not happen. Now the exhausted branch latches a terminal flag: the worker stops attempting sends, stops touching liveness, and publishes an honest terminal event, so the stall window runs out and the systemd backstop fires for real. Locked by `reconnect_exhausted_while_engaged`.
 
-A healthy buffering episode is unaffected in practice — the reconnect lands, the replay delivers bytes, and liveness resumes with the first delivered chunk.
+During disk replay, the first accepted media send records liveness again.
+Without a disk spool, accepted media still counts while the link is reported down.
 
 **Measured on the board with the spool ON** (ADR-0009 §8.1.3, a 200 s all-uplinks-down cell): the spool absorbed 0 → 10.6 MB, `skip_to_live` fired **zero** times (the ring is a hand-off queue while the disk tier is absorbing, so nothing the operator opted to keep was aged out), the link-down log held to **14 lines in 81 s** under the 5 s rate limiter, and the watchdog still killed the process at **+81.1 s**. That last number is the whole point: retention did not buy liveness, so the backstop fired instead of the engine sitting behind a dead transport forever.
 

@@ -107,16 +107,18 @@ and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three wr
 sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
-**Egress reconnect recovery (host and OPi tested):** the early detector treats advancing
-peer ACK/NAK counters as live feedback, even when loss recovery freezes RTT and
-cumulative ACK progress. The queue threshold remains unchanged. A detector alarm rechecks the
-original socket at the existing 1000 ms reconnect deadline. If fresh SRT stats
-succeed and the send backlog has reduced, streaming resumes on that socket without
-closing it or replaying already-sent media. Dead links retain bounded reconnection.
-The 200-packet alarm threshold is unchanged; it is a backlog heuristic, not proof
-that libsrt's allocated buffer is full. This fixes the engine amplifying a transient
-interruption into a fatal disconnect, not the unmeasured initial Orange Pi
-interruption. Both codecs now have clean one-hour HDMI 4K59.94 rows on the same
+**Egress recovery (2026-12-23):** measured on a workstation with the
+finished code, not on a board. By default the worker
+reports the link down but keeps sending on the original SRT socket. Accepted
+media counts for liveness, not recovery. Once the peer's ACK + NAK count
+rises, the next accepted send announces a resume without rewind. A full
+buffer limits each send wait to 250 ms, then the worker retries the same
+bytes. A real send failure starts normal reconnect. Only sessions with a
+disk spool pause on alarm, recheck once after 1000 ms and replace the socket
+unless the queue shrank. They have no send timeout.
+
+**Earlier Orange Pi validation:** the initial interruption was not measured.
+Both codecs had clean one-hour HDMI 4K59.94 rows on the same
 candidate; an earlier H.265 hour's separate 17-packet late-drop remains recorded.
 The board was restored after validation. See the
 [recovery policy and regression evidence](notes/egress-reconnect-recovery.md).

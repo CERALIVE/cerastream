@@ -69,6 +69,8 @@ pub struct TransportConfig {
     /// `None` ⇒ no cap (the operator value is used verbatim).
     pub latency_max_ms: Option<u32>,
     pub payload_size: usize,
+    /// Bound each send so a full socket can be offered the same bytes again.
+    pub limit_send_wait: bool,
     /// SRT FEC packet-filter config string (the sender full config, e.g.
     /// `fec,layout:staircase,rows:10,cols:10,arq:onreq`). `None` ⇒ FEC off.
     /// Applied to `SRTO_PACKETFILTER` ONLY when [`Self::receiver_supports_fec`]
@@ -93,6 +95,7 @@ impl TransportConfig {
             latency_ms: DEFAULT_LATENCY_MS,
             latency_max_ms: None,
             payload_size: PAYLOAD_FULL,
+            limit_send_wait: true,
             fec: None,
             receiver_supports_fec: false,
         }
@@ -339,6 +342,10 @@ pub enum TransportError {
     /// `srt_send` failed; `i32` is the libsrt error code.
     #[error("SRT send failed (code {0})")]
     Send(i32),
+    /// The send buffer stayed full for the whole send limit. Nothing was accepted
+    /// and the connection is alive: offer the same payload again.
+    #[error("SRT send buffer stayed full")]
+    SendBufferFull,
     /// A stats read failed this tick; the 20 ms loop treats it as "skip".
     #[error("SRT stats read failed (code {0})")]
     Stats(i32),

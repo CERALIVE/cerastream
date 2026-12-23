@@ -125,14 +125,16 @@ pub(crate) fn drain_step(
                     None
                 };
                 first_packet = false;
-                let sent = ctx.send_media(
+                let Some(sent) = ctx.send_media(
                     transport.as_ref(),
                     &liveness,
                     &chunk,
                     payload_size,
-                    &closed,
+                    || !closed.load(Ordering::Acquire),
                     marker.as_ref(),
-                );
+                ) else {
+                    return false;
+                };
                 if sent < chunk.len() {
                     if !closed.load(Ordering::Acquire) {
                         chunk.drain(..sent);

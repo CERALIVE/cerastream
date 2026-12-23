@@ -98,6 +98,70 @@ fn wait_until_asleep(task: &Path) {
     }
 }
 
+fn send_timeout(transport: &SrtTransport) -> i32 {
+    read_flag(
+        transport.live_socket().unwrap(),
+        ffi::SRT_SOCKOPT_SRTO_SNDTIMEO,
+    )
+    .unwrap()
+}
+
+#[test]
+fn send_wait_policy_survives_socket_replacement() {
+    for (limited, expected) in [(true, 250), (false, -1)] {
+        let first = Listener::bind();
+        let replacement = Listener::bind();
+        let transport = SrtTransport::srtla_feed().unwrap();
+        let mut cfg = TransportConfig::loopback(first.port);
+        cfg.limit_send_wait = limited;
+        transport.start(&cfg).unwrap();
+        let initial = send_timeout(&transport);
+        cfg.port = replacement.port;
+        transport
+            .reconnect(&cfg, &ReconnectCancel::default())
+            .unwrap();
+        assert_eq!([initial, send_timeout(&transport)], [expected; 2]);
+    }
+}
+
+#[test]
+fn a_full_buffer_accepts_the_same_packet_when_acks_resume() {
+    let listener = Listener::bind();
+    let link = AckGate::before(listener.port);
+    let transport = SrtTransport::srtla_feed().unwrap();
+    // Keep local late-packet expiry outside the entire test budget.
+    let cfg = TransportConfig::loopback(link.port).with_latency_ms(15_000);
+    transport.start(&cfg).unwrap();
+    assert_eq!(send_timeout(&transport), 250);
+    let held = link.acks.try_lock_for(BOUND).unwrap();
+    let packet = [0x47; PAYLOAD_FULL];
+    let deadline = Instant::now() + BOUND;
+    for _ in 1..SEND_BUFFER_PKTS {
+        assert!(Instant::now() < deadline);
+        assert_eq!(transport.send(&packet), Ok(PAYLOAD_FULL));
+    }
+    assert_eq!(transport.send(&[0x47; 2 * PAYLOAD_FULL]), Ok(PAYLOAD_FULL));
+    assert_eq!(transport.send(&packet), Err(TransportError::SendBufferFull));
+    let full = transport.stats().unwrap();
+    assert_eq!(full.send_buf_pkts, Some(SEND_BUFFER_PKTS as i32));
+    let feedback = full.peer_feedback_packets.unwrap();
+    drop(held);
+    loop {
+        let stats = transport.stats().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "no acknowledged space: {stats:?}"
+        );
+        if stats.peer_feedback_packets.unwrap() > feedback
+            && stats.send_buf_pkts.unwrap() < SEND_BUFFER_PKTS as i32
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(transport.send(&packet), Ok(PAYLOAD_FULL));
+}
+
 /// After an outage the replay fills libsrt's send buffer, and `srt_send` keeps the
 /// socket's send lock while it waits for an ACK to free space. Setting an option
 /// takes the connection lock and then waits for that send lock, and libsrt needs

@@ -1,6 +1,95 @@
-# Preserve an SRT socket that recovers during reconnect backoff
+# Keep the SRT session through a short link outage
 
-Status: [EXISTS] — host-tested policy fix; board validation outstanding.
+Status: [EXISTS] The 2026-12-23 recovery change was measured on a
+workstation, not on a board.
+
+## Recovery policy (2026-12-23)
+
+At 200 or more queued packets and ten 20 ms samples with unchanged RTT,
+the worker can report the link down. The alarm used to pause sends and
+check the socket once after 1000 ms. If the backlog had not shrunk, the
+worker replaced the socket. That closed a usable session during a 2 s cut.
+Only sessions with a disk spool still do this. They have no send timeout.
+
+Without a disk spool (the default), the worker keeps sending on the same
+socket. Accepted media still records egress liveness. It does not clear
+`down` or announce a resume while the peer is in doubt. A rise in the
+peer's cumulative ACK + NAK count clears `down`. The next accepted media
+send announces the resume without rewinding.
+
+Every SRT socket in this mode sets `SRTO_SNDTIMEO` to 250 ms per send
+on a full buffer. A timeout accepts no bytes. The worker offers the same
+bytes again until acceptance, a real error, Stop or retirement. Each
+offer runs libsrt's late-packet drop to make room, so a smaller queue
+alone cannot prove the peer answered.
+
+A real send failure starts the existing reconnect path. There is no engine
+timer for replacing a silent socket. libsrt ends the session once its idle
+limit (5 s by default) has passed and it has made more than 16 expiry checks.
+If only the uplink fails, the sender can still hear the receiver's keepalives.
+The receiver's own idle limit then decides when it closes the session.
+A longer limit or a lost goodbye can extend the wait. Five seconds is not
+a recovery guarantee.
+
+**High fixed bitrates.** The 250 ms limit bounds one send, not recovery.
+If a cut fills the send buffer, recovery can be slow after both two-way
+and uplink-only cuts. The buffer can fill at about 43 Mbit/s with 2 s
+latency or 17 Mbit/s with 5 s latency, roughly half those rates with
+reduced packet sizes. If a gap exceeds a plain SRT receiver's 8192-packet
+buffer, the receiver ends the session for that gap only when the buffer
+is empty and both timestamp-based delivery and late-packet drop are on.
+Otherwise it rejects the incoming packet without closing the session.
+With 1316-byte payloads, a 4 s cut above about 22 Mbit/s can exceed that
+buffer. `irl-srt-server` has a much larger receive buffer.
+
+## Workstation results
+
+**Finished code (2026-12-23).** Workstation tests used real SRT and SRTLA,
+the egress worker and bitrate controller, and no disk spool. The viewer
+counted numbered 1316-byte MPEG-TS chunks at UDP output, not decoded frames.
+Each direction had 20 ms delay and a 250 ms queue. Across 33 matched cases,
+successful socket replacements fell from 29 to 3. Failed attempts do not count.
+
+**Adaptive bitrate.** At 6 Mbit/s with 8 Mbit/s per link and 2 s SRT latency,
+the longest viewer gaps changed as follows. Cuts blocked both directions.
+All SRTLA cases used `irl-srt-server`.
+
+| Path and cut | Before | Finished code |
+| --- | ---: | ---: |
+| SRTLA, only link, 2 s | 8.787 s | 2.028 s |
+| SRTLA, only link, 4 s | 6.401 s | 4.037 s |
+| SRTLA, one of two links, 2 s (three runs) | 3.127 to 3.134 s | 6 ms each |
+| Direct SRT, plain receiver, 2 s | 6.496 s | 0.367 s |
+| Direct SRT, `irl-srt-server`, 2 s | 8.482 s | 2.032 s |
+| Direct SRT, plain receiver restarted during the 2 s cut | 3.197 s | 7.240 s |
+| Direct SRT, `irl-srt-server` restarted during the 2 s cut (matched repeat) | 10.352 s | 7.444 s |
+
+The longest gap is not the whole cost. In the plain receiver's 2 s cut the
+viewer still stalled for 1.7 s in total and lost 2.0 s of media.
+
+Without a receiver restart, keeping the only link's session came with a slower
+bitrate climb. The target fell to 500 kbit/s instead of 3400 kbit/s.
+Measured from the start of the 2 s cut, it reached 5.4 Mbit/s again in
+27.5 s instead of 12.2 s on the plain receiver and 26.6 s instead of
+14.3 s on `irl-srt-server`. SRTLA over its only link was slowest: 31.2 and
+35.6 s in two runs, instead of 14.8 s. With one of two links cut it was
+faster: 5.0 to 5.7 s instead of 6.8 to 9.5 s.
+
+**Fixed bitrate.** These direct SRT runs used 5 s latency, a link at twice
+the stream rate and a plain receiver with its buffer enlarged to 32 MiB.
+Short gaps still added up to long stalls. Total stall time sums all gaps
+over 100 ms. Missing media counts the production time of absent chunks.
+
+| Rate and cut | Longest gap, before to finished | Total stall time, before to finished | Missing media, before to finished |
+| --- | ---: | ---: | ---: |
+| 20 Mbit/s, 4 s both ways | 6.363 to 0.305 s | 6.488 to 5.925 s | 5.244 to 2.417 s |
+| 30 Mbit/s, 4 s both ways | 6.343 to 0.973 s | 6.468 to 5.342 s | 5.219 to 1.299 s |
+| 20 Mbit/s, 8 s uplink only | 8.128 to 8.255 s | 9.477 to 8.255 s | 5.264 to 8.258 s |
+
+During the 8 s uplink-only cut, the viewer lost about 3 s more media
+despite spending less time stalled. Both versions replaced the socket once.
+
+The rest of this note records the earlier fixes and their measurements.
 
 ## Defect and scope
 
@@ -19,9 +108,9 @@ reproduction was not rerun here.
 
 ## Deadline policy
 
-`engine/egress.rs` records the depth of a detector alarm and stops offering bytes
-to the original socket during backoff, whether or not an optional disk spool is
-configured. Already-engaged spooling can continue absorbing the ring's tail.
+This policy now applies only with a disk spool. `engine/egress.rs` records
+the alarm depth and pauses sends during backoff. An engaged spool can
+continue absorbing the ring's tail.
 
 `engine/transport.rs::ReconnectArm::poll` shares the production reconnect schedule
 and makes one decision at the existing first deadline, before `stop()`:

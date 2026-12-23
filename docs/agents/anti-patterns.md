@@ -137,14 +137,17 @@
   `csc-fallback-frames` — so a green stream on a `.7` image is not evidence the
   caps are right.
 - **Never treat a `transport.send` failure as the only way an outage becomes
-  visible to the egress worker.** The §3.5 detector declares the egress down from
-  the send-buffer signal alone and then BLOCKS the worker, so every decision that
-  hangs off `egress_chunk` — the disk spool's engagement above all — is unreachable
-  for the whole outage. That is exactly how a configured spool absorbed 0 bytes
+  visible to the egress worker.** Only sessions with a disk spool pause on
+  the §3.5 alarm and recheck after one second. During the pause `egress_chunk`
+  cannot engage the spool. That is how a configured spool absorbed 0 bytes
   while the ring aged out nine times on a real board (see "THE SPOOL ENGAGES WHEN
   THE RING AGES OUT"). Equally: never use `CatchUpRing::skip_to_live` as the
   "would it age out" question — asking it is what destroys the backlog; ask
   `backlog_aged`.
+- **Never replace a socket on alarm alone without a disk spool.** Keep
+  sending until the peer's ACK + NAK count rises or a real send error
+  starts reconnect. A 250 ms full-buffer timeout means retry the same
+  bytes. A smaller queue can reflect late drops, not a peer response.
 - **Never let an error posted after the bounded PLAYING probe go unwatched.**
   `play_bounded` classifies only its own 1.5 s window; a pipeline that dies later
   is invisible unless `watch_post_probe_errors` is still armed, and the operator
@@ -363,9 +366,10 @@
   `ParamSpec`'s name, type and READABLE flag first and degrade to "not watched" —
   the same rule the realizer already follows for property WRITES.
 - **Never read `FrameLiveness` as "what the pipeline produced".** It advances only
-  after a chunk was DELIVERED (ADR-0009), so with the links down it reads zero on a
-  perfectly healthy graph. The session's own production counter — taken at the
-  appsink-to-ring boundary — is the production number; conflating the two rolled back
+  when the transport accepts media, even while the link is reported down.
+  Acceptance alone cannot clear `down` or announce a resume while the peer
+  is in doubt. Production is counted at the appsink-to-ring boundary.
+  Conflating the two rolled back
   a good config for a link outage the gate explicitly waives (F1).
 - **Never take a bitrate bound in isolation.** `reload-config` carries `min` and `max`
   independently, so validity is a property of the pair the session would END UP with.

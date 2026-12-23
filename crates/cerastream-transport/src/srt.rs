@@ -24,6 +24,11 @@ pub(super) use reconnect::connect_replacement;
 const SRT_MAX_OHEAD: i32 = 20;
 /// `srt_send` / `srt_getsockflag` failure sentinel (`#define SRT_ERROR (-1)`).
 const SRT_ERROR: c_int = -1;
+/// How long one `srt_send` may wait on a full send buffer. libsrt drops late packets
+/// only when a send starts, so a longer wait cannot make room on a silent link.
+const SEND_LIMIT_MS: i32 = 250;
+/// `srt_send` reached [`SEND_LIMIT_MS`]: nothing was accepted, the socket is alive.
+pub(crate) const SEND_TIMED_OUT: i32 = ffi::SRT_ERRNO_SRT_ETIMEOUT;
 /// Process-init failure codes carried by [`TransportError::Connect`], extending the
 /// connect-path set (`-1` resolve, `-2` socket, `-4` sockopt). Negative codes are
 /// transient per [`crate::reconnect::reason_is_permanent`], so a flaky libsrt init
@@ -271,6 +276,9 @@ impl Candidate {
             // (the far-side SRT socket appears only ~2.7 s in), so the default failed
             // roughly half of all stream starts on SRT_REJ_TIMEOUT.
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_CONNTIMEO, &timeout_ms)?;
+            if cfg.limit_send_wait {
+                set_flag(sock, ffi::SRT_SOCKOPT_SRTO_SNDTIMEO, &SEND_LIMIT_MS)?;
+            }
             let max_bw: i64 = 0;
             set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MAXBW, &max_bw)?;
             let ohead: i32 = SRT_MAX_OHEAD;

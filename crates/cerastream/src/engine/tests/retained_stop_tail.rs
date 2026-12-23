@@ -68,8 +68,13 @@ async fn ordinary_stop_replays_unacknowledged_tail_from_an_empty_unsent_queue() 
     let mut tail = [0u8; 188];
     tail[..5].copy_from_slice(&[0x47, 0x01, 0x00, 0x30, 1]);
     tail[6..19].copy_from_slice(b"retained-tail");
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Arc::new(crate::engine::transport_survivability_tests::open_spool(
+        dir.path().to_owned(),
+        1 << 20,
+    ));
     let (engine, server, mut operator, id, egress) =
-        start_disconnected(connector.clone(), 4_000, &tail).await;
+        start_disconnected(connector.clone(), 4_000, &tail, Some(spool.clone())).await;
     let mut observer = Peer::connect(&server).await;
     let subscribed = observer
         .call(
@@ -119,4 +124,5 @@ async fn ordinary_stop_replays_unacknowledged_tail_from_an_empty_unsent_queue() 
     let len = len.expect("Stop returned Idle without replaying the unacknowledged tail");
     tail[5] = 0x80; // The first packet replayed onto a replacement carries a discontinuity.
     assert_eq!(&received[..len], &tail);
+    assert!(!spool.is_engaged());
 }

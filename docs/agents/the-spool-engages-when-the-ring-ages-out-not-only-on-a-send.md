@@ -2,6 +2,11 @@
 
 ## THE SPOOL ENGAGES WHEN THE RING AGES OUT, NOT ONLY ON A SEND FAILURE (2026-09-20) [EXISTS — board-reproduced on an Orange Pi 5+, fix is host-verified]
 
+**2026-12-23 amendment.** Only sessions with a disk spool pause on alarm
+and recheck after 1000 ms. They have no send timeout. Without a spool,
+the worker keeps sending on the original socket and watches for peer
+feedback. The board measurements below concern the earlier spool fix.
+
 A 200 s all-links-down spool cell on a real HDMI-RX source at 4500 kbps absorbed
 **0 bytes** into the configured disk spool and discarded the backlog **9 times**,
 against ADR-0009 §8.1.1's own `c4` row of 10.6 MB absorbed and 0 skips. Reproduced

@@ -297,16 +297,15 @@ pub(crate) fn egress_chunk_guarded(
     gap: bool,
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
-    closed: &AtomicBool,
-    send: impl FnOnce() -> usize,
+    admit: impl Fn() -> bool,
+    send: impl FnOnce() -> Option<usize>,
 ) -> EgressOutcome {
-    let admit = || !closed.load(Ordering::Acquire);
     if !admit() {
         return EgressOutcome::Stopped;
     }
     if let Some(s) = spool {
         if s.is_engaged() {
-            let stored = s.try_spool_while(chunk, gap, admit);
+            let stored = s.try_spool_while(chunk, gap, &admit);
             if !admit() {
                 return EgressOutcome::Stopped;
             }
@@ -325,14 +324,16 @@ pub(crate) fn egress_chunk_guarded(
     if !admit() {
         return EgressOutcome::Stopped;
     }
-    let sent = send();
+    let Some(sent) = send() else {
+        return EgressOutcome::Stopped;
+    };
     if sent == 0 || sent < chunk.len() {
         if !admit() {
             return EgressOutcome::Stopped;
         }
         if let Some(s) = spool {
             s.set_engaged(true);
-            let result = s.try_spool_while(&chunk[sent..], gap, admit);
+            let result = s.try_spool_while(&chunk[sent..], gap, &admit);
             if !admit() {
                 return EgressOutcome::Stopped;
             }
@@ -364,8 +365,8 @@ pub(crate) fn egress_chunk(
         false,
         spool,
         reconnect_request,
-        &AtomicBool::new(false),
-        || if send() { chunk.len() } else { 0 },
+        || true,
+        || Some(if send() { chunk.len() } else { 0 }),
     )
 }
 /// Wait briefly for the post-switch buffer so the switch gap is measured before

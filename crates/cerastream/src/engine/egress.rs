@@ -28,7 +28,7 @@ use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StartParams;
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::ReconnectOutcome;
-use cerastream_transport::Transport;
+use cerastream_transport::{Transport, TransportError};
 
 use crate::spool::DiskSpool;
 
@@ -81,28 +81,36 @@ impl EgressCtx {
         self.origin.elapsed().as_millis() as u64
     }
 
-    /// Return accepted media bytes only. A synthetic marker has its own
-    /// send so it never contributes to liveness or a retained byte offset.
+    /// Return accepted media bytes only, or None if admission closed.
+    /// A marker never contributes to liveness or a retained byte offset.
     pub(super) fn send_media(
         &self,
         transport: &dyn Transport,
         liveness: &FrameLiveness,
         payload: &[u8],
         payload_size: usize,
-        closed: &AtomicBool,
+        open: impl Fn() -> bool,
         marker: Option<&super::types::Marker>,
-    ) -> usize {
+    ) -> Option<usize> {
+        // A full send buffer is not a dead link. Offering the bytes again lets libsrt
+        // drop late packets to make room, and lets Stop end the wait.
+        let offer = |bytes: &[u8]| loop {
+            if !open() {
+                return None;
+            }
+            match transport.send(bytes) {
+                Err(TransportError::SendBufferFull) => {}
+                result => break Some(result.unwrap_or(0)),
+            }
+        };
         if let Some(marker) = marker {
-            if closed.load(Ordering::Acquire) || transport.send(marker) != Ok(marker.len()) {
-                return 0;
+            if offer(marker)? != marker.len() {
+                return Some(0);
             }
         }
         let mut sent = 0;
         for part in payload.chunks(payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)) {
-            if closed.load(Ordering::Acquire) {
-                break;
-            }
-            let accepted = transport.send(part).unwrap_or(0);
+            let accepted = offer(part)?;
             if accepted > 0 {
                 liveness.record(self.now_ms());
                 sent += accepted;
@@ -111,7 +119,7 @@ impl EgressCtx {
                 break;
             }
         }
-        sent
+        Some(sent)
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -168,7 +176,8 @@ pub(crate) struct EgressHandles {
     /// an egress-induced pipeline error is not misdiagnosed as a capture fault
     /// (§9.4), and by the buffering telemetry.
     pub(crate) down: Arc<AtomicBool>,
-    /// Kept until the worker applies the connect result to its own send state.
+    /// Stop must allow the tail to drain while the original socket is in doubt
+    /// or the worker has yet to apply a reconnect result.
     pub(crate) reconnect_in_flight: Arc<AtomicBool>,
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) sends_closed: Arc<AtomicBool>,
@@ -261,23 +270,33 @@ impl EgressWorker {
     }
 
     fn send_pending(&self, payload: &[u8], marker: Option<&super::types::Marker>) -> EgressOutcome {
+        let open = || !self.handles.sends_closed.load(Ordering::Acquire);
         egress_chunk_guarded(
             payload,
             marker.is_some(),
             self.spool.as_deref(),
             &self.reconnect_request,
-            &self.handles.sends_closed,
+            open,
             || {
                 self.ctx.send_media(
                     self.transport.as_ref(),
                     &self.liveness,
                     payload,
                     self.payload_size,
-                    &self.handles.sends_closed,
+                    || {
+                        open()
+                            && (self.spool.is_some() || !self.handles.stop.load(Ordering::Acquire))
+                    },
                     marker,
                 )
             },
         )
+    }
+
+    fn set_reconnect_in_flight(&self, pending: bool) {
+        self.handles
+            .reconnect_in_flight
+            .store(pending, Ordering::Release);
     }
 
     pub(super) fn on_ring_sent(&self, resume_pending: &mut bool) {
@@ -311,6 +330,8 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     // So a failure only blocks the worker when nothing can absorb the chunk.
     let blocks_on_failure = worker.spool.is_none();
     let mut blocked = false;
+    // After an uplink cut the peer may have nothing to acknowledge until we send.
+    let mut in_doubt = false;
     let idle = Duration::from_millis(WORKER_IDLE_MS);
     let reconnect_poll = Duration::from_millis(RECONNECT_POLL_MS);
 
@@ -396,10 +417,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             && worker.handles.reconnect_cancel.check().is_ok()
         {
             last_reconnect_poll = Instant::now();
-            worker
-                .handles
-                .reconnect_in_flight
-                .store(true, Ordering::Release);
+            worker.set_reconnect_in_flight(true);
             match worker.ctx.reconnect_step(
                 &worker.handles.reconnect_cancel,
                 &mut alarm_depth,
@@ -439,10 +457,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 }
                 None => {}
             }
-            worker
-                .handles
-                .reconnect_in_flight
-                .store(false, Ordering::Release);
+            worker.set_reconnect_in_flight(false);
             if worker.handles.sends_closed.load(Ordering::Acquire) {
                 break;
             }
@@ -460,12 +475,24 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             if let Ok(stats) = worker.transport.stats() {
                 let depth = stats.send_buf_pkts.unwrap_or(0);
                 worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
-                detector.observe_peer_feedback(stats.peer_feedback_packets);
-                if !reconnecting && detector.observe(depth, stats.rtt_ms) {
+                if detector.observe_peer_feedback(stats.peer_feedback_packets) && in_doubt {
+                    in_doubt = false;
+                    resume_pending = true;
+                    worker.handles.down.store(false, Ordering::Release);
+                    worker.set_reconnect_in_flight(false);
+                }
+                if !reconnecting && !in_doubt && detector.observe(depth, stats.rtt_ms) {
                     log.note_down(
                         now_ms,
                         "send backlog elevated (SRTO_SNDDATA) with a stale RTT",
                     );
+                    if worker.spool.is_none() {
+                        in_doubt = true;
+                        // Stop must still give this usable sender its tail.
+                        worker.set_reconnect_in_flight(true);
+                        worker.handles.down.store(true, Ordering::Release);
+                        continue;
+                    }
                     worker.handles.down.store(true, Ordering::Release);
                     // The detector is a SIGNAL, not a send failure, so nothing has
                     // set the session-level request `reconnect_step` needs in order
@@ -496,6 +523,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         match worker.send_pending(&buf, marker.as_ref()) {
             EgressOutcome::Sent => {
                 worker.handles.ring.commit_sent(pending.seq);
+                if in_doubt {
+                    continue; // Accepted by a socket whose peer may be gone.
+                }
                 log.note_up(now_ms);
                 blocked = false;
                 // §9.3 — a handshake alone never announces resumed delivery.
@@ -516,6 +546,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 if let EgressOutcome::Partial(accepted) = failure {
                     worker.handles.ring.commit_prefix(pending.seq, accepted);
                 }
+                if std::mem::take(&mut in_doubt) {
+                    worker.set_reconnect_in_flight(false);
+                }
                 log.note_down(now_ms, "transport send failed");
                 worker.handles.down.store(true, Ordering::Release);
                 reconnecting = true;
@@ -524,6 +557,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             EgressOutcome::Stopped => break,
         }
     }
+    worker.set_reconnect_in_flight(false);
     worker.handles.finished.store(true, Ordering::Release);
 }
 

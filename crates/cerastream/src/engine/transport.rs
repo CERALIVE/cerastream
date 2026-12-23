@@ -294,6 +294,8 @@ impl Engine {
     pub(crate) fn transport_config(&self, params: &StartParams) -> TransportConfig {
         let mut cfg = TransportConfig::new(params.srt.host.clone(), params.srt.port)
             .with_latency_ms(params.srt.latency_ms as i32);
+        // A fresh offer lets SRT discard late packets already removed from disk.
+        cfg.limit_send_wait = !self.cfg.lock().spool.enabled;
         if let Some(max) = params.srt.latency_max_ms {
             cfg = cfg.with_latency_max_ms(max);
         }

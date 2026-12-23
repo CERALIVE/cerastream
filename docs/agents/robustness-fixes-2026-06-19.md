@@ -2,6 +2,15 @@
 
 ## ROBUSTNESS FIXES (2026-06-19)
 
+**2026-12-23 amendment.** Recovery was measured with the finished code
+on a workstation, not on a board. The pause and one-second
+recheck below now apply only with a disk spool. By default the alarm
+reports the link down but sends continue. Accepted media still counts
+for liveness. Only advancing peer ACK + NAK feedback clears the doubt,
+with no rewind. A full-buffer timeout retries the same bytes after a
+wait of at most 250 ms. A real send error still starts reconnect.
+The Orange Pi results below predate this change.
+
 ### Detector-driven reconnect rechecks the original socket [EXISTS — host and OPi tested]
 
 The early detector now observes cumulative peer ACK + NAK counts in addition to
