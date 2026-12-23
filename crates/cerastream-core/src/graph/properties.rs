@@ -28,6 +28,7 @@ use super::error::{GraphError, PropertyRejection};
 use super::spec::ElementSpec;
 
 mod alsa;
+mod mjpeg;
 pub use alsa::{set_alsa_device, AlsaDevice};
 
 fn writable_property(
@@ -118,6 +119,11 @@ fn value_from_str(pspec: &glib::ParamSpec, value: &str) -> Option<glib::Value> {
 /// [`GraphError::Property`] naming the first property the element refused;
 /// [`GraphError::Caps`] for an unparseable caps string.
 pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<(), GraphError> {
+    // Only V4L2 camera graphs declare jpegparse. Network parsers are created
+    // dynamically and can receive fragments rather than one picture per buffer.
+    if spec.factory == "jpegparse" {
+        mjpeg::guard_open(element)?;
+    }
     for (key, value) in &spec.props {
         if spec.factory == "alsasrc" && key == "device" {
             set_alsa_device(element, AlsaDevice::Selection(value))?;
