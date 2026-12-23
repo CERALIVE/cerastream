@@ -95,6 +95,7 @@ shutdown, is in [docs/SERVICE.md](docs/SERVICE.md).
 - [docs/PIPELINES.md](docs/PIPELINES.md): the generated pipeline catalog.
 - [docs/PIPELINE-GRAPH-BUILDER.md](docs/PIPELINE-GRAPH-BUILDER.md): how the typed graph builder assembles pipelines.
 - [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery.
+- [Test pattern timing](docs/notes/synthetic-fallback-timing.md): how the moving ball scales to UHD without changing the program rate.
 - [Capture and output sizes](docs/agents/idle-preview-geometry-2026-07-31.md): how idle preview checks the saved mode against the camera's deliverable modes.
 - [Picture shape](docs/agents/rk3588-capture-normalization-requires-the-island.md): black borders preserve input proportions on software scalers and on RK3588 with a fit-capable converter. Older plugins keep their previous behavior.
 - [docs/PREVIEW.md](docs/PREVIEW.md): live and idle preview sizes, Annex-B decoding, continuous MSE playback and the loopback WebSocket (16 connections across all tiers).

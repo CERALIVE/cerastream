@@ -1,5 +1,52 @@
 use super::*;
 
+#[test]
+fn uhd_ball_renders_at_one_third_size_before_rga_at_program_rate() {
+    gst::init().unwrap();
+    let plan = PlatformPlan::new(cerastream_hal::HardwareKind::Rk3588);
+    for (width, height, render_w, render_h) in [(2160, 3840, 720, 1280), (3840, 2160, 1280, 720)] {
+        for fps in ["30/1", "50/1", "60000/1001", "60/1"] {
+            let caps = |w, h| {
+                format!("video/x-raw,format=NV12,width={w},height={h},pixel-aspect-ratio=1/1,framerate={fps},colorimetry=bt709")
+            };
+            let output = caps(width, height);
+            let chain = synthetic_leg_plan(&output, crate::engine::LEG_A.1, plan);
+            assert_eq!(chain[0].factory, "videotestsrc");
+            assert_eq!(chain[0].prop_value("pattern"), Some("ball"));
+            assert_eq!(chain[0].prop_value("is-live"), Some("true"));
+            assert_eq!(chain[1].factory, "capsfilter");
+            assert_eq!(
+                chain[1]
+                    .prop_value("caps")
+                    .unwrap()
+                    .parse::<gst::Caps>()
+                    .unwrap(),
+                caps(render_w, render_h).parse::<gst::Caps>().unwrap()
+            );
+            assert_eq!(chain[2].factory, "rgaconvert");
+            assert_eq!(chain[3].factory, "videorate");
+            assert_eq!(chain[4], ElementSpec::caps(&output));
+            assert_eq!(chain[5].factory, "queue");
+        }
+    }
+}
+
+#[test]
+fn standby_smpte_and_smaller_ball_keep_direct_converter_input() {
+    gst::init().unwrap();
+    let plan = PlatformPlan::new(cerastream_hal::HardwareKind::Rk3588);
+    for (pattern, w, h) in [
+        ("black", 2160, 3840),
+        ("smpte", 3840, 2160),
+        ("ball", 1080, 1920),
+    ] {
+        let output = format!("video/x-raw,format=NV12,width={w},height={h},framerate=60/1");
+        let chain = synthetic_leg_plan(&output, pattern, plan);
+        assert_eq!(chain[1].factory, "rgaconvert");
+        assert_eq!(chain[3], ElementSpec::caps(&output));
+    }
+}
+
 struct Fixture {
     pipeline: gst::Pipeline,
     switch: gst::Element,
