@@ -8,6 +8,8 @@ use parking_lot::Mutex;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[path = "program_map.rs"]
+mod first_map;
 #[path = "program_offscreen.rs"]
 mod offscreen;
 #[path = "program_outcomes.rs"]
@@ -35,6 +37,7 @@ struct Film {
     encoded: Mutex<Option<(i32, i32, gst::Fraction)>>,
     filters: Mutex<Vec<gst::glib::WeakRef<gst::Element>>>,
     bytes: Mutex<Vec<u8>>,
+    native: Mutex<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -54,6 +57,8 @@ enum Scene {
 struct Recorder {
     films: Mutex<Vec<Arc<Film>>>,
     scene: Mutex<Scene>,
+    disconnected: AtomicBool,
+    resumed: AtomicUsize,
     reject: AtomicBool,
     full_size: AtomicBool,
     sent: Notify,
@@ -67,6 +72,10 @@ impl Transport for Recorder {
         if self.reject.swap(false, Ordering::SeqCst) {
             return Err(TransportError::Connect(-1));
         }
+        if self.disconnected.swap(false, Ordering::SeqCst) {
+            self.resumed
+                .store(self.last().bytes.lock().len(), Ordering::Release);
+        }
         if self.full_size.load(Ordering::SeqCst) {
             let film = self.last();
             for filter in film.filters.lock().iter() {
@@ -77,6 +86,9 @@ impl Transport for Recorder {
     }
 
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(TransportError::NotConnected);
+        }
         let film = self.last();
         let held = self.hold.lock().take();
         if let Some(release) = held {

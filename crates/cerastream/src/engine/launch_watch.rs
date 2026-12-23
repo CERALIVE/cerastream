@@ -384,6 +384,7 @@ impl Session {
             return Ok(None);
         }
         let graph = &self.picture.graph;
+        super::program_map::install(self);
         {
             let mut s = graph.state.lock();
             s.strict = strict;

@@ -91,7 +91,7 @@ Read the [contracts](#preserved-agent-contracts) and [picture, standby and prese
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](../adr/ADR-0005-supervision.md) |
 | Apply, manual picks, standby and Restore | [Failover rate policy](../notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](../notes/session-retirement.md#retiring-during-reconnect) |
-| Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
+| Probe close, capture-leg degradation, recovery and live startup order | [Capture-leg bus errors](capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](../notes/session-switch-targets.md) |
 | RK3588 normalization [EXISTS] | [Island and picture fit](rk3588-capture-normalization-requires-the-island.md) |
 | UHD ball | [Timing](../notes/synthetic-fallback-timing.md) |

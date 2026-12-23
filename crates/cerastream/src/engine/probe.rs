@@ -194,7 +194,7 @@ pub(super) fn run_video_probe<T: Send + 'static>(
     }
 }
 
-fn release_unconfirmed(owner: Option<&CaptureRelease>) -> EngineError {
+pub(super) fn release_unconfirmed(owner: Option<&CaptureRelease>) -> EngineError {
     EngineError::Internal(
         if owner.and_then(CaptureRelease::build_deadline).is_some() {
             "guarded video probe release unconfirmed"
@@ -208,7 +208,7 @@ fn release_unconfirmed(owner: Option<&CaptureRelease>) -> EngineError {
 /// An armed guard owns the probe even if native PLAYING or NULL takes longer
 /// than the graph's remaining budget. Ordinary probes keep their usual unwind.
 /// The flag is whether the capture confirmed its close within `RELEASE_WAIT`.
-fn observe_then_close<T: Send + 'static>(
+pub(super) fn observe_then_close<T: Send + 'static>(
     pipeline: &gst::Pipeline,
     owner: Option<&CaptureRelease>,
     observe: impl FnOnce(&gst::Element) -> T + Send + 'static,

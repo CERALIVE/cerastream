@@ -7,6 +7,13 @@ use std::sync::{atomic::Ordering, Arc};
 
 const TS: usize = 188;
 
+pub(super) fn pad_pid(pad: &gst::Pad) -> Option<u16> {
+    pad.name()
+        .strip_prefix("sink_")
+        .and_then(|s| s.parse().ok())
+        .filter(|p| (0x10..0x1fff).contains(p))
+}
+
 pub(super) fn bind(
     pipeline: &gst::Pipeline,
     codec: VideoCodec,
@@ -18,12 +25,7 @@ pub(super) fn bind(
     let [video] = pads.as_slice() else {
         return Err(missing());
     };
-    let pid = video
-        .name()
-        .strip_prefix("sink_")
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|p| (0x10..0x1fff).contains(p))
-        .ok_or_else(missing)?;
+    let pid = pad_pid(video).ok_or_else(missing)?;
     graph.state.lock().pictures = Pictures::new(pid, codec == VideoCodec::H265);
     // Keep the frozen parser -> mux edge. Narrow the mux's actual response,
     // including the caller's filter, rather than manufacturing supported caps.
@@ -110,6 +112,10 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
+    pub(super) fn video(&self) -> (u16, u8) {
+        (self.pid, if self.hevc { 0x24 } else { 0x1b })
+    }
+
     fn new(pid: u16, hevc: bool) -> Self {
         Self {
             pid,

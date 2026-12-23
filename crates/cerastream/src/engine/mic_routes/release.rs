@@ -516,6 +516,25 @@ impl CaptureRelease {
     /// Wait until `until` at most for the closes this owner still runs, then
     /// whether a camera may be opened again.
     pub(in crate::engine) fn settle(&self, until: Instant) -> bool {
+        self.settle_with(|done| done.wait_until(until))
+    }
+
+    pub(in crate::engine) fn settle_probe(
+        &self,
+        until: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        self.settle_with(|done| {
+            while Instant::now() < until && self.admit().is_ok() && !cancelled() {
+                if done.wait_until(until.min(Instant::now() + Duration::from_millis(20))) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    fn settle_with(&self, wait: impl Fn(&Exited) -> bool) -> bool {
         #[cfg(test)]
         {
             let settling = self.settling.lock().take();
@@ -529,7 +548,7 @@ impl CaptureRelease {
             .iter()
             .filter_map(|job| job.worker.as_ref().map(|worker| Arc::clone(&worker.done)))
             .collect();
-        running.iter().all(|done| done.wait_until(until)) && self.can_open()
+        running.iter().all(|done| wait(done)) && self.can_open()
     }
 
     /// Test seam: signalled when [`Self::settle`] starts waiting.

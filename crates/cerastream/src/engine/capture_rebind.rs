@@ -407,9 +407,9 @@ impl Engine {
             Err(super::capture::CaptureLegSpecError::Engine(error)) => return Err(error),
         };
         drop(prepare);
-        let (timeout, owner) = match probe {
-            CaptureProbe::Start(owner) => (START_PROBE_TIMEOUT, owner),
-            CaptureProbe::Rebind(_) => (REBIND_PROBE_TIMEOUT, Some(self.kept_capture.as_ref())),
+        let owner = match probe {
+            CaptureProbe::Start(owner) => owner,
+            CaptureProbe::Rebind(_) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
             owner.admit()?;
@@ -426,7 +426,19 @@ impl Engine {
         {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
-        let readiness = probe_capture_leg_spec(&spec, timeout, owner)?;
+        let readiness = match probe {
+            CaptureProbe::Start(_) => super::capture::probe_start_leg(&spec, owner, &|| {
+                let inner = self.inner.lock();
+                inner
+                    .rebuild_cancel
+                    .as_ref()
+                    .is_some_and(|(token, _)| token.check().is_err())
+                    || inner.attempt_owner.as_ref().is_some_and(|attempt| {
+                        attempt.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    })
+            })?,
+            CaptureProbe::Rebind(_) => probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, owner)?,
+        };
         drop(probing);
         match readiness {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
@@ -486,6 +498,9 @@ impl Engine {
                 legs.len(),
                 CaptureProbe::Start(owner),
             );
+            if matches!(probed, Err(EngineError::StartCancelled)) {
+                return Err(EngineError::StartCancelled);
+            }
             if let Some(owner) = owner {
                 if owner
                     .build_deadline()
