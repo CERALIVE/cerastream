@@ -48,8 +48,9 @@ size and frame rate already on air.
 
 On each [MJPEG camera open](docs/SOURCES.md#mjpeg-camera-open), the engine
 skips incomplete or wrong-size opening pictures without extending the wait.
-While [idle preview opens a USB H.264 or H.265 camera](docs/PREVIEW.md#camera-presence-during-open),
-the engine keeps the verified camera listed even if its video node disappears.
+During [idle preview](docs/PREVIEW.md#camera-presence-during-open), a USB
+H.264 or H.265 camera can lose its video node. The engine keeps it listed
+while its verified USB attachment matches, not after unplug or replacement.
 
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.

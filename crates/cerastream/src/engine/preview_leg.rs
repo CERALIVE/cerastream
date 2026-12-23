@@ -417,14 +417,15 @@ impl SharedPreviewLeg {
 
     /// Read both phases under one lock, then check USB without blocking the director.
     pub(super) fn present_device(&self) -> Option<DiscoveredDevice> {
-        let opening = {
+        let device = {
             let state = self.state.lock();
-            if let Some(device) = &state.idle_held {
-                return Some(device.as_ref().clone());
-            }
-            state.opening.as_deref()?.clone()
+            state
+                .idle_held
+                .as_deref()
+                .or(state.opening.as_deref())?
+                .clone()
         };
-        (!super::held_devices::attachment_moved(&opening)).then_some(opening)
+        (!super::held_devices::attachment_moved(&device)).then_some(device)
     }
 
     /// The device the running idle preview holds open through libuvc, if any.

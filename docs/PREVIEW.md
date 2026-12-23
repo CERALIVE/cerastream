@@ -54,10 +54,12 @@ a new timeline on an open socket.
 
 During an idle libuvc open, the kernel can remove the video node before
 the pipeline reaches PLAYING. A device query in that interval can leave
-the camera marked lost even after pictures arrive. The engine now includes
-the opening camera in inventory only while its verified USB attachment
-still matches. The opening record expires on success or failure. It is
-not a capture lease. Start still waits for preview release.
+the camera marked lost even after pictures arrive. Inventory checks the
+verified USB attachment on every query, both during open and while the
+preview runs. A successful activation cannot put an unplugged camera back
+on the list. A replacement at the same address must be discovered in its
+own right. Hiding a stale row does not release the pipeline. Start still
+waits for preview release.
 
 ### Preview teardown
 
