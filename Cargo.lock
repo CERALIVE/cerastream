@@ -166,6 +166,7 @@ dependencies = [
  "cerastream-transport",
  "clap",
  "futures-util",
+ "gio-sys",
  "gstreamer",
  "gstreamer-allocators",
  "gstreamer-app",
