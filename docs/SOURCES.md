@@ -44,6 +44,18 @@ feeds audio rows into the same `DeviceRegistry`. The registry debounces
 churn and emits add, update, remove and `SourceLost` events through the
 IPC layer. The kernel driver name distinguishes SoC HDMI-RX from USB capture.
 
+<a id="mjpeg-camera-open"></a>
+**MJPEG camera open [EXISTS, host tested].** Each V4L2 readiness probe,
+live open, rejoin and idle preview starts with a fresh check before `jpegparse`.
+The first picture must have a single valid frame header, scan data and an
+end marker. Its dimensions must match the camera input, not the program.
+The V4L2 camera supplies one picture per buffer. The check drops a bad
+opening buffer in full and judges the next one independently. It removes
+itself on the first matching picture. Bytes, padding, timestamps and field
+labels pass through unchanged. The sample deadline stays the same.
+Other JPEG sources do not use this check.
+See `crates/cerastream-core/tests/mjpeg_open.rs`.
+
 ALSA input strings are classified once as either physical-card addresses or opaque
 plugin PCMs. Card addresses continue to use registry identity and `/proc/asound`
 hotplug reconciliation. Opaque addresses such as

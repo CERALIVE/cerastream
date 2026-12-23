@@ -459,6 +459,10 @@ pub(crate) fn probe_capture_leg_spec(
     timeout: std::time::Duration,
     owner: Option<&CaptureRelease>,
 ) -> Result<LegReadiness, EngineError> {
+    run_capture_probe(build_capture_probe(leg)?, timeout, owner)
+}
+
+fn build_capture_probe(leg: &GraphSpec) -> Result<(gst::Pipeline, gst_app::AppSink), EngineError> {
     let leg = probe_caps::for_sink(leg)?;
     let pipeline = gst::Pipeline::new();
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len() + 1);
@@ -503,6 +507,14 @@ pub(crate) fn probe_capture_leg_spec(
         link(tail, sink)?;
     }
 
+    Ok((pipeline, appsink))
+}
+
+fn run_capture_probe(
+    (pipeline, appsink): (gst::Pipeline, gst_app::AppSink),
+    timeout: std::time::Duration,
+    owner: Option<&CaptureRelease>,
+) -> Result<LegReadiness, EngineError> {
     let end = owner.and_then(CaptureRelease::build_deadline);
     run_video_probe(&pipeline, owner, move |pipeline| {
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
@@ -812,6 +824,54 @@ mod tests {
         init();
         let leg = leg_with("pattern", "ball");
         assert!(probe_capture_leg_spec(&leg, Duration::from_millis(500), None).is_ok());
+    }
+
+    #[test]
+    fn continuous_wrong_size_mjpeg_does_not_restart_the_probe_deadline() {
+        use crate::engine::capture_rebind::START_PROBE_TIMEOUT;
+
+        init();
+        // Keep sending 160x120 pictures without EOS, changing only the
+        // advertised dimensions between the control and the bad camera.
+        let camera = |size: &str| {
+            let mut leg = leg_with("is-live", "true");
+            for element in [
+                ElementSpec::caps("video/x-raw,format=I420,width=160,height=120,framerate=30/1"),
+                ElementSpec::new("jpegenc"),
+                ElementSpec::new("capssetter")
+                    .with_name("camera")
+                    .prop("caps", format!("image/jpeg,{size}")),
+                ElementSpec::new("jpegparse"),
+                ElementSpec::new("jpegdec"),
+            ] {
+                let i = leg.push(element);
+                leg.link(i - 1, i);
+            }
+            let probe = build_capture_probe(&leg).unwrap();
+            let camera = probe.0.by_name("camera").unwrap();
+            apply_properties(&camera, &ElementSpec::new("v4l2src")).unwrap();
+            probe
+        };
+        let control = camera("width=160,height=120");
+        assert!(matches!(
+            run_capture_probe(control, START_PROBE_TIMEOUT, None),
+            Ok(LegReadiness::Playable)
+        ));
+        let wrong = camera("width=320,height=240");
+        let start = std::time::Instant::now();
+        let end = start + START_PROBE_TIMEOUT + Duration::from_millis(750);
+        let owner = CaptureRelease::building(end, None);
+        let result = run_capture_probe(wrong, START_PROBE_TIMEOUT, Some(&owner));
+        let finished = std::time::Instant::now();
+        assert!(owner.release_all());
+        assert!(
+            matches!(
+                result,
+                Ok(LegReadiness::Unavailable(CaptureCause::NoSignal))
+            ),
+            "{result:?}"
+        );
+        assert!(finished >= start + START_PROBE_TIMEOUT && finished < end);
     }
 
     #[test]

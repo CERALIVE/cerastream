@@ -41,6 +41,9 @@ when the engine chooses the camera automatically.
 After a manual switch, changing the output shape keeps the camera format,
 size and frame rate already on air.
 
+On each [MJPEG camera open](docs/SOURCES.md#mjpeg-camera-open), the engine
+skips incomplete or wrong-size opening pictures without extending the wait.
+
 On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.
 If you keep the backup and change frame rate, the camera keeps its working

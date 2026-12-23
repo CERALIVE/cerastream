@@ -28,6 +28,7 @@ use super::error::{GraphError, PropertyRejection};
 use super::spec::ElementSpec;
 
 mod alsa;
+mod mjpeg;
 pub use alsa::{set_alsa_device, AlsaDevice};
 
 fn writable_property(
@@ -118,6 +119,11 @@ fn value_from_str(pspec: &glib::ParamSpec, value: &str) -> Option<glib::Value> {
 /// [`GraphError::Property`] naming the first property the element refused;
 /// [`GraphError::Caps`] for an unparseable caps string.
 pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<(), GraphError> {
+    // uvcvideo delivers one MJPEG picture per v4l2src buffer; a generic
+    // jpegparse input can be fragmented and must not use this check.
+    if spec.factory == "v4l2src" {
+        mjpeg::guard_open(element)?;
+    }
     for (key, value) in &spec.props {
         if spec.factory == "alsasrc" && key == "device" {
             set_alsa_device(element, AlsaDevice::Selection(value))?;

@@ -52,7 +52,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | CI caches | [Contract](docs/agents/ci-cache-contract.md) |
 | Soaks | [PR vs release](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
 | Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
-| Stock V4L2 startup and camera inventory | [Camera discovery](docs/agents/video-discovery.md) |
+| V4L2 | [Startup and inventory](docs/agents/video-discovery.md), [MJPEG open](docs/SOURCES.md#mjpeg-camera-open) |
 | Private plugin view and preview admission | [Service runtime](docs/systemd-interplay.md), [preview bounds](docs/PREVIEW.md) |
 | Capabilities, Prepare fence, Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
 | Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
@@ -60,7 +60,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
 | HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
-| UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
+| UVC | [Modes](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
 | Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
 | SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest return](docs/notes/rtmp-srt-pull.md) |
