@@ -11,7 +11,7 @@ use cerastream_core::config::AudioBackend;
 use std::time::Instant;
 
 pub(super) struct Inputs {
-    // The short libuvc open can hide the camera from discovery for the
+    // A preview or short libuvc open can hide the camera from discovery for the
     // remainder of Start. Retain its row until launch finishes or unwinds.
     _camera: Option<StartCamera>,
     pub audio_backend: AudioBackend,
@@ -37,7 +37,7 @@ impl Engine {
         };
         check()?;
         let measure = launch.owns_identity() && needs_picture(params);
-        let camera = if measure || (launch.owns_identity() && params.orientation_owner.is_some()) {
+        let camera = if launch.owns_identity() {
             self.keep_start_camera(params)
         } else {
             None
