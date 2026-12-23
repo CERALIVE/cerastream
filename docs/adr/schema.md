@@ -1197,6 +1197,12 @@ sends unless spooling or reconnecting. AAC alone or a single image split
 over many groups cannot prove video. Candidate and rollback each get one
 outcome window (default **3s**). A camera switch does not restart it.
 
+Black during a rebuild does not necessarily mean `no_camera`. If the
+selected input failed and another real input is still open, Apply and
+rollback wait for that input's advancing video and the same send check.
+Black alone cannot confirm that input. If no camera remains, a camera
+Apply can revert to the old settings on standby.
+
 **Live but unconfirmed.** A viable replacement that misses confirmation stays
 on air. The reply, `config-change` event and keyed receipt agree on
 `rollback_failed`, reason `picture_unconfirmed_live`, without `locked_size`.

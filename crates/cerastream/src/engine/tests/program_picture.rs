@@ -14,6 +14,8 @@ mod offscreen;
 mod outcomes;
 #[path = "program_presets.rs"]
 mod presets;
+#[path = "program_warming.rs"]
+mod warming;
 
 #[derive(Default)]
 struct Film {

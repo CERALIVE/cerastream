@@ -59,9 +59,7 @@ impl Session {
         let spare = self.warming_spare(now);
         if black {
             if let Some(id) = spare {
-                if self.set_active_leg(&id, edits) {
-                    self.leave_standby();
-                }
+                self.set_active_leg(&id, edits);
             }
             return notices;
         }
@@ -106,9 +104,8 @@ impl Session {
         }
         if let Some(next) = spare {
             self.set_active_leg(&next, edits);
-        } else if self.active != STANDBY_LEG_ID && self.set_active_leg(STANDBY_LEG_ID, edits) {
-            self.standby_since = Some(std::time::SystemTime::now());
-            self.enter_standby_bitrate_floor();
+        } else if self.active != STANDBY_LEG_ID {
+            self.set_active_leg(STANDBY_LEG_ID, edits);
         }
         notices
     }
@@ -173,17 +170,10 @@ impl Engine {
                 let graph = session.picture.graph.clone();
                 let now = Instant::now();
                 let mut notices = session.consume_losses(&mut edits);
-                let (deadline, stalled, strict, missed) = {
+                let (deadline, stalled, strict) = {
                     let s = graph.state.lock();
-                    (s.due.unwrap_or(end), s.stalled(now), s.strict, s.missed)
+                    (s.due.unwrap_or(end), s.stalled(now), s.strict)
                 };
-                if needs_camera
-                    && session.camera_switch()
-                    && session.active == STANDBY_LEG_ID
-                    && !missed
-                {
-                    return Err(REASON_NO_CAMERA.into());
-                }
                 let expired = now >= deadline && stalled && !strict;
                 notices.extend(session.choose_survivor(now, &mut edits, expired));
                 (notices, deadline)
@@ -211,8 +201,16 @@ impl Engine {
                 if state.ended || state.retired {
                     return Err("program ended before confirmation".into());
                 }
+                // Black can bridge a positive loss while a real spare warms.
+                // It proves neither that camera nor an empty roster. Inspect
+                // the result of the cut, under the original proof deadline.
+                let black = session.camera_switch() && session.active == STANDBY_LEG_ID;
+                let warming = black && session.legs.iter().any(|leg| leg.is_capture);
+                if needs_camera && black && !warming && !state.missed {
+                    return Err(REASON_NO_CAMERA.into());
+                }
                 let now = Instant::now();
-                let outcome = if sample.satisfied() && session.picture.proved(&state) {
+                let outcome = if !warming && sample.satisfied() && session.picture.proved(&state) {
                     Some(Outcome::Proven)
                 } else if now >= deadline || (state.missed && state.started() && sample.satisfied())
                 {
@@ -231,10 +229,7 @@ impl Engine {
                 };
                 if let Some(outcome) = outcome {
                     state.provisional = false;
-                    state.settling = state.settling
-                        && (state.crossing.is_none()
-                            || (session.active == STANDBY_LEG_ID
-                                && session.legs.iter().any(|l| l.is_capture)));
+                    state.settling = state.settling && (state.crossing.is_none() || warming);
                     let need_route = attempt.is_none()
                         && session.camera_switch()
                         && self.known_good.lock().confirmed_target().is_none();

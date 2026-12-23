@@ -286,6 +286,12 @@ impl Session {
         Ok(())
     }
 
+    pub(in crate::engine) fn record_standby(&mut self) {
+        self.standby_since
+            .get_or_insert_with(std::time::SystemTime::now);
+        self.enter_standby_bitrate_floor();
+    }
+
     pub(in crate::engine) fn leave_standby(&mut self) {
         if let Some(srt) = &self.srt {
             srt.flow.cut.lock().cancel();
@@ -313,8 +319,7 @@ impl Session {
                 cerastream_core::jlog!(Error, "SRT input standby refused: {error}");
                 on_air = false;
             } else {
-                self.standby_since = Some(std::time::SystemTime::now());
-                self.enter_standby_bitrate_floor();
+                self.record_standby();
             }
         }
         let _ = self.switch_engine.source_lost(&srt.id);

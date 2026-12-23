@@ -861,26 +861,33 @@ passthrough answers `PassthroughSourceLost` only for its own attributed input.
 `bus_error.rs` routes the non-composition arm with the real session shape and the
 real active id now, which is what made `PassthroughSourceLost` reachable at all.
 
-`Session::enter_standby` is the one writer for the standby outcome: it degrades
-the leg (so the id stays in `degraded_inputs` and stays rejoinable), moves the
-switch to the standby leg through the same pad-plus-FSM admission every automatic
-selection uses, records `standby_since`, and publishes exactly one
-`capture_video_error` notice whose reason names standby. Capture status
-(`capture_state.rs`) reports `state: standby`, `standby_since_ms`, no
-`active_source` and the degraded roster.
+When the last camera fails, `Session::plan_standby` records the lost input
+for rejoin and reports one `capture_video_error` naming standby. A rebuild
+can also need black temporarily when the selected camera fails and the
+next open camera has not yet delivered advancing video. That camera stays
+attached. Only the failed input goes in `degraded_inputs`.
+
+The admitted cut owns standby accounting in both cases. `record_standby`
+keeps the original start time until the next successful exit. Capture
+status (`capture_state.rs`) reports `state: standby`, `standby_since_ms`,
+no `active_source` and the degraded roster. While an attached spare warms,
+neither Apply nor rollback can use black as proof of its video.
 
 ### Bitrate floor
 
 A black frame encodes to almost nothing, and a balancer that sees an empty send
 buffer would ramp the encoder to its ceiling for nobody. `bitrate_bounds.rs`
-saves the live bounds on standby entry and clamps the ceiling to
-`STANDBY_BITRATE_FLOOR_KBPS` (300 kbps); a `reload-config` that lands while in
-standby updates the SAVED pair, and standby exit restores whichever pair is
-current. The stream stays connected at a rate the bond can hold trivially.
+saves the live bounds on standby entry and clamps both controller bounds
+to the greater of the session minimum and `STANDBY_BITRATE_FLOOR_KBPS`
+(300 kbps). A 500 to 3,000 kbps session therefore uses 500 kbps while
+black is on air. A `reload-config` during standby updates the saved pair.
+Standby exit restores the current pair. These are controller bounds, not
+a measurement of network throughput.
 
 ### Leaving standby
 
-Standby ends the moment any real camera rejoins: the ordinary §3 rejoin commits
+Standby ends when an open spare starts advancing or a real camera rejoins.
+For a rejoin, the ordinary §3 path commits
 the returning leg, the ranked selector promotes it, the bounds are restored and
 status reports `normal` or `degraded` again. Unlike §10's re-promotion dwell,
 standby exit is IMMEDIATE, because there is no other real camera whose picture a

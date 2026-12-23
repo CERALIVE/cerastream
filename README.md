@@ -15,7 +15,9 @@ change cannot be confirmed while the stream continues, the engine reports
 is not saved. The next edit uses the last accepted settings. A new camera
 format or capture size applies to the chosen camera, even when it was the
 backup. A change on an unused input does not shorten the chosen camera's
-time to start.
+time to start. If the camera on air fails during Apply or rollback, the
+stream can show black while an open backup warms up. The engine checks
+the backup's video and the send result within the original time limit.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical

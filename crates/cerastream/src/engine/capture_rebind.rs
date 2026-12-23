@@ -271,13 +271,11 @@ impl Session {
     ) -> Event {
         self.plan_degrade(id, edits);
         self.set_active_leg(STANDBY_LEG_ID, edits);
-        self.standby_since = Some(std::time::SystemTime::now());
         if let Some(cause) = cause {
             if let Some(ctx) = self.rebind.as_mut() {
                 ctx.capture_causes.insert(id.to_string(), cause);
             }
         }
-        self.enter_standby_bitrate_floor();
         Event::Error {
             seq: 0,
             code: ProcessErrorCode::CaptureVideoError,
@@ -816,9 +814,8 @@ impl Engine {
 }
 
 impl Session {
-    /// Prefer a ranked capture input; fall over to the passive standby leg when
-    /// none remains (Todo 7 closes the gap todo 6 deliberately left open — before
-    /// standby existed this second tier was `legs.first()`, i.e. synthetic `a`).
+    /// During a rebuild even an attached spare can still be warming.
+    /// Stand by without degrading that open until it shows progress.
     pub(super) fn plan_failover(&mut self, edits: &mut CameraEdits) {
         let Some(first) = self.select_failover_leg().or_else(|| {
             self.legs
@@ -854,6 +851,15 @@ impl Session {
             return false;
         }
         self.switch_engine = next_switch;
+        // The admitted camera cut, not the number of degraded inputs, owns
+        // the clock and clamp. A refused rejoin leaves both intact.
+        if self.rebind.is_some() {
+            if id == STANDBY_LEG_ID {
+                self.record_standby();
+            } else if self.active == STANDBY_LEG_ID {
+                self.leave_standby();
+            }
+        }
         self.record_active_input(id);
         self.automatic_failover = Some(super::rate_adapt::AutomaticFailover {
             input_id: id.to_string(),

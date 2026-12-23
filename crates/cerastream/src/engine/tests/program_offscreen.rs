@@ -2,7 +2,7 @@ use super::*;
 use crate::engine::capture::hdmirx::node::SourceChanges;
 use cerastream_ipc::messages::ConfigChangePhase;
 
-fn watch_change(
+pub(super) fn watch_change(
     session: &mut crate::engine::Session,
     id: &str,
     changed: bool,

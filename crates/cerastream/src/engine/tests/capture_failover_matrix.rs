@@ -107,6 +107,9 @@ impl Matrix {
         devices: Vec<DiscoveredDevice>,
         selected: &str,
     ) -> Self {
+        // Like the mic_routes fixture, keep x264's first-frame huge-page
+        // compaction out of the real-time program progress check.
+        rustix::thread::disable_transparent_huge_pages(true).unwrap();
         let engine = Arc::new(engine);
         let output_caps = Arc::new(Mutex::new(
             "video/x-raw,format=I420,width=852,height=480,framerate=30/1".to_string(),

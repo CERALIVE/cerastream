@@ -35,7 +35,7 @@ persist echoed requests or temporary standby clamps.
 [Gates, CI and soaks](docs/agents/commands.md).
 
 ## WHERE TO LOOK
-Read the [contracts](docs/agents/README.md) and [picture and preset rules](docs/agents/picture.md).
+Read the [contracts](docs/agents/README.md) and [picture, standby and preset rules](docs/agents/picture.md).
 
 | Code path or task | Contract |
 |---|---|

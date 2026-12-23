@@ -376,8 +376,6 @@ pub(super) fn record_attached(
     // which need not be this rejoin's own device if a higher-ranked backup
     // also rejoined earlier this tick.
     if session.active == STANDBY_LEG_ID {
-        session.standby_since = None;
-        session.exit_standby_bitrate_floor();
         session.plan_failover(edits);
         if session.active != STANDBY_LEG_ID {
             let promoted = session.active.clone();

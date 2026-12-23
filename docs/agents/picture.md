@@ -30,6 +30,14 @@ outcome window. Verified audio keeps its outer request deadline. Polling
 does not extend these windows for each camera. Blocking native operations
 are not wall-clock promises.
 
+After a confirmed loss, a real input can still be open behind black.
+Keep it eligible. Do not infer an empty roster or confirm the replacement
+from black. A spare must advance and meet the send check in the original
+window. At timeout keep a viable stream unconfirmed and keep watching for
+the spare. With no real input left, a camera Apply can revert once and
+restore the previous settings on black. Every camera cut to black starts
+standby accounting. Restore the saved bitrate bounds on a successful exit.
+
 Start processes pending losses before it commits. Losing an unused input
 does not revoke the chosen camera or start a shorter wait. Only a cut to
 a different open starts the spare's first-frame check. If a primary error

@@ -247,8 +247,7 @@ pub(super) fn finish_standby_start(session: &mut Session) {
         prime_srt_fallbacks(&session.legs, &session.active);
     }
     if session.active == STANDBY_LEG_ID {
-        session.standby_since = Some(std::time::SystemTime::now());
-        session.enter_standby_bitrate_floor();
+        session.record_standby();
     }
 }
 
