@@ -82,12 +82,11 @@ jobs:
       # attached to the build job (rather than merely present in the file) is a
       # property only a real YAML parse can assert.
       - name: Install contract-gate tooling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
+        run: bash ci/apt-install.sh python3-yaml
 
       - name: Workflow, cache, and target-suite contracts
         run: |
+          bash tests/ci/apt-install-contract.sh
           bash tests/ci/fallbackswitch-fetch-contract.sh
           bash tests/ci/workflow-cache-contract.sh
           bash tests/ci/codeowners-coverage.sh
@@ -123,8 +122,7 @@ jobs:
       # eliminates the double-init. libgnutls28-dev pulls in nettle-dev.
       - name: Install GStreamer + libsrt system deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash ci/apt-install.sh \
             libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libgstreamer-plugins-bad1.0-dev libsrt-gnutls-dev libgnutls28-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
@@ -402,8 +400,7 @@ jobs:
       # -openssl/-gnutls libsrt double-init SIGSEGV, Haivision/srt#2770).
       - name: Install GStreamer + libsrt system deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash ci/apt-install.sh \
             libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libgstreamer-plugins-bad1.0-dev libsrt-gnutls-dev libgnutls28-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
@@ -479,8 +476,7 @@ jobs:
       # The board matrix lives in docs/notes/hardware-validation.md.
       - name: Install GStreamer + ffprobe
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash ci/apt-install.sh \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-pipewire ffmpeg
 
