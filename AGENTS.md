@@ -53,7 +53,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
 - Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
 - Video: [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).
-- Preview: [plugin visibility](docs/systemd-interplay.md), [admission and errors](docs/PREVIEW.md), [idle geometry](docs/agents/idle-preview-geometry-2026-07-31.md).
+- Preview: [plugin visibility](docs/systemd-interplay.md), [admission and errors](docs/PREVIEW.md), [camera presence during open](docs/PREVIEW.md#camera-presence-during-open), [idle geometry](docs/agents/idle-preview-geometry-2026-07-31.md).
 - Audio: [mixing and controls](docs/agents/audio-switching-phase-1-5.md), [PipeWire](docs/adr/ADR-0010-pipewire-capture.md), [ALSA drift](docs/notes/alsa-drift.md).
 - Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect).
 

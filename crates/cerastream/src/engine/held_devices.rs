@@ -464,7 +464,7 @@ impl Engine {
         // `Session` leg, so `Session::held_devices` cannot see it — without this
         // the camera vanished from `list-devices` for as long as its own preview
         // was on screen, and CeraUI dropped the row.
-        held.extend(self.preview_leg.held_device());
+        held.extend(self.preview_leg.present_device());
         merge_held(present, &held)
     }
 }

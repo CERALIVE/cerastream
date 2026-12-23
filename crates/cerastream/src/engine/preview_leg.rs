@@ -111,6 +111,8 @@ struct SharedPreviewLegState {
     /// `list-devices` does not report the engine's OWN preview open as an unplug
     /// (see `engine::held_devices`). Always taken together with `idle`.
     idle_held: Option<Box<DiscoveredDevice>>,
+    /// Inventory only: libuvc can detach the node before PLAYING returns.
+    opening: Option<Box<DiscoveredDevice>>,
     /// The last applied capture-device id (CeraUI's `start.input_id`). Drives which
     /// device idle preview opens; survives session transitions so a re-arm after a
     /// stream reuses it. `None` ⇒ no source applied yet.
@@ -325,8 +327,12 @@ impl SharedPreviewLeg {
             return state.release_failure();
         }
         let frame = state.frame.clone();
+        state.opening = (device.usb_attachment.is_some()
+            && super::held_devices::releases_v4l2_node(&key.kind))
+        .then(|| Box::new(device.clone()));
         let outcome =
             parking_lot::MutexGuard::unlocked(state, || planner.open(&key, &device, &frame));
+        state.opening = None;
         state.idle_key = Some(key);
         Self::install_idle(state, id, outcome)
     }
@@ -407,6 +413,18 @@ impl SharedPreviewLeg {
         let _ = idle.stop_bounded(IDLE_SUSPEND_TIMEOUT);
         self.state.lock().poll_retiring();
         true
+    }
+
+    /// Read both phases under one lock, then check USB without blocking the director.
+    pub(super) fn present_device(&self) -> Option<DiscoveredDevice> {
+        let opening = {
+            let state = self.state.lock();
+            if let Some(device) = &state.idle_held {
+                return Some(device.as_ref().clone());
+            }
+            state.opening.as_deref()?.clone()
+        };
+        (!super::held_devices::attachment_moved(&opening)).then_some(opening)
     }
 
     /// The device the running idle preview holds open through libuvc, if any.
