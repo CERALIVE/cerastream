@@ -6,6 +6,19 @@ encoder, and ships the stream off the device over bonded SRT/SRTLA links. It als
 serves the control IPC, the local preview and the audio meter. cerastream is part
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
+[Program picture confirmation](docs/agents/picture.md) [EXISTS; host tests only].
+Start selects the requested camera before pictures can reach preview or
+the stream. A capture Start needs a camera. Once live, losing the last camera
+keeps the stream on black and the camera eligible to return. If a settings
+change cannot be confirmed while the stream continues, the engine reports
+`rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
+is not saved. The next edit uses the last accepted settings. A new camera
+format or capture size applies to the chosen camera, even when it was the
+backup. A change on an unused input does not shorten the chosen camera's
+time to start. If the camera on air fails during Apply or rollback, the
+stream can show black while an open backup warms up. The engine checks
+the backup's video and the send result within the original time limit.
+
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical
 or `match-feed`. Match uses a picture from the selected input, including its

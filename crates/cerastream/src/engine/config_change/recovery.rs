@@ -16,12 +16,16 @@ pub(super) struct Route {
     recovering: bool,
     retain: bool,
     queued_backup: Option<StartParams>,
+    pub(super) unconfirmed: bool,
+    limit: Option<StartParams>,
+    implicit: Option<String>,
 }
 
 pub(super) fn select(
     inner: &Inner,
     delta: &ChangeConfigParams,
     cameras: &[cerastream_core::sources::DiscoveredDevice],
+    proven: Option<&crate::engine::change_policy::KnownGoodTarget>,
 ) -> Result<Option<Route>, EngineError> {
     let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
     let running = inner
@@ -45,10 +49,20 @@ pub(super) fn select(
     {
         return Ok(None);
     }
+    let unconfirmed = inner.intent.unconfirmed;
+    let accepted = if unconfirmed {
+        inner
+            .intent
+            .intended
+            .as_ref()
+            .ok_or(EngineError::NotStreaming)?
+    } else {
+        running
+    };
     let same_family = match delta.pipeline.as_deref() {
         None => true,
         Some(pipeline) => {
-            pipeline == running.pipeline
+            pipeline == accepted.pipeline
                 || matches!(
                     capture::capture_intent_from_pipeline(pipeline)?,
                     capture::CaptureIntent::Auto
@@ -73,6 +87,61 @@ pub(super) fn select(
                 .is_some_and(|origin| origin.id != session.active)
     });
     let recovering = adapted || failover.is_some();
+    let retain = recovering && same_family && delta.input_id.is_none();
+    let (implicit, limit) = if unconfirmed {
+        let good =
+            proven.ok_or_else(|| EngineError::ParamsInvalid(super::REASON_NO_KNOWN_GOOD.into()))?;
+        let implicit = good
+            .params
+            .input_id
+            .clone()
+            .filter(|_| accepted.input_id.is_none() && delta.input_id.is_none());
+        let id = if retain {
+            Some(&session.active)
+        } else {
+            delta
+                .input_id
+                .as_ref()
+                .unwrap_or(&accepted.input_id)
+                .as_ref()
+                .or(implicit.as_ref())
+        };
+        if let Some(id) = id.filter(|_| same_family) {
+            let camera = cameras
+                .iter()
+                .find(|d| d.id == *id)
+                .ok_or_else(|| EngineError::DeviceNotFound(id.clone()))?;
+            if ctx
+                .capture_keys
+                .get(id)
+                .is_some_and(|key| *key != capture::orientation::identity(camera))
+                || good.params.input_id.as_ref() == Some(id)
+                    && good
+                        .input_identity
+                        .as_ref()
+                        .is_some_and(|key| super::usb_identity_of(camera).as_ref() != Some(key))
+            {
+                return Err(EngineError::DeviceNotFound(id.clone()));
+            }
+        }
+        let limit = if adapted && retain {
+            let settled = inner
+                .rate_adapt_projection
+                .as_ref()
+                .filter(|p| {
+                    p.input_id.as_ref() == Some(&session.active)
+                        && p.resolution.is_some()
+                        && p.framerate.is_some()
+                })
+                .ok_or_else(|| EngineError::ParamsInvalid("missing settled backup mode".into()))?;
+            Some(settled.clone())
+        } else {
+            None
+        };
+        (implicit, limit)
+    } else {
+        (None, None)
+    };
     let mut previous = running.clone();
     // switch-input changes the pad without rebuilding current_params.
     if session
@@ -83,6 +152,9 @@ pub(super) fn select(
         previous.input_id = Some(session.active.clone());
     }
     Ok(Some(Route {
+        unconfirmed,
+        limit,
+        implicit,
         queued_backup: inner
             .intent
             .pending
@@ -93,16 +165,30 @@ pub(super) fn select(
         previous,
         same_family,
         previous_origin: ctx.operator_active.clone(),
-        preset_owner: ctx
-            .builds
-            .get(&session.active)
-            .and_then(|build| build.leg_build().selected.map(str::to_owned)),
+        preset_owner: if unconfirmed {
+            // Only omitted capture settings inherit the proven owner. The
+            // trial's active backup may now be the explicit destination,
+            // even when a format is repeated or cleared.
+            proven
+                .filter(|_| {
+                    delta.input_mode.is_none()
+                        && delta.pipeline.is_none()
+                        && delta.resolution.is_none()
+                })
+                .and_then(|good| good.mode_owner.clone())
+        } else {
+            session.preset_owner()
+        },
         rejoined: inner
             .rate_adapt_origin
             .as_ref()
             .and_then(|origin| Some((origin.clone(), *ctx.committed_at.get(&origin.id)?))),
         failover: failover.cloned(),
-        retain: recovering && same_family && pick.is_none(),
+        retain: if unconfirmed {
+            retain
+        } else {
+            recovering && same_family && pick.is_none()
+        },
     }))
 }
 
@@ -116,6 +202,10 @@ impl Route {
         self.preset_owner
             .as_ref()
             .filter(|_| {
+                if self.unconfirmed {
+                    return self.same_family
+                        && (self.retain || self.previous.input_id == params.input_id);
+                }
                 params.input_id == self.previous.input_id
                     && params.input_mode == self.previous.input_mode
                     && params.pipeline == self.previous.pipeline
@@ -130,6 +220,24 @@ impl Route {
     ) -> Result<StartParams, EngineError> {
         if !self.same_family {
             return Ok(intended.clone());
+        }
+        if self.unconfirmed {
+            // A retained graph proves only what is connected, not a default
+            // for omitted fields. Clamp a backup copy, never primary intent.
+            let mut next = intended.clone();
+            if self.retain {
+                next.input_id.clone_from(&self.previous.input_id);
+                if next.orientation_owner.is_some() && delta.input_mode.is_none() {
+                    next.input_mode = None;
+                }
+                self.limit_backup(&mut next)?;
+            } else if let Some(id) = &self.implicit {
+                next.input_id = Some(id.clone());
+            }
+            if let Some(queued) = &mut self.queued_backup {
+                *queued = limited(&next, queued)?;
+            }
+            return Ok(next);
         }
         if !self.retain {
             // Once a pick ends recovery, the working preset belongs to that
@@ -150,21 +258,18 @@ impl Route {
             next.locked_size.clone_from(&intended.locked_size);
         }
         if let Some(queued) = &mut self.queued_backup {
-            let mode = super::super::session::resolve_overrides(queued)?;
-            let mut backup = next.clone();
-            if let Some(tier) = mode.resolution {
-                let requested = super::super::session::resolve_overrides(&next)?.resolution;
-                if requested.is_none_or(|r| r.dims().0 > tier.dims().0) {
-                    backup.resolution.clone_from(&queued.resolution);
-                    super::super::output_size::limit_to_backup(&mut backup, tier)?;
-                }
-            }
-            if let Some(max) = queued.framerate {
-                backup.framerate = Some(backup.framerate.map_or(max, |fps| fps.min(max)));
-            }
-            *queued = backup;
+            *queued = limited(&next, queued)?;
         }
         Ok(next)
+    }
+
+    pub(super) fn limit_backup(&self, next: &mut StartParams) -> Result<(), EngineError> {
+        if let Some(limit) = &self.limit {
+            if !super::super::output_size::needs_picture(next) {
+                *next = limited(next, limit)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn settle(&self, inner: &mut Inner, applied: Option<(StartParams, &StartParams)>) {
@@ -231,4 +336,20 @@ impl Route {
             }
         }
     }
+}
+
+fn limited(next: &StartParams, limit: &StartParams) -> Result<StartParams, EngineError> {
+    let mode = super::super::session::resolve_overrides(limit)?;
+    let mut backup = next.clone();
+    if let Some(tier) = mode.resolution {
+        let requested = super::super::session::resolve_overrides(next)?.resolution;
+        if requested.is_none_or(|r| r.dims().0 > tier.dims().0) {
+            backup.resolution.clone_from(&limit.resolution);
+            super::super::output_size::limit_to_backup(&mut backup, tier)?;
+        }
+    }
+    if let Some(max) = limit.framerate {
+        backup.framerate = Some(backup.framerate.map_or(max, |fps| fps.min(max)));
+    }
+    Ok(backup)
 }

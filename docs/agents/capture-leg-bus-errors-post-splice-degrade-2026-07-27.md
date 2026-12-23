@@ -29,7 +29,9 @@ a different trigger. `Session::degrade_capture_leg` is the single writer both sh
 (teardown + record in `degraded_inputs`); recovery is then the EXISTING rejoin
 machinery, unchanged.
 
-- **Attribution is by ELEMENT NAME.** Every capture-leg element is named
+- **Switched inputs use the [current open](picture.md).** Retain the
+  following name contract for diagnostics, composition and passthrough.
+  Every capture-leg element is named
   `capleg:<leg-id>:<n>` (`bus_error::named_capture_leg_spec` — the single seam
   `realize_capture_leg_probed` resolves a spec through, so a leg cannot be probed or
   spliced unattributable). The names ride the `ElementSpec`, applied by
@@ -37,7 +39,7 @@ machinery, unchanged.
   `gst_object_set_name` fails on a parented object. A bus message's `src` is walked up
   its ownership chain, so an error against a pad resolves to its element's leg — and
   the leg id in the name makes the raw log line self-describing too.
-- **Name, not element identity — this is load-bearing.** A failing leg commonly posts
+- **Keep duplicate errors attributable.** A failing leg commonly posts
   a SECOND error (the source's own failure, then its queue's `Internal data stream
   error`), and a concurrent hotplug reconcile can tear the leg down between a message
   being posted and popped. In both cases the leg is already out of `Session::legs`;

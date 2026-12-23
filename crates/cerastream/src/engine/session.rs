@@ -604,9 +604,10 @@ impl Engine {
             EngineError::Internal("passthrough camera was never probed".to_string())
         })?;
         name_passthrough_source_elements(&mut spec, &camera.id);
-        let realized = RealizedGraph::realize(&spec)
+        let realized = RealizedGraph::realize_in(&spec, super::launch_watch::pipeline())
             .map_err(|e| map_graph_error(e, resolved.profile, video))?;
         let pipeline = realized.pipeline().clone();
+        let picture = super::launch_watch::Picture::bind(&pipeline, video)?;
         let appsink = realized
             .program_sink()
             .ok_or_else(|| {
@@ -648,6 +649,7 @@ impl Engine {
         let audio = self.attach_program_audio(&pipeline, &mux, params, resolved, origin)?;
 
         Ok(Session {
+            picture,
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
             allocation_router: None,

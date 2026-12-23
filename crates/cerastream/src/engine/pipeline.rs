@@ -188,16 +188,38 @@ pub(crate) fn attach_appsink(
     appsink
         .set_property_checked("sync", false)
         .map_err(property_error)?;
+    let program = appsink
+        .parent()
+        .and_then(|p| p.downcast::<gst::Pipeline>().ok())
+        .and_then(|p| super::launch_watch::watch(&p));
 
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let observer = program
+                    .as_ref()
+                    .filter(|g| g.observing.load(Ordering::Acquire));
                 if let Some(buffer) = sample.buffer() {
                     if let Ok(map) = buffer.map_readable() {
+                        if let Some(graph) = observer {
+                            if buffer.flags().intersects(
+                                gst::BufferFlags::GAP
+                                    | gst::BufferFlags::CORRUPTED
+                                    | gst::BufferFlags::DECODE_ONLY,
+                            ) {
+                                graph.state.lock().pictures.invalidate();
+                            } else {
+                                graph.state.lock().pictures.group(map.as_slice());
+                            }
+                        }
                         produced.fetch_add(1, Ordering::Relaxed);
                         ring.push(map.as_slice(), origin.elapsed().as_millis() as u64);
+                    } else if let Some(graph) = observer {
+                        graph.state.lock().pictures.invalidate();
                     }
+                } else if let Some(graph) = observer {
+                    graph.state.lock().pictures.invalidate();
                 }
                 Ok(gst::FlowSuccess::Ok)
             })
@@ -444,6 +466,17 @@ pub(crate) fn bus_loop(
             continue;
         };
         match msg.view() {
+            gst::MessageView::Application(note)
+                if note
+                    .structure()
+                    .is_some_and(|s| s.has_name(super::launch_watch::INPUT_LOST)) =>
+            {
+                for event in capture_errors.dispatch_losses() {
+                    if let Some(bus) = &bus {
+                        bus.publish(event);
+                    }
+                }
+            }
             // An error scoped to ONE capture leg, while another capture leg is
             // still live, degrades through the same teardown/tracking/notice path
             // the hotplug rebind uses (Todo 35) instead of alarming the operator
@@ -457,9 +490,10 @@ pub(crate) fn bus_loop(
                     err.error(),
                     err.debug()
                 );
-                let publish = capture_errors.route(msg.src(), &err.error().to_string());
-                if let (Some(bus), Some(event)) = (&bus, publish) {
-                    bus.publish(event);
+                for event in capture_errors.route_events(msg.src(), &err.error().to_string()) {
+                    if let Some(bus) = &bus {
+                        bus.publish(event);
+                    }
                 }
             }
             // A program EOS that was not contained by a capture boundary is

@@ -12,13 +12,9 @@
 //! machinery could never bring it back: the leg sat in an untracked limbo and every
 //! `switch-input` to it answered `device not found`.
 //!
-//! Attribution is by ELEMENT NAME, not by element identity against the live leg
-//! list. That is load-bearing: one failing leg commonly posts TWO errors (the
-//! source's own failure, then its queue's `Internal data stream error`), and a
-//! concurrent hotplug reconcile can tear the leg down between the post and the pop
-//! — in both cases the leg is already gone from `Session::legs` by the time the
-//! second message is read, yet it must still be recognised so the raw error does
-//! not undo the calm notice that was already published.
+//! Switched cameras are attributed at posting by object, even after removal.
+//! The name still identifies composition and passthrough errors, and makes
+//! secondary errors from a retired leg recognizable without targeting a re-open.
 //!
 //! The router reaches the live session through the `Arc<Mutex<Inner>>` the engine
 //! holds — the bus thread's ONLY access to engine state, and deliberately the SAME
@@ -251,10 +247,48 @@ struct Cause {
     leg: Option<String>,
     egress: bool,
     composition: bool,
-    source_changed: bool,
 }
 
 impl CaptureErrorRouter {
+    pub(in crate::engine) fn dispatch_losses(&self) -> Vec<Event> {
+        let Some(inner) = &self.inner else {
+            return Vec::new();
+        };
+        let live = |guard: &Inner| {
+            !guard.operator_stop_matched()
+                && guard.session.as_ref().is_some_and(|s| {
+                    s.pipeline.bus() == self.graph && !s.picture.graph.state.lock().provisional
+                })
+        };
+        let read = {
+            let guard = inner.lock();
+            if !live(&guard) {
+                return Vec::new();
+            }
+            guard.session.as_ref().and_then(Session::reserve_sources)
+        };
+        if let Some(read) = read {
+            read.poll();
+        }
+        let mut edits = CameraEdits::default();
+        let events = {
+            let mut guard = inner.lock();
+            if !live(&guard) {
+                return Vec::new();
+            }
+            guard
+                .session
+                .as_mut()
+                .map(|s| s.consume_losses(&mut edits))
+                .unwrap_or_default()
+        };
+        edits.run(
+            self.kept.as_deref(),
+            Some((inner, crate::engine::authority::CutIn::Camera)),
+        );
+        events
+    }
+
     pub(in crate::engine) fn new(inner: Arc<Mutex<Inner>>, graph: gst::Bus) -> Self {
         Self {
             inner: Some(inner),
@@ -345,63 +379,114 @@ impl CaptureErrorRouter {
         Some(raw_capture_error("network ingest ended"))
     }
 
-    /// The event the bus watch should publish for one pipeline `Error`, or `None`
-    /// for none. A degradable capture-leg error is TORN DOWN AND RECORDED by this
+    /// Single-notice fixture entry; the bus publishes the complete batch.
+    #[cfg(test)]
+    pub(crate) fn route(&self, src: Option<&gst::Object>, reason: &str) -> Option<Event> {
+        self.route_events(src, reason).into_iter().next()
+    }
+
+    /// One pipeline error can coincide with independent HDMI changes.
+    /// A degradable capture-leg error is TORN DOWN AND RECORDED by this
     /// call before its calm notice is returned, so the leg is handed to the
     /// existing rejoin machinery in the same critical section that suppresses the
     /// raw error. A detached router (no engine state, e.g. a bus-only unit test)
     /// always surfaces the raw error — the pre-fix behavior.
-    pub(crate) fn route(&self, src: Option<&gst::Object>, reason: &str) -> Option<Event> {
+    pub(crate) fn route_events(&self, src: Option<&gst::Object>, reason: &str) -> Vec<Event> {
         let Some(inner) = self.inner.as_ref() else {
-            return Some(raw_capture_error(reason));
+            return vec![raw_capture_error(reason)];
         };
         let leg = attribute_bus_error(src);
-        let (pipeline, generation, composition, watch) = {
+        let (pipeline, generation, composition, read) = {
             let guard = inner.lock();
             let Some(session) = guard.session.as_ref() else {
-                return Some(raw_capture_error(reason));
+                return vec![raw_capture_error(reason)];
             };
+            if session.pipeline.bus() != self.graph {
+                return Vec::new();
+            }
+            let graph = &session.picture.graph;
+            if let Some(open) = graph.source(src) {
+                if !graph.loss(open, reason.to_owned()) {
+                    return Vec::new();
+                }
+                drop(guard);
+                return self.dispatch_losses();
+            }
+            if session.switch.is_some() && session.picture.real() && leg.is_some() {
+                let owned = session.legs.iter().find(|l| Some(&l.id) == leg.as_ref());
+                if let Some(leg) = owned {
+                    if !leg.elements.iter().any(|e| names_element(src, e)) {
+                        return vec![raw_capture_error(reason)];
+                    }
+                }
+            }
+            let composition = session
+                .composition
+                .as_ref()
+                .is_some_and(|comp| names_element(src, &comp.element));
             (
                 session.pipeline.clone(),
                 session.session_id.clone(),
-                session
-                    .composition
-                    .as_ref()
-                    .map(|comp| comp.element.clone()),
-                session
-                    .rebind
-                    .as_ref()
-                    .and_then(|ctx| ctx.source_changes.get(leg.as_ref()?))
-                    .cloned(),
+                composition,
+                (leg.is_some() || composition)
+                    .then(|| session.reserve_sources())
+                    .flatten(),
             )
         };
         if pipeline.bus() != self.graph {
-            return None;
+            return Vec::new();
+        }
+        if let Some(read) = read {
+            read.poll();
         }
         let cause = Cause {
             egress: leg.is_none() && names_egress_leg(src),
-            composition: composition
-                .as_ref()
-                .is_some_and(|element| names_element(src, element)),
-            source_changed: watch.is_some_and(|watch| watch.take_changed().unwrap_or(false)),
+            composition,
             leg,
         };
         let mut guard = inner.lock();
-        if guard
+        let Some(session) = guard
             .session
             .as_ref()
-            .is_none_or(|session| session.session_id != generation || session.pipeline != pipeline)
-        {
-            return None;
-        }
+            .filter(|session| session.session_id == generation && session.pipeline == pipeline)
+        else {
+            return Vec::new();
+        };
         let mut edits = CameraEdits::default();
-        let event = Self::plan_error(&mut guard, reason, cause, &mut edits);
+        let reconcile = (cause.leg.is_some() || composition) && !guard.operator_stop_matched();
+        // Latch a primary fault before secondary fallout. A change on
+        // the primary itself takes precedence over its driver error.
+        let primary_first = session.composition.as_ref().is_some_and(|comp| {
+            (composition || cause.leg.as_ref() == Some(&comp.primary_input_id))
+                && !session
+                    .picture
+                    .graph
+                    .state
+                    .lock()
+                    .changed
+                    .contains_key(&comp.primary_input_id)
+        });
+        let drain = |inner: &mut Inner, edits: &mut CameraEdits| {
+            inner
+                .session
+                .as_mut()
+                .map(|s| s.consume_losses(edits))
+                .unwrap_or_default()
+        };
+        let mut events = Vec::new();
+        if reconcile && !primary_first {
+            events = drain(&mut guard, &mut edits);
+        }
+        events.extend(Self::plan_error(&mut guard, reason, cause, &mut edits));
+        if reconcile && primary_first {
+            events.extend(drain(&mut guard, &mut edits));
+        }
         drop(guard);
         edits.run(
             self.kept.as_deref(),
             Some((inner, crate::engine::authority::CutIn::Camera)),
         );
-        event
+        events
     }
 
     fn plan_error(
@@ -414,7 +499,6 @@ impl CaptureErrorRouter {
             leg,
             egress,
             composition,
-            source_changed,
         } = cause;
         let stopped = guard.operator_stop_matched();
         let Some(session) = guard.session.as_mut() else {
@@ -426,14 +510,6 @@ impl CaptureErrorRouter {
         // A matched Stop leaves this graph's cameras to its retirement.
         if stopped && (leg.is_some() || composition) {
             return None;
-        }
-        if let Some(id) = leg.as_ref().filter(|_| source_changed) {
-            if let Some(event) = session
-                .apply_source_changes(std::slice::from_ref(id), edits)
-                .pop()
-            {
-                return Some(event);
-            }
         }
         let live = if session.mode == SessionMode::Passthrough {
             vec![session.active.clone()]

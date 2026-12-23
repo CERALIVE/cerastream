@@ -107,6 +107,9 @@ impl Matrix {
         devices: Vec<DiscoveredDevice>,
         selected: &str,
     ) -> Self {
+        // Like the mic_routes fixture, keep x264's first-frame huge-page
+        // compaction out of the real-time program progress check.
+        rustix::thread::disable_transparent_huge_pages(true).unwrap();
         let engine = Arc::new(engine);
         let output_caps = Arc::new(Mutex::new(
             "video/x-raw,format=I420,width=852,height=480,framerate=30/1".to_string(),
@@ -1556,7 +1559,7 @@ fn encoded_passthrough_session() -> Session {
         links_up: true,
         stop_delay: Duration::ZERO,
     }));
-    let pipeline = gst::Pipeline::new();
+    let pipeline = super::launch_watch::pipeline();
     let source = gst::ElementFactory::make("videotestsrc")
         .name("passthrough:camera:one:0")
         .property("is-live", true)
@@ -1575,12 +1578,18 @@ fn encoded_passthrough_session() -> Session {
         .build()
         .expect("host H.264 encoder");
     let parser = gst::ElementFactory::make("h264parse").build().unwrap();
-    let mux = gst::ElementFactory::make("mpegtsmux").build().unwrap();
+    let mux = gst::ElementFactory::make("mpegtsmux")
+        .name("mux")
+        .build()
+        .unwrap();
     let sink = gst::ElementFactory::make("appsink").build().unwrap();
     pipeline
         .add_many([&source, &caps, &encoder, &parser, &mux, &sink])
         .unwrap();
     gst::Element::link_many([&source, &caps, &encoder, &parser, &mux, &sink]).unwrap();
+    session.picture =
+        super::launch_watch::Picture::bind(&pipeline, cerastream_core::graph::VideoCodec::H264)
+            .unwrap();
     super::pipeline::attach_appsink(
         &sink,
         Arc::clone(&session.egress.ring),

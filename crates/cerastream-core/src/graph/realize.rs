@@ -69,7 +69,11 @@ impl RealizedGraph {
     /// [`GraphError::Link`] on build/property/caps/link failure. Every element
     /// already added is torn down before a failure returns.
     pub fn realize(spec: &GraphSpec) -> Result<Self, GraphError> {
-        let pipeline = gst::Pipeline::new();
+        Self::realize_in(spec, gst::Pipeline::new())
+    }
+
+    /// Build into a caller-owned pipeline subclass with its own message handling.
+    pub fn realize_in(spec: &GraphSpec, pipeline: gst::Pipeline) -> Result<Self, GraphError> {
         let mut elements: Vec<gst::Element> = Vec::with_capacity(spec.elements.len());
 
         for e in &spec.elements {

@@ -173,6 +173,8 @@ pub(crate) struct IntentState {
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
     pub(crate) projection_diverged: bool,
+    /// The factual graph is a live trial, never an implicit base for another edit.
+    pub(super) unconfirmed: bool,
 }
 
 impl IntentState {
@@ -187,6 +189,7 @@ impl IntentState {
         self.suspended_input_id = None;
         self.suspended_camera = None;
         self.projection_diverged = false;
+        self.unconfirmed = false;
     }
 
     /// Stop or a new routing decision supersedes the queued transition.
@@ -227,7 +230,7 @@ impl IntentState {
     /// recorded.
     #[must_use]
     pub(crate) fn merge_base(&self, fallback: &StartParams) -> StartParams {
-        if self.suspension.is_some() || self.projection_diverged {
+        if self.suspension.is_some() || self.projection_diverged || self.unconfirmed {
             self.intended.clone().unwrap_or_else(|| fallback.clone())
         } else {
             fallback.clone()

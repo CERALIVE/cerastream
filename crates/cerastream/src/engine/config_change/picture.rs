@@ -145,10 +145,13 @@ impl Engine {
             };
             picture.check(&inner)?;
             let mut merged = merge_delta(&inner.intent.merge_base(running), delta);
-            if let Some(mut route) = recovery::select(&inner, delta, &cameras)? {
+            let proven = self.known_good.lock().confirmed_target();
+            if let Some(mut route) = recovery::select(&inner, delta, &cameras, proven.as_ref())? {
                 merged = route.candidate(delta, &mut merged)?;
             }
-            session.remember_running_cameras(&mut merged);
+            if !inner.intent.unconfirmed {
+                session.remember_running_cameras(&mut merged);
+            }
             (picture, merged)
         };
         capture::orientation::apply_camera_delta(self.platform, &mut params, delta, &cameras)?;

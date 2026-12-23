@@ -19,6 +19,11 @@ fn admit_step(
 pub(in crate::engine) struct CameraEdits(Vec<Edit>);
 
 enum Edit {
+    Release {
+        _admitted: Opening,
+        pipeline: gst::Pipeline,
+        removals: Removals,
+    },
     Discard {
         _admitted: Opening,
         pipeline: gst::Pipeline,
@@ -34,15 +39,23 @@ enum Edit {
     Select {
         _admitted: Opening,
         pipeline: gst::Pipeline,
-        switch: gst::Element,
-        pad: gst::Pad,
+        selection: crate::engine::launch_watch::Selection,
     },
 }
 
 impl CameraEdits {
     pub(in crate::engine) fn run(self, kept: Option<&CaptureRelease>, gate: Option<Gate<'_>>) {
-        for edit in self.0 {
+        let mut edits = self.0;
+        edits.sort_by_key(|edit| !matches!(edit, Edit::Select { .. }));
+        for edit in edits {
             match edit {
+                Edit::Release {
+                    _admitted,
+                    pipeline,
+                    removals,
+                } => {
+                    removals.service(&pipeline, kept, || admit_step(gate, &pipeline).ok());
+                }
                 Edit::Discard {
                     _admitted,
                     pipeline,
@@ -103,13 +116,12 @@ impl CameraEdits {
                 Edit::Select {
                     _admitted,
                     pipeline,
-                    switch,
-                    pad,
+                    selection,
                 } => {
                     let Ok(_select) = admit_step(gate, &pipeline) else {
                         continue;
                     };
-                    if let Err(error) = switch.set_property_checked("active-pad", &pad) {
+                    if let Err(error) = selection.apply() {
                         cerastream_core::jlog!(Error, "capture automatic switch refused: {error}");
                     }
                 }
@@ -156,6 +168,19 @@ impl CameraEdits {
         let Some(admitted) = session.native.steps().open() else {
             return false;
         };
+        session.picture.graph.forget(&session.legs[pos].sink_pad);
+        if unlink && session.switch.is_some() && session.picture.graph.armed() {
+            let removals = session.picture.removals.clone();
+            removals.keep(session.legs.remove(pos), session.remembered_identity(id));
+            if !session.picture.graph.state.lock().provisional {
+                self.0.push(Edit::Release {
+                    _admitted: admitted,
+                    pipeline: session.pipeline.clone(),
+                    removals,
+                });
+            }
+            return true;
+        }
         self.0.push(Edit::Remove {
             _admitted: admitted,
             pipeline: session.pipeline.clone(),
@@ -175,11 +200,13 @@ impl CameraEdits {
         let Some(admitted) = session.native.steps().open() else {
             return false;
         };
+        let Ok(selection) = crate::engine::launch_watch::Selection::begin(switch, &pad) else {
+            return false;
+        };
         self.0.push(Edit::Select {
             _admitted: admitted,
             pipeline: session.pipeline.clone(),
-            switch: switch.clone(),
-            pad,
+            selection,
         });
         true
     }

@@ -127,38 +127,50 @@ fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
     }
 }
 
+fn start_notices(session: &Session) -> Vec<Event> {
+    let context = session.rebind.as_ref();
+    let selected = context.and_then(|ctx| ctx.degraded_selected.as_deref());
+    session
+        .degraded_inputs
+        .iter()
+        .map(|id| {
+            let cause = context.and_then(|ctx| ctx.capture_causes.get(id).copied());
+            let why = start_degradation_reason(cause);
+            if selected == Some(id.as_str()) {
+                capture_degraded_selected_notice(id, why, cause)
+            } else {
+                capture_degraded_notice(id, why, cause)
+            }
+        })
+        .collect()
+}
+
 async fn play_graph(
     pipeline: gst::Pipeline,
     verified: Option<Arc<super::mic_routes::CaptureRelease>>,
     cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
-) -> Result<(), EngineError> {
+    selection: Option<(gst::Element, gst::Pad)>,
+) -> Result<Instant, EngineError> {
     tokio::task::spawn_blocking(move || {
-        let Some(verified) = verified else {
-            return super::play_state::start(
-                &pipeline,
-                gst::ClockTime::from_seconds(5),
-                cancel.as_deref(),
-            );
+        let request = move |pipeline: &gst::Element| {
+            super::play_state::request(pipeline, selection, cancel.as_deref())
         };
+        let Some(verified) = verified else {
+            request(pipeline.upcast_ref())?;
+            return Ok(Instant::now() + Duration::from_secs(5));
+        };
+        let due = verified.deadline(Duration::from_secs(5));
         verified.retain(&pipeline);
         #[cfg(test)]
         verified.timing.note("begin graph PLAYING");
         verified
-            .transition(&pipeline, Duration::from_secs(5), move |pipeline| {
-                let pipeline = pipeline.downcast_ref::<gst::Pipeline>().ok_or_else(|| {
-                    EngineError::Internal("verified program is not a pipeline".into())
-                })?;
-                super::play_state::start(
-                    pipeline,
-                    gst::ClockTime::from_seconds(5),
-                    cancel.as_deref(),
-                )
-            })
+            .transition_until(&pipeline, due, request)
             .unwrap_or_else(|| {
                 #[cfg(test)]
                 verified.timing.note("graph PLAYING missing receipt");
                 Err(super::mic_routes::unavailable())
-            })
+            })?;
+        Ok(due)
     })
     .await
     .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
@@ -520,14 +532,33 @@ impl Engine {
         }
 
         let video_due = Instant::now() + Duration::from_secs(5);
-        // Offload the PLAYING transition + its up-to-5 s state wait the same way.
-        if let Err(e) = play_graph(
-            session.pipeline.clone(),
-            session.mic_release.clone(),
-            cancel.clone(),
-        )
-        .await
-        {
+        let restoring =
+            origin == StartOrigin::Internal && self.inner.lock().rate_adapt_restore_pending;
+        let strict = camera_origin == StartOrigin::Operator || restoring;
+        let request = async {
+            if restoring
+                && params
+                    .input_id
+                    .as_ref()
+                    .is_some_and(|id| id != &session.active)
+            {
+                return Err(EngineError::Internal(
+                    "primary unavailable during restore".into(),
+                ));
+            }
+            let selection = session.arm_picture(strict)?;
+            let due = play_graph(
+                session.pipeline.clone(),
+                session.mic_release.clone(),
+                cancel.clone(),
+                selection,
+            )
+            .await?;
+            self.wait_for_program(&mut session, launch, due, &cancelled)
+                .await
+        }
+        .await;
+        if let Err(e) = request {
             return Err(self.fail_built(e, session, launch).await);
         }
         if cancelled() {
@@ -560,18 +591,6 @@ impl Engine {
         #[cfg(test)]
         self.runner.seams.after_playing().await;
 
-        // The program is now PLAYING. `fallbackswitch` overwrites its active sink
-        // pad with its FIRST sink pad on every `Ready -> Paused` transition, so the
-        // `active-pad` the graph was assembled with (written while the element was
-        // still NULL/READY) is discarded the moment the pipeline goes to PLAYING.
-        // Re-assert the resolved start-time leg here, or a start whose chosen leg is
-        // not the first spliced capture device silently streams that first device
-        // (an explicit `start.input_id` on the HDMI-RX rendered the USB camera)
-        // while status still reports the requested input.
-        if let Err(error) = session.reassert_active_pad() {
-            return Err(self.fail_built(error, session, launch).await);
-        }
-
         if let Some(audit) = session.pixel_audit.as_ref() {
             if let Err(error) = audit.violation() {
                 let error = EngineError::ParamsInvalid(error.to_string());
@@ -597,19 +616,8 @@ impl Engine {
         );
         self.audio_meter_confirm_stream(true);
 
-        // A signal-less leg degraded at start: the stream reached PLAYING on the
-        // remaining legs, so surface each dropped input as a non-fatal notice
-        // (degraded, not dead) once the streaming status is out.
-        let degraded = session.degraded_inputs.clone();
-        let degraded_selected = session
-            .rebind
-            .as_ref()
-            .and_then(|c| c.degraded_selected.clone());
-        let capture_causes = session
-            .rebind
-            .as_ref()
-            .map(|context| context.capture_causes.clone())
-            .unwrap_or_default();
+        // Publish both preflight and last-moment losses after Streaming.
+        let mut notices = start_notices(&session);
         #[cfg(test)]
         {
             let barrier = self.start_commit_barrier.lock().take();
@@ -621,12 +629,45 @@ impl Engine {
         let session_id;
         let session_audio;
         let locked_size = params.locked_size.clone();
+        if launch.owns_identity() {
+            if let Some(read) = session.reserve_sources() {
+                read.poll();
+            }
+        }
         {
-            let mut inner = self.inner.lock();
-            if cancelled() {
+            let mut inner = loop {
+                let inner = self.inner.lock();
+                if cancelled() {
+                    drop(inner);
+                    self.retire_failed_start(session, launch);
+                    return Err(EngineError::StartCancelled);
+                }
+                if !launch.owns_identity() || session.picture.reserve_start() {
+                    break inner;
+                }
                 drop(inner);
-                self.retire_failed_start(session, launch);
-                return Err(EngineError::StartCancelled);
+                // Drain the one final watch sample and errors racing reservation.
+                // Each pass consumes a notice or removes an open. No new poll,
+                // wait, or replacement is allowed on a fresh Start.
+                if !session.reconcile_start_losses(&mut notices) {
+                    return Err(self
+                        .fail_built(
+                            EngineError::Internal("program revoked before Start".into()),
+                            session,
+                            launch,
+                        )
+                        .await);
+                }
+            };
+            if launch.owns_identity() {
+                self.known_good
+                    .lock()
+                    .propose_target(super::change_policy::KnownGoodTarget {
+                        mode_owner: session.preset_owner(),
+                        params: params.clone(),
+                        input_identity: None,
+                        bound_audio: binding.clone(),
+                    });
             }
             if initial.is_some() {
                 record_operator_start(&mut inner, &params);
@@ -671,31 +712,8 @@ impl Engine {
             inner.rebuild_cancel = None;
             self.publish_lifecycle(&inner, status);
         }
-        // The committed params are a CANDIDATE, not yet a rollback target: they
-        // become known-good only once supervision or a camera Apply observes
-        // this session satisfying the outcome gate.
-        if origin == StartOrigin::Operator {
-            let input_identity = self.capture_input_identity(&params);
-            let mut known_good = self.known_good.lock();
-            if let Some(binding) = binding {
-                known_good.propose_target(super::change_policy::KnownGoodTarget {
-                    params,
-                    input_identity,
-                    bound_audio: Some(binding),
-                });
-            } else {
-                known_good.propose(params, input_identity);
-            }
-        }
-
-        for input in &degraded {
-            let capture_cause = capture_causes.get(input).copied();
-            let why = start_degradation_reason(capture_cause);
-            if degraded_selected.as_deref() == Some(input.as_str()) {
-                self.publish(capture_degraded_selected_notice(input, why, capture_cause));
-            } else {
-                self.publish(capture_degraded_notice(input, why, capture_cause));
-            }
+        for notice in notices {
+            self.publish(notice);
         }
 
         Ok(StartResult {

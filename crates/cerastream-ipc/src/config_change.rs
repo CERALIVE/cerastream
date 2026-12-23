@@ -28,8 +28,8 @@ use crate::messages::{CaptureDeviceKind, CompositionConfig, StreamState, VideoCo
 ///
 /// `Applying` is published once, at entry. Exactly ONE terminal phase follows:
 /// `Applied` (the new config satisfied the outcome gate), `Reverted` (it did not,
-/// and the single known-good rollback attempt DID), or `RollbackFailed` (no
-/// rollback was possible, or the one attempt also failed — the engine is Idle).
+/// and the single known-good rollback attempt DID), or `RollbackFailed`
+/// (neither outcome was confirmed; consult the state and reason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigChangePhase {
@@ -40,10 +40,9 @@ pub enum ConfigChangePhase {
     /// The new config failed; the known-good config was restored and IT
     /// satisfied the outcome gate. The stream is live on the previous config.
     Reverted,
-    /// Terminal failure: no rollback was possible (no config ever satisfied the
-    /// gate this process lifetime), or the single rollback attempt also failed,
-    /// or a phase deadline overran. The engine is Idle — the stream is stopped,
-    /// which is the truthful terminal state, never a silent dead pipeline.
+    /// No confirmed installation or restoration. `picture_unconfirmed_live`
+    /// keeps a viable program streaming without accepting the new settings.
+    /// A failed recovery without a viable stream ends in Idle.
     RollbackFailed,
 }
 
@@ -254,8 +253,8 @@ pub struct ChangeConfigResult {
     /// The terminal phase the transaction reached.
     pub phase: ConfigChangePhase,
     /// Engine stream state at the reply: `streaming` after applied/reverted,
-    /// `idle` after `rollback_failed`; `stopping` or `idle` once a Stop retired
-    /// the stream.
+    /// `streaming` for `rollback_failed` with `picture_unconfirmed_live`,
+    /// `idle` on loss of the stream, or `stopping` or `idle` after Stop.
     pub state: StreamState,
     /// Machine-stable failure reason for a non-`applied` phase; absent on success.
     #[serde(default, skip_serializing_if = "Option::is_none")]

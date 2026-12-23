@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
@@ -81,7 +80,7 @@ pub(super) fn none_reached_playing(unavailable: Vec<CaptureCauseEntry>) -> Engin
 /// Post-splice bus-error attribution + degrade: the same reconciliation this tick
 /// performs, driven by a leg's own GStreamer failure instead of a hotplug vanish.
 pub(super) mod bus_error;
-mod source_change;
+pub(super) mod source_change;
 
 /// The pre-flight probe bound at start (the full negotiation budget, matching the
 /// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
@@ -103,6 +102,8 @@ pub(super) static REJOIN_SPEC: parking_lot::Mutex<
 > = parking_lot::Mutex::new(Vec::new());
 
 mod edits;
+mod removal;
+pub(super) use removal::Removals;
 mod rejoin;
 mod secondary;
 pub(in crate::engine) use edits::CameraEdits;
@@ -262,7 +263,7 @@ impl Session {
     /// going dark, and the bitrate floor clamps down so the SRT stream survives
     /// on a non-zero feed. Publishes exactly ONE notice, reusing the existing
     /// `capture_video_error` code.
-    fn plan_standby(
+    pub(super) fn plan_standby(
         &mut self,
         id: &str,
         cause: Option<CaptureCause>,
@@ -270,13 +271,11 @@ impl Session {
     ) -> Event {
         self.plan_degrade(id, edits);
         self.set_active_leg(STANDBY_LEG_ID, edits);
-        self.standby_since = Some(std::time::SystemTime::now());
         if let Some(cause) = cause {
             if let Some(ctx) = self.rebind.as_mut() {
                 ctx.capture_causes.insert(id.to_string(), cause);
             }
         }
-        self.enter_standby_bitrate_floor();
         Event::Error {
             seq: 0,
             code: ProcessErrorCode::CaptureVideoError,
@@ -585,10 +584,20 @@ impl Engine {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
+        self.retry_removals(&registry);
 
-        let source_events = self.poll_source_changes();
+        let read = {
+            let inner = self.inner.lock();
+            if inner.change_in_flight || inner.operator_stop_matched() {
+                return;
+            }
+            inner.session.as_ref().and_then(Session::reserve_sources)
+        };
+        if let Some(read) = read {
+            read.poll();
+        }
         let mut edits = CameraEdits::default();
-        let (mut notices, work) = self.plan_rebind_tick(registry, source_events, &mut edits);
+        let (mut notices, work) = self.plan_rebind_tick(registry, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {
             // Custody of the job on its exact graph: refused once a matched Stop
@@ -629,7 +638,6 @@ impl Engine {
     fn plan_rebind_tick(
         &self,
         registry: Vec<DiscoveredDevice>,
-        source_events: Option<source_change::SourceEvents>,
         edits: &mut CameraEdits,
     ) -> (Vec<Event>, Vec<RebindJob>) {
         let mut notices: Vec<Event> = Vec::new();
@@ -651,9 +659,11 @@ impl Engine {
                 .as_ref()
                 .map(CaptureRebindCtx::now)
                 .unwrap_or_else(Instant::now);
-            if let Some(events) = source_events {
-                notices.extend(events.apply_to(session, edits));
+            if session.picture.graph.state.lock().readers != 0 {
+                return (notices, work);
             }
+            notices.extend(session.consume_losses(edits));
+            notices.extend(session.choose_survivor(Instant::now(), edits, false));
 
             if let Some(ctx) = session.rebind.as_mut() {
                 ctx.observe_present(&registry, now);
@@ -756,6 +766,11 @@ impl Engine {
                     .cleared_degraded_id
                     .as_deref()
                     .unwrap_or(rj.present_id.as_str());
+                if session.picture.removals.holds(route_id)
+                    || session.picture.removals.holds(&device.id)
+                {
+                    continue;
+                }
                 let Some(build) = session
                     .rebind
                     .as_ref()
@@ -799,10 +814,9 @@ impl Engine {
 }
 
 impl Session {
-    /// Prefer a ranked capture input; fall over to the passive standby leg when
-    /// none remains (Todo 7 closes the gap todo 6 deliberately left open — before
-    /// standby existed this second tier was `legs.first()`, i.e. synthetic `a`).
-    fn plan_failover(&mut self, edits: &mut CameraEdits) {
+    /// During a rebuild even an attached spare can still be warming.
+    /// Stand by without degrading that open until it shows progress.
+    pub(super) fn plan_failover(&mut self, edits: &mut CameraEdits) {
         let Some(first) = self.select_failover_leg().or_else(|| {
             self.legs
                 .iter()
@@ -823,7 +837,7 @@ impl Session {
 
     /// The single active-pad actuator both the degrade fail-over and the
     /// operator-source re-promotion route through.
-    fn set_active_leg(&mut self, id: &str, edits: &mut CameraEdits) -> bool {
+    pub(super) fn set_active_leg(&mut self, id: &str, edits: &mut CameraEdits) -> bool {
         let pad = self.leg_pad(id).cloned();
         let (Some(switch), Some(pad)) = (&self.switch, pad) else {
             return false;
@@ -837,6 +851,15 @@ impl Session {
             return false;
         }
         self.switch_engine = next_switch;
+        // The admitted camera cut, not the number of degraded inputs, owns
+        // the clock and clamp. A refused rejoin leaves both intact.
+        if self.rebind.is_some() {
+            if id == STANDBY_LEG_ID {
+                self.record_standby();
+            } else if self.active == STANDBY_LEG_ID {
+                self.leave_standby();
+            }
+        }
         self.record_active_input(id);
         self.automatic_failover = Some(super::rate_adapt::AutomaticFailover {
             input_id: id.to_string(),

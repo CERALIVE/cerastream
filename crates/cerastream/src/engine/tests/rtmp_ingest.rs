@@ -13,7 +13,7 @@ use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::StopCause;
-use cerastream_ipc::messages::{ChangeConfigParams, ChangeConfigResult};
+use cerastream_ipc::messages::{ChangeConfigParams, ChangeConfigResult, TargetedStopOutcome};
 use gstreamer::{self as gst, prelude::*};
 
 use super::reader_head;
@@ -427,6 +427,8 @@ async fn a_stop_calls_off_the_next_dial() {
     let (closing, closed) = mpsc::channel();
     let gateway = refuse_every_reader(listener, closing);
     let (engine, change) = change(port).await;
+    // This direct caller needs the same Stop publication runner as IpcServer.
+    Arc::clone(&engine).serving();
     closed.recv_timeout(BOUND).expect("the first dial");
     let stream = engine
         .inner
@@ -440,7 +442,10 @@ async fn a_stop_calls_off_the_next_dial() {
     let stopped = engine
         .stop_targeted(stream, StopCause::Operator, None)
         .await;
-    stopped.unwrap();
+    assert_eq!(
+        stopped.unwrap().outcome,
+        Some(TargetedStopOutcome::Released)
+    );
     let _cancelled = change.await.unwrap();
     engine.stop(None).await.unwrap();
     retire_gateway(port, gateway);

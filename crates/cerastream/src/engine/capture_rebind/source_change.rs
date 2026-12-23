@@ -4,12 +4,13 @@ use cerastream_core::sources::{DiscoveredDevice, InputKind};
 use cerastream_hal::platform::Quirk;
 use cerastream_ipc::{error::CaptureCause, events::Event};
 
-use super::{CameraEdits, CaptureRebindCtx, Engine, Session};
+use super::{CameraEdits, CaptureRebindCtx, Session};
 use crate::engine::capture::hdmirx::node::SourceChanges;
 use crate::engine::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger,
 };
 use crate::engine::capture_resilience::{capture_degraded_notice, OwnedCaptureLegBuild};
+use crate::engine::launch_watch::{Open, Watch};
 
 impl CaptureRebindCtx {
     pub(crate) fn watch_sources<'a>(
@@ -42,59 +43,158 @@ impl CaptureRebindCtx {
     }
 }
 
-pub(super) struct SourceEvents {
-    session_id: String,
-    changed: Vec<String>,
-    retired: Vec<String>,
+pub(in crate::engine) struct Notice {
+    watch: Arc<SourceChanges>,
+    open: Option<Open>,
+    changed: bool,
+    retired: bool,
 }
 
-impl Engine {
-    pub(super) fn poll_source_changes(&self) -> Option<SourceEvents> {
-        let (session_id, watches) = {
-            let inner = self.inner.lock();
-            let session = inner.session.as_ref()?;
-            (
-                session.session_id.clone(),
-                session.rebind.as_ref()?.source_changes.clone(),
-            )
-        };
-        let mut events = SourceEvents {
-            session_id,
-            changed: Vec::new(),
-            retired: Vec::new(),
-        };
-        for (id, watch) in watches {
-            match watch.take_changed() {
-                Ok(true) => events.changed.push(id),
-                Ok(false) => {}
-                Err(error) => {
-                    cerastream_core::jlog!(
-                        Error,
-                        "HDMI source-change watch retired: device={id} error={error}"
-                    );
-                    events.retired.push(id);
-                }
-            }
-        }
-        Some(events)
-    }
+pub(in crate::engine) struct Read {
+    graph: Arc<Watch>,
+    watches: Vec<(String, Notice)>,
 }
 
-impl SourceEvents {
-    pub(super) fn apply_to(self, session: &mut Session, edits: &mut CameraEdits) -> Vec<Event> {
-        if self.session_id != session.session_id {
-            return Vec::new();
-        }
-        if let Some(ctx) = session.rebind.as_mut() {
-            for id in self.retired {
-                ctx.source_changes.remove(&id);
+impl Read {
+    pub(in crate::engine) fn poll(self) {
+        for (id, mut notice) in self.watches {
+            let (changed, error) = notice.watch.poll();
+            notice.changed = changed;
+            if let Some(error) = error {
+                cerastream_core::jlog!(
+                    Error,
+                    "HDMI source-change watch retired: device={id} error={error}"
+                );
+                notice.retired = true;
+            }
+            if changed || notice.retired {
+                self.graph.state.lock().changed.insert(id, notice);
             }
         }
-        session.apply_source_changes(&self.changed, edits)
+        self.graph.state.lock().readers -= 1;
     }
 }
 
 impl Session {
+    pub(in crate::engine) fn reserve_sources(&self) -> Option<Read> {
+        let sources = &self.rebind.as_ref()?.source_changes;
+        if sources.is_empty() {
+            return None;
+        }
+        let graph = self.picture.graph.clone();
+        let watches = sources
+            .iter()
+            .map(|(id, watch)| {
+                let open = self.leg_pad(id).and_then(|pad| graph.token(pad));
+                (
+                    id.clone(),
+                    Notice {
+                        watch: watch.clone(),
+                        open,
+                        changed: false,
+                        retired: false,
+                    },
+                )
+            })
+            .collect();
+        let mut state = graph.state.lock();
+        if state.retired || state.readers != 0 || !state.changed.is_empty() {
+            return None;
+        }
+        state.readers += 1;
+        drop(state);
+        Some(Read { graph, watches })
+    }
+
+    pub(in crate::engine) fn reconcile_start_losses(&mut self, notices: &mut Vec<Event>) -> bool {
+        let sampled = {
+            let s = self.picture.graph.state.lock();
+            if s.ended || s.retired || s.readers != 0 || !s.has_losses() {
+                return false;
+            }
+            !s.changed.is_empty()
+        };
+        let before = self.legs.len();
+        let mut edits = CameraEdits::default();
+        notices.extend(self.consume_losses(&mut edits));
+        edits.run(None, None);
+        sampled || self.legs.len() < before
+    }
+
+    pub(in crate::engine) fn consume_losses(&mut self, edits: &mut CameraEdits) -> Vec<Event> {
+        let graph = self.picture.graph.clone();
+        let (changes, lost, strict) = {
+            let mut s = graph.state.lock();
+            if s.readers != 0 || s.retired {
+                return Vec::new();
+            }
+            (
+                std::mem::take(&mut s.changed),
+                s.lost(),
+                s.provisional && s.strict,
+            )
+        };
+        let mut notices = Vec::new();
+        for (id, notice) in changes {
+            if self.leg_pad(&id).and_then(|pad| graph.token(pad)) != notice.open {
+                continue;
+            }
+            let Some(ctx) = self.rebind.as_mut() else {
+                continue;
+            };
+            if !ctx
+                .source_changes
+                .get(&id)
+                .is_some_and(|w| Arc::ptr_eq(w, &notice.watch))
+            {
+                continue;
+            }
+            if notice.retired {
+                ctx.source_changes.remove(&id);
+            }
+            if notice.changed {
+                if strict && self.active == id {
+                    graph.state.lock().ended = true;
+                    continue;
+                }
+                notices.extend(self.apply_source_changes(&[id], edits));
+            }
+        }
+        for open in lost {
+            let Some(leg) = self
+                .legs
+                .iter()
+                .find(|l| graph.token(&l.sink_pad) == Some(open))
+            else {
+                continue;
+            };
+            let id = leg.id.clone();
+            if strict && self.active == id {
+                graph.state.lock().ended = true;
+                continue;
+            }
+            let reason = graph.failure(open);
+            cerastream_core::jlog!(Warning, "capture error on {id}: {reason}");
+            if self.live_capture_ids().len() == 1 {
+                notices.push(self.plan_standby(&id, None, edits));
+            } else {
+                self.plan_degrade(&id, edits);
+                notices.push(capture_degraded_notice(
+                    &id,
+                    &format!("capture error mid-stream: {reason}"),
+                    None,
+                ));
+            }
+        }
+        if self.composition.is_none()
+            && self.switch.is_some()
+            && self.leg_pad(&self.active).is_none()
+        {
+            self.plan_failover(edits);
+        }
+        notices
+    }
+
     pub(super) fn apply_source_changes(
         &mut self,
         changed: &[String],

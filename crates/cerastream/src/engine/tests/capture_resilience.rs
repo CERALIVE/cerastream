@@ -2449,6 +2449,88 @@ const COMPOSITOR_REFUSAL: &str =
 /// latched `NOT_NEGOTIATED` on all of its sink pads.
 const CASCADE: &str = "Internal data stream error.";
 
+#[test]
+fn composition_fault_and_source_change_share_a_dispatch_without_losing_recovery() {
+    use super::capture::hdmirx::node::SourceChanges;
+    gst::init().unwrap();
+    for (failed, changed, expected) in [
+        ("front", "rear", &["front", "rear"][..]),
+        ("compositor", "rear", &["front", "rear"][..]),
+        ("front", "front", &["front"][..]),
+        // The secondary's bus error can be the aggregator's cascade.
+        ("rear", "front", &["front"][..]),
+        ("rear", "rear", &["rear"][..]),
+    ] {
+        let (engine, mut rx) = streaming_engine(vec![
+            DiscoveredDevice::video("front", "front"),
+            DiscoveredDevice::video("rear", "rear"),
+        ]);
+        let compositor = make_composition(&engine, "front", "rear");
+        let source = if failed == "compositor" {
+            compositor
+        } else {
+            leg_head_element(&engine, failed)
+        };
+        {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session.switch = None;
+            session.rebind.as_mut().unwrap().source_changes.insert(
+                changed.into(),
+                Arc::new(SourceChanges::Mock(AtomicBool::new(true))),
+            );
+            let mut start = capture_start_params();
+            start.input_id = Some("front".into());
+            start.composition = Some(CompositionConfig {
+                secondary_input_id: "rear".into(),
+                layout: CompositionLayout::PipTopRight,
+                alpha: None,
+                rect: None,
+            });
+            inner.intent.on_operator_start(start.clone());
+            inner.current_params = Some(start);
+        }
+        let reasons = route_bus_error(&engine, &mut rx, &source, "select timeout");
+        let (down, lost, cause) = {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            let composition = session.composition.as_mut().unwrap();
+            let down = composition.is_down();
+            if down {
+                composition
+                    .mark_down_since(Instant::now().checked_sub(Duration::from_secs(3)).unwrap());
+            }
+            let cause = session
+                .rebind
+                .as_ref()
+                .unwrap()
+                .capture_causes
+                .get(changed)
+                .copied();
+            (down, session.degraded_inputs.clone(), cause)
+        };
+        engine.composition_suspend_tick();
+        let queued = engine.inner.lock().intent.pending.is_some();
+        teardown_live_session(&engine);
+        let primary = expected.contains(&"front");
+        assert_eq!(
+            (down, queued),
+            (primary, primary),
+            "error={failed} change={changed} lost={lost:?} reasons={reasons:?}"
+        );
+        assert_eq!(lost, expected, "error={failed} change={changed}");
+        assert_eq!(cause, Some(CaptureCause::SourceChanged));
+        assert_eq!(reasons.len(), expected.len(), "{reasons:?}");
+        for id in expected {
+            assert_eq!(
+                reasons.iter().filter(|r| r.contains(id)).count(),
+                1,
+                "{reasons:?}"
+            );
+        }
+    }
+}
+
 /// SYMPTOM 1 (misattribution). The HDMI primary loses signal; the compositor
 /// refuses the frame and the physically-untouched BRIO secondary posts the
 /// cascade error the aggregator forced on it. The secondary must survive: it is

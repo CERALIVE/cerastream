@@ -1,0 +1,146 @@
+use super::*;
+use crate::engine::change_policy::KnownGoodTarget;
+use gstreamer::prelude::ElementExt;
+
+impl Session {
+    pub(in crate::engine) fn preset_owner(&self) -> Option<String> {
+        self.rebind
+            .as_ref()?
+            .builds
+            .get(&self.active)?
+            .leg_build()
+            .selected
+            .map(str::to_owned)
+    }
+
+    fn eligible(&self) -> bool {
+        if self.rebind.is_some() || self.srt.is_some() {
+            return self.legs.iter().any(|leg| {
+                leg.id == self.active
+                    && (leg.is_capture
+                        || self.srt.is_some()
+                            && leg.id == cerastream_core::graph::SourceKind::SrtPort4000.as_str())
+            });
+        }
+        self.active != crate::engine::STANDBY_LEG_ID
+    }
+}
+
+impl KnownGoodTarget {
+    pub(super) fn witness(&mut self, session: &Session) {
+        if session.rebind.is_some()
+            && session.switch.is_some()
+            && session.active != crate::engine::STANDBY_LEG_ID
+        {
+            self.mode_owner = session.preset_owner().or_else(|| self.mode_owner.clone());
+            if self.params.input_id.as_ref() != Some(&session.active) {
+                self.input_identity = session
+                    .held_devices()
+                    .iter()
+                    .find(|d| d.id == session.active)
+                    .and_then(usb_identity_of);
+            }
+            self.params.input_id = Some(session.active.clone());
+        }
+    }
+}
+
+impl Engine {
+    pub(super) async fn require_camera_rollback(
+        &self,
+        deadlines: ChangeDeadlines,
+    ) -> Result<(), EngineError> {
+        let due = Instant::now() + deadlines.gate();
+        loop {
+            self.confirm_live_candidate();
+            if self.known_good.lock().confirmed_target().is_some() {
+                return Ok(());
+            }
+            {
+                let inner = self.inner.lock();
+                if inner.operator_stop_matched() {
+                    return Err(EngineError::NotStreaming);
+                }
+                if !inner.intent.unconfirmed
+                    && inner.session.as_ref().is_some_and(|s| {
+                        s.eligible()
+                            && s.gate_sample().satisfied()
+                            && s.picture.proved(&s.picture.graph.state.lock())
+                    })
+                {
+                    // An automatic replacement can prove its own rollback route
+                    // without becoming the operator's known-good settings.
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= due {
+                return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
+            }
+            tokio::time::sleep_until(due.min(Instant::now() + GATE_POLL)).await;
+        }
+    }
+
+    pub(super) fn confirm_live_candidate(&self) {
+        let (owner, active, order, bus, mut candidate) = {
+            let inner = self.inner.lock();
+            let Some(s) = inner.session.as_ref() else {
+                return;
+            };
+            if !s.eligible() || inner.operator_stop_matched() {
+                return;
+            }
+            let Some(candidate) = self.known_good.lock().candidate() else {
+                return;
+            };
+            (
+                s.picture.graph.clone(),
+                s.active.clone(),
+                inner.intent.camera_order,
+                s.pipeline.bus(),
+                candidate,
+            )
+        };
+        // The rebind tick is fenced during Apply. A destructive read without
+        // dispatch would strand an inactive loss until the proof timed out.
+        if let Some(bus) = bus {
+            let router = crate::engine::capture_rebind::bus_error::CaptureErrorRouter::new(
+                Arc::clone(&self.inner),
+                bus,
+            )
+            .with_kept(Arc::clone(&self.kept_capture));
+            for notice in router.dispatch_losses() {
+                self.publish(notice);
+            }
+        }
+        let mut selected = candidate.params.clone();
+        selected.input_id = Some(active.clone());
+        let identity = self.capture_input_identity(&selected);
+        let inner = self.inner.lock();
+        let Some(s) = inner.session.as_ref() else {
+            return;
+        };
+        if !self.known_good.lock().has_candidate()
+            || inner.operator_stop_matched()
+            || inner.intent.camera_order != order
+            || s.active != active
+            || !Arc::ptr_eq(&owner, &s.picture.graph)
+            || !s.gate_sample().satisfied()
+        {
+            return;
+        }
+        candidate.witness(s);
+        candidate.input_identity = identity;
+        if let Some(running) = inner.current_params.as_ref() {
+            crate::engine::intent::copy_live_controls(running, &mut candidate.params);
+        }
+        s.remember_running_cameras(&mut candidate.params);
+        {
+            let proof = owner.state.lock();
+            if !s.picture.proved(&proof) {
+                return;
+            }
+            owner.finish();
+        }
+        self.known_good.lock().confirm(candidate);
+    }
+}

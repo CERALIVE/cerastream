@@ -113,6 +113,7 @@ mod internal_transition;
 #[cfg(test)]
 #[path = "engine/tests/internal_transition.rs"]
 mod internal_transition_tests;
+mod launch_watch;
 mod lifecycle;
 mod lifecycle_jobs;
 #[cfg(test)]
@@ -134,6 +135,7 @@ mod platform_plan_tests;
 mod play_state;
 mod preview_encode;
 mod probe;
+mod program_picture;
 mod rate_adapt;
 #[cfg(test)]
 #[path = "engine/tests/rate_adapt.rs"]
@@ -346,6 +348,7 @@ pub(crate) struct Leg {
 /// A live, streaming session: pipeline + transport + control threads.
 pub(crate) struct Session {
     pipeline: gst::Pipeline,
+    picture: launch_watch::Picture,
     /// The program `appsink`, held so teardown can ask whether the EOS it pushed
     /// reached the end of the graph. The BUS cannot answer that here: `bus_loop`
     /// is the only party allowed to pop it (see [`teardown::drain_pipeline_eos`]).
@@ -530,6 +533,7 @@ impl Session {
             .expect("identity is a core GStreamer element");
         Session {
             allocation_router: None,
+            picture: launch_watch::Picture::fixture(),
             pipeline,
             program_sink: gst::ElementFactory::make("appsink")
                 .build()
@@ -623,6 +627,7 @@ impl Session {
         liveness: Arc<FrameLiveness>,
     ) -> Session {
         let mut session = Self::fake_with_liveness(transport, liveness);
+        session.picture = launch_watch::Picture::fixture_with_frames(Arc::clone(&produced));
         session.produced = produced;
         session
     }

@@ -280,12 +280,16 @@ impl Session {
         let mut next = self.switch_engine.clone();
         next.switch_to(id)
             .map_err(|error| EngineError::Internal(format!("switch: {error}")))?;
-        switch
-            .set_property_checked("active-pad", pad)
-            .map_err(property_error)?;
+        crate::engine::launch_watch::Selection::begin(switch, pad)?.apply()?;
         self.switch_engine = next;
         self.active = id.to_string();
         Ok(())
+    }
+
+    pub(in crate::engine) fn record_standby(&mut self) {
+        self.standby_since
+            .get_or_insert_with(std::time::SystemTime::now);
+        self.enter_standby_bitrate_floor();
     }
 
     pub(in crate::engine) fn leave_standby(&mut self) {
@@ -315,8 +319,7 @@ impl Session {
                 cerastream_core::jlog!(Error, "SRT input standby refused: {error}");
                 on_air = false;
             } else {
-                self.standby_since = Some(std::time::SystemTime::now());
-                self.enter_standby_bitrate_floor();
+                self.record_standby();
             }
         }
         let _ = self.switch_engine.source_lost(&srt.id);

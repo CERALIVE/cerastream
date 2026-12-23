@@ -121,6 +121,38 @@ fn change_result(attempt: &str, terminal: Terminal, inner: &Inner) -> ChangeConf
 }
 
 impl Engine {
+    pub(super) fn unconfirmed_live(
+        &self,
+        inner: &mut Inner,
+        attempt: &str,
+        route: Option<&super::recovery::Route>,
+        cause: &str,
+    ) -> ChangeConfigResult {
+        cerastream_core::jlog!(
+            Warning,
+            "change-config {attempt}: {cause}; keeping live program without picture confirmation"
+        );
+        let result = inner.stop_ledger.change.decide(
+            attempt,
+            Terminal {
+                phase: ConfigChangePhase::RollbackFailed,
+                reason: Some("picture_unconfirmed_live".into()),
+                locked_size: None,
+            },
+        );
+        if result != Terminal::stopped() {
+            self.known_good.lock().forget_candidate();
+            inner.intent.unconfirmed = true;
+            inner.intent.projection_diverged = true;
+            if let Some(route) = route {
+                route.settle(inner, None);
+            }
+            inner.report_suspension();
+            inner.settle_claimed();
+        }
+        self.finish_change(inner, attempt, result)
+    }
+
     /// [`announce_owed`] on this engine's bus, in the caller's `inner` hold.
     pub(in crate::engine) fn announce_owed_locked(&self, inner: &mut Inner) {
         #[cfg(test)]

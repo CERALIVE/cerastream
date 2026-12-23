@@ -126,7 +126,27 @@ async fn wait_pad(engine: &Engine, id: &str, expected: (u32, u32, f64)) {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("{id} did not rejoin"));
+    .unwrap_or_else(|_| {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let ctx = session.rebind.as_ref().unwrap();
+        panic!(
+            "{id} did not rejoin: opens={} degraded={:?} committed={:?} causes={:?} legs={:?}",
+            OPENS.load(Ordering::SeqCst),
+            session.degraded_inputs,
+            ctx.committed_at,
+            ctx.capture_causes,
+            session
+                .legs
+                .iter()
+                .filter(|l| l.is_capture)
+                .map(|l| (
+                    &l.id,
+                    crate::engine::session_switch::negotiated_capture_mode(l)
+                ))
+                .collect::<Vec<_>>(),
+        )
+    });
     assert_eq!(mode, expected, "{id} negotiated camera mode");
 }
 

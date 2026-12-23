@@ -10,12 +10,11 @@ use std::sync::atomic::Ordering;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use cerastream_core::graph::properties::CheckedPropertyExt;
+#[cfg(test)]
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{ActiveEncode, PreviewEncoderRealized};
 
 use super::change_policy::GateSample;
-use super::encode::property_error;
 use super::encoder_health::{EncoderHealth, EncoderRestartDelta};
 use super::{Session, SessionMode};
 
@@ -27,22 +26,20 @@ impl Session {
     /// Re-apply the session's active leg to the video switch's `active-pad`.
     ///
     /// `fallbackswitch` resets its active sink pad to the FIRST sink pad on the
-    /// `Ready -> Paused` transition, discarding an `active-pad` written while the
-    /// element was still NULL/READY. The caller invokes this once the pipeline is
-    /// PLAYING so the start-time selection actually drives the switch.
+    /// `Ready -> Paused` transition. Production makes this selection with the
+    /// switch PAUSED and the parent still READY, before any producer starts.
     ///
     /// # Errors
     /// Returns [`EngineError::Internal`] when the element refuses the write. The
     /// write is CHECKED rather than bare (PR #187) because a bare `set_property`
     /// PANICS on a refusal, inside the start path; the caller fails the start
     /// closed, matching `build.rs`'s handling of this property on this element.
+    #[cfg(test)]
     pub(crate) fn reassert_active_pad(&self) -> Result<(), EngineError> {
         let (Some(switch), Some(pad)) = (self.switch.as_ref(), self.leg_pad(&self.active)) else {
             return Ok(());
         };
-        switch
-            .set_property_checked("active-pad", pad)
-            .map_err(property_error)
+        super::launch_watch::Selection::begin(switch, pad)?.apply()
     }
 
     /// Whether this session is a same-codec passthrough graph (no encoder/switch).
@@ -138,11 +135,17 @@ impl Session {
     pub(crate) fn gate_sample(&self) -> GateSample {
         GateSample {
             // Frames of black prove nothing about the config that should show the publisher.
-            playing: self.pipeline.current_state() == gst::State::Playing
-                && self
-                    .srt
-                    .as_ref()
-                    .is_none_or(|srt| !srt.has_no_video(std::time::Instant::now())),
+            playing: matches!(
+                self.pipeline.state(gst::ClockTime::ZERO),
+                (
+                    Ok(gst::StateChangeSuccess::Success | gst::StateChangeSuccess::NoPreroll),
+                    gst::State::Playing,
+                    gst::State::VoidPending
+                )
+            ) && self
+                .srt
+                .as_ref()
+                .is_none_or(|srt| !srt.has_no_video(std::time::Instant::now())),
             frames: self.produced.load(Ordering::Relaxed),
             egress_frames: self.liveness.count(),
             links_down: self.spool.as_ref().is_some_and(|s| s.is_engaged())

@@ -22,9 +22,14 @@ pub(super) fn negotiated_capture_mode(leg: &Leg) -> Option<(u32, u32, f64)> {
 /// The camera leg a lost camera hands the program to, best first. `None` when there
 /// is no camera left.
 pub(super) fn failover_leg(legs: &[Leg], intent: Option<&str>) -> Option<String> {
+    ranked(legs, intent, |_| true)
+}
+
+fn ranked(legs: &[Leg], intent: Option<&str>, eligible: impl Fn(&Leg) -> bool) -> Option<String> {
     let candidates: Vec<_> = legs
         .iter()
         .enumerate()
+        .filter(|(_, l)| eligible(l))
         .map(|(discovery_index, leg)| FailoverCandidate {
             id: leg.id.clone(),
             is_intent: intent == Some(leg.id.as_str()),
@@ -43,7 +48,20 @@ pub(super) fn failover_leg(legs: &[Leg], intent: Option<&str>) -> Option<String>
 }
 
 impl Session {
+    pub(super) fn warming_spare(&self, now: std::time::Instant) -> Option<String> {
+        let intent = self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.operator_active.as_ref());
+        ranked(&self.legs, intent.map(|a| a.id.as_str()), |leg| {
+            leg.is_capture && leg.id != self.active && self.picture.graph.fresh(&leg.sink_pad, now)
+        })
+    }
+
     pub(crate) fn select_failover_leg(&self) -> Option<String> {
+        if self.picture.graph.state.lock().provisional {
+            return self.warming_spare(std::time::Instant::now());
+        }
         let intent = self
             .rebind
             .as_ref()
@@ -121,8 +139,7 @@ impl super::Inner {
         &mut self,
         params: &super::SwitchInputParams,
     ) -> Result<std::sync::Arc<parking_lot::Mutex<super::SwitchMetrics>>, super::EngineError> {
-        use super::{encode, EngineError, SessionMode};
-        use cerastream_core::graph::properties::CheckedPropertyExt;
+        use super::{EngineError, SessionMode};
         use std::sync::Arc;
         use std::time::Instant;
 
@@ -159,9 +176,7 @@ impl super::Inner {
         {
             let mut m = session.metrics.lock();
             let pre = m.last_buffer.unwrap_or_else(Instant::now);
-            switch
-                .set_property_checked("active-pad", &pad)
-                .map_err(encode::property_error)?;
+            super::launch_watch::Selection::begin(&switch, &pad)?.apply()?;
             m.pending = Some((params.input_id.clone(), pre));
         }
         session.switch_engine = next_switch;

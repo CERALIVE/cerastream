@@ -367,6 +367,7 @@ async fn auto_transcode_on_resume_is_a_failed_internal_attempt_not_a_success() {
         }
         .into();
         session.produced.store(2, Ordering::SeqCst);
+        session.picture.emit(2);
         session.liveness.record(1);
         session.liveness.record(2);
         Ok(session)
