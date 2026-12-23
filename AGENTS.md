@@ -37,52 +37,17 @@ persist echoed requests or temporary standby clamps.
 ## WHERE TO LOOK
 Read the [contracts](docs/agents/README.md) and [picture, standby and preset rules](docs/agents/picture.md).
 
-| Code path or task | Contract |
-|---|---|
-| Journal severity, baseline comparison and forced cuts [EXISTS] | [Journal severity](docs/agents/journal-severity.md) |
-| Build and platform prerequisites | [BUILD](docs/agents/build.md) |
-| Hardware identity detection [EXISTS] | [Identity detection](docs/adding-a-platform.md#identity-detection-exists) |
-| Static HAL [PARTIAL] | [Delegated layers](docs/adding-a-platform.md#staged-layer-model) |
-| Codecs [EXISTS] | `VideoCodec::info()` in `crates/cerastream-core/src/graph/codec.rs`; [IDR headers](docs/notes/keyframe-routing.md) |
-| Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
-| Release packaging [EXISTS] | [Target-suite .deb](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
-| Live bitrate limits | [Feedback](docs/notes/transport-bitrate-feedback.md) |
-| LOC thresholds | [Gate and legacy ceilings](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
-| Golden fixture byte renders | [Builder freeze contracts](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md) |
-| CI caches | [Contract](docs/agents/ci-cache-contract.md) |
-| Soaks | [PR vs release](docs/agents/soak-gating-pr-fast-vs-release-full.md) |
-| Subsystem inventory | [WHERE TO LOOK](docs/agents/where-to-look.md) |
-| V4L2 | [Startup and inventory](docs/agents/video-discovery.md), [MJPEG open](docs/SOURCES.md#mjpeg-camera-open) |
-| Private plugin view and preview admission | [Service runtime](docs/systemd-interplay.md), [preview bounds](docs/PREVIEW.md) |
-| Capabilities, Prepare fence, Start/Cancel | [Capability contract](docs/agents/capability-contract.md), [IPC schema](docs/adr/schema.md) |
-| Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](docs/agents/audio-switching-phase-1-5.md) |
-| PipeWire capture clock policy and bounded hand-over | [Isolated audio harness](docs/notes/audio-clock-characterization.md) |
-| ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |
-| Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
-| HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
-| UVC | [Modes](docs/agents/deliverable-modes-uvc-cameras.md) |
-| Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
-| Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
-| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [standby color and return](docs/notes/rtmp-srt-pull.md) |
-| Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
-| Apply, manual picks, standby and Restore | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
-| Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
-| Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
-| Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
-| RK3588 normalization [EXISTS] | [Island and picture fit](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
-| UHD ball | [Timing](docs/notes/synthetic-fallback-timing.md) |
-| Composition graph [EXISTS] | [RK3588 session mode](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
-| Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
-| Composition primary loss | [Fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
-| Live capture loss / standby | [Transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
-| UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
-| Held capture devices | [libuvc presence contract](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
-| Preview sizes and errors | [Canvas and MSE](docs/PREVIEW.md), [timing](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
-| Shape and orientation | [Schema](docs/adr/schema.md#source-orientation), [idle](docs/agents/idle-preview-geometry-2026-07-31.md) |
-| Audio-meter stuck release | [Quarantined, never abandoned [EXISTS]](docs/agents/a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
-| Cross-cutting safety and wire obligations | [ANTI-PATTERNS](docs/agents/anti-patterns.md) |
-| Spool / backlog / live RAM sizing | [Ring sizing](docs/EGRESS.md#ram-catch-up-window), [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](docs/agents/egress-spool-ring-tasks-2932.md) |
-| Documentation / canonical UVC naming | [DOCS DISCIPLINE (Rule A)](docs/agents/docs-discipline-rule-a.md) |
+Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
+qualification limits and specialist contracts. Start here by subsystem:
+
+- Build and release: [prerequisites](docs/agents/build.md), [target-suite packaging](docs/agents/the-release-deb-is-built-in-the-target-suite.md), [CI caches](docs/agents/ci-cache-contract.md), [soaks](docs/agents/soak-gating-pr-fast-vs-release-full.md).
+- Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).
+- Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
+- Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
+- Video: [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).
+- Preview: [plugin visibility](docs/systemd-interplay.md), [admission and errors](docs/PREVIEW.md), [idle geometry](docs/agents/idle-preview-geometry-2026-07-31.md).
+- Audio: [mixing and controls](docs/agents/audio-switching-phase-1-5.md), [PipeWire](docs/adr/ADR-0010-pipewire-capture.md), [ALSA drift](docs/notes/alsa-drift.md).
+- Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect).
 
 ## HARD RULES
 - Journal payload bytes stay unchanged; compare storage with an unprefixed baseline. Only forced whitespace cuts and native omission of whole whitespace-only records are storage exceptions; see the journal contract above.
