@@ -38,6 +38,83 @@ fn assert_codec(matrix: &Matrix, codec: &str, held: bool) {
 }
 
 #[test]
+fn renumbered_spare_rejoins_again_at_the_original_ceiling() {
+    use cerastream_core::graph::Framerate;
+
+    gst::init().unwrap();
+    let spare = |id: &str, rate: &str| {
+        let entry = CapsEntry::new("image/jpeg").dims(852, 480).framerate(rate);
+        let mut device = DiscoveredDevice::video("spare", id).with_caps_entries(vec![entry]);
+        device.serial = Some("same-camera".into());
+        device
+    };
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let mut matrix = Matrix::streaming_probed(
+        SERIAL.lock(),
+        Engine::new(Config::default(), HardwareKind::Generic),
+        vec![hdmi(), spare("old", "60/1")],
+        "hdmi",
+        move |id| {
+            if id == "new" {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        },
+    );
+    matrix.checkpoint(CaptureState::Degraded, "hdmi", &["old"]);
+    for (lost, rate, expected, attempts) in [
+        ("old", "25/1", Framerate::F25, 1),
+        ("new", "30/1", Framerate::F30, 2),
+    ] {
+        matrix.registry(vec![hdmi()]);
+        matrix.checkpoint(CaptureState::Degraded, "hdmi", &[lost]);
+        matrix.registry(vec![hdmi(), spare("new", rate)]);
+        assert_eq!(opens.load(Ordering::Relaxed), attempts);
+        matrix.checkpoint(CaptureState::Normal, "hdmi", &[]);
+        let inner = matrix.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(session.switch_target_pad("new").is_some());
+        let leg = session.legs.iter().find(|leg| leg.id == "new").unwrap();
+        assert_eq!(leg.source_mode.unwrap().framerate, expected);
+    }
+}
+
+#[test]
+fn mixed_rate_list_still_probes_but_discrete_sixty_does_not() {
+    gst::init().unwrap();
+    let usb = |rates: &str| {
+        let text = format!("image/jpeg,width=852,height=480,framerate=(fraction){rates}");
+        pocket().with_probed_caps(&gst::Caps::from_str(&text).unwrap())
+    };
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let mut matrix = Matrix::streaming_probed(
+        SERIAL.lock(),
+        Engine::new(Config::default(), HardwareKind::Generic),
+        vec![hdmi(), usb("60/1")],
+        "hdmi",
+        move |id| {
+            if id == "usb" {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        },
+    );
+    matrix.checkpoint(CaptureState::Degraded, "hdmi", &["usb"]);
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+    matrix.registry(vec![hdmi(), usb("{60/1,50/1}")]);
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+    matrix.registry(vec![hdmi(), usb("{60/1,[25/1,30/1]}")]);
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+    matrix.checkpoint(CaptureState::Normal, "hdmi", &[]);
+    drop(matrix);
+
+    let mut mixed = Matrix::streaming(vec![hdmi(), usb("<60/1,[25/1,30/1]>")], "hdmi");
+    mixed.checkpoint(CaptureState::Normal, "hdmi", &[]);
+}
+
+#[test]
 fn impossible_backup_stays_unopened_until_a_fitting_mode_arrives() {
     gst::init().unwrap();
     let opens = Arc::new(AtomicUsize::new(0));

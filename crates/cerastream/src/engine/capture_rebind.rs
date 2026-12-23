@@ -811,11 +811,6 @@ impl Engine {
                     // No probe, no self-release or backoff. Recheck the next inventory.
                     continue;
                 };
-                let adjusted_build = CaptureLegBuild {
-                    overrides: &overrides,
-                    ..source_build
-                };
-                let build = OwnedCaptureLegBuild::from_build(&adjusted_build);
                 let Some(target) = session.capture_targets.get(route_id).cloned() else {
                     continue;
                 };
@@ -824,7 +819,8 @@ impl Engine {
                     device: device.clone(),
                     pipeline: session.pipeline.clone(),
                     target,
-                    build,
+                    build: OwnedCaptureLegBuild::from_build(&source_build),
+                    open_overrides: Some(overrides),
                     source_mode,
                     route_id: route_id.to_string(),
                     index: session.legs.len() + work.len(),

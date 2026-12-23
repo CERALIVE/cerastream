@@ -48,7 +48,7 @@ impl Engine {
         let outcome = self.realize_capture_leg_probed(
             &job.pipeline,
             &job.target,
-            &job.build.leg_build(),
+            &job.open_build(),
             &job.device,
             job.index,
             CaptureProbe::Rebind(custody),
@@ -323,7 +323,7 @@ pub(super) fn record_attached(
 ) {
     let held_device = session.rebind.as_mut().and_then(|ctx| {
         ctx.codecs.remove(&job.route_id);
-        track_camera(&mut ctx.codecs, &job.build.leg_build(), &job.device)
+        track_camera(&mut ctx.codecs, &job.open_build(), &job.device)
     });
     session.legs.push(Leg {
         id: job.device.id.clone(),
@@ -405,10 +405,22 @@ pub(super) struct RebindJob {
     pub(super) device: DiscoveredDevice,
     pub(super) pipeline: gst::Pipeline,
     pub(super) target: CaptureLegTarget,
+    /// The remapped request survives renumbering, not this open's lower limits.
     pub(super) build: OwnedCaptureLegBuild,
+    pub(super) open_overrides: Option<cerastream_core::graph::Overrides>,
     pub(super) source_mode: Option<crate::engine::capture::source_mode::SourceMode>,
     pub(super) route_id: String,
     pub(super) index: usize,
+}
+
+impl RebindJob {
+    fn open_build(&self) -> CaptureLegBuild<'_> {
+        let mut build = self.build.leg_build();
+        if let Some(overrides) = &self.open_overrides {
+            build.overrides = overrides;
+        }
+        build
+    }
 }
 
 /// Undo a leg realized for a session that is no longer live: back to NULL, its

@@ -32,7 +32,10 @@ anything. This is not a retry in another format after a failed open.
 If no supported family fits, the spare stays degraded and off the switch list.
 The next rejoin check reads the current inventory without charging a probe
 failure. Missing dimensions or rates, ranges, and incomplete lists still get
-the normal probe. The selected camera, bound presets, and a primary waiting
+the normal probe. A list or array that loses a range when converted to scalar
+rates is incomplete. A renumbered spare keeps the original request for later
+returns, not the smaller size or slower rate chosen for one open.
+The selected camera, bound presets, and a primary waiting
 to return after automatic adaptation keep their existing rules. A temporary
 backup's lower ceiling cannot disqualify that primary. Idle preview treats
 saved sizes as hints, not these ceilings.

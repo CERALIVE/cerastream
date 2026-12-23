@@ -481,10 +481,17 @@ impl DiscoveredDevice {
                         .collect();
                 }
                 detail.rate_range = s.get::<gst::FractionRange>("framerate").is_ok();
+                // A nested range is dropped by the scalar projection. Its
+                // surviving siblings cannot rule out a backup camera mode.
+                detail.partial_rates = s
+                    .get::<gst::List>("framerate")
+                    .map(|rates| rates.len())
+                    .or_else(|_| s.get::<gst::Array>("framerate").map(|rates| rates.len()))
+                    .is_ok_and(|len| len != row.caps_entries[index].framerates.len());
                 detail.dimension_range = ["width", "height"]
                     .iter()
                     .any(|key| s.get::<gst::IntRange<i32>>(*key).is_ok());
-                if detail.dimension_range || detail.rate_range || !detail.widths.is_empty() {
+                if detail != super::device::CapsDetail::default() {
                     row.caps_details.insert(index, detail);
                 }
             }

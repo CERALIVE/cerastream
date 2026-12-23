@@ -76,6 +76,8 @@ pub struct CapsDetail {
     /// A scalar dimension is the upper bound, not the only size.
     pub dimension_range: bool,
     pub rate_range: bool,
+    /// Some collection members could not be represented as scalar rates.
+    pub partial_rates: bool,
 }
 
 /// The probed capability summary for a device: the distinct media types,
