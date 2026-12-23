@@ -42,6 +42,10 @@ assert_mutation_fails() {
       sed -i 's|\.ceraui-src/bun\.lock|other/bun.lock|' "$case_dir/.github/workflows/ci.yml"
       expected="ceraui-client-live Bun lockfile cache key"
       ;;
+    missing-test-slice)
+      sed -i 's|part: \[checks, 1/3, 2/3, 3/3\]|part: [checks, 1/3, 2/3]|' "$case_dir/.github/workflows/ci.yml"
+      expected="every test slice must run exactly once"
+      ;;
     action-v1)
       sed -i '0,/actions\/cache@v6/s//actions\/cache@v1/' "$case_dir/.github/workflows/ci.yml"
       ;;
@@ -192,6 +196,7 @@ assert_mutation_fails() {
 
 assert_mutation_fails missing-client-cache
 assert_mutation_fails wrong-client-lockfile
+assert_mutation_fails missing-test-slice
 assert_mutation_fails action-v1
 assert_mutation_fails missing-release-target-path
 assert_mutation_fails commented-checkout-guard

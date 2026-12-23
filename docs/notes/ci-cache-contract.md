@@ -101,7 +101,7 @@ bash ci/check-gst-rev.sh
 python3 tests/ci/release-container-contract.py --self-test
 ```
 
-All of them run after checkout in the `rust` job of `ci.yml` (`check-gst-rev.sh` runs
+All of them run after checkout in the `contracts` job of `ci.yml` (`check-gst-rev.sh` runs
 in `supply-chain`). The structural contract ties exact cache action versions, paths,
 keys, and executable safeguards to their YAML steps; mutation coverage proves that
 action downgrades, missing release paths, and comment-only safeguards fail. It also
