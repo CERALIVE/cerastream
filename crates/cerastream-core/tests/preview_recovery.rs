@@ -74,6 +74,32 @@ fn hardware_shape_recovers_and_locks_idle_subtree_without_blocking_program() {
         assert!(element.is_locked_state(), "{name}");
         assert_eq!(element.current_state(), gst::State::Null, "{name}");
     }
+    assert_program_starts(pipeline);
+}
+
+#[test]
+fn active_viewer_does_not_hold_program_preroll_until_first_preview_frame() {
+    let realized = fixture(hardware());
+    let pipeline = realized.pipeline();
+    let mut leg = PreviewLeg::from_pipeline(pipeline).unwrap();
+    leg.activate().unwrap();
+
+    // Model audio reaching the program sink before video. Keep the viewer
+    // active but withhold preview buffers and EOS (which also ends preroll).
+    pipeline
+        .by_name("preview_valve")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            |_, _| gst::PadProbeReturn::Drop,
+        )
+        .unwrap();
+    assert_program_starts(pipeline);
+}
+
+fn assert_program_starts(pipeline: &gst::Pipeline) {
     pipeline.set_state(gst::State::Playing).unwrap();
     let state = pipeline.state(gst::ClockTime::SECOND);
     let sink = pipeline

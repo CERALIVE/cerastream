@@ -172,6 +172,7 @@ pub(super) fn live_preview(actual: &GraphSpec, scale: &ElementSpec, caps: &str) 
     expected.push(
         ElementSpec::new("appsink")
             .with_name("preview_sink")
+            .prop("async", "false")
             .prop("sync", "false")
             .prop("max-buffers", "8")
             .prop("drop", "true"),
@@ -294,6 +295,7 @@ fn live_splice_keeps_the_audio_branch_and_non_native_program_tap() {
         ElementSpec::caps(ANNEX_B).with_name("preview_annexb"),
         ElementSpec::new("appsink")
             .with_name("preview_sink")
+            .prop("async", "false")
             .prop("sync", "false")
             .prop("max-buffers", "8")
             .prop("drop", "true"),

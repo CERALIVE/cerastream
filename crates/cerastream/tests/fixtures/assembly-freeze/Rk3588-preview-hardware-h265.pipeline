@@ -13,7 +13,7 @@
 #11 mpph264enc name=preview_enc rc-mode=cbr zero-copy-pkt=0 gop=15 bitrate=1500000
 #12 h264parse name=preview_parse config-interval=-1
 #13 capsfilter name=preview_annexb caps=video/x-h264,stream-format=byte-stream,alignment=au
-#14 appsink name=preview_sink sync=false max-buffers=8 drop=true
+#14 appsink name=preview_sink async=false sync=false max-buffers=8 drop=true
 # links (from[:pad] -> to[:pad])
 0 -> 1
 1 -> 6

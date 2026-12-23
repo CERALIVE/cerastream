@@ -234,6 +234,9 @@ pub fn splice_preview(spec: &mut GraphSpec, opts: &PreviewLegSpec) -> Result<(),
     spec.link(parse, annexb);
     let sink = spec.push(
         named("appsink", names::SINK)
+            // Audio can hold the mux in preroll while video negotiation needs
+            // that mux to answer before the first frame reaches this tee.
+            .prop("async", "false")
             .prop("sync", "false")
             .prop("max-buffers", "8")
             .prop("drop", "true"),

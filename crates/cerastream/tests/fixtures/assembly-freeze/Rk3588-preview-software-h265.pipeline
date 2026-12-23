@@ -14,7 +14,7 @@
 #12 videoconvert name=preview_convert
 #13 h264parse name=preview_parse config-interval=-1
 #14 capsfilter name=preview_annexb caps=video/x-h264,stream-format=byte-stream,alignment=au
-#15 appsink name=preview_sink sync=false max-buffers=8 drop=true
+#15 appsink name=preview_sink async=false sync=false max-buffers=8 drop=true
 # links (from[:pad] -> to[:pad])
 0 -> 1
 1 -> 6
