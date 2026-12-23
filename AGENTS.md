@@ -39,7 +39,7 @@ Run the full gate in isolation: `sources_hotplug` tries `modprobe` directly,
 then `sudo -n`. Keep the privileged loopback check in disposable CI.
 
 ## WHERE TO LOOK
-Read the [contracts](docs/agents/README.md) and [picture, standby and preset rules](docs/agents/picture.md)
+Read the [contracts](docs/agents/README.md) and [first map, picture, standby and preset rules](docs/agents/picture.md)
 before editing. While the switch is guarded, admit only frames stamped by the
 selected camera open. Previously admitted
 frames can finish but cannot prove a new choice. Never report an unconfirmed

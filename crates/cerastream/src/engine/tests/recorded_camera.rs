@@ -16,8 +16,12 @@ pub(super) type Recording = (gst::Caps, Vec<gst::Buffer>);
 /// The first `frames` access units of `chain`, from raw caps to encoded caps,
 /// with the caps the encoder sent them with.
 pub(super) fn record(chain: &str, frames: usize) -> Recording {
+    record_pattern(chain, frames, "smpte")
+}
+
+pub(super) fn record_pattern(chain: &str, frames: usize, pattern: &str) -> Recording {
     let pipeline = gst::parse::launch(&format!(
-        "videotestsrc num-buffers={frames} ! {chain} ! appsink name=units sync=false"
+        "videotestsrc pattern={pattern} num-buffers={frames} ! {chain} ! appsink name=units sync=false"
     ))
     .unwrap()
     .downcast::<gst::Pipeline>()

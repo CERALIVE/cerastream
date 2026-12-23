@@ -8,6 +8,13 @@ This boundary precedes metrics, encoding and the preview split. A previously
 admitted picture can finish after a switch. Neither that picture nor a
 buffer waiting inside the selector can prove the next choice.
 
+`engine/program_map.rs` completes the local mux's opening PMTs before
+the appsink callback. Use the bound video PID and codec and the linked
+AAC or stereo Opus pads. Do not wait for sound or change the mux clock:
+an attached track can stay silent. Optional network audio with no pad
+at the first map joins later. Keep each table in its original packet.
+Standby and transport replacement do not restart program discovery.
+
 `engine/program_picture.rs` follows the actual program mux video PID in the
 appsink callback. The local graph requires byte-stream, access-unit alignment.
 One first slice starts video. Two completed picture units, settled PLAYING,

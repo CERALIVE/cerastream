@@ -18,6 +18,9 @@ use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 use crate::engine::probe::probe_gop;
 use crate::engine::STANDBY_LEG_ID;
 
+#[path = "delayed_pcr.rs"]
+mod delayed_pcr;
+
 /// What the next `libuvch264src` delivers, by default 640x360 at 30 fps.
 struct Stand {
     raw_caps: Option<String>,
