@@ -72,6 +72,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
 - Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and retain `degraded_inputs`.
+- During Adapt, keep primary capture settings separate from backup output. Restore only the identified primary after its stable dwell.
 - Device IDs are persisted wire contracts; add aliases rather than rename. Resolve UVC selectors at every open.
 - Set `alsasrc` devices through `graph::properties::set_alsa_device`. Keep [PCM references](docs/SOURCES.md) separate from PipeWire names. Preserve [spool privacy](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md).
 - Missing capability/counter data means unknown, never zero or inferred support; hardware claims need real-board evidence.

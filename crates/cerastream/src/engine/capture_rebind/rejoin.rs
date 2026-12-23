@@ -186,6 +186,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
+                inner.follow_primary(&job.route_id, &job.device);
                 self.follow_orientation_owner(&mut inner, job);
                 drop(inner);
                 edits.run(

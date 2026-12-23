@@ -5,18 +5,91 @@
 use std::time::{Duration, Instant};
 
 use cerastream_core::graph::config_mapping::framerate_to_wire;
-use cerastream_core::sources::DeviceKind;
+use cerastream_core::sources::{stable_identity, DeviceKind, DiscoveredDevice};
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, FailoverRatePolicy, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState};
 
 use super::capture::source_mode::{SourceMode, SourceModeClass};
-use super::capture::CaptureLegTarget;
+use super::capture::{self, orientation, CaptureLegBuild, CaptureLegTarget};
+use super::capture_resilience::{ActiveIntent, OwnedCaptureLegBuild};
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
 use super::session::resolve_overrides;
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const ADAPT_DWELL_MS: u64 = 5_000;
+
+/// Keep the original open's identity across the rebuild, even without an
+/// orientation preference. A node number alone cannot override a known key.
+pub(super) struct Primary {
+    pub(super) route: ActiveIntent,
+    key: Option<String>,
+}
+
+impl Primary {
+    pub(super) fn matches(&self, device: &DiscoveredDevice) -> bool {
+        // A rebuild while already missing can carry just the stable route.
+        if self.key.is_none() && self.route.stable_id.is_some() {
+            return self.route.stable_id == stable_identity(device);
+        }
+        self.key == orientation::identity(device)
+            && (self.key.is_some() || self.route.id == device.id)
+    }
+
+    // Only the source gets the primary request. The switch still requires
+    // the adapted graph's output caps until Restore wins its dwell.
+    pub(super) fn source(
+        &self,
+        device: &DiscoveredDevice,
+        build: CaptureLegBuild<'_>,
+        intended: &StartParams,
+    ) -> Option<OwnedCaptureLegBuild> {
+        if !self.matches(device) || orientation::bound(build.overrides, device).is_some() {
+            return None;
+        }
+        let overrides = resolve_overrides(intended).ok()?;
+        Some(OwnedCaptureLegBuild::from_build(&CaptureLegBuild {
+            overrides: &overrides,
+            selected: Some(&device.id),
+            intent: capture::capture_intent_from_pipeline(&intended.pipeline).ok()?,
+            input_mode: capture::requested_capture_mode(intended.input_mode).ok()?,
+            ..build
+        }))
+    }
+}
+
+impl Inner {
+    pub(super) fn primary_during_rebuild(
+        &self,
+        picked: Option<&str>,
+        device: &DiscoveredDevice,
+        build: CaptureLegBuild<'_>,
+    ) -> Option<OwnedCaptureLegBuild> {
+        let backup = self.rate_adapt_projection.as_ref()?.input_id.as_deref()?;
+        if picked != Some(backup) || backup == device.id {
+            return None;
+        }
+        self.rate_adapt_origin
+            .as_ref()?
+            .source(device, build, self.intent.intended.as_ref()?)
+    }
+
+    pub(super) fn follow_primary(&mut self, route: &str, device: &DiscoveredDevice) {
+        let Some(primary) = self.rate_adapt_origin.as_mut() else {
+            return;
+        };
+        if primary.route.id != route || route == device.id || !primary.matches(device) {
+            return;
+        }
+        primary.route.id.clone_from(&device.id);
+        self.intent.suspended_input_id = Some(device.id.clone());
+        if let Some(params) = &mut self.intent.intended {
+            if params.input_id.as_deref() == Some(route) {
+                params.input_id = Some(device.id.clone());
+            }
+        }
+    }
+}
 
 /// Set only by the successful automatic active-pad actuator, never by the
 /// operator's `switch-input` path. It is session-scoped and cannot outlive a rebuild.
@@ -37,7 +110,10 @@ pub(super) struct AdaptDwell {
 }
 
 pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str) -> bool {
-    if session.degraded_inputs.iter().any(|lost| lost == id) {
+    let Some(ctx) = session.rebind.as_ref() else {
+        return true;
+    };
+    if session.degraded_inputs.iter().any(|lost| lost == id) || !ctx.committed_at.contains_key(id) {
         return true;
     }
     // ALSA discovery can hold this mutex across a native probe. Contention
@@ -46,7 +122,13 @@ pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str
         return false;
     };
     match discovery.get(id) {
-        Some(row) => row.kind != DeviceKind::Video,
+        Some(row) => {
+            row.kind != DeviceKind::Video
+                || ctx
+                    .capture_keys
+                    .get(id)
+                    .is_some_and(|key| *key != orientation::identity(row))
+        }
         // A live libuvc leg hides its own V4L2 node.
         None => session
             .legs
@@ -120,11 +202,24 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         return None;
                     }
                     let intended = inner.intent.intended.as_ref()?;
-                    let id = intended
-                        .input_id
-                        .as_ref()
-                        .or(inner.intent.suspended_input_id.as_ref())?;
-                    let committed = session.rebind.as_ref()?.committed_at.get(id)?;
+                    let ctx = session.rebind.as_ref()?;
+                    let id = match &inner.rate_adapt_origin {
+                        Some(primary) => {
+                            let id = &primary.route.id;
+                            if ctx.identities.get(id) != Some(&primary.route.stable_id)
+                                || primary.key.is_some()
+                                    && ctx.capture_keys.get(id) != Some(&primary.key)
+                            {
+                                return None;
+                            }
+                            id
+                        }
+                        None => intended
+                            .input_id
+                            .as_ref()
+                            .or(inner.intent.suspended_input_id.as_ref())?,
+                    };
+                    let committed = ctx.committed_at.get(id)?;
                     if now.saturating_duration_since(*committed)
                         >= Duration::from_millis(RESUME_STABLE_DWELL_MS)
                         && !inner.operator_stop_matched()
@@ -132,9 +227,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                     {
                         inner.rate_adapt_restore_pending = true;
                         let mut primary = intended.clone();
-                        if primary.locked_size.is_some() {
-                            primary.input_id = Some(id.clone());
-                        }
+                        primary.input_id = Some(id.clone());
                         inner
                             .intent
                             .set_pending_rate_restore(primary, inner.counter, id.clone());
@@ -213,9 +306,10 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                 };
             }
             if now.saturating_duration_since(dwell.since) >= Duration::from_millis(ADAPT_DWELL_MS) {
-                inner.intent.suspended_input_id =
-                    ctx.operator_active.as_ref().map(|intent| intent.id.clone());
-                inner.rate_adapt_origin = ctx.operator_active.clone();
+                let route = ctx.operator_active.clone()?;
+                let key = ctx.capture_keys.get(&route.id).cloned().flatten();
+                inner.intent.suspended_input_id = Some(route.id.clone());
+                inner.rate_adapt_origin = Some(Primary { route, key });
                 inner.rate_adapt_projection = Some(projection.clone());
                 Engine::request_internal_transition(inner, TransitionKind::Adapt, projection);
             }
@@ -234,10 +328,11 @@ pub(super) fn preserve_intended_route(inner: &Inner, session: &mut Session) {
     ) else {
         return;
     };
-    if projection.input_id.as_deref() != Some(&session.active) || origin.id == session.active {
+    if projection.input_id.as_deref() != Some(&session.active) || origin.route.id == session.active
+    {
         return;
     }
-    preserve_route(origin, session);
+    preserve_route(&origin.route, session);
 }
 
 pub(super) fn preserve_route(

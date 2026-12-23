@@ -716,7 +716,7 @@ pub(crate) struct Inner {
     failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
     rate_adapt_dwell: Option<rate_adapt::AdaptDwell>,
     rate_adapt_projection: Option<StartParams>,
-    rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
+    rate_adapt_origin: Option<rate_adapt::Primary>,
     rate_adapt_restore_pending: bool,
     /// The recovery claim and the stream it belongs to, across graph rebuilds.
     capture_transition: Option<internal_transition::ActiveTransition>,
@@ -848,6 +848,8 @@ pub struct Engine {
     #[cfg(test)]
     test_leg_realizer: Mutex<Option<Arc<LegRealizer>>>,
     #[cfg(test)]
+    test_source_probe: Option<fn(&capture::CaptureLegBuild<'_>, &DiscoveredDevice) -> bool>,
+    #[cfg(test)]
     layout_probe_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
     #[cfg(test)]
     layout_test_spec: Mutex<Option<cerastream_core::graph::GraphSpec>>,
@@ -961,6 +963,8 @@ impl Engine {
             test_session_factory: Mutex::new(None),
             #[cfg(test)]
             test_leg_realizer: Mutex::new(None),
+            #[cfg(test)]
+            test_source_probe: None,
             #[cfg(test)]
             layout_probe_barrier: Mutex::new(None),
             #[cfg(test)]

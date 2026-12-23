@@ -374,6 +374,14 @@ impl Engine {
         let test_realizer = self.test_leg_realizer.lock().clone();
         #[cfg(test)]
         if let Some(realizer) = test_realizer {
+            if self
+                .test_source_probe
+                .is_some_and(|accept| !accept(build, device))
+            {
+                return Ok(ProbedCaptureLeg::Unavailable(
+                    CaptureCause::NegotiationFailed,
+                ));
+            }
             return realizer(pipeline, target.element(), &device.id, index).map(|leg| match leg {
                 Some(leg) => ProbedCaptureLeg::Playable(leg),
                 None => ProbedCaptureLeg::Unavailable(CaptureCause::NoSignal),
@@ -473,10 +481,17 @@ impl Engine {
         let target = CaptureLegTarget::Switch(switch.clone());
         for device in devices {
             capture_targets.insert(device.id.clone(), target.clone());
+            let primary = self
+                .inner
+                .lock()
+                .primary_during_rebuild(picked, device, *build);
+            let build = primary
+                .as_ref()
+                .map_or(*build, OwnedCaptureLegBuild::leg_build);
             let (overrides, source_mode) = build.per_device(device);
             let device_build = CaptureLegBuild {
                 overrides: &overrides,
-                ..*build
+                ..build
             };
             let probed = self.realize_capture_leg_probed(
                 pipeline,
@@ -648,7 +663,13 @@ impl Engine {
             if inner.change_in_flight || inner.operator_stop_matched() {
                 return (notices, work);
             }
-            let Some(session) = inner.session.as_mut() else {
+            let super::Inner {
+                session,
+                intent,
+                rate_adapt_origin,
+                ..
+            } = &mut *inner;
+            let Some(session) = session.as_mut() else {
                 return (notices, work);
             };
             if session.rebind.is_none() {
@@ -778,7 +799,17 @@ impl Engine {
                 else {
                     continue;
                 };
-                let original = build.leg_build();
+                let primary = rate_adapt_origin
+                    .as_ref()
+                    .filter(|p| p.route.id == route_id && intent.suspension.is_some());
+                // Don't consume the missing route for a different camera on
+                // its former node. The real successor may be in this same tick.
+                if primary.is_some_and(|p| !p.matches(device)) {
+                    continue;
+                }
+                let primary_build = primary
+                    .and_then(|p| p.source(device, build.leg_build(), intent.intended.as_ref()?));
+                let original = primary_build.as_ref().unwrap_or(&build).leg_build();
                 let selected = (original.selected == Some(route_id))
                     .then_some(device.id.as_str())
                     .or(original.selected);

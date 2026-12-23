@@ -109,7 +109,12 @@ The originally intended device's committed, stable three-second return queues
 `Restore` with the operator settings including subsequent edits. A physically missing
 device would otherwise disappear from the rebuilt session's discovery roster;
 the adapted session retains its identity and rejoin route so its eventual
-return can be seen. Failed restores take the internal standby safe harbor,
+return can be seen. The returning primary opens with its intended capture
+request, not the backup's ceiling. Its leg still feeds the reduced switch
+output. A verified node change follows the camera without requiring a saved
+orientation. Each new open must complete the dwell. A different identity at
+the old number cannot trigger Restore. Without identity data, only a return
+at the same ID can be matched. Failed restores take the internal standby safe harbor,
 re-establish the backup projection and retry at most three times; exhaustion
 publishes one notice and leaves the backup stream adapted. These are host
 regressions, not a claim that a real capture tuple or board has passed.

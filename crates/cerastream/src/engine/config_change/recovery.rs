@@ -182,6 +182,7 @@ pub(super) fn select(
         rejoined: inner
             .rate_adapt_origin
             .as_ref()
+            .map(|primary| &primary.route)
             .and_then(|origin| Some((origin.clone(), *ctx.committed_at.get(&origin.id)?))),
         failover: failover.cloned(),
         retain: if unconfirmed {
