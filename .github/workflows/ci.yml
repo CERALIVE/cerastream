@@ -95,11 +95,19 @@ jobs:
           bash tests/ci/check-glibc-floor-test.sh
           python3 tests/ci/release-container-contract.py --self-test
 
+  # One runner per part: `checks` lints and runs everything that is not a slice of the
+  # suite, and each n/m part runs that slice. Every runner compiles for itself from the
+  # shared cache, because waiting for one build and its upload would take longer.
+  # tests/ci/ci-summary-contract.py rejects a missing or repeated slice.
   rust:
-    name: Rust gate (test + clippy + fmt)
+    name: Rust gate (${{ matrix.part }})
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, 1/3, 2/3, 3/3]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -148,8 +156,21 @@ jobs:
           # cache; disable the action's built-in cache to avoid double-handling.
           cache: false
 
+      # Only `checks` saves this cache: it builds all the slices need plus the lint
+      # output. A slice that saved first would leave `checks` without that output.
       - name: Cache cargo
+        if: matrix.part == 'checks'
         uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Restore cargo cache
+        if: matrix.part != 'checks'
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
@@ -172,9 +193,11 @@ jobs:
         run: ci/build-fallbackswitch.sh
 
       - name: fmt --check
+        if: matrix.part == 'checks'
         run: cargo fmt --all --check
 
       - name: clippy -D warnings
+        if: matrix.part == 'checks'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # cargo-nextest is the primary runner: it schedules every test binary in
@@ -203,23 +226,32 @@ jobs:
       # fixtures are COMPARED (not regenerated) unless UPDATE_FIXTURES is set — which
       # CI never sets — so a behavior drift fails the gate.
       - name: test (nextest — incl. golden-fixture + characterization guards)
+        if: matrix.part != 'checks'
         env:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
-        run: cargo nextest run --all --profile ci
+        run: cargo nextest run --all --profile ci --partition slice:${{ matrix.part }}
+
+      - name: Build all tests (for the steps below and the shared cache)
+        if: matrix.part == 'checks'
+        run: cargo nextest run --all --profile ci --no-run
 
       - name: Host ownership cycles + retained-reference negative control
+        if: matrix.part == 'checks'
         run: python3 scripts/check_memory_cycles.py check "${RUNNER_TEMP}/memory-cycles-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: RK3588 templates contain no software pixel factories
+        if: matrix.part == 'checks'
         run: python3 scripts/check_rk3588_templates.py
 
       - name: IPC conformance fixtures are current
+        if: matrix.part == 'checks'
         run: cargo test -p cerastream-ipc && git diff --exit-code crates/cerastream-ipc/tests/fixtures/ipc/
 
       # nextest does not run doctests; `cargo test --doc` keeps them in the gate so
       # no test is dropped (cerastream currently has none — the only doc fence is
       # ```text in rtmp.rs — but this keeps the contract whole as doctests are added).
       - name: doctests (cargo test --doc — nextest does not run doctests)
+        if: matrix.part == 'checks'
         env:
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo test --doc --all
@@ -231,6 +263,7 @@ jobs:
       # through the FSM, host-only zero-srflx, teardown) run here. A missing element
       # fails them.
       - name: webrtc feature (clippy + real-webrtcbin tests)
+        if: matrix.part == 'checks'
         # clippy compiles the whole crate with the feature; the test run is scoped to
         # the webrtc binaries so it does not re-run (and re-flake) the timing-sensitive
         # non-webrtc suite the main gate above already covered.

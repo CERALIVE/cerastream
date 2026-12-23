@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run the real `CI summary` step against every dependency outcome. Requires PyYAML.
+"""Run the real `CI summary` step against every dependency outcome, and check that the
+Rust gate's parts add up to the whole suite. Requires PyYAML.
 
 The summary is the one check branch protection can require, so its script is the
 gate: red on a failed or cancelled dependency, red on a skipped dependency once
@@ -72,6 +73,32 @@ class CiSummaryContract(unittest.TestCase):
     def test_failed_change_detection_is_red(self) -> None:
         # A failed `changes` job publishes no verdict and every gate skips.
         self.assertNotEqual(self.run_summary("", ["failure"] + ["skipped"] * len(self.gated)), 0)
+
+
+class RustGateParts(unittest.TestCase):
+    def setUp(self) -> None:
+        workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        self.job = workflow["jobs"]["rust"]
+
+    def test_slices_cover_the_suite_exactly_once(self) -> None:
+        checks, *slices = self.job["strategy"]["matrix"]["part"]
+        self.assertEqual(checks, "checks")
+        self.assertEqual(
+            slices,
+            [f"{n}/{len(slices)}" for n in range(1, len(slices) + 1)],
+            "every test slice must run exactly once",
+        )
+
+    def test_every_condition_selects_checks_or_all_slices(self) -> None:
+        # A mistyped condition would skip its step on every runner and stay green.
+        conditions = {step["if"] for step in self.job["steps"] if "if" in step}
+        self.assertEqual(conditions, {"matrix.part == 'checks'", "matrix.part != 'checks'"})
+        (suite,) = [step for step in self.job["steps"] if "--partition" in step.get("run", "")]
+        self.assertEqual(suite["if"], "matrix.part != 'checks'")
+        self.assertEqual(
+            suite["run"],
+            "cargo nextest run --all --profile ci --partition slice:${{ matrix.part }}",
+        )
 
 
 if __name__ == "__main__":

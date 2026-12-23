@@ -32,7 +32,7 @@ run_case() (
 )
 
 next_mirror='sed -i 1d /etc/apt/apt-mirrors.txt'
-install='apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io pkg-a pkg-b'
+install='apt-get install -y --no-install-recommends pkg-a pkg-b'
 run_case 0 "0: download:40:pkg-a pkg-b|$install"
 run_case 1 "0: download:40:pkg-a pkg-b|$next_mirror|download:600:pkg-a pkg-b|$install"
 run_case 2 "124: download:40:pkg-a pkg-b|$next_mirror|download:600:pkg-a pkg-b"

@@ -92,7 +92,9 @@ registry changes after STOP. The Linux integration harnesses use pidfds to
 bound child exit waits, with a bounded SIGKILL/reap path if pidfd setup fails.
 Everything else runs parallel. The four-hour ALSA drift test starts first because it
 takes every slot, then the serial group (`priority`), so the group drains beside the
-parallel tests instead of after them. The run set matches `cargo test --all`, which
+parallel tests instead of after them. CI splits the suite over three runners with
+`--partition slice:n/3`, and a fourth, the `checks` part of the same `rust` job, runs
+lint and every other Rust check. The run set matches `cargo test --all`, which
 is kept as the documented fallback runner — install
 nextest with `cargo install cargo-nextest --locked` (or `cargo binstall
 cargo-nextest`). nextest does **not** run doctests, so `cargo test --doc --all`

@@ -19,5 +19,4 @@ if ! download 40 "$@"; then
   sudo sed -i 1d /etc/apt/apt-mirrors.txt
   download 600 "$@"
 fi
-# The runner is thrown away after the job, so skip dpkg's flush to disk after each file.
-sudo apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io "$@"
+sudo apt-get install -y --no-install-recommends "$@"
