@@ -49,7 +49,7 @@ Hooks are absent when a shape does not carry the corresponding role. MPP's
 ### hdmi / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! identity name=ptsfixup signal-handoffs=TRUE ! identity drop-buffer-flags=GST_BUFFER_FLAG_DROPPABLE ! identity name=v_delay signal-handoffs=TRUE ! videorate ! video/x-raw,framerate=60/1 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 width=1920 height=1080 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! identity name=ptsfixup signal-handoffs=TRUE ! identity drop-buffer-flags=GST_BUFFER_FLAG_DROPPABLE ! identity name=v_delay signal-handoffs=TRUE ! videorate ! video/x-raw,framerate=60/1 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 width=1920 height=1080 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -69,7 +69,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 #9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #11 queue
-#12 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 width=1920 height=1080
+#12 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 width=1920 height=1080
 #13 h264parse config-interval=-1
 #14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #15 alsasrc role=audio_source device=hw:CARD=capture
@@ -108,7 +108,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 ### hdmi / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! identity name=ptsfixup signal-handoffs=TRUE ! identity drop-buffer-flags=GST_BUFFER_FLAG_DROPPABLE ! identity name=v_delay signal-handoffs=TRUE ! videorate ! video/x-raw,framerate=60/1 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 width=1920 height=1080 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! identity name=ptsfixup signal-handoffs=TRUE ! identity drop-buffer-flags=GST_BUFFER_FLAG_DROPPABLE ! identity name=v_delay signal-handoffs=TRUE ! videorate ! video/x-raw,framerate=60/1 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 width=1920 height=1080 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -128,7 +128,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 #9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #11 queue
-#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 width=1920 height=1080
+#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 width=1920 height=1080
 #13 h265parse config-interval=-1
 #14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #15 alsasrc role=audio_source device=hw:CARD=capture
@@ -167,7 +167,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 ### usb_mjpeg / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! image/jpeg,width=1920,height=1080,framerate=60/1 ! identity name=v_delay signal-handoffs=TRUE ! mppjpegdec ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! image/jpeg,width=1920,height=1080,framerate=60/1 ! identity name=v_delay signal-handoffs=TRUE ! mppjpegdec ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -185,7 +185,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 #7 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #8 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #9 queue
-#10 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#10 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #11 h264parse config-interval=-1
 #12 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #13 alsasrc role=audio_source device=hw:CARD=capture
@@ -222,7 +222,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 ### usb_mjpeg / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! image/jpeg,width=1920,height=1080,framerate=60/1 ! identity name=v_delay signal-handoffs=TRUE ! mppjpegdec ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dmabuf ! image/jpeg,width=1920,height=1080,framerate=60/1 ! identity name=v_delay signal-handoffs=TRUE ! mppjpegdec ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -240,7 +240,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 #7 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #8 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #9 queue
-#10 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#10 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #11 h265parse config-interval=-1
 #12 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #13 alsasrc role=audio_source device=hw:CARD=capture
@@ -277,7 +277,7 @@ mpegtsmux name=mux ! appsink name=appsink  v4l2src device=/dev/video7 io-mode=dm
 ### libuvc_h264 / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h264parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h264parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -297,7 +297,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,
 #9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #11 queue
-#12 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#12 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #13 h264parse config-interval=-1
 #14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #15 alsasrc role=audio_source device=hw:CARD=capture
@@ -336,7 +336,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,
 ### libuvc_h264 / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h264parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h264parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -356,7 +356,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,
 #9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #11 queue
-#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #13 h265parse config-interval=-1
 #14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #15 alsasrc role=audio_source device=hw:CARD=capture
@@ -395,7 +395,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h264,
 ### libuvc_h265 / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h265parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h265parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -415,7 +415,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,
 #9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #11 queue
-#12 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#12 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #13 h264parse config-interval=-1
 #14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #15 alsasrc role=audio_source device=hw:CARD=capture
@@ -454,7 +454,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,
 ### libuvc_h265 / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h265parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,width=1920,height=1080,framerate=60/1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! h265parse ! mppvideodec ! identity name=v_delay signal-handoffs=TRUE ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  alsasrc device=hw:CARD=capture ! identity name=a_delay signal-handoffs=TRUE ! volume volume=1.0 ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -474,7 +474,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,
 #9 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #10 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #11 queue
-#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#12 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #13 h265parse config-interval=-1
 #14 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #15 alsasrc role=audio_source device=hw:CARD=capture
@@ -513,7 +513,7 @@ mpegtsmux name=mux ! appsink name=appsink  libuvch264src index=0 ! video/x-h265,
 ### rtmp_localhost / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/publish/live ! flvdemux name=demux  demux.video ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! h264parse ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h264parse config-interval=-1 ! mux.  demux.audio ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
+mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/publish/live ! flvdemux name=demux  demux.video ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! h264parse ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h264parse config-interval=-1 ! mux.  demux.audio ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
 ```
 
 <details>
@@ -535,7 +535,7 @@ mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/pub
 #11 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #12 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #13 queue
-#14 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#14 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #15 h264parse config-interval=-1
 #16 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #17 aacparse
@@ -575,7 +575,7 @@ mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/pub
 ### rtmp_localhost / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/publish/live ! flvdemux name=demux  demux.video ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! h264parse ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h265parse config-interval=-1 ! mux.  demux.audio ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
+mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/publish/live ! flvdemux name=demux  demux.video ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! h264parse ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h265parse config-interval=-1 ! mux.  demux.audio ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
 ```
 
 <details>
@@ -597,7 +597,7 @@ mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/pub
 #11 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #12 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #13 queue
-#14 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#14 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #15 h265parse config-interval=-1
 #16 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #17 aacparse
@@ -637,7 +637,7 @@ mpegtsmux name=mux ! appsink name=appsink  rtmpsrc location=rtmp://127.0.0.1/pub
 ### srt_port_4000 / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffer-size=8388608 ! tsdemux name=demux  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h264parse config-interval=-1 ! mux.  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
+mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffer-size=8388608 ! tsdemux name=demux  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h264parse config-interval=-1 ! mux.  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
 ```
 
 <details>
@@ -658,7 +658,7 @@ mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffe
 #10 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #11 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #12 queue
-#13 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#13 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #14 h264parse config-interval=-1
 #15 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #16 aacparse
@@ -697,7 +697,7 @@ mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffe
 ### srt_port_4000 / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffer-size=8388608 ! tsdemux name=demux  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h265parse config-interval=-1 ! mux.  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
+mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffer-size=8388608 ! tsdemux name=demux  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! identity name=v_delay signal-handoffs=TRUE ! mppvideodec ! videorate ! video/x-raw,framerate=60/1,format=NV12 ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h265parse config-interval=-1 ! mux.  demux. ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! aacparse ! avdec_aac ! identity name=a_delay signal-handoffs=TRUE ! audioconvert ! voaacenc bitrate=128000 ! aacparse ! mux.
 ```
 
 <details>
@@ -718,7 +718,7 @@ mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffe
 #10 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #11 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #12 queue
-#13 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#13 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #14 h265parse config-interval=-1
 #15 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #16 aacparse
@@ -757,7 +757,7 @@ mpegtsmux name=mux ! appsink name=appsink  udpsrc uri=udp://127.0.0.1:4001 buffe
 ### test_pattern / H264
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920,height=1080,framerate=60/1,format=NV12 ! queue ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  audiotestsrc ! audio/x-raw,channels=2,rate=48000 ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920,height=1080,framerate=60/1,format=NV12 ! queue ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph264enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h264parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  audiotestsrc ! audio/x-raw,channels=2,rate=48000 ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -774,7 +774,7 @@ mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920
 #6 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #7 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #8 queue
-#9 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#9 mpph264enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #10 h264parse config-interval=-1
 #11 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #12 audiotestsrc role=audio_source
@@ -806,7 +806,7 @@ mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920
 ### test_pattern / H265
 
 ```text
-mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920,height=1080,framerate=60/1,format=NV12 ! queue ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  audiotestsrc ! audio/x-raw,channels=2,rate=48000 ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
+mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920,height=1080,framerate=60/1,format=NV12 ! queue ! rgaconvert ! video/x-raw(memory:DMABuf),format=NV12 ! textoverlay name=overlay text='' valignment=top halignment=right font-desc="Monospace, 5" ! queue ! mpph265enc name=venc_bps zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120 ! h265parse config-interval=-1 ! queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040 ! mux.  audiotestsrc ! audio/x-raw,channels=2,rate=48000 ! voaacenc bitrate=128000 ! aacparse ! queue max-size-time=10000000000 max-size-buffers=1000 ! mux.
 ```
 
 <details>
@@ -823,7 +823,7 @@ mpegtsmux name=mux ! appsink name=appsink  videotestsrc ! video/x-raw,width=1920
 #6 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #7 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #8 queue
-#9 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=120
+#9 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=120
 #10 h265parse config-interval=-1
 #11 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #12 audiotestsrc role=audio_source

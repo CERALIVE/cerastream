@@ -43,7 +43,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
 | Hardware identity detection [EXISTS] | [Identity detection](docs/adding-a-platform.md#identity-detection-exists) |
 | Static HAL [PARTIAL] | [Delegated layers](docs/adding-a-platform.md#staged-layer-model) |
-| Codec parser, media type and wire ID [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for mappings |
+| Codecs [EXISTS] | `VideoCodec::info()` in `crates/cerastream-core/src/graph/codec.rs`; [IDR headers](docs/notes/keyframe-routing.md) |
 | Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
 | Release packaging [EXISTS] | [Target-suite .deb](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
 | Live bitrate limits | [Feedback](docs/notes/transport-bitrate-feedback.md) |
