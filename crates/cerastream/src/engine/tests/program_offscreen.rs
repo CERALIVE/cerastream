@@ -278,7 +278,7 @@ async fn a_pending_change_vetoes_only_the_returning_camera_it_names() {
 
 // Losing an unused input cannot convert a genuinely silent rollback into
 // a proved failover either. Keep sending while the selected open recovers.
-async fn silent_rollback(spare: bool) {
+async fn silent_rollback(spare: bool, hold_through_tick: bool) {
     let f = Fixture::new();
     let ids: &[&str] = if spare {
         &["front", "rear", "third"]
@@ -314,14 +314,23 @@ async fn silent_rollback(spare: bool) {
     let active = current(&engine).0;
     let raw = film.program.lock().clone();
     let prefix = film.bytes.lock().clone();
-    // The signal comes back while the provisional close still owns the old
-    // leg. Its push must unwind before the new open, even on the first tick.
+    // Let exactly one returning buffer reach the old sink. Entry is not
+    // completion: the streaming thread still owns the sink inside the probe.
     let old = film.source.lock().as_ref().unwrap().upgrade().unwrap();
-    let sink = old.static_pad("src").unwrap().peer().unwrap();
+    let src = old.static_pad("src").unwrap();
+    let sink = src.peer().unwrap();
     let entered = Arc::new(Notify::new());
     let notify = entered.clone();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let released = Arc::new(AtomicBool::new(false));
+    let witness = released.clone();
     sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
         notify.notify_one();
+        witness.store(
+            wait.lock().recv_timeout(Duration::from_secs(2)).is_ok(),
+            Ordering::SeqCst,
+        );
         gst::PadProbeReturn::Remove
     })
     .unwrap();
@@ -333,9 +342,35 @@ async fn silent_rollback(spare: bool) {
             .collect(),
     );
     *record.scene.lock() = Scene::Open;
-    timeout(Duration::from_secs(2), entered.notified())
-        .await
+    timeout(Duration::from_secs(2), async {
+        entered.notified().await;
+        src.add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop)
+            .unwrap();
+        let idle = Arc::new(Notify::new());
+        let done = idle.clone();
+        src.add_probe(gst::PadProbeType::IDLE, move |_, _| {
+            done.notify_one();
+            gst::PadProbeReturn::Remove
+        })
         .unwrap();
+        if hold_through_tick {
+            engine.capture_rebind_tick();
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            assert!(session.picture.removals.holds("rear"));
+            assert!(session.leg_pad("rear").is_none());
+            assert_eq!(src.peer().as_ref(), Some(&sink));
+        }
+        release.send(()).unwrap();
+        idle.notified().await;
+        assert!(
+            released.load(Ordering::SeqCst),
+            "rear push escaped the gate"
+        );
+    })
+    .await
+    .unwrap();
+    // The first tick after the push unwinds must close and rejoin in one pass.
     engine.capture_rebind_tick();
     let joined = engine
         .inner
@@ -374,10 +409,15 @@ async fn silent_rollback(spare: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_rollback_stays_unconfirmed_on_spare_after_inactive_loss() {
-    silent_rollback(true).await;
+    silent_rollback(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_rollback_keeps_a_busy_rear_until_its_push_returns() {
+    silent_rollback(true, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_rollback_stays_unconfirmed_on_black_after_inactive_loss() {
-    silent_rollback(false).await;
+    silent_rollback(false, false).await;
 }

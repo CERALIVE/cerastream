@@ -8,7 +8,7 @@ became a loopback `srtsrc` caller pull (B2). No code change is proposed here.
 As of B2, the two LAN ingest legs the engine re-ingests from the on-device MediaMTX
 gateway are asymmetric:
 
-- **RTMP** — `InputKind::RtmpLocalhost` stays on `rtmpsrc ! flvdemux`, dialing
+- **RTMP** — `InputKind::RtmpLocalhost` reads with `rtmp2src ! flvdemux`, dialing
   `rtmp://127.0.0.1/publish/live` (the MediaMTX RTMP publish path).
 - **SRT** — `InputKind::SrtIngest` is now an `srtsrc` CALLER pulling the pinned URI
   `srt://127.0.0.1:4001?streamid=read:publish/live` (mode=caller) into `tsdemux` and one
@@ -19,16 +19,34 @@ gateway are asymmetric:
 
 ### How the RTMP reader keeps up [EXISTS; host-verified, not yet run on a board]
 
-- `rtmpsrc` returns a read only once it is full. Its default 4096 bytes are about 87 ms
-  of a still 377 kbit/s picture. Those pictures reached the switch too late, and it
-  dropped more than half of them. The reader asks for 512 bytes. At 18 Mbit/s that
-  takes under 2 % of one workstation core.
-- MediaMTX closes a reader that comes before a publisher's first pictures, and
-  `rtmpsrc` reports that as an error. `engine/network/rtmp_reader.rs` keeps it from the
-  program and dials again every 250 ms until the first media. The 5 s limit of Start
+- The source is `rtmp2src`, never `rtmpsrc`. To end a read, `rtmpsrc` closes its librtmp
+  session on the thread that asks, without a lock, while its own thread still uses it. If
+  the gateway closes the connection at that moment too, both threads free the same tables
+  and the engine crashes with SIGSEGV. If the gateway sends nothing, the read does not
+  end: Stop then failed after 1.5 s while a publisher was connected but frozen. Every Stop,
+  failed Start and change away from RTMP ends the read this way. GStreamer 1.26.2 to
+  1.28.10 all do this, and 1.28 marks `rtmpsrc` as deprecated. `rtmp2src` ends a read under
+  a lock and does not touch the connection for it.
+- `rtmp2src` loses a connection that is stopped before the gateway has answered `connect`,
+  `createStream` and `play`: the socket and the source stay behind until the engine ends.
+  `gst_rtmp_connection_set_cancellable` cancels the wrong object, in GStreamer 1.26.2 to
+  1.28.10 and on its main branch. Once the source has stopped, nothing outside can free
+  them, so the reader hangs up just before (`engine/network/rtmp_line.rs`). The source
+  then sees a closed connection and frees everything itself.
+- To find that socket, each reader connects to a name of its own, `rtmp-<n>.localhost`, and
+  GLib reports the connection made for it. GLib takes such a name for this machine without
+  a lookup, and tries `::1` before `127.0.0.1`. The gateway listens on both.
+- `rtmp2src` hands over each picture as soon as it has arrived. (`rtmpsrc` waited until a
+  read was full, which made still pictures too late for the switch.)
+- `rtmp2src` counts in bytes by default. The reader sets it to time, so `flvdemux` keeps the
+  publisher's timestamps instead of starting its own clock at the first one.
+- MediaMTX closes a reader that comes before a publisher's first pictures, and `rtmp2src`
+  then ends its stream. `engine/network/rtmp_reader.rs` keeps that from the program and
+  starts the source again every 250 ms until the first media. The 5 s limit of Start
   ends the attempts. A Start or change that is given up calls off the next dial before
-  its graph is taken down, so nothing dials while it closes. A connection that is refused
-  is still reported at once, and a publisher that leaves later still ends its input.
+  its graph is taken down, and closing the reader does too, so nothing dials while it
+  closes. A connection that is refused is still reported at once, and a publisher that
+  leaves later still ends its input.
 - A reader gets its first picture from the next keyframe, within the same 5 s. A
   publisher that sends one every 2 s is always in time.
 
@@ -112,7 +130,7 @@ MediaMTX does the RTMP→TS remux; the engine keeps exactly one ingest code path
 
 - **Gain:** one ingest leg instead of two — a single SRT unit, one
   reconnect story (see `engine/network/paced_reader.rs`), one demux path, and no
-  `rtmpsrc`/`flvdemux` element dependency in the engine.
+  `rtmp2src`/`flvdemux` element dependency in the engine.
 - **Cost / risk:** the engine would no longer touch RTMP directly, so it loses any
   RTMP/enhanced-RTMP-specific handling. FLV/enhanced-RTMP codec coverage (e.g. HEVC
   or AV1 over enhanced-RTMP) would then be bounded by what MediaMTX can remux into
@@ -122,7 +140,7 @@ MediaMTX does the RTMP→TS remux; the engine keeps exactly one ingest code path
 ## Why it is deferred
 
 B2's scope is SRT-only (`InputKind::SrtIngest` → `srtsrc` caller). Changing RTMP
-ingest is explicitly out of scope: `InputKind::RtmpLocalhost` stays on `rtmpsrc`.
+ingest is explicitly out of scope: `InputKind::RtmpLocalhost` keeps its own reader.
 This note exists only so a future maintainer weighing "why are there two ingest
 legs?" finds the unification idea, its trade-off, and the deliberate decision to
-keep RTMP on `rtmpsrc` for now.
+keep the RTMP reader for now.

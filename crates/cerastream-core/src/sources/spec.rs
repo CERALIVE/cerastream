@@ -65,8 +65,8 @@ pub enum InputKind {
     },
     /// RTMP ingest from a localhost publisher (`rtmpsrc ! flvdemux`).
     ///
-    /// Stays on `rtmpsrc` deliberately (see `docs/notes/rtmp-srt-pull.md` for the
-    /// possible future RTMP→SRT-pull unification, a follow-up not implemented here).
+    /// This is the frozen template render. The engine itself reads with `rtmp2src`, and
+    /// `docs/notes/rtmp-srt-pull.md` says why.
     RtmpLocalhost,
     /// SRT-on-loopback re-ingest: the engine's `srtsrc` dials the on-device
     /// MediaMTX SRT gateway as a CALLER (`srtsrc ! decodebin`), pulling the pinned
