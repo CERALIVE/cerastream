@@ -72,6 +72,11 @@ impl Reader {
     }
 
     fn send(&mut self, kind: u8, ms: u32, body: &[u8]) -> std::io::Result<()> {
+        self.send_part(kind, ms, body, body.len())
+    }
+
+    /// Announces all of `body` and sends its first `sent` bytes.
+    fn send_part(&mut self, kind: u8, ms: u32, body: &[u8], sent: usize) -> std::io::Result<()> {
         let length = u32::try_from(body.len()).unwrap().to_be_bytes();
         let head = [
             &[4],
@@ -80,7 +85,7 @@ impl Reader {
             &[kind, 1, 0, 0, 0],
         ]
         .concat();
-        self.0.write_all(&[&head, body].concat())
+        self.0.write_all(&[&head, &body[..sent]].concat())
     }
 
     fn serve(&mut self, pictures: &[Vec<u8>]) {
@@ -145,7 +150,7 @@ fn source(root: &gst::Bin) -> gst::Element {
     root.iterate_recurse()
         .into_iter()
         .map(Result::unwrap)
-        .find(|element| element.factory().is_some_and(|f| f.name() == "rtmpsrc"))
+        .find(|element| element.factory().is_some_and(|f| f.name() == "rtmp2src"))
         .unwrap()
 }
 
@@ -295,14 +300,39 @@ fn a_reader_closed_while_it_waits_stays_closed() {
     assert_eq!(dialed.kind(), std::io::ErrorKind::WouldBlock);
 }
 
+/// The gateway stops in the middle of a picture. Whoever closes the reader, first with an
+/// end of stream like a Stop, must not depend on what its own thread is still waiting for.
+#[test]
+fn a_reader_closes_in_the_middle_of_a_picture() {
+    let (listener, port) = gateway();
+    let config = pictures(1).swap_remove(0);
+    let served = std::thread::spawn(move || {
+        let picture = [&[0x17, 1, 0, 0, 0][..], &[7; 4096]].concat();
+        let mut reader = Reader::accept(&listener).unwrap();
+        reader.serve(&[config, picture.clone(), picture.clone()]);
+        let half = picture.len() / 2;
+        reader.send_part(VIDEO, 99, &picture, half).unwrap();
+        reader
+    });
+    let (playing, out) = play(port);
+    out.recv_timeout(BOUND).expect("the reader is served");
+    let _silent = served.join().unwrap();
+    let (closed, close) = mpsc::channel();
+    std::thread::spawn(move || {
+        playing.0.send_event(gst::event::Eos::new());
+        drop(playing);
+        let _ = closed.send(());
+    });
+    close.recv_timeout(BOUND).expect("the reader closes");
+}
+
 /// Only the next Start brings back a publisher that left.
 #[test]
 fn the_end_of_a_served_stream_is_not_held_back() {
     let (listener, port) = gateway();
     let served = std::thread::spawn(move || {
         Reader::accept(&listener).unwrap().serve(&pictures(30));
-        // `rtmpsrc` looks once more by itself before it ends.
-        while Reader::accept(&listener).is_ok() {}
+        listener
     });
     let (playing, out) = play(port);
     out.recv_timeout(BOUND).expect("the reader is served");
@@ -312,7 +342,10 @@ fn the_end_of_a_served_stream_is_not_held_back() {
     );
     ended.expect("the end reaches the program");
     drop(playing);
-    retire_gateway(port, served);
+    let listener = served.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dialed = listener.accept().unwrap_err();
+    assert_eq!(dialed.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -357,6 +390,21 @@ async fn a_start_just_before_the_first_picture_succeeds() {
     engine.stop(None).await.unwrap();
     drop(stop);
     served.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_does_not_wait_for_a_publisher_that_froze() {
+    let (listener, port) = gateway();
+    let served = std::thread::spawn(move || {
+        let stream = pictures(30);
+        let mut reader = Reader::accept(&listener).unwrap();
+        reader.serve(&stream);
+        reader
+    });
+    let (engine, started) = start(port).await;
+    started.expect("the reader is served");
+    let _frozen = served.join().unwrap();
+    engine.stop(None).await.unwrap();
 }
 
 fn refuse_every_reader(
@@ -408,9 +456,10 @@ async fn change(port: u16) -> (Arc<Engine>, Change) {
 async fn a_reader_told_to_end_does_not_dial_again() {
     let (listener, port) = gateway();
     let gateway = std::thread::spawn(move || {
-        // Nothing comes until the change runs out of time and lets go of this reader.
+        // No picture comes until the change runs out of time and lets go of this reader.
         let mut reader = Reader::accept(&listener).unwrap();
-        reader.wait_for("deleteStream").unwrap();
+        reader.serve(&[]);
+        std::io::copy(&mut reader.0, &mut std::io::sink()).unwrap();
         drop(reader);
         std::iter::from_fn(|| Reader::accept(&listener).ok()).count()
     });

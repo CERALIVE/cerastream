@@ -46,6 +46,7 @@ signal-hook = "0.4"
 # API features for the device image ABI).
 gstreamer = { version = "0.25", features = ["v1_22"] }
 gstreamer-app = { version = "0.25", features = ["v1_22"] }
+gstreamer-base = { version = "0.25", features = ["v1_22"] }
 gstreamer-video = { version = "0.25", features = ["v1_22"] }
 # The IPC server is async (Tokio); the bin owns the runtime that serves control.sock.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
@@ -75,7 +76,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 tokio-tungstenite = "0.30"
 tokio = { version = "1", features = ["test-util"] }
 gstreamer-audio = { version = "0.25", features = ["v1_22"] }
-gstreamer-base = { version = "0.25", features = ["v1_22"] }
 gstreamer-check = { version = "0.25", features = ["v1_22"] }
 gstreamer-allocators = { version = "0.25", features = ["v1_22"] }
 # E2E lifecycle test drives the real binary over control.sock with a small blocking

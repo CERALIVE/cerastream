@@ -149,16 +149,9 @@ pub(super) fn reader_head(kind: &InputKind) -> Result<(gst::Element, gst::Elemen
             "network ingest called with a non-network kind".to_string(),
         ));
     }
-    let src = make("rtmpsrc")?;
-    for (name, value) in [
-        ("location", "rtmp://127.0.0.1/publish/live"),
-        // A read ends only once it is full. The default 4096 bytes hold back a tenth of a
-        // second of a still picture, and the switch drops pictures that arrive that late.
-        ("blocksize", "512"),
-    ] {
-        src.set_property_from_str_checked(name, value)
-            .map_err(property_error)?;
-    }
+    let src = make("rtmp2src")?;
+    src.set_property_from_str_checked("location", "rtmp://127.0.0.1/publish/live")
+        .map_err(property_error)?;
     let reader = rtmp_reader::RtmpReader::wrap(&src)?;
     Ok((reader.upcast(), make("flvdemux")?))
 }
