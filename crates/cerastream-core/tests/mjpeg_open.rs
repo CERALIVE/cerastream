@@ -3,7 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use cerastream_core::graph::{build_capture_leg, ElementSpec, LegNormalization, RealizedGraph};
+use cerastream_core::graph::{
+    apply_properties, build_capture_leg, ElementSpec, LegNormalization, RealizedGraph,
+};
 use cerastream_core::sources::{spec::CameraMode, InputKind, SourceSpec};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -57,12 +59,8 @@ fn pts(index: usize) -> gst::ClockTime {
 
 fn replay(input: Size, output: Size, frames: Vec<Vec<u8>>) {
     let first_good = frames.len() - 2;
-    replay_at(input, output, frames, &[first_good, first_good + 1]);
-}
-
-fn replay_at(input: Size, output: Size, frames: Vec<Vec<u8>>, starts: &[usize]) {
     let (parsed, sample) = open(input, output, frames);
-    assert_eq!(parsed.len(), starts.len());
+    assert_eq!(parsed.len(), 2);
     for (i, (caps, timestamp)) in parsed.iter().enumerate() {
         assert_eq!(dimensions(caps), input);
         assert_eq!(
@@ -72,7 +70,7 @@ fn replay_at(input: Size, output: Size, frames: Vec<Vec<u8>>, starts: &[usize]) 
                 .unwrap(),
             "progressive"
         );
-        assert_eq!(*timestamp, Some(pts(starts[i])));
+        assert_eq!(*timestamp, Some(pts(first_good + i)));
     }
     assert_eq!(dimensions(sample.unwrap().caps().unwrap()), output);
 }
@@ -80,6 +78,15 @@ fn replay_at(input: Size, output: Size, frames: Vec<Vec<u8>>, starts: &[usize]) 
 type Parsed = Vec<(gst::Caps, Option<gst::ClockTime>)>;
 
 fn open(input: Size, output: Size, frames: Vec<Vec<u8>>) -> (Parsed, Option<gst::Sample>) {
+    run(input, output, frames, true)
+}
+
+fn run(
+    input: Size,
+    output: Size,
+    frames: Vec<Vec<u8>>,
+    camera_buffers: bool,
+) -> (Parsed, Option<gst::Sample>) {
     gst::init().unwrap();
     let camera = SourceSpec::build_camera(
         InputKind::Mjpeg {
@@ -114,6 +121,10 @@ fn open(input: Size, output: Size, frames: Vec<Vec<u8>>) -> (Parsed, Option<gst:
         .unwrap()
         .downcast::<AppSrc>()
         .unwrap();
+    if camera_buffers {
+        // Apply the production V4L2 source setup to our stand-in before PLAYING.
+        apply_properties(src.upcast_ref(), &camera.elements[0]).unwrap();
+    }
     let sink = pipeline
         .by_name("sink")
         .unwrap()
@@ -138,6 +149,16 @@ fn open(input: Size, output: Size, frames: Vec<Vec<u8>>) -> (Parsed, Option<gst:
         parser.factory().unwrap().plugin().unwrap().version()
     );
     let parsed = Arc::new(Mutex::new(Vec::new()));
+    let first = Arc::new(Mutex::new(None));
+    let received = first.clone();
+    parser
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            *received.lock().unwrap() = info.buffer().cloned();
+            gst::PadProbeReturn::Remove
+        })
+        .unwrap();
     let seen = parsed.clone();
     parser
         .static_pad("src")
@@ -150,8 +171,8 @@ fn open(input: Size, output: Size, frames: Vec<Vec<u8>>) -> (Parsed, Option<gst:
         })
         .unwrap();
     pipeline.set_state(gst::State::Playing).unwrap();
-    for (index, bytes) in frames.into_iter().enumerate() {
-        let mut buffer = gst::Buffer::from_mut_slice(bytes);
+    for (index, bytes) in frames.iter().enumerate() {
+        let mut buffer = gst::Buffer::from_mut_slice(bytes.clone());
         buffer.get_mut().unwrap().set_pts(pts(index));
         src.push_buffer(buffer).unwrap();
     }
@@ -163,6 +184,17 @@ fn open(input: Size, output: Size, frames: Vec<Vec<u8>>) -> (Parsed, Option<gst:
     let sample = sink.try_pull_sample(gst::ClockTime::ZERO);
     pipeline.set_state(gst::State::Null).unwrap();
     let parsed = parsed.lock().unwrap();
+    if camera_buffers {
+        let first = first.lock().unwrap();
+        assert_eq!(first.is_some(), !parsed.is_empty());
+        if let Some(buffer) = first.as_ref() {
+            let index = (0..frames.len())
+                .find(|&i| Some(pts(i)) == buffer.pts())
+                .unwrap();
+            assert_eq!(buffer.map_readable().unwrap().as_slice(), frames[index]);
+            assert_eq!(buffer.pts(), parsed[0].1);
+        }
+    }
     eprintln!("parsed {parsed:?}, sample={}", sample.is_some());
     if let gst::MessageView::Error(err) = message.expect("capture timed out").view() {
         panic!("{}: {:?}", err.error(), err.debug());
@@ -205,6 +237,40 @@ fn malformed_sof_must_not_abort_open() {
 }
 
 #[test]
+fn truncated_sof_cannot_consume_the_next_camera_picture() {
+    let good = jpeg(WIDE);
+    let sof = good.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    for cut in [sof + 2, sof + 4] {
+        replay(
+            WIDE,
+            WIDE,
+            vec![good[..cut].to_vec(), good.clone(), good.clone()],
+        );
+    }
+}
+
+#[test]
+fn truncated_sos_cannot_lend_its_timestamp_to_the_next_camera_picture() {
+    let mut good = jpeg(WIDE);
+    let sof = good.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+    let length = usize::from(u16::from_be_bytes([good[sof + 2], good[sof + 3]]));
+    good[2..sof + 2 + length].rotate_right(length + 2);
+    replay(WIDE, WIDE, vec![good.clone(), good.clone()]);
+    let sos = good.windows(2).position(|m| m == [0xff, 0xda]).unwrap();
+    for cut in sos + 5..=sos + 7 {
+        replay(
+            WIDE,
+            WIDE,
+            vec![good[..cut].to_vec(), good.clone(), good.clone()],
+        );
+        let mut stale = good.clone();
+        stale[7..9].copy_from_slice(&720_u16.to_be_bytes());
+        let (parsed, sample) = open(WIDE, WIDE, vec![good[..cut].to_vec(), stale.clone(), stale]);
+        assert!(parsed.is_empty() && sample.is_none());
+    }
+}
+
+#[test]
 fn input_orientation_is_independent_of_output() {
     for (input, stale) in [(TALL, WIDE), (WIDE, TALL)] {
         for output in [WIDE, TALL] {
@@ -218,45 +284,46 @@ fn clean_probe_does_not_admit_truncated_buffers_on_live_reopen() {
     let good = jpeg(WIDE);
     replay(WIDE, WIDE, vec![good.clone(), good.clone()]);
     let (head, tail) = good.split_at(good.len() - 2);
-    replay_at(
+    replay(
         WIDE,
         WIDE,
         vec![head.to_vec(), tail.to_vec(), good.clone(), good.clone()],
-        &[0, 2, 3],
     );
     recover(head.to_vec(), WIDE, WIDE);
 }
 
 #[test]
-fn truncated_scan_then_split_soi_keeps_the_next_picture() {
-    let good = jpeg(WIDE);
-    let truncated = good[..good.len() - 2].to_vec();
-    replay_at(
-        WIDE,
-        WIDE,
-        vec![truncated, good[..1].to_vec(), good[1..].to_vec(), good],
-        &[1, 3],
-    );
+fn every_incomplete_camera_picture_is_dropped_independently() {
+    let size = (16, 16);
+    let good = jpeg(size);
+    let mut frames: Vec<_> = (0..good.len()).map(|k| good[..k].to_vec()).collect();
+    frames.extend([good.clone(), good]);
+    replay(size, size, frames);
 }
 
 #[test]
-fn stale_and_matching_pictures_can_share_the_opening_buffer() {
+fn a_camera_buffer_is_never_searched_for_a_replacement_picture() {
     let good = jpeg(WIDE);
     let packed = [jpeg((1280, 720)), good.clone()].concat();
-    replay_at(WIDE, WIDE, vec![packed, good], &[0, 1]);
+    let junk = [&[1, 2, 3][..], &good].concat();
+    replay(WIDE, WIDE, vec![packed, junk, good.clone(), good]);
 }
 
 #[test]
-fn repeated_fragments_keep_the_first_fragment_timestamp() {
+fn non_camera_jpegparse_still_accepts_fragmented_streams() {
     let good = jpeg(WIDE);
     for at in [good.len() - 2, 1, 5, good.len() / 2, good.len() - 1] {
         let (a, b) = good.split_at(at);
-        replay_at(
+        let (parsed, sample) = run(
             WIDE,
             WIDE,
             vec![a.to_vec(), b.to_vec(), a.to_vec(), b.to_vec()],
-            &[0, 2],
+            false,
         );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].1, Some(pts(0)));
+        assert_eq!(parsed[1].1, Some(pts(2)));
+        assert_eq!(dimensions(sample.unwrap().caps().unwrap()), WIDE);
     }
 }
 
@@ -270,19 +337,13 @@ fn padded_camera_pictures_are_not_lost() {
 }
 
 #[test]
-fn a_second_picture_after_eoi_reaches_the_running_parser() {
+fn another_soi_is_not_camera_padding() {
     let good = jpeg(WIDE);
-    let (parsed, sample) = open(
-        WIDE,
-        WIDE,
-        vec![[good.as_slice(), good.as_slice()].concat()],
-    );
-    assert_eq!(parsed.len(), 2);
-    assert!(sample.is_some());
+    recover([good.as_slice(), good.as_slice()].concat(), WIDE, WIDE);
 }
 
 #[test]
-fn app1_thumbnail_is_not_a_new_picture_even_at_a_fragment_boundary() {
+fn app1_thumbnail_is_not_a_new_camera_picture() {
     let thumbnail = jpeg((64, 48));
     let mut good = jpeg(WIDE);
     let mut app = vec![0xff, 0xe1];
@@ -290,23 +351,11 @@ fn app1_thumbnail_is_not_a_new_picture_even_at_a_fragment_boundary() {
     app.extend(&thumbnail);
     good.splice(2..2, app);
     replay(WIDE, WIDE, vec![good.clone(), good.clone()]);
-    let (header, rest) = good.split_at(6);
-    let (embedded, tail) = rest.split_at(thumbnail.len());
-    replay_at(
-        WIDE,
-        WIDE,
-        vec![
-            header.to_vec(),
-            embedded.to_vec(),
-            tail.to_vec(),
-            good.clone(),
-        ],
-        &[0, 3],
-    );
+    recover(good[..6 + thumbnail.len()].to_vec(), WIDE, WIDE);
 }
 
 #[test]
-fn progressive_scans_with_restarts_and_stuffed_bytes_can_span_fragments() {
+fn progressive_camera_picture_with_restarts_and_stuffed_bytes_passes() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     // cjpeg -progressive -restart 1B on a 16x16 grayscale ramp (0..=255).
     let good = STANDARD
@@ -319,9 +368,7 @@ fn progressive_scans_with_restarts_and_stuffed_bytes_can_span_fragments() {
             "/wD/0X//0n//xAAWEAADAAAAAAAAAAAAAAAAAAAAAfD/2gAIAQEAAT8Qsj//0LI//9GyP//Ssj//2Q==",
         ))
         .unwrap();
-    let mut fragments: Vec<_> = good.chunks(1).map(<[u8]>::to_vec).collect();
-    fragments.push(good.clone());
-    replay_at((16, 16), (16, 16), fragments, &[0, good.len()]);
+    replay((16, 16), (16, 16), vec![good.clone(), good]);
 }
 
 #[test]

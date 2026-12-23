@@ -1,41 +1,30 @@
-//! jpegparse infers field mode from the first SOF and errors on a bad one.
-//! Keep that state pristine until one whole camera picture matches input caps.
-
 use super::{gst, GraphError};
 use gst::prelude::*;
-use parking_lot::Mutex;
 
-#[cfg(test)]
-mod tests;
-
-// Limit retained fragments, not the size of a complete camera buffer.
-const MAX_PENDING: usize = 32 * 1024 * 1024;
-
-#[derive(Default)]
-struct Opening {
-    bytes: Vec<u8>,
-    reader: Reader,
-    first: Option<gst::Buffer>,
-    trailing_ff: Option<gst::Buffer>,
-}
-
-pub(super) fn guard_open(parser: &gst::Element) -> Result<(), GraphError> {
+pub(super) fn guard_open(source: &gst::Element) -> Result<(), GraphError> {
     let failed = || GraphError::ElementPreflight {
-        factory: "jpegparse".into(),
+        factory: "v4l2src".into(),
     };
-    let sink = parser.static_pad("sink").ok_or_else(failed)?;
-    let pending = Mutex::new(Opening::default());
-    sink.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let expected = pad.current_caps().and_then(|caps| {
-            let s = caps.structure(0)?;
-            Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
-        });
-        let mut pending = pending.lock();
-        let (Some(buffer), Some(expected)) = (info.buffer_mut(), expected) else {
-            *pending = Opening::default();
+    let src = source.static_pad("src").ok_or_else(failed)?;
+    src.add_probe(gst::PadProbeType::BUFFER, |pad, info| {
+        let caps = pad.current_caps();
+        let Some(input) = caps.as_ref().and_then(|c| c.structure(0)) else {
             return gst::PadProbeReturn::Drop;
         };
-        if accept(&mut pending, buffer, expected) {
+        if input.name() != "image/jpeg" {
+            return gst::PadProbeReturn::Remove;
+        }
+        let size = info
+            .buffer()
+            .filter(|b| {
+                !b.flags()
+                    .intersects(gst::BufferFlags::CORRUPTED | gst::BufferFlags::GAP)
+            })
+            .and_then(|b| b.map_readable().ok())
+            .and_then(|bytes| picture_size(&bytes));
+        if size.is_some_and(|(w, h)| {
+            input.get::<i32>("width").ok() == Some(w) && input.get::<i32>("height").ok() == Some(h)
+        }) {
             gst::PadProbeReturn::Remove
         } else {
             gst::PadProbeReturn::Drop
@@ -45,220 +34,82 @@ pub(super) fn guard_open(parser: &gst::Element) -> Result<(), GraphError> {
     Ok(())
 }
 
-fn accept(open: &mut Opening, buffer: &mut gst::Buffer, expected: (i32, i32)) -> bool {
-    if buffer.flags().contains(gst::BufferFlags::DISCONT)
-        || buffer.size() > MAX_PENDING - open.bytes.len()
-    {
-        *open = Opening::default();
-    }
-    if buffer
-        .flags()
-        .intersects(gst::BufferFlags::CORRUPTED | gst::BufferFlags::GAP)
-    {
-        *open = Opening::default();
-        return false;
-    }
-    if buffer.size() == 0 {
-        return false;
-    }
-    let Ok(data) = buffer.map_readable() else {
-        *open = Opening::default();
-        return false;
-    };
-    let old = open.bytes.len();
-    let bytes = if old == 0 {
-        data.as_slice()
-    } else {
-        open.bytes.extend_from_slice(&data);
-        &open.bytes
-    };
-    let complete = open.reader.advance(bytes, expected);
-    if complete && open.reader.start == Some(old) {
-        return true; // Usual whole-buffer path: pass the original memory.
-    }
-
-    // An SOI can begin in this buffer, at the previous buffer's final FF,
-    // or in the retained picture. Keep timing only, never a camera pool slot.
-    let header = || {
-        buffer
-            .copy_region(
-                gst::BufferCopyFlags::FLAGS | gst::BufferCopyFlags::TIMESTAMPS,
-                ..,
-            )
-            .ok()
-    };
-    open.first = match open.reader.start {
-        Some(start) if start >= old => header(),
-        Some(start) if start + 1 == old => open.trailing_ff.take(),
-        Some(_) => open.first.take(),
-        None => None,
-    };
-    let keep = open.reader.start.unwrap_or(open.reader.at);
-    if !complete && bytes.len() - keep > MAX_PENDING {
-        *open = Opening::default();
-        return false;
-    }
-    open.trailing_ff = if bytes[open.reader.at..] == [0xff] {
-        header()
-    } else {
-        None
-    };
-    if old == 0 {
-        open.bytes.extend_from_slice(&data[keep..]);
-    } else {
-        open.bytes.drain(..keep);
-    }
-    open.reader.at -= keep;
-    open.reader.start = open.reader.start.map(|_| 0);
-    if complete {
-        drop(data);
-        let Some(mut first) = open.first.take() else {
-            *open = Opening::default();
-            return false;
-        };
-        first
-            .make_mut()
-            .append_memory(gst::Memory::from_mut_slice(std::mem::take(&mut open.bytes)));
-        *buffer = first;
-    }
-    complete
-}
-
-fn frame_size(marker: u8, header: &[u8]) -> Option<(i32, i32)> {
-    let &[precision, h1, h2, w1, w2, count, ref components @ ..] = header else {
-        return None;
-    };
-    let width = u16::from_be_bytes([w1, w2]);
-    let height = u16::from_be_bytes([h1, h2]);
-    if width == 0
-        || height == 0
-        || !(2..=16).contains(&precision)
-        || (marker == 0xc0 && precision != 8)
-        || !(1..=4).contains(&count)
-        || components.len() != 3 * usize::from(count)
-    {
-        return None;
-    }
-    let (components, _) = components.as_chunks::<3>();
-    for (i, &[id, sampling, table]) in components.iter().enumerate() {
-        if !(1..=4).contains(&(sampling >> 4))
-            || !(1..=4).contains(&(sampling & 15))
-            || table >= 4
-            || components[..i].iter().any(|prior| prior[0] == id)
-        {
-            return None;
+fn picture_size(bytes: &[u8]) -> Option<(i32, i32)> {
+    let mut rest = bytes.strip_prefix(&[0xff, 0xd8])?;
+    let mut size = None;
+    let mut scanned = false;
+    loop {
+        rest = rest.strip_prefix(&[0xff])?;
+        while rest.first() == Some(&0xff) {
+            rest = &rest[1..];
         }
-    }
-    Some((width.into(), height.into()))
-}
-
-// Rejection clears the candidate, not the marker cursor. Even a rejected
-// picture can contain a complete JPEG thumbnail in a length-delimited APP.
-#[derive(Default)]
-struct Reader {
-    at: usize,
-    start: Option<usize>,
-    inside: bool,
-    size: Option<(i32, i32)>,
-    in_scan: bool,
-    scan_data: bool,
-}
-
-impl Reader {
-    fn advance(&mut self, bytes: &[u8], expected: (i32, i32)) -> bool {
-        loop {
-            let rest = &bytes[self.at..];
-            let n = rest.iter().position(|&b| b == 0xff).unwrap_or(rest.len());
-            if n != 0 {
-                if self.in_scan {
-                    self.scan_data = true;
-                } else {
-                    self.start = None;
-                }
-            }
-            self.at += n;
-            let [0xff, marker, segment @ ..] = &bytes[self.at..] else {
-                return false;
-            };
-            if *marker == 0xff {
-                self.at += 1;
-                continue;
-            }
-            if *marker == 0xd8 {
-                *self = Self {
-                    start: Some(self.at),
-                    at: self.at + 2,
-                    inside: true,
-                    ..Self::default()
+        let (&marker, segment) = rest.split_first()?;
+        if marker == 0xd9 {
+            return size.filter(|_| scanned && !segment.windows(2).any(|p| p == [0xff, 0xd8]));
+        }
+        let len = usize::from(u16::from_be_bytes(*segment.first_chunk()?));
+        let payload = segment.get(2..len)?;
+        rest = &segment[len..];
+        match marker {
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf if size.is_none() => {
+                let &[bits, h1, h2, w1, w2, count, ref records @ ..] = payload else {
+                    return None;
                 };
-                continue;
-            }
-            // Capture can start mid-picture. Even before the first SOI,
-            // skip APP and comment payloads by length, including thumbnails.
-            if !self.inside && !matches!(marker, 0xe0..=0xef | 0xfe) {
-                self.at += 2;
-                continue;
-            }
-            if self.in_scan {
-                if *marker == 0 || (self.scan_data && matches!(marker, 0xd0..=0xd7)) {
-                    self.scan_data = true;
-                    self.at += 2;
-                    continue;
+                let width = u16::from_be_bytes([w1, w2]);
+                let height = u16::from_be_bytes([h1, h2]);
+                let (components, tail) = records.as_chunks::<3>();
+                if width == 0
+                    || height == 0
+                    || !(2..=16).contains(&bits)
+                    || (marker == 0xc0 && bits != 8)
+                    || !(1..=4).contains(&count)
+                    || components.len() != usize::from(count)
+                    || !tail.is_empty()
+                {
+                    return None;
                 }
-                if !self.scan_data {
-                    self.start = None;
-                }
-                self.in_scan = false;
-            }
-            // The first EOI ends our decision. Pass the entire suffix to
-            // jpegparse, including padding and any following pictures.
-            if *marker == 0xd9 {
-                if self.start.is_some() && self.scan_data && self.size == Some(expected) {
-                    return true;
-                }
-                *self = Self {
-                    at: self.at + 2,
-                    ..Self::default()
-                };
-                continue;
-            }
-            if matches!(marker, 0 | 1 | 0xd0..=0xd7) {
-                self.start = None;
-                self.at += 2;
-                continue;
-            }
-            let Some(&len) = segment.first_chunk::<2>() else {
-                return false;
-            };
-            let length = usize::from(u16::from_be_bytes(len));
-            if length < 2 {
-                self.start = None;
-                self.at += 4;
-                continue;
-            }
-            let Some(payload) = segment.get(2..length) else {
-                return false;
-            };
-            match *marker {
-                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf if self.size.is_none() => {
-                    self.size = frame_size(*marker, payload);
-                    if self.size != Some(expected) {
-                        self.start = None;
+                for (i, &[id, sampling, table]) in components.iter().enumerate() {
+                    if !(1..=4).contains(&(sampling >> 4))
+                        || !(1..=4).contains(&(sampling & 15))
+                        || table >= 4
+                        || components[..i].iter().any(|c| c[0] == id)
+                    {
+                        return None;
                     }
                 }
-                0xda if self.size.is_some() => {
-                    let valid = matches!(payload.first(), Some(&count @ 1..=4)
-                        if payload.len() == 4 + 2 * usize::from(count));
-                    if !valid {
-                        self.start = None;
-                    }
-                    self.in_scan = true;
-                    self.scan_data = false;
-                }
-                0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
-                _ => self.start = None,
+                size = Some((i32::from(width), i32::from(height)));
             }
-            self.at += 2 + length;
+            0xda if size.is_some() => {
+                let &count @ 1..=4 = payload.first()? else {
+                    return None;
+                };
+                if payload.len() != 4 + 2 * usize::from(count) {
+                    return None;
+                }
+                rest = after_scan(rest)?;
+                scanned = true;
+            }
+            0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
+            _ => return None,
         }
+    }
+}
+
+fn after_scan(mut bytes: &[u8]) -> Option<&[u8]> {
+    let mut nonempty = false;
+    loop {
+        let n = bytes.iter().position(|&b| b == 0xff)?;
+        nonempty |= n > 0;
+        bytes = &bytes[n..];
+        match bytes.get(1)? {
+            0x00 => nonempty = true,
+            0xd0..=0xd7 if nonempty => {}
+            0xff => {
+                bytes = &bytes[1..];
+                continue;
+            }
+            _ => return nonempty.then_some(bytes),
+        }
+        bytes = &bytes[2..];
     }
 }

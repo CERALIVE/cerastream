@@ -119,9 +119,9 @@ fn value_from_str(pspec: &glib::ParamSpec, value: &str) -> Option<glib::Value> {
 /// [`GraphError::Property`] naming the first property the element refused;
 /// [`GraphError::Caps`] for an unparseable caps string.
 pub fn apply_properties(element: &gst::Element, spec: &ElementSpec) -> Result<(), GraphError> {
-    // Only V4L2 camera graphs declare jpegparse. Network parsers are created
-    // dynamically and can receive fragments rather than one picture per buffer.
-    if spec.factory == "jpegparse" {
+    // uvcvideo delivers one MJPEG picture per v4l2src buffer; a generic
+    // jpegparse input can be fragmented and must not use this check.
+    if spec.factory == "v4l2src" {
         mjpeg::guard_open(element)?;
     }
     for (key, value) in &spec.props {

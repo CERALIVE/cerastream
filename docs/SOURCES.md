@@ -49,14 +49,11 @@ IPC layer. The kernel driver name distinguishes SoC HDMI-RX from USB capture.
 live open, rejoin and idle preview starts with a fresh check before `jpegparse`.
 The first picture must have a single valid frame header, scan data and an
 end marker. Its dimensions must match the camera input, not the program.
-A complete picture passes immediately. For a split picture the check
-retains up to 32 MiB of fragments without holding camera buffers. It
-resumes at the next top-level JPEG start marker, even if that marker
-shares a buffer with a rejected picture or spans buffers. The picture
-keeps the timestamp of the buffer containing the marker's first byte.
-The check stops at the first matching picture's end marker. Padding and
-subsequent pictures go to `jpegparse` unchanged. No field labels or
-sample deadlines change.
+The V4L2 camera supplies one picture per buffer. The check drops a bad
+opening buffer in full and judges the next one independently. It removes
+itself on the first matching picture. Bytes, padding, timestamps and field
+labels pass through unchanged. The sample deadline stays the same.
+Other JPEG sources do not use this check.
 See `crates/cerastream-core/tests/mjpeg_open.rs`.
 
 ALSA input strings are classified once as either physical-card addresses or opaque
