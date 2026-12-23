@@ -151,7 +151,10 @@ impl PreviewEncodeResolution {
 
 pub(super) fn preview_size(program: Option<(u32, u32)>) -> (u32, u32) {
     let bounds = (PREVIEW_WIDTH, PREVIEW_HEIGHT);
-    program.map_or(bounds, |size| super::output_size::fit_inside(bounds, size))
+    let (w, h) = program.map_or(bounds, |size| super::output_size::fit_inside(bounds, size));
+    // RGA fit needs 68 on both axes and MPP H.264 needs 96 across.
+    // Enlarge only the canvas; the scaler fits the picture inside it.
+    (w.max(96), h.max(68))
 }
 
 #[cfg(test)]

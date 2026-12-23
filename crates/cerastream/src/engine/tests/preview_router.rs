@@ -1,6 +1,6 @@
 //! The RK3588 session build for every picture the engine can encode. The preview
-//! branch is in the graph whenever its server runs, viewer or not. Only the Rockchip factories are stand-ins, and they take any
-//! size: resolved sizes, splice, realized graph and router are production code.
+//! branch is in the graph whenever its server runs, viewer or not. The Rockchip
+//! stand-ins enforce fit and H.264 size limits. The splice and router are real.
 
 use super::*;
 use crate::engine::allocation_router::AllocationRouter;
@@ -86,7 +86,7 @@ fn propose(query: &mut gst::query::Allocation) {
 }
 
 macro_rules! rockchip_stand_in {
-    ($module:ident, $name:literal) => {
+    ($module:ident, $name:literal, $sink:literal, $src:literal) => {
         mod $module {
             use super::*;
             use gst::subclass::prelude::*;
@@ -163,15 +163,15 @@ macro_rules! rockchip_stand_in {
                 fn pad_templates() -> &'static [gst::PadTemplate] {
                     static PADS: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
                         [
-                            ("sink", gst::PadDirection::Sink),
-                            ("src", gst::PadDirection::Src),
+                            ("sink", gst::PadDirection::Sink, $sink),
+                            ("src", gst::PadDirection::Src, $src),
                         ]
-                        .map(|(name, direction)| {
+                        .map(|(name, direction, caps)| {
                             gst::PadTemplate::new(
                                 name,
                                 direction,
                                 gst::PadPresence::Always,
-                                &gst::Caps::new_any(),
+                                &caps.parse::<gst::Caps>().unwrap(),
                             )
                             .unwrap()
                         })
@@ -188,9 +188,19 @@ macro_rules! rockchip_stand_in {
     };
 }
 
-rockchip_stand_in!(rga, "CeraRouterRga");
-rockchip_stand_in!(h264, "CeraRouterH264");
-rockchip_stand_in!(h265, "CeraRouterH265");
+rockchip_stand_in!(
+    rga,
+    "CeraRouterRga",
+    "ANY",
+    "video/x-raw,width=(int)[68,4096,2],height=(int)[68,4096,2]"
+);
+rockchip_stand_in!(
+    h264,
+    "CeraRouterH264",
+    "video/x-raw,width=(int)[96,MAX],height=(int)[64,MAX]",
+    "ANY"
+);
+rockchip_stand_in!(h265, "CeraRouterH265", "ANY", "ANY");
 
 /// The factories are process-global, so each test runs in its own process.
 fn in_own_process() -> bool {
@@ -366,6 +376,9 @@ fn every_shape_and_tier_builds_with_the_preview_branch() {
             ((1080, 1350), (360, 450)),
             ((1920, 822), (640, 274)),
             ((886, 1920), (294, 640)),
+            ((1920, 128), (640, 68)),
+            ((128, 1920), (96, 640)),
+            ((240, 1920), (96, 640)),
         ] {
             cases.push((codec, Some("match-feed"), feed, preview));
         }

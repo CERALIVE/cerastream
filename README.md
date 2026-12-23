@@ -14,7 +14,8 @@ RTMP and SRT can send audio before the first picture. If a camera is still
 closing after a failed read, the stream keeps running. Retry Apply once
 the camera is free.
 On a locked stream, automatic backup adaptation can reduce the output size
-but never enlarge it.
+but never enlarge it. Very wide or tall pictures can have black bars in the
+[preview](docs/PREVIEW.md) without changing the stream size.
 
 [Camera orientation](docs/adr/schema.md#source-orientation) [EXISTS; host tests only].
 With `source-orientation`, request landscape or portrait capture on a USB
