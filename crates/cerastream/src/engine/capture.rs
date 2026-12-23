@@ -670,6 +670,12 @@ impl CaptureLegBuild<'_> {
                 }),
             );
         }
+        let mode = match (mode, orientation::media(&kind)) {
+            (Some(request), Some(media)) if request.class == SourceModeClass::Unusable => {
+                source_mode::listed_spare(device, media, request).or(mode)
+            }
+            _ => mode,
+        };
         if let Some(resolved) = mode {
             overrides.resolution = Some(resolved.resolution);
             overrides.framerate = Some(resolved.framerate);

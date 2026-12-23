@@ -114,8 +114,8 @@ impl Session {
             });
         }
         let mode = leg.source_mode?;
-        // The plan never exceeds the session, but an HDMI signal can. It says what the input
-        // falls short of, and stands in for the size until the source has negotiated.
+        // A spare or HDMI signal can exceed the session. The plan reports only
+        // shortfalls and stands in for the size until the source has negotiated.
         let (width, height, framerate) = super::session_switch::negotiated_capture_mode(leg)
             .unwrap_or_else(|| {
                 let (width, height) = mode.resolution.dims();

@@ -60,7 +60,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | ALSA drift characterization and qualification limits | [ALSA clock notes](docs/notes/alsa-drift.md) |
 | Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](docs/adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
 | HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
-| UVC | [Modes](docs/agents/deliverable-modes-uvc-cameras.md) |
+| UVC | [Modes](docs/agents/deliverable-modes-uvc-cameras.md), [spares](docs/notes/source-mode-ceiling.md) |
 | Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
 | Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
 | SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest return](docs/notes/rtmp-srt-pull.md) |
@@ -74,7 +74,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
 | Composition primary loss | [Primary-loss fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
 | Live capture loss / standby | [Standby, suspensions and transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
-| UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
+| UVC selectors | [libuvch264src index](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
 | Held capture devices | [libuvc presence contract](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
 | Preview sizes and errors | [Canvas and MSE](docs/PREVIEW.md), [timing](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
 | Shape and orientation | [Schema](docs/adr/schema.md#source-orientation), [idle](docs/agents/idle-preview-geometry-2026-07-31.md) |

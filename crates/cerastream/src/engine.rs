@@ -848,6 +848,8 @@ pub struct Engine {
     #[cfg(test)]
     test_leg_realizer: Mutex<Option<Arc<LegRealizer>>>,
     #[cfg(test)]
+    test_source_probe: Option<Arc<capture_rebind::SourceProbe>>,
+    #[cfg(test)]
     layout_probe_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
     #[cfg(test)]
     layout_test_spec: Mutex<Option<cerastream_core::graph::GraphSpec>>,
@@ -961,6 +963,8 @@ impl Engine {
             test_session_factory: Mutex::new(None),
             #[cfg(test)]
             test_leg_realizer: Mutex::new(None),
+            #[cfg(test)]
+            test_source_probe: None,
             #[cfg(test)]
             layout_probe_barrier: Mutex::new(None),
             #[cfg(test)]

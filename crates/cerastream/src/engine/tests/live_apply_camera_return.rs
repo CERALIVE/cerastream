@@ -749,6 +749,9 @@ fn playable(
 #[path = "adapted_output.rs"]
 mod adapted_output;
 
+#[path = "backup_mode.rs"]
+mod backup_mode;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn match_feed_on_a_held_backup_reads_its_frame_before_scaling() {
     gst::init().unwrap();

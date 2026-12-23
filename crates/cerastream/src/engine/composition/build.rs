@@ -196,7 +196,7 @@ fn secondary_source_overrides(
     };
     let mode = resolve_source_mode(device, media_type, requested);
     match mode.class {
-        SourceModeClass::Unusable => requested.clone(),
+        SourceModeClass::Unusable | SourceModeClass::Above => requested.clone(),
         SourceModeClass::Native
         | SourceModeClass::Retimed
         | SourceModeClass::Rescaled

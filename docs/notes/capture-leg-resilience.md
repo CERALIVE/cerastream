@@ -1123,7 +1123,7 @@ was never available when it mattered (the composition secondary case is the
 board-measured instance: "THE SECONDARY'S SESSION RATE IS A CEILING, NOT A
 PIN"). Three pieces make a backup honest.
 
-### The source-mode ceiling applies to every backup leg
+### Backup legs prefer modes within the session limits
 
 `capture/source_mode.rs::resolve_source_mode` is the pure classifier: from the
 selected media family's cached `CapsEntry` ladder it picks the highest advertised
@@ -1132,7 +1132,9 @@ session's, answering `Native`, `Retimed`, `Rescaled`, `RetimedRescaled` or
 `Unusable`. A width-list structure that cannot spell its width keeps the session
 geometry at the known height and is judged device-wide for rate; a genuinely
 1080p-max ladder selects 1080p under a 2160p session; missing evidence keeps the
-session values so the existing refusal stays visible. `CaptureLegBuild::per_device`
+session values so the existing refusal stays visible. For an `Unusable` compressed
+spare, [listed mode selection](source-mode-ceiling.md) can exceed the input
+limits without raising the output or skipping a probe. `CaptureLegBuild::per_device`
 applies BOTH axes to every NON-selected capture leg at start and at rejoin
 (`capture_rebind.rs` recomputes the verdict from the freshly returned device and
 carries it through the unlocked probe into the generation-fenced commit). The

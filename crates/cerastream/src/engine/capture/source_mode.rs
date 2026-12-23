@@ -1,4 +1,4 @@
-use cerastream_core::graph::config_mapping::framerate_from_wire;
+use cerastream_core::graph::config_mapping::{framerate_from_wire, framerate_to_wire};
 use cerastream_core::graph::{Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 
@@ -32,6 +32,7 @@ pub(crate) enum SourceModeClass {
     Retimed,
     Rescaled,
     RetimedRescaled,
+    Above,
     Unusable,
 }
 
@@ -123,6 +124,58 @@ pub(crate) fn resolve_source_mode(
         framerate,
         class,
     }
+}
+
+// Try the largest fitting preset first, then the smallest above the request.
+fn preferred<T: Copy + Eq>(descending: &[T], request: T, listed: impl Fn(&T) -> bool) -> Option<T> {
+    let at = descending.iter().position(|preset| *preset == request)?;
+    let (higher, fitting) = descending.split_at(at);
+    fitting
+        .iter()
+        .chain(higher.iter().rev())
+        .copied()
+        .find(listed)
+}
+
+pub(super) fn listed_spare(
+    device: &DiscoveredDevice,
+    media: &str,
+    request: SourceMode,
+) -> Option<SourceMode> {
+    let rows = device
+        .caps_entries
+        .iter()
+        .filter(|row| row.media_type == media);
+    if rows
+        .clone()
+        .any(|row| row.width.is_none() || row.height.is_none() || row.framerates.is_empty())
+    {
+        return None;
+    }
+    let resolution = preferred(&RESOLUTIONS_DESCENDING, request.resolution, |size| {
+        rows.clone()
+            .any(|row| row.width.zip(row.height) == Some(size.dims()))
+    })?;
+    let rates = rows
+        .filter(|row| row.width.zip(row.height) == Some(resolution.dims()))
+        .flat_map(|row| &row.framerates)
+        .filter_map(|rate| framerate_from_wire(rate_value(rate)?).ok());
+    let framerate = preferred(&FRAMERATES_DESCENDING, request.framerate, |fps| {
+        rates.clone().any(|rate| rate == *fps)
+    })?;
+    // Status flags describe shortfalls only. At least one axis exceeded the ceiling.
+    let class = if resolution.dims() < request.resolution.dims() {
+        SourceModeClass::Rescaled
+    } else if framerate_to_wire(framerate) < framerate_to_wire(request.framerate) {
+        SourceModeClass::Retimed
+    } else {
+        SourceModeClass::Above
+    };
+    Some(SourceMode {
+        resolution,
+        framerate,
+        class,
+    })
 }
 
 #[cfg(test)]

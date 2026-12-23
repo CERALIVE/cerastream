@@ -21,10 +21,26 @@ device-wide ladder. A camera with only exact 1920×1080 entries instead resolves
 to 1920×1080 when the session asks for 3840×2160. Media types never mix, so a
 dual-format camera's H.264 rates cannot select an MJPEG source mode.
 
-Only the composition **secondary** applies both selected axes to its source
+In composition, only the **secondary** applies both selected axes to its source
 `Overrides`. The primary and `composition_caps` output retain the session's
 exact resolution and rate. The result is calculated without GStreamer or I/O;
 actual source readiness still belongs to the capture probe. Host tests include
 all 30 resolution/rate request pairs across three ladders, exact and unusable
 controls, and a strict-inequality mutation. No additional board qualification
 is claimed by this change.
+
+## Switching backups [EXISTS, host tests only]
+
+At Start and rejoin, a spare using H.264, H.265 or MJPEG first tries the
+ceiling rule. Only for `Unusable` with both settings present, try the largest
+listed preset size that fits, otherwise the smallest above. At that size use
+the highest listed preset rate at or below the request, otherwise the lowest
+above. Never borrow a rate from another size or format. If any row in that
+format lacks a dimension or rates, or the chosen size has no preset rate,
+probe the original request. The selected camera keeps its request.
+
+This lets a 1080p-only primary rejoin a stream adapted to 720p before Restore.
+The scaler and `videorate` still target the running output. `Retimed` and
+`Rescaled` describe shortfalls only; `Above` is non-native with no shortfall.
+Capture can cost more USB bandwidth and decoding work. A listed mode is not
+proof of readiness: the normal probe, live open and retry policy still apply.

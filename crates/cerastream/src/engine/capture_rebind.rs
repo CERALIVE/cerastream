@@ -108,6 +108,9 @@ mod rejoin;
 mod secondary;
 pub(in crate::engine) use edits::CameraEdits;
 use rejoin::RebindJob;
+
+#[cfg(test)]
+pub(super) type SourceProbe = dyn Fn(&CaptureLegBuild, &DiscoveredDevice) -> bool + Send + Sync;
 pub(in crate::engine) use secondary::PreparedSecondary;
 #[cfg(test)]
 pub(super) use secondary::PUSH_HELD;
@@ -374,6 +377,15 @@ impl Engine {
         let test_realizer = self.test_leg_realizer.lock().clone();
         #[cfg(test)]
         if let Some(realizer) = test_realizer {
+            if self
+                .test_source_probe
+                .as_ref()
+                .is_some_and(|accepts| !accepts(build, device))
+            {
+                return Ok(ProbedCaptureLeg::Unavailable(
+                    CaptureCause::NegotiationFailed,
+                ));
+            }
             return realizer(pipeline, target.element(), &device.id, index).map(|leg| match leg {
                 Some(leg) => ProbedCaptureLeg::Playable(leg),
                 None => ProbedCaptureLeg::Unavailable(CaptureCause::NoSignal),
