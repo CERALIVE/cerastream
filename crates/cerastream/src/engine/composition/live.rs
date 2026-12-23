@@ -234,6 +234,15 @@ impl Install {
             }
         }
         // A layout-only delta cannot supersede controls written since its snapshot.
+        if inner.intent.unconfirmed {
+            if let Some(current) = inner.current_params.as_mut() {
+                current.composition = params.composition;
+            }
+            if let Some(accepted) = inner.intent.intended.as_mut() {
+                accepted.composition = intended.composition;
+            }
+            return;
+        }
         for (live, next) in [
             (inner.current_params.as_ref(), &mut params),
             (inner.intent.intended.as_ref(), &mut intended),

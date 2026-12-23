@@ -185,15 +185,24 @@ impl SourceChanges {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn take_changed(&self) -> std::io::Result<bool> {
+        let (changed, error) = self.poll();
+        error.map_or(Ok(changed), Err)
+    }
+
+    pub(crate) fn poll(&self) -> (bool, Option<std::io::Error>) {
         let file = match self {
             Self::Kernel(file) => file,
             #[cfg(test)]
             Self::Mock(pending) => {
-                return Ok(pending.swap(false, std::sync::atomic::Ordering::SeqCst))
+                return (
+                    pending.swap(false, std::sync::atomic::Ordering::SeqCst),
+                    None,
+                )
             }
         };
-        drain_changed(|event| dqevent(file, event))
+        poll_events(|event| dqevent(file, event))
     }
 }
 
@@ -230,9 +239,15 @@ fn dqevent_queue_empty(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::ENOENT)
 }
 
-fn drain_changed(
+#[cfg(test)]
+fn drain_changed(dequeue: impl FnMut(&mut Event) -> std::io::Result<()>) -> std::io::Result<bool> {
+    let (changed, error) = poll_events(dequeue);
+    error.map_or(Ok(changed), Err)
+}
+
+fn poll_events(
     mut dequeue: impl FnMut(&mut Event) -> std::io::Result<()>,
-) -> std::io::Result<bool> {
+) -> (bool, Option<std::io::Error>) {
     let mut changed = false;
     for _ in 0..32 {
         let mut event = Event {
@@ -248,18 +263,14 @@ fn drain_changed(
             reserved: [0; 8],
         };
         if let Err(error) = dequeue(&mut event) {
-            return if dqevent_queue_empty(&error) {
-                Ok(changed)
-            } else {
-                Err(error)
-            };
+            return (changed, (!dqevent_queue_empty(&error)).then_some(error));
         }
         changed |= event.kind == 5;
         if event.pending == 0 {
             break;
         }
     }
-    Ok(changed)
+    (changed, None)
 }
 
 #[cfg(test)]
@@ -552,5 +563,12 @@ mod tests {
                 .raw_os_error(),
             Some(libc::ENODEV)
         );
+        let (dequeue, _) = stub_dqevent(vec![
+            Ok((5, 1)),
+            Err(std::io::Error::from_raw_os_error(libc::ENODEV)),
+        ]);
+        let (changed, fault) = poll_events(dequeue);
+        assert!(changed);
+        assert_eq!(fault.unwrap().raw_os_error(), Some(libc::ENODEV));
     }
 }

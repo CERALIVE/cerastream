@@ -71,6 +71,15 @@ impl Engine {
         // The probe's checks ran before this leg was built: a camera that has left
         // its verified attachment since is refused before it opens.
         let mut refused = moved_leg(&leg.elements, &job.device);
+        let owner = super::super::launch_watch::watch(&job.pipeline)
+            .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
+        if let Some(graph) = &owner {
+            if let Err(error) = graph.register(&leg.sink_pad, &leg.elements, true) {
+                graph.forget(&leg.sink_pad);
+                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                return Err(error);
+            }
+        }
         // Observe this open, not the throwaway probe or the program's backup.
         // Arm before activation: the first push can precede sync's return.
         let (sent, picture) = std::sync::mpsc::sync_channel(1);
@@ -90,6 +99,9 @@ impl Engine {
             let _start = match custody.next::<op::Activate>("rejoin-activate") {
                 Ok(start) => start,
                 Err(error) => {
+                    if let Some(graph) = &owner {
+                        graph.forget(&leg.sink_pad);
+                    }
                     discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
                     return Err(error);
                 }
@@ -111,6 +123,9 @@ impl Engine {
         }
         match refused {
             Some(cause) => {
+                if let Some(graph) = &owner {
+                    graph.forget(&leg.sink_pad);
+                }
                 discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
                 Ok(ProbedCaptureLeg::Unavailable(cause))
             }
@@ -141,7 +156,16 @@ impl Engine {
                 session.session_id != job.session_id
                     || session.capture_targets.get(&job.route_id) != Some(&job.target)
             });
-        if stale {
+        let owner = super::super::launch_watch::watch(&job.pipeline)
+            .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
+        let failed = owner
+            .as_ref()
+            .zip(leg.as_ref())
+            .is_some_and(|(g, l)| !g.commit_open(&l.sink_pad));
+        if stale || failed {
+            if let Some((graph, l)) = owner.as_ref().zip(leg.as_ref()) {
+                graph.forget(&l.sink_pad);
+            }
             drop(inner);
             discard_realized_leg(&job.pipeline, &job.target, leg, &self.kept_capture);
             return notices;
@@ -170,6 +194,9 @@ impl Engine {
                 );
             }
             Err(leg) => {
+                if let Some(graph) = &owner {
+                    graph.forget(&leg.sink_pad);
+                }
                 drop(inner);
                 discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
             }

@@ -24,7 +24,7 @@ persist echoed requests or temporary standby clamps.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
-- `crates/cerastream-ipc/tests/fixtures/ipc/` (generated IPC corpus)
+- `crates/cerastream-ipc/tests/fixtures/ipc/` (IPC corpus)
 - `ci/` — suite pins and cross-build tooling
 - `packaging/` — device package contracts
 - `scripts/` — ownership, LOC and template gates
@@ -35,7 +35,7 @@ persist echoed requests or temporary standby clamps.
 [Gates, CI and soaks](docs/agents/commands.md).
 
 ## WHERE TO LOOK
-Read the relevant [subsystem contract](docs/agents/README.md) before changes.
+Read the [contracts](docs/agents/README.md) and [picture gate](docs/agents/picture.md).
 
 | Code path or task | Contract |
 |---|---|

@@ -1173,7 +1173,7 @@ export const changeConfigResultSchema = z.object({
   locked_size: z.string().optional(),
   attempt_id: z.string(),                 // correlates with every config-change event
   phase: configChangePhaseSchema,         // the TERMINAL phase reached
-  state: streamStateSchema,               // engine state at the reply: streaming after applied/reverted, idle after rollback_failed; stopping or idle once a Stop retired the stream
+  state: streamStateSchema,               // actual state; rollback_failed need not mean idle
   reason: z.string().optional(),          // machine-stable cause on a non-applied phase
 });
 ```
@@ -1190,15 +1190,22 @@ touched. An unrealizable request fails synchronously with the stream still
 running and NO `config-change` event published at all — a typo never costs a
 restart. The rollback below is the backstop, not the first line of defence.
 
-**Rebuild outcome gate — `applied` is never merely PLAYING.** A GStreamer pipeline
-reaches PLAYING long before anyone knows whether the capture device honours the
-requested mode; a camera asked for a format it cannot produce sits in PLAYING
-emitting nothing. A terminal `applied`/`reverted` is therefore published only
-after the new (or restored) session is PLAYING **and has recorded advancing
-frames** within the gate deadline, and — when a transport is connected — has
-completed at least one successful egress send.
+**Rebuild outcome gate.** The [program picture check](../agents/picture.md)
+requires settled PLAYING, two completed coded pictures attributable to the
+chosen route, the existing two production groups and two successful transport
+sends unless spooling or reconnecting. AAC alone or a single image split
+over many groups cannot prove video. Candidate and rollback each get one
+outcome window (default **3s**). A camera switch does not restart it.
 
-**Rollback, exactly once.** The rollback target ("known-good") is the last
+**Live but unconfirmed.** A viable replacement that misses confirmation stays
+on air. The reply, `config-change` event and keyed receipt agree on
+`rollback_failed`, reason `picture_unconfirmed_live`, without `locked_size`.
+The reply reports `streaming` while that graph remains live. Do not persist
+the change, conclude that the old settings were restored, or stop the stream.
+An unrelated later edit inherits accepted settings, not the trial output.
+
+**When the replacement cannot stay live, roll back at most once.**
+The rollback target ("known-good") is the last
 config that satisfied that same gate *this process lifetime*; it is held in
 memory and never persisted, because a config that was good on the last boot
 (different cable, different camera) is not proven on this one. Before retiring
@@ -1208,7 +1215,7 @@ does not prove a rollback target. If no config has
 ever satisfied the gate, a failing change goes STRAIGHT to `rollback_failed` —
 restarting against never-proven params would be a second guess dressed up as a
 recovery. Otherwise the known-good config is restarted **once**; if that also
-fails the engine goes Idle and says so. There is no retry loop: one would hold
+cannot stay live the engine goes Idle and says so. There is no retry loop: one would hold
 the capture device hostage and destroy the bound below.
 
 Rebuild and rollback retain applied bitrate bounds, failover rate policy, A/V
@@ -1332,8 +1339,8 @@ stands even if the Stop lands before the Apply reply.
 The budget is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
 A transaction runs at most two start attempts (the replacement and the single
 rollback) but **three** teardowns: the live session, the failed replacement, and
-the failed rollback session. That third unwind is not optional — a rollback
-session that reached PLAYING but failed the gate is still committed, and dropping
+the failed rollback session. This third unwind applies when the rollback cannot
+stay live. A session that reached PLAYING is still committed, and dropping
 it without the ordered unwind would leave its control threads running and its
 pipeline out of NULL, so the capture device would never be released.
 

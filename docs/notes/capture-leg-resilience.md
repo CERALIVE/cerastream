@@ -1,5 +1,10 @@
 # Note: capture-leg resilience — signal-less legs degrade, hotplug rebinds
 
+The [program picture contract](../agents/picture.md) supersedes the earlier
+name-only routing and production-counter checks for switched inputs. A late
+error belongs to the old open even when its replacement has the same name.
+The stream can remain live without accepting an unconfirmed settings change.
+
 ## Capture-failover internal transaction (2026-09-23) [PARTIAL]
 
 Operator starts remain fail-closed when no real capture input is playable,

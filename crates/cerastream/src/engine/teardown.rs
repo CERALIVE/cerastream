@@ -418,7 +418,38 @@ impl Session {
         let eos_started = Instant::now();
         let eos_budget = eos_started + Duration::from_millis(DRAIN_EOS_MS);
         let mut released = true;
-        // First: no native step opens on this graph, and every admitted one ends.
+        self.picture.graph.state.lock().retired = true;
+        self.picture.graph.finish();
+        self.native.steps().retire();
+        if let Some(capture) = self
+            .mic_release
+            .as_ref()
+            .filter(|_| self.session_id.is_empty())
+        {
+            // A missing state-request receipt leaves a worker which may still
+            // request NULL. Join it before conflicting graph work.
+            released &= capture.join_native();
+        }
+        let mut cut = false;
+        while !self.picture.removals.quiescent() {
+            if Instant::now() >= eos_budget {
+                // Serialized EOS would wait for the push that needs this
+                // queue to flush. Never take the selector's source lock.
+                let input = self
+                    .switch
+                    .as_ref()
+                    .and_then(|s| s.static_pad("src"))
+                    .and_then(|p| p.peer());
+                let flushed = input.is_some_and(|p| p.send_event(gst::event::FlushStart::new()));
+                cerastream_core::jlog!(
+                    Warning,
+                    "teardown: busy camera cut before EOS; program queue flush={flushed}"
+                );
+                cut = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(DRAIN_POLL_MS));
+        }
         self.native.retire(retain_egress);
         released &= self.native.inputs.release();
         // Before anything else: a re-bind in flight opens nothing more on this graph and
@@ -438,7 +469,12 @@ impl Session {
         } else {
             drain_pipeline_eos
         };
-        let eos = match drain(&self.pipeline, &self.program_sink, eos_budget) {
+        let drained = if cut {
+            Ok(DrainOutcome::Skipped("busy capture cut"))
+        } else {
+            drain(&self.pipeline, &self.program_sink, eos_budget)
+        };
+        let eos = match drained {
             Ok(outcome) => outcome,
             Err(EosUnconfirmed::NotStarted(error)) => {
                 cerastream_core::jlog!(
@@ -507,6 +543,9 @@ impl Session {
             return false;
         }
         released &= null_requested;
+        if null_requested {
+            released &= self.picture.removals.after_null(&self.pipeline);
+        }
         if let Some(mix) = &self.audio_mix {
             mix.close(&self.pipeline);
         }

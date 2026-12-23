@@ -67,6 +67,18 @@ use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STAN
 
 type SingleProgramAudio = (Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>);
 
+fn switch_and_caps(
+    pipeline: &gst::Pipeline,
+    out_caps: &str,
+) -> Result<(gst::Element, gst::Caps), EngineError> {
+    let switch = pipeline
+        .by_name(VIDEO_SWITCH_NAME)
+        .ok_or_else(|| EngineError::Internal("realized graph has no video switch".to_string()))?;
+    let caps = gst::Caps::from_str(out_caps)
+        .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+    Ok((switch, caps))
+}
+
 #[cfg(test)]
 #[path = "tests/live_preview_tail.rs"]
 mod live_preview_tail_tests;
@@ -352,8 +364,8 @@ impl Engine {
         ),
         EngineError,
     > {
-        let realized =
-            RealizedGraph::realize(tail).map_err(|error| map_graph_error(error, profile, video))?;
+        let realized = RealizedGraph::realize_in(tail, super::launch_watch::pipeline())
+            .map_err(|error| map_graph_error(error, profile, video))?;
         let audit = self
             .plan
             .sealed()
@@ -494,6 +506,7 @@ impl Engine {
         let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;
         let pipeline = realized.pipeline().clone();
         let (encoder, appsink) = realized_program_elements(&realized)?;
+        let picture = super::launch_watch::Picture::bind(&pipeline, video)?;
         drop(realized);
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("realized graph has no program mux".to_string())
@@ -534,11 +547,7 @@ impl Engine {
                 inputs.metrics,
             )
         } else {
-            let switch = pipeline.by_name(VIDEO_SWITCH_NAME).ok_or_else(|| {
-                EngineError::Internal("realized graph has no video switch".to_string())
-            })?;
-            let caps = gst::Caps::from_str(&out_caps)
-                .map_err(|e| EngineError::Internal(format!("output caps: {e}")))?;
+            let (switch, caps) = switch_and_caps(&pipeline, &out_caps)?;
             let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
             let mut legs = Vec::new();
             let mut capture_targets = BTreeMap::new();
@@ -655,6 +664,7 @@ impl Engine {
             let standby_pad = build_standby_leg(&pipeline, &switch, caps, legs.len(), self.plan)?;
             legs.push(passive_leg(STANDBY_LEG_ID.to_string(), standby_pad));
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
+            picture.guard(&switch)?;
             attach_switch_metrics(&switch, &metrics)?;
             let (initial, switch_engine) = initial_selection(
                 camera_origin,
@@ -714,6 +724,7 @@ impl Engine {
 
         preview_encode.report();
         let mut session = Session {
+            picture,
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
             allocation_router: self.route_allocations(&pipeline, &encoder, &out_caps, size)?,

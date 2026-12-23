@@ -191,6 +191,7 @@ pub(crate) struct KnownGood {
 #[derive(Debug, Clone)]
 pub(crate) struct KnownGoodTarget {
     pub(crate) params: StartParams,
+    pub(super) mode_owner: Option<String>,
     pub(crate) input_identity: Option<UsbIdentity>,
     pub(super) bound_audio: Option<std::sync::Arc<super::mic_routes::BoundAudio>>,
 }
@@ -202,6 +203,9 @@ impl KnownGoodTarget {
             .zip(picked)
             .is_some_and(|(from, picked)| from != picked);
         if !other && self.input_identity.as_ref() == Some(identity) {
+            if self.mode_owner == self.params.input_id {
+                self.mode_owner = Some(input_id.to_owned());
+            }
             self.params.input_id = Some(input_id.to_owned());
         }
     }
@@ -218,8 +222,10 @@ impl KnownGood {
     }
 
     /// A session was just committed; it is not proven yet.
+    #[cfg(test)]
     pub(super) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
         self.propose_target(KnownGoodTarget {
+            mode_owner: params.input_id.clone(),
             params,
             input_identity,
             bound_audio: None,
@@ -230,7 +236,12 @@ impl KnownGood {
         self.candidate = Some(target);
     }
 
+    pub(super) fn candidate(&self) -> Option<KnownGoodTarget> {
+        self.candidate.clone()
+    }
+
     /// The pending candidate satisfied the gate.
+    #[cfg(test)]
     pub(crate) fn confirm_candidate(&mut self) {
         if let Some(candidate) = self.candidate.take() {
             self.confirmed = Some(candidate);

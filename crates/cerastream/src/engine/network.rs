@@ -264,6 +264,13 @@ pub(crate) fn build_network_video_branch(
         .map_err(|e| EngineError::Internal(format!("link network video into switch: {e}")))?;
     super::capture_eos::contain(&sink_pad, |pad| {
         if let Some(switch) = pad.parent_element() {
+            if let Some(graph) = switch
+                .parent()
+                .and_then(|p| p.downcast::<gst::Pipeline>().ok())
+                .and_then(|p| super::launch_watch::watch(&p))
+            {
+                graph.ingest_ended(pad);
+            }
             let message = gst::message::Element::builder(gst::Structure::new_empty(INGEST_ENDED))
                 .src(pad)
                 .build();

@@ -1,0 +1,49 @@
+# Program picture and rollback authority [EXISTS, host only]
+
+`engine/launch_watch.rs` owns one graph. The parent reaches READY, then only
+`fallbackswitch` crosses its PAUSED reset. Check the exact linked manual pad
+before PLAYING. Until the choice is proved, the switch source admits only
+buffers stamped on that open, not whatever the active property says later.
+This boundary precedes metrics, encoding and the preview split. A previously
+admitted picture can finish after a switch. Neither that picture nor a
+buffer waiting inside the selector can prove the next choice.
+
+`engine/program_picture.rs` follows the actual program mux video PID in the
+appsink callback. The local graph requires byte-stream, access-unit alignment.
+One first slice starts video. Two completed picture units, settled PLAYING,
+the existing production and link/send check and no pending revocation are
+required for confirmation. The counters still require two production groups
+and two sends, with the same send waiver during spooling or reconnect.
+A switch snapshots raw admissions: count two
+completions beyond that snapshot, including the debt for old queued frames.
+The argument requires at most one progressive coded picture per raw input
+after the switch. There is no raw cut on composition or passthrough.
+Malformed transport or uncertain accounting cannot prove a settings change.
+This is local program evidence, not proof of remote reception, camera health
+for every tile, or a change to `frames_emitted`.
+
+Only a real camera can start a capture stream. A working replacement can
+fail over to an advancing spare, or to black with the missing routes retained.
+An expired silent trial cannot turn that rescue into an acceptance. Keep the
+ordinary five-second opportunity after the PLAYING request and one shared
+outcome window. Verified audio keeps its outer request deadline. Polling
+does not extend these windows for each camera. Blocking native operations
+are not wall-clock promises.
+
+Camera errors are recorded at posting against the open, not against a
+reusable device name. Bus notifications only wake the owner. Reserve a
+destructive HDMI read before dropping the engine lock. A change followed by
+a watch failure still delivers the change. Process loss before success.
+Select a surviving input before trying to unlink a failed one. A busy sink
+stays owned by the graph; only an inactive retired pad may cancel its own
+clock wait. An immediate replug can use the previous push completion signal
+for up to one 20 ms tick. Only retirement can flush the program queue.
+
+`rollback_failed` with `picture_unconfirmed_live` reports no new size and
+installs no settings. The actual graph remains observable. Keep accepted
+intent, the proved rollback recipe and its mode owner separate. A later
+partial edit starts from accepted fields, not the live trial. A retained
+backup can limit its own projection, never the primary intent. See the
+[protocol contract](../adr/schema.md#11-change-config--client--server-requestresponse).
+Ship compatible client handling before enabling this result in a release.
+No new wire field, generated binding, or hardware qualification is implied.

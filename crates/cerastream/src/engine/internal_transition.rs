@@ -76,17 +76,11 @@ use tokio::time::Instant;
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
 use super::intent::{copy_live_controls, standby_only_projection, suspension_after_success};
+use super::launch_watch::Outcome;
 use super::{Engine, Inner, Session};
 
 mod status;
 use status::{internal_transition_failed_error, publish_terminal_idle, transition_status_event};
-
-/// How often the outcome gate re-samples the session — the same cadence
-/// `config_change.rs::await_gate` polls at. Duplicated rather than shared:
-/// that function is private to a module this todo may only touch for its
-/// "merge base", and the two transactions are deliberately independent
-/// machinery (see the module doc).
-const GATE_POLL_MS: u64 = 20;
 
 pub(super) struct ActiveTransition {
     stream_id: Option<StartAttemptId>,
@@ -233,36 +227,6 @@ impl Engine {
     }
 }
 
-/// Poll the live session's outcome gate to its deadline — the same PLAYING +
-/// advancing-frames + (waived-when-offline) egress requirement
-/// `config_change.rs`'s outcome gate uses, duplicated for the reason
-/// [`GATE_POLL_MS`] documents.
-async fn await_internal_gate(engine: &Engine, deadlines: ChangeDeadlines) -> bool {
-    let deadline = tokio::time::Instant::now() + deadlines.gate();
-    loop {
-        let sample = {
-            let inner = engine.inner.lock();
-            if inner.operator_stop_matched() {
-                return false;
-            }
-            inner.session.as_ref().map(Session::gate_sample)
-        };
-        match sample {
-            None => return false,
-            Some(sample) if sample.satisfied() => return true,
-            Some(_) => {}
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        tokio::time::sleep_until(
-            deadline.min(now + tokio::time::Duration::from_millis(GATE_POLL_MS)),
-        )
-        .await;
-    }
-}
-
 /// Run `start_locked(projection, Internal)` as ONE attempt and, only if it
 /// reaches PLAYING, poll the outcome gate. Never wrapped in a timeout — see
 /// the module doc.
@@ -271,6 +235,7 @@ async fn attempt_and_gate(
     projection: StartParams,
     deadlines: ChangeDeadlines,
     require_passthrough: bool,
+    settle: impl FnOnce(&mut Inner, Outcome),
 ) -> bool {
     let binding = engine.inner.lock().intent.bound_audio.clone();
     match engine
@@ -288,7 +253,10 @@ async fn attempt_and_gate(
             {
                 return false;
             }
-            await_internal_gate(engine, deadlines).await
+            engine
+                .program_outcome(None, deadlines, false, settle)
+                .await
+                .is_ok()
         }
         Err(_) => false,
     }
@@ -389,7 +357,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             inner.rate_adapt_restore_pending = false;
             return;
         }
-        session.remember_running_cameras(&mut request.projection);
+        if !inner.intent.unconfirmed {
+            session.remember_running_cameras(&mut request.projection);
+        }
         let held = session.held_devices();
         let lost = session.lost_cameras();
         // Admit teardown under the same lock as reload. Once admitted, the
@@ -456,16 +426,39 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     };
     // A different playable camera can satisfy the ordinary frame gate. It
     // cannot prove a return to the primary at the original output size.
-    let primary_ok = attempt_and_gate(&engine, projection, deadlines, require_passthrough).await
-        && (on_air.is_none()
-            || request.restore_input_id.as_ref().is_none_or(|id| {
-                engine
-                    .inner
-                    .lock()
-                    .session
+    let primary_ok = attempt_and_gate(
+        &engine,
+        projection,
+        deadlines,
+        require_passthrough,
+        |inner, outcome| {
+            inner.settle_claimed();
+            let missed_primary = on_air.is_some()
+                && request
+                    .restore_input_id
                     .as_ref()
-                    .is_some_and(|s| &s.active == id)
-            }));
+                    .is_some_and(|id| inner.session.as_ref().is_none_or(|s| &s.active != id));
+            if outcome == Outcome::Live || missed_primary {
+                inner.intent.projection_diverged = true;
+                inner.rate_adapt_restore_pending = false;
+                inner.report_suspension();
+                return;
+            }
+            if request.kind == TransitionKind::Resume {
+                inner.intent.suspended_input_id = None;
+                inner.intent.suspended_camera = None;
+            }
+            inner.intent.suspension =
+                suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
+            inner.report_suspension();
+            inner.intent.projection_diverged = inner
+                .current_params
+                .as_ref()
+                .zip(inner.intent.intended.as_ref())
+                .is_some_and(|(running, intended)| running != intended);
+        },
+    )
+    .await;
 
     if handover(&engine) {
         return;
@@ -478,22 +471,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
 
     if primary_ok {
-        let Some(mut inner) = commit_recovery(&engine) else {
-            return;
-        };
-        inner.settle_claimed();
-        if request.kind == TransitionKind::Resume {
-            inner.intent.suspended_input_id = None;
-            inner.intent.suspended_camera = None;
-        }
-        inner.intent.suspension =
-            suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
-        inner.report_suspension();
-        inner.intent.projection_diverged = inner
-            .current_params
-            .as_ref()
-            .zip(inner.intent.intended.as_ref())
-            .is_some_and(|(running, intended)| running != intended);
         return;
     }
 
@@ -534,8 +511,39 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
     };
     let harbor_params = standby_only_projection(&intended, source_default);
-    let harbor_ok = attempt_and_gate(&engine, harbor_params, deadlines, false).await;
-
+    let harbor_ok = attempt_and_gate(
+        &engine,
+        harbor_params,
+        deadlines,
+        false,
+        |inner, outcome| {
+            inner.settle_claimed();
+            if outcome == Outcome::Live {
+                inner.intent.projection_diverged = true;
+                inner.report_suspension();
+                return;
+            }
+            let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
+            inner.intent.suspension = suspension_after_success(
+                TransitionKind::SafeHarbor,
+                since_ms,
+                inner.intent.intended.as_ref(),
+            )
+            .map(|mut suspension| {
+                if let Some(kind) = previous_cause {
+                    suspension.suspension_kind = kind;
+                }
+                suspension
+            });
+            inner.report_suspension();
+            inner.intent.projection_diverged = inner
+                .current_params
+                .as_ref()
+                .zip(inner.intent.intended.as_ref())
+                .is_some_and(|(running, intended)| running != intended);
+        },
+    )
+    .await;
     if handover(&engine) {
         return;
     }
@@ -544,30 +552,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         finish_terminal(&engine, teardown_end).await;
         return;
     }
-
     if harbor_ok {
-        let Some(mut inner) = commit_recovery(&engine) else {
-            return;
-        };
-        inner.settle_claimed();
-        let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
-        inner.intent.suspension = suspension_after_success(
-            TransitionKind::SafeHarbor,
-            since_ms,
-            inner.intent.intended.as_ref(),
-        )
-        .map(|mut suspension| {
-            if let Some(kind) = previous_cause {
-                suspension.suspension_kind = kind;
-            }
-            suspension
-        });
-        inner.report_suspension();
-        inner.intent.projection_diverged = inner
-            .current_params
-            .as_ref()
-            .zip(inner.intent.intended.as_ref())
-            .is_some_and(|(running, intended)| running != intended);
         return;
     }
 

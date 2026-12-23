@@ -280,9 +280,7 @@ impl Session {
         let mut next = self.switch_engine.clone();
         next.switch_to(id)
             .map_err(|error| EngineError::Internal(format!("switch: {error}")))?;
-        switch
-            .set_property_checked("active-pad", pad)
-            .map_err(property_error)?;
+        crate::engine::launch_watch::Selection::begin(switch, pad)?.apply()?;
         self.switch_engine = next;
         self.active = id.to_string();
         Ok(())

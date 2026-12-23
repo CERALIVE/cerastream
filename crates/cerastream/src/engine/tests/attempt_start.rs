@@ -31,6 +31,8 @@ mod previous_stream;
 mod previous_stream_queue;
 #[path = "previous_stream_recovery.rs"]
 mod previous_stream_recovery;
+#[path = "program_picture.rs"]
+mod program_picture;
 #[path = "status_snapshot.rs"]
 mod status_snapshot;
 #[path = "stop_reconnect.rs"]
@@ -1136,6 +1138,7 @@ async fn retirement_eos(method: &str, params: Value) {
             .unwrap();
         source.link(&session.program_sink).unwrap();
         session.produced.store(2, Ordering::Relaxed);
+        session.picture.emit(2);
         session.liveness.record(1);
         session.liveness.record(2);
         Ok(session)
@@ -1897,6 +1900,7 @@ async fn committed_owner_survives_a_config_rebuild_while_cancel_is_waiting() {
     engine.set_test_session_factory(Arc::new(move || {
         let session = Session::fake(transport.clone());
         session.produced.store(2, Ordering::Relaxed);
+        session.picture.emit(2);
         session.liveness.record(1);
         session.liveness.record(2);
         Ok(session)
