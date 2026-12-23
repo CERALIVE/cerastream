@@ -58,6 +58,56 @@ Original text is preserved; dated qualification limits remain in force.
 | EGRESS SPOOL RING (Tasks 29–32) [EXISTS] | [egress-spool-ring-tasks-2932.md](egress-spool-ring-tasks-2932.md) | `/data/ceralive/spool`, `@ceraui/cerastream`, `config/ini.rs`, `crates/cerastream-core/src/config/mod.rs`, `crates/cerastream/src/engine/pipeline.rs`, `crates/cerastream/src/spool/`, `image-building-pipeline/docs/partition-contract.md` |
 | DOCS DISCIPLINE (Rule A) | [docs-discipline-rule-a.md](docs-discipline-rule-a.md) | ` supplies portable H.264/H.265 capture through canonical `, `docs/ARCHITECTURE.md`, `docs/notes/keyframe-routing.md`, `docs/notes/uvc-h264.md` |
 
+## WHERE TO LOOK
+Read the [contracts](#preserved-agent-contracts) and [picture, standby and preset rules](picture.md).
+
+| Code path or task | Contract |
+|---|---|
+| Journal severity, baseline comparison and forced cuts [EXISTS] | [Journal severity](journal-severity.md) |
+| Build and platform prerequisites | [BUILD](build.md) |
+| Hardware identity detection [EXISTS] | [Identity detection](../adding-a-platform.md#identity-detection-exists) |
+| Static HAL [PARTIAL] | [Delegated layers](../adding-a-platform.md#staged-layer-model) |
+| Codecs [EXISTS] | `VideoCodec::info()` in `crates/cerastream-core/src/graph/codec.rs`; [IDR headers](../notes/keyframe-routing.md) |
+| Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
+| Release packaging [EXISTS] | [Target-suite .deb](the-release-deb-is-built-in-the-target-suite.md) |
+| Live bitrate limits | [Feedback](../notes/transport-bitrate-feedback.md) |
+| LOC thresholds | [Gate and legacy ceilings](pure-loc-gate-legacy-debt-register-todo-6.md) |
+| Golden fixture byte renders | [Builder freeze contracts](pure-loc-gate-legacy-debt-register-todo-6.md) |
+| CI caches | [Contract](ci-cache-contract.md) |
+| Soaks | [PR vs release](soak-gating-pr-fast-vs-release-full.md) |
+| Subsystem inventory | [WHERE TO LOOK](where-to-look.md) |
+| V4L2 | [Startup and inventory](video-discovery.md), [MJPEG open](../SOURCES.md#mjpeg-camera-open) |
+| Private plugin view and preview admission | [Service runtime](../systemd-interplay.md), [preview bounds](../PREVIEW.md) |
+| Capabilities, Prepare fence, Start/Cancel | [Capability contract](capability-contract.md), [IPC schema](../adr/schema.md) |
+| Program audio, live controls, levels and synthetic fixture admission | [PROGRAM AUDIO](audio-switching-phase-1-5.md) |
+| PipeWire capture clock policy and bounded hand-over | [Isolated audio harness](../notes/audio-clock-characterization.md) |
+| ALSA drift characterization and qualification limits | [ALSA clock notes](../notes/alsa-drift.md) |
+| Selected kernel card without a PipeWire node [PARTIAL: host tests only] | [Card re-enumeration](../adr/ADR-0010-pipewire-capture.md); `engine/audio/preflight/reprobe.rs` |
+| HDMI EDID transactions | [HDMI-RX EDID contract](hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
+| UVC | [Modes](deliverable-modes-uvc-cameras.md) |
+| Passthrough | [Same codec](same-codec-passthrough-todo-16.md) |
+| Adaptive RTT | [Parity](../../crates/cerastream-bitrate/README.md) |
+| SRT | [Connect timeout](srt-connect-timeout-per-role-srto-conntimeo.md), [standby color and return](../notes/rtmp-srt-pull.md) |
+| Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](../adr/ADR-0005-supervision.md) |
+| Apply, manual picks, standby and Restore | [Failover rate policy](../notes/capture-leg-resilience.md#failover_rate_policy) |
+| Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](../notes/session-retirement.md#retiring-during-reconnect) |
+| Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
+| Live switch-target mode metadata [EXISTS] | [Session switch targets](../notes/session-switch-targets.md) |
+| RK3588 normalization [EXISTS] | [Island and picture fit](rk3588-capture-normalization-requires-the-island.md) |
+| UHD ball | [Timing](../notes/synthetic-fallback-timing.md) |
+| Composition graph [EXISTS] | [RK3588 session mode](rk3588-composition-is-a-distinct-session-mode.md) |
+| Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](../notes/composition-geometry.md) |
+| Composition primary loss | [Fault boundary](a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
+| Live capture loss / standby | [Transitions](capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
+| UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](uvc-device-selection-libuvch264src-index-2026-07-27.md) |
+| Held capture devices | [libuvc presence contract](libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
+| Preview sizes and errors | [Canvas and MSE](../PREVIEW.md), [timing](idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |
+| Shape and orientation | [Schema](../adr/schema.md#source-orientation), [idle](idle-preview-geometry-2026-07-31.md) |
+| Audio-meter stuck release | [Quarantined, never abandoned [EXISTS]](a-stuck-sidecar-release-is-quarantined-never-abandoned-2026.md) |
+| Cross-cutting safety and wire obligations | [ANTI-PATTERNS](anti-patterns.md) |
+| Spool / backlog / live RAM sizing | [Ring sizing](../EGRESS.md#ram-catch-up-window), [EGRESS SPOOL RING (Tasks 29–32) [EXISTS]](egress-spool-ring-tasks-2932.md) |
+| Documentation / canonical UVC naming | [DOCS DISCIPLINE (Rule A)](docs-discipline-rule-a.md) |
+
 ## Summary from the former README
 
 Contributor contracts: [lean agent rules](../../AGENTS.md),

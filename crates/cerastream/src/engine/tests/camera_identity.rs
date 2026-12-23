@@ -25,6 +25,9 @@ use crate::engine::platform_plan::PlatformPlan;
 use crate::engine::preview_publish::build_idle_preview_pipeline;
 use crate::engine::STANDBY_LEG_ID;
 
+#[path = "preview_handoff.rs"]
+mod preview_handoff;
+
 /// The serial both units report: plausible, and unique until the twin arrives.
 const SERIAL: &str = "A1B2C3D4E5";
 pub(super) const A: &str = "/dev/video2";

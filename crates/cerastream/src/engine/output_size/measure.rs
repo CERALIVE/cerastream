@@ -258,7 +258,7 @@ impl Probe {
     }
 }
 
-/// libuvc hides its discovery row until after the short read closes. A fresh
+/// libuvc hides its discovery row until after preview or a short read closes. A fresh
 /// Start carries that row through its build only, just like a GOP probe.
 pub(in crate::engine) struct StartCamera(Arc<parking_lot::Mutex<Inner>>);
 
@@ -270,15 +270,23 @@ impl Drop for StartCamera {
 
 impl Engine {
     pub(in crate::engine) fn keep_start_camera(&self, params: &StartParams) -> Option<StartCamera> {
-        if !needs_picture(params) && params.orientation_owner.is_none() {
-            return None;
-        }
-        let cameras = self
-            .present_devices()
-            .into_iter()
-            .filter(|d| d.kind == cerastream_core::sources::DeviceKind::Video)
-            .collect::<Vec<_>>();
-        let input = self.picture_input(params, &cameras).ok()?;
+        let input = if needs_picture(params) || params.orientation_owner.is_some() {
+            let cameras = self
+                .present_devices()
+                .into_iter()
+                .filter(|d| d.kind == cerastream_core::sources::DeviceKind::Video)
+                .collect::<Vec<_>>();
+            self.picture_input(params, &cameras).ok()?
+        } else {
+            // Ordinary Start may bridge only its explicit pick, never an arbitrary
+            // registry row. The probe must be able to verify the same attachment.
+            let id = params.input_id.as_ref()?;
+            let held = self.preview_leg.held_device()?;
+            if held.id != *id || held.usb_attachment.is_none() {
+                return None;
+            }
+            self.picture_input(params, &[held]).ok()?
+        };
         if !releases_v4l2_node(&input.kind) {
             return None;
         }

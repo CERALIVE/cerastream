@@ -378,8 +378,17 @@ impl Engine {
     /// when the graph replaces a live one, those that were here before. Only opening
     /// one again can tell whether it is still there.
     pub(super) fn build_cameras(&self) -> Vec<DiscoveredDevice> {
-        let present = capture_video_devices(&self.device_registry_guard());
-        put_back(present, &self.inner.lock().rebuild_cameras)
+        let mut present = capture_video_devices(&self.device_registry_guard());
+        let inner = self.inner.lock();
+        // A fresh Start must check the attachment it held, not a replacement
+        // that discovery published under the same node while it was closing.
+        if let [held] = inner.rebuild_cameras.as_slice() {
+            if held.usb_attachment.is_some() && inner.launching() {
+                present
+                    .retain(|row| row.id != held.id || row.usb_attachment == held.usb_attachment);
+            }
+        }
+        put_back(present, &inner.rebuild_cameras)
     }
 
     /// The cameras a Start builds its legs from, in discovery's order: [`Self::build_cameras`],
