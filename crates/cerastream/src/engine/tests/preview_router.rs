@@ -110,6 +110,7 @@ macro_rules! rockchip_stand_in {
                             glib::ParamSpecBoolean::builder("fit").build(),
                             glib::ParamSpecBoolean::builder("zero-copy-pkt").build(),
                             glib::ParamSpecString::builder("rc-mode").build(),
+                            glib::ParamSpecString::builder("header-mode").build(),
                             number("qp-max"),
                             number("gop"),
                             number("bps"),

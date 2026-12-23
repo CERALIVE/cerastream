@@ -16,7 +16,20 @@ not a synchronous decoded-IDR acknowledgement:
 encoder/firmware failure after acceptance remains observable through the media
 path and existing errors, not this boolean.
 
-## Evidence
+## Joining after a format change [EXISTS, host graph only]
+
+The RK3588 program encoder requests `header-mode=each-idr` for H.264 and
+H.265. A decoder joining at an IDR needs the current SPS and PPS, plus VPS
+for H.265. After a format change the parser may have no sets left to repeat,
+even with `config-interval=-1`. Keep both settings. Never prepend cached
+headers from the old format. This applies to switching and composition,
+not to the separate preview encoder.
+
+Verify the output on a board after a genuine format change. A successful
+property write does not prove MPP honored the request. Inspect the sets
+before each IDR and start a fresh decoder there.
+
+## Evidence for keyframe requests
 
 Before editing production code, an OPi slot-B per-process interposer changed
 only the force-event endpoint on the unchanged installed engine and MPP plugin.

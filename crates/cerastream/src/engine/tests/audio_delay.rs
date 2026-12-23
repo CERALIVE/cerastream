@@ -261,7 +261,7 @@ async fn audio_delay_reload_before_network_pad_is_used_when_audio_arrives() {
         .find(|e| e.factory().is_some_and(|f| f.name() == "flvdemux"))
         .expect("production network demux");
     for element in pipeline.iterate_recurse().into_iter().map(Result::unwrap) {
-        if element.factory().is_some_and(|f| f.name() == "rtmpsrc") {
+        if element.factory().is_some_and(|f| f.name() == "rtmp2src") {
             element.set_locked_state(true);
         }
     }

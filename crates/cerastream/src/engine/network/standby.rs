@@ -270,7 +270,58 @@ struct SrtJob {
     audio: Option<gst::Pad>,
 }
 
+// Uniform limited black has no chroma detail. Keep the publisher's exact
+// description, including optional mono flags, but never change buffer layout
+// or claim full range (which would need luma 0 rather than 16).
+fn compatible_black(black: &gst::Caps, picture: &gst::Caps) -> bool {
+    use gstreamer_video::{VideoColorRange, VideoColorimetry};
+
+    let layout = |mut caps: gst::Caps| {
+        if let Some(s) = caps.make_mut().structure_mut(0) {
+            s.remove_fields(["colorimetry", "chroma-site", "multiview-flags"]);
+        }
+        caps
+    };
+    picture
+        .structure(0)
+        .and_then(|s| s.get::<&str>("colorimetry").ok())
+        .and_then(|label| label.parse::<VideoColorimetry>().ok())
+        .is_some_and(|color| {
+            matches!(
+                color.range(),
+                VideoColorRange::Range16_235 | VideoColorRange::Unknown
+            )
+        })
+        && layout(black.clone()) == layout(picture.clone())
+}
+
 impl Session {
+    fn match_srt_black(&self, id: &str) {
+        let Some(black) = self.leg_pad(STANDBY_LEG_ID) else {
+            return;
+        };
+        // The queue's source still has the original synthetic caps even
+        // after a previous loss. The switch replays its sink's sticky events
+        // for the first selected buffer, which may already be waiting there.
+        let Some(default) = black.peer().and_then(|pad| pad.current_caps()) else {
+            return;
+        };
+        let picture = self
+            .switch
+            .as_ref()
+            .and_then(|switch| switch.static_pad("src"))
+            .filter(|src| {
+                cut::stream(src)
+                    .is_some_and(|seq| self.leg_pad(id).and_then(cut::stream) == Some(seq))
+            })
+            .and_then(|src| src.current_caps())
+            .filter(|caps| compatible_black(&default, caps))
+            .unwrap_or(default);
+        if let Err(error) = black.store_sticky_event(&gst::event::Caps::new(&picture)) {
+            cerastream_core::jlog!(Warning, "SRT standby caps not stored: {error}");
+        }
+    }
+
     /// Point the program at `id` in the same turn that decided it, as `switch_input`
     /// does, so an operator's switch is never overwritten by an older decision.
     fn show(&mut self, id: &str) -> Result<(), EngineError> {
@@ -314,6 +365,7 @@ impl Session {
         let mut on_air = self.active == srt.id;
         if on_air {
             srt.flow.cut.lock().close();
+            self.match_srt_black(&srt.id);
             if let Err(error) = self.show(STANDBY_LEG_ID) {
                 srt.flow.cut.lock().cancel();
                 cerastream_core::jlog!(Error, "SRT input standby refused: {error}");
@@ -561,6 +613,22 @@ fn link_output(unit: &SrtUnit, name: &str, sink: &gst::Pad) -> Result<(), Engine
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limited_black_accepts_partial_yuv_labels_but_not_full_range_or_other_layouts() {
+        gst::init().unwrap();
+        let caps = |format, color| {
+            format!("video/x-raw,format={format},width=1920,height=1080,framerate=60/1,colorimetry={color}")
+                .parse::<gst::Caps>()
+                .unwrap()
+        };
+        let black = caps("NV12", "bt709");
+        for label in ["0:3:0:0", "2:3:0:0"] {
+            assert!(compatible_black(&black, &caps("NV12", label)));
+        }
+        assert!(!compatible_black(&black, &caps("NV12", "1:3:0:0")));
+        assert!(!compatible_black(&black, &caps("I420", "bt709")));
+    }
 
     #[test]
     fn steady_return_waits_for_the_publisher_sound_not_silence() {

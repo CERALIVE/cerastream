@@ -28,6 +28,7 @@ pub const RK3588_PIXEL_FACTORIES: &[&str] = &[
     "appsrc",
     "mp4mux",
     "rtmpsrc",
+    "rtmp2src",
     "srtsrc",
     "udpsrc",
     "flvdemux",

@@ -101,7 +101,7 @@ impl ReturnCut {
     }
 }
 
-fn stream(pad: &gst::Pad) -> Option<gst::Seqnum> {
+pub(super) fn stream(pad: &gst::Pad) -> Option<gst::Seqnum> {
     Some(pad.sticky_event::<gst::event::StreamStart>(0)?.seqnum())
 }
 

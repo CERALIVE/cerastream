@@ -70,6 +70,8 @@ fn mpph265(ctx: &Ctx, with_dims: bool) -> ElementSpec {
     let mut e = ElementSpec::new("mpph265enc")
         .prop("zero-copy-pkt", "0")
         .prop("rc-mode", "cbr")
+        // After renegotiation the parser may have no parameter sets to repeat.
+        .prop("header-mode", "each-idr")
         .prop("qp-max", "51")
         .prop("gop", ctx.gop().to_string());
     if with_dims {
@@ -91,6 +93,7 @@ fn mpph264(ctx: &Ctx, with_dims: bool) -> ElementSpec {
     let mut e = ElementSpec::new("mpph264enc")
         .prop("zero-copy-pkt", "0")
         .prop("rc-mode", "cbr")
+        .prop("header-mode", "each-idr")
         .prop("qp-max", "51")
         .prop("gop", ctx.gop().to_string());
     if with_dims {
