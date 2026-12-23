@@ -202,8 +202,8 @@ for the composition secondary ("THE SECONDARY'S SESSION RATE IS A CEILING, NOT A
 PIN"), now applied by `CaptureLegBuild::per_device` to EVERY non-selected capture
 leg at start and at rejoin: highest advertised rate at a chosen geometry, highest
 geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
-`RetimedRescaled`/`Unusable`. For `Unusable` compressed spares, apply the
-[listed mode exception](../notes/source-mode-ceiling.md) before probing.
+`RetimedRescaled`/`Unusable`. For `Unusable` compressed spares, the
+[listed mode exception](../notes/source-mode-ceiling.md) is retry-only.
 The SELECTED leg's overrides are never touched, so
 the honest refusal for a camera that cannot do what the operator asked survives.
 `Leg.source_mode` is `None` for synthetic, network and composition legs.

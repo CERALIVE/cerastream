@@ -150,6 +150,8 @@ pub(crate) struct CaptureRebindCtx {
     /// Compressed inputs only. Raw cameras and black standby have no input codec.
     pub codecs: BTreeMap<String, String>,
     pub lanes: BTreeMap<String, RecoveryLane>,
+    /// Route to the node whose ordinary open failed. Consumed by one retry.
+    pub listed_retry: BTreeMap<String, String>,
     pub previous_present: BTreeSet<String>,
     pub last_self_release: BTreeMap<String, Instant>,
     pub committed_at: BTreeMap<String, Instant>,
@@ -203,6 +205,7 @@ impl CaptureRebindCtx {
                 for (id, identity) in &self.identities {
                     if identity.as_deref().unwrap_or(id) == added {
                         self.lanes.entry(id.clone()).or_default().reset();
+                        self.listed_retry.remove(id);
                     }
                 }
             }
@@ -221,6 +224,7 @@ impl CaptureRebindCtx {
             builds: BTreeMap::new(),
             codecs: BTreeMap::new(),
             lanes: BTreeMap::new(),
+            listed_retry: BTreeMap::new(),
             previous_present: BTreeSet::new(),
             last_self_release: BTreeMap::new(),
             committed_at: BTreeMap::new(),
@@ -783,11 +787,10 @@ impl Engine {
                 {
                     continue;
                 }
-                let Some(build) = session
-                    .rebind
-                    .as_ref()
-                    .and_then(|context| context.snapshot_build(route_id))
-                else {
+                let Some(ctx) = session.rebind.as_mut() else {
+                    continue;
+                };
+                let Some(build) = ctx.snapshot_build(route_id) else {
                     continue;
                 };
                 let original = build.leg_build();
@@ -809,6 +812,13 @@ impl Engine {
                 let Some(target) = session.capture_targets.get(route_id).cloned() else {
                     continue;
                 };
+                let listed = if ctx.listed_retry.remove(route_id).as_ref() == Some(&device.id)
+                    && matches!(target, CaptureLegTarget::Switch(_))
+                {
+                    source_mode.and_then(|mode| adjusted_build.listed_retry(device, mode))
+                } else {
+                    None
+                };
                 work.push(RebindJob {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
@@ -816,6 +826,7 @@ impl Engine {
                     target,
                     build,
                     source_mode,
+                    listed,
                     route_id: route_id.to_string(),
                     index: session.legs.len() + work.len(),
                 });

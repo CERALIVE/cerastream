@@ -45,10 +45,19 @@ impl Engine {
         job: &RebindJob,
         custody: &JobCustody,
     ) -> Result<ProbedCaptureLeg, EngineError> {
+        // replace_route must keep the ordinary build, even if this retry works.
+        let mut build = job.build.leg_build();
+        let mut overrides;
+        if let Some(mode) = job.listed {
+            overrides = build.overrides.clone();
+            overrides.resolution = Some(mode.resolution);
+            overrides.framerate = Some(mode.framerate);
+            build.overrides = &overrides;
+        }
         let outcome = self.realize_capture_leg_probed(
             &job.pipeline,
             &job.target,
-            &job.build.leg_build(),
+            &build,
             &job.device,
             job.index,
             CaptureProbe::Rebind(custody),
@@ -175,6 +184,10 @@ impl Engine {
         };
         let Some(leg) = leg else {
             if let Some(ctx) = session.rebind.as_mut() {
+                if job.listed.is_none() {
+                    ctx.listed_retry
+                        .insert(job.route_id.clone(), job.device.id.clone());
+                }
                 let now = ctx.now();
                 ctx.lanes
                     .entry(job.route_id.clone())
@@ -331,7 +344,7 @@ pub(super) fn record_attached(
         elements: leg.elements,
         is_capture: true,
         held_device,
-        source_mode: job.source_mode,
+        source_mode: job.listed.or(job.source_mode),
     });
     session
         .capture_targets
@@ -407,6 +420,7 @@ pub(super) struct RebindJob {
     pub(super) target: CaptureLegTarget,
     pub(super) build: OwnedCaptureLegBuild,
     pub(super) source_mode: Option<crate::engine::capture::source_mode::SourceMode>,
+    pub(super) listed: Option<crate::engine::capture::source_mode::SourceMode>,
     pub(super) route_id: String,
     pub(super) index: usize,
 }

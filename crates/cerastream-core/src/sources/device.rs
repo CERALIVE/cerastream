@@ -74,6 +74,8 @@ impl CapsEntry {
 pub struct CapsDetail {
     pub widths: Vec<u32>,
     pub rate_range: bool,
+    /// A scalar dimension was a range bound, or the rate list lost members.
+    pub partial: bool,
 }
 
 /// The probed capability summary for a device: the distinct media types,

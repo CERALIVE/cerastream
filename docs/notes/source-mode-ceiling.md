@@ -31,15 +31,21 @@ is claimed by this change.
 
 ## Switching backups [EXISTS, host tests only]
 
-At Start and rejoin, a spare using H.264, H.265 or MJPEG first tries the
-ceiling rule. Only for `Unusable` with both settings present, try the largest
+At Start and rejoin, always probe the normal request first. If it fails,
+an unbound H.264, H.265 or MJPEG spare with an `Unusable` verdict and both
+settings present can use one scheduled retry on that node. Try the largest
 listed preset size that fits, otherwise the smallest above. At that size use
 the highest listed preset rate at or below the request, otherwise the lowest
-above. Never borrow a rate from another size or format. If any row in that
-format lacks a dimension or rates, or the chosen size has no preset rate,
-probe the original request. The selected camera keeps its request.
+above. Require the exact emitted fraction at that size in that format.
+Ranges, partial lists, missing dimensions or rates, and lack of a matching
+preset leave the original probe unchanged. The selected camera keeps its request.
 
-This lets a 1080p-only primary rejoin a stream adapted to 720p before Restore.
+After a failed substitute, the next probe uses the normal request. The
+substitute never becomes the route's settings, even after a node change.
+
+This lets a 1080p-only primary rejoin on its original node before Restore
+when the stream adapted to 720p. Restore still looks up the old node ID;
+this retry does not address Restore after the primary changes nodes.
 The scaler and `videorate` still target the running output. `Retimed` and
 `Rescaled` describe shortfalls only; `Above` is non-native with no shortfall.
 Capture can cost more USB bandwidth and decoding work. A listed mode is not

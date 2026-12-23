@@ -670,17 +670,26 @@ impl CaptureLegBuild<'_> {
                 }),
             );
         }
-        let mode = match (mode, orientation::media(&kind)) {
-            (Some(request), Some(media)) if request.class == SourceModeClass::Unusable => {
-                source_mode::listed_spare(device, media, request).or(mode)
-            }
-            _ => mode,
-        };
         if let Some(resolved) = mode {
             overrides.resolution = Some(resolved.resolution);
             overrides.framerate = Some(resolved.framerate);
         }
         (overrides, mode)
+    }
+
+    pub(super) fn listed_retry(
+        &self,
+        device: &DiscoveredDevice,
+        request: SourceMode,
+    ) -> Option<SourceMode> {
+        if request.class != SourceModeClass::Unusable
+            || self.selected == Some(&device.id)
+            || orientation::bound(self.overrides, device).is_some()
+        {
+            return None;
+        }
+        let kind = super::held_devices::leg_input_kind(self, device).ok()?;
+        source_mode::listed_spare(device, orientation::media(&kind)?, request)
     }
 
     /// The mode override that applies to `device`: the operator's pick when this

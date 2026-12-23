@@ -481,7 +481,14 @@ impl DiscoveredDevice {
                         .collect();
                 }
                 detail.rate_range = s.get::<gst::FractionRange>("framerate").is_ok();
-                if detail.rate_range || !detail.widths.is_empty() {
+                let rates = row.caps_entries[index].framerates.len();
+                detail.partial = s.get::<gst::IntRange<i32>>("width").is_ok()
+                    || s.get::<gst::IntRange<i32>>("height").is_ok()
+                    || s.get::<gst::List>("framerate")
+                        .is_ok_and(|list| list.len() != rates)
+                    || s.get::<gst::Array>("framerate")
+                        .is_ok_and(|array| array.len() != rates);
+                if detail.partial || detail.rate_range || !detail.widths.is_empty() {
                     row.caps_details.insert(index, detail);
                 }
             }

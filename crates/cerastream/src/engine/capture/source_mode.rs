@@ -145,23 +145,27 @@ pub(super) fn listed_spare(
     let rows = device
         .caps_entries
         .iter()
-        .filter(|row| row.media_type == media);
-    if rows
-        .clone()
-        .any(|row| row.width.is_none() || row.height.is_none() || row.framerates.is_empty())
-    {
+        .enumerate()
+        .filter(|(_, row)| row.media_type == media);
+    if rows.clone().any(|(index, row)| {
+        row.width.is_none()
+            || row.height.is_none()
+            || row.framerates.is_empty()
+            || device.caps_details.contains_key(&index)
+    }) {
         return None;
     }
+    let rows = rows.map(|(_, row)| row);
     let resolution = preferred(&RESOLUTIONS_DESCENDING, request.resolution, |size| {
         rows.clone()
             .any(|row| row.width.zip(row.height) == Some(size.dims()))
     })?;
     let rates = rows
         .filter(|row| row.width.zip(row.height) == Some(resolution.dims()))
-        .flat_map(|row| &row.framerates)
-        .filter_map(|rate| framerate_from_wire(rate_value(rate)?).ok());
+        .flat_map(|row| &row.framerates);
+    // Wire tolerance is not caps equality: F2997 emits 7013/234, not 30000/1001.
     let framerate = preferred(&FRAMERATES_DESCENDING, request.framerate, |fps| {
-        rates.clone().any(|rate| rate == *fps)
+        rates.clone().any(|rate| rate == fps.fraction())
     })?;
     // Status flags describe shortfalls only. At least one axis exceeded the ceiling.
     let class = if resolution.dims() < request.resolution.dims() {

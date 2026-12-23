@@ -347,6 +347,10 @@ impl CaptureRebindCtx {
                 devices.iter().map(|device| (device, &build)),
             ),
             lanes: BTreeMap::new(),
+            listed_retry: capture_causes
+                .keys()
+                .map(|id| (id.clone(), id.clone()))
+                .collect(),
             previous_present: devices
                 .iter()
                 .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
@@ -421,6 +425,7 @@ impl CaptureRebindCtx {
             codecs: BTreeMap::new(),
             source_changes,
             lanes: BTreeMap::new(),
+            listed_retry: BTreeMap::new(),
             previous_present,
             last_self_release: BTreeMap::new(),
             committed_at: BTreeMap::new(),

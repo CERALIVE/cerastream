@@ -19,8 +19,8 @@ time to start. If the camera on air fails during Apply or rollback, the
 stream can show black while an open backup warms up. The engine checks
 the backup's video and the send result within the original time limit.
 
-A [compressed backup camera](docs/notes/source-mode-ceiling.md) can open at a
-larger size or higher frame rate when its listed modes do not fit the request.
+A [compressed backup camera](docs/notes/source-mode-ceiling.md) can retry at a
+larger size or higher frame rate after the normal request fails.
 The engine scales and retimes the video without raising the stream settings.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].

@@ -74,6 +74,7 @@ impl Engine {
                 target,
                 build,
                 source_mode: None,
+                listed: None,
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
             };

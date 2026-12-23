@@ -74,7 +74,7 @@ fn sd_camera(id: &str, fps: &str) -> DiscoveredDevice {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pocket_opens_once_as_a_spare_without_changing_hdmi_output() {
+async fn pocket_opens_on_retry_without_changing_hdmi_output() {
     let fixture = Fixture::new();
     let mut hdmi = DiscoveredDevice::video("HDMI", "hdmi").with_caps_entries(vec![CapsEntry::new(
         "video/x-raw",
@@ -92,7 +92,10 @@ async fn pocket_opens_once_as_a_spare_without_changing_hdmi_output() {
     engine.stop(None).await.unwrap();
     assert_eq!(
         *attempts.lock(),
-        ["pocket: video/x-h264,width=1280,height=720,framerate=30/1"]
+        [
+            "pocket: video/x-h264,width=852,height=480,framerate=60000/1001",
+            "pocket: video/x-h264,width=1280,height=720,framerate=30/1"
+        ]
     );
     assert_eq!(encode.capture.unwrap().state, CaptureState::Normal);
     assert_eq!(encode.active_input.as_deref(), Some("hdmi"));
@@ -150,6 +153,7 @@ async fn restore(media: &str, rate_only: bool) {
     attempts.lock().clear();
     *engine.device_registry_guard() = registry_with_devices(vec![front, rear]);
     engine.capture_rebind_tick();
+    engine.capture_rebind_tick();
     let committed = {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
@@ -167,9 +171,14 @@ async fn restore(media: &str, rate_only: bool) {
     };
     assert_eq!(
         *attempts.lock(),
-        [format!(
-            "front: {media},width=1920,height=1080,framerate=30/1"
-        )]
+        [
+            if rate_only {
+                format!("front: {media},width=1920,height=1080,framerate=25/1")
+            } else {
+                format!("front: {media},width=1280,height=720,framerate=30/1")
+            },
+            format!("front: {media},width=1920,height=1080,framerate=30/1")
+        ]
     );
     engine.rate_adapt_tick_at(returned + Duration::from_millis(2999));
     assert!(engine.inner.lock().intent.pending.is_none());
@@ -258,10 +267,14 @@ async fn faster_spare_rejoins_after_both_node_moves() {
         .start(request("front", "852x480", 25.0))
         .await
         .unwrap();
+    engine.capture_rebind_tick();
+    assert_eq!(on_air(&engine), air("front", "852x480", &["front", "one"]));
     for id in ["two", "one"] {
         *engine.device_registry_guard() = registry_with_devices(vec![front.clone()]);
         engine.capture_rebind_tick();
         *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), spare(id)]);
+        engine.capture_rebind_tick();
+        assert_eq!(on_air(&engine), air("front", "852x480", &["front"]));
         engine.capture_rebind_tick();
         assert_eq!(
             on_air(&engine),
