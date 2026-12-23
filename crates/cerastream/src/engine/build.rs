@@ -16,7 +16,6 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
-#[cfg(test)]
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::{RealizedGraph, SourceKind};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
@@ -940,7 +939,13 @@ impl Engine {
                         probe_program_audio(backend, resolved.target(), Some(*timeout), safety)
                             .is_err()
                     });
-                if missing && origin == StartOrigin::Operator {
+                // Silence may stand in for an absent mic, not an outstanding
+                // probe close. Let failed-launch retirement own that handoff.
+                if missing
+                    && (origin == StartOrigin::Operator
+                        || (backend == AudioBackend::Pipewire
+                            && safety.kept.as_ref().is_some_and(|owner| !owner.can_open())))
+                {
                     return Err(audio_device_unavailable(backend, &device));
                 }
                 let resolved = resolved_result

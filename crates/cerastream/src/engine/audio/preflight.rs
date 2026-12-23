@@ -19,7 +19,7 @@
 //! only meaningful here.
 
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::encode::property_error;
 use cerastream_core::graph::properties::CheckedPropertyExt;
@@ -35,6 +35,8 @@ use cerastream_core::config::AudioBackend;
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 
 mod alsa_retry;
+#[cfg(test)]
+mod close_tests;
 mod reprobe;
 #[cfg(test)]
 #[path = "preflight/reprobe_tests.rs"]
@@ -87,7 +89,10 @@ pub(crate) fn probe_audio_open_with_factory(
         device,
         timeout,
         source_factory,
-        &super::AudioSafety::default(),
+        &super::AudioSafety {
+            kept: Some(std::sync::Arc::default()),
+            cancel: None,
+        },
     )
 }
 
@@ -113,25 +118,37 @@ fn probe_with_safety(
     source_factory: std::sync::Arc<AudioSourceFactory>,
     safety: &super::AudioSafety,
 ) -> Result<(), EngineError> {
-    let probe = || probe_audio_open_once(backend, device, timeout, source_factory.as_ref(), safety);
+    safety.admit()?;
     match backend {
         AudioBackend::Alsa => {
-            retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, probe)
+            retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
+                probe_alsa_once(device, timeout, source_factory.as_ref(), safety)
+            })
         }
-        AudioBackend::Pipewire => probe(),
+        AudioBackend::Pipewire => {
+            let deadline = Instant::now() + timeout;
+            let unavailable = || audio_device_unavailable(backend, device);
+            let owner = safety
+                .kept
+                .as_deref()
+                .filter(|owner| owner.can_open())
+                .ok_or_else(unavailable)?;
+            let pipeline = build_audio_probe_pipeline(backend, device, source_factory.as_ref())?;
+            probe_pipewire(&pipeline, deadline, owner, safety)?
+                .then_some(())
+                .ok_or_else(unavailable)
+        }
     }
 }
 
-/// One bounded daemon/source open attempt. Any absent target or source factory
-/// maps onto the frozen typed prefix — never a silently substituted microphone.
-fn probe_audio_open_once(
-    backend: AudioBackend,
+fn probe_alsa_once(
     device: &str,
     timeout: Duration,
     source_factory: &AudioSourceFactory,
     safety: &super::AudioSafety,
 ) -> Result<(), EngineError> {
     safety.admit()?;
+    let backend = AudioBackend::Alsa;
     let pipeline = build_audio_probe_pipeline(backend, device, source_factory)?;
 
     let outcome = (|| {
@@ -149,6 +166,51 @@ fn probe_audio_open_once(
     })();
     safety.close(pipeline.upcast_ref());
     outcome
+}
+
+/// PLAYING can precede GstBaseSrc's first unlock_stop. Closing then can let
+/// that callback clear both shutdown requests just before a blocking read.
+fn probe_pipewire(
+    pipeline: &gst::Pipeline,
+    deadline: Instant,
+    owner: &CaptureRelease,
+    safety: &super::AudioSafety,
+) -> Result<bool, EngineError> {
+    let sink = pipeline
+        .iterate_sinks()
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+        .and_then(|sink| sink.static_pad("sink"))
+        .ok_or_else(|| EngineError::Internal("audio probe has no sink pad".into()))?;
+    let (first, delivery) = std::sync::mpsc::channel();
+    sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let _ = first.send(());
+        gst::PadProbeReturn::Remove
+    });
+
+    owner.retain(pipeline);
+    let admission = safety.clone();
+    let playing = owner.transition_until(pipeline, deadline, move |element| {
+        if admission.admit().is_err() || element.set_state(gst::State::Playing).is_err() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (status, current, _) = element.state(gst::ClockTime::from_nseconds(
+            u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
+        ));
+        status.is_ok() && current == gst::State::Playing
+    });
+    let delivered = playing == Some(true)
+        && delivery
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        && Instant::now() < deadline;
+    // Even on timeout the clear may still be outstanding. Keep the worker
+    // and pipeline with the launch owner until NULL is confirmed.
+    let closed = owner.close(pipeline);
+    safety.admit()?;
+    Ok(delivered && closed)
 }
 
 pub(in crate::engine) fn probe_verified_audio(
