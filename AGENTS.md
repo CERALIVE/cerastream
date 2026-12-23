@@ -17,8 +17,9 @@ Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENT
 ## ROLE
 The sole CeraLive streaming engine: typed capture graphs, encode, bonded egress,
 control IPC, local preview and audio meter. Hardware receipts remain tuple-specific.
-Any targeted Stop cuts into Start, Apply, layout; capture rebuilds: operator
-Stop only. Limits: [the IPC schema](docs/adr/schema.md).
+Any accepted targeted Stop interrupts Start, Apply and layout writes. Only an
+operator Stop interrupts camera work, including secondary preparation. A
+quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
 
@@ -33,9 +34,16 @@ persist echoed requests or temporary standby clamps.
 
 ## COMMANDS
 [Gates, CI and soaks](docs/agents/commands.md).
+Never let tests run real `sudo` or load/unload modules on a developer host.
+Run the full gate in isolation: `sources_hotplug` tries `modprobe` directly,
+then `sudo -n`. Keep the privileged loopback check in disposable CI.
 
 ## WHERE TO LOOK
-Read the [contracts](docs/agents/README.md) and [picture, standby and preset rules](docs/agents/picture.md).
+Read the [contracts](docs/agents/README.md) and [picture, standby and preset rules](docs/agents/picture.md)
+before editing. While the switch is guarded, admit only frames stamped by the
+selected camera open. Previously admitted
+frames can finish but cannot prove a new choice. Never report an unconfirmed
+picture change as applied or reverted.
 
 Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
 qualification limits and specialist contracts. Start here by subsystem:
@@ -54,7 +62,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - cerastream is the SOLE engine; ceracoder is retired, never a fallback.
 - UVC H.264/H.265 capture uses libuvcsrc (aliases retained); never substitute v4l2src after failure.
 - Preview-error reasons must render honest CeraUI bands; rejected-limit is a ladder event, never endless Connecting.
-- Keep no-source-applied, source-unavailable, device-busy, pipeline-failed, passthrough-active and rejected-limit wire reasons.
+- Keep no-source-applied, source-unavailable, source-orientation-unavailable, device-busy, pipeline-failed, passthrough-active and rejected-limit wire reasons.
 - webrtcbin + libnice are image dependencies; the engine .deb is built with --features webrtc.
 - Consumers import producer types and never shadow wire types; a CeraUI consumer of a new field merges only after the producer commit is on main.
 - Keep IPC additive within its major; update Rust and schema.md together and regenerate fixtures, never hand-edit them; CeraUI mirrors the schemas in Zod.
@@ -63,12 +71,13 @@ qualification limits and specialist contracts. Start here by subsystem:
 - No path above this checkout in tracked code, tests or docs; no sibling fixture symlinks.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
-- Keep lost cameras rejoinable; degrade through Session::degrade_capture_leg and retain degraded_inputs.
+- Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and retain `degraded_inputs`.
 - Device IDs are persisted wire contracts; add aliases rather than rename. Resolve UVC selectors at every open.
 - Set `alsasrc` devices through `graph::properties::set_alsa_device`. Keep [PCM references](docs/SOURCES.md) separate from PipeWire names. Preserve [spool privacy](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md).
 - Missing capability/counter data means unknown, never zero or inferred support; hardware claims need real-board evidence.
 - Preview WebRTC reuses the shared encode; host ICE only by default, no shipped STUN/TURN.
-- Never open a stream graph before idle preview's bounded NULL acknowledgement; timeout is preview-encoder-busy.
+- Before releasing idle preview, retain the selected camera's discovery row through Start. Verify the same attachment, never a twin reusing its node. Never open the camera or stream graph before preview's bounded NULL acknowledgement; timeout is `preview-encoder-busy`.
+- Reader shutdown must not crash the engine. Use `rtmp2src`, never `rtmpsrc`; cancel redials before graph teardown.
 - Quarantine unresolved GStreamer teardown; never abandon still-owned pipelines or race replacement ownership.
 - Admit live camera-swap steps separately; same-node inventory DV reads get bounded grace before NULL and never claim capture.
 - No engine await in IPC inbound select!; no engine mutex held across bounded GStreamer probes.
