@@ -70,10 +70,11 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |
 | RK3588 normalization [EXISTS] | [Island and picture fit](docs/agents/rk3588-capture-normalization-requires-the-island.md) |
+| UHD ball | [Timing](docs/notes/synthetic-fallback-timing.md) |
 | Composition graph [EXISTS] | [RK3588 session mode](docs/agents/rk3588-composition-is-a-distinct-session-mode.md) |
 | Custom composition geometry at start and live [EXISTS; recorder only] | [Geometry contract](docs/notes/composition-geometry.md) |
-| Composition primary loss | [Primary-loss fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
-| Live capture loss / standby | [Standby, suspensions and transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
+| Composition primary loss | [Fault boundary](docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md) |
+| Live capture loss / standby | [Transitions](docs/agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md) |
 | UVC selectors | [UVC DEVICE SELECTION (`libuvch264src` index, 2026-07-27) [EXISTS]](docs/agents/uvc-device-selection-libuvch264src-index-2026-07-27.md) |
 | Held capture devices | [libuvc presence contract](docs/agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md) |
 | Preview sizes and errors | [Canvas and MSE](docs/PREVIEW.md), [timing](docs/agents/idle-preview-post-probe-errors-framerate-aware-fmp4-fragment.md) |

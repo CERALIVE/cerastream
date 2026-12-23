@@ -44,6 +44,21 @@ mod fallback_timing;
 #[path = "tests/transport_bitrate.rs"]
 mod transport_bitrate;
 
+// Let the existing scaler enlarge the moving ball uniformly. Drawing every UHD
+// pixel on the source thread leaves videorate repeating late pictures.
+fn ball_render_filter(output: &str) -> Option<ElementSpec> {
+    let mut caps = output.parse::<gst::Caps>().ok()?;
+    let video = caps.structure(0)?;
+    let w = video.get::<i32>("width").ok()?;
+    let h = video.get::<i32>("height").ok()?;
+    if !matches!((w, h), (3840, 2160) | (2160, 3840)) {
+        return None;
+    }
+    caps.make_mut().set("width", w / 3);
+    caps.make_mut().set("height", h / 3);
+    Some(ElementSpec::caps(&caps.to_string()))
+}
+
 pub(crate) fn synthetic_leg_plan(
     caps: &str,
     pattern: &str,
@@ -60,7 +75,11 @@ pub(crate) fn synthetic_leg_plan(
     let scale = normalize
         .needs_scaler
         .then(|| cerastream_core::graph::normalization::scaler("videoscale"));
-    let mut chain = vec![src, convert];
+    let mut chain = vec![src];
+    if pattern == "ball" {
+        chain.extend(ball_render_filter(caps));
+    }
+    chain.push(convert);
     chain.extend(scale);
     chain.extend([
         ElementSpec::new("videorate"),

@@ -43,14 +43,32 @@ as selected by `ci/cross/target-suite.env`.
 
 ## Production topology and cause
 
-`engine/build.rs:303–326` adds both synthetic legs after capture/network inputs:
+`engine/build.rs` adds both synthetic legs after capture/network inputs:
 `a` uses ball, `b` uses SMPTE. `engine/pipeline.rs::build_leg` builds:
 
 ```text
 videotestsrc is-live=true
+  → source caps (UHD ball only)
   → rgaconvert (RK3588) OR videoconvert → videoscale (portable)
   → videorate → fixed output caps → queue → fallbackswitch sink
 ```
+
+### UHD test pattern [PARTIAL: host only]
+
+On an Orange Pi 5+, the 2160×3840 test pattern delivered about 15 distinct
+pictures per second even when the encoded stream carried 60 frames per
+second. The source had no size limit before conversion. Drawing the ball
+on a full UHD canvas costs time even though most of the frame is black.
+
+For 3840×2160 or 2160×3840, the moving ball now requests 1280×720 or
+720×1280 at the program rate. This cuts the source pixel count to
+one ninth. The scaler triples both axes so the marker stays round and
+appears larger. SMPTE and black standby keep their original graphs.
+The timing probe still stamps completed frames. To qualify motion on
+hardware, count distinct received pictures, not just output timestamps:
+`videorate` can repeat a late picture even at the requested output rate.
+
+### Synthetic timestamps
 
 The sources share the program pipeline's clock/base time; no separate pipeline,
 source base-time offset, or restart-on-selection is used. `engine/encode.rs:123–132`
