@@ -154,6 +154,11 @@ a signal-less `rk_hdmirx` v4l2src negotiates its advertised caps and reaches
 PLAYING while emitting no frames (confirmed on the board), so a "reached PLAYING"
 check alone would mis-classify a dead HDMI input as playable and leave the stream
 frozen on it. A leg that yields no frame is not spliced into the live graph.
+On a fresh Start, a picked USB H.264 or H.265 camera can fail negotiation
+on its first open after a replug. With a verified attachment, Start checks
+that camera once more after a confirmed close, using only the time left
+in the same two-second probe window. Busy, moved and silent cameras do not
+get this retry. Neither do Auto, backup probes or live rebuilds.
 Auto can use another playable camera. If the operator named the refused camera,
 the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
 and the ordered causes. The provisional pad in the unstarted graph never puts a

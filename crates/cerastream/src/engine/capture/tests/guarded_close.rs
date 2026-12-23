@@ -39,8 +39,12 @@ fn held_probe(
     let (result, done) = mpsc::channel();
     let verdict = std::thread::scope(|scope| {
         scope.spawn(move || {
-            let observed =
-                run_capture_probe(probe, START_PROBE_TIMEOUT, Some(owner), Some(&cancelled));
+            let observed = run_capture_probe(
+                probe,
+                Instant::now() + START_PROBE_TIMEOUT,
+                Some(owner),
+                Some(&cancelled),
+            );
             result.send(observed).unwrap();
             let _ = settling.send(());
         });
@@ -134,7 +138,12 @@ fn a_child_still_in_ready_prevents_a_second_open() {
     child.set_locked_state(true);
     child.set_state(gst::State::Ready).unwrap();
     let owner = CaptureRelease::building(Instant::now() + BOUND, None);
-    let result = run_capture_probe(probe, START_PROBE_TIMEOUT, Some(&owner), Some(&|| false));
+    let result = run_capture_probe(
+        probe,
+        Instant::now() + START_PROBE_TIMEOUT,
+        Some(&owner),
+        Some(&|| false),
+    );
     let held = !owner.can_open();
     child.set_state(gst::State::Null).unwrap();
     assert!(owner.release_all());

@@ -612,6 +612,7 @@ impl Engine {
                     &switch,
                     &build,
                     picked,
+                    params.input_id.as_deref(),
                     &devices,
                     &mut legs,
                     &mut capture_targets,
