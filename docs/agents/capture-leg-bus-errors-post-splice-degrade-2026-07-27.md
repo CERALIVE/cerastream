@@ -92,6 +92,13 @@ frees the camera. Keep the original frame or failure verdict. A missing
 observation, panic or unconfirmed close cannot authorize another open.
 Live rejoins keep their shorter wait.
 
+On a fresh switching Start, a `negotiation_failed` result for an explicitly
+picked libuvc camera with a verified USB attachment permits one more probe.
+Check cancellation, ownership and the attachment again. Both probes share
+one deadline, capped by the graph build deadline. Log the Start probe's
+GStreamer error and source before classification. Never infer the cause
+from the text or substitute another input for a failed pick.
+
 ### Live source EOS [EXISTS]
 
 After a fatal read, `GstBaseSrc` can push EOS immediately after posting the

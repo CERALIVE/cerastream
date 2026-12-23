@@ -469,13 +469,17 @@ pub(super) fn probe_start_leg(
     leg: &GraphSpec,
     owner: Option<&CaptureRelease>,
     cancelled: &dyn Fn() -> bool,
+    deadline: std::time::Instant,
 ) -> Result<LegReadiness, EngineError> {
-    run_capture_probe(
-        build_capture_probe(leg)?,
-        super::capture_rebind::START_PROBE_TIMEOUT,
-        owner,
-        Some(cancelled),
-    )
+    let probe = build_capture_probe(leg)?;
+    if cancelled() {
+        return Err(EngineError::StartCancelled);
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(LegReadiness::Unavailable(CaptureCause::NegotiationFailed));
+    }
+    run_capture_probe(probe, remaining, owner, Some(cancelled))
 }
 
 fn build_capture_probe(leg: &GraphSpec) -> Result<(gst::Pipeline, gst_app::AppSink), EngineError> {
@@ -535,9 +539,15 @@ fn run_capture_probe(
     use std::time::Instant;
     let probe_end = Instant::now() + timeout;
     let end = owner.and_then(CaptureRelease::build_deadline);
+    let start = start_cancelled.is_some();
     let (readiness, released) = observe_then_close(&pipeline, owner, move |pipeline| {
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
         let sample_received = reached_playing && {
+            let timeout = if start {
+                probe_end.saturating_duration_since(Instant::now())
+            } else {
+                timeout
+            };
             let timeout = end.map_or(timeout, |end| {
                 timeout.min(end.saturating_duration_since(std::time::Instant::now()))
             });
@@ -559,6 +569,15 @@ fn run_capture_probe(
             gst::MessageView::Error(error) => Some(error),
             _ => None,
         });
+        if let Some(error) = error.filter(|_| start) {
+            cerastream_core::jlog!(
+                Warning,
+                "capture probe error at {:?}: {} ({:?})",
+                error.src().map(|source| source.path_string()),
+                error.error(),
+                error.debug()
+            );
+        }
         classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
             reached_playing,
             sample_received,

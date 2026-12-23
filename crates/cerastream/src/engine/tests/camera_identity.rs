@@ -1,4 +1,4 @@
-//! A Start opens its camera twice with one selector: the probe, then the live leg
+//! A normal Start opens its camera twice with one selector: the probe, then the live leg
 //! once the transport has connected and the program goes to PLAYING. A rejoin does
 //! the same. `libuvch264src` matches `serial:` by first match over libusb's
 //! enumeration, so another unit with the same serial, plugged in between and
@@ -27,6 +27,8 @@ use crate::engine::STANDBY_LEG_ID;
 
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
+#[path = "replug_start.rs"]
+mod replug_start;
 
 /// The serial both units report: plausible, and unique until the twin arrives.
 const SERIAL: &str = "A1B2C3D4E5";
@@ -53,6 +55,7 @@ struct Bus {
     opens: Vec<(Option<String>, Option<&'static str>)>,
     built: usize,
     on_open: Option<Hook>,
+    fault: Option<replug_start::Fault>,
     /// Runs once, when the camera of this open (by index) closes.
     on_close: Option<(usize, Hook)>,
     /// Runs once, when this camera element (by index) is built: after the last
@@ -432,8 +435,23 @@ mod camera {
                     );
                     return Err(gst::StateChangeError);
                 }
-                *self.open.lock() = Some(open);
                 super::run_hook(|bus| bus.on_open.take());
+                let fault = BUS.lock().as_ref().unwrap().fault;
+                if let Some(fault) = fault.filter(|_| port == Some("5-1")) {
+                    if fault == replug_start::Fault::Busy {
+                        gst::element_imp_error!(self, gst::ResourceError::Busy, ["camera busy"]);
+                        return Err(gst::StateChangeError);
+                    }
+                    if open == 0 || fault == replug_start::Fault::Persistent {
+                        gst::element_imp_error!(
+                            self,
+                            gst::StreamError::Format,
+                            ["invalid first access unit"]
+                        );
+                        return Err(gst::StateChangeError);
+                    }
+                }
+                *self.open.lock() = Some(open);
             }
             let done = self.parent_change_state(step);
             if step == gst::StateChange::PausedToReady {
@@ -952,6 +970,16 @@ fn rebind_clock(engine: &Engine) -> Arc<parking_lot::Mutex<Instant>> {
     now
 }
 
+fn picked_params() -> serde_json::Value {
+    serde_json::json!({
+        "pipeline": "libuvch264", "input_id": A, "codec": "h264",
+        "framerate": 30, "resolution": "1920x1080", "video_passthrough": "auto",
+        "srt": {"host":"127.0.0.1", "port":9000, "latency_ms":200},
+        "bitrate": {"min_bitrate":300, "max_bitrate":6000, "balancer":"adaptive"},
+        "audio":{"mode":"none"}
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_start_refuses_a_moved_pick_even_with_a_playable_twin() {
     if !in_own_process(
@@ -968,14 +996,7 @@ async fn prepared_start_refuses_a_moved_pick_even_with_a_playable_twin() {
     schedule(When::DuringConnect, renumber_a);
     let (sent, mut payload) = tokio::sync::oneshot::channel();
     BUS.lock().as_mut().unwrap().first_payload = Some(sent);
-    let params = serde_json::json!({
-        "pipeline": "libuvch264", "input_id": A, "codec": "h264",
-        "framerate": 30, "resolution": "1920x1080", "video_passthrough": "auto",
-        "srt": {"host":"127.0.0.1", "port":9000, "latency_ms":200},
-        "bitrate": {"min_bitrate":300, "max_bitrate":6000, "balancer":"adaptive"},
-        "audio":{"mode":"none"}
-    });
-    let reply = super::attempt_start::prepared_start(Arc::clone(&engine), params).await;
+    let reply = super::attempt_start::prepared_start(Arc::clone(&engine), picked_params()).await;
     if reply["result"]["state"] == "streaming" {
         let bytes = tokio::time::timeout(Duration::from_secs(3), &mut payload)
             .await
