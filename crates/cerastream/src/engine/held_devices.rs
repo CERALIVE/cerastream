@@ -106,13 +106,13 @@ pub(crate) fn leg_input_kind(
     device: &DiscoveredDevice,
 ) -> Result<InputKind, EngineError> {
     let intent = capture_intent_for_device(build.intent, build.selected, device);
-    resolve_input_kind_in_mode(
-        intent,
-        device,
-        build.overrides,
-        build.video,
-        build.mode_for(device),
-    )
+    // Admission belongs to probe_device. Here a required route still
+    // needs its ordinary family even when the spare ceilings don't fit.
+    let mode = match build.backup_mode(device) {
+        Ok(Some((family, _))) => Some(family),
+        Ok(None) | Err(_) => build.mode_for(device),
+    };
+    resolve_input_kind_in_mode(intent, device, build.overrides, build.video, mode)
 }
 
 /// The snapshot a leg for `device` should hold, when realizing it under `build`

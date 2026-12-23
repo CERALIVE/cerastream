@@ -607,6 +607,25 @@ pub(crate) struct CaptureLegBuild<'a> {
 }
 
 impl CaptureLegBuild<'_> {
+    /// Only a speculative spare may be left unopened. A pad switch can
+    /// put a different camera on air without moving the capture preset.
+    pub(super) fn probe_device(
+        &self,
+        device: &DiscoveredDevice,
+        required: bool,
+    ) -> Result<(Overrides, Option<SourceMode>), CaptureCause> {
+        match self.backup_mode(device) {
+            Ok(Some((_, mode))) => {
+                let mut overrides = self.overrides.clone();
+                overrides.resolution = Some(mode.resolution);
+                overrides.framerate = Some(mode.framerate);
+                Ok((overrides, Some(mode)))
+            }
+            Err(cause) if !required => Err(cause),
+            Ok(None) | Err(_) => Ok(self.per_device(device)),
+        }
+    }
+
     pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
         let mut overrides = self.overrides.clone();
         if self

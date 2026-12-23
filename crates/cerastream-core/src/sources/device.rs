@@ -73,6 +73,8 @@ impl CapsEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapsDetail {
     pub widths: Vec<u32>,
+    /// A scalar dimension is the upper bound, not the only size.
+    pub dimension_range: bool,
     pub rate_range: bool,
 }
 

@@ -34,6 +34,8 @@ use super::composition::CompositionSession;
 use super::intent::standby_only_projection;
 use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
 
+#[path = "capture_backup.rs"]
+mod backup;
 #[path = "capture_failover_progress.rs"]
 mod progress;
 
@@ -107,6 +109,16 @@ impl Matrix {
         devices: Vec<DiscoveredDevice>,
         selected: &str,
     ) -> Self {
+        Self::streaming_probed(serial, engine, devices, selected, |_| true)
+    }
+
+    fn streaming_probed(
+        serial: Serial,
+        engine: Engine,
+        devices: Vec<DiscoveredDevice>,
+        selected: &str,
+        playable: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
         // Like the mic_routes fixture, keep x264's first-frame huge-page
         // compaction out of the real-time program progress check.
         rustix::thread::disable_transparent_huge_pages(true).unwrap();
@@ -116,6 +128,9 @@ impl Matrix {
         ));
         let caps = Arc::clone(&output_caps);
         engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+            if !playable(id) {
+                return Ok(None);
+            }
             let leg = super::capture_resilience_tests::realize_fake_playable(
                 pipeline, switch, id, index,
             )?;

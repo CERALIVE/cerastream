@@ -1,6 +1,10 @@
 use cerastream_core::graph::config_mapping::framerate_from_wire;
 use cerastream_core::graph::{Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
+use cerastream_ipc::error::CaptureCause;
+
+use super::{orientation, CaptureFamily, CaptureLegBuild, VideoCodec};
+use crate::engine::devices::{device_is_camlink, driver_is_hdmi_rx, family_media_type};
 
 pub(crate) const FRAMERATES_DESCENDING: [Framerate; 6] = [
     Framerate::F60,
@@ -40,6 +44,93 @@ pub(crate) struct SourceMode {
     pub(crate) resolution: Resolution,
     pub(crate) framerate: Framerate,
     pub(crate) class: SourceModeClass,
+}
+
+impl CaptureLegBuild<'_> {
+    /// Only an Auto spare can change families. A partial ladder keeps the
+    /// ordinary probe; only exhausted, discrete ladders rule out an open.
+    pub(crate) fn backup_mode(
+        &self,
+        device: &DiscoveredDevice,
+    ) -> Result<Option<(CaptureFamily, SourceMode)>, CaptureCause> {
+        use CaptureFamily::{Mjpeg, Raw, UvcH264, UvcH265};
+        if self.selected.is_none_or(|id| id == device.id)
+            || orientation::bound(self.overrides, device).is_some()
+            || self.overrides.resolution.is_none()
+            || self.overrides.framerate.is_none()
+        {
+            return Ok(None);
+        }
+        let families = match self.video {
+            VideoCodec::H265 => [UvcH265, UvcH264, Mjpeg, Raw],
+            VideoCodec::H264 | VideoCodec::X264 => [UvcH264, UvcH265, Mjpeg, Raw],
+        };
+        let mut ruled_out = false;
+        for family in families {
+            let media = family_media_type(family);
+            if !device.caps_summary.media_types.iter().any(|m| m == media) {
+                continue;
+            }
+            if family == Raw {
+                if ruled_out && (driver_is_hdmi_rx(device) || device_is_camlink(device)) {
+                    return Ok(Some((
+                        Raw,
+                        resolve_source_mode(device, media, self.overrides),
+                    )));
+                }
+                break;
+            }
+            let mode = resolve_source_mode(device, media, self.overrides);
+            if mode.class != SourceModeClass::Unusable || !discrete_ladder(device, media) {
+                return Ok(Some((family, mode)));
+            }
+            // The largest size may offer only rates above the ceiling.
+            let mut lower = Overrides {
+                framerate: self.overrides.framerate,
+                ..Overrides::default()
+            };
+            for size in RESOLUTIONS_DESCENDING {
+                if size.dims().1 >= mode.resolution.dims().1 {
+                    continue;
+                }
+                lower.resolution = Some(size);
+                let mut smaller = resolve_source_mode(device, media, &lower);
+                if smaller.class != SourceModeClass::Unusable {
+                    smaller.class = if smaller.framerate == mode.framerate {
+                        SourceModeClass::Rescaled
+                    } else {
+                        SourceModeClass::RetimedRescaled
+                    };
+                    return Ok(Some((family, smaller)));
+                }
+            }
+            ruled_out = true;
+        }
+        if ruled_out {
+            Err(CaptureCause::UnsupportedFormat)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn discrete_ladder(device: &DiscoveredDevice, media: &str) -> bool {
+    let mut seen = false;
+    for (index, entry) in device.caps_entries.iter().enumerate() {
+        if entry.media_type != media {
+            continue;
+        }
+        seen = true;
+        if device.caps_details.contains_key(&index)
+            || entry.width.is_none()
+            || entry.height.is_none()
+            || entry.framerates.is_empty()
+            || cerastream_core::sources::dv_timings::is_degenerate(entry)
+        {
+            return false;
+        }
+    }
+    seen
 }
 
 pub(crate) fn resolve_source_mode(

@@ -471,9 +471,20 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
+        let restore = self.inner.lock().rate_adapt_origin.clone();
         for device in devices {
             capture_targets.insert(device.id.clone(), target.clone());
-            let (overrides, source_mode) = build.per_device(device);
+            let required = picked == Some(&device.id)
+                || restore.as_ref().is_some_and(|origin| {
+                    origin.matches(&device.id, stable_identity(device).as_deref())
+                });
+            let (overrides, source_mode) = match build.probe_device(device, required) {
+                Ok(plan) => plan,
+                Err(cause) => {
+                    outcomes.push(CaptureLegOutcome::unavailable(device.id.clone(), cause));
+                    continue;
+                }
+            };
             let device_build = CaptureLegBuild {
                 overrides: &overrides,
                 ..*build
@@ -648,6 +659,7 @@ impl Engine {
             if inner.change_in_flight || inner.operator_stop_matched() {
                 return (notices, work);
             }
+            let restore = inner.rate_adapt_origin.clone();
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
@@ -786,9 +798,19 @@ impl Engine {
                     selected,
                     ..original
                 };
+                let required = restore.as_ref().is_some_and(|origin| origin.id == route_id)
+                    || session
+                        .rebind
+                        .as_ref()
+                        .and_then(|ctx| ctx.operator_active.as_ref())
+                        .is_some_and(|pick| pick.id == route_id);
                 // plan_rejoins matched the route's current identity. A prior
                 // occupant's orientation must not veto this camera's move.
-                let (overrides, source_mode) = source_build.per_device(device);
+                let Ok((overrides, source_mode)) = source_build.probe_device(device, required)
+                else {
+                    // No probe, no self-release or backoff. Recheck the next inventory.
+                    continue;
+                };
                 let adjusted_build = CaptureLegBuild {
                     overrides: &overrides,
                     ..source_build

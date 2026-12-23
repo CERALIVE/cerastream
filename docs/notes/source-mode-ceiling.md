@@ -21,6 +21,24 @@ device-wide ladder. A camera with only exact 1920×1080 entries instead resolves
 to 1920×1080 when the session asks for 3840×2160. Media types never mix, so a
 dual-format camera's H.264 rates cannot select an MJPEG source mode.
 
+## Automatic backups [EXISTS, host-tested]
+
+On Start and rejoin, a switching session checks each spare against the current
+capture ceilings before opening it. Within a format, a smaller preset can fit
+when the largest size offers only faster rates. If a complete ladder rules out
+the preferred codec, Auto checks the other supported families before opening
+anything. This is not a retry in another format after a failed open.
+
+If no supported family fits, the spare stays degraded and off the switch list.
+The next rejoin check reads the current inventory without charging a probe
+failure. Missing dimensions or rates, ranges, and incomplete lists still get
+the normal probe. The selected camera, bound presets, and a primary waiting
+to return after automatic adaptation keep their existing rules. A temporary
+backup's lower ceiling cannot disqualify that primary. Idle preview treats
+saved sizes as hints, not these ceilings.
+
+## Composition
+
 Only the composition **secondary** applies both selected axes to its source
 `Overrides`. The primary and `composition_caps` output retain the session's
 exact resolution and rate. The result is calculated without GStreamer or I/O;
