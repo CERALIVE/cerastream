@@ -45,8 +45,8 @@ hal_spec() {
         generic/h265) echo "x265enc|kbps|speed-preset key-int-max" ;;
         jetson/h264)  echo "nvv4l2h264enc|bps|control-rate maxperf-enable insert-sps-pps" ;;
         jetson/h265)  echo "nvv4l2h265enc|bps|control-rate qp-range iframeinterval preset-level maxperf-enable EnableTwopassCBR insert-sps-pps" ;;
-        rk3588/h264)  echo "mpph264enc|bps|zero-copy-pkt qp-max gop" ;;
-        rk3588/h265)  echo "mpph265enc|bps|zero-copy-pkt qp-max gop width height" ;;
+        rk3588/h264)  echo "mpph264enc|bps|zero-copy-pkt header-mode qp-max gop" ;;
+        rk3588/h265)  echo "mpph265enc|bps|zero-copy-pkt header-mode qp-max gop width height" ;;
         n100/h264)    echo "qsvh264enc|kbps|rate-control target-usage low-latency" ;;
         n100/h265)    echo "qsvh265enc|kbps|gop-size rate-control target-usage low-latency" ;;
         *) return 1 ;;
@@ -68,8 +68,8 @@ hal_prop_values() {
         generic/h265) echo "speed-preset=2 key-int-max=60" ;;
         jetson/h264)  echo "control-rate=1 maxperf-enable=true insert-sps-pps=true" ;;
         jetson/h265)  echo "control-rate=1 iframeinterval=60 preset-level=4 maxperf-enable=true insert-sps-pps=true" ;;
-        rk3588/h264)  echo "zero-copy-pkt=0 qp-max=51 gop=120" ;;
-        rk3588/h265)  echo "zero-copy-pkt=0 qp-max=51 gop=120 width=1920 height=1080" ;;
+        rk3588/h264)  echo "zero-copy-pkt=0 header-mode=each-idr qp-max=51 gop=120" ;;
+        rk3588/h265)  echo "zero-copy-pkt=0 header-mode=each-idr qp-max=51 gop=120 width=1920 height=1080" ;;
         n100/h264)    echo "rate-control=1 target-usage=7 low-latency=true" ;;
         n100/h265)    echo "gop-size=60 rate-control=1 target-usage=7 low-latency=true" ;;
         *) echo "" ;;

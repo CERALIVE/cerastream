@@ -40,6 +40,9 @@ fn rk3588_profile_matches_fixtures() {
     let p = Rk3588;
     assert_eq!(p.h265_encoder().element, "mpph265enc");
     assert_eq!(p.h264_encoder().element, "mpph264enc");
+    for encoder in [p.h264_encoder(), p.h265_encoder()] {
+        assert!(encoder.has_property("header-mode", "each-idr"));
+    }
 
     assert_eq!(p.h265_encoder().bitrate.element_name, "venc_bps");
     assert_eq!(p.h265_encoder().bitrate.unit, BitrateUnit::BitsPerSecond);
@@ -47,7 +50,7 @@ fn rk3588_profile_matches_fixtures() {
     assert_eq!(p.h264_encoder().bitrate.gobject_property, "bitrate");
 
     // Fixture: tests/fixtures/pipelines/rk3588/h265_hdmi_1080p
-    //   mpph265enc zero-copy-pkt=0 qp-max=51 gop=120 width=1920 height=1080 name=venc_bps
+    //   mpph265enc zero-copy-pkt=0 header-mode=each-idr qp-max=51 gop=120 width=1920 height=1080 name=venc_bps
     let e = p.h265_encoder();
     assert!(e.has_property("zero-copy-pkt", "0"));
     assert!(e.has_property("qp-max", "51"));

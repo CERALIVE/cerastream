@@ -1,7 +1,7 @@
 # elements (index: factory [name=…] [role=…] props…)
 #0 fallbackswitch name=video_switch auto-switch=false timeout=200000000
 #1 queue
-#2 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
+#2 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=60
 #3 h265parse config-interval=-1
 #4 mpegtsmux name=mux role=mux alignment=7
 #5 appsink name=appsink role=program_sink

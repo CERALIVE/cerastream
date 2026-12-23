@@ -13,7 +13,7 @@
 #11 capsfilter caps=video/x-raw(memory:DMABuf),format=NV12
 #12 textoverlay name=overlay role=overlay text='' valignment=top halignment=right font-desc="Monospace, 5"
 #13 queue
-#14 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr qp-max=51 gop=60
+#14 mpph265enc name=venc_bps role=encoder zero-copy-pkt=0 rc-mode=cbr header-mode=each-idr qp-max=51 gop=60
 #15 h265parse config-interval=-1
 #16 queue max-size-time=10000000000 max-size-buffers=1000 max-size-bytes=41943040
 #17 aacparse

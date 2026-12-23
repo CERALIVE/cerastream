@@ -42,6 +42,11 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   video track. On air, the program goes to the black standby leg, the bitrate floor
   applies, and the embedded-audio switch falls back to silence. Off air, what the operator
   chose stays up.
+- Before selecting black, the switch uses the last on-air SRT format for
+  compatible limited or unspecified-range pictures, including black already
+  queued. This avoids changing the encoder format just for standby. Without
+  a compatible picture, including full-range video, black keeps its limited
+  BT.709 format. The returning publisher always supplies its own format.
 - **Rebuilt** once per loss and at most once a second. The old unit must confirm its close
   before the next one is built, and nothing it still sends can reach the program. A
   publisher that comes back and leaves again is a new loss: an RK3588 decoder kept across

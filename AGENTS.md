@@ -43,7 +43,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | Build and platform prerequisites | [BUILD](docs/agents/build.md) |
 | Hardware identity detection [EXISTS] | [Identity detection](docs/adding-a-platform.md#identity-detection-exists) |
 | Static HAL [PARTIAL] | [Delegated layers](docs/adding-a-platform.md#staged-layer-model) |
-| Codec parser, media type and wire ID [EXISTS] | `crates/cerastream-core/src/graph/codec.rs`; use `VideoCodec::info()` for mappings |
+| Codecs [EXISTS] | `VideoCodec::info()` in `crates/cerastream-core/src/graph/codec.rs`; [IDR headers](docs/notes/keyframe-routing.md) |
 | Preview splice scaler [EXISTS] | `PreviewEncoderSpec.scaler` via `engine/preview_encode.rs` to `PreviewLegSpec.scaler` |
 | Release packaging [EXISTS] | [Target-suite .deb](docs/agents/the-release-deb-is-built-in-the-target-suite.md) |
 | Live bitrate limits | [Feedback](docs/notes/transport-bitrate-feedback.md) |
@@ -63,7 +63,7 @@ Read the [contracts](docs/agents/README.md) and [picture, standby and preset rul
 | UVC | [Modes](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
 | Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
-| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest return](docs/notes/rtmp-srt-pull.md) |
+| SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [standby color and return](docs/notes/rtmp-srt-pull.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Apply, manual picks, standby and Restore | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
