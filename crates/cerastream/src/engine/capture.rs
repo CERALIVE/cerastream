@@ -1,6 +1,8 @@
 //! Capture-source resolution (intent -> `InputKind`) and capture-leg assembly,
 //! extracted from the engine facade (E5, no behavior change).
 
+use std::time::Instant;
+
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -462,24 +464,24 @@ pub(crate) fn probe_capture_leg_spec(
     timeout: std::time::Duration,
     owner: Option<&CaptureRelease>,
 ) -> Result<LegReadiness, EngineError> {
-    run_capture_probe(build_capture_probe(leg)?, timeout, owner, None)
+    let probe = build_capture_probe(leg)?;
+    run_capture_probe(probe, Instant::now() + timeout, owner, None)
 }
 
 pub(super) fn probe_start_leg(
     leg: &GraphSpec,
     owner: Option<&CaptureRelease>,
     cancelled: &dyn Fn() -> bool,
-    deadline: std::time::Instant,
+    deadline: Instant,
 ) -> Result<LegReadiness, EngineError> {
     let probe = build_capture_probe(leg)?;
     if cancelled() {
         return Err(EngineError::StartCancelled);
     }
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining.is_zero() {
+    if Instant::now() >= deadline {
         return Ok(LegReadiness::Unavailable(CaptureCause::NegotiationFailed));
     }
-    run_capture_probe(probe, remaining, owner, Some(cancelled))
+    run_capture_probe(probe, deadline, owner, Some(cancelled))
 }
 
 fn build_capture_probe(leg: &GraphSpec) -> Result<(gst::Pipeline, gst_app::AppSink), EngineError> {
@@ -532,15 +534,18 @@ fn build_capture_probe(leg: &GraphSpec) -> Result<(gst::Pipeline, gst_app::AppSi
 
 fn run_capture_probe(
     (pipeline, appsink): (gst::Pipeline, gst_app::AppSink),
-    timeout: std::time::Duration,
+    probe_end: Instant,
     owner: Option<&CaptureRelease>,
     start_cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<LegReadiness, EngineError> {
-    use std::time::Instant;
-    let probe_end = Instant::now() + timeout;
+    let timeout = probe_end.saturating_duration_since(Instant::now());
     let end = owner.and_then(CaptureRelease::build_deadline);
     let start = start_cancelled.is_some();
     let (readiness, released) = observe_then_close(&pipeline, owner, move |pipeline| {
+        // A guarded worker can still have graph time after Start's probe expired.
+        if start && Instant::now() >= probe_end {
+            return LegReadiness::Unavailable(CaptureCause::NegotiationFailed);
+        }
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
         let sample_received = reached_playing && {
             let timeout = if start {
@@ -914,14 +919,19 @@ mod tests {
         };
         let control = camera("width=160,height=120");
         assert!(matches!(
-            run_capture_probe(control, START_PROBE_TIMEOUT, None, None),
+            run_capture_probe(control, Instant::now() + START_PROBE_TIMEOUT, None, None),
             Ok(LegReadiness::Playable)
         ));
         let wrong = camera("width=320,height=240");
         let start = std::time::Instant::now();
         let end = start + START_PROBE_TIMEOUT + Duration::from_millis(750);
         let owner = CaptureRelease::building(end, None);
-        let result = run_capture_probe(wrong, START_PROBE_TIMEOUT, Some(&owner), None);
+        let result = run_capture_probe(
+            wrong,
+            Instant::now() + START_PROBE_TIMEOUT,
+            Some(&owner),
+            None,
+        );
         let finished = std::time::Instant::now();
         assert!(owner.release_all());
         assert!(

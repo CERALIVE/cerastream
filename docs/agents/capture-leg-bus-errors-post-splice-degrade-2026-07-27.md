@@ -95,7 +95,10 @@ Live rejoins keep their shorter wait.
 On a fresh switching Start, a `negotiation_failed` result for an explicitly
 picked libuvc camera with a verified USB attachment permits one more probe.
 Check cancellation, ownership and the attachment again. Both probes share
-one deadline, capped by the graph build deadline. Log the Start probe's
+one deadline, capped by the graph build deadline. Check the absolute probe
+deadline again in the worker immediately before PLAYING. A queued retry
+that expires keeps the negotiation refusal without opening the camera.
+Log the Start probe's
 GStreamer error and source before classification. Never infer the cause
 from the text or substitute another input for a failed pick.
 
