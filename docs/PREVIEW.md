@@ -50,6 +50,19 @@ and viewers recovering from a broadcast overrun start on a keyframe without
 inheriting another viewer's position. Only a new decoder configuration starts
 a new timeline on an open socket.
 
+### Camera presence during open
+
+During an idle libuvc open, the kernel can remove the video node before
+the pipeline reaches PLAYING. A device query in that interval can leave
+the camera marked lost even after pictures arrive. Inventory checks the
+verified USB attachment on every query, both during open and while the
+preview runs. A successful activation cannot put an unplugged camera back
+on the list. A replacement at the same address must be discovered in its
+own right. Hiding a stale row does not release the pipeline. Start still
+waits for preview release.
+
+### Preview teardown
+
 Idle-preview teardown owns one NULL worker across retries, releases its pipeline
 reference before acknowledgement, and joins completed cleanup before reporting
 success. The director retains a timed-out pipeline rather than dropping it and

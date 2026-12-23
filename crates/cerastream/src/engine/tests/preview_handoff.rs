@@ -1,5 +1,105 @@
 use super::*;
 
+#[test]
+fn list_devices_keeps_the_camera_while_idle_preview_opens() {
+    if !in_own_process(
+        module_path!(),
+        "list_devices_keeps_the_camera_while_idle_preview_opens",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let camera = bench(fixture.root());
+    let engine = Arc::new(engine_with(&fixture, vec![camera]));
+    engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+    let before = engine.list_devices_result().devices;
+    assert!(before.iter().any(|row| row.input_id == A));
+    let observer = Arc::clone(&engine);
+    let (send, receive) = std::sync::mpsc::channel();
+    BUS.lock().as_mut().unwrap().on_open = Some(Box::new(move || {
+        // The driver has detached, but the preview cannot finish PLAYING yet.
+        *observer.device_registry_guard() = registry_with_devices(vec![]);
+        send.send(observer.list_devices_result().devices).unwrap();
+        replace_a_by_twin();
+        send.send(observer.list_devices_result().devices).unwrap();
+    }));
+
+    assert_eq!(
+        engine.preview_leg.activate(Some(A)),
+        PreviewActivation::Active
+    );
+    assert_eq!(receive.try_recv().unwrap(), before);
+    assert!(receive.try_recv().unwrap().is_empty(), "replacement");
+    assert!(
+        engine.list_devices_result().devices.is_empty(),
+        "active twin"
+    );
+    engine.preview_leg.deactivate();
+    assert!(engine.list_devices_result().devices.is_empty());
+}
+
+#[test]
+fn unplug_during_open_stays_absent_after_activation() {
+    if !in_own_process(
+        module_path!(),
+        "unplug_during_open_stays_absent_after_activation",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let camera = bench(fixture.root());
+    let engine = engine_with(&fixture, vec![camera]);
+    engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+    let registry = engine.device_registry();
+    BUS.lock().as_mut().unwrap().on_open = Some(Box::new(move || {
+        *registry.lock().unwrap() = registry_with_devices(vec![]);
+        unplug_a();
+    }));
+    assert_eq!(
+        engine.preview_leg.activate(Some(A)),
+        PreviewActivation::Active
+    );
+    assert!(
+        engine.list_devices_result().devices.is_empty(),
+        "unplug during open"
+    );
+    engine.preview_leg.deactivate();
+    assert!(engine.list_devices_result().devices.is_empty());
+}
+
+#[test]
+fn active_preview_lists_the_camera_until_unplug_or_stop() {
+    if !in_own_process(
+        module_path!(),
+        "active_preview_lists_the_camera_until_unplug_or_stop",
+    ) {
+        return;
+    }
+    for unplug in [false, true] {
+        let fixture = Fixture::new();
+        let camera = bench(fixture.root());
+        let engine = engine_with(&fixture, vec![camera]);
+        engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+        let before = engine.list_devices_result().devices;
+        assert!(before.iter().any(|row| row.input_id == A));
+        assert_eq!(
+            engine.preview_leg.activate(Some(A)),
+            PreviewActivation::Active
+        );
+        *engine.device_registry_guard() = registry_with_devices(vec![]);
+        assert_eq!(engine.list_devices_result().devices, before);
+        if unplug {
+            unplug_a();
+            assert!(
+                engine.list_devices_result().devices.is_empty(),
+                "unplug after activation"
+            );
+        }
+        engine.preview_leg.deactivate();
+        assert!(engine.list_devices_result().devices.is_empty());
+    }
+}
+
 /// The viewer opened A, detaching its video node. Only HDMI remains committed.
 fn previewing(fixture: &Fixture) -> (Engine, DiscoveredDevice) {
     let hdmi = hdmi_capture_size::Hdmi::static_type();

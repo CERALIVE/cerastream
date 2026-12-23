@@ -52,6 +52,7 @@ struct Bus {
     /// Each `libuvch264src` start: its selector and the port it opened.
     opens: Vec<(Option<String>, Option<&'static str>)>,
     built: usize,
+    on_open: Option<Hook>,
     /// Runs once, when the camera of this open (by index) closes.
     on_close: Option<(usize, Hook)>,
     /// Runs once, when this camera element (by index) is built: after the last
@@ -432,6 +433,7 @@ mod camera {
                     return Err(gst::StateChangeError);
                 }
                 *self.open.lock() = Some(open);
+                super::run_hook(|bus| bus.on_open.take());
             }
             let done = self.parent_change_state(step);
             if step == gst::StateChange::PausedToReady {

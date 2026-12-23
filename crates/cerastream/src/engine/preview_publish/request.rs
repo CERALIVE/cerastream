@@ -12,7 +12,7 @@ use PreviewSourceFailure::{SourceOrientationUnavailable as Refused, SourceUnavai
 pub(crate) struct IdleKey {
     pub id: String,
     pub identity: Option<String>,
-    pub(super) kind: InputKind,
+    pub(in crate::engine) kind: InputKind,
     pub(super) adjusted: Overrides,
     orientation: Option<SourceOrientation>,
     pub(super) exact: Option<orientation::ExactMode>,
