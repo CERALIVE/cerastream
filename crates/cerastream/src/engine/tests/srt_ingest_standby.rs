@@ -693,6 +693,68 @@ async fn refused_return(rate: gst::Element, cleanup: impl FnOnce(gst::Element)) 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn same_colour_portrait_return_never_changes_encoder_format() {
+    let mut gateway = Gateway::publishing();
+    let program = Program::start(&gateway).await;
+    let sink = program.in_session(|session| {
+        session
+            .encoder
+            .as_ref()
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+    });
+    let initial = sink.current_caps().unwrap();
+    let (tx, events) = mpsc::channel();
+    sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::EventView::Caps(event)) = info.event().map(|e| e.view()) {
+            let _ = tx.send(event.caps_owned());
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let (tx, frames) = mpsc::channel();
+    sink.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let caps = pad.current_caps().unwrap();
+        let video = gstreamer_video::VideoInfo::from_caps(&caps).unwrap();
+        let image = info.buffer().unwrap().map_readable().unwrap();
+        let y = video.height() as usize / 2 * video.stride()[0] as usize;
+        let center = y + video.width() as usize / 2;
+        let chroma = [image[video.offset()[1]], image[video.offset()[2]]];
+        let _ = tx.send(([image[y], image[center]], chroma, caps));
+        gst::PadProbeReturn::Ok
+    });
+    let next = |target| {
+        let deadline = std::time::Instant::now() + BOUND;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let (pixels, chroma, caps) = frames.recv_timeout(left).unwrap();
+            if pixels == target {
+                assert_eq!(chroma, [128; 2]);
+                return caps;
+            }
+        }
+    };
+    let wide = next([235, 235]);
+    gateway.leave();
+    let black = next([16, 16]);
+    assert!(gateway.publish_size(H264_WITH_SOUND, (180, 320)));
+    let portrait = next([16, 235]);
+    program.stop().await;
+    assert_eq!(wide, initial);
+    assert_eq!(portrait, initial);
+    let mut last = initial.clone();
+    let mut changes = Vec::new();
+    for caps in events.try_iter() {
+        if !last.is_strictly_equal(&caps) {
+            changes.push(caps.clone());
+            last = caps;
+        }
+    }
+    assert!(changes.is_empty(), "encoder changed format: {changes:?}");
+    assert_eq!(black, initial);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn picture_shape_survives_a_portrait_publisher_return() {
     let mut gateway = Gateway::publishing();
     let mut request = params("srt");
@@ -702,7 +764,7 @@ async fn picture_shape_survives_a_portrait_publisher_return() {
         .await
         .unwrap();
     // Program fields stay fixed. Source metadata is not interchangeable:
-    // the SD publisher is BT.601, the HD publisher and standby are BT.709.
+    // black matches the SD publisher (BT.601), then HD returns as BT.709.
     let output = "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1280,height=720,framerate=30/1,interlace-mode=progressive,multiview-mode=mono";
     let publisher = |color| {
         format!(
@@ -711,9 +773,7 @@ async fn picture_shape_survives_a_portrait_publisher_return() {
         .parse::<gst::Caps>()
         .unwrap()
     };
-    let standby = format!("{output},colorimetry=bt709")
-        .parse::<gst::Caps>()
-        .unwrap();
+    let standby = publisher("bt601");
     let (initial, picture) = frames.recv_timeout(BOUND).unwrap();
     assert_eq!(picture, [235; 3]);
     assert_eq!(initial, publisher("bt601"));

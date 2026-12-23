@@ -711,6 +711,29 @@ fn wire_codec_maps_1to1_and_defaults_by_platform() {
 }
 
 #[test]
+fn rk3588_program_supplies_fresh_headers_even_if_the_parser_loses_its_cache() {
+    for (codec, parser) in [
+        (WireVideoCodec::H264, "h264parse"),
+        (WireVideoCodec::H265, "h265parse"),
+    ] {
+        let mut params = race_start_params();
+        params.codec = Some(codec);
+        let rk = resolve_session_encode(HardwareKind::Rk3588, &params).unwrap();
+        let tail = build_encode_tail_spec(&rk.base, rk.video).unwrap();
+        let encoder = tail.role_index(Role::Encoder).unwrap();
+        let link = tail.links.iter().find(|link| link.from == encoder).unwrap();
+        let parse = &tail.elements[link.to];
+        assert_eq!(parse.factory, parser);
+        assert_eq!(parse.prop_value("config-interval"), Some("-1"));
+        assert_eq!(
+            tail.elements[encoder].prop_value("header-mode"),
+            Some("each-idr"),
+            "{parser} needs fresh parameter sets after renegotiation"
+        );
+    }
+}
+
+#[test]
 fn encode_tail_spec_uses_codec_parser_and_preserves_terminal_shape() {
     let generic = resolve_session_encode(HardwareKind::Generic, &race_start_params()).unwrap();
     let tail = build_encode_tail_spec(&generic.base, generic.video).unwrap();

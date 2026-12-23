@@ -10,7 +10,12 @@ pub static LAYER: Layer = Layer {
             Slot::Encode(Codec::H264),
             Decl::Provide(Provider::Element(ElementDecl {
                 factory: "mpph264enc",
-                static_props: &[("zero-copy-pkt", "0"), ("qp-max", "51"), ("gop", "120")],
+                static_props: &[
+                    ("zero-copy-pkt", "0"),
+                    ("header-mode", "each-idr"),
+                    ("qp-max", "51"),
+                    ("gop", "120"),
+                ],
                 bitrate: Some(MPP_BPS),
                 input_formats: &["NV12"],
                 needs_scaler: false,
@@ -22,6 +27,7 @@ pub static LAYER: Layer = Layer {
                 factory: "mpph265enc",
                 static_props: &[
                     ("zero-copy-pkt", "0"),
+                    ("header-mode", "each-idr"),
                     ("qp-max", "51"),
                     ("gop", "120"),
                     ("width", "1920"),
