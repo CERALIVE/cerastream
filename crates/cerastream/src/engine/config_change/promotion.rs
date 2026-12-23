@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::change_policy::KnownGoodTarget;
+use gstreamer::prelude::ElementExt;
 
 impl Session {
     pub(in crate::engine) fn preset_owner(&self) -> Option<String> {
@@ -80,7 +81,7 @@ impl Engine {
     }
 
     pub(super) fn confirm_live_candidate(&self) {
-        let (owner, active, order, poll, mut candidate) = {
+        let (owner, active, order, bus, mut candidate) = {
             let inner = self.inner.lock();
             let Some(s) = inner.session.as_ref() else {
                 return;
@@ -95,12 +96,21 @@ impl Engine {
                 s.picture.graph.clone(),
                 s.active.clone(),
                 inner.intent.camera_order,
-                s.reserve_sources(),
+                s.pipeline.bus(),
                 candidate,
             )
         };
-        if let Some(poll) = poll {
-            poll.poll();
+        // The rebind tick is fenced during Apply. A destructive read without
+        // dispatch would strand an inactive loss until the proof timed out.
+        if let Some(bus) = bus {
+            let router = crate::engine::capture_rebind::bus_error::CaptureErrorRouter::new(
+                Arc::clone(&self.inner),
+                bus,
+            )
+            .with_kept(Arc::clone(&self.kept_capture));
+            for notice in router.dispatch_losses() {
+                self.publish(notice);
+            }
         }
         let mut selected = candidate.params.clone();
         selected.input_id = Some(active.clone());

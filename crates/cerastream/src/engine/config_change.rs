@@ -26,7 +26,7 @@
 //!                                  ┌─────▼────┐  ┌────▼───────▼────┐
 //!                                  │ reverted │  │ rollback_failed │
 //!                                  └──────────┘  └─────────────────┘
-//!                                                   engine → Idle
+//!                                              live unconfirmed or Idle
 //! ```
 //!
 //! Four properties are load-bearing, and each has a named test:
@@ -44,9 +44,9 @@
 //!    same gate this process lifetime. With no such config, a failure goes STRAIGHT
 //!    to `rollback_failed` — restarting against never-proven params would just be a
 //!    second guess dressed up as a recovery.
-//! 3. **Exactly ONE rollback attempt.** If the restore also fails, the engine goes
-//!    Idle and says so. A retry loop would hold the capture device hostage for an
-//!    unbounded time and destroy the worst-case bound.
+//! 3. **At most ONE rollback attempt.** Retain a viable graph without
+//!    confirmation rather than interrupt it for another attempt. Without a
+//!    viable graph after rollback the engine goes Idle.
 //! 4. **Every phase is bounded**, so the whole transaction has a worst-case bound
 //!    the CeraUI-side orchestrator sizes its own timeout from — see
 //!    [`super::change_policy::ChangeDeadlines`].
@@ -718,9 +718,8 @@ impl Engine {
         }
     }
 
-    /// The single rollback attempt. Never a loop: if the restore also fails the
-    /// engine goes Idle and reports it, because a stopped stream the operator can
-    /// see is better than an unbounded fight for the capture device.
+    /// The single rollback attempt. Keep an unconfirmed live restoration
+    /// on air, but never call it Reverted or start a second rollback.
     async fn rollback(
         &self,
         attempt_id: &str,

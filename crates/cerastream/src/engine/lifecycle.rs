@@ -127,6 +127,24 @@ fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
     }
 }
 
+fn start_notices(session: &Session) -> Vec<Event> {
+    let context = session.rebind.as_ref();
+    let selected = context.and_then(|ctx| ctx.degraded_selected.as_deref());
+    session
+        .degraded_inputs
+        .iter()
+        .map(|id| {
+            let cause = context.and_then(|ctx| ctx.capture_causes.get(id).copied());
+            let why = start_degradation_reason(cause);
+            if selected == Some(id.as_str()) {
+                capture_degraded_selected_notice(id, why, cause)
+            } else {
+                capture_degraded_notice(id, why, cause)
+            }
+        })
+        .collect()
+}
+
 async fn play_graph(
     pipeline: gst::Pipeline,
     verified: Option<Arc<super::mic_routes::CaptureRelease>>,
@@ -598,19 +616,8 @@ impl Engine {
         );
         self.audio_meter_confirm_stream(true);
 
-        // A signal-less leg degraded at start: the stream reached PLAYING on the
-        // remaining legs, so surface each dropped input as a non-fatal notice
-        // (degraded, not dead) once the streaming status is out.
-        let degraded = session.degraded_inputs.clone();
-        let degraded_selected = session
-            .rebind
-            .as_ref()
-            .and_then(|c| c.degraded_selected.clone());
-        let capture_causes = session
-            .rebind
-            .as_ref()
-            .map(|context| context.capture_causes.clone())
-            .unwrap_or_default();
+        // Publish both preflight and last-moment losses after Streaming.
+        let mut notices = start_notices(&session);
         #[cfg(test)]
         {
             let barrier = self.start_commit_barrier.lock().take();
@@ -628,15 +635,21 @@ impl Engine {
             }
         }
         {
-            let mut inner = self.inner.lock();
-            if cancelled() {
-                drop(inner);
-                self.retire_failed_start(session, launch);
-                return Err(EngineError::StartCancelled);
-            }
-            if launch.owns_identity() {
-                if !session.picture.reserve_start() {
+            let mut inner = loop {
+                let inner = self.inner.lock();
+                if cancelled() {
                     drop(inner);
+                    self.retire_failed_start(session, launch);
+                    return Err(EngineError::StartCancelled);
+                }
+                if !launch.owns_identity() || session.picture.reserve_start() {
+                    break inner;
+                }
+                drop(inner);
+                // Drain the one final watch sample and errors racing reservation.
+                // Each pass consumes a notice or removes an open. No new poll,
+                // wait, or replacement is allowed on a fresh Start.
+                if !session.reconcile_start_losses(&mut notices) {
                     return Err(self
                         .fail_built(
                             EngineError::Internal("program revoked before Start".into()),
@@ -645,6 +658,8 @@ impl Engine {
                         )
                         .await);
                 }
+            };
+            if launch.owns_identity() {
                 self.known_good
                     .lock()
                     .propose_target(super::change_policy::KnownGoodTarget {
@@ -697,14 +712,8 @@ impl Engine {
             inner.rebuild_cancel = None;
             self.publish_lifecycle(&inner, status);
         }
-        for input in &degraded {
-            let capture_cause = capture_causes.get(input).copied();
-            let why = start_degradation_reason(capture_cause);
-            if degraded_selected.as_deref() == Some(input.as_str()) {
-                self.publish(capture_degraded_selected_notice(input, why, capture_cause));
-            } else {
-                self.publish(capture_degraded_notice(input, why, capture_cause));
-            }
+        for notice in notices {
+            self.publish(notice);
         }
 
         Ok(StartResult {

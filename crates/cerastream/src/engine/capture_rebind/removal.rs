@@ -29,6 +29,7 @@ fn try_stream<T>(pad: &gst::Pad, work: impl FnOnce() -> T) -> Option<T> {
 
 struct Removal {
     leg: Leg,
+    identity: Option<String>,
     working: Mutex<()>,
     idle: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     flushing: std::sync::Once,
@@ -38,9 +39,10 @@ struct Removal {
 pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>);
 
 impl Removals {
-    pub(super) fn keep(&self, leg: Leg) {
+    pub(super) fn keep(&self, leg: Leg, identity: Option<String>) {
         self.0.lock().push(Arc::new(Removal {
             leg,
+            identity,
             working: Mutex::new(()),
             idle: Mutex::default(),
             flushing: std::sync::Once::new(),
@@ -84,11 +86,26 @@ impl Removals {
     // woken by the old sink's flush one supervision slice to return. No lock,
     // native opening, engine reference or permission to unlink crosses this
     // wait. A blocked downstream consumer just leaves the old open in custody.
-    fn handoff(&self, present: &[DiscoveredDevice]) {
+    fn handoff<T>(&self, present: &[DiscoveredDevice], admit: impl Fn() -> Option<T>) {
         let due = Instant::now() + std::time::Duration::from_millis(20);
         let pending = self.0.lock().clone();
         for r in pending {
-            if present.iter().any(|d| d.id == r.leg.id) {
+            // The same route can return under a new node before its old
+            // push unwinds. Match both forms of return that plan_rejoins uses.
+            if present.iter().any(|d| {
+                d.id == r.leg.id || r.identity.is_some() && stable_identity(d) == r.identity
+            }) {
+                // A provisional graph queued custody without touching the
+                // native pad. Arm its idle signal before the first live wait.
+                if !r.flushing.is_completed() {
+                    let Some(_working) = r.working.try_lock() else {
+                        continue;
+                    };
+                    let Some(_step) = admit() else { return };
+                    if !r.wake_inactive() {
+                        continue;
+                    }
+                }
                 let idle = r.idle.lock().take();
                 if let Some(idle) = idle {
                     let _ = idle.recv_timeout(due.saturating_duration_since(Instant::now()));
@@ -104,7 +121,7 @@ impl Removals {
 }
 
 impl Removal {
-    fn detach(&self) -> bool {
+    fn wake_inactive(&self) -> bool {
         let pad = &self.leg.sink_pad;
         // Selecting a successor cancels *its* clock, not the old sink's.
         // Only the permanently retired, now inactive sink consumes this
@@ -132,6 +149,14 @@ impl Removal {
                 });
             }
         }
+        true
+    }
+
+    fn detach(&self) -> bool {
+        if !self.wake_inactive() {
+            return false;
+        }
+        let pad = &self.leg.sink_pad;
         try_stream(pad, || {
             let Some(target) = pad.parent_element() else {
                 return !pad.is_linked();
@@ -184,7 +209,7 @@ impl Removal {
 
 impl Engine {
     pub(super) fn retry_removals(&self, present: &[DiscoveredDevice]) {
-        let prior = {
+        let (pipeline, removals) = {
             let inner = self.inner.lock();
             if inner.change_in_flight || inner.operator_stop_matched() {
                 return;
@@ -192,26 +217,21 @@ impl Engine {
             let Some(s) = inner.session.as_ref() else {
                 return;
             };
-            s.picture.removals.clone()
-        };
-        prior.handoff(present);
-        let (pipeline, removals, _registration) = {
-            let inner = self.inner.lock();
-            if inner.change_in_flight || inner.operator_stop_matched() {
-                return;
-            }
-            let Some(session) = inner.session.as_ref() else {
-                return;
-            };
-            let removals = &session.picture.removals;
+            let removals = &s.picture.removals;
             if removals.0.lock().is_empty() {
                 return;
             }
-            let Some(job) = session.native.steps().open() else {
-                return;
-            };
-            (session.pipeline.clone(), removals.clone(), job)
+            (s.pipeline.clone(), removals.clone())
         };
+        let admit = || {
+            let inner = self.inner.lock();
+            if inner.change_in_flight {
+                return None;
+            }
+            crate::engine::composition::admit_edit_step(&inner, &pipeline, CutIn::Camera).ok()
+        };
+        removals.handoff(present, admit);
+        let Some(_registration) = admit() else { return };
         removals.service(&pipeline, Some(&self.kept_capture), || {
             crate::engine::composition::admit_edit_step(
                 &self.inner.lock(),
@@ -220,5 +240,88 @@ impl Engine {
             )
             .ok()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::capture_resilience_tests::{streaming_engine, teardown_live_session};
+    use cerastream_core::sources::{DeviceRegistry, NullSink};
+
+    #[test]
+    fn renumbered_camera_gets_the_same_push_handoff_as_a_same_node_return() {
+        gst::init().unwrap();
+        let camera = |id: &str| {
+            let mut device = DiscoveredDevice::video(id, id);
+            device.serial = Some("serial-C".into());
+            device
+        };
+        let rear = DiscoveredDevice::video("rear", "rear");
+        let (engine, _) = streaming_engine(vec![camera("front"), rear.clone()]);
+        let registry = |devices: Vec<DiscoveredDevice>| {
+            let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+            let now = Instant::now();
+            for d in devices {
+                registry.observe_added(d, now);
+            }
+            registry.flush(now);
+            *engine.device_registry_guard() = registry;
+        };
+        let (pad, removals) = {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            session.arm_picture(false).unwrap();
+            session.picture.graph.state.lock().provisional = false;
+            (
+                session.leg_pad("front").unwrap().clone(),
+                session.picture.removals.clone(),
+            )
+        };
+        // Hold the exact retired sink past both registry edges. No camera
+        // may open against it. Supply the push receipt independently of
+        // wall time and check which return consumes that one-shot signal.
+        let tick =
+            || std::thread::scope(|s| s.spawn(|| engine.capture_rebind_tick()).join().unwrap());
+        let held = pad.stream_lock();
+        registry(vec![rear.clone()]);
+        tick();
+        let old = removals.0.lock()[0].clone();
+        let (sent, idle) = std::sync::mpsc::channel();
+        sent.send(()).unwrap();
+        *old.idle.lock() = Some(idle);
+        tick();
+        assert!(
+            old.idle.lock().is_some(),
+            "an unrelated camera spent the handoff"
+        );
+        registry(vec![rear, camera("moved-c")]);
+        tick();
+        let consumed = old.idle.lock().is_none();
+        assert!(removals.holds("front"));
+        assert!(engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .leg_pad("moved-c")
+            .is_none());
+        drop(held);
+        engine.capture_rebind_tick();
+        let rejoined = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .leg_pad("moved-c")
+            .is_some();
+        teardown_live_session(&engine);
+        assert!(rejoined && !removals.holds("front"));
+        assert!(
+            consumed,
+            "moved-c skipped the pending push handoff for serial-C on front"
+        );
     }
 }

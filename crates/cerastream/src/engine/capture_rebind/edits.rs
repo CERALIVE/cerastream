@@ -171,7 +171,7 @@ impl CameraEdits {
         session.picture.graph.forget(&session.legs[pos].sink_pad);
         if unlink && session.switch.is_some() && session.picture.graph.armed() {
             let removals = session.picture.removals.clone();
-            removals.keep(session.legs.remove(pos));
+            removals.keep(session.legs.remove(pos), session.remembered_identity(id));
             if !session.picture.graph.state.lock().provisional {
                 self.0.push(Edit::Release {
                     _admitted: admitted,

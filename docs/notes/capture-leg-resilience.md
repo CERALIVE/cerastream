@@ -4,6 +4,11 @@ The [program picture contract](../agents/picture.md) supersedes the earlier
 name-only routing and production-counter checks for switched inputs. A late
 error belongs to the old open even when its replacement has the same name.
 The stream can remain live without accepting an unconfirmed settings change.
+An inactive input's error, EOS or HDMI change cannot start failover on a
+healthy selection. A pending change for one camera does not invalidate a
+different camera's completed rejoin. During a composition, a secondary
+signal change and a primary fault can arrive in one bus dispatch. The
+primary still enters recovery and starts the suspension grace period.
 
 ## Capture-failover internal transaction (2026-09-23) [PARTIAL]
 

@@ -490,9 +490,10 @@ pub(crate) fn bus_loop(
                     err.error(),
                     err.debug()
                 );
-                let publish = capture_errors.route(msg.src(), &err.error().to_string());
-                if let (Some(bus), Some(event)) = (&bus, publish) {
-                    bus.publish(event);
+                for event in capture_errors.route_events(msg.src(), &err.error().to_string()) {
+                    if let Some(bus) = &bus {
+                        bus.publish(event);
+                    }
                 }
             }
             // A program EOS that was not contained by a capture boundary is

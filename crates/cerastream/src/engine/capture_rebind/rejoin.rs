@@ -161,7 +161,7 @@ impl Engine {
         let failed = owner
             .as_ref()
             .zip(leg.as_ref())
-            .is_some_and(|(g, l)| !g.commit_open(&l.sink_pad));
+            .is_some_and(|(g, l)| !g.commit_open(&l.sink_pad, &job.route_id, &job.device.id));
         if stale || failed {
             if let Some((graph, l)) = owner.as_ref().zip(leg.as_ref()) {
                 graph.forget(&l.sink_pad);

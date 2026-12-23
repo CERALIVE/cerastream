@@ -123,8 +123,9 @@ impl State {
         let Some(input) = self.selected.and_then(|o| self.inputs.get(&o)) else {
             return false;
         };
+        // The original pick has the whole startup window for its first frame.
         self.crossing
-            .or(self.switched_at)
+            .or(self.switched_at.filter(|_| self.settling))
             .is_some_and(|t| now.saturating_duration_since(t) > input.progress.window)
     }
 }

@@ -8,8 +8,12 @@ use parking_lot::Mutex;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[path = "program_offscreen.rs"]
+mod offscreen;
 #[path = "program_outcomes.rs"]
 mod outcomes;
+#[path = "program_presets.rs"]
+mod presets;
 
 #[derive(Default)]
 struct Film {

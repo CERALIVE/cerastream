@@ -64,16 +64,16 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn clear(&self) -> bool {
-        !self.ended
-            && !self.retired
-            && !self.pending
-            && self.readers == 0
-            && self.changed.is_empty()
-            && !self
+    pub(super) fn has_losses(&self) -> bool {
+        !self.changed.is_empty()
+            || self
                 .inputs
                 .values()
                 .any(|i| !i.joining && i.failed.is_some())
+    }
+
+    pub(super) fn clear(&self) -> bool {
+        !self.ended && !self.retired && !self.pending && self.readers == 0 && !self.has_losses()
     }
 
     pub(super) fn started(&self) -> bool {
@@ -203,12 +203,16 @@ impl Watch {
         }
     }
 
-    pub(super) fn commit_open(&self, pad: &gst::Pad) -> bool {
+    pub(super) fn commit_open(&self, pad: &gst::Pad, route: &str, device: &str) -> bool {
         let Some(open) = self.token(pad) else {
             return false;
         };
         let mut state = self.state.lock();
-        if state.readers != 0 || state.retired || !state.changed.is_empty() {
+        if state.readers != 0
+            || state.retired
+            || state.changed.contains_key(route)
+            || state.changed.contains_key(device)
+        {
             return false;
         }
         let Some(input) = state.inputs.get_mut(&open) else {
@@ -296,6 +300,11 @@ impl Selection {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| invalid("revision exhausted"))?;
+            // Only a real replacement of the launch grant starts the spare's
+            // short progress check. Losing an off-air leg is not a cut.
+            if state.provisional && state.selected.is_some_and(|old| old != open) {
+                state.settling = true;
+            }
             state.selected = Some(open);
             state.cut = state.raw;
             state.crossing = None;

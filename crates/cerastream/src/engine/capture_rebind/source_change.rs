@@ -106,6 +106,21 @@ impl Session {
         Some(Read { graph, watches })
     }
 
+    pub(in crate::engine) fn reconcile_start_losses(&mut self, notices: &mut Vec<Event>) -> bool {
+        let sampled = {
+            let s = self.picture.graph.state.lock();
+            if s.ended || s.retired || s.readers != 0 || !s.has_losses() {
+                return false;
+            }
+            !s.changed.is_empty()
+        };
+        let before = self.legs.len();
+        let mut edits = CameraEdits::default();
+        notices.extend(self.consume_losses(&mut edits));
+        edits.run(None, None);
+        sampled || self.legs.len() < before
+    }
+
     pub(in crate::engine) fn consume_losses(&mut self, edits: &mut CameraEdits) -> Vec<Event> {
         let graph = self.picture.graph.clone();
         let (changes, lost, strict) = {

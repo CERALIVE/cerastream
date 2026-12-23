@@ -174,10 +174,7 @@ impl Engine {
                 let now = Instant::now();
                 let mut notices = session.consume_losses(&mut edits);
                 let (deadline, stalled, strict, missed) = {
-                    let mut s = graph.state.lock();
-                    if !notices.is_empty() {
-                        s.settling = true;
-                    }
+                    let s = graph.state.lock();
                     (s.due.unwrap_or(end), s.stalled(now), s.strict, s.missed)
                 };
                 if needs_camera
@@ -281,9 +278,6 @@ impl Engine {
                 let mut s = graph.state.lock();
                 if s.ended {
                     return Err(invalid("pipeline did not reach PLAYING or input ended"));
-                }
-                if !losses.is_empty() && !s.strict {
-                    s.settling = true;
                 }
                 let crossed = s.crossing.is_some() || s.selected.is_none();
                 if playing

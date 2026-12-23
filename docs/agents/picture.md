@@ -30,6 +30,13 @@ outcome window. Verified audio keeps its outer request deadline. Polling
 does not extend these windows for each camera. Blocking native operations
 are not wall-clock promises.
 
+Start processes pending losses before it commits. Losing an unused input
+does not revoke the chosen camera or start a shorter wait. Only a cut to
+a different open starts the spare's first-frame check. If a primary error
+and a secondary HDMI change arrive together in a composition, record the
+primary fault for suspension and handle the changed input too. A driver
+error and a source change on the same camera are one loss.
+
 Camera errors are recorded at posting against the open, not against a
 reusable device name. Bus notifications only wake the owner. Reserve a
 destructive HDMI read before dropping the engine lock. A change followed by
@@ -37,12 +44,16 @@ a watch failure still delivers the change. Process loss before success.
 Select a surviving input before trying to unlink a failed one. A busy sink
 stays owned by the graph; only an inactive retired pad may cancel its own
 clock wait. An immediate replug can use the previous push completion signal
-for up to one 20 ms tick. Only retirement can flush the program queue.
+for up to one 20 ms tick, including when the same camera returns under a
+new device number. If the sink is still busy, it stays in custody for the
+next tick. Only retirement can flush the program queue.
 
 `rollback_failed` with `picture_unconfirmed_live` reports no new size and
 installs no settings. The actual graph remains observable. Keep accepted
 intent, the proved rollback recipe and its mode owner separate. A later
-partial edit starts from accepted fields, not the live trial. A retained
+partial edit starts from accepted fields, not the live trial. An explicit
+input format (including a clear), pipeline or capture size binds to the
+new selection, not the previous camera's preset. A retained
 backup can limit its own projection, never the primary intent. See the
 [protocol contract](../adr/schema.md#11-change-config--client--server-requestresponse).
 Ship compatible client handling before enabling this result in a release.

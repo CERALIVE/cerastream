@@ -12,7 +12,10 @@ the stream. A capture Start needs a camera. Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. If a settings
 change cannot be confirmed while the stream continues, the engine reports
 `rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
-is not saved. The next edit uses the last accepted settings.
+is not saved. The next edit uses the last accepted settings. A new camera
+format or capture size applies to the chosen camera, even when it was the
+backup. A change on an unused input does not shorten the chosen camera's
+time to start.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical

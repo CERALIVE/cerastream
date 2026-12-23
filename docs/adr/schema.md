@@ -1203,6 +1203,9 @@ on air. The reply, `config-change` event and keyed receipt agree on
 The reply reports `streaming` while that graph remains live. Do not persist
 the change, conclude that the old settings were restored, or stop the stream.
 An unrelated later edit inherits accepted settings, not the trial output.
+If the next edit explicitly selects or clears an input format, changes
+the capture size or specifies a capture pipeline, the selected camera
+owns that request even if it was the backup during the trial.
 
 **When the replacement cannot stay live, roll back at most once.**
 The rollback target ("known-good") is the last

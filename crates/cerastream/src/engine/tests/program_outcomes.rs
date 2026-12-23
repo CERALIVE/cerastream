@@ -1,7 +1,7 @@
 use super::*;
 use cerastream_ipc::messages::ConfigChangePhase;
 
-fn pause(
+pub(super) fn pause(
     engine: &Engine,
 ) -> (
     tokio::sync::oneshot::Receiver<()>,
@@ -21,7 +21,7 @@ impl Recorder {
     }
 }
 
-async fn edit(engine: &Engine) -> cerastream_ipc::messages::ChangeConfigResult {
+pub(super) async fn edit(engine: &Engine) -> cerastream_ipc::messages::ChangeConfigResult {
     engine
         .change_config(serde_json::from_value(json!({"framerate":25})).unwrap())
         .await

@@ -35,7 +35,7 @@ persist echoed requests or temporary standby clamps.
 [Gates, CI and soaks](docs/agents/commands.md).
 
 ## WHERE TO LOOK
-Read the [contracts](docs/agents/README.md) and [picture gate](docs/agents/picture.md).
+Read the [contracts](docs/agents/README.md) and [picture and preset rules](docs/agents/picture.md).
 
 | Code path or task | Contract |
 |---|---|
@@ -65,7 +65,7 @@ Read the [contracts](docs/agents/README.md) and [picture gate](docs/agents/pictu
 | Adaptive RTT | [Parity](crates/cerastream-bitrate/README.md) |
 | SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md), [ingest return](docs/notes/rtmp-srt-pull.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
-| Camera presets, Apply, manual picks, standby and Restore | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
+| Apply, manual picks, standby and Restore | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |
 | Stop during an SRT/SRTLA reconnect [EXISTS] | [Session retirement](docs/notes/session-retirement.md#retiring-during-reconnect) |
 | Capture-leg degradation / recovery / live startup order | [Capture-leg bus errors](docs/agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md) |
 | Live switch-target mode metadata [EXISTS] | [Session switch targets](docs/notes/session-switch-targets.md) |

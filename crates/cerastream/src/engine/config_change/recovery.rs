@@ -166,7 +166,16 @@ pub(super) fn select(
         same_family,
         previous_origin: ctx.operator_active.clone(),
         preset_owner: if unconfirmed {
-            proven.and_then(|good| good.mode_owner.clone())
+            // Only omitted capture settings inherit the proven owner. The
+            // trial's active backup may now be the explicit destination,
+            // even when a format is repeated or cleared.
+            proven
+                .filter(|_| {
+                    delta.input_mode.is_none()
+                        && delta.pipeline.is_none()
+                        && delta.resolution.is_none()
+                })
+                .and_then(|good| good.mode_owner.clone())
         } else {
             session.preset_owner()
         },
@@ -218,7 +227,7 @@ impl Route {
             let mut next = intended.clone();
             if self.retain {
                 next.input_id.clone_from(&self.previous.input_id);
-                if next.orientation_owner.is_some() {
+                if next.orientation_owner.is_some() && delta.input_mode.is_none() {
                     next.input_mode = None;
                 }
                 self.limit_backup(&mut next)?;
