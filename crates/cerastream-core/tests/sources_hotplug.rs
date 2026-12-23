@@ -2,8 +2,8 @@
 //!
 //! Loads a `v4l2loopback` node, asserts the `GstDeviceMonitor`-driven registry
 //! surfaces a `DeviceAdded` for it within 2 s, unloads it, and asserts a matching
-//! `DeviceRemoved` within 2 s. Requires the `v4l2loopback` module, the privilege
-//! to `modprobe` it, and GStreamer's `v4l2deviceprovider` (gst-plugins-good with
+//! `DeviceRemoved` within 2 s. Requires the `v4l2loopback` module, the disposable
+//! CI runner's opt-in, and GStreamer's `v4l2deviceprovider` (gst-plugins-good with
 //! gudev — absent on desktops where discovery is PipeWire-mediated, which hides
 //! loopback nodes), and read and write access to the node. When any is missing the
 //! test skips with a printed reason, except in CI: there it fails, because the `rust`
@@ -28,6 +28,20 @@ const VIDEO_NR: u32 = 33;
 const NODE: &str = "/dev/video33";
 const CARD_LABEL: &str = "QA-Cam";
 const BUDGET: Duration = Duration::from_secs(2);
+
+fn may_change_modules(ci: Option<&str>, opt_in: Option<&str>) -> bool {
+    ci == Some("true") && opt_in == Some("1")
+}
+
+#[test]
+fn module_changes_require_both_ci_and_explicit_opt_in() {
+    assert!(!may_change_modules(None, None));
+    assert!(!may_change_modules(None, Some("1")));
+    assert!(!may_change_modules(Some("false"), Some("1")));
+    assert!(!may_change_modules(Some("true"), None));
+    assert!(!may_change_modules(Some("true"), Some("0")));
+    assert!(may_change_modules(Some("true"), Some("1")));
+}
 
 /// Run `modprobe` directly (root) or via `sudo -n` (passwordless). Returns
 /// whether it succeeded without prompting.
@@ -128,6 +142,17 @@ fn v4l2loopback_add_and_remove_detected_within_2s() {
         );
         return;
     };
+    // Even clearing a stale instance would disconnect a developer's camera.
+    if !may_change_modules(
+        std::env::var("CI").ok().as_deref(),
+        std::env::var("CERASTREAM_CI_HOTPLUG").ok().as_deref(),
+    ) {
+        skip!(
+            "sources_hotplug: changing v4l2loopback requires a disposable CI runner \
+             with CERASTREAM_CI_HOTPLUG=1"
+        );
+        return;
+    }
     // Best-effort: clear any stale instance, then try to load ours.
     let _ = modprobe(&["-r", "v4l2loopback"]);
     let loaded = modprobe(&[

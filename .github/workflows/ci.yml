@@ -228,6 +228,8 @@ jobs:
       - name: test (nextest — incl. golden-fixture + characterization guards)
         if: matrix.part != 'checks'
         env:
+          # Only the disposable suite runners may unload and reload v4l2loopback.
+          CERASTREAM_CI_HOTPLUG: '1'
           CERASTREAM_E2E_SECS: ${{ github.event_name == 'pull_request' && '5' || '' }}
         run: cargo nextest run --all --profile ci --partition slice:${{ matrix.part }}
 
