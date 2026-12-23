@@ -57,8 +57,12 @@ fn pts(index: usize) -> gst::ClockTime {
 
 fn replay(input: Size, output: Size, frames: Vec<Vec<u8>>) {
     let first_good = frames.len() - 2;
+    replay_at(input, output, frames, &[first_good, first_good + 1]);
+}
+
+fn replay_at(input: Size, output: Size, frames: Vec<Vec<u8>>, starts: &[usize]) {
     let (parsed, sample) = open(input, output, frames);
-    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed.len(), starts.len());
     for (i, (caps, timestamp)) in parsed.iter().enumerate() {
         assert_eq!(dimensions(caps), input);
         assert_eq!(
@@ -68,7 +72,7 @@ fn replay(input: Size, output: Size, frames: Vec<Vec<u8>>) {
                 .unwrap(),
             "progressive"
         );
-        assert_eq!(*timestamp, Some(pts(first_good + i)));
+        assert_eq!(*timestamp, Some(pts(starts[i])));
     }
     assert_eq!(dimensions(sample.unwrap().caps().unwrap()), output);
 }
@@ -214,11 +218,97 @@ fn clean_probe_does_not_admit_truncated_buffers_on_live_reopen() {
     let good = jpeg(WIDE);
     replay(WIDE, WIDE, vec![good.clone(), good.clone()]);
     let (head, tail) = good.split_at(good.len() - 2);
-    replay(
+    replay_at(
         WIDE,
         WIDE,
-        vec![head.to_vec(), tail.to_vec(), good.clone(), good],
+        vec![head.to_vec(), tail.to_vec(), good.clone(), good.clone()],
+        &[0, 2, 3],
     );
+    recover(head.to_vec(), WIDE, WIDE);
+}
+
+#[test]
+fn repeated_fragments_keep_the_first_fragment_timestamp() {
+    let good = jpeg(WIDE);
+    for at in [good.len() - 2, 1, 5, good.len() / 2, good.len() - 1] {
+        let (a, b) = good.split_at(at);
+        replay_at(
+            WIDE,
+            WIDE,
+            vec![a.to_vec(), b.to_vec(), a.to_vec(), b.to_vec()],
+            &[0, 2],
+        );
+    }
+}
+
+#[test]
+fn padded_camera_pictures_are_not_lost() {
+    for padding in [[0x12, 0x34, 0x56], [0, 0xff, 0]] {
+        let mut good = jpeg(WIDE);
+        good.extend(padding);
+        replay(WIDE, WIDE, vec![good.clone(), good]);
+    }
+}
+
+#[test]
+fn a_second_picture_after_eoi_reaches_the_running_parser() {
+    let good = jpeg(WIDE);
+    let (parsed, sample) = open(
+        WIDE,
+        WIDE,
+        vec![[good.as_slice(), good.as_slice()].concat()],
+    );
+    assert_eq!(parsed.len(), 2);
+    assert!(sample.is_some());
+}
+
+#[test]
+fn app1_thumbnail_is_not_a_new_picture_even_at_a_fragment_boundary() {
+    let thumbnail = jpeg((64, 48));
+    let mut good = jpeg(WIDE);
+    let mut app = vec![0xff, 0xe1];
+    app.extend(u16::try_from(2 + thumbnail.len()).unwrap().to_be_bytes());
+    app.extend(&thumbnail);
+    good.splice(2..2, app);
+    replay(WIDE, WIDE, vec![good.clone(), good.clone()]);
+    let (header, rest) = good.split_at(6);
+    let (embedded, tail) = rest.split_at(thumbnail.len());
+    replay_at(
+        WIDE,
+        WIDE,
+        vec![
+            header.to_vec(),
+            embedded.to_vec(),
+            tail.to_vec(),
+            good.clone(),
+        ],
+        &[0, 3],
+    );
+}
+
+#[test]
+fn progressive_scans_with_restarts_and_stuffed_bytes_can_span_fragments() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    // cjpeg -progressive -restart 1B on a 16x16 grayscale ramp (0..=255).
+    let good = STANDARD
+        .decode(concat!(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a",
+            "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wgALCAAQABABAREA/8QAFQABAQAAAAAA",
+            "AAAAAAAAAAAABQb/3QAEAAH/2gAIAQEAAAABnP/QA//Re//Sov/EABUQAQEAAAAAAAAAAAAAAAAAAAAU",
+            "/9oACAEBAAEFAo3/0I3/0Y3/0o3/xAAVEAEBAAAAAAAAAAAAAAAAAAAAMf/aAAgBAQAGPwKP/9CP/9GP",
+            "/9KP/8QAFRABAQAAAAAAAAAAAAAAAAAAAAH/2gAIAQEAAT8hg//Qg//Rg//Sg//aAAgBAQAAABD/AP/Q",
+            "/wD/0X//0n//xAAWEAADAAAAAAAAAAAAAAAAAAAAAfD/2gAIAQEAAT8Qsj//0LI//9GyP//Ssj//2Q==",
+        ))
+        .unwrap();
+    let mut fragments: Vec<_> = good.chunks(1).map(<[u8]>::to_vec).collect();
+    fragments.push(good.clone());
+    replay_at((16, 16), (16, 16), fragments, &[0, good.len()]);
+}
+
+#[test]
+fn two_fields_in_one_buffer_are_not_a_full_height_picture() {
+    let field = jpeg((1920, 540));
+    recover([field.as_slice(), field.as_slice()].concat(), WIDE, WIDE);
 }
 
 #[test]

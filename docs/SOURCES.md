@@ -47,11 +47,14 @@ IPC layer. The kernel driver name distinguishes SoC HDMI-RX from USB capture.
 <a id="mjpeg-camera-open"></a>
 **MJPEG camera open [EXISTS, host tested].** Each V4L2 readiness probe,
 live open, rejoin and idle preview starts with a fresh check before `jpegparse`.
-The first picture must fit in one buffer, have a single valid frame header,
-scan data and an end marker, and match the negotiated camera dimensions,
-not the program dimensions. The check then removes itself. It neither
-decodes pixels nor changes field labels. The normal sample deadline still
-applies. See `crates/cerastream-core/tests/mjpeg_open.rs`.
+The first picture must have a single valid frame header, scan data and an
+end marker. Its dimensions must match the camera input, not the program.
+A complete picture passes immediately. For a split picture the check
+retains up to 32 MiB of fragments and preserves the first fragment's
+timing without holding camera buffers. It stops checking at the first
+matching picture's end marker. Padding and subsequent pictures go to
+`jpegparse` unchanged. No field labels or sample deadlines change.
+See `crates/cerastream-core/tests/mjpeg_open.rs`.
 
 ALSA input strings are classified once as either physical-card addresses or opaque
 plugin PCMs. Card addresses continue to use registry identity and `/proc/asound`
