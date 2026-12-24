@@ -58,7 +58,17 @@ fn on_air(engine: &Engine, id: &str) {
     );
 }
 
-// Withhold frames, not events or state changes. The source can still shut down.
+/// Withholds frames, not events or state changes. The source can still shut down.
+/// Answers when it stops one: a frame let through before that has left the switch.
+fn withhold(pad: &gst::Pad) -> (gst::PadProbeId, tokio::sync::mpsc::Receiver<()>) {
+    let (tx, stopped) = tokio::sync::mpsc::channel(1);
+    let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let _ = tx.try_send(());
+        gst::PadProbeReturn::Drop
+    });
+    (probe.unwrap(), stopped)
+}
+
 async fn pending(
     engine: &Arc<Engine>,
     id: &'static str,
@@ -66,13 +76,7 @@ async fn pending(
     gst::PadProbeId,
     tokio::task::JoinHandle<Result<cerastream_ipc::messages::SwitchInputResult, EngineError>>,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let block = pad(engine, id)
-        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-            let _ = tx.try_send(());
-            gst::PadProbeReturn::Drop
-        })
-        .unwrap();
+    let (block, mut rx) = withhold(&pad(engine, id));
     let owner = engine.clone();
     let task = tokio::spawn(async move { owner.switch_input(pick(id)).await });
     tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -305,7 +309,9 @@ async fn only_the_choice_on_air_is_announced_and_not_before_its_first_picture() 
     let mut matrix = two_cameras("a-cam");
     let engine = matrix.engine.clone();
     announced(&mut matrix.rx);
-    let silence = drop_frames(&pad(&engine, "b-cam"));
+    let (silence, mut silent) = withhold(&pad(&engine, "b-cam"));
+    let silent = tokio::time::timeout(Duration::from_secs(2), silent.recv()).await;
+    silent.expect("the camera plays").unwrap();
     let first = engine.switch_input(pick("b-cam"));
     tokio::pin!(first);
     tokio::select! {
@@ -325,6 +331,30 @@ async fn only_the_choice_on_air_is_announced_and_not_before_its_first_picture() 
     pad(&engine, "b-cam").remove_probe(silence);
     engine.switch_input(pick("a")).await.unwrap();
     assert_eq!(announced(&mut matrix.rx), ["a"]);
+}
+
+/// At the cut, a frame of the replaced camera can still be on its way out of the switch.
+#[tokio::test]
+async fn a_late_frame_of_the_replaced_camera_is_not_the_new_ones_first_picture() {
+    let matrix = two_cameras("a-cam");
+    let engine = matrix.engine.clone();
+    let metrics = {
+        let inner = engine.inner.lock();
+        inner.session.as_ref().unwrap().metrics.clone()
+    };
+    let left = || metrics.lock().last_buffer;
+    until("a-cam plays", || left().is_some()).await;
+    // The switch waits for b-cam's picture while only a-cam's frames come out.
+    let last = {
+        let mut metrics = metrics.lock();
+        let last = metrics.last_buffer;
+        metrics.pending = Some((pad(&engine, "b-cam").name().into(), Instant::now()));
+        last
+    };
+    until("another frame of a-cam leaves", || left() != last).await;
+    assert!(metrics.lock().pending.is_some());
+    engine.switch_input(pick("b-cam")).await.unwrap();
+    assert!(metrics.lock().pending.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
