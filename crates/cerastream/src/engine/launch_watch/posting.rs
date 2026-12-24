@@ -101,6 +101,18 @@ mod imp {
         fn handle_message(&self, msg: gst::Message) {
             match msg.view() {
                 gst::MessageView::Error(err) => {
+                    // A test picture off air fails the switch that waits for it, not the
+                    // program and not a camera.
+                    if msg.src().is_some_and(|src| {
+                        self.graph
+                            .patterns
+                            .lock()
+                            .iter()
+                            .filter_map(std::sync::Weak::upgrade)
+                            .any(|p| p.contains(src) && p.intercept_error())
+                    }) {
+                        return;
+                    }
                     if let Some(open) = self.graph.source(msg.src()) {
                         // Default GstBin error handling fails the pending state change
                         // before the application bus sees it. Queue only a wakeup;

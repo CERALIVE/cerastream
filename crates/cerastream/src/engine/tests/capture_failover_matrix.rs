@@ -37,6 +37,9 @@ use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
 #[path = "capture_failover_progress.rs"]
 mod progress;
 
+#[path = "patterns.rs"]
+mod patterns;
+
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 
 /// Checkpoints give a live graph 750 ms of real time, so matrix graphs must not

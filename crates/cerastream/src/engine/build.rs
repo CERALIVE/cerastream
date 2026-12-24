@@ -115,7 +115,7 @@ fn passive_leg(id: String, sink_pad: gst::Pad) -> Leg {
     }
 }
 
-fn buffer_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<gst::ClockTime> {
+pub(super) fn buffer_time(pad: &gst::Pad, info: &gst::PadProbeInfo<'_>) -> Option<gst::ClockTime> {
     let segment = pad.sticky_event::<gst::event::Segment>(0)?;
     segment
         .segment()
@@ -165,21 +165,33 @@ fn realized_program_elements(
     Ok((encoder, sink))
 }
 
-/// The passive black standby leg (Todo 7): built the same way as LEG_A/LEG_B, so
-/// it shares their pipeline-clock synthetic timestamping (`pipeline::build_leg`).
-/// It exists only as the `set_active_leg` target while every real capture input
-/// is lost; `session_switch.rs::switchable_leg` excludes it from every
-/// operator-facing roster and admission surface.
-fn build_standby_leg(
+/// The two test pictures play only while they are wanted ([`super::pattern`]). Black, the
+/// passive standby leg, always follows the pipeline: a program that lost its last camera has
+/// to show it at once. `session_switch.rs::switchable_leg` keeps it out of every operator
+/// roster and admission.
+fn add_synthetic_legs(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
     caps: gst::Caps,
-    index: usize,
     plan: PlatformPlan,
-) -> Result<gst::Pad, EngineError> {
-    let mut standby_caps = caps;
-    standby_caps.make_mut().set("colorimetry", "bt709");
-    build_leg(pipeline, switch, &standby_caps, index, "black", plan)
+    legs: &mut Vec<Leg>,
+    picture: &mut super::launch_watch::Picture,
+    program: &Arc<Mutex<SwitchMetrics>>,
+) -> Result<(), EngineError> {
+    for ((id, pattern), colorimetry) in [
+        (LEG_A, "bt709"),
+        (LEG_B, "2:4:7:1"),
+        ((STANDBY_LEG_ID, "black"), "bt709"),
+    ] {
+        let mut output = caps.clone();
+        output.make_mut().set("colorimetry", colorimetry);
+        let (pad, elements) = build_leg(pipeline, switch, &output, legs.len(), pattern, plan)?;
+        if id != STANDBY_LEG_ID {
+            picture.add_pattern(id, &pad, elements, program);
+        }
+        legs.push(passive_leg(id.to_string(), pad));
+    }
+    Ok(())
 }
 
 // A synthetic placeholder produces frames too. It cannot prove that a
@@ -209,7 +221,14 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
     for leg in legs {
         engine
             .add_source(&leg.id)
-            .and_then(|_| engine.pre_rolled(&leg.id))
+            .and_then(|events| {
+                // A test picture is ready once it plays, not before.
+                if leg.id != initial && super::pattern::is_pattern(leg) {
+                    Ok(events)
+                } else {
+                    engine.pre_rolled(&leg.id)
+                }
+            })
             .map_err(|e| EngineError::Internal(format!("switch engine setup: {e}")))?;
     }
     engine
@@ -504,7 +523,7 @@ impl Engine {
         let (realized, pixel_audit) = self.realize_transcode_tail(&tail, profile, video)?;
         let pipeline = realized.pipeline().clone();
         let (encoder, appsink) = realized_program_elements(&realized)?;
-        let picture = super::launch_watch::Picture::bind(&pipeline, video)?;
+        let mut picture = super::launch_watch::Picture::bind(&pipeline, video)?;
         drop(realized);
         let mux = pipeline.by_name("mux").ok_or_else(|| {
             EngineError::Internal("realized graph has no program mux".to_string())
@@ -647,22 +666,16 @@ impl Engine {
                     spliced,
                 ));
             }
-            for ((id, pattern), colorimetry) in [(LEG_A, "bt709"), (LEG_B, "2:4:7:1")] {
-                let mut synthetic_caps = caps.clone();
-                synthetic_caps.make_mut().set("colorimetry", colorimetry);
-                let pad = build_leg(
-                    &pipeline,
-                    &switch,
-                    &synthetic_caps,
-                    legs.len(),
-                    pattern,
-                    self.plan,
-                )?;
-                legs.push(passive_leg(id.to_string(), pad));
-            }
-            let standby_pad = build_standby_leg(&pipeline, &switch, caps, legs.len(), self.plan)?;
-            legs.push(passive_leg(STANDBY_LEG_ID.to_string(), standby_pad));
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
+            add_synthetic_legs(
+                &pipeline,
+                &switch,
+                caps,
+                self.plan,
+                &mut legs,
+                &mut picture,
+                &metrics,
+            )?;
             picture.guard(&switch)?;
             attach_switch_metrics(&switch, &metrics)?;
             let (initial, switch_engine) = initial_selection(

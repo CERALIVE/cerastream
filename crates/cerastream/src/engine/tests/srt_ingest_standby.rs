@@ -1184,6 +1184,45 @@ async fn a_switch_by_hand_ends_standby_and_a_lost_input_is_not_offered() {
     program.stop().await;
 }
 
+/// An SRT input plays late by its latency, and so does whatever takes its place. A test
+/// picture that starts for the switch has nothing to show for that long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_picture_takes_over_where_the_program_is_not_a_latency_later() {
+    let gateway = Gateway::publishing();
+    let program = Program::start(&gateway).await;
+    let (seen, frames) = mpsc::channel();
+    let (output, latency) = program.in_session(|session| {
+        let switch = session.switch.as_ref().unwrap();
+        let latency = switch.property::<u64>("min-upstream-latency");
+        (switch.static_pad("src").unwrap(), latency / 1_000_000)
+    });
+    output
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let caps = pad.current_caps().unwrap();
+            let colour = caps.structure(0).unwrap().get::<String>("colorimetry");
+            let time = super::build::buffer_time(pad, info).unwrap().mseconds();
+            let _ = seen.send((colour.as_deref() == Ok("2:4:7:1"), time));
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    program.switch(LEG_B.0).await.unwrap();
+    // The switch lets the first frame go early, so one alone would hide the wait behind it.
+    let (_, mut before) = frames.recv_timeout(BOUND).unwrap();
+    let mut steps = Vec::new();
+    while steps.len() < 4 {
+        let (pattern, time) = frames.recv_timeout(BOUND).unwrap();
+        if pattern {
+            steps.push(time - before);
+        }
+        before = time;
+    }
+    assert!(
+        steps.iter().all(|step| step * 4 < latency),
+        "{steps:?} ms between pictures, latency {latency} ms"
+    );
+    program.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_loss_off_air_changes_nothing_on_air() {
     let mut gateway = Gateway::publishing();

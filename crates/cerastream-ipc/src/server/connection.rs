@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -10,7 +11,7 @@ use tokio::time::Instant;
 use tokio_util::codec::LinesCodecError;
 use tracing::{debug, info, warn};
 
-use super::call::{drive_inflight, next_event, InFlight};
+use super::call::{drive_inflight, next_event, InFlight, Waiting};
 use super::outbox::{encode_line, Outbox};
 use super::requests::{hydrate, Hydration};
 use super::subscription::Subscription;
@@ -41,6 +42,7 @@ impl IpcServer {
         let mut negotiated = None;
         let mut subscription = Subscription::default();
         let mut inflight: Option<InFlight<'_>> = None;
+        let mut waiting = FuturesUnordered::<Waiting<'_>>::new();
         let mut read_ahead = VecDeque::<String>::new();
         let mut queued_bytes = 0;
         let mut outbox = Outbox::default();
@@ -50,13 +52,16 @@ impl IpcServer {
 
         loop {
             let watch_close = inflight.as_ref().is_some_and(|call| call.watch_close);
+            let switching = inflight.as_ref().is_some_and(|entry| entry.call.switch);
             // Dispatch remains serial, and a hydration is part of its subscribe, as in
             // base. Prepare and scoped Start read ahead so EOF can revoke a
-            // reservation before insertion or use. Reading waits only
-            // for a backlog of replies the peer has not read.
+            // reservation before insertion or use. A switch that waits for its picture
+            // steps aside. Reading waits only for a backlog of replies the peer has not read.
             let reading = !outbox.closing()
                 && (watch_close
-                    || (inflight.is_none() && !outbox.hydrating() && !outbox.backlogged()));
+                    || ((inflight.is_none() || switching)
+                        && !outbox.hydrating()
+                        && !outbox.backlogged()));
             let stall = self
                 .output_stall_limit
                 .and_then(|limit| outbox.stall_deadline(limit));
@@ -66,6 +71,9 @@ impl IpcServer {
                 // included, wins over an expired deadline, and a Stop is read at once.
                 biased;
                 line = async {
+                    if switching {
+                        self.overtakes_switch().await;
+                    }
                     if !watch_close {
                         if let Some(raw) = read_ahead.pop_front() {
                             queued_bytes -= raw.len() + 1;
@@ -97,6 +105,7 @@ impl IpcServer {
                                 read_ahead.push_back(raw);
                                 continue;
                             }
+                            waiting.extend(inflight.take().map(InFlight::step_aside));
                             match self.begin_request(&raw, &mut outbox, handshaked, negotiated) {
                                 Ok(started) => {
                                     // Marked before the call is first polled.
@@ -109,7 +118,7 @@ impl IpcServer {
                         }
                     }
                 }
-                (call, mut outcome) = drive_inflight(&mut inflight) => {
+                (call, mut outcome) = drive_inflight(&mut inflight, &mut waiting) => {
                     if call.capabilities_call {
                         negotiated = connection_close.negotiate(&mut outcome);
                     }
@@ -158,12 +167,22 @@ impl IpcServer {
             }
             // Revoke pending scoped work immediately on close. Otherwise drain what we owe.
             let scoped = inflight.as_ref().is_some_and(|call| call.watch_close);
-            if outbox.closing() && (scoped || (inflight.is_none() && outbox.drained())) {
+            let served = inflight.is_none() && waiting.is_empty();
+            if outbox.closing() && (scoped || (served && outbox.drained())) {
                 break;
             }
         }
 
         debug!("connection task finished");
+    }
+
+    /// Let the running switch go first. Only one that then waits for its picture is
+    /// overtaken, by a newer choice or a Stop: for any other this never returns.
+    async fn overtakes_switch(&self) {
+        tokio::task::yield_now().await;
+        if !self.engine.switch_waiting() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

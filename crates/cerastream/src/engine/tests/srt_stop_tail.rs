@@ -90,6 +90,14 @@ async fn stop_right_after_start_ends_in_time() {
 async fn stop_does_not_wait_for_blocked_idle_inputs() {
     let gateway = Gateway::publishing();
     let program = Program::start(&gateway).await;
+    // Negotiate both otherwise cold producers before blocking their queues.
+    // Keep both requests alive through Stop without putting either on air.
+    let requests = [LEG_A.0, LEG_B.0].map(|id| {
+        program.in_session(|session| session.pattern(id).unwrap().start(session.native.steps()))
+    });
+    for request in &requests {
+        request.wait(|| Ok(())).await.unwrap();
+    }
     let blocked = [LEG_A.0, LEG_B.0].map(|id| {
         let output =
             program.in_session(|session| session.leg_pad(id).unwrap().peer().expect("its queue"));
@@ -239,4 +247,19 @@ async fn a_live_change_still_plays_the_pictures_that_wait() {
     eprintln!("{played} waiting pictures were played");
     assert!(played > 5, "only {played} waiting pictures were played");
     program.stop().await;
+}
+
+/// A picture that leaves the air closes while its frames still wait in front of the switch.
+/// Stop waits for that close, so it must not wait for those frames.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_right_after_a_test_picture_left_ends_in_time() {
+    let gateway = Gateway::publishing();
+    let program = Program::start(&gateway).await;
+    program.switch(LEG_B.0).await.unwrap();
+    program.wait_for(Picture::Pattern, "the operator chose a pattern");
+    program.switch(SRT_LEG).await.unwrap();
+    let ends = ends(&program, 1);
+    let stopped = Instant::now();
+    program.stop().await;
+    assert_ended_in_time(&ends, 1, stopped);
 }

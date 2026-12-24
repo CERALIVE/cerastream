@@ -4,6 +4,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use tokio::sync::broadcast;
 
 use crate::dispatch::{handle_connected_method, Dispatch, DispatchError, HandshakeConfig};
@@ -18,6 +20,8 @@ pub(super) struct Call {
     pub(super) capabilities_call: bool,
     /// A `stop`: its reply ends one hold on optional lines.
     pub(super) stop: bool,
+    /// A `switch-input`: it can leave the lane while it waits for its picture.
+    pub(super) switch: bool,
 }
 
 /// The one dispatch a connection may have running, held so the connection's
@@ -31,7 +35,18 @@ pub(super) struct InFlight<'a> {
     pub(super) fut: Pin<Box<dyn Future<Output = Result<Dispatch, DispatchError>> + Send + 'a>>,
 }
 
-/// Drive the in-flight dispatch to completion; pends forever when there is none.
+/// A switch that waits for its picture, out of the connection's lane until it is answered.
+pub(super) type Waiting<'a> =
+    Pin<Box<dyn Future<Output = (Call, Result<Dispatch, DispatchError>)> + Send + 'a>>;
+
+impl<'a> InFlight<'a> {
+    pub(super) fn step_aside(self) -> Waiting<'a> {
+        Box::pin(async move { (self.call, self.fut.await) })
+    }
+}
+
+/// Drive the in-flight dispatch, or a switch that stepped aside for it, to completion;
+/// pends forever when there is neither.
 ///
 /// Cancellation-safe by construction, which is what makes it usable in a
 /// `select!` beside the event arm: the boxed future lives in `inflight`, not in
@@ -39,10 +54,17 @@ pub(super) struct InFlight<'a> {
 /// and no dispatch is ever started twice.
 pub(super) async fn drive_inflight<'a>(
     inflight: &mut Option<InFlight<'a>>,
+    waiting: &mut FuturesUnordered<Waiting<'a>>,
 ) -> (Call, Result<Dispatch, DispatchError>) {
-    let outcome = match inflight.as_mut() {
-        Some(entry) => entry.fut.as_mut().await,
-        None => std::future::pending().await,
+    let outcome = tokio::select! {
+        biased;
+        outcome = async {
+            match inflight.as_mut() {
+                Some(entry) => entry.fut.as_mut().await,
+                None => std::future::pending().await,
+            }
+        } => outcome,
+        Some(answered) = waiting.next() => return answered,
     };
     let request = inflight
         .take()
