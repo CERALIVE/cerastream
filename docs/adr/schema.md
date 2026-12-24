@@ -675,6 +675,19 @@ export const switchInputResultSchema = z.object({
 });
 ```
 
+A switch to a camera is made at once. A test picture (`kind: "synthetic"`) starts when it is
+picked, so the reply can take up to two seconds longer and the program keeps its picture until
+then; `active_input` in `status` and `list-switch-targets` names what is on air. Requests sent
+meanwhile on the same connection are served, so match replies by `id`.
+
+| The picture's request ends with | When |
+|---|---|
+| the result | the picture is on air |
+| `cerastream.internal` | it did not start; the program stayed where it was |
+| `cerastream.state.start_cancelled` | a newer `switch-input` replaced it |
+| `cerastream.state.not_streaming` | the stream it was for ended |
+| `cerastream.state.already_streaming` | a settings change took over, as for any other switch |
+
 ### 6. `list-devices` — client → server (request/response)
 
 Enumerate capture devices (wraps `GstDeviceMonitor`, `show_all`, de-duped by
@@ -2028,9 +2041,10 @@ replacement stream. A Stop or failed Start that restores the saved audio
 backend rechecks the preference after each restore, so a `next_only` write
 during the restore is restored too.
 
-**Reply order.** Replies go out in the order their requests were read, and a
-line already going out is not cut short except when the connection closes (see
-**Closing**). Once the server parses a `stop`, it starts no new event or resync
+**Reply order.** Replies go out in the order their requests were read, with one
+exception: a `switch-input` that [waits for a test picture](#5-switch-input--client--server-requestresponse)
+can be answered after later requests. A line already going out is not cut short except
+when the connection closes (see **Closing**). Once the server parses a `stop`, it starts no new event or resync
 line on that connection until the Stop's reply has started. A subscribe that
 includes `audio-level` is answered with its reply, its snapshot if requested,
 then, if the engine has one, a hydration reading. The server asks the engine for

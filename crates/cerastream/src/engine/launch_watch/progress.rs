@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) struct Progress {
+pub(in crate::engine) struct Progress {
     last: Option<(gst::ClockTime, Instant)>,
     pair: bool,
     window: Duration,
@@ -17,7 +17,7 @@ impl Default for Progress {
 }
 
 impl Progress {
-    fn note(&mut self, time: gst::ClockTime, now: Instant, window: Duration) {
+    pub(in crate::engine) fn note(&mut self, time: gst::ClockTime, now: Instant, window: Duration) {
         self.pair = self.last.is_some_and(|(previous, at)| {
             time > previous
                 && now
@@ -28,7 +28,7 @@ impl Progress {
         self.window = window;
     }
 
-    fn fresh(&self, now: Instant) -> bool {
+    pub(in crate::engine) fn fresh(&self, now: Instant) -> bool {
         self.pair
             && self
                 .last
@@ -36,7 +36,10 @@ impl Progress {
     }
 }
 
-fn timing(pad: &gst::Pad, b: &gst::BufferRef) -> Option<(gst::ClockTime, Duration)> {
+pub(in crate::engine) fn timing(
+    pad: &gst::Pad,
+    b: &gst::BufferRef,
+) -> Option<(gst::ClockTime, Duration)> {
     if b.size() == 0
         || b.flags().intersects(
             gst::BufferFlags::GAP | gst::BufferFlags::CORRUPTED | gst::BufferFlags::DECODE_ONLY,

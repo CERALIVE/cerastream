@@ -203,6 +203,13 @@ pub trait EngineControl: Send + Sync + 'static {
         params: SwitchInputParams,
     ) -> Result<SwitchInputResult, EngineError>;
 
+    /// Whether a `switch_input` call waits for its picture to start. Its connection then
+    /// serves the next request without waiting for it, so a newer choice or a Stop gets
+    /// through. Every other switch keeps its connection until it is answered.
+    fn switch_waiting(&self) -> bool {
+        false
+    }
+
     /// List built, switchable legs of the current session, never idle capabilities.
     async fn list_switch_targets(
         &self,

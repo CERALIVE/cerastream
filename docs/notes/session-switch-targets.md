@@ -15,6 +15,10 @@ to `capture`, `synthetic` or `network`. Synthetic ids are the built `a` (ball) a
 `b` (SMPTE) legs, not the idle `test` pipeline id. Labels are consumer presentation;
 capture identity/naming still comes from `list-devices`.
 
+The test pictures `a` and `b` are offered while they do not run. Picking one starts it, and
+the program moves once it delivers: see
+[on-demand test pictures](synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only).
+
 Passthrough and composition return no targets because neither has a program
 `fallbackswitch`. A disconnected pad is excluded even before its leg record is
 removed. Recovery becomes visible only after the existing rebind commits the new

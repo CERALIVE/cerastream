@@ -90,6 +90,14 @@ async fn stop_right_after_start_ends_in_time() {
 async fn stop_does_not_wait_for_blocked_idle_inputs() {
     let gateway = Gateway::publishing();
     let program = Program::start(&gateway).await;
+    // Negotiate both otherwise cold producers before blocking their queues.
+    // Keep both requests alive through Stop without putting either on air.
+    let requests = [LEG_A.0, LEG_B.0].map(|id| {
+        program.in_session(|session| session.pattern(id).unwrap().start(session.native.steps()))
+    });
+    for request in &requests {
+        request.wait(|| Ok(())).await.unwrap();
+    }
     let blocked = [LEG_A.0, LEG_B.0].map(|id| {
         let output =
             program.in_session(|session| session.leg_pad(id).unwrap().peer().expect("its queue"));
@@ -239,4 +247,36 @@ async fn a_live_change_still_plays_the_pictures_that_wait() {
     eprintln!("{played} waiting pictures were played");
     assert!(played > 5, "only {played} waiting pictures were played");
     program.stop().await;
+}
+
+/// A picture that is replaced while it starts closes with a frame still waiting in front of
+/// the switch. Stop waits for that close, so it must not wait for that frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_right_after_a_starting_test_picture_was_replaced_ends_in_time() {
+    let gateway = Gateway::publishing();
+    let program = Program::start(&gateway).await;
+    let (sent, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    program
+        .in_session(|session| session.leg_pad(LEG_B.0).unwrap().peer().expect("its queue"))
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let _ = sent.send(());
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    {
+        let replaced = program.switch(LEG_B.0);
+        tokio::pin!(replaced);
+        tokio::select! {
+            biased;
+            result = &mut replaced => panic!("on air before its first frame: {result:?}"),
+            frame = waits.recv() => frame.unwrap(),
+        }
+        let (replaced, newer) = tokio::join!(replaced, program.switch(SRT_LEG));
+        newer.unwrap();
+        assert!(replaced.is_err());
+    }
+    let ends = ends(&program, 1);
+    let stopped = Instant::now();
+    program.stop().await;
+    assert_ended_in_time(&ends, 1, stopped);
 }

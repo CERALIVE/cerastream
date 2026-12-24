@@ -560,6 +560,7 @@ impl Engine {
         let restoring =
             origin == StartOrigin::Internal && self.inner.lock().rate_adapt_restore_pending;
         let strict = camera_origin == StartOrigin::Operator || restoring;
+        let mut pattern_notice = None;
         let request = async {
             if restoring
                 && params
@@ -582,6 +583,8 @@ impl Engine {
                 move |pipeline| super::play_state::request(pipeline, selection, cancel.as_deref()),
             )
             .await?;
+            let refusable = launch == Launch::Apply && !self.inner.lock().rebuild.restoring;
+            pattern_notice = session.start_pattern(refusable, &cancelled).await?;
             self.wait_for_program(&mut session, launch, due, &cancelled)
                 .await
         }
@@ -646,6 +649,7 @@ impl Engine {
 
         // Publish both preflight and last-moment losses after Streaming.
         let mut notices = start_notices(&session);
+        notices.extend(pattern_notice);
         #[cfg(test)]
         {
             let barrier = self.start_commit_barrier.lock().take();

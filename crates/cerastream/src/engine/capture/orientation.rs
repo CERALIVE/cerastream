@@ -387,15 +387,13 @@ fn choose(
     rank(
         device,
         media,
-        p.opened.map_or_else(
-            || Selection::Orientation(p.portrait),
-            |(w, h, n, d)| {
+        p.opened
+            .map_or(Selection::Orientation(p.portrait), |(w, h, n, d)| {
                 Selection::Established(ExactMode {
                     size: (w, h),
                     rate: (n, d),
                 })
-            },
-        ),
+            }),
         p.default_size,
         request,
         verdict,

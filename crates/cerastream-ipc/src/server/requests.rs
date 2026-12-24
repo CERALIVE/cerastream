@@ -69,6 +69,7 @@ impl IpcServer {
                 }
                 let id = req.id.clone();
                 let capabilities_call = req.method == "get-capabilities";
+                let switch = req.method == "switch-input";
                 let prepare = negotiated.is_some() && req.method == "prepare-start";
                 let scoped_start = negotiated.is_some()
                     && matches!(req.method.as_str(), "start" | "start-verified")
@@ -93,6 +94,7 @@ impl IpcServer {
                         id,
                         capabilities_call,
                         stop,
+                        switch,
                     },
                     watch_close: scoped_start || prepare,
                     start_call,
@@ -113,8 +115,11 @@ impl IpcServer {
         subscription: &mut Subscription,
         hydration: &mut Option<Hydration>,
     ) -> Result<(), ()> {
-        // Its reply is queued below, before the writer can start a held level.
-        outbox.end_retarget();
+        if !call.switch {
+            // Its reply is queued below, before the writer can start a held level. A switch
+            // that stepped aside leaves the retarget of a later request alone.
+            outbox.end_retarget();
+        }
         let Call { id, stop, .. } = call;
         match outcome {
             Ok(Dispatch::Reply(value)) => {

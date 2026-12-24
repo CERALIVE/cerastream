@@ -643,13 +643,19 @@ impl Engine {
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
         self.retry_removals(&registry);
 
-        let read = {
-            let inner = self.inner.lock();
+        let (read, shown) = {
+            let mut inner = self.inner.lock();
             if inner.change_in_flight || inner.operator_stop_matched() {
                 return;
             }
-            inner.session.as_ref().and_then(Session::reserve_sources)
+            let session = inner.session.as_mut();
+            session.map_or((None, None), |session| {
+                (session.reserve_sources(), session.uncover(Instant::now()))
+            })
         };
+        if let Some(shown) = shown {
+            self.publish(shown);
+        }
         if let Some(read) = read {
             read.poll();
         }
@@ -917,7 +923,7 @@ impl Session {
                 self.leave_standby();
             }
         }
-        self.record_active_input(id);
+        self.switched(id);
         self.automatic_failover = Some(super::rate_adapt::AutomaticFailover {
             input_id: id.to_string(),
             since: Instant::now(),

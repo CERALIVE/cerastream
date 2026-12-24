@@ -1,5 +1,43 @@
 # Synthetic fallback timing [PARTIAL]
 
+## On-demand test pictures [EXISTS, host tests only]
+
+The moving ball (`a`) and the colour bars (`b`) draw and convert nothing until they are
+picked, and stop again once the program shows something else. Black standby always runs: a
+program that lost its last camera has to show it at once. `engine/pattern.rs` owns the two
+pictures. While idle their elements are locked in NULL; their inputs on the switch stay
+linked, so both stay listed and selectable. Neither is ever chosen automatically.
+
+**A live switch to a test picture** (`session_switch.rs::select_input`) keeps the program on
+what it shows and cuts once its own timeline reaches the first frame of the picture, not when
+that frame arrives. The switch plays every input late by the session's latency, 825 ms in the
+SRT host test. An early cut would show one frame and then hold it for that long. A picture
+that delivers nothing within two seconds, or reports an error, fails the request and stops.
+The program stays where it is.
+
+| Meanwhile | What happens |
+|---|---|
+| The input on air is lost | The usual loss rule: the best other camera, else black at once. |
+| It is still attached but silent for 500 ms | Black covers it (`pattern/cover.rs`). It returns by itself once it plays again, also after the request failed. An SRT input keeps its own 1.5 s rule. |
+| Another input is picked | The new choice wins. The first request answers `cerastream.state.start_cancelled`. |
+| The same picture is picked again | Both requests share one start. |
+| Stop, or a new graph | The request ends with it. |
+
+**A graph that launches on a test picture** shows black until the first frame, and proves the
+program again at that cut. If the picture fails, the stream stays on black with a
+`capture_video_error`; black never confirms settings. Only the first attempt of a settings
+change is refused instead, because it has a working stream to go back to. Its rollback is not:
+a test picture must not end a live stream.
+
+Starting and stopping run on one native worker per picture, outside the engine lock, and
+register with the graph's Stop fence. The input on the switch closes first. A frame can wait in
+there for the whole latency, and closing the elements would wait with it, and so would Stop.
+
+Host coverage: `engine/tests/patterns.rs`, `engine/tests/pattern_launch.rs`, the SRT cadence
+test in `srt_ingest_standby.rs` and the Stop test in `srt_stop_tail.rs`. A board has not run it.
+There, count RGA jobs and the `videotestsrc` threads with a camera on air (none for either
+picture), then switch camera, ball, bars, camera and check that the output keeps its cadence.
+
 The silent SMPTE-switch starvation recorded during the RK3588 allocation work
 reproduces on a development host with two synthetic sources and a software
 encoder. The production synthetic-leg builder now timestamps completed frames
@@ -70,8 +108,9 @@ hardware, count distinct received pictures, not just output timestamps:
 
 ### Synthetic timestamps
 
-The sources share the program pipeline's clock/base time; no separate pipeline,
-source base-time offset, or restart-on-selection is used. `engine/encode.rs:123–132`
+The sources share the program pipeline's clock/base time. A cold test
+picture starts with `videorate` skipping to the first timestamp rather
+than filling from time zero. `engine/encode.rs`
 sets `auto-switch=false` and the policy timeout. Initial selection is an explicit
 `active-pad` write; operator and recovery actuators also write that property.
 The fixed caps normalize geometry/rate/format, not wall-clock source timestamps.
