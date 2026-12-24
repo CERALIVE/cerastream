@@ -31,6 +31,8 @@ mod change_presence;
 mod mjpeg_activation;
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
+#[path = "rejoin_presence.rs"]
+mod rejoin_presence;
 #[path = "replug_start.rs"]
 mod replug_start;
 

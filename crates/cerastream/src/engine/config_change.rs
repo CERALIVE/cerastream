@@ -83,6 +83,7 @@ pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 use super::audio_mix::rebind::copy_bindings;
 use super::capture::{network_leg, orientation, CaptureIntent};
 use super::change_policy::{merge_delta, ChangeDeadlines, REASON_NO_KNOWN_GOOD};
+use super::held_devices::Rebuild;
 use super::launch_watch::Outcome;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
@@ -298,11 +299,7 @@ impl Engine {
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
             let replaced = inner.session.as_ref();
-            inner.rebuild = super::held_devices::Rebuild {
-                lost: replaced.map(Session::lost_cameras).unwrap_or_default(),
-                held: replaced.map(Session::held_devices).unwrap_or_default(),
-                ..Default::default()
-            };
+            inner.rebuild = replaced.map(Rebuild::replacing).unwrap_or_default();
             inner.rebuild_cameras = cameras;
             let route = recovery::select(
                 &inner,

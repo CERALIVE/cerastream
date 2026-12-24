@@ -25,6 +25,8 @@
 //! before — so a genuine unplug of the same camera while it is idle still
 //! surfaces immediately.
 
+use std::time::Instant;
+
 use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -37,6 +39,7 @@ use gstreamer::prelude::*;
 use super::build::{finish_standby_start, initial_selection};
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
 use super::capture_rebind::{none_reached_playing, CameraEdits};
+use super::capture_resilience::recovery_lanes::should_reset_on_added;
 use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
@@ -139,8 +142,8 @@ pub(crate) fn held_for(
 pub(super) struct Rebuild {
     /// The cameras the stream had lost, each with the identity its return is matched by.
     pub(super) lost: Vec<(String, Option<String>)>,
-    /// The cameras the replaced graph held through libuvc. No leg holds them from its
-    /// retirement until the next graph is live.
+    /// The cameras the replaced stream had open through libuvc, or had just closed. No leg
+    /// holds them from its retirement until the next graph is live.
     pub(super) held: Vec<DiscoveredDevice>,
     /// The operator's pick under the ID a mode switch followed it to.
     pub(super) followed: Option<String>,
@@ -152,7 +155,46 @@ pub(super) struct Rebuild {
     pub(super) mode_owner: Option<String>,
 }
 
+impl Rebuild {
+    pub(super) fn replacing(session: &Session) -> Self {
+        let mut held = session.held_devices();
+        held.extend(session.reopening_devices());
+        Self {
+            lost: session.lost_cameras(),
+            held,
+            ..Self::default()
+        }
+    }
+}
+
+/// A camera a rejoin opens through libuvc. No leg holds it until the rejoin is committed.
+pub(crate) struct Reopening {
+    pub(super) camera: Box<DiscoveredDevice>,
+    /// When the rejoin ended, whatever came of it.
+    pub(super) ended: Option<Instant>,
+}
+
 impl Session {
+    /// The cameras discovery misses because a rejoin opens them: until it ends, and as
+    /// long after as discovery adding one again is still our own doing. They are in
+    /// [`Engine::present_devices`], so a settings change in that time can open one before
+    /// discovery has it back, as it can any camera `list-devices` names. A rejoin cannot:
+    /// it is planned from what discovery lists.
+    fn reopening_devices(&self) -> Vec<DiscoveredDevice> {
+        let Some(ctx) = &self.rebind else {
+            return Vec::new();
+        };
+        let now = ctx.now();
+        ctx.reopening
+            .values()
+            .filter(|rejoin| {
+                let ended = rejoin.ended;
+                ended.is_none_or(|ended| !should_reset_on_added(now, Some(ended)))
+            })
+            .map(|rejoin| (*rejoin.camera).clone())
+            .collect()
+    }
+
     /// Every device this session currently holds open through libuvc. Derived
     /// from the live legs, or the passthrough session itself, so it can never
     /// outlive them.
@@ -422,10 +464,12 @@ impl Engine {
 
     /// `cameras` as the cameras a live rebuild knows are lost, each with the identity
     /// its return is matched by, and the ones to open. None is opened before discovery
-    /// lists it: the stream that stands in starts with it degraded, and the ordinary
-    /// rejoin brings it back. One is the camera whose loss suspended passthrough, for a
-    /// rebuild that stands in for that stream; the others are the cameras the replaced
-    /// stream had lost, carried by every live rebuild whatever camera it picks.
+    /// lists it, unless a rejoin had it open just before a settings change
+    /// ([`Session::reopening_devices`]): the stream that stands in starts with it
+    /// degraded, and the ordinary rejoin brings it back. One is the camera whose loss
+    /// suspended passthrough, for a rebuild that stands in for that stream; the others
+    /// are the cameras the replaced stream had lost, carried by every live rebuild
+    /// whatever camera it picks.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
@@ -465,20 +509,29 @@ impl Engine {
             let registry = self.device_registry_guard();
             registry.list().into_iter().cloned().collect()
         };
-        let (mut held, mut released) = {
+        let (mut held, mut released, mut reopening) = {
             let inner = self.inner.lock();
             match &inner.session {
-                Some(session) => (session.held_devices(), Vec::new()),
-                None => (Vec::new(), inner.rebuild.held.clone()),
+                Some(session) => (
+                    session.held_devices(),
+                    Vec::new(),
+                    session.reopening_devices(),
+                ),
+                None => (Vec::new(), inner.rebuild.held.clone(), Vec::new()),
             }
         };
-        // A live change closes its camera and opens it again, and discovery misses it all
-        // that time. Only its verified USB unit, read here without the engine lock, tells
-        // that release from an unplug.
+        // A live change closes its camera and opens it again, and a rejoin opens one no leg
+        // holds yet. Discovery misses the camera all that time. Only its verified USB unit,
+        // read here without the engine lock, tells that from an unplug.
         let root = super::capture::resolve::sysfs_root();
         released.retain(|camera| attachment_stands(&root, camera));
         let present = drop_renumbered(present, &released);
         held.extend(released);
+        // The next rejoin opens the row discovery has by then, under whatever number.
+        reopening.retain(|camera| {
+            attachment_stands(&root, camera) && !present.iter().any(|row| renumbered(row, camera))
+        });
+        held.extend(reopening);
         // The IDLE preview opens a capture device too, and for a libuvc family it
         // detaches `uvcvideo` exactly like a streaming leg does. It is not a
         // `Session` leg, so `Session::held_devices` cannot see it — without this
@@ -534,17 +587,18 @@ fn drop_renumbered(
     mut present: Vec<DiscoveredDevice>,
     known: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
-    present.retain(|row| {
-        !known.iter().any(|camera| {
-            row.id != camera.id
-                && same_physical_group(
-                    row.physical_group_id.as_deref(),
-                    camera.physical_group_id.as_deref(),
-                )
-                && uvc_device_selector(row) == uvc_device_selector(camera)
-        })
-    });
+    present.retain(|row| !known.iter().any(|camera| renumbered(row, camera)));
     present
+}
+
+/// Whether `row` is `camera` under a new number.
+fn renumbered(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
+    row.id != camera.id
+        && same_physical_group(
+            row.physical_group_id.as_deref(),
+            camera.physical_group_id.as_deref(),
+        )
+        && uvc_device_selector(row) == uvc_device_selector(camera)
 }
 
 #[cfg(test)]

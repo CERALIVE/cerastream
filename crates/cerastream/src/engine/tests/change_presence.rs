@@ -13,12 +13,12 @@ enum Change {
 /// Each step of a change, and the cameras `list-devices` answered with there.
 type Listed = Vec<(&'static str, Vec<String>)>;
 
-fn listed(engine: &Engine) -> Vec<String> {
+pub(super) fn listed(engine: &Engine) -> Vec<String> {
     let devices = engine.list_devices_result().devices;
     devices.into_iter().map(|row| row.input_id).collect()
 }
 
-fn discovery_lists(engine: &Engine, cameras: Vec<DiscoveredDevice>) {
+pub(super) fn discovery_lists(engine: &Engine, cameras: Vec<DiscoveredDevice>) {
     *engine.device_registry_guard() = registry_with_devices(cameras);
 }
 
