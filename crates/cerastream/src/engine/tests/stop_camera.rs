@@ -40,6 +40,8 @@ const BOUND: Duration = Duration::from_secs(10);
 
 #[path = "stop_camera/inventory_close.rs"]
 mod inventory_close;
+#[path = "stop_camera/pick_during_rejoin.rs"]
+mod pick_during_rejoin;
 #[path = "stop_camera/retirement_handoff.rs"]
 mod retirement_handoff;
 #[path = "stop_camera/secondary_picture.rs"]

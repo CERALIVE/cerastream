@@ -79,7 +79,7 @@ impl Engine {
             &job.build.leg_build(),
             &job.device,
             job.index,
-            CaptureProbe::Rebind(custody),
+            CaptureProbe::Rebind(custody, &job.inputs),
         );
         {
             let mut inner = self.inner.lock();
@@ -101,10 +101,15 @@ impl Engine {
         let mut refused = moved_leg(&leg.elements, &job.device);
         let owner = super::super::launch_watch::watch(&job.pipeline)
             .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
+        let discard = |leg: RealizedCaptureLeg| {
+            if let Some(graph) = &owner {
+                graph.forget(&leg.sink_pad);
+            }
+            discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+        };
         if let Some(graph) = &owner {
             if let Err(error) = graph.register(&leg.sink_pad, &leg.elements, true) {
-                graph.forget(&leg.sink_pad);
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                discard(leg);
                 return Err(error);
             }
         }
@@ -118,19 +123,17 @@ impl Engine {
                 gst::PadProbeReturn::Ok
             });
         // Activate consumers before a live source can push into an inactive pad.
-        // Each start is its own admission: once a Stop matches, none follows. A
-        // leg that fails to start is not brought back.
+        // Each start is its own admission: once a Stop matches or a pick wants the
+        // slot, none follows. A leg that fails to start is not brought back.
         for element in leg.elements.iter().rev() {
             if refused.is_some() {
                 break;
             }
-            let _start = match custody.next::<op::Activate>("rejoin-activate") {
+            let start = custody.next::<op::Activate>("rejoin-activate");
+            let _start = match start.and_then(|start| job.unless_picked(start)) {
                 Ok(start) => start,
                 Err(error) => {
-                    if let Some(graph) = &owner {
-                        graph.forget(&leg.sink_pad);
-                    }
-                    discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                    discard(leg);
                     return Err(error);
                 }
             };
@@ -140,53 +143,47 @@ impl Engine {
         }
         // A graph still assembled in NULL has no running sources. Every live
         // graph must deliver a buffer to this exact input before it can rejoin.
-        if refused.is_none()
-            && job.pipeline.current_state() != gst::State::Null
-            && picture.recv_timeout(REBIND_PROBE_TIMEOUT).is_err()
-        {
-            refused = Some(CaptureCause::NoSignal);
+        let mut outcome = Ok(refused);
+        if refused.is_none() && job.pipeline.current_state() != gst::State::Null {
+            #[cfg(test)]
+            crate::engine::composition::reach(&job.pipeline, "rejoin-picture", false);
+            outcome = job
+                .shows_picture(&picture)
+                .map(|shown| (!shown).then_some(CaptureCause::NoSignal));
         }
         if let Some(watch) = watch {
             leg.sink_pad.remove_probe(watch);
         }
-        match refused {
-            Some(cause) => {
-                if let Some(graph) = &owner {
-                    graph.forget(&leg.sink_pad);
-                }
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+        match outcome {
+            Ok(None) => Ok(ProbedCaptureLeg::Playable(leg)),
+            Ok(Some(cause)) => {
+                discard(leg);
                 Ok(ProbedCaptureLeg::Unavailable(cause))
             }
-            None => Ok(ProbedCaptureLeg::Playable(leg)),
+            Err(error) => {
+                discard(leg);
+                Err(error)
+            }
         }
     }
 
     /// Reacquire the lock and commit — but only if the answer is still ABOUT the
     /// session that asked, and that session still wants this device back.
     ///
-    /// Both conditions are real: a `stop` or a `change-config` can replace the
-    /// session while the probe runs, and the bus-error degrade path can move the
+    /// Both conditions are real ([`RebindJob::wanted`]): a `stop` or a `change-config` can
+    /// replace the session while the probe runs, and the bus-error degrade path can move the
     /// device meanwhile. A leg realized for a session that no longer exists is torn
     /// back out rather than spliced into whatever is live now.
     fn commit_rebind_job(&self, job: &RebindJob, leg: Option<RealizedCaptureLeg>) -> Vec<Event> {
         let mut notices = Vec::new();
         let mut inner = self.inner.lock();
-        // A change in flight may still move this route's rectangle or opacity,
-        // and one that changed either since the plan leaves the attached pad
-        // stale: the next tick attaches again with the current target.
-        let stale = inner.operator_stop_matched()
-            || inner.change_in_flight
-            || inner.session.as_ref().is_none_or(|session| {
-                session.session_id != job.session_id
-                    || session.capture_targets.get(&job.route_id) != Some(&job.target)
-            });
         let owner = super::super::launch_watch::watch(&job.pipeline)
             .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
         let failed = owner
             .as_ref()
             .zip(leg.as_ref())
             .is_some_and(|(g, l)| !g.commit_open(&l.sink_pad, &job.route_id, &job.device.id));
-        if stale || failed {
+        if failed || !job.wanted(&inner) {
             if let Some((graph, l)) = owner.as_ref().zip(leg.as_ref()) {
                 graph.forget(&l.sink_pad);
             }
@@ -522,6 +519,45 @@ pub(super) struct RebindJob {
     pub(super) source_mode: Option<crate::engine::capture::source_mode::SourceMode>,
     pub(super) route_id: String,
     pub(super) index: usize,
+    pub(super) inputs: InputSlot,
+}
+
+impl RebindJob {
+    /// Whether the live stream still waits for this rejoin.
+    ///
+    /// A change in flight may still move this route's rectangle or opacity, and one that
+    /// changed either since the plan leaves the attached pad stale: the next tick attaches
+    /// again with the current target. A change can also give the place to another camera.
+    pub(super) fn wanted(&self, inner: &crate::engine::Inner) -> bool {
+        !inner.operator_stop_matched()
+            && !inner.change_in_flight
+            && inner.session.as_ref().is_some_and(|session| {
+                session.session_id == self.session_id
+                    && session.degraded_inputs.contains(&self.route_id)
+                    && session.capture_targets.get(&self.route_id) == Some(&self.target)
+            })
+    }
+
+    fn unless_picked<T>(&self, step: T) -> Result<T, EngineError> {
+        if self.inputs.picked() {
+            return Err(EngineError::StartCancelled);
+        }
+        Ok(step)
+    }
+
+    /// Whether the opened camera sends a picture in time. An error once a pick wants the slot.
+    fn shows_picture(&self, picture: &std::sync::mpsc::Receiver<()>) -> Result<bool, EngineError> {
+        let end = Instant::now() + REBIND_PROBE_TIMEOUT;
+        loop {
+            self.unless_picked(())?;
+            let left = end.saturating_duration_since(Instant::now());
+            match picture.recv_timeout(left.min(SLICE)) {
+                Ok(()) => return Ok(true),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                Err(_) => return Ok(false),
+            }
+        }
+    }
 }
 
 /// Undo a leg realized for a session that is no longer live: back to NULL, its

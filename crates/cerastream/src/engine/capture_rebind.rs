@@ -41,6 +41,7 @@ use super::held_devices::{
     releases_v4l2_node, Reopening,
 };
 use super::mic_routes::CaptureRelease;
+use super::output_size::measure::{InputSlot, SLICE};
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
 /// The session shape [`plan_capture_loss`] needs to disposition a loss, derived
@@ -97,8 +98,9 @@ pub(super) enum CaptureProbe<'a> {
     PickedStart(Option<&'a CaptureRelease>),
     /// The camera a live size change puts on air.
     Resize(Option<&'a CaptureRelease>),
-    /// A rejoin: every native step is admitted afresh on the job's graph.
-    Rebind(&'a JobCustody),
+    /// A rejoin: every native step is admitted afresh on the job's graph, and none once a
+    /// pick wants the slot.
+    Rebind(&'a JobCustody, &'a InputSlot),
 }
 
 /// Test seam: the capture spec a rejoin on this pipeline realizes instead of
@@ -392,7 +394,7 @@ impl Engine {
             });
         }
         let rejoin = match probe {
-            CaptureProbe::Rebind(job) => Some(job),
+            CaptureProbe::Rebind(job, _) => Some(job),
             CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => None,
         };
         let prepare = rejoin
@@ -423,12 +425,13 @@ impl Engine {
             CaptureProbe::Start(owner)
             | CaptureProbe::PickedStart(owner)
             | CaptureProbe::Resize(owner) => owner,
-            CaptureProbe::Rebind(_) => Some(self.kept_capture.as_ref()),
+            CaptureProbe::Rebind(..) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
             owner.admit()?;
         }
-        if self.inner.lock().operator_stop_matched() {
+        let picked = || matches!(probe, CaptureProbe::Rebind(_, inputs) if inputs.picked());
+        if self.inner.lock().operator_stop_matched() || picked() {
             return Err(EngineError::StartCancelled);
         }
         let probing = rejoin
@@ -503,9 +506,16 @@ impl Engine {
                     first
                 }
             }
-            CaptureProbe::Rebind(_) => probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, owner)?,
+            CaptureProbe::Rebind(_, inputs) => {
+                let inputs = inputs.clone();
+                let give_up = Box::new(move || inputs.picked());
+                probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, owner, Some(give_up))?
+            }
         };
         drop(probing);
+        if picked() {
+            return Err(EngineError::StartCancelled);
+        }
         match readiness {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
             LegReadiness::Playable => {
@@ -715,15 +725,16 @@ impl Engine {
         let (mut notices, work) = self.plan_rebind_tick(registry, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {
+            // Before the check that the stream still wants the job: a pick that comes after
+            // that check finds the slot taken and waits.
+            let Some(_input) = job.inputs.try_open() else {
+                continue;
+            };
             // Custody of the job on its exact graph: refused once a matched Stop
             // cuts into camera work, and that graph's teardown waits for it.
-            let (_release_owner, custody, inputs) = {
+            let (_release_owner, custody) = {
                 let inner = self.inner.lock();
-                let Some(session) = inner
-                    .session
-                    .as_ref()
-                    .filter(|session| session.session_id == job.session_id)
-                else {
+                let Some(session) = inner.session.as_ref().filter(|_| job.wanted(&inner)) else {
                     continue;
                 };
                 let Ok(custody) =
@@ -731,14 +742,7 @@ impl Engine {
                 else {
                     continue;
                 };
-                (
-                    self.kept_capture.hold_job(),
-                    custody,
-                    session.native.inputs.clone(),
-                )
-            };
-            let Some(_input) = inputs.try_open() else {
-                continue;
+                (self.kept_capture.hold_job(), custody)
             };
             notices.extend(self.run_rebind_job(&job, &custody));
         }
@@ -920,6 +924,7 @@ impl Engine {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
                     pipeline: session.pipeline.clone(),
+                    inputs: session.native.inputs.clone(),
                     target,
                     build,
                     source_mode,

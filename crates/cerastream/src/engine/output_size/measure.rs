@@ -15,7 +15,10 @@ use cerastream_ipc::{
     EngineError,
 };
 use cerastream_transport::ReconnectCancel;
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 // Leave time to publish a refusal before the five-second wire deadline.
@@ -139,15 +142,56 @@ pub(in crate::engine) struct Probe {
     end: Instant,
 }
 
-/// The short reader and a rejoining camera must not race to open a device.
+/// The short reader, a rejoining camera and the operator's pick of a layout's second one
+/// must not race to open a device, nor to take the same place in the picture.
 /// An unconfirmed close remains owned by this session, not by the Apply task.
 #[derive(Default, Clone)]
 pub(in crate::engine) struct InputSlot {
     opening: Arc<tokio::sync::RwLock<()>>,
+    picked: Arc<AtomicBool>,
     retained: Arc<parking_lot::Mutex<Option<Arc<CaptureRelease>>>>,
 }
 
+/// A pick that waits for the slot. A rejoin leaves it while this lives.
+pub(in crate::engine) struct PickedInput<'a>(&'a InputSlot);
+
+impl PickedInput<'_> {
+    /// The slot, once every rejoin has left it. A rejoin inside a native call leaves after it,
+    /// so the wait ends at `until`, or when `give_up` says so.
+    pub(in crate::engine) fn take(
+        self,
+        until: Instant,
+        give_up: impl Fn() -> bool,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        loop {
+            if let Some(slot) = self.0.try_measure().filter(|_| self.0.released()) {
+                return Some(slot);
+            }
+            if give_up() || Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(SLICE);
+        }
+    }
+}
+
+impl Drop for PickedInput<'_> {
+    fn drop(&mut self) {
+        self.0.picked.store(false, Ordering::Release);
+    }
+}
+
 impl InputSlot {
+    pub(in crate::engine) fn pick(&self) -> PickedInput<'_> {
+        self.picked.store(true, Ordering::Release);
+        PickedInput(self)
+    }
+
+    /// Whether a rejoin has to leave the slot to a pick.
+    pub(in crate::engine) fn picked(&self) -> bool {
+        self.picked.load(Ordering::Acquire)
+    }
+
     pub(in crate::engine) fn try_measure(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
         Arc::clone(&self.opening).try_write_owned().ok()
     }
