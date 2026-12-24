@@ -73,7 +73,14 @@ impl Engine {
             rectangle: super::geometry::pad_rectangle(config, SECONDARY_PAD_INDEX, frame),
         };
 
-        let probe = CaptureProbe::Start(resolved.capture_release());
+        let owner = resolved.capture_release();
+        // The primary is the camera a live size change puts on air.
+        let resizing = selection.primary.usb_attachment.is_some() && self.inner.lock().resizing();
+        let primary_probe = if resizing {
+            CaptureProbe::Resize(owner)
+        } else {
+            CaptureProbe::Start(owner)
+        };
         let mut legs = Vec::with_capacity(2);
         let primary = match self.realize_capture_leg_probed(
             pipeline,
@@ -81,7 +88,7 @@ impl Engine {
             &primary_build,
             &selection.primary,
             PRIMARY_PAD_INDEX as usize,
-            probe,
+            primary_probe,
         )? {
             ProbedCaptureLeg::Playable(primary) => primary,
             ProbedCaptureLeg::Unavailable(cause) => {
@@ -108,7 +115,7 @@ impl Engine {
             &secondary_build,
             &selection.secondary,
             SECONDARY_PAD_INDEX as usize,
-            probe,
+            CaptureProbe::Start(owner),
         )? {
             ProbedCaptureLeg::Playable(secondary) => legs.push(Leg {
                 id: selection.secondary.id.clone(),

@@ -159,6 +159,16 @@ on its first open after a replug. With a verified attachment, Start checks
 that camera once more after a confirmed close, using only the time left
 in the same two-second probe window. Busy, moved and silent cameras do not
 get this retry. Neither do Auto, backup probes or live rebuilds.
+A live size change has a retry of its own (`CaptureProbe::Resize`): a USB camera
+now and then opens and never sends a picture, and the next open works. When the
+camera the change puts on air stayed silent for its whole two-second window, the
+change opens it once more, for up to two more seconds, before it rolls back. The
+main camera of a picture-in-picture layout gets it too. Any Stop, or the camera
+leaving its USB port, ends that wait at once. No other refusal gets it, nor do
+backups, a layout's second camera, changes that keep the resolution, rollbacks,
+automatic rebuilds or inputs without a verified USB attachment, HDMI included.
+Passthrough has its own check of up to four seconds (`probe_gop`) and no retry.
+If that check sees nothing, the change transcodes, and that check has the retry.
 Auto can use another playable camera. If the operator named the refused camera,
 the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
 and the ordered causes. The provisional pad in the unstarted graph never puts a

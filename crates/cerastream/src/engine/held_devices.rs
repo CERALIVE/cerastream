@@ -43,7 +43,7 @@ use super::capture_resilience::recovery_lanes::should_reset_on_added;
 use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
-use super::{Engine, Leg, Session};
+use super::{Engine, Inner, Leg, Session};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
 /// releases the v4l2 node for the leg's whole lifetime.
@@ -147,6 +147,8 @@ pub(super) struct Rebuild {
     pub(super) held: Vec<DiscoveredDevice>,
     /// The operator's pick under the ID a mode switch followed it to.
     pub(super) followed: Option<String>,
+    /// The change asks for another resolution.
+    pub(super) resized: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
@@ -185,6 +187,13 @@ impl CaptureRebindCtx {
         if let Some(unit) = camera.usb_attachment.clone() {
             self.reopening.insert(unit, Reopening { camera, ended });
         }
+    }
+}
+
+impl Inner {
+    /// Whether the graph being built applies a live size change, not that change's rollback.
+    pub(super) fn resizing(&self) -> bool {
+        self.change_in_flight && self.rebuild.resized && !self.rebuild.restoring
     }
 }
 
