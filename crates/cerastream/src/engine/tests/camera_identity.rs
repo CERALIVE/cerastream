@@ -29,6 +29,8 @@ use crate::engine::STANDBY_LEG_ID;
 mod change_presence;
 #[path = "mjpeg_activation.rs"]
 mod mjpeg_activation;
+#[path = "number_reuse.rs"]
+mod number_reuse;
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
 #[path = "rejoin_presence.rs"]
