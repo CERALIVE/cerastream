@@ -146,6 +146,32 @@ camera on the same port: its formats are the same, and the USB attachment check 
 drops the old one wherever no leg holds it. One number is one row, so while the new
 camera has it, the held one is not in `list-devices`.
 
+**A graph asks for a number and means a camera.** Matched by number, a settings change, its
+rollback and an automatic rebuild closed the live camera and opened the one that had its
+number, and so did a recovery pass after a loss. `CaptureRebindCtx::known` therefore keeps
+the last camera of each route, `Rebuild::known` carries it from one graph to the next, and
+`Engine::without_takers` leaves out a row `another_camera` tells apart from it, for as long
+as the route's own camera is still plugged in (`still_plugged_in`: its model is at its USB
+port, whatever its address, and udev knows no other serial for it). `build_cameras` and
+`stream_devices` go through it; `present_devices`, and so `list-devices`, does not. A camera that fails
+to reopen is waited for and rejoins under the number it has now. Two cases stay as they
+were, on purpose. Once the route's camera is unplugged, whatever has its number takes over, also
+the stream's own backup. And an operator who picks a lost camera's number gets the camera
+`list-devices` shows there (`Rebuild::picked`). While the route's camera is live, its number is
+always that camera.
+
+**The stream's own cameras never hide each other from recovery.** A hub that drops both can
+bring them back on each other's numbers, and with the plain filter each then kept the other one
+out for good. A recovery pass therefore uses `Engine::returning_cameras`, which leaves out only
+a camera that is new to the stream. `Engine::set_aside_taken` lets the one whose number is taken
+wait under its identity, `rename_route` takes the number off its record, and `move_picks` off
+the stored settings, so that the next rebuild does not hide the other one either.
+
+**A returned camera's settings follow it to its new number.** Any other camera can get the old
+one. `move_picks` renames the stored pick and the other stored names, and `move_layout` does so
+for layouts. Suspended passthrough keeps the number that was picked, unless its camera was set
+aside: then another camera of the stream has that number.
+
 **It does not make the node survive, and it is not the whole fix.** The node is
 still gone while the camera is open. Making it come BACK afterwards — rather than
 leaving the USB interface bound to no driver at all until a manual
@@ -163,7 +189,9 @@ family, and the merge, plus four `engine/tests/capture_resilience.rs` cases — 
 held leg survives its node vanishing, a held device stays in `list-devices`, an
 MJPEG leg still degrades (the negative control), and a degraded leg stops
 vouching for its device. `engine/tests/number_reuse.rs` lists another camera on the number
-of an open one.
+of an open one, `engine/tests/number_taken.rs` rebuilds, rolls back and recovers a stream
+beside one, `engine/tests/lost_together.rs` loses both cameras of a stream, and
+`engine/tests/take_over.rs` pins who takes over after an unplug.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md) §7.
 

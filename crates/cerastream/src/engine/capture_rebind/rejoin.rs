@@ -232,6 +232,14 @@ impl Engine {
     // the bindings. Rebuilds clone stream parameters, not the rejoined leg.
     fn follow_rejoined_camera(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
         self.move_layout(inner, &job.route_id, &job.device.id);
+        // Suspended passthrough resumes its camera under the ID that was picked, unless another
+        // camera of the stream has that number and this one was set aside.
+        let suspended = inner.intent.suspended_camera.as_ref();
+        let resumes = suspended.is_some_and(|camera| camera.id == job.route_id);
+        let waited_under = job.route_id.trim_end_matches('\'');
+        if !resumes || stable_identity(&job.device).as_deref() == Some(waited_under) {
+            self.move_picks(inner, &job.route_id, &job.device.id);
+        }
         let follow = |params: &mut cerastream_ipc::messages::StartParams| {
             let Some(owner) = params.orientation_owner.as_mut() else {
                 return;
@@ -260,6 +268,46 @@ impl Engine {
             follow(params);
         }
         self.known_good.lock().update_camera_bindings(follow);
+    }
+
+    /// Without a layout, every stored name of the camera `from` moves to `to`: any other
+    /// camera can get the old number.
+    fn move_picks(&self, inner: &mut crate::engine::Inner, from: &str, to: &str) {
+        let follow = |id: &mut String| {
+            if id == from {
+                to.clone_into(id);
+            }
+        };
+        let follow_params = |params: &mut cerastream_ipc::messages::StartParams| {
+            if params.composition.is_none() {
+                params.input_id.iter_mut().for_each(follow);
+            }
+        };
+        let mut known_good = self.known_good.lock();
+        known_good.update_camera_bindings(follow_params);
+        known_good.update_mode_owner(follow);
+        for params in [
+            inner.current_params.as_mut(),
+            inner.intent.intended.as_mut(),
+            inner.intent.pending.as_mut().map(|r| &mut r.projection),
+            inner.rate_adapt_projection.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            follow_params(params);
+        }
+        let queued = inner.intent.pending.as_mut();
+        let suspended = inner.intent.suspended_camera.as_mut();
+        [
+            inner.intent.suspended_input_id.as_mut(),
+            suspended.map(|camera| &mut camera.id),
+            queued.and_then(|request| request.restore_input_id.as_mut()),
+            inner.rate_adapt_origin.as_mut().map(|pick| &mut pick.id),
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(follow);
     }
 
     /// A layout names its cameras by IDs that change with their numbers: moves the one that
@@ -338,6 +386,7 @@ impl Engine {
             }
             session.rename_waiting(id, &aside);
             self.move_layout(inner, id, &aside);
+            self.move_picks(inner, id, &aside);
         }
     }
 }
@@ -360,17 +409,15 @@ impl CaptureRebindCtx {
         let Some(owner) = build.overrides.camera.as_ref() else {
             return;
         };
-        // A camera that was set aside waits under its identity.
-        let waits = |id: &String| {
-            let key = self.capture_keys.get(id);
-            *id == owner.id || (owner.identity.is_some() && key == Some(&owner.identity))
+        let owned = |camera: &DiscoveredDevice| {
+            crate::engine::capture::orientation::owns(&owner.id, &owner.identity, camera)
         };
+        // A camera that was set aside waits under its identity.
+        let waits = |id: &String| *id == owner.id || self.known.get(id).is_some_and(owned);
         if degraded.iter().any(waits) {
             return;
         }
-        let mut matches = present
-            .iter()
-            .filter(|d| crate::engine::capture::orientation::owns(&owner.id, &owner.identity, d));
+        let mut matches = present.iter().filter(|d| owned(d));
         let Some(device) = matches.next() else { return };
         if matches.next().is_some() || targets.contains_key(&device.id) {
             return;
@@ -378,7 +425,7 @@ impl CaptureRebindCtx {
         let id = device.id.clone();
         let returning = template.with_selected(id.clone());
         self.builds.insert(id.clone(), returning);
-        self.identities.insert(id.clone(), stable_identity(device));
+        self.remember(device);
         targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
         degraded.push(id);
     }
@@ -462,8 +509,7 @@ pub(super) fn record_attached(
         if job.route_id == job.device.id {
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
-            ctx.identities
-                .insert(job.device.id.clone(), stable_identity(&job.device));
+            ctx.remember(&job.device);
         } else {
             ctx.replace_route(&job.route_id, &job.device, job.build.clone());
             session.capture_targets.remove(&job.route_id);

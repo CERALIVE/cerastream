@@ -115,7 +115,8 @@ impl Engine {
         if delta.picture_shape != Some(PictureShape::MatchFeed) {
             return Ok(None);
         }
-        let mut cameras = self.present_devices();
+        let picked = delta.input_id.clone().flatten();
+        let mut cameras = self.stream_devices(picked.as_slice());
         cameras.retain(|d| d.kind == DeviceKind::Video);
         cameras.sort_by(|a, b| a.id.cmp(&b.id));
         let (mut picture, mut params) = {

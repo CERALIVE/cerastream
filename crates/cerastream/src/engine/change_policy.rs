@@ -221,6 +221,14 @@ impl KnownGood {
         }
     }
 
+    pub(super) fn update_mode_owner(&mut self, follow: impl Fn(&mut String)) {
+        let targets = [&mut self.candidate, &mut self.confirmed].into_iter();
+        let single = targets.flatten().filter(|t| t.params.composition.is_none());
+        single
+            .flat_map(|target| &mut target.mode_owner)
+            .for_each(follow);
+    }
+
     /// A session was just committed; it is not proven yet.
     #[cfg(test)]
     pub(super) fn propose(&mut self, params: StartParams, input_identity: Option<UsbIdentity>) {
@@ -289,6 +297,17 @@ impl KnownGood {
     pub(crate) fn forget_candidate(&mut self) {
         self.candidate = None;
     }
+}
+
+/// The cameras `delta` picks, by number. A layout edit that keeps the second camera picks none.
+pub(super) fn picked_cameras(base: &StartParams, delta: &ChangeConfigParams) -> Vec<String> {
+    let kept = base.composition.as_ref();
+    let kept = kept.map(|layout| &layout.secondary_input_id);
+    let layout = delta.composition.iter().flatten();
+    let second = layout.map(|layout| &layout.secondary_input_id);
+    let first = delta.input_id.iter().flatten();
+    let picked = first.chain(second.filter(|id| Some(*id) != kept));
+    picked.cloned().collect()
 }
 
 /// Merge a `change-config` delta onto the params of the live session. An absent
