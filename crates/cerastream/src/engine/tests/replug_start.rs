@@ -1,6 +1,9 @@
 use super::*;
 use crate::engine::tests::attempt_start::prepared_start;
 
+#[path = "listing_wait.rs"]
+mod listing_wait;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fault {
     First,

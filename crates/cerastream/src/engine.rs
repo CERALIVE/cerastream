@@ -802,10 +802,13 @@ pub struct Engine {
     lifecycle: Arc<runner::Lifecycle>,
     runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
+    stop_listing_wait: tokio::sync::Notify,
     #[cfg(test)]
     prepare_insert_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     start_validation_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
+    listing_wait: Mutex<Option<tokio::sync::oneshot::Sender<Option<StartAttemptId>>>>,
     #[cfg(test)]
     start_meter_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
@@ -931,10 +934,13 @@ impl Engine {
             lifecycle: Arc::new(runner::Lifecycle::new(Arc::clone(&runner))),
             runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
+            stop_listing_wait: tokio::sync::Notify::new(),
             #[cfg(test)]
             prepare_insert_barrier: Mutex::new(None),
             #[cfg(test)]
             start_validation_barrier: Mutex::new(None),
+            #[cfg(test)]
+            listing_wait: Mutex::new(None),
             #[cfg(test)]
             start_meter_barrier: Mutex::new(None),
             #[cfg(test)]

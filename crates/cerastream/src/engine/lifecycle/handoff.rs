@@ -1,14 +1,19 @@
 //! Transfer idle inputs to the program before the graph's build budget starts.
 use super::{
     preview_lease_error, record_operator_start, BoundAudio, Engine, EngineError, Launch,
-    StartParams,
+    StartAttemptId, StartConnection, StartParams,
 };
 use crate::engine::{
     audio_meter::mode::{meter_mode_for, MeterMode},
+    capture::{self, CaptureIntent},
+    held_devices::camera_unavailable,
     output_size::{measure::StartCamera, needs_picture},
 };
 use cerastream_core::config::AudioBackend;
-use std::time::Instant;
+use cerastream_core::sources::{usb_attachment::UsbAttachment, DiscoveredDevice};
+use std::time::{Duration, Instant};
+
+const LISTING_WAIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Inputs {
     // A preview or short libuvc open can hide the camera from discovery for the
@@ -19,6 +24,92 @@ pub(super) struct Inputs {
 }
 
 impl Engine {
+    /// The kernel can expose a pick before udev, caps probing and debounce
+    /// finish. Wait before orientation reads the list, never during a rebuild.
+    pub(super) async fn wait_for_pick(
+        &self,
+        params: &StartParams,
+        requested: Instant,
+        attempt: Option<(&StartAttemptId, StartConnection)>,
+    ) -> Result<(), EngineError> {
+        use crate::engine::output_size::measure::SLICE;
+
+        let Some(id) = params.input_id.as_deref() else {
+            return Ok(());
+        };
+        let Some(index) = id.strip_prefix("/dev/video") else {
+            return Ok(());
+        };
+        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(());
+        }
+        let stop = self.stop_listing_wait.notified();
+        let end = requested + LISTING_WAIT;
+        if self.device_registry_guard().contains(id)
+            || self.inner.lock().start_fenced()
+            || self
+                .preview_leg
+                .present_device()
+                .is_some_and(|d| d.id == id)
+            || Instant::now() >= end
+        {
+            return Ok(());
+        }
+        let Ok(intent) = capture::capture_intent_from_pipeline(&params.pipeline) else {
+            return Ok(());
+        };
+        if intent == CaptureIntent::TestPattern || capture::network_leg(intent).is_some() {
+            return Ok(());
+        }
+        let root = capture::resolve::sysfs_root();
+        let node = root.join(format!("sys/class/video4linux/video{index}"));
+        if !node.is_dir() {
+            return Ok(());
+        }
+        // A newly listed row with the same number can belong to a different unit.
+        let picked = UsbAttachment::for_node(&root, &DiscoveredDevice::video(id, id));
+        let began = Instant::now();
+        #[cfg(test)]
+        {
+            let observer = self.listing_wait.lock().take();
+            if let Some(send) = observer {
+                send.send(attempt.map(|(id, _)| id.clone())).unwrap();
+            }
+        }
+        tokio::pin!(stop);
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => break Err(EngineError::StartCancelled),
+                () = tokio::time::sleep_until((Instant::now() + SLICE).min(end).into()) => {}
+            }
+            self.lifecycle_jobs.check_open()?;
+            if let Some((id, connection)) = attempt {
+                self.inner.lock().reservations.check(id, connection)?;
+            }
+            if let Some(row) = self.device_registry_guard().get(id) {
+                if row.usb_attachment != picked {
+                    break Err(camera_unavailable(
+                        id,
+                        super::CaptureCause::SourceChanged,
+                        "changed during discovery",
+                    ));
+                }
+                break Ok(());
+            }
+            if Instant::now() >= end || !node.is_dir() {
+                // Keep the existing diagnoses for missing picks and empty rosters.
+                break Ok(());
+            }
+        };
+        cerastream_core::jlog!(
+            Info,
+            "Start waited {:?} for discovery of {id}",
+            began.elapsed()
+        );
+        result
+    }
+
     pub(super) async fn handoff_inputs(
         &self,
         params: &mut StartParams,

@@ -7,6 +7,15 @@ only. Both publish to `DeviceRegistry`; an audio backend reload must not clear
 the camera list. Each kind has one publisher: the monitor commits and emits
 audio, the coordinator video, so a camera's events leave in commit order.
 
+**Fresh Start after a replug [EXISTS, host tests only].** The kernel can
+expose `/dev/videoN` before udev, format probing and registry debounce finish.
+Before resolving orientation, Start gives discovery up to two seconds from
+the request to list that exact pick. A listed camera, a preview-held camera
+or an absent node needs no wait. Stop can interrupt the wait before any
+camera opens. A different USB attachment at the same node cannot satisfy
+the pick. The wait does not reset the match-feed clock, change the camera
+probe deadline or apply to live rebuilds.
+
 A camera the release owner retains counts as held until a native NULL check
 verifies it. Each retained element has at most one such check in flight, on its own
 thread; the owner's lock is never held across native work. Discovery admission

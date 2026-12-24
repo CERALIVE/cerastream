@@ -376,6 +376,26 @@ mod camera {
             self.index.lock().to_value()
         }
 
+        // Fixed orientation needs an explicit plugin verdict before the probe.
+        fn signals() -> &'static [glib::subclass::Signal] {
+            use cerastream_core::sources::DELIVERABLE_FILTER_SIGNAL;
+            use glib::subclass::Signal;
+            static SIGNALS: std::sync::OnceLock<Vec<Signal>> = std::sync::OnceLock::new();
+            SIGNALS.get_or_init(|| {
+                vec![Signal::builder(DELIVERABLE_FILTER_SIGNAL)
+                    .param_types([
+                        gst::Caps::static_type(),
+                        u32::static_type(),
+                        u32::static_type(),
+                    ])
+                    .return_type::<gst::Caps>()
+                    .run_last()
+                    .action()
+                    .class_handler(|args| Some(args[1].clone()))
+                    .build()]
+            })
+        }
+
         fn constructed(&self) {
             self.parent_constructed();
             // The clock that paces the camera: one tiny frame per access unit.

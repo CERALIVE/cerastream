@@ -188,6 +188,7 @@ impl Engine {
         // below because it is a tokio (not std) guard.
         let _lifecycle = self.lifecycle.lock().await;
         self.lifecycle_jobs.check_open()?;
+        self.wait_for_pick(&params, requested, None).await?;
         self.prepare_orientation(&mut params)?;
         self.lock_output(&mut params)?;
         {
@@ -234,7 +235,9 @@ impl Engine {
             }
         }
         let binding = match self
-            .prepare_orientation(&mut params)
+            .wait_for_pick(&params, requested, Some((&id, connection)))
+            .await
+            .and_then(|()| self.prepare_orientation(&mut params))
             .and_then(|()| self.lock_output(&mut params))
         {
             Err(error) => Err(error),

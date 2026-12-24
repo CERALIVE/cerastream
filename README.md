@@ -11,7 +11,10 @@ Start selects the requested camera before pictures can reach preview or
 the stream. It waits for program video, not the [preview's first frame](docs/PREVIEW.md).
 The first MPEG-TS program map lists video and the attached
 audio tracks so players can discover both even when one starts late.
-A capture Start needs a camera. If the selected USB H.264 or H.265 camera
+A capture Start needs a camera. Right after a replug, Start gives
+[discovery](docs/agents/video-discovery.md) up to two seconds from the
+request to list the selected video node. It never substitutes another camera.
+If the selected USB H.264 or H.265 camera
 fails negotiation, Start can check the same verified attachment once more
 within the original two seconds. A slow close can use the remaining probe
 time, but Start must confirm the close before opening the camera again.

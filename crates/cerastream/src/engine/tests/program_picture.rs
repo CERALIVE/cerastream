@@ -518,6 +518,46 @@ async fn prefix(scoped: bool, change: bool, rollback: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_camera_listing_never_sends_a_front_picture() {
+    use crate::engine::tests::camera_identity::{bench, in_own_process, A};
+    if !in_own_process(
+        module_path!(),
+        "late_camera_listing_never_sends_a_front_picture",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let attachment = bench(fixture.root()).usb_attachment;
+    let (engine, record) = setup_cameras(&fixture, &["front"], false);
+    *record.scene.lock() = Scene::Open;
+    let (send, waiting) = tokio::sync::oneshot::channel();
+    *engine.listing_wait.lock() = Some(send);
+    let mut request = params("none");
+    request.input_id = Some(A.into());
+    let start = engine.start(request);
+    tokio::pin!(start);
+    tokio::select! {
+        reply = &mut start => panic!("Start finished before discovery: {reply:?}"),
+        id = waiting => assert!(id.unwrap().is_none()),
+    }
+    assert!(record.films.lock().is_empty());
+    let mut pick = camera(A);
+    pick.usb_attachment = attachment;
+    *engine.device_registry_guard() = registry_with_devices(vec![camera("front"), pick]);
+    start.await.unwrap();
+    let film = record.last();
+    record
+        .until(|| film.front.load(Ordering::Acquire) && film.program.lock().len() >= 4)
+        .await;
+    engine.stop(None).await.unwrap();
+    let decoded = decoded_luma(&film.bytes.lock(), "mpegts");
+    assert!(
+        film.program.lock().iter().chain(&decoded).all(|&y| y > 200),
+        "{decoded:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_start_has_no_front_prefix() {
     prefix(false, false, false).await;
 }
