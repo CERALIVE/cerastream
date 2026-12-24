@@ -982,7 +982,10 @@ Rejoin routes that resolve to the same present device produce one job
 (`dedupe_rejoins`), so a renumbered device with two stale routes is probed once.
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
-never be planned again.
+never be planned again. The same commit moves a layout's `secondary_input_id` to the
+new ID, in the live session and in every stored `StartParams`. Otherwise the next
+switch of the second camera has no rebind route, and a suspend after the loss of the
+primary asks for a camera that is gone.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
