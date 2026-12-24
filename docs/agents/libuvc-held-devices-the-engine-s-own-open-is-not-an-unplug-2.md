@@ -59,6 +59,16 @@ port with the same product is that camera under a new number, so it is dropped, 
 the build keeps the ID it was asked for. Only opening such a camera again can tell
 whether it is still there. A Start that replaces no live graph asks discovery alone.
 
+`list-devices` had the same gap. Between two graphs no leg holds the camera, so
+each of 23 live resolution changes on a ROCK 5B+ (December 24, 2026) dropped the
+Pocket 3 from the answer, and CeraUI warned for up to 4 seconds that it was lost.
+`Rebuild::held` keeps the cameras the replaced graph held, and
+`Engine::present_devices` lists them, under the ID the build uses, until the next
+graph is live. Every answer checks the USB attachment discovery verified, as for
+the idle preview: a camera unplugged or swapped during the change is gone from the
+next one. Discovery alone still decides for a camera without that attachment, and
+for every family that keeps its V4L2 node.
+
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
 holds nothing once it closes, but its row is still missing then:
@@ -110,8 +120,10 @@ leaving the USB interface bound to no driver at all until a manual
 stops the self-re-arming VideoControl status transfer before releasing that
 interface, and releases every claimed interface with VideoControl LAST).
 
-Coverage: `engine::held_devices` unit tests (the predicate over every capture
-family, and the merge) plus four `engine/tests/capture_resilience.rs` cases — a
+Coverage: `engine/tests/change_presence.rs` lists the camera at each step of an
+Apply and of an automatic rebuild, and not after an unplug or a swap during either.
+`engine::held_devices` unit tests cover the predicate over every capture
+family, and the merge, plus four `engine/tests/capture_resilience.rs` cases — a
 held leg survives its node vanishing, a held device stays in `list-devices`, an
 MJPEG leg still degrades (the negative control), and a degraded leg stops
 vouching for its device.

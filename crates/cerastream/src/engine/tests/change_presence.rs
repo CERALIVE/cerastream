@@ -1,0 +1,153 @@
+//! Between the two graphs of a live change no leg holds the camera, and its node is gone
+//! or only just back. The camera is still plugged in, and `list-devices` says so for as
+//! long as the USB unit discovery verified stands at its port, and no longer.
+
+use super::*;
+
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    Apply,
+    Automatic,
+}
+
+/// Each step of a change, and the cameras `list-devices` answered with there.
+type Listed = Vec<(&'static str, Vec<String>)>;
+
+fn listed(engine: &Engine) -> Vec<String> {
+    let devices = engine.list_devices_result().devices;
+    devices.into_iter().map(|row| row.input_id).collect()
+}
+
+fn discovery_lists(engine: &Engine, cameras: Vec<DiscoveredDevice>) {
+    *engine.device_registry_guard() = registry_with_devices(cameras);
+}
+
+/// Streams A, then rebuilds the stream by `change`, with `between` run as soon as the old
+/// graph has closed A. Discovery lists A only if `between` makes it.
+async fn listed_through(
+    fixture: &Fixture,
+    change: Change,
+    between: fn(&Engine),
+) -> (Arc<Engine>, Listed) {
+    let engine = Arc::new(engine_with(fixture, vec![bench(fixture.root())]));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    let started = engine.start(params.clone()).await;
+    started.expect("the Start streams A");
+    engine.force_known_good(params);
+    // The kernel driver let go of A's node when the stream opened it.
+    discovery_lists(&engine, vec![]);
+    assert_eq!(listed(&engine), [A], "{change:?}: the live stream holds A");
+
+    let seen = Arc::new(parking_lot::Mutex::new(Listed::new()));
+    let note = {
+        let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
+        move |step| {
+            let cameras = listed(&engine);
+            seen.lock().push((step, cameras));
+        }
+    };
+    // The Start opened A twice: its probe, then the stream's own leg.
+    on_close(1, {
+        let engine = Arc::clone(&engine);
+        move || {
+            between(&engine);
+            note("closed");
+            let connecting = note.clone();
+            let mut bus = BUS.lock();
+            let bus = bus.as_mut().unwrap();
+            bus.on_open = Some(Box::new(move || {
+                discovery_lists(&engine, vec![]);
+                note("opening");
+            }));
+            bus.on_connect = Some(Box::new(move || connecting("connecting")));
+        }
+    });
+    match change {
+        Change::Apply => {
+            let apply = serde_json::json!({"resolution": "1920x1080"});
+            let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+            apply.await.expect("the Apply runs");
+        }
+        Change::Automatic => {
+            let (ended, end) = tokio::sync::oneshot::channel();
+            let (resume, held) = std::sync::mpsc::channel();
+            *engine.recovery_clear_barrier.lock() = Some((ended, held));
+            {
+                let mut inner = engine.inner.lock();
+                let params = inner.current_params.clone().unwrap();
+                Engine::request_internal_transition(&mut inner, TransitionKind::Adapt, params);
+            }
+            assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+            let ended = tokio::time::timeout(Duration::from_secs(30), end).await;
+            ended.expect("the rebuild ends").unwrap();
+            resume.send(()).unwrap();
+        }
+    }
+    let mut seen = std::mem::take(&mut *seen.lock());
+    seen.push(("after", listed(&engine)));
+    (engine, seen)
+}
+
+/// A comes back to discovery under another number before the new graph opens it.
+fn a_returns_renumbered(engine: &Engine) {
+    let interface = root().join("sys/devices/usb5/5-1/5-1:1.0");
+    discovery_lists(engine, vec![discovered("/dev/video5", "5-1", &interface)]);
+}
+
+/// The ROCK's false "camera lost": A was missing from `list-devices` from the old
+/// graph's close until the new stream was live. A real unplug right after the change is
+/// still a loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_change_keeps_its_camera_listed() {
+    if !in_own_process(module_path!(), "a_live_change_keeps_its_camera_listed") {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        for between in [|_: &Engine| (), a_returns_renumbered] {
+            let fixture = Fixture::new();
+            let (engine, seen) = listed_through(&fixture, change, between).await;
+            let steps = ["closed", "opening", "connecting", "after"];
+            let expected = steps.map(|step| (step, vec![A.to_string()]));
+            assert_eq!(seen, expected, "{change:?}");
+            assert_eq!(active_input(&engine).as_deref(), Some(A), "{change:?}");
+
+            unplug_a();
+            let source = {
+                let inner = engine.inner.lock();
+                let pipeline = &inner.session.as_ref().unwrap().pipeline;
+                pipeline.by_name(&capture_leg_element_name(A, 0)).unwrap()
+            };
+            CaptureErrorRouter::live(Arc::clone(&engine.inner))
+                .route(Some(source.upcast_ref()), "unplugged");
+            assert!(listed(&engine).is_empty(), "{change:?}: unplugged after it");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// A camera unplugged while its stream is rebuilt, or swapped for its twin on the same
+/// port, is gone from `list-devices` at the very next answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_unplugged_during_a_live_change_is_not_listed() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_unplugged_during_a_live_change_is_not_listed",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        for gone in [|_: &Engine| unplug_a(), |_: &Engine| replace_a_by_twin()] {
+            let fixture = Fixture::new();
+            let (engine, seen) = listed_through(&fixture, change, gone).await;
+            assert_eq!(seen[0].0, "closed", "{change:?}");
+            for (step, cameras) in seen {
+                assert!(cameras.is_empty(), "{change:?}, {step}: {cameras:?}");
+            }
+            engine
+                .teardown_bounded(Duration::from_secs(10))
+                .await
+                .expect("every graph is released");
+        }
+    }
+}
