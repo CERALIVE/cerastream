@@ -1003,6 +1003,12 @@ in a composition that is one compositor pad, and requesting it a second time ret
 invalid pad. The row with its ID and its identity wins, then a row with its identity
 under a new ID, and the row that only has its ID replaces it when no row has its
 identity. A camera that has a leg is never a lost one's return, not even its twin.
+When one lost camera returns on the number of another lost one, that other one waits
+under its identity instead (`Session::set_aside_taken`), and `degraded_inputs` names it
+by that until it returns. So both come back as themselves: also when only one of them
+opens, when their numbers are swapped, and when a new camera took the first one's number.
+Only making the number wait would leave two swapped cameras waiting for each other.
+Streams with a stored layout are left out, because a layout names its cameras by number.
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
 never be planned again. The same commit moves a layout's `secondary_input_id` to the

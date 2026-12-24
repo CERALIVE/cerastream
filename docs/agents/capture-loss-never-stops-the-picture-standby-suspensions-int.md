@@ -99,7 +99,8 @@ Three rules keep the slow lane from becoming a livelock, and each is a test:
   repeating every slow interval produced exactly 10 probes in 60 simulated
   seconds; the budget never refilled on our own churn.
 - **Rejoins dedupe on the present device** (`dedupe_rejoins`) and on the lost one
-  (`plan_rejoins`: one job per lost camera, itself before its number), and a renumbered
+  (`plan_rejoins`: one job per lost camera, itself before its number; a number that
+  another lost camera returned on is given up first, `set_aside_taken`), and a renumbered
   route stays in `degraded_inputs` through its probe, cleared only on a
   successful commit. Clearing it first meant a failed probe could never be
   planned again.

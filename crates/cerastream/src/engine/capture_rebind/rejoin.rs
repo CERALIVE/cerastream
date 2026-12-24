@@ -2,6 +2,7 @@
 //! commit back under `inner` against the session that asked.
 
 use super::*;
+use crate::engine::capture_resilience::taken_by_another;
 
 impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
@@ -250,9 +251,13 @@ impl Engine {
                 return;
             };
             if crate::engine::capture::orientation::owns(&owner.id, &owner.identity, &job.device) {
-                owner.id.clone_from(&job.device.id);
-                if job.route_id != job.device.id && params.input_id.as_ref() == Some(&job.route_id)
-                {
+                // A camera that was set aside returns by its identity, not by its old number.
+                let known = [
+                    std::mem::replace(&mut owner.id, job.device.id.clone()),
+                    job.route_id.clone(),
+                ];
+                let input = params.input_id.as_ref();
+                if job.route_id != job.device.id && input.is_some_and(|id| known.contains(id)) {
                     params.input_id = Some(job.device.id.clone());
                 }
             }
@@ -269,6 +274,45 @@ impl Engine {
             follow(params);
         }
         self.known_good.lock().update_camera_bindings(follow);
+    }
+}
+
+impl Session {
+    /// When a camera this stream lost returns on the number of another one it lost, the
+    /// number is no longer the other one's: that one waits under its identity instead. So
+    /// each comes back as itself, whether the other one does or not.
+    pub(super) fn set_aside_taken(&mut self, present: &[DiscoveredDevice]) {
+        let waiting = self.lost_cameras();
+        for (id, own) in &waiting {
+            let taken = present
+                .iter()
+                .any(|row| row.id == *id && taken_by_another(&stable_identity(row), own, &waiting));
+            let Some(identity) = own.as_ref().filter(|_| taken) else {
+                continue;
+            };
+            if self.picture.removals.holds(id) {
+                continue;
+            }
+            // Twins have one identity, and each keeps its own place in the line.
+            let mut aside = identity.clone();
+            while self.degraded_inputs.contains(&aside) {
+                aside.push('\'');
+            }
+            self.rename_waiting(id, &aside);
+        }
+    }
+
+    /// The lost camera `from` waits under the ID `to` from now on.
+    fn rename_waiting(&mut self, from: &str, to: &str) {
+        for id in self.degraded_inputs.iter_mut().filter(|id| *id == from) {
+            to.clone_into(id);
+        }
+        if let Some(target) = self.capture_targets.remove(from) {
+            self.capture_targets.insert(to.to_owned(), target);
+        }
+        if let Some(ctx) = self.rebind.as_mut() {
+            ctx.rename_route(from, to);
+        }
     }
 }
 
@@ -290,7 +334,12 @@ impl CaptureRebindCtx {
         let Some(owner) = build.overrides.camera.as_ref() else {
             return;
         };
-        if degraded.contains(&owner.id) {
+        // A camera that was set aside waits under its identity.
+        let waits = |id: &String| {
+            let key = self.capture_keys.get(id);
+            *id == owner.id || (owner.identity.is_some() && key == Some(&owner.identity))
+        };
+        if degraded.iter().any(waits) {
             return;
         }
         let mut matches = present

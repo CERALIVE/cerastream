@@ -762,6 +762,8 @@ impl Engine {
             if inner.change_in_flight || inner.operator_stop_matched() {
                 return (notices, work);
             }
+            let intended = inner.intent.intended.as_ref();
+            let has_layout = intended.is_some_and(|params| params.composition.is_some());
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
@@ -840,6 +842,10 @@ impl Engine {
                 session.plan_failover(edits);
             }
 
+            // A stored layout names its cameras by number, which would then need to follow.
+            if !has_layout {
+                session.set_aside_taken(&present);
+            }
             // A camera that has a leg is no lost one's return, though a twin's identity fits.
             let present_identity: Vec<(String, Option<String>)> = present
                 .iter()

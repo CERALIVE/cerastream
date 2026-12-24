@@ -270,7 +270,8 @@ pub(crate) struct Rejoin {
 /// for one leg. It has one place in the program, and only one of the two is its camera: a
 /// number can pass to another camera, and a twin has the same identity. The camera's own row
 /// has both. Next comes its identity under a new number. Another camera that has its number
-/// replaces it only while no row has its identity.
+/// replaces it only while no row has its identity. One that is lost too does not:
+/// [`Session::set_aside_taken`] runs first.
 pub(crate) fn plan_rejoins(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
@@ -299,6 +300,19 @@ pub(crate) fn plan_rejoins(
         });
     }
     out
+}
+
+/// Whether the camera `present`, listed under the number of a lost camera `own`, is another
+/// one of the lost cameras `waiting`. A camera nobody waits for replaces the lost one.
+pub(crate) fn taken_by_another(
+    present: &Option<String>,
+    own: &Option<String>,
+    waiting: &[(String, Option<String>)],
+) -> bool {
+    own.is_some()
+        && present.is_some()
+        && present != own
+        && waiting.iter().any(|(_, identity)| identity == present)
 }
 
 impl CaptureRebindCtx {
@@ -444,6 +458,29 @@ impl CaptureRebindCtx {
             degraded_selected: None,
             capture_causes,
             cameras: Vec::new(),
+        }
+    }
+
+    /// The route `from` is known as `to` from now on.
+    pub(crate) fn rename_route(&mut self, from: &str, to: &str) {
+        fn rename<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) {
+            if let Some(entry) = map.remove(from) {
+                map.insert(to.to_owned(), entry);
+            }
+        }
+        rename(&mut self.builds, from, to);
+        rename(&mut self.identities, from, to);
+        rename(&mut self.lanes, from, to);
+        rename(&mut self.capture_keys, from, to);
+        rename(&mut self.capture_causes, from, to);
+        // Every route's build names the camera the operator picked.
+        for build in self.builds.values_mut() {
+            if build.selected.as_deref() == Some(from) {
+                build.selected = Some(to.to_owned());
+            }
+        }
+        if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == from) {
+            to.clone_into(&mut intent.id);
         }
     }
 
@@ -817,38 +854,66 @@ mod tests {
         assert!(matches.is_empty(), "a mismatched stable id is not a return");
     }
 
-    /// Two rejoins of one leg would both be attached in its place.
+    /// Two rejoins of one leg would both be attached in its place. A lost camera whose number
+    /// another lost one has waits under its identity by now.
     #[test]
     fn a_lost_camera_gets_one_rejoin_whichever_rows_fit_it() {
         let row = |id: &str, identity: Option<&str>| (id.to_string(), identity.map(str::to_string));
+        let alone = || vec![row("video2", Some("a"))];
         let (own, moved) = (("video2", None), ("video5", Some("video2")));
-        for (case, present, expected) in [
-            ("itself", vec![row("video2", Some("a"))], Some(own)),
-            ("renumbered", vec![row("video5", Some("a"))], Some(moved)),
+        for (case, lost, present, expected) in [
+            ("itself", alone(), vec![row("video2", Some("a"))], vec![own]),
+            (
+                "renumbered",
+                alone(),
+                vec![row("video5", Some("a"))],
+                vec![moved],
+            ),
             (
                 "renumbered, another camera has its number",
+                alone(),
                 vec![row("video2", Some("b")), row("video5", Some("a"))],
-                Some(moved),
+                vec![moved],
             ),
             (
                 "renumbered, a camera of unknown identity has its number",
+                alone(),
                 vec![row("video2", None), row("video5", Some("a"))],
-                Some(moved),
+                vec![moved],
             ),
             (
                 "itself, beside its twin",
+                alone(),
                 vec![row("video1", Some("a")), row("video2", Some("a"))],
-                Some(own),
+                vec![own],
             ),
             (
                 "gone, another camera has its number",
+                alone(),
                 vec![row("video2", Some("b")), row("video5", Some("c"))],
-                Some(own),
+                vec![own],
             ),
-            ("gone", vec![row("video5", Some("c"))], None),
+            ("gone", alone(), vec![row("video5", Some("c"))], vec![]),
+            (
+                "on the number of another lost one, a new camera has its own",
+                vec![row("video2", Some("a")), row("c", Some("c"))],
+                vec![
+                    row("video2", Some("b")),
+                    row("video3", Some("a")),
+                    row("video5", Some("c")),
+                ],
+                vec![("video3", Some("video2")), ("video5", Some("c"))],
+            ),
+            (
+                "swapped with another lost one",
+                vec![row("a", Some("a")), row("c", Some("c"))],
+                vec![row("video2", Some("c")), row("video3", Some("a"))],
+                vec![("video3", Some("a")), ("video2", Some("c"))],
+            ),
         ] {
-            let lost = ["video2".to_string()];
-            let planned = plan_rejoins(&lost, &present, |_| Some("a".to_string()), |_| true);
+            let ids: Vec<String> = lost.iter().map(|(id, _)| id.clone()).collect();
+            let identity_of = |id: &str| lost.iter().find(|(lost, _)| lost == id)?.1.clone();
+            let planned = plan_rejoins(&ids, &present, identity_of, |_| true);
             let expected: Vec<Rejoin> = expected
                 .into_iter()
                 .map(|(present_id, cleared)| Rejoin {
