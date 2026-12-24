@@ -37,6 +37,8 @@ mod preview_handoff;
 mod rejoin_presence;
 #[path = "replug_start.rs"]
 mod replug_start;
+#[path = "silent_resize.rs"]
+mod silent_resize;
 #[path = "unplug_during_change.rs"]
 mod unplug_during_change;
 
@@ -80,6 +82,8 @@ struct Bus {
     transport_stops: usize,
     first_payload: Option<tokio::sync::oneshot::Sender<usize>>,
     silence_next_decoder: bool,
+    /// The next decoder's stream ends at once, with no picture and no error.
+    end_next_decoder: bool,
     /// The pacing floor the transport was last given, kbps.
     paced: Option<u32>,
 }
@@ -571,6 +575,9 @@ mod decoder {
                 raw.static_pad("src")
                     .unwrap()
                     .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+            }
+            if std::mem::take(&mut BUS.lock().as_mut().unwrap().end_next_decoder) {
+                source.set_property("num-buffers", 0);
             }
             for (template, target) in [
                 ("sink", sink.static_pad("sink").unwrap()),

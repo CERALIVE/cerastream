@@ -312,6 +312,7 @@ impl Engine {
         };
 
         let mut merged = merge_delta(&base, &delta);
+        self.inner.lock().rebuild.resized = merged.resolution != base.resolution;
         self.apply_size(&delta, &mut merged, picture)?;
         let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
