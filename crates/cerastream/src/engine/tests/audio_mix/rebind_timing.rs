@@ -182,7 +182,7 @@ impl Drop for Report {
         if !self.samples.is_empty() {
             eprintln!(
                 "camera dB {:?}, mic dB {:?}",
-                slices(&self.samples, 660.0),
+                slices(&self.samples, 600.0),
                 slices(&self.samples, 1000.0)
             );
         }

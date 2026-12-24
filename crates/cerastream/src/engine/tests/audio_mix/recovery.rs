@@ -106,7 +106,7 @@ fn build(input: &str, origin: StartOrigin, recovery: Recovery) -> (Outcome, usiz
             log.lock()
                 .unwrap()
                 .push((target.to_string(), budget.is_some()));
-            Ok(tone(440.0))
+            Ok(tone(400.0))
         },
     );
 

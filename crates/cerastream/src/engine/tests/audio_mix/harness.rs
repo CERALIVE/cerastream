@@ -92,6 +92,8 @@ fn make(factory: &str) -> gst::Element {
     gst::ElementFactory::make(factory).build().unwrap()
 }
 
+/// Give each card a multiple of 100 Hz. It then has whole cycles in a 10 ms packet, and a
+/// packet lost from one tone does not read as another.
 pub fn tone(frequency: f64) -> gst::Element {
     let source = make("audiotestsrc");
     source.set_property("is-live", true);
@@ -229,10 +231,10 @@ impl Harness {
                         hook();
                     }
                     let source = match card {
-                        "A" => tone(440.0),
+                        "A" => tone(400.0),
                         "B" => tone(1000.0),
-                        "C" => tone(660.0),
-                        "USB" => tone(880.0),
+                        "C" => tone(600.0),
+                        "USB" => tone(800.0),
                         // Refused at the open.
                         "D" => {
                             return Err(cerastream_ipc::error::EngineError::Internal("busy".into()))
@@ -658,12 +660,17 @@ fn slices(samples: &[f64], frequency: f64) -> Vec<f64> {
     slices.iter().map(|s| goertzel(s, frequency)).collect()
 }
 
-/// No slice carries the tone, whatever leaks into one from a neighbour's dropout.
+/// The tone is gone: from every slice, whatever leaks into one from a neighbour's dropout,
+/// and without a rest in most 10 ms blocks. A packet lost in part leaks into its own two.
 pub fn absent(samples: &[f64], frequency: f64, what: &str) {
     let levels = slices(samples, frequency);
+    let blocks = samples.as_chunks::<480>().0;
+    let silent = |block: &&[f64; 480]| goertzel(*block, frequency) < -70.0;
+    let silent = blocks.iter().filter(silent).count();
     assert!(
-        levels.iter().all(|db| *db < -30.0) && levels.iter().any(|db| *db < -70.0),
-        "{what}: {frequency}Hz is on air: {levels:.1?}"
+        levels.iter().all(|db| *db < -30.0) && 2 * silent > blocks.len(),
+        "{what}: {frequency}Hz is on air: {levels:.1?}, silent in {silent} of {} blocks",
+        blocks.len()
     );
 }
 

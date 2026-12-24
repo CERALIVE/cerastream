@@ -142,7 +142,7 @@ fn audio_mix_rebind_between_a_level_and_its_card_names_no_card() {
         .unwrap();
     let _context = runtime.enter();
     let live = Live::new(device_first());
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
     let (engine, tap) = (&live.h.engine, &live.h.engine.streaming_levels);
@@ -166,7 +166,7 @@ fn audio_mix_rebind_between_a_level_and_its_card_names_no_card() {
 #[tokio::test]
 async fn audio_mix_late_program_level_never_takes_the_next_card() {
     let live = Live::new(device_first());
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
     let (card, first) = named_from(&live, &mut events, &levels, 0);
@@ -188,7 +188,7 @@ async fn audio_mix_refused_rebind_names_no_card_until_the_next_one() {
         {"input_id": "source", "device": "hw:CARD=A", "tracks": [1]},
         {"input_id": "hw:CARD=B", "tracks": [2]}
     ]}));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
     let (encoder, stall) = stall_encoder(&live);
@@ -208,7 +208,7 @@ async fn audio_mix_refused_rebind_names_no_card_until_the_next_one() {
     let refused = measured_from(&levels, swapped);
     let from = swapped / 1_000_000;
     assert!(
-        goertzel(&live.h.window(1, from, from + 200), 660.0) > -30.0,
+        goertzel(&live.h.window(1, from, from + 200), 600.0) > -30.0,
         "that level measured the refused camera"
     );
     assert_eq!(card_of(&live, &mut events, &levels, &refused), json!(null));
@@ -221,7 +221,7 @@ async fn audio_mix_refused_rebind_names_no_card_until_the_next_one() {
 #[tokio::test]
 async fn audio_mix_level_of_another_graph_is_not_published() {
     let live = Live::new(device_first());
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let levels = program_levels(&live);
     let other = measured_from(&levels, 0);
     let mut events = subscribe(&live);
@@ -240,7 +240,7 @@ async fn audio_mix_program_level_names_no_card_the_first_track_does_not_carry() 
             {"input_id": "source", "device": "hw:CARD=A", "tracks": [2]},
             {"input_id": track_one, "tracks": [1]}
         ]}));
-        let db = goertzel(&live.h.window(1, 200, 1200), 440.0);
+        let db = goertzel(&live.h.window(1, 200, 1200), 400.0);
         if same_card {
             assert!(
                 db > -30.0,
@@ -262,7 +262,7 @@ async fn audio_mix_program_level_names_no_card_the_first_track_does_not_carry() 
 fn audio_mix_level_read_before_its_mix_was_retired_is_not_published() {
     for overtaken_by in ["stopping", "stopped", "another session"] {
         let live = Live::new(device_first());
-        assert!(goertzel(&live.h.window(1, 200, 500), 440.0) > -30.0);
+        assert!(goertzel(&live.h.window(1, 200, 500), 400.0) > -30.0);
         let next = Harness::new(device_first());
         let levels = program_levels(&live);
         let mut events = subscribe(&live);
@@ -318,7 +318,7 @@ async fn audio_mix_program_level_names_no_card_of_a_muted_leg() {
         {"input_id": "hw:CARD=B", "tracks": [1]}
     ]}));
     let carried = live.h.window(1, 200, 1200);
-    absent(&carried, 440.0, "the muted camera");
+    absent(&carried, 400.0, "the muted camera");
     assert!(tone_db(&carried, 1000.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
@@ -340,7 +340,7 @@ async fn audio_mix_program_level_names_no_card_of_a_muted_leg() {
 async fn audio_mix_program_level_of_two_legs_names_neither() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     let carried = live.h.window(1, 200, 1200);
-    assert!(tone_db(&carried, 440.0) > -30.0 && tone_db(&carried, 1000.0) > -30.0);
+    assert!(tone_db(&carried, 400.0) > -30.0 && tone_db(&carried, 1000.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
     never_named(&live, &mut events, &levels);
@@ -401,7 +401,7 @@ async fn audio_mix_program_level_names_a_delayed_leg_only_once_it_is_heard() {
 #[tokio::test]
 async fn audio_mix_program_level_names_no_card_while_it_is_failed_over() {
     let live = Live::new(device_first());
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
     let (card, _) = named_from(&live, &mut events, &levels, 0);
@@ -454,7 +454,7 @@ async fn audio_mix_program_level_requires_a_continuous_run_of_the_selected_card(
         {"input_id": "source", "device": "hw:CARD=A", "tracks": [1]},
         {"input_id": "silent-source", "silent": true, "tracks": [1]}
     ]}));
-    assert!(tone_db(&live.h.window(1, 200, 500), 440.0) > -30.0);
+    assert!(tone_db(&live.h.window(1, 200, 500), 400.0) > -30.0);
     let levels = program_levels(&live);
     let mut events = subscribe(&live);
     let (card, _) = named_from(&live, &mut events, &levels, 200_000_000);

@@ -38,7 +38,7 @@ also_on_pipewire!(
 
 fn playing() -> Live {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 500), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 500), 400.0) > -30.0);
     live
 }
 
@@ -106,7 +106,7 @@ async fn audio_mix_rebind_of_a_lone_silent_source_keeps_the_program_clock() {
     let live = Live::new(json!({"inputs": [
         {"input_id": "silent-source", "silent": true, "tracks": [1]}
     ]}));
-    absent(&live.h.window(1, 200, 2200), 440.0, "before its re-bind");
+    absent(&live.h.window(1, 200, 2200), 400.0, "before its re-bind");
     let clock = || {
         let pipeline = &live.h.pipeline;
         (
@@ -121,7 +121,7 @@ async fn audio_mix_rebind_of_a_lone_silent_source_keeps_the_program_clock() {
     assert!(clock() == before, "a re-bind moved the program's clock");
     let rebound = live.h.running_ns();
     assert!(rebound >= ran, "running time went back: {ran} to {rebound}");
-    heard(&live, 440.0, "the camera");
+    heard(&live, 400.0, "the camera");
     // From zero the failover companion would replay the whole program so far.
     let companion = live
         .h
@@ -137,7 +137,7 @@ async fn audio_mix_rebind_of_a_lone_silent_source_keeps_the_program_clock() {
     let replied = live.h.running_ns() / 1_000_000;
     absent(
         &live.h.window(1, replied, replied + 1000),
-        440.0,
+        400.0,
         "silenced again",
     );
     live.same_pipeline();
@@ -153,7 +153,7 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
     ]});
     let live = Live::on(Harness::delayed_camera(audio.clone()), audio);
     let before = live.h.window(1, 2000, 3000);
-    assert!(tone_db(&before, 440.0) > -30.0, "Start's delayed camera");
+    assert!(tone_db(&before, 400.0) > -30.0, "Start's delayed camera");
     let volume = live.h.pipeline.by_name("a_in_vol_1").unwrap();
     let mut timing = live.h.trace_delayed_rebind();
     live.rebind("source", "hw:CARD=C").await.unwrap();
@@ -168,7 +168,7 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
             gst::PadProbeReturn::Ok
         });
     let since = live.h.running_ns();
-    heard(&live, 660.0, "the new camera");
+    heard(&live, 600.0, "the new camera");
     let heard_at = live.h.running_ns();
     let (took, span) = (taken.try_iter().sum::<u64>(), heard_at - since);
     assert!(took + 300_000_000 > span, "took {took} of {span} ns");
@@ -176,7 +176,7 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
     let to = heard_at / 1_000_000;
     always_audible(
         timing.window(&live.h, to, to + 1000),
-        660.0,
+        600.0,
         "the new camera",
     );
     let clock = live.h.pipeline.clock().unwrap();
@@ -272,7 +272,7 @@ async fn failed_attempt_takes_out_only_what_it_added(card: &str) {
     let now = live.h.running_ns();
     let mic = encoder_window(&one, now + 300_000_000, now + 1_300_000_000);
     assert!(tone_db(&mic, 1000.0) > -30.0, "{device}: the mic went");
-    assert!(tone_db(&mic, 440.0) > -30.0, "{device}: Source went");
+    assert!(tone_db(&mic, 400.0) > -30.0, "{device}: Source went");
 }
 
 #[tokio::test]
@@ -297,7 +297,7 @@ async fn audio_mix_mic_recovery_at_every_step_of_a_rebind_keeps_the_mic() {
             "{step}"
         );
         heard(&live, 1000.0, step);
-        heard(&live, 660.0, step);
+        heard(&live, 600.0, step);
         live.same_pipeline();
     }
 }
@@ -348,7 +348,7 @@ async fn audio_mix_rebind_hears_a_capture_whose_segment_crosses_its_branch_reque
     gst::log::remove_log_function(adding);
     outcome.unwrap();
     assert_eq!(crossing.try_recv(), Ok(true), "the segment never crossed");
-    heard(&live, 660.0, "the new camera");
+    heard(&live, 600.0, "the new camera");
     live.same_pipeline();
 }
 
@@ -374,7 +374,7 @@ async fn audio_mix_failed_open_queued_at_every_step_keeps_the_first_rebind() {
         assert_eq!(live.bound("source").await, "hw:CARD=C", "{step}");
         assert_eq!(switches(&mut events), 1, "{step}");
         assert_eq!((live.h.captures("A"), live.h.captures("C")), (0, 1));
-        heard(&live, 660.0, step);
+        heard(&live, 600.0, step);
     }
 }
 
@@ -418,9 +418,9 @@ async fn audio_mix_rebind_behind_a_full_leg_queue_is_refused_by_its_own_token() 
     drop(live.h.mix.hold_turn().await);
     assert_eq!(live.bound("source").await, "hw:CARD=A");
     assert_eq!((live.h.captures("A"), live.h.captures("C")), (1, 0));
-    heard(&live, 440.0, "the kept camera");
+    heard(&live, 400.0, "the kept camera");
     live.rebind("source", "hw:CARD=C").await.unwrap();
-    heard(&live, 660.0, "the next re-bind");
+    heard(&live, 600.0, "the next re-bind");
 }
 
 #[test]
