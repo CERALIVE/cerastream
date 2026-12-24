@@ -246,12 +246,41 @@ pub(super) struct CaptureOpen<'a> {
 }
 
 impl CaptureOpen<'_> {
+    /// Opens `key` once. A microphone that does not open starts on silence where one that
+    /// is not listed would. A verified one has decided that by its own proof.
     pub(super) fn capture(
         &self,
         key: &str,
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
         program_eos: bool,
+    ) -> Result<Capture, EngineError> {
+        let opened = self.open(key, serial, registry, program_eos, false);
+        let Err(error) = &opened else {
+            return opened;
+        };
+        self.safety.admit()?;
+        let microphone = key != "embedded" && key != AUDIO_SILENCE_INPUT_ID;
+        if !microphone
+            || self.bound.is_some()
+            || !self.safety.allows_silence(self.origin, self.backend)
+        {
+            return opened;
+        }
+        cerastream_core::jlog!(
+            Warning,
+            "audio mix input '{key}' does not open, on silence until it does: {error}"
+        );
+        self.open(key, serial, registry, program_eos, true)
+    }
+
+    fn open(
+        &self,
+        key: &str,
+        serial: u64,
+        registry: &std::sync::Mutex<DeviceRegistry>,
+        program_eos: bool,
+        lost: bool,
     ) -> Result<Capture, EngineError> {
         let tee = named("tee", &format!("a_cap_tee_{serial}"))?;
         // Between a re-bind's open and its swap the tee has no branch yet.
@@ -270,7 +299,7 @@ impl CaptureOpen<'_> {
             branch: None,
             device_since: Arc::default(),
         };
-        let opened = self.fill(&mut capture, key, registry, program_eos);
+        let opened = self.fill(&mut capture, key, registry, program_eos, lost);
         if opened.is_err() {
             discard(self.pipeline, &capture, self.safety);
         }
@@ -283,6 +312,7 @@ impl CaptureOpen<'_> {
         key: &str,
         registry: &std::sync::Mutex<DeviceRegistry>,
         program_eos: bool,
+        lost: bool,
     ) -> Result<(), EngineError> {
         let head = match &capture.bin {
             None => build_embedded_switch(self.pipeline)?,
@@ -298,7 +328,7 @@ impl CaptureOpen<'_> {
                 let head = if key == AUDIO_SILENCE_INPUT_ID {
                     silence(bin)?
                 } else {
-                    let branch = self.device(bin, key, capture.serial, registry)?;
+                    let branch = self.device(bin, key, capture.serial, registry, lost)?;
                     let head = branch.output().clone();
                     capture.device_since = branch.device_since();
                     capture.branch = Some(Arc::new(Mutex::new(branch)));
@@ -329,6 +359,7 @@ impl CaptureOpen<'_> {
         device: &str,
         serial: u64,
         registry: &std::sync::Mutex<DeviceRegistry>,
+        lost: bool,
     ) -> Result<ProgramAudioBranch, EngineError> {
         self.safety.admit()?;
         if let Some(bound) = self.bound {
@@ -353,7 +384,7 @@ impl CaptureOpen<'_> {
                         Err(error)
                     }
                 })?;
-            let lost = !registry.list().iter().any(|listed| listed.id == device);
+            let lost = lost || !registry.list().iter().any(|listed| listed.id == device);
             (resolved, lost)
         };
         build_device_audio_source(

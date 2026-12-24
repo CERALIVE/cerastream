@@ -304,7 +304,7 @@ impl super::Inner {
             let mut m = session.metrics.lock();
             let pre = m.last_buffer.unwrap_or_else(Instant::now);
             super::launch_watch::Selection::begin(&switch, &pad)?.apply()?;
-            m.pending = Some((params.input_id.clone(), pre));
+            m.pending = Some((pad.name().into(), pre));
         }
         session.switch_engine = next_switch;
         if session.active == STANDBY_LEG_ID {

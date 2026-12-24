@@ -2417,3 +2417,5 @@ async fn a_stop_handback_closes_nothing_while_a_recovery_pass_closes() {
 
 #[path = "stop_camera_rejoin.rs"]
 mod rejoin;
+#[path = "stop_camera/secondary_renumbered.rs"]
+mod secondary_renumbered;

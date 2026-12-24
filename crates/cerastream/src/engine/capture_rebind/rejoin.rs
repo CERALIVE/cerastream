@@ -209,7 +209,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
-                self.follow_orientation_owner(&mut inner, job);
+                self.follow_rejoined_camera(&mut inner, job);
                 drop(inner);
                 edits.run(
                     Some(&self.kept_capture),
@@ -228,9 +228,24 @@ impl Engine {
     }
 
     // Only a successfully attached, identity-verified successor may move
-    // the binding. Rebuilds clone stream parameters, not the rejoined leg.
-    fn follow_orientation_owner(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
+    // the bindings. Rebuilds clone stream parameters, not the rejoined leg.
+    fn follow_rejoined_camera(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
+        // A layout names its second camera by an ID that changes with the camera's number.
+        let follow_layout = |layout: &mut cerastream_ipc::messages::CompositionConfig| {
+            if layout.secondary_input_id == job.route_id {
+                layout.secondary_input_id.clone_from(&job.device.id);
+            }
+        };
+        let session = inner.session.as_mut();
+        if let Some(live) = session.and_then(|session| session.composition.as_mut()) {
+            let mut layout = live.config().clone();
+            follow_layout(&mut layout);
+            live.commit(layout);
+        }
         let follow = |params: &mut cerastream_ipc::messages::StartParams| {
+            if let Some(layout) = params.composition.as_mut() {
+                follow_layout(layout);
+            }
             let Some(owner) = params.orientation_owner.as_mut() else {
                 return;
             };

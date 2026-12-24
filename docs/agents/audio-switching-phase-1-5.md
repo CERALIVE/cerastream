@@ -105,7 +105,8 @@ resolves its nodes; early validation admits only recoverable kernel cards, and t
 mix builder admits only inputs whose recovery produced a node. The image throttles
 attempts for 30 seconds. A missing helper, a failed helper or no resulting node keeps
 exactly the previous outcome: an operator start returns its existing typed error and
-an internal start keeps its lost-source (silence) fallback. ALSA capture and ready
+an internal start, or the rollback of a live change, keeps its lost-source (silence)
+fallback. ALSA capture and ready
 PipeWire nodes keep their paths.
 See [ADR-0010](../adr/ADR-0010-pipewire-capture.md).
 

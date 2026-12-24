@@ -185,7 +185,15 @@ A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
 nothing about the new settings. The rollback itself may stand by on black, so
-neither ends the stream. Choosing the test pattern is not such a failure. Every
+neither ends the stream. An unplugged USB camera takes its own microphone along:
+the rollback starts on silence for a microphone it cannot open, on its own or in a mix
+and whether or not discovery still lists it, and the sound comes back with it
+(`Engine::microphone_origin`, `AudioSafety::allows_silence`). The change itself still refuses a missing
+microphone, and the rollback still refuses one whose verified route it cannot prove
+again, which ends the stream. When the camera of a passthrough stream or of
+picture-in-picture is gone, the rollback runs what the live loss of that camera falls
+back to, re-encoded standby or the second camera, and resumes the same way
+(`Engine::stand_in_for_rollback`). Choosing the test pattern is not such a failure. Every
 such rebuild, a change that picks another camera included, also carries every
 camera the replaced stream had lost. A settings change while every camera is lost
 and the program is already black is refused before teardown instead (camera Apply
@@ -982,7 +990,10 @@ Rejoin routes that resolve to the same present device produce one job
 (`dedupe_rejoins`), so a renumbered device with two stale routes is probed once.
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
-never be planned again.
+never be planned again. The same commit moves a layout's `secondary_input_id` to the
+new ID, in the live session and in every stored `StartParams`. Otherwise the next
+switch of the second camera has no rebind route, and a suspend after the loss of the
+primary asks for a camera that is gone.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
