@@ -333,7 +333,7 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     *engine.device_registry.lock().unwrap() = registry(vec![second("b-cam")]);
     let (mut replaced, mut params) = {
         let mut inner = engine.inner.lock();
-        inner.rebuild = Rebuild::replacing(&inner);
+        inner.rebuild = Rebuild::replacing(&mut inner);
         let session = inner.session.take().unwrap();
         inner.rebuild.restoring = true;
         inner.change_in_flight = true;
@@ -364,3 +364,6 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     let moved = ["a-renumbered".to_string(), "b-cam".to_string()];
     assert_eq!(named(&matrix), [moved]);
 }
+
+#[path = "traded_numbers.rs"]
+mod traded_numbers;

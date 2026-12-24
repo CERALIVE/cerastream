@@ -299,7 +299,7 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
-            inner.rebuild = Rebuild::replacing(&inner);
+            inner.rebuild = Rebuild::replacing(&mut inner);
             inner.rebuild_cameras = cameras;
             let route = recovery::select(
                 &inner,
@@ -962,7 +962,11 @@ impl Engine {
             });
             (selected, held)
         };
-        let device = held.or_else(|| self.device_registry_guard().get(&selected).cloned())?;
+        let listed = || {
+            let mut cameras = self.present_devices().into_iter();
+            cameras.find(|camera| camera.id == selected)
+        };
+        let device = held.or_else(listed)?;
         usb_identity_of(&device)
     }
 

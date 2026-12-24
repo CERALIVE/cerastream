@@ -146,7 +146,10 @@ what discovery read and gets nothing else. A row without a port does not count a
 one, because a read that lands while the node goes away finds none. Nor does an identical
 camera on the same port: its formats are the same, and the USB attachment check above
 drops the old one wherever no leg holds it. One number is one row, so while the new
-camera has it, the held one is not in `list-devices`.
+camera has it, the held one is not in `list-devices`. Unless the new one is the stream's
+own other camera, back after a replug: that one keeps the ID it had, so both are listed,
+and it rejoins under it (`held_devices::OwnIds`,
+[which ID a camera has](../notes/capture-leg-resilience.md#which-id-a-camera-has)).
 
 **A graph asks for a number and means a camera.** Matched by number, a settings change, its
 rollback and an automatic rebuild closed the live camera and opened the one that had its
