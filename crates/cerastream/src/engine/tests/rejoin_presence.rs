@@ -144,6 +144,49 @@ async fn a_camera_renumbered_between_two_rejoins_is_listed_once() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// Two cameras of one model can report one serial, and then one pass tries both for A's
+/// route. A is still plugged in while its twin is tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_tried_for_the_same_route_does_not_hide_the_camera",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = Arc::new(standing_by(&fixture).await);
+    let a = discovered(A, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"));
+    let twin = DiscoveredDevice {
+        serial: a.serial.clone(),
+        ..discovered("/dev/video5", "6-1", &plug("6-1", "6", "9", SERIAL, false))
+    };
+    discovery_lists(&engine, vec![a, twin.clone()]);
+    let probe = opened_ports().len();
+    let seen = Listed::default();
+    BUS.lock().as_mut().unwrap().on_open = Some(Box::new({
+        let engine = Arc::clone(&engine);
+        move || discovery_lists(&engine, vec![twin])
+    }));
+    on_close(probe, {
+        let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
+        move || {
+            BUS.lock().as_mut().unwrap().silence_next_decoder = true;
+            on_close(probe + 1, move || {
+                BUS.lock().as_mut().unwrap().on_open = Some(Box::new(move || {
+                    discovery_lists(&engine, vec![]);
+                    let cameras = listed(&engine);
+                    seen.lock().push(("trying the twin", cameras));
+                }));
+            });
+        }
+    });
+    engine.capture_rebind_tick();
+    let expected = [A, "/dev/video5"].map(str::to_string).to_vec();
+    assert_eq!(*seen.lock(), [("trying the twin", expected)]);
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// A camera unplugged during a rejoin or just after one, or swapped for its twin on the
 /// same port, is gone from `list-devices` at the very next answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

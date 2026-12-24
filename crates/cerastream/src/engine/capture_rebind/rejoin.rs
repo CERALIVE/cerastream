@@ -12,18 +12,15 @@ impl Engine {
             let Some(camera) = camera.clone() else {
                 return;
             };
+            let Some(unit) = camera.usb_attachment.clone() else {
+                return;
+            };
             let mut inner = self.inner.lock();
             let session = inner.session.as_mut();
             let session = session.filter(|session| session.session_id == job.session_id);
             if let Some(ctx) = session.and_then(|session| session.rebind.as_mut()) {
                 let ended = over.then(|| ctx.now());
-                // The route follows the camera's number, so an earlier rejoin of this unit
-                // can be under another one.
-                let unit = &camera.usb_attachment;
-                ctx.reopening
-                    .retain(|_, earlier| earlier.camera.usb_attachment != *unit);
-                let rejoin = Reopening { camera, ended };
-                ctx.reopening.insert(job.route_id.clone(), rejoin);
+                ctx.reopening.insert(unit, Reopening { camera, ended });
             }
         };
         record(false);

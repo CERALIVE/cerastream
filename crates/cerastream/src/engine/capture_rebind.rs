@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
 use cerastream_ipc::error::{
     CaptureCause, CaptureCauseEntry, EngineError, ProcessErrorCode, ProcessErrorSource,
@@ -152,8 +153,9 @@ pub(crate) struct CaptureRebindCtx {
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
     pub last_self_release: BTreeMap<String, Instant>,
-    /// By the route each rejoin is for, one per USB unit.
-    pub reopening: BTreeMap<String, Reopening>,
+    /// The last rejoin of each USB unit. Not by route: twins report one serial, so one
+    /// route can try both, and a renumbered camera changes its route.
+    pub reopening: BTreeMap<UsbAttachment, Reopening>,
     pub committed_at: BTreeMap<String, Instant>,
     #[cfg(test)]
     pub test_clock: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
