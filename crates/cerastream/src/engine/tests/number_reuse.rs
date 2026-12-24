@@ -46,17 +46,12 @@ async fn a_camera_on_an_open_cameras_number_shows_its_own_formats() {
         };
         let _clock = rebind_clock(&engine);
         if !live {
-            // A rejoin opens A, and its leg gets no picture. A pass opens nothing while the
-            // last frame of A's old leg is still on its way out, so the next one does.
+            // A rejoin opens A, and its leg gets no picture.
             let probe = opened_ports().len();
             on_close(probe, || {
                 BUS.lock().as_mut().unwrap().silence_next_decoder = true;
             });
-            let due = Instant::now() + Duration::from_secs(10);
-            while opened_ports().len() == probe {
-                assert!(Instant::now() < due, "A is tried again");
-                engine.capture_rebind_tick();
-            }
+            recovery_pass(&engine);
             assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
         }
         discovery_lists(&engine, vec![]);
