@@ -840,7 +840,7 @@ ONE outcome, standby, whichever trigger reported it.
 ### The standby leg
 
 `build_transcode_session` always builds a third passive leg beside the synthetic
-`a`/`b` legs (`engine/build.rs::build_standby_leg`, id `STANDBY_LEG_ID =
+`a`/`b` legs (`engine/build.rs::add_synthetic_legs`, id `STANDBY_LEG_ID =
 "standby"`). It is black, not a pattern, and it goes through the same
 `pipeline::build_leg` path the synthetic legs use, so it inherits their
 pipeline-clock timestamping and their explicit `bt709` colorimetry for free. It
@@ -874,6 +874,11 @@ suppresses secondary fallout once its primary is down (§8's episode latch);
 passthrough answers `PassthroughSourceLost` only for its own attributed input.
 `bus_error.rs` routes the non-composition arm with the real session shape and the
 real active id now, which is what made `PassthroughSourceLost` reachable at all.
+
+A camera that stays attached but delivers nothing raises none of these triggers. Only while
+a test picture is awaited does the engine take 500 ms of silence for a loss, with the cause
+`no_signal` and the same outcomes: see
+[on-demand test pictures](synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only).
 
 When the last camera fails, `Session::plan_standby` records the lost input
 for rejoin and reports one `capture_video_error` naming standby. A rebuild

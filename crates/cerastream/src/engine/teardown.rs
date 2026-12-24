@@ -76,6 +76,10 @@ pub(crate) const DRAIN_EOS_MS: u64 = 600;
 /// Past it the stream's end is quarantined; the unwind still waits for the work.
 const NATIVE_EOS_LIMIT: Duration = Duration::from_millis(1_500);
 
+/// How long EOS work that only watched the sink takes to return after its deadline. Work
+/// that takes longer waits in the graph.
+const EOS_RETURN: Duration = Duration::from_millis(50);
+
 /// How long to let the egress worker finish the chunks the EOS flush just handed
 /// it. Short by construction: these are the last few kilobytes of one access
 /// unit, and a link that cannot take them in this window is a link the longer
@@ -211,6 +215,7 @@ fn drain_eos(
     if Instant::now() >= deadline {
         return Ok(DrainOutcome::TimedOut);
     }
+    let switch = pipeline.by_name(VIDEO_SWITCH_NAME);
     let pipeline = pipeline.clone();
     let (complete, receipt) = mpsc::sync_channel(1);
     // Dispatch and every probe share native custody. Only the receipt can
@@ -224,9 +229,49 @@ fn drain_eos(
         })
         .map_err(EosUnconfirmed::NotStarted)?;
     let extra = NATIVE_EOS_LIMIT.saturating_sub(Duration::from_millis(DRAIN_EOS_MS));
+    let until = |limit: Instant| limit.saturating_duration_since(Instant::now());
+    let stuck = match receipt.recv_timeout(until(deadline + EOS_RETURN)) {
+        Ok(outcome) => return Ok(outcome),
+        Err(_) => receipt,
+    };
+    let receipt = match switch {
+        Some(switch) => free_eos(&switch, stuck),
+        None => stuck,
+    };
     receipt
-        .recv_timeout((deadline + extra).saturating_duration_since(Instant::now()))
+        .recv_timeout(until(deadline + extra))
         .map_err(|_| EosUnconfirmed::Held(receipt))
+}
+
+/// Free EOS work that waits behind the program queue. The tail is given up by now, so
+/// nothing is lost with what the queue holds. A flush goes downstream first and can get stuck
+/// there as well. So it runs beside the unwind, and the receipt waits for both.
+fn free_eos(
+    switch: &gst::Element,
+    stuck: mpsc::Receiver<DrainOutcome>,
+) -> mpsc::Receiver<DrainOutcome> {
+    let (complete, receipt) = mpsc::sync_channel(1);
+    switch.call_async(move |switch| {
+        let flushed = cut_program(switch);
+        cerastream_core::jlog!(
+            Warning,
+            "teardown: native EOS work was stuck; program queue flush={flushed}"
+        );
+        if let Ok(outcome) = stuck.recv() {
+            let _retirement = complete.send(outcome);
+        }
+    });
+    receipt
+}
+
+/// Let go of every push that waits for the encoder to take another picture. Serialized EOS
+/// would wait behind it, and nothing but this flush or NULL ends it. Never takes the
+/// switch's own lock, which that push may hold.
+fn cut_program(switch: &gst::Element) -> bool {
+    switch
+        .static_pad("src")
+        .and_then(|output| output.peer())
+        .is_some_and(|program| program.send_event(gst::event::FlushStart::new()))
 }
 
 fn observe_eos(appsink: &gst_app::AppSink, deadline: Instant) -> DrainOutcome {
@@ -437,14 +482,7 @@ impl Session {
         let mut cut = false;
         while !self.picture.removals.quiescent() {
             if Instant::now() >= eos_budget {
-                // Serialized EOS would wait for the push that needs this
-                // queue to flush. Never take the selector's source lock.
-                let input = self
-                    .switch
-                    .as_ref()
-                    .and_then(|s| s.static_pad("src"))
-                    .and_then(|p| p.peer());
-                let flushed = input.is_some_and(|p| p.send_event(gst::event::FlushStart::new()));
+                let flushed = self.switch.as_ref().is_some_and(cut_program);
                 cerastream_core::jlog!(
                     Warning,
                     "teardown: busy camera cut before EOS; program queue flush={flushed}"

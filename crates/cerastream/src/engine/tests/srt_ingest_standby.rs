@@ -277,6 +277,33 @@ fn wait_for<T: PartialEq + std::fmt::Debug>(seen: &mpsc::Receiver<T>, expected: 
     }
 }
 
+/// An encoder that takes no more pictures: the input switch waits in the program queue, until
+/// that is flushed or this is dropped.
+pub(super) struct BlockedOutput(gst::Pad, Option<gst::PadProbeId>);
+
+impl BlockedOutput {
+    pub(super) fn of(engine: &Engine) -> Self {
+        let switch = engine.inner.lock().session.as_ref().unwrap().switch.clone();
+        let program = switch.unwrap().static_pad("src").unwrap().peer().unwrap();
+        let (waiting, waits) = mpsc::channel();
+        let block = gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER;
+        let held = program.add_probe(block, move |_, _| {
+            let _ = waiting.send(());
+            gst::PadProbeReturn::Ok
+        });
+        waits.recv_timeout(BOUND).expect("the program plays");
+        Self(program, held)
+    }
+}
+
+impl Drop for BlockedOutput {
+    fn drop(&mut self) {
+        if let Some(held) = self.1.take() {
+            self.0.remove_probe(held);
+        }
+    }
+}
+
 pub(super) fn params(pipeline: &str) -> StartParams {
     serde_json::from_value(json!({
         "pipeline": pipeline,

@@ -107,7 +107,7 @@ pub(super) static REJOIN_SPEC: parking_lot::Mutex<
 
 mod edits;
 mod removal;
-pub(super) use removal::Removals;
+pub(super) use removal::{close_off_air, idle, Removals};
 mod rejoin;
 mod secondary;
 pub(in crate::engine) use edits::CameraEdits;
@@ -650,19 +650,13 @@ impl Engine {
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
         self.retry_removals(&registry);
 
-        let (read, shown) = {
-            let mut inner = self.inner.lock();
+        let read = {
+            let inner = self.inner.lock();
             if inner.change_in_flight || inner.operator_stop_matched() {
                 return;
             }
-            let session = inner.session.as_mut();
-            session.map_or((None, None), |session| {
-                (session.reserve_sources(), session.uncover(Instant::now()))
-            })
+            inner.session.as_ref().and_then(Session::reserve_sources)
         };
-        if let Some(shown) = shown {
-            self.publish(shown);
-        }
         if let Some(read) = read {
             read.poll();
         }
@@ -721,6 +715,7 @@ impl Engine {
                 return (notices, work);
             };
             if session.rebind.is_none() {
+                notices.extend(session.cover_silence(Instant::now()));
                 return (notices, work);
             }
             let now = session
@@ -733,6 +728,7 @@ impl Engine {
             }
             notices.extend(session.consume_losses(edits));
             notices.extend(session.choose_survivor(Instant::now(), edits, false));
+            notices.extend(session.lose_silent_camera(Instant::now(), edits));
 
             if let Some(ctx) = session.rebind.as_mut() {
                 ctx.observe_present(&registry, now);

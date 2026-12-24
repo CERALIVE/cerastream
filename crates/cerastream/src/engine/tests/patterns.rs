@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::srt_ingest_standby_tests::BlockedOutput;
 
 #[path = "pattern_launch.rs"]
 mod launch;
@@ -153,9 +154,12 @@ async fn duplicate_pick_does_not_displace_camera_before_the_frame() {
         () = tokio::task::yield_now() => {}
     }
     on_air(engine, "a-cam");
+    let waiting = ["a", "b", "b-cam"].map(|id| engine.switch_waiting(id));
+    assert_eq!(waiting, [false, true, false]);
     pad(engine, "b").remove_probe(block);
     second.await.unwrap();
     task.await.unwrap().unwrap();
+    assert!(!engine.switch_waiting("b"));
     on_air(engine, "b");
 }
 
@@ -270,33 +274,136 @@ fn announced(rx: &mut Rx) -> Vec<String> {
     inputs
 }
 
-/// Black stands in for a camera that is still attached, so no rejoin brings it back.
+fn notices(rx: &mut Rx) -> Vec<String> {
+    let mut reasons = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Error { reason, .. } = &event.params {
+            reasons.extend(reason.clone());
+        }
+    }
+    reasons
+}
+
+/// These cameras stay attached but deliver nothing, also when they are opened again, until
+/// the returned flag is set.
+fn freeze(engine: &Engine, cameras: &'static [&'static str]) -> Arc<AtomicBool> {
+    let thawed = Arc::new(AtomicBool::new(false));
+    let plays = Arc::clone(&thawed);
+    engine.set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+        if cameras.contains(&id) && !plays.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        crate::engine::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+            .map(Some)
+    }));
+    for id in cameras {
+        drop_frames(&pad(engine, id));
+    }
+    thawed
+}
+
+/// The operator picked this camera after a replug, so it comes back on its own as soon as
+/// the engine takes it for a playing one.
 #[tokio::test]
-async fn a_camera_that_fell_silent_returns_after_the_picture_failed() {
-    let mut matrix = two_cameras("a-cam");
+async fn a_frozen_camera_gives_way_to_the_other_one_and_does_not_return_frozen() {
+    let mut matrix = two_cameras("b-cam");
     let engine = matrix.engine.clone();
-    let silence = drop_frames(&pad(&engine, "a-cam"));
+    let (start, clock) = matrix.clock();
+    matrix.registry(vec![camera("b-cam", "image/jpeg")]);
+    matrix.tick_at(start, &clock, 60_000);
+    matrix.registry(["a-cam", "b-cam"].map(|id| camera(id, "image/jpeg")).into());
+    engine.switch_input(pick("a-cam")).await.unwrap();
+    matrix.tick_at(start, &clock, 600_000);
+    on_air(&engine, "a-cam");
+    notices(&mut matrix.rx);
+
+    freeze(&engine, &["a-cam"]);
     let (_withheld, task) = pending(&engine, "a").await;
-    until("black covers the silent camera", || {
-        shows(&engine, STANDBY_LEG_ID)
+    let mut shown = vec!["a-cam".to_string()];
+    until("the request ends", || {
+        engine.capture_rebind_tick();
+        let active = engine.inner.lock().session.as_ref().unwrap().active.clone();
+        if shown.last() != Some(&active) {
+            shown.push(active);
+        }
+        task.is_finished()
     })
     .await;
     assert!(task.await.unwrap().is_err());
-    on_air(&engine, STANDBY_LEG_ID);
-    cold(&engine, "a").await;
-    engine.capture_rebind_tick();
-    on_air(&engine, STANDBY_LEG_ID);
+    assert_eq!(shown, ["a-cam", "b-cam"]);
+    let notices = notices(&mut matrix.rx);
+    assert!(
+        matches!(&notices[..], [lost] if lost.contains("'a-cam' unavailable (no advancing video)")),
+        "{notices:?}"
+    );
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+}
 
-    pad(&engine, "a-cam").remove_probe(silence);
-    until("the camera is back", || {
+#[tokio::test]
+async fn a_frozen_last_camera_leaves_black_until_it_plays_again() {
+    let mut matrix = Matrix::streaming(vec![camera("a-cam", "image/jpeg")], "a-cam");
+    let engine = matrix.engine.clone();
+    let (start, clock) = matrix.clock();
+    let thawed = freeze(&engine, &["a-cam"]);
+    let (_withheld, task) = pending(&engine, "a").await;
+    until("black replaces the frozen camera", || {
         engine.capture_rebind_tick();
-        shows(&engine, "a-cam")
+        shows(&engine, STANDBY_LEG_ID)
     })
     .await;
+    let notices = notices(&mut matrix.rx);
+    assert!(
+        notices.iter().any(|n| n.contains("streaming standby")),
+        "{notices:?}"
+    );
+    assert!(task.await.unwrap().is_err());
+    cold(&engine, "a").await;
+    matrix.tick_at(start, &clock, 60_000);
+    matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam"]);
+
+    thawed.store(true, Ordering::SeqCst);
+    matrix.tick_at(start, &clock, 120_000);
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().unwrap();
     assert_eq!(session.standby_since, None);
+}
+
+/// A picture normally starts well within that time, and then the camera needs no replacement.
+#[tokio::test]
+async fn a_frozen_camera_is_given_half_a_second_from_the_pick() {
+    let matrix = two_cameras("a-cam");
+    let engine = &matrix.engine;
+    freeze(engine, &["a-cam"]);
+    let (_withheld, _task) = pending(engine, "a").await;
+    let mut inner = engine.inner.lock();
+    let session = inner.session.as_mut().unwrap();
+    let picked = session.pattern("a").unwrap().awaited_since().unwrap();
+    let mut edits = crate::engine::capture_rebind::CameraEdits::default();
+    let mut after = |ms| session.lose_silent_camera(picked + Duration::from_millis(ms), &mut edits);
+    assert!(after(499).is_none());
+    assert!(after(1000).is_some());
+    drop(inner);
+    edits.run(None, None);
+    on_air(engine, "b-cam");
+}
+
+/// An encoder that takes no more pictures holds up every input. None of them is silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_output_costs_no_camera() {
+    let mut matrix = two_cameras("a-cam");
+    let engine = matrix.engine.clone();
+    let blocked = BlockedOutput::of(&engine);
+    notices(&mut matrix.rx);
+    let (_withheld, task) = pending(&engine, "a").await;
+    until("the request ends", || {
+        engine.capture_rebind_tick();
+        task.is_finished()
+    })
+    .await;
+    assert_eq!(notices(&mut matrix.rx), [""; 0]);
+    drop(blocked);
+    matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
 }
 
 /// A pick that was replaced while its gap was measured must not have the last word.
