@@ -90,6 +90,7 @@ struct LinkTransport {
     /// How far each stats read moves the peer's count; 0 is a silent peer.
     feedback_step: AtomicU64,
     stats_reads: AtomicUsize,
+    bitrate_ticks: AtomicUsize,
 }
 
 impl LinkTransport {
@@ -111,6 +112,7 @@ impl LinkTransport {
             feedback_counter: AtomicU64::new(0),
             feedback_step: AtomicU64::new(1),
             stats_reads: AtomicUsize::new(0),
+            bitrate_ticks: AtomicUsize::new(0),
         }
     }
     fn set_up(&self, up: bool) {
@@ -194,6 +196,9 @@ impl Transport for LinkTransport {
                 )
             }),
         })
+    }
+    fn set_input_rate_floor(&self, _: u32) {
+        self.bitrate_ticks.fetch_add(1, Ordering::Release);
     }
     fn stop(&self) {
         self.stops.fetch_add(1, Ordering::SeqCst);
@@ -327,6 +332,7 @@ impl Harness {
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().expect("session installed");
         EgressWorker {
+            recovery_enabled: self.engine.recovery_enabled(session),
             transport: Arc::clone(&session.transport),
             spool: session.spool.clone(),
             liveness: Arc::clone(&session.liveness),

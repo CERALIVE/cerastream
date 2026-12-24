@@ -25,7 +25,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use gstreamer as gst;
-use gstreamer::prelude::*;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
@@ -1156,13 +1155,7 @@ impl EngineControl for Engine {
                 )
             })?
         };
-        let src = encoder.static_pad("src").ok_or_else(|| {
-            EngineError::Internal("program encoder has no static src pad".to_string())
-        })?;
-        let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
-            .all_headers(true)
-            .build();
-        let applied = src.send_event(event);
+        let applied = encode::request_keyframe(&encoder)?;
         Ok(RequestKeyframeResult { applied })
     }
 

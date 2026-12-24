@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::egress::Resume;
 use crate::engine::reconnect_watchdog::RECONNECT_IO_PROGRESS_MS;
 use crate::engine::transport::EgressReconnectOutcome;
 use crate::notify::{Notifier, State};
@@ -63,7 +64,7 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
     let mut ctx = h.engine.egress_ctx();
     ctx.clock = Some(Arc::clone(&manager.clock));
     let worker = EgressWorker { ctx, ..h.worker() };
-    let mut resume_pending = false;
+    let mut resume_pending = None;
     let payload = ts_chunk(7);
     h.link.connect_reason.store(SRT_TIMEOUT, Ordering::Relaxed);
     for now in (0..=22_400).step_by(200) {
@@ -107,6 +108,7 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
     }
     assert_eq!(h.link.starts(), 5, "receiver was absent during five dials");
     assert_eq!(h.link.sent_len(), accepted_before_cut);
+    assert!(!worker.handles.recovery_keyframe.load(Ordering::Acquire));
     assert!(
         h.drain_events().is_empty(),
         "no false resume or terminal event"
@@ -143,8 +145,10 @@ fn watchdog_does_not_end_a_producing_stream_during_bounded_receiver_retries() {
 
     manager.clock.store(recovered_at, Ordering::Relaxed);
     assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
-    resume_pending = true;
+    assert!(!worker.handles.recovery_keyframe.load(Ordering::Acquire));
+    resume_pending = Some(Resume::Replacement);
     worker.on_ring_sent(&mut resume_pending);
+    assert!(worker.handles.recovery_keyframe.load(Ordering::Acquire));
     assert_eq!(h.link.sent_len(), accepted_before_cut + 1);
     assert!(matches!(
         h.drain_events().as_slice(),

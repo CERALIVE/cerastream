@@ -1,6 +1,9 @@
 # Keep the SRT session through a short link outage
 
-Status: [EXISTS] Tested on a workstation and a [ROCK 5B+](#board-results-2026-12-24).
+Status: [EXISTS] Session retention tested on a workstation and a
+[ROCK 5B+](#board-results-2026-12-24). Recovery keyframes tested with x264
+on a workstation and with Rockchip H.264 and H.265 on a
+[ROCK 5B+](#recovery-keyframes-on-the-rock-5b-2026-12-24).
 
 ## Recovery policy (2026-12-23)
 
@@ -15,6 +18,29 @@ socket. Accepted media still records egress liveness. It does not clear
 `down` or announce a resume while the peer is in doubt. A rise in the
 peer's cumulative ACK + NAK count clears `down`. The next accepted media
 send announces the resume without rewinding.
+
+Only SRT and SRTLA sessions with a program encoder, no disk spool and
+no RTMP input qualify. When an answer ends doubt, egress signals the session's bitrate thread
+to [request a program keyframe](keyframe-routing.md) only if at least half
+the configured SRT latency elapsed since the previous observed increase
+in ACK + NAK on this socket. At 2 s latency that means 1 s of silence.
+The alarm can come late, so its timestamp does not start the clock.
+Missing or decreasing counts and socket replacement reset this history.
+Shorter gaps or an unknown previous answer still resume normally.
+
+A new alarm, failed or partial send, or reconnect invalidates an unclaimed
+request. A replacement socket earns its own request on the first complete
+RAM ring send without a silence threshold, since media was already lost.
+Spooled sessions never request one, even after replay. The request cannot repair
+already encoded backlog.
+
+The bitrate thread claims the request, then checks Stop, closed sends,
+link state and cancellation before taking the bounds writer lock. It drops
+repeats within one configured GOP (frames divided by program fps, using
+the two-second program default if unavailable). Passthrough has no such
+thread. Retirement cancels admission before the Stop tail drains. An
+already admitted event can finish. Refusal or loss of the keyframe leaves
+the next periodic keyframe as the fallback, without a retry burst.
 
 Every SRT socket in this mode sets `SRTO_SNDTIMEO` to 250 ms per send
 on a full buffer. A timeout accepts no bytes. The worker offers the same
@@ -40,6 +66,151 @@ is empty and both timestamp-based delivery and late-packet drop are on.
 Otherwise it rejects the incoming packet without closing the session.
 With 1316-byte payloads, a 4 s cut above about 22 Mbit/s can exceed that
 buffer. `irl-srt-server` has a much larger receive buffer.
+
+## Recovery keyframes on the workstation (2026-12-24)
+
+We compared `f9d38f9d` (session retention alone) with the original
+immediate request before adding the silence threshold. Six interleaved
+runs per version and path varied the cut phase across the two-second
+keyframe interval. Each cut blocked both
+directions for two seconds. Capacity after reopening is a percentage of
+the original 8 Mbit/s. The rig added 20 ms each way and queued up to
+250 ms. SRT latency was 2 s.
+
+The engine encoded a moving noise patch in SMPTE bars at 720p30 with
+x264, adaptive 500 to 6000 kbit/s. The fixture disabled scene cuts on both
+versions to keep a 60-frame interval. Every run reached the 6000 target
+without an alarm before the cut. We matched each decoded viewer picture
+to the same run's undamaged encode by timestamp and compared all pixels.
+
+Milliseconds from the first picture back after a gap to a picture that
+stayed clean through the end of observation, 40 s after reopening.
+The initial stall is not part of this time. Each cell is median / worst.
+
+| Receiver and return capacity | Session retention alone | With recovery keyframe |
+| --- | ---: | ---: |
+| `irl-srt-server` 100% | 949 / 1767 | 85 / 100 |
+| `irl-srt-server` 40% | 934 / 1802 | 66.5 / 104 |
+| `irl-srt-server` 25% | 2839 / 4140 | 2508 / 2635 |
+| `irl-srt-server` 15% | 2867.5 / 3766 | 4033.5 / 4081 |
+| Plain SRT 15% | 4681 / 5206 | 3693 / 5674 |
+
+Each run in this table had one alarm and no replacement. On the server at 100%
+and 40%, all six pairs at each capacity cleared sooner, but the longest
+viewer gap still took about two seconds. At 15% (1.2 Mbit/s), damage
+lasted longer in four of six server pairs. The first matching picture
+arrived after a median 50 ms with the request, but damage returned.
+Sustained recovery took a median 1166 ms longer. On plain SRT the
+request helped five of six pairs but the worst run got 468 ms longer.
+These are host observations, not a safe capacity threshold or a
+prediction for hardware encoders.
+
+In the earlier three uplink-only pairs there was no median gain: 933 ms
+with or without the request. The request came 0.94 to 1.07 s after the
+uplink reopened. In two runs a periodic keyframe had already gone out.
+The workstation keyframe was about 1.6 times an ordinary picture. In
+the earlier ROCK 5B+ recordings after a cut, periodic keyframes were
+10 to 27 times an ordinary picture. The workstation can understate the
+burst. The [ROCK 5B+ test](#recovery-keyframes-on-the-rock-5b-2026-12-24)
+measured the requested pictures with Rockchip H.264 and H.265.
+
+### Half-latency rule
+
+Across the earlier 90 damaged two-second cuts, the combined stats traces
+showed 2007 to 2080 ms between ACK or NAK advances around reopening.
+All would meet the 1000 ms threshold. This is a trace check, not a rerun.
+
+We then compared `f9d38f9d` with the half-latency rule on the same x264
+rig, three runs per version and path. All paths used `irl-srt-server`.
+The last two rows had no cut, only 60 seconds of independent 0.5% packet
+loss on the uplink. Counts are actual requests at the encoder. Main
+requested none in any run.
+
+| Path | Requests with the rule, per run | Median damage after return, main to new |
+| --- | --- | --- |
+| Direct, 2 s cut | 1, 1, 1 | 933 to 100 ms |
+| Only SRTLA link, 2 s cut | 1, 1, 1 | 899 to 133 ms |
+| One of two SRTLA links cut for 2 s | 0, 0, 0 | No damage on either version |
+| Direct, loss only | 0, 3, 1 | No single return |
+| Only SRTLA link, loss only | 1, 1, 1 | No single return |
+
+With one path still working the peer went quiet for 398 to 433 ms.
+The original rule requested a picture in all three earlier runs even
+though none was damaged. The new rule suppressed all three.
+
+Loss alone can still trigger a request. Of 66 alarms on the changed
+engine without a cut, seven had 1000 to 1400 ms of silence and triggered
+a request. The other 59 did not. Both versions showed some damaged
+pictures under sustained loss. Silence measures missing feedback, not
+whether a path was cut or a viewer needs a new reference picture.
+
+## Recovery keyframes on the ROCK 5B+ (2026-12-24)
+
+The board encoded HDMI 1080p59.94 with its Rockchip H.264 and H.265
+encoders, adaptive 500 to 6000 kbit/s, with 2 s latency. The scene was
+bright, detailed and still, at about 4.1 Mbit/s before the cut. We
+compared `b88cba2c` with the same commit plus this change.
+
+A workstation on Ethernet ran `irl-srt-server` and the viewer. It made
+the cuts at a relay with 8 Mbit/s and 20 ms delay each way. For SRTLA,
+`srtla_send` ran on the workstation too.
+
+Each run had one 2 s cut in both directions and 40 s of watching. The
+three values in a cell are three cut moments within the keyframe
+interval, always in the same order. Damage counts from the first data
+back at the viewer until the picture stays clean. Bitrate counts from the
+start of the cut until the target is back at 5400 kbit/s. All values are
+seconds.
+
+| Path and codec | Damage, before | Damage, new code | Bitrate back, before | Bitrate back, new code |
+| --- | --- | --- | --- | --- |
+| Only SRTLA link, H.264 | 1.70, 1.02, 0.38 | 0.15, 0.07, 0.07 | 28.0, 26.5, 29.8 | 30.1, 27.4, 30.8 |
+| Only SRTLA link, H.265 | 1.72, 1.04, 0.35 | 0.14, 0.12, 0.10 | 25.1, 27.5, 31.9 | 30.2, 29.6, 29.9 |
+| Direct SRT, H.264 | 1.70, 1.00, 0.35 | 0.07, 0.09, 0.10 | 23.1, 26.5, 25.8 | 26.1, 25.4, 26.9 |
+| Direct SRT, H.265 | 1.70, 1.02, 0.37 | 0.07, 0.03, 0.09 | 24.0, 23.5, 24.7 | 24.1, 24.5, 25.8 |
+
+The new code asked for exactly one picture in every run. The old code
+asked for none. Both had one alarm per run, never replaced the stream and
+stalled for 2.02 to 2.20 s. The requested picture was 59 to 167 KB. It
+was always smaller than the median keyframe before the cut, which was
+125 to 181 KB.
+
+Two earlier attempts that day stopped during runs of the old code and are
+not counted. In one the scene was too plain. In the other the recorder on
+the workstation lost packets.
+
+**What it costs**
+
+- The bitrate comes back about 1 s later. The median of six pairs was
+  1.07 s with H.264 and 1.03 s with H.265. Single pairs ranged from 2.0 s
+  sooner to 5.1 s later.
+- Packet loss without a cut can trigger requests too. With 0.5% loss for
+  three minutes there were 4 requests with H.264 and none with H.265.
+  The H.264 picture was damaged for about 49 s in total and the bitrate
+  target averaged 1.0 Mbit/s. With H.265 it was about 1 s and 5.5 Mbit/s.
+  The old code did not run this test on the board. On a workstation its
+  bitrate fell the same way in all six runs. On the board, most of the
+  damage came after the last request. A small part in the first 35 s
+  cannot be ruled out.
+- A cut of only the uplink showed no gain. This was measured on the
+  workstation, not on the board.
+- If only about 15% of the capacity returns, the picture can stay damaged
+  longer than before. This too was measured only on the workstation.
+
+**What was not shown on the board**
+
+- A busy moving scene. The scene was still. A busy one could give a
+  larger requested picture and another alarm. The workstation tests used
+  moving noise.
+- The old code under packet loss without a cut. Only the new code ran it.
+- Manual keyframe requests. None were sent during the session.
+- Stop during a cut. It was not run for this change. The three clean
+  stops [below](#board-results-2026-12-24) are from the earlier session
+  retention test.
+- Modems and mobile networks.
+- SRTLA running on the board itself.
+- Two physical links.
+- Audio.
 
 ## Workstation results
 
@@ -119,6 +290,9 @@ damaged spots until the next keyframe. The picture kept moving.
 After a 2 s cut on the only SRTLA link, the picture returned with damaged
 blocks until the next keyframe (one every 2 s). It was clean about 4 s
 after the cut ended with the new code, compared with 10 s before.
+This test ran before
+[recovery keyframes](#recovery-keyframes-on-the-rock-5b-2026-12-24)
+were added.
 
 Seconds from cut onset until the bitrate target first returned to 5400 kbit/s:
 

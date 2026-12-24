@@ -803,10 +803,14 @@ impl Engine {
             let bus = self.bus.get().cloned();
             let origin = self.origin;
             let stop = Arc::clone(&session.bitrate_stop);
+            let egress = session.egress.clone();
+            let fps = session.encode_framerate;
             session.bitrate_thread = Some(thread::spawn(move || {
+                let mut recover = recovery_keyframes(&encoder, fps, &egress);
                 bitrate_loop(
                     transport,
-                    move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
+                    |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
+                    &mut recover,
                     runner,
                     bounds,
                     bus,
@@ -852,6 +856,7 @@ impl Engine {
         // `srt_send` was measured blocking ~2.0 s and that cannot sit on the
         // thread that pets `WatchdogSec`.
         let worker = EgressWorker {
+            recovery_enabled: self.recovery_enabled(session),
             transport: Arc::clone(&session.transport),
             spool: session.spool.clone(),
             liveness: Arc::clone(&session.liveness),
@@ -862,6 +867,67 @@ impl Engine {
             ctx: self.egress_ctx(),
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
+    }
+
+    pub(super) fn recovery_enabled(&self, session: &Session) -> bool {
+        use cerastream_core::{config::RelayProtocol, graph::SourceKind};
+
+        session.encoder.is_some()
+            && session.spool.is_none()
+            && matches!(
+                self.cfg.lock().srt.relay_protocol,
+                RelayProtocol::Srt | RelayProtocol::Srtla
+            )
+            && !matches!(
+                super::hardware::source_kind_from_pipeline(&session.active_profile),
+                Ok(SourceKind::RtmpLocalhost)
+            )
+    }
+}
+
+pub(super) fn recovery_keyframes<'a>(
+    encoder: &'a gst::Element,
+    fps: f64,
+    egress: &'a super::egress::EgressHandles,
+) -> impl FnMut(Duration) + 'a {
+    let interval = ["key-int-max", "gop", "gop-size", "iframeinterval"]
+        .into_iter()
+        .find_map(|name| {
+            encoder.find_property(name)?;
+            let value = encoder.property_value(name);
+            value
+                .get::<u32>()
+                .map(f64::from)
+                .ok()
+                .or_else(|| value.get::<i32>().map(f64::from).ok())
+        })
+        .filter(|frames| *frames > 0.0)
+        .and_then(|frames| Duration::try_from_secs_f64(frames / fps).ok())
+        .unwrap_or(Duration::from_secs(2));
+    let mut next = Duration::ZERO;
+    move |now| {
+        if !egress.recovery_keyframe.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let checkpoint = egress.before_keyframe_claim.lock().take();
+            if let Some(checkpoint) = checkpoint {
+                checkpoint();
+            }
+        }
+        if egress.recovery_keyframe.swap(false, Ordering::Acquire)
+            && now >= next
+            && !egress.stop.load(Ordering::Acquire)
+            && !egress.sends_closed.load(Ordering::Acquire)
+            && !egress.down.load(Ordering::Acquire)
+            && egress.reconnect_cancel.check().is_ok()
+        {
+            next = now.saturating_add(interval);
+            if !matches!(super::encode::request_keyframe(encoder), Ok(true)) {
+                cerastream_core::jlog!(Warning, "program encoder refused recovery keyframe");
+            }
+        }
     }
 }
 

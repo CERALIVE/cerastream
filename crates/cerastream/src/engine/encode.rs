@@ -287,6 +287,16 @@ pub(crate) fn make_from_spec(spec: &ElementSpec) -> Result<gst::Element, EngineE
     Ok(element)
 }
 
+pub(super) fn request_keyframe(encoder: &gst::Element) -> Result<bool, EngineError> {
+    let src = encoder.static_pad("src").ok_or_else(|| {
+        EngineError::Internal("program encoder has no static src pad".to_string())
+    })?;
+    let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+        .all_headers(true)
+        .build();
+    Ok(src.send_event(event))
+}
+
 /// Set the encoder's bitrate, honoring the HAL's per-element unit (`x264enc` reads
 /// Kbps; the hardware encoders read bps) and its HAL-owned GObject property name
 /// (see [`encoder_bitrate_property`]).

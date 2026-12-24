@@ -3133,7 +3133,16 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
     let handle = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
-            super::bitrate_loop(transport, spy, runner, bounds, None, Instant::now(), stop);
+            super::bitrate_loop(
+                transport,
+                spy,
+                |_| {},
+                runner,
+                bounds,
+                None,
+                Instant::now(),
+                stop,
+            );
         })
     };
 

@@ -163,6 +163,8 @@ impl EgressCtx {
 pub(crate) struct EgressHandles {
     #[cfg(test)]
     pub(crate) ring_drain_checkpoint: RingDrainCheckpoint,
+    #[cfg(test)]
+    pub(super) before_keyframe_claim: RingDrainCheckpoint,
     /// Closes only the reconnect lane; a healthy worker can still flush media.
     pub(crate) reconnect_cancel: Arc<cerastream_transport::ReconnectCancel>,
     /// The bounded RAM catch-up ring (ADR-0009 §6): the ONE buffer, holding both
@@ -176,6 +178,7 @@ pub(crate) struct EgressHandles {
     /// an egress-induced pipeline error is not misdiagnosed as a capture fault
     /// (§9.4), and by the buffering telemetry.
     pub(crate) down: Arc<AtomicBool>,
+    pub(super) recovery_keyframe: Arc<AtomicBool>,
     /// Stop must allow the tail to drain while the original socket is in doubt
     /// or the worker has yet to apply a reconnect result.
     pub(crate) reconnect_in_flight: Arc<AtomicBool>,
@@ -206,10 +209,13 @@ impl EgressHandles {
         Self {
             #[cfg(test)]
             ring_drain_checkpoint: Arc::default(),
+            #[cfg(test)]
+            before_keyframe_claim: Arc::default(),
             reconnect_cancel: Arc::default(),
             ring: Arc::new(CatchUpRing::for_session(srt_latency_ms, max_bitrate_bps)),
             terminal: Arc::new(AtomicBool::new(false)),
             down: Arc::new(AtomicBool::new(false)),
+            recovery_keyframe: Arc::default(),
             reconnect_in_flight: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             sends_closed: Arc::new(AtomicBool::new(false)),
@@ -243,6 +249,7 @@ impl Engine {
 
 /// Everything the worker owns for the life of one session.
 pub(crate) struct EgressWorker {
+    pub(super) recovery_enabled: bool,
     pub(crate) transport: Arc<dyn Transport>,
     pub(crate) spool: Option<Arc<DiskSpool>>,
     pub(crate) liveness: Arc<FrameLiveness>,
@@ -251,6 +258,11 @@ pub(crate) struct EgressWorker {
     pub(crate) latency_ms: u32,
     pub(crate) payload_size: usize,
     pub(crate) ctx: EgressCtx,
+}
+
+pub(super) enum Resume {
+    Original,
+    Replacement,
 }
 
 impl EgressWorker {
@@ -278,7 +290,7 @@ impl EgressWorker {
             &self.reconnect_request,
             open,
             || {
-                self.ctx.send_media(
+                let sent = self.ctx.send_media(
                     self.transport.as_ref(),
                     &self.liveness,
                     payload,
@@ -288,7 +300,13 @@ impl EgressWorker {
                             && (self.spool.is_some() || !self.handles.stop.load(Ordering::Acquire))
                     },
                     marker,
-                )
+                );
+                if sent != Some(payload.len()) {
+                    self.handles
+                        .recovery_keyframe
+                        .store(false, Ordering::Release);
+                }
+                sent
             },
         )
     }
@@ -299,9 +317,15 @@ impl EgressWorker {
             .store(pending, Ordering::Release);
     }
 
-    pub(super) fn on_ring_sent(&self, resume_pending: &mut bool) {
+    pub(super) fn on_ring_sent(&self, resume_pending: &mut Option<Resume>) {
         self.handles.down.store(false, Ordering::Release);
-        if std::mem::take(resume_pending) {
+        if let Some(resume) = resume_pending.take() {
+            // Replacement always loses media, so it needs no peer-silence threshold.
+            if self.recovery_enabled && matches!(resume, Resume::Replacement) {
+                self.handles
+                    .recovery_keyframe
+                    .store(true, Ordering::Release);
+            }
             self.ctx.publish_resumed_status(&self.handles.ring);
         }
     }
@@ -313,10 +337,14 @@ impl EgressWorker {
 pub(crate) fn egress_loop(worker: EgressWorker) {
     let mut buf: Vec<u8> = Vec::with_capacity(worker.payload_size.max(1) * 8);
     let mut detector = SendBufferDetector::default();
+    let mut last_answer = None;
+    let recovery_keyframe = &worker.handles.recovery_keyframe;
+    // Short gaps usually fit retransmission; reserve half the session latency for catching up.
+    let min_silence_ms = u64::from(worker.latency_ms).div_ceil(2);
     let mut log = LinkEdgeLog::default();
     let mut last_stats = Instant::now();
     let mut last_reconnect_poll = Instant::now();
-    let mut resume_pending = false;
+    let mut resume_pending = None;
     // An episode stays open across many iterations: `reconnect_request` is a
     // one-shot edge that `reconnect_step` consumes, so the worker — not the flag —
     // is what remembers the episode still needs pumping.
@@ -410,6 +438,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
 
         if worker.reconnect_request.load(Ordering::Acquire) {
+            recovery_keyframe.store(false, Ordering::Release);
             reconnecting = true;
         }
         if reconnecting
@@ -430,7 +459,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     reconnecting = false;
                     blocked = false;
                     worker.handles.down.store(false, Ordering::Release);
-                    resume_pending = true;
+                    resume_pending = Some(Resume::Original);
                     drain_spool(&worker, &mut buf);
                 }
                 Some(EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected {
@@ -438,11 +467,12 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 })) => {
                     worker.rewind_after_replacement();
                     detector.rearm();
+                    last_answer = None;
                     reconnecting = false;
                     blocked = false;
                     worker.handles.down.store(false, Ordering::Release);
                     log.note_up(now_ms);
-                    resume_pending = true;
+                    resume_pending = Some(Resume::Replacement);
                     // A disk spool that engaged behind the ring holds the OLDER
                     // content: replay it first, unbounded, on this thread.
                     drain_spool(&worker, &mut buf);
@@ -475,13 +505,27 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             if let Ok(stats) = worker.transport.stats() {
                 let depth = stats.send_buf_pkts.unwrap_or(0);
                 worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
-                if detector.observe_peer_feedback(stats.peer_feedback_packets) && in_doubt {
-                    in_doubt = false;
-                    resume_pending = true;
-                    worker.handles.down.store(false, Ordering::Release);
-                    worker.set_reconnect_in_flight(false);
+                if !detector.continuous_feedback(stats.peer_feedback_packets) {
+                    last_answer = None;
+                }
+                if detector.observe_peer_feedback(stats.peer_feedback_packets) {
+                    let answered_at = worker.ctx.now_ms();
+                    let previous = last_answer.replace(answered_at);
+                    if in_doubt {
+                        in_doubt = false;
+                        resume_pending = Some(Resume::Original);
+                        worker.handles.down.store(false, Ordering::Release);
+                        if worker.recovery_enabled
+                            && previous
+                                .is_some_and(|at| answered_at.saturating_sub(at) >= min_silence_ms)
+                        {
+                            recovery_keyframe.store(true, Ordering::Release);
+                        }
+                        worker.set_reconnect_in_flight(false);
+                    }
                 }
                 if !reconnecting && !in_doubt && detector.observe(depth, stats.rtt_ms) {
+                    recovery_keyframe.store(false, Ordering::Release);
                     log.note_down(
                         now_ms,
                         "send backlog elevated (SRTO_SNDDATA) with a stale RTT",
