@@ -249,15 +249,32 @@ async fn a_live_change_still_plays_the_pictures_that_wait() {
     program.stop().await;
 }
 
-/// A picture that leaves the air closes while its frames still wait in front of the switch.
-/// Stop waits for that close, so it must not wait for those frames.
+/// A picture that is replaced while it starts closes with a frame still waiting in front of
+/// the switch. Stop waits for that close, so it must not wait for that frame.
 #[tokio::test(flavor = "multi_thread")]
-async fn stop_right_after_a_test_picture_left_ends_in_time() {
+async fn stop_right_after_a_starting_test_picture_was_replaced_ends_in_time() {
     let gateway = Gateway::publishing();
     let program = Program::start(&gateway).await;
-    program.switch(LEG_B.0).await.unwrap();
-    program.wait_for(Picture::Pattern, "the operator chose a pattern");
-    program.switch(SRT_LEG).await.unwrap();
+    let (sent, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    program
+        .in_session(|session| session.leg_pad(LEG_B.0).unwrap().peer().expect("its queue"))
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let _ = sent.send(());
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    {
+        let replaced = program.switch(LEG_B.0);
+        tokio::pin!(replaced);
+        tokio::select! {
+            biased;
+            result = &mut replaced => panic!("on air before its first frame: {result:?}"),
+            frame = waits.recv() => frame.unwrap(),
+        }
+        let (replaced, newer) = tokio::join!(replaced, program.switch(SRT_LEG));
+        newer.unwrap();
+        assert!(replaced.is_err());
+    }
     let ends = ends(&program, 1);
     let stopped = Instant::now();
     program.stop().await;
