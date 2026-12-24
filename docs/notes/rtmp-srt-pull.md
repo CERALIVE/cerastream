@@ -113,7 +113,11 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   Neither startup guard is reinstalled on a rebuild.
 
 `status.active_encode.capture.network_auto_resume` tells CeraUI which advice is right:
-`true` here, `false` for RTMP, whose ended ingest stays ended until the next Start.
+`true` here, `false` for RTMP, whose ended ingest stays ended until the next Start. An RTMP
+input that only froze is `true` as well while
+[black covers it](synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only):
+it returns once it plays again. If its publisher leaves meanwhile, the answer is `false`
+from then on.
 
 MediaMTX already terminates an RTMP publish and can re-serve that same program over
 SRT (it remuxes RTMP/FLV → MPEG-TS internally). That opens a possible future

@@ -191,6 +191,8 @@ impl Pattern {
                 }
                 self.close()
             };
+            // Also after a start that was called off before the first element ran.
+            self.lock_elements(closed);
             let run = {
                 let mut state = self.state.lock();
                 let Some(run) = state.wanted.clone() else {
@@ -222,7 +224,6 @@ impl Pattern {
         for element in self.elements.iter().rev() {
             closed &= element.set_state(gst::State::Null).is_ok();
         }
-        self.lock_elements(closed);
         closed
     }
 

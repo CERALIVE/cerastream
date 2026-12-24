@@ -5,8 +5,9 @@
 The moving ball (`a`) and the colour bars (`b`) draw and convert nothing until they are
 picked, and stop again once the program shows something else. Black standby always runs: a
 program that lost its last camera has to show it at once. `engine/pattern.rs` owns the two
-pictures. While idle their elements are locked in NULL; their inputs on the switch stay
-linked, so both stay listed and selectable. Neither is ever chosen automatically.
+pictures. While idle their elements are locked in NULL, also after a start that was called off
+before any of them ran; their inputs on the switch stay linked, so both stay listed and
+selectable. Neither is ever chosen automatically.
 
 **A live switch to a test picture** (`session_switch.rs::select_input`) keeps the program on
 what it shows and cuts once its own timeline reaches the first frame of the picture, not when
@@ -19,7 +20,7 @@ The program stays where it is.
 |---|---|
 | The input on air is lost | The usual loss rule: the best other camera, else black at once. |
 | The camera on air is attached but silent | It has 500 ms from the pick. Then it is lost for want of a signal (`pattern/cover.rs`), and the same rule applies: another camera, else black. It is listed as degraded and comes back through the usual rejoin, once it delivers. |
-| The RTMP input on air is silent | Black after the same 500 ms, with a notice. The input returns by itself once it plays again, also after the request failed. |
+| The RTMP input on air is silent | Black after the same 500 ms, with a notice. The input returns by itself once it plays again, also after the request failed, and `network_auto_resume` is `true` until then. |
 | The SRT input on air is silent | Its own 1.5 s rule. |
 | The output behind the switch is blocked | Nothing. The frame that is stuck in the input shows that this one still delivers. |
 | Another input is picked | The new choice wins. The first request answers `cerastream.state.start_cancelled`. |
@@ -43,7 +44,7 @@ does not wait for them. What a blocked output still holds then costs the clean e
 stream, not the Stop ([session retirement](session-retirement.md)).
 
 Host coverage: `engine/tests/patterns.rs`, `engine/tests/pattern_launch.rs`, the SRT cadence
-test in `srt_ingest_standby.rs`, the Stop tests in `srt_stop_tail.rs` and the RTMP test in
+test in `srt_ingest_standby.rs`, the Stop tests in `srt_stop_tail.rs` and the RTMP tests in
 `rtmp_ingest.rs`. A board has not run it.
 There, count RGA jobs and the `videotestsrc` threads with a camera on air (none for either
 picture), then switch camera, ball, bars, camera and check that the output keeps its cadence.

@@ -118,18 +118,23 @@ impl Session {
         })
     }
 
-    fn uncover(&mut self, now: Instant) -> Option<Event> {
+    /// The input black stands in for now, as long as it is there to play again.
+    pub(in crate::engine) fn covered(&self) -> Option<&Covered> {
         let covered = self.picture.covered.as_ref()?;
         let attached = self.leg_pad(&covered.id) == Some(&covered.pad);
-        let waits = self.active == STANDBY_LEG_ID && attached;
-        if waits && !covered.pictures.lock().fresh(now) {
+        (self.active == STANDBY_LEG_ID && attached).then_some(covered)
+    }
+
+    fn uncover(&mut self, now: Instant) -> Option<Event> {
+        let Some(covered) = self.covered() else {
+            self.picture.covered = None;
+            return None;
+        };
+        if !covered.pictures.lock().fresh(now) {
             return None;
         }
         let id = covered.id.clone();
         self.picture.covered = None;
-        if !waits {
-            return None;
-        }
         if let Err(error) = self.show(&id) {
             cerastream_core::jlog!(Error, "input '{id}' plays again but was refused: {error}");
             return None;

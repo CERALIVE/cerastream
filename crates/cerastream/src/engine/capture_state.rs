@@ -76,7 +76,8 @@ impl Session {
         })
     }
 
-    /// An SRT input is rebuilt until its publisher returns; an ended RTMP one stays ended.
+    /// An SRT input is rebuilt until its publisher returns. An RTMP one that black covers
+    /// returns once it plays again; an ended one stays ended.
     fn network_auto_resume(&self) -> Option<bool> {
         if self.active != STANDBY_LEG_ID {
             return None;
@@ -85,7 +86,7 @@ impl Session {
             return Some(true);
         }
         let intent = capture_intent_from_pipeline(&self.active_profile).ok()?;
-        network_leg(intent).map(|_| false)
+        network_leg(intent).map(|_| self.covered().is_some())
     }
 
     /// The active leg's real source mode, when it is a real capture leg. Absent

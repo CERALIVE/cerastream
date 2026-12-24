@@ -12,7 +12,7 @@ use cerastream_core::sources::InputKind;
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{Event, StopCause};
+use cerastream_ipc::events::{Event, EventEnvelope, StopCause};
 use cerastream_ipc::messages::{
     ChangeConfigParams, ChangeConfigResult, StartParams, TargetedStopOutcome,
 };
@@ -512,75 +512,143 @@ async fn a_stop_does_not_wait_for_a_publisher_that_froze() {
     engine.stop(None).await.unwrap();
 }
 
+/// Plays to one reader, freezes on `false`, goes on with `true`, and leaves once nobody can
+/// tell it anything any more.
+fn serve_in_turns(listener: &TcpListener, turns: &mpsc::Receiver<bool>) {
+    let stream = pictures(30);
+    let mut reader = Reader::accept(listener).unwrap();
+    reader.serve(&stream);
+    let served = Instant::now();
+    for picture in stream[1..].iter().cycle() {
+        let mut turn = turns.recv_timeout(Duration::from_millis(33));
+        if turn == Ok(false) {
+            turn = turns
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
+        }
+        let ms = 1000 + u32::try_from(served.elapsed().as_millis()).unwrap();
+        if turn == Err(mpsc::RecvTimeoutError::Disconnected)
+            || reader.send(VIDEO, ms, picture).is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// A stream whose publisher froze while a test picture was awaited, so black covers it.
+struct Frozen {
+    engine: Arc<Engine>,
+    input: String,
+    events: tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+    publisher: mpsc::Sender<bool>,
+    served: std::thread::JoinHandle<()>,
+}
+
+impl Frozen {
+    async fn behind_black() -> Self {
+        let (listener, port) = gateway();
+        let (publisher, turns) = mpsc::channel();
+        let served = std::thread::spawn(move || serve_in_turns(&listener, &turns));
+        let (engine, request) = rtmp_engine(port);
+        let bus = cerastream_ipc::EventBus::new();
+        engine.set_bus(bus.clone());
+        engine.start(request).await.expect("the reader is served");
+        let (input, picture) = {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let picture = session.leg_pad(LEG_B.0).unwrap().clone();
+            (session.active.clone(), picture)
+        };
+        picture.add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+        let mut stream = Self {
+            engine,
+            input,
+            events: bus.subscribe(),
+            publisher,
+            served,
+        };
+
+        stream.publisher.send(false).unwrap();
+        let owner = stream.engine.clone();
+        let request = json!({"input_id": LEG_B.0, "mode": "manual"});
+        let params = serde_json::from_value(request).unwrap();
+        let picked = tokio::spawn(async move { owner.switch_input(params).await });
+        stream.until_shown(STANDBY_LEG_ID).await;
+        stream.until_told("has no video; streaming standby").await;
+        assert!(picked.await.unwrap().is_err());
+        assert!(stream.shows(STANDBY_LEG_ID));
+        stream
+    }
+
+    fn shows(&self, input: &str) -> bool {
+        self.engine.capture_rebind_tick();
+        self.engine.inner.lock().session.as_ref().unwrap().active == input
+    }
+
+    async fn until_shown(&self, input: &str) {
+        let shown = async {
+            while !self.shows(input) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let shown = tokio::time::timeout(BOUND, shown).await;
+        shown.unwrap_or_else(|_| panic!("never shown: {input}"));
+    }
+
+    async fn until_told(&mut self, part: &str) {
+        let told = async {
+            loop {
+                let event = self.events.recv().await.expect("no event is missed");
+                if matches!(&event.params, Event::Error { reason: Some(reason), .. } if reason.contains(part))
+                {
+                    return;
+                }
+            }
+        };
+        let told = tokio::time::timeout(BOUND, told).await;
+        told.unwrap_or_else(|_| panic!("never told: {part}"));
+    }
+
+    fn auto_resume(&self) -> Option<bool> {
+        let inner = self.engine.inner.lock();
+        let capture = inner.session.as_ref().unwrap().capture_status();
+        capture.and_then(|capture| capture.network_auto_resume)
+    }
+
+    async fn stop(self) {
+        self.engine.stop(None).await.unwrap();
+        drop(self.publisher);
+        self.served.join().unwrap();
+    }
+}
+
 /// No camera rule covers a network input. Black does while a test picture is awaited, and
-/// the input returns once its publisher plays again.
+/// the input returns once its publisher plays again. The operator is told so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publisher_that_froze_gives_way_to_black_and_returns() {
-    let (listener, port) = gateway();
-    let (control, plays) = mpsc::channel();
-    let served = std::thread::spawn(move || {
-        let stream = pictures(30);
-        let mut reader = Reader::accept(&listener).unwrap();
-        reader.serve(&stream);
-        let served = Instant::now();
-        for picture in stream[1..].iter().cycle() {
-            let mut turn = plays.recv_timeout(Duration::from_millis(33));
-            if turn == Ok(false) {
-                turn = plays
-                    .recv()
-                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
-            }
-            let ms = 1000 + u32::try_from(served.elapsed().as_millis()).unwrap();
-            if turn == Err(mpsc::RecvTimeoutError::Disconnected)
-                || reader.send(VIDEO, ms, picture).is_err()
-            {
-                return;
-            }
-        }
-    });
-    let (engine, started) = start(port).await;
-    started.expect("the reader is served");
-    let bus = cerastream_ipc::EventBus::new();
-    let mut events = bus.subscribe();
-    engine.set_bus(bus);
-    let (network, picture) = {
-        let inner = engine.inner.lock();
-        let session = inner.session.as_ref().unwrap();
-        let picture = session.leg_pad(LEG_B.0).unwrap().clone();
-        (session.active.clone(), picture)
-    };
-    picture.add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
-    let shown = |input: &str| {
-        engine.capture_rebind_tick();
-        engine.inner.lock().session.as_ref().unwrap().active == input
-    };
-    let mut told = |part: &str| {
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
-            matches!(&event.params, Event::Error { reason: Some(reason), .. } if reason.contains(part))
-        })
-    };
+    let mut stream = Frozen::behind_black().await;
+    assert_eq!(stream.auto_resume(), Some(true));
 
-    control.send(false).unwrap();
-    let owner = engine.clone();
-    let request = json!({"input_id": LEG_B.0, "mode": "manual"});
-    let params = serde_json::from_value(request).unwrap();
-    let picked = tokio::spawn(async move { owner.switch_input(params).await });
-    let limit = Instant::now() + BOUND;
-    while !shown(STANDBY_LEG_ID) && Instant::now() < limit {
-        tokio::task::yield_now().await;
-    }
-    assert!(told("has no video; streaming standby"));
-    assert!(picked.await.unwrap().is_err());
-    assert!(shown(STANDBY_LEG_ID));
+    stream.publisher.send(true).unwrap();
+    stream.until_shown(&stream.input).await;
+    stream.until_told("restored as the active source").await;
+    assert_eq!(stream.auto_resume(), None);
+    stream.stop().await;
+}
 
-    control.send(true).unwrap();
-    while !shown(&network) && Instant::now() < limit {
-        tokio::task::yield_now().await;
-    }
-    assert!(told("restored as the active source"));
-    engine.stop(None).await.unwrap();
-    drop(control);
-    served.join().unwrap();
+/// Only the next Start brings that one back, and the first status after its end says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publisher_that_leaves_behind_black_is_not_said_to_return() {
+    let mut stream = Frozen::behind_black().await;
+    assert_eq!(stream.auto_resume(), Some(true));
+
+    // Its publisher leaves.
+    stream.publisher = mpsc::channel().0;
+    stream.until_told("network ingest ended").await;
+    assert_eq!(stream.auto_resume(), Some(false), "before the next tick");
+    assert!(stream.shows(STANDBY_LEG_ID));
+    assert_eq!(stream.auto_resume(), Some(false));
+    stream.stop().await;
 }
 
 fn refuse_every_reader(
