@@ -122,6 +122,12 @@ fn left_channel(buffer: &gst::BufferRef) -> Vec<f64> {
         .collect()
 }
 
+fn running_time(pad: &gst::Pad, pts: gst::ClockTime) -> gst::ClockTime {
+    let segment = pad.sticky_event::<gst::event::Segment>(0).unwrap();
+    let segment = segment.segment().downcast_ref::<gst::ClockTime>().unwrap();
+    segment.to_running_time(pts).unwrap()
+}
+
 /// Every capture source the factory handed out, by card. Kept, so one that is dropped
 /// without being stopped still shows.
 type Sources = Arc<Mutex<Vec<(String, gst::Element)>>>;
@@ -147,8 +153,13 @@ impl Harness {
 
     pub fn delayed_camera(config: Value) -> Self {
         gst::init().unwrap();
-        let clock = on_pipewire().then(|| gst::glib::Object::new::<fixture_clock::FixtureClock>());
-        Self::build(config, false, clock.map(|clock| clock.upcast()))
+        let clock = gst::glib::Object::new::<FixtureClock>();
+        let harness = Self::build(config, false, Some(clock.clone().upcast()));
+        let volume = harness.pipeline.by_name("a_in_vol_1").unwrap();
+        // The leg's switch fails over once it is 200 ms late.
+        let late = gst::ClockTime::from_mseconds(100);
+        clock.follow(&volume.static_pad("sink").unwrap(), late);
+        harness
     }
 
     /// A mix whose program comes from a network source.
@@ -460,15 +471,8 @@ impl Harness {
         let (tx, rx) = mpsc::channel();
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             let buffer = info.buffer().unwrap();
-            let segment = pad.sticky_event::<gst::event::Segment>(0).unwrap();
-            let start = segment
-                .segment()
-                .downcast_ref::<gst::ClockTime>()
-                .unwrap()
-                .to_running_time(buffer.pts().unwrap())
-                .unwrap();
             let _ = tx.send(Timed {
-                start_ns: start.nseconds(),
+                start_ns: running_time(pad, buffer.pts().unwrap()).nseconds(),
                 samples: left_channel(buffer),
             });
             gst::PadProbeReturn::Ok

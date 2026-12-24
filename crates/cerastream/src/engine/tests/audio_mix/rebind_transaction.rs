@@ -179,15 +179,15 @@ async fn audio_mix_rebind_of_a_long_delayed_leg_brings_the_camera_in() {
         660.0,
         "the new camera",
     );
+    let clock = live.h.pipeline.clock().unwrap();
+    let paced = clock
+        .downcast_ref::<FixtureClock>()
+        .expect("the program left the fixture's private clock");
+    assert!(!paced.gave_up(), "the leg's sound stood still for a second");
+    for card in ["B", "C"] {
+        assert_eq!(live.h.sources(card)[0].clock().as_ref(), Some(&clock));
+    }
     if on_pipewire() {
-        let clock = live.h.pipeline.clock().unwrap();
-        assert!(
-            clock.is::<FixtureClock>(),
-            "the program left the fixture's private clock"
-        );
-        for card in ["B", "C"] {
-            assert_eq!(live.h.sources(card)[0].clock().as_ref(), Some(&clock));
-        }
         let receiver = live
             .h
             .capture_bin(1)
