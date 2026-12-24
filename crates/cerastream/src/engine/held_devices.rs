@@ -38,7 +38,7 @@ use gstreamer::prelude::*;
 
 use super::build::{finish_standby_start, initial_selection};
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
-use super::capture_rebind::{none_reached_playing, CameraEdits};
+use super::capture_rebind::{none_reached_playing, CameraEdits, CaptureRebindCtx};
 use super::capture_resilience::recovery_lanes::should_reset_on_added;
 use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
@@ -167,19 +167,41 @@ impl Rebuild {
     }
 }
 
-/// A camera a rejoin opens through libuvc. No leg holds it until the rejoin is committed.
+/// A camera a rejoin or a live swap opens through libuvc, which no leg holds until that is
+/// committed, or the one a swap has just closed.
 pub(crate) struct Reopening {
     pub(super) camera: Box<DiscoveredDevice>,
-    /// When the rejoin ended, whatever came of it.
+    /// When the rejoin or swap ended, whatever came of it.
     pub(super) ended: Option<Instant>,
 }
 
+impl CaptureRebindCtx {
+    /// Keeps `camera` listed while it is opened, or once it is closed, from `ended` on. One
+    /// whose USB unit discovery did not verify is not kept.
+    pub(super) fn keep_listed(&mut self, camera: Box<DiscoveredDevice>, ended: Option<Instant>) {
+        if let Some(unit) = camera.usb_attachment.clone() {
+            self.reopening.insert(unit, Reopening { camera, ended });
+        }
+    }
+}
+
 impl Session {
-    /// The cameras discovery misses because a rejoin opens them: until it ends, and as
-    /// long after as discovery adding one again is still our own doing. They are in
-    /// [`Engine::present_devices`], so a settings change in that time can open one before
-    /// discovery has it back, as it can any camera `list-devices` names. A rejoin cannot:
-    /// it is planned from what discovery lists.
+    /// The rejoin or swap that opened camera `id` is over, whatever came of it.
+    pub(super) fn opening_over(&mut self, id: &str) {
+        if let Some(ctx) = self.rebind.as_mut() {
+            let now = ctx.now();
+            let mut openings = ctx.reopening.values_mut();
+            if let Some(opening) = openings.find(|o| o.camera.id == id && o.ended.is_none()) {
+                opening.ended = Some(now);
+            }
+        }
+    }
+
+    /// The cameras discovery misses because a rejoin or a live swap opens or closes them:
+    /// until it ends, and as long after as discovery adding one again is still our own
+    /// doing. They are in [`Engine::present_devices`], so a settings change or a swap in
+    /// that time can open one before discovery has it back, as it can any camera
+    /// `list-devices` names. A rejoin cannot: it is planned from what discovery lists.
     fn reopening_devices(&self) -> Vec<DiscoveredDevice> {
         let Some(ctx) = &self.rebind else {
             return Vec::new();
@@ -187,11 +209,11 @@ impl Session {
         let now = ctx.now();
         ctx.reopening
             .values()
-            .filter(|rejoin| {
-                let ended = rejoin.ended;
+            .filter(|opening| {
+                let ended = opening.ended;
                 ended.is_none_or(|ended| !should_reset_on_added(now, Some(ended)))
             })
-            .map(|rejoin| (*rejoin.camera).clone())
+            .map(|opening| (*opening.camera).clone())
             .collect()
     }
 
@@ -464,7 +486,7 @@ impl Engine {
 
     /// `cameras` as the cameras a live rebuild knows are lost, each with the identity
     /// its return is matched by, and the ones to open. None is opened before discovery
-    /// lists it, unless a rejoin had it open just before a settings change
+    /// lists it, unless a rejoin or a swap had it open just before a settings change
     /// ([`Session::reopening_devices`]): the stream that stands in starts with it
     /// degraded, and the ordinary rejoin brings it back. One is the camera whose loss
     /// suspended passthrough, for a rebuild that stands in for that stream; the others
@@ -520,9 +542,9 @@ impl Engine {
                 None => (Vec::new(), inner.rebuild.held.clone(), Vec::new()),
             }
         };
-        // A live change closes its camera and opens it again, and a rejoin opens one no leg
-        // holds yet. Discovery misses the camera all that time. Only its verified USB unit,
-        // read here without the engine lock, tells that from an unplug.
+        // A live change closes its camera and opens it again, and a rejoin or a swap opens
+        // one no leg holds yet. Discovery misses the camera all that time. Only its verified
+        // USB unit, read here without the engine lock, tells that from an unplug.
         let root = super::capture::resolve::sysfs_root();
         released.retain(|camera| attachment_stands(&root, camera));
         let present = drop_renumbered(present, &released);

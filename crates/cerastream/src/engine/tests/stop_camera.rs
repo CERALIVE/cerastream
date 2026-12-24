@@ -44,6 +44,8 @@ mod inventory_close;
 mod retirement_handoff;
 #[path = "stop_camera/secondary_picture.rs"]
 mod secondary_picture;
+#[path = "stop_camera/secondary_presence.rs"]
+mod secondary_presence;
 
 /// What the graph saw: a pad request or an added element, with whether the
 /// Stop was already accepted when it happened.
@@ -1006,15 +1008,20 @@ async fn a_live_swap_whose_probe_close_is_withheld_keeps_the_old_camera() {
     assert_eq!(kept, (true, false, vec![Some("5-1")]));
 }
 
-/// Two composed cameras live, and camera A of the first-match bench in discovery.
-async fn swap_bench(root: &std::path::Path, close_wait: Option<Duration>) -> Cameras {
-    // An `auto` layout asks a dual-codec camera for H.265; this one sends H.264.
+/// Camera A of the first-match bench, sending H.264 only: an `auto` layout asks a
+/// dual-codec camera for H.265.
+fn h264_camera_a(root: &std::path::Path) -> DiscoveredDevice {
     let h264 = vec![CapsEntry::new("video/x-h264")
         .dims(1920, 1080)
         .framerate("30/1")];
-    let a = super::camera_identity::bench(root)
+    super::camera_identity::bench(root)
         .with_caps(cerastream_core::sources::CapsSummary::from_entries(&h264))
-        .with_caps_entries(h264);
+        .with_caps_entries(h264)
+}
+
+/// Two composed cameras live, and camera A of the first-match bench in discovery.
+async fn swap_bench(root: &std::path::Path, close_wait: Option<Duration>) -> Cameras {
+    let a = h264_camera_a(root);
     let layout = json!({"layout":"pip-top-right"});
     let kind = HardwareKind::Generic;
     let cameras = Cameras::closing_within(close_wait, kind, true, source(), layout);

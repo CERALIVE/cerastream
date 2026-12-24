@@ -13,8 +13,7 @@ use std::sync::Arc;
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, capture_video_devices, CaptureLegTarget, Engine, EngineError, Event, LegReadiness,
-    RebindJob, Session,
+    bus_error, CaptureLegTarget, Engine, EngineError, Event, LegReadiness, RebindJob, Session,
 };
 
 /// A probed replacement not yet enrolled in the live pipeline.
@@ -30,7 +29,10 @@ impl Engine {
         alpha: Option<f64>,
         claim: Option<Arc<ChangeClaim>>,
     ) -> Result<Option<PreparedSecondary>, EngineError> {
-        let device = capture_video_devices(&self.device_registry_guard())
+        // The cameras the change was validated against: discovery alone misses one that an
+        // earlier swap has just closed.
+        let device = self
+            .build_cameras()
             .into_iter()
             .find(|device| device.id == input_id)
             .ok_or_else(|| secondary_unavailable(input_id))?;
@@ -125,6 +127,7 @@ impl Engine {
         #[cfg(test)]
         self.pause_swap_preparation();
         let _probe = custody.next::<op::Probe>("swap-probe")?;
+        self.record_opening(&job);
         let leg = match probe_secondary_leg(&spec, &self.kept_capture, stop)? {
             LegReadiness::Playable => prepare_capture_leg(&spec)?,
             LegReadiness::Unavailable(cause) => {
@@ -292,6 +295,8 @@ impl StagedSecondary {
         session: &mut Session,
         edits: &mut super::CameraEdits,
     ) -> Vec<Event> {
+        let old = session.legs.iter().find(|leg| leg.id == self.job.route_id);
+        let closed = old.and_then(|leg| leg.held_device.clone());
         edits.remove(session, &self.job.route_id, !self.reused);
         if let Some(held) = self.old_stream.take() {
             held.until_closed();
@@ -300,6 +305,10 @@ impl StagedSecondary {
         session.switch_engine = self.switch;
         let mut notices = Vec::new();
         record_attached(&mut notices, session, &self.job, self.leg, edits);
+        if let (Some(camera), Some(ctx)) = (closed, session.rebind.as_mut()) {
+            let now = ctx.now();
+            ctx.keep_listed(camera, Some(now));
+        }
         notices
     }
 }

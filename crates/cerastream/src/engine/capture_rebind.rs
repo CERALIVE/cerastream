@@ -153,8 +153,9 @@ pub(crate) struct CaptureRebindCtx {
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
     pub last_self_release: BTreeMap<String, Instant>,
-    /// The last rejoin of each USB unit. Not by route: twins report one serial, so one
-    /// route can try both, and a renumbered camera changes its route.
+    /// The last time a rejoin or a live swap opened each USB unit, or a swap closed it. Not
+    /// by route: twins report one serial, so one route can try both, and a renumbered camera
+    /// changes its route.
     pub reopening: BTreeMap<UsbAttachment, Reopening>,
     pub committed_at: BTreeMap<String, Instant>,
     #[cfg(test)]

@@ -584,7 +584,9 @@ swap during the change therefore reports lost at once.
 
 A rejoin opens its camera before any leg holds it, and a failed one closes it again.
 `list-devices` names that camera under the same check, during the attempt and for the
-self-release window after it. The rejoin planner still sees discovery alone.
+self-release window after it. The rejoin planner still sees discovery alone. A live swap
+of a composition's second camera does the same for the camera it opens and the one it
+closes.
 
 `held_for` is deliberately best-effort: a device whose `InputKind` cannot be
 resolved holds nothing, because claiming to hold a device whose leg then fails to
