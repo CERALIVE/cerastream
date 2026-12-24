@@ -75,6 +75,8 @@ async fn audio_mix_live_mute_silences_only_that_input_and_its_meter() {
     let applied = live
         .update(json!([{"input_id": "hw:CARD=B", "mute": true}]))
         .await;
+    // What this input had taken by now still plays for its 300 ms delay, and nothing after it.
+    let silent_from = live.h.running_ns().div_ceil(1_000_000) + 300;
     assert!(applied.inputs[0].mute);
     let muted = live.level("a_in_level_1", |l| {
         l.rms_db.iter().chain(&l.peak_db).all(|db| *db < -70.0)
@@ -87,14 +89,13 @@ async fn audio_mix_live_mute_silences_only_that_input_and_its_meter() {
     let wire = serde_json::to_value(event).unwrap();
     assert_eq!(wire["inputs"][1]["rms_db"], json!(muted.rms_db));
     assert_eq!(wire["inputs"][1]["peak_db"], json!(muted.peak_db));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let samples = live.h.next_second(1, deadline);
-        assert!(goertzel(&samples, 400.0) > -30.0);
-        if goertzel(&samples, 1000.0) < -70.0 {
-            break;
-        }
+    let played = live.h.window(1, 0, silent_from + 1000);
+    for second in played.as_chunks::<48_000>().0 {
+        assert!(goertzel(second, 400.0) > -30.0);
     }
+    let after = &played[usize::try_from(silent_from * 48).unwrap()..];
+    assert!(goertzel(after, 400.0) > -30.0);
+    absent(after, 1000.0, "the muted input");
     live.same_pipeline();
 }
 
