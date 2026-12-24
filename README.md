@@ -22,6 +22,9 @@ If the selected USB H.264 or H.265 camera
 fails negotiation, Start can check the same verified attachment once more
 within the original two seconds. A slow close can use the remaining probe
 time, but Start must confirm the close before opening the camera again.
+When you switch the second camera in a live layout, the engine keeps the
+old camera connected while it waits up to two seconds for a picture from
+the replacement. You can still list devices or stop the stream during the wait.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. If a settings
 change cannot be confirmed while the stream continues, the engine reports

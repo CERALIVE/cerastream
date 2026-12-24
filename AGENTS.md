@@ -20,6 +20,8 @@ control IPC, local preview and audio meter. Hardware receipts remain tuple-speci
 Any accepted targeted Stop interrupts Start, Apply and layout writes. Only an
 operator Stop interrupts camera work, including secondary preparation. A
 quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
+Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
+interruptible and separate from automatic recovery.
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
 

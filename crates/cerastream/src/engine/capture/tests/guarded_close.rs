@@ -43,7 +43,7 @@ fn held_probe(
                 probe,
                 Instant::now() + START_PROBE_TIMEOUT,
                 Some(owner),
-                Some(&cancelled),
+                ProbeWait::Start(&cancelled),
             );
             result.send(observed).unwrap();
             let _ = settling.send(());
@@ -142,7 +142,7 @@ fn a_child_still_in_ready_prevents_a_second_open() {
         probe,
         Instant::now() + START_PROBE_TIMEOUT,
         Some(&owner),
-        Some(&|| false),
+        ProbeWait::Start(&|| false),
     );
     let held = !owner.can_open();
     child.set_state(gst::State::Null).unwrap();

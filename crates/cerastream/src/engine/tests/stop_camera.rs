@@ -42,6 +42,8 @@ const BOUND: Duration = Duration::from_secs(10);
 mod inventory_close;
 #[path = "stop_camera/retirement_handoff.rs"]
 mod retirement_handoff;
+#[path = "stop_camera/secondary_picture.rs"]
+mod secondary_picture;
 
 /// What the graph saw: a pad request or an added element, with whether the
 /// Stop was already accepted when it happened.
