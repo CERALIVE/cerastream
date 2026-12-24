@@ -16,6 +16,8 @@ A capture Start needs a camera. Right after a replug, Start gives
 request to list the selected video node. You can still stop the attempt
 or change the idle audio backend while discovery runs. A replacement
 camera that takes the same device number cannot take the selection.
+For USB MJPEG, Start verifies the program's open device before allowing
+any pictures through. If the identity cannot be confirmed, Start refuses.
 If the selected USB H.264 or H.265 camera
 fails negotiation, Start can check the same verified attachment once more
 within the original two seconds. A slow close can use the remaining probe

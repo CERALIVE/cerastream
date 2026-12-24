@@ -487,8 +487,11 @@ impl Engine {
                 let _attach = rejoin
                     .map(|job| job.next::<op::Attach>("rejoin-attach"))
                     .transpose()?;
-                realize_capture_leg_into(pipeline, target, &spec, index)
-                    .map(ProbedCaptureLeg::Playable)
+                let leg = realize_capture_leg_into(pipeline, target, &spec, index)?;
+                if rejoin.is_none() && spec.elements.iter().any(|e| e.factory == "jpegparse") {
+                    super::play_state::VideoOpen::bind(pipeline, device, &leg.elements)?;
+                }
+                Ok(ProbedCaptureLeg::Playable(leg))
             }
         }
     }

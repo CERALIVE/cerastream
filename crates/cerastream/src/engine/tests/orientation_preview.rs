@@ -6,6 +6,8 @@ use cerastream_core::preview::{
 use gstreamer::{glib, subclass::prelude::*};
 
 static OPENS: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PROGRAM_OPEN: parking_lot::Mutex<Option<fn() -> std::fs::File>> =
+    parking_lot::Mutex::new(None);
 static RECORDING: std::sync::OnceLock<super::recorded_camera::Recording> =
     std::sync::OnceLock::new();
 static REQUESTS: parking_lot::Mutex<Vec<(u32, u32, f64)>> = parking_lot::Mutex::new(Vec::new());
@@ -18,6 +20,7 @@ mod camera {
     #[derive(Default)]
     pub struct Camera {
         native: parking_lot::Mutex<Option<String>>,
+        opened: parking_lot::Mutex<Option<std::fs::File>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for Camera {
@@ -28,7 +31,12 @@ mod camera {
     impl ObjectImpl for Camera {
         fn properties() -> &'static [glib::ParamSpec] {
             static PROPS: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
-            PROPS.get_or_init(|| vec![glib::ParamSpecString::builder("device").build()])
+            PROPS.get_or_init(|| {
+                vec![
+                    glib::ParamSpecString::builder("device").build(),
+                    glib::ParamSpecInt::builder("device-fd").read_only().build(),
+                ]
+            })
         }
         fn set_property(&self, _: usize, value: &glib::Value, _: &glib::ParamSpec) {
             if strict::MODES.get().is_some() {
@@ -36,7 +44,16 @@ mod camera {
                 *self.native.lock() = Some(strict::native(&id));
             }
         }
-        fn property(&self, _: usize, _: &glib::ParamSpec) -> glib::Value {
+        fn property(&self, _: usize, spec: &glib::ParamSpec) -> glib::Value {
+            if spec.name() == "device-fd" {
+                use std::os::fd::AsRawFd;
+                return self
+                    .opened
+                    .lock()
+                    .as_ref()
+                    .map_or(-1, AsRawFd::as_raw_fd)
+                    .to_value();
+            }
             None::<String>.to_value()
         }
         fn constructed(&self) {
@@ -102,6 +119,12 @@ mod camera {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::NullToReady && OPENS.load(Ordering::SeqCst) == 1 {
+                let hook = PROGRAM_OPEN.lock().take();
+                if let Some(open) = hook {
+                    *self.opened.lock() = Some(open());
+                }
+            }
             if step == gst::StateChange::ReadyToPaused {
                 // Like the device, reject an unsupported tuple on activation,
                 // not while the graph is still linking the source pad.
@@ -134,7 +157,7 @@ glib::wrapper! {
     pub struct Mjpeg(ObjectSubclass<camera::Camera>) @extends gst::Bin,gst::Element,gst::Object;
 }
 
-fn isolated() -> bool {
+pub(super) fn isolated() -> bool {
     const CHILD: &str = "CERASTREAM_ORIENT_JPEG";
     if std::env::var_os(CHILD).is_some() {
         gst::init().unwrap();

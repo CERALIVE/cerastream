@@ -104,6 +104,7 @@ impl State {
 
 #[derive(Default)]
 pub(super) struct Watch {
+    pub(super) video_opens: Mutex<Vec<super::play_state::VideoOpen>>,
     pub(super) state: Mutex<State>,
     bindings: Mutex<Vec<Binding>>,
     actuator: Mutex<()>,

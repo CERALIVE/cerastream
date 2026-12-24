@@ -25,6 +25,8 @@ use crate::engine::platform_plan::PlatformPlan;
 use crate::engine::preview_publish::build_idle_preview_pipeline;
 use crate::engine::STANDBY_LEG_ID;
 
+#[path = "mjpeg_activation.rs"]
+mod mjpeg_activation;
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
 #[path = "replug_start.rs"]

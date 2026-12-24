@@ -8,6 +8,14 @@ This boundary precedes metrics, encoding and the preview split. A previously
 admitted picture can finish after a switch. Neither that picture nor a
 buffer waiting inside the selector can prove the next choice.
 
+**USB MJPEG activation [EXISTS, host tests only].** The probe has
+already closed. At READY, `engine/play_state.rs` checks the program
+source's own `device-fd` against the current device file, the kernel
+class device number and the USB attachment used to build the leg.
+An absent or mismatched proof refuses the launch before PAUSED or
+PLAYING, even when a replacement has the same path, port and address.
+The check uses the open descriptor, without reopening the camera.
+
 `engine/program_map.rs` completes the local mux's opening PMTs before
 the appsink callback. Use the bound video PID and codec and the linked
 AAC or stereo Opus pads. Do not wait for sound or change the mux clock:
