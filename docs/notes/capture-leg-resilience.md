@@ -185,7 +185,14 @@ A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
 nothing about the new settings. The rollback itself may stand by on black, so
-neither ends the stream. Choosing the test pattern is not such a failure. Every
+neither ends the stream. An unplugged USB camera takes its own microphone along:
+the rollback starts on silence for a microphone it cannot open, and the sound comes
+back with it (`Engine::microphone_origin`). The change itself still refuses a missing
+microphone, and the rollback still refuses one whose verified route it cannot prove
+again, which ends the stream. When the camera of a passthrough stream or of
+picture-in-picture is gone, the rollback runs what the live loss of that camera falls
+back to, re-encoded standby or the second camera, and resumes the same way
+(`Engine::stand_in_for_rollback`). Choosing the test pattern is not such a failure. Every
 such rebuild, a change that picks another camera included, also carries every
 camera the replaced stream had lost. A settings change while every camera is lost
 and the program is already black is refused before teardown instead (camera Apply

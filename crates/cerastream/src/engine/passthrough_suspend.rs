@@ -4,9 +4,9 @@
 use std::time::{Duration, Instant};
 
 use cerastream_core::sources::DiscoveredDevice;
-use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
-use cerastream_ipc::messages::{StreamState, VideoPassthrough};
+use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
 use super::{Engine, Inner, Session, SessionMode};
 
@@ -29,9 +29,8 @@ pub(super) fn request_passthrough_suspend(inner: &mut Inner, input_id: &str) -> 
     {
         return false;
     }
-    let mut projection = intended.clone();
+    let mut projection = without_passthrough(intended);
     projection.input_id = Some(input_id.to_string());
-    projection.video_passthrough = Some(VideoPassthrough::Off);
     inner.intent.suspended_input_id = Some(input_id.to_string());
     // A retry after a failed resume leaves the safe harbor, which has no camera.
     if let Some(camera) = inner
@@ -45,7 +44,50 @@ pub(super) fn request_passthrough_suspend(inner: &mut Inner, input_id: &str) -> 
     true
 }
 
+fn without_passthrough(params: &StartParams) -> StartParams {
+    StartParams {
+        video_passthrough: Some(VideoPassthrough::Off),
+        ..params.clone()
+    }
+}
+
 impl Engine {
+    /// Builds `params`, or what [`Self::stand_in_for_rollback`] puts in their place.
+    pub(super) fn build_or_replace<T>(
+        &self,
+        params: &mut StartParams,
+        build: impl Fn(&StartParams) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let result = build(params);
+        let Some(stand_in) = self.stand_in_for_rollback(params, result.as_ref().err()) else {
+            return result;
+        };
+        *params = stand_in;
+        build(params)
+    }
+
+    /// What a rollback runs once `failed` says the camera `params` need is gone: the stream
+    /// the live loss of that camera falls back to, from which the same ticks resume `params`.
+    /// Only passthrough and picture-in-picture need one. Any other stream stands by itself.
+    fn stand_in_for_rollback(
+        &self,
+        params: &StartParams,
+        failed: Option<&EngineError>,
+    ) -> Option<StartParams> {
+        let mut inner = self.inner.lock();
+        let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
+        if !lost || !inner.rebuild.restoring {
+            return None;
+        }
+        let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)
+            .or_else(|| {
+                (params.video_passthrough == Some(VideoPassthrough::On))
+                    .then(|| without_passthrough(params))
+            })?;
+        inner.rebuild.stood_in = true;
+        Some(stand_in)
+    }
+
     pub(crate) fn passthrough_suspend_tick(&self) {
         self.passthrough_suspend_tick_at(Instant::now());
     }

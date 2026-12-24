@@ -7,7 +7,7 @@ use cerastream_core::liveness::FrameLiveness;
 use cerastream_core::sources::{CapsEntry, DeviceRegistry, DiscoveredDevice, NullSink};
 use cerastream_hal::HardwareKind;
 use cerastream_ipc::engine::EngineControl;
-use cerastream_ipc::error::ProcessErrorCode;
+use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode};
 use cerastream_ipc::events::{
     Event, EventEnvelope, FailoverRatePolicy, SuspensionKind, TransitionKind,
 };
@@ -21,6 +21,7 @@ use gstreamer::prelude::*;
 use super::audio_backend::{AudioMonitorFactory, AudioMonitorHandle};
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
+use super::composition::composition_capture_unavailable;
 use super::intent::{standby_only_projection, Suspension};
 use super::{Engine, Session, SessionFactory, STANDBY_LEG_ID};
 
@@ -474,6 +475,56 @@ async fn a_failed_internal_start_lands_in_the_standby_safe_harbor() {
         inner.intent.intended.as_ref().map(|p| p.pipeline.as_str()),
         Some("generic_test_pattern")
     );
+}
+
+/// A rollback that finds the primary of its picture-in-picture unplugged keeps the
+/// secondary on air, as the live loss of that primary does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_without_its_composition_primary_streams_the_secondary() {
+    let mut composed = params();
+    composed.input_id = Some("primary".into());
+    composed.composition = serde_json::from_value(serde_json::json!({
+        "secondary_input_id": "secondary", "layout": "pip-top-right"
+    }))
+    .expect("composition");
+    let (engine, _, _) = streaming_with(vec![Plan::healthy()], composed.clone()).await;
+    engine.force_known_good(composed.clone());
+    let (healthy, _) = planned_factory(vec![Plan::healthy()]);
+    let builds = AtomicUsize::new(0);
+    engine.set_test_session_factory(Arc::new(move || {
+        match builds.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(EngineError::Internal("the new settings do not run".into())),
+            1 => Err(composition_capture_unavailable(
+                "primary",
+                CaptureCause::SourceChanged,
+            )),
+            _ => healthy(),
+        }
+    }));
+    let change = serde_json::json!({"composition": null});
+    let result = engine
+        .change_config(serde_json::from_value(change).expect("change"))
+        .await
+        .expect("the change runs");
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    let inner = engine.inner.lock();
+    assert_eq!(inner.state, StreamState::Streaming);
+    let running = inner.current_params.as_ref().expect("a live stream");
+    assert_eq!(running.input_id.as_deref(), Some("secondary"));
+    assert!(running.composition.is_none());
+    assert_eq!(
+        inner.intent.suspension.map(|s| (s.kind, s.suspension_kind)),
+        Some((
+            TransitionKind::Suspend,
+            SuspensionKind::CompositionPrimaryAbsent
+        ))
+    );
+    let intended = inner
+        .intent
+        .intended
+        .as_ref()
+        .expect("the operator's intent");
+    assert_eq!(intended.composition, composed.composition);
 }
 
 /// Safe harbor runs the test pattern, which has no default size of its own: a

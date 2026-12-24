@@ -135,7 +135,7 @@ fn failed_resume_recovery(snapshot: &SuspendSnapshot) -> bool {
 /// `intended` carries no composition config — every caller already gates on
 /// [`SuspendSnapshot::composition_intended`], so this stays honest rather than
 /// panicking on a state that should be unreachable.
-fn suspend_to_secondary_projection(intended: &StartParams) -> Option<StartParams> {
+pub(super) fn suspend_to_secondary_projection(intended: &StartParams) -> Option<StartParams> {
     let composition = intended.composition.as_ref()?;
     let mut projection = intended.clone();
     projection.input_id = Some(composition.secondary_input_id.clone());

@@ -352,6 +352,24 @@ impl Engine {
         }
     }
 
+    /// The origin a launch's microphone decisions follow. A rollback puts back a stream
+    /// that was on air, and an unplugged USB camera takes its own microphone along: one the
+    /// rollback cannot open is a live loss, silent until it returns. Every other launch
+    /// keeps its own rule. So does a microphone whose route was verified before Start: a
+    /// rollback refuses it without its proof.
+    pub(super) fn microphone_origin(
+        &self,
+        origin: StartOrigin,
+        bound: Option<&super::mic_routes::BoundAudio>,
+    ) -> StartOrigin {
+        let verified = bound.is_some_and(|bound| bound.capture_release().is_some());
+        if !verified && self.inner.lock().rebuild.restoring {
+            StartOrigin::Internal
+        } else {
+            origin
+        }
+    }
+
     /// The camera a launch asks to put on air. A rollback rebuilds the proven graph as
     /// proven, its camera keeping the capture route it was proven with, but puts back
     /// the operator's current pick: a live switch moves the program, never the proven

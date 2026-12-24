@@ -31,7 +31,9 @@ When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
 Once live, losing the last camera
-keeps the stream on black and the camera eligible to return. If a settings
+keeps the stream on black and the camera eligible to return. That includes
+unplugging it in the middle of a settings change: if its own microphone was in
+use, the stream is also silent until both are back. If a settings
 change cannot be confirmed while the stream continues, the engine reports
 `rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
 is not saved. The next edit uses the last accepted settings. A new camera
