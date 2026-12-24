@@ -1,18 +1,22 @@
-//! Black in place of an input that fell silent while a test picture starts.
+//! What the program shows when its input falls silent while a test picture starts.
 //!
-//! A lost camera leaves the graph and its rejoin brings it back. A silent one is still
-//! attached, so nothing would: its own pictures do.
+//! A silent camera is lost for want of a signal, as at a launch: the best other camera takes
+//! over, else black, and its rejoin brings it back. A network input has no such rules, so
+//! black covers it until it plays again.
 use crate::engine::{
-    capture_resilience::capture_promoted_notice, launch_watch, EngineError, Session, STANDBY_LEG_ID,
+    capture_rebind::{idle, CameraEdits},
+    capture_resilience::capture_promoted_notice,
+    launch_watch, EngineError, Session, STANDBY_LEG_ID,
 };
+use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::Event;
 use gstreamer::{self as gst, prelude::*};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Longer than the gap between two pictures of a slow camera: black never flashes over an
-/// input that still plays.
+/// Longer than the gap between two pictures of a slow camera, and than a test picture
+/// normally takes to start.
 const SILENT_AFTER: Duration = Duration::from_millis(500);
 
 /// The input black stands in for, and the pictures it delivers meanwhile.
@@ -51,26 +55,70 @@ impl Drop for Covered {
 }
 
 impl Session {
-    /// Go to black once the input on air has been silent for too long. `since` stands in for
-    /// a program that never had a picture. An SRT input has a loss rule of its own.
-    pub(in crate::engine) fn cover_silence(&mut self, since: Instant) -> Result<(), EngineError> {
+    /// The input on air, once a test picture has been awaited this long without a frame from
+    /// it. An SRT input has a loss rule of its own. A push still under way is not silence:
+    /// the output behind the switch may be blocked, and the input healthy.
+    fn silent_input(&self, now: Instant) -> Option<&gst::Pad> {
+        let awaited = self
+            .picture
+            .patterns
+            .iter()
+            .find_map(|p| p.awaited_since())?;
         if self.srt.is_some() || self.active == STANDBY_LEG_ID {
-            return Ok(());
+            return None;
         }
-        let last = self.metrics.lock().last_buffer.unwrap_or(since);
-        if last.elapsed() <= SILENT_AFTER {
-            return Ok(());
-        }
-        let covered = self
-            .leg_pad(&self.active)
-            .map(|pad| Covered::watch(&self.active, pad));
-        self.stand_by()?;
-        self.picture.covered = covered;
-        Ok(())
+        let failover = self.automatic_failover.as_ref();
+        let since = [
+            self.metrics.lock().last_buffer,
+            failover
+                .filter(|to| to.input_id == self.active)
+                .map(|to| to.since),
+        ];
+        let since = since.into_iter().flatten().fold(awaited, Instant::max);
+        let pad = self.leg_pad(&self.active)?;
+        (now.saturating_duration_since(since) > SILENT_AFTER && idle(pad)).then_some(pad)
     }
 
-    /// Put a covered input back once it plays again, as a returning camera ends standby.
-    pub(in crate::engine) fn uncover(&mut self, now: Instant) -> Option<Event> {
+    pub(in crate::engine) fn lose_silent_camera(
+        &mut self,
+        now: Instant,
+        edits: &mut CameraEdits,
+    ) -> Option<Event> {
+        self.silent_input(now)?;
+        let id = self.active.clone();
+        let camera = self.legs.iter().any(|leg| leg.is_capture && leg.id == id);
+        camera.then(|| {
+            let spare = self.other_camera();
+            self.lose_signal(&id, spare, edits)
+        })
+    }
+
+    /// Black while an input without camera rules is silent, and that input once it plays.
+    pub(in crate::engine) fn cover_silence(&mut self, now: Instant) -> Option<Event> {
+        if self.picture.covered.is_some() {
+            return self.uncover(now);
+        }
+        let covered = Covered::watch(&self.active, self.silent_input(now)?);
+        let reason = format!(
+            "input '{}' has no video; streaming standby until it plays again",
+            covered.id
+        );
+        if let Err(error) = self.stand_by() {
+            cerastream_core::jlog!(Error, "{reason}: black was refused: {error}");
+            return None;
+        }
+        self.picture.covered = Some(covered);
+        Some(Event::Error {
+            seq: 0,
+            code: ProcessErrorCode::CaptureVideoError,
+            source: ProcessErrorSource::Engine,
+            reason: Some(reason),
+            selected: false,
+            capture_cause: None,
+        })
+    }
+
+    fn uncover(&mut self, now: Instant) -> Option<Event> {
         let covered = self.picture.covered.as_ref()?;
         let attached = self.leg_pad(&covered.id) == Some(&covered.pad);
         let waits = self.active == STANDBY_LEG_ID && attached;

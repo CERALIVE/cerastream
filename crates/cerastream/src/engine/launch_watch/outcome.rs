@@ -81,33 +81,38 @@ impl Session {
             state.settling = true;
         }
         if !fresh {
-            if spare.is_none() {
-                notices.push(self.plan_standby(&id, Some(CaptureCause::NoSignal), edits));
-            } else {
-                self.plan_degrade(&id, edits);
-                if let Some(ctx) = &mut self.rebind {
-                    ctx.capture_causes
-                        .insert(id.clone(), CaptureCause::NoSignal);
-                }
-                notices.push(crate::engine::capture_resilience::capture_degraded_notice(
-                    &id,
-                    "no advancing video",
-                    Some(CaptureCause::NoSignal),
-                ));
-            }
-        } else if let Some(open) = self.leg_pad(&id).and_then(|pad| graph.token(pad)) {
+            notices.push(self.lose_signal(&id, spare, edits));
+            return notices;
+        }
+        if let Some(open) = self.leg_pad(&id).and_then(|pad| graph.token(pad)) {
             // A stopped crossing is not an unplug. Wait for a new pair before
             // this still-open producer can compete again.
             if let Some(input) = graph.state.lock().inputs.get_mut(&open) {
                 input.progress = Progress::default();
             }
         }
-        if let Some(next) = spare {
-            self.set_active_leg(&next, edits);
-        } else if self.active != STANDBY_LEG_ID {
-            self.set_active_leg(STANDBY_LEG_ID, edits);
-        }
+        self.set_active_leg(spare.as_deref().unwrap_or(STANDBY_LEG_ID), edits);
         notices
+    }
+
+    /// Drop the camera on air, which delivers nothing, and go on with `spare` or in black.
+    pub(in crate::engine) fn lose_signal(
+        &mut self,
+        id: &str,
+        spare: Option<String>,
+        edits: &mut CameraEdits,
+    ) -> Event {
+        let cause = Some(CaptureCause::NoSignal);
+        let Some(next) = spare else {
+            return self.plan_standby(id, cause, edits);
+        };
+        self.plan_degrade(id, edits);
+        if let Some(ctx) = &mut self.rebind {
+            ctx.capture_causes
+                .insert(id.to_string(), CaptureCause::NoSignal);
+        }
+        self.set_active_leg(&next, edits);
+        crate::engine::capture_resilience::capture_degraded_notice(id, "no advancing video", cause)
     }
 
     fn expire_silent(&mut self, now: Instant, edits: &mut CameraEdits) {

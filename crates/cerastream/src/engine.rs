@@ -18,7 +18,7 @@
 //! behind the same `SwitchEngine`/`fallbackswitch` seam on hardware.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -809,8 +809,7 @@ pub struct Engine {
     lifecycle: Arc<runner::Lifecycle>,
     runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
-    /// How many `switch-input` calls wait for their picture to start.
-    waiting_switches: AtomicUsize,
+    waiting_switches: session_switch::WaitingSwitches,
     #[cfg(test)]
     prepare_insert_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
@@ -944,7 +943,7 @@ impl Engine {
             lifecycle: Arc::new(runner::Lifecycle::new(Arc::clone(&runner))),
             runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
-            waiting_switches: AtomicUsize::new(0),
+            waiting_switches: session_switch::WaitingSwitches::default(),
             #[cfg(test)]
             prepare_insert_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1045,8 +1044,8 @@ impl EngineControl for Engine {
         self.runner.install(&self);
     }
 
-    fn switch_waiting(&self) -> bool {
-        self.waiting_switches.load(Ordering::Acquire) != 0
+    fn switch_waiting(&self, input_id: &str) -> bool {
+        self.waiting_switches.contains(input_id)
     }
 
     fn authority_snapshot(&self, bus: &EventBus) -> Option<cerastream_ipc::events::EventEnvelope> {

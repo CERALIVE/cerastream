@@ -6,7 +6,8 @@
 //! latency, so a cut made when that frame merely arrives would hold the last picture for
 //! that long. A new run never inherits a queued picture, a probe or a late completion from
 //! the previous one.
-use super::{audio_mix::Fence, launch_watch, EngineError, SwitchMetrics};
+use super::{audio_mix::Fence, capture_rebind::close_off_air, launch_watch};
+use super::{EngineError, SwitchMetrics};
 use gstreamer::{self as gst, prelude::*};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -19,6 +20,8 @@ pub(super) use cover::Covered;
 const LIMIT: Duration = Duration::from_secs(2);
 /// A program silent for this long, or since it began, has no cadence to keep.
 const HELD_AFTER: Duration = Duration::from_millis(200);
+/// Between two tries to close an input that still holds a frame.
+const RETRY: Duration = Duration::from_millis(2);
 
 pub(super) fn is_pattern(leg: &super::Leg) -> bool {
     !leg.is_capture && [super::LEG_A.0, super::LEG_B.0].contains(&leg.id.as_str())
@@ -43,7 +46,7 @@ struct State {
 }
 
 struct Run {
-    due: Instant,
+    begun: Instant,
     progress: Mutex<Progress>,
 }
 
@@ -110,13 +113,20 @@ impl Pattern {
         self.state.lock().active
     }
 
+    /// Since when somebody waits for this picture.
+    pub fn awaited_since(&self) -> Option<Instant> {
+        let state = self.state.lock();
+        let run = state.wanted.as_ref().filter(|_| !state.active);
+        run.map(|run| run.begun)
+    }
+
     pub fn start(self: &Arc<Self>, fence: Arc<Fence>) -> Ticket {
         let mut state = self.state.lock();
         let run = state
             .wanted
             .get_or_insert_with(|| {
                 Arc::new(Run {
-                    due: Instant::now() + LIMIT,
+                    begun: Instant::now(),
                     progress: Mutex::default(),
                 })
             })
@@ -154,24 +164,33 @@ impl Pattern {
         }
     }
 
-    /// Admitted like any native step of this graph: none begins once its teardown did, and
-    /// that teardown waits for this one.
     fn schedule(self: &Arc<Self>, state: &mut State, fence: &Arc<Fence>) {
         if state.busy {
             return;
         }
-        let Some(permit) = fence.open() else { return };
         state.busy = true;
-        let pattern = self.clone();
-        self.elements[0].call_async(move |_| {
-            let _permit = permit;
-            pattern.drive();
-        });
+        let (pattern, fence) = (self.clone(), fence.clone());
+        self.elements[0].call_async(move |_| pattern.drive(&fence));
     }
 
-    fn drive(&self) {
+    /// Admitted like any native step of this graph: none begins once its teardown did, and
+    /// that teardown waits for one under way. So no step may last as long as a frame does:
+    /// only teardown can free one that a blocked output holds.
+    fn drive(&self, fence: &Arc<Fence>) {
         loop {
-            let closed = self.close();
+            let Some(step) = fence.open() else {
+                self.state.lock().busy = false;
+                return;
+            };
+            // One that does not run has nothing to close, even if the switch points at it.
+            let closed = self.is_closed() || {
+                if !close_off_air(&self.pad) {
+                    drop(step);
+                    std::thread::sleep(RETRY);
+                    continue;
+                }
+                self.close()
+            };
             let run = {
                 let mut state = self.state.lock();
                 let Some(run) = state.wanted.clone() else {
@@ -192,10 +211,14 @@ impl Pattern {
         }
     }
 
-    /// The input of the switch closes first. A frame can wait in there for the session's
-    /// whole latency, and closing the elements would wait for it.
+    fn is_closed(&self) -> bool {
+        let mut elements = self.elements.iter();
+        elements.all(|element| element.current_state() == gst::State::Null)
+    }
+
+    /// After its input of the switch: these would wait for a frame in there.
     fn close(&self) -> bool {
-        let mut closed = self.pad.set_active(false).is_ok();
+        let mut closed = true;
         for element in self.elements.iter().rev() {
             closed &= element.set_state(gst::State::Null).is_ok();
         }
@@ -244,9 +267,13 @@ impl State {
 }
 
 impl Ticket {
+    pub fn picture(&self) -> &'static str {
+        self.pattern.id
+    }
+
     /// Whether the picture can go on air now; an error once it never will.
     pub fn check(&self) -> Result<bool, EngineError> {
-        let late = Instant::now() >= self.run.due;
+        let late = self.run.begun.elapsed() >= LIMIT;
         let (first, failed) = {
             let state = self.pattern.state.lock();
             if !state.owns(&self.run) {

@@ -203,10 +203,11 @@ pub trait EngineControl: Send + Sync + 'static {
         params: SwitchInputParams,
     ) -> Result<SwitchInputResult, EngineError>;
 
-    /// Whether a `switch_input` call waits for its picture to start. Its connection then
-    /// serves the next request without waiting for it, so a newer choice or a Stop gets
-    /// through. Every other switch keeps its connection until it is answered.
-    fn switch_waiting(&self) -> bool {
+    /// Whether `switch_input` calls for this input wait for its picture to start. Their
+    /// connections then serve the next request without waiting for them, so a newer choice
+    /// or a Stop gets through. A switch to any other input keeps its connection until it is
+    /// answered.
+    fn switch_waiting(&self, _input_id: &str) -> bool {
         false
     }
 

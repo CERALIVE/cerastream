@@ -100,7 +100,11 @@ A switch output that is busy sends its EOS later, on its own thread. The receipt
 for one that is being sent, and calls off one that has not started. A responsive sink
 that has not seen EOS by the target does not prevent verified NULL and normal
 release. If earlier setup has used the target, there is no EOS send to wait
-for. If an outstanding send or observation has no receipt by the 1,500 ms
+for. Work that has not returned 50 ms after the target is stuck in the graph, and
+the clean end is lost by then. The program queue is therefore flushed, which frees a
+send that waits behind an encoder that takes no more pictures. The flush runs beside
+the unwind, because it can get stuck further down as well, and the receipt then waits
+for both. If an outstanding send or observation has no receipt by the 1,500 ms
 native cutoff, the owner publishes quarantine and does not attempt NULL. The
 worker keeps its graph references. Its late return never replays EOS; it lets
 the same unwind go on to NULL, and only that verified release lifts the fence.

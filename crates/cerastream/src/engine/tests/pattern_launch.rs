@@ -1,30 +1,22 @@
 use super::*;
+use crate::engine::capture_rebind::idle;
 use cerastream_core::preview::{PreviewActivation, PreviewEvent};
 
 #[tokio::test]
-async fn silent_current_camera_uses_black_only_until_requested_frame_arrives() {
+async fn silent_cameras_give_way_in_turn_and_black_only_until_the_frame_arrives() {
     let mut matrix = two_cameras("a-cam");
     matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
     let engine = &matrix.engine;
-    pad(engine, "a-cam")
-        .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop)
-        .unwrap();
+    freeze(engine, &["a-cam", "b-cam"]);
     let (block, task) = pending(engine, "a").await;
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while engine
-            .list_switch_targets()
-            .await
-            .unwrap()
-            .active_input
-            .as_deref()
-            != Some(STANDBY_LEG_ID)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    on_air(engine, STANDBY_LEG_ID);
+    for next in ["b-cam", STANDBY_LEG_ID] {
+        until(next, || {
+            engine.capture_rebind_tick();
+            !shows(engine, "a-cam") && (next == "b-cam" || shows(engine, next))
+        })
+        .await;
+        on_air(engine, next);
+    }
     pad(engine, "a").remove_probe(block);
     task.await.unwrap().unwrap();
     on_air(engine, "a");
@@ -237,6 +229,15 @@ async fn a_camera_stream_can_start_on_a_test_picture_and_survives_its_failure() 
         engine.start(params).await.unwrap();
         on_air(&engine, if fails { STANDBY_LEG_ID } else { "a" });
         assert_eq!(failures(&mut events), usize::from(fails));
+        if fails {
+            let change = serde_json::from_value(serde_json::json!({"framerate": 25.0}));
+            let refused = engine.change_config(change.unwrap()).await;
+            assert!(
+                matches!(&refused, Err(EngineError::ParamsInvalid(reason))
+                    if reason.contains("pick an input")),
+                "the cameras are there: {refused:?}"
+            );
+        }
         cold(&engine, "b").await;
         engine.switch_input(pick("a-cam")).await.unwrap();
         on_air(&engine, "a-cam");
@@ -281,4 +282,61 @@ async fn a_settings_change_keeps_the_picture_and_a_failed_rollback_keeps_the_str
     engine.switch_input(pick("b")).await.unwrap();
     on_air(&engine, "b");
     engine.stop(None).await.unwrap();
+}
+
+/// Nothing but the teardown frees a blocked output, so it must not wait for the picture that
+/// is stuck in there on its way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_output_does_not_hold_the_stop_after_a_picture_left() {
+    let (engine, params) = camera_fixture(|_| {});
+    engine.start(params.clone()).await.unwrap();
+    on_air(&engine, "a");
+    let blocked = BlockedOutput::of(&engine);
+    let owner = engine.clone();
+    let leaves = tokio::spawn(async move { owner.switch_input(pick("a-cam")).await });
+    until("the camera is picked", || shows(&engine, "a-cam")).await;
+    stops_behind(blocked, &engine).await;
+    let _ = leaves.await;
+    engine.start(params).await.unwrap();
+    engine.stop(None).await.unwrap();
+}
+
+async fn stops_behind(blocked: BlockedOutput, engine: &Engine) {
+    let stopped = tokio::time::timeout(Duration::from_secs(10), engine.stop(None)).await;
+    let state = engine.inner.lock().state;
+    // A teardown that waits for the output after all can end now.
+    drop(blocked);
+    assert_eq!(state, StreamState::Idle, "{stopped:?}");
+}
+
+/// The end of the stream enters at the sources, and one that is stuck in its queue takes it
+/// only once that lets go.
+async fn stops_with_a_stuck_source(on_air_id: &str) {
+    let (engine, params) = camera_fixture(|_| {});
+    engine.start(params).await.unwrap();
+    if on_air_id != "a" {
+        engine.switch_input(pick(on_air_id)).await.unwrap();
+    }
+    on_air(&engine, on_air_id);
+    let queue = pad(&engine, on_air_id).peer().unwrap().parent_element();
+    let entry = queue.unwrap().static_pad("sink").unwrap();
+    let blocked = BlockedOutput::of(&engine);
+    // Busy at every look, for longer than from one frame to the next.
+    let mut looks = 0;
+    until("the source is stuck", || {
+        looks = if idle(&entry) { 0 } else { looks + 1 };
+        looks > 50
+    })
+    .await;
+    stops_behind(blocked, &engine).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_output_does_not_hold_the_stop_of_a_picture_on_air() {
+    stops_with_a_stuck_source("a").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_output_does_not_hold_the_stop_of_a_camera_on_air() {
+    stops_with_a_stuck_source("a-cam").await;
 }

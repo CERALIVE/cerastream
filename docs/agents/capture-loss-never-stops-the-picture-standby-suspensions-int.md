@@ -46,7 +46,7 @@ had. A composition hands over none; its suspend and resume
 ### 1. Standby: a black leg that is always there and never selectable
 
 `build_transcode_session` always builds a third passive leg beside `a`/`b`
-(`engine/build.rs::build_standby_leg`, `STANDBY_LEG_ID = "standby"`). It is
+(`engine/build.rs::add_synthetic_legs`, `STANDBY_LEG_ID = "standby"`). It is
 black, goes through the same `pipeline::build_leg` path the synthetic legs use
 (so it inherits their pipeline-clock timestamping and explicit `bt709`), and is
 invisible from every operator surface: `session_switch.rs::switchable_leg`

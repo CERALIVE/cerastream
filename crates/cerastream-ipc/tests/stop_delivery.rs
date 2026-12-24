@@ -118,8 +118,8 @@ struct Probe {
     meter_bus: Mutex<Option<EventBus>>,
     /// Each `set-meter-targets` call's seams, in call order.
     retargets: Mutex<VecDeque<Retarget>>,
-    /// Whether a `switch-input` that has not returned waits for its picture to start.
-    switch_waits: bool,
+    /// The input whose `switch-input` calls wait for their picture to start.
+    switch_waits: Option<&'static str>,
     switch_entered: Hook<oneshot::Sender<()>>,
     /// Holds the first `switch-input`; the ones after it return at once.
     switch_release: Hook<oneshot::Receiver<()>>,
@@ -252,8 +252,8 @@ impl EngineControl for Probe {
             mode: p.mode,
         })
     }
-    fn switch_waiting(&self) -> bool {
-        self.switch_waits
+    fn switch_waiting(&self, input_id: &str) -> bool {
+        self.switch_waits == Some(input_id)
     }
     async fn switch_audio(&self, _p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
         unused()
@@ -1710,7 +1710,7 @@ fn switch(id: u64, input: &str) -> Value {
 async fn a_newer_choice_and_a_stop_overtake_a_switch_that_waits_for_its_picture() {
     let (release, released) = oneshot::channel();
     let probe = Arc::new(Probe {
-        switch_waits: true,
+        switch_waits: Some("a"),
         switch_release: hook(released),
         ..Probe::default()
     });
@@ -1732,12 +1732,14 @@ async fn a_newer_choice_and_a_stop_overtake_a_switch_that_waits_for_its_picture(
     );
 }
 
-/// Any other switch keeps its connection until it is answered, as before.
+/// Any other switch keeps its connection until it is answered, as before. A picture that
+/// another connection waits for changes nothing about that.
 #[tokio::test]
 async fn a_switch_that_waits_for_no_picture_is_answered_before_the_next_request_runs() {
     let (release, released) = oneshot::channel();
     let (entered, switching) = oneshot::channel();
     let probe = Arc::new(Probe {
+        switch_waits: Some("a"),
         switch_entered: hook(entered),
         switch_release: hook(released),
         ..Probe::default()

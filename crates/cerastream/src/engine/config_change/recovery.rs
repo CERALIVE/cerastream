@@ -36,9 +36,14 @@ pub(super) fn select(
     if session.active == STANDBY_LEG_ID
         && (adapted || session.rebind.is_some() || inner.intent.suspension.is_some())
     {
-        return Err(EngineError::ParamsInvalid(
-            "no camera is available; try again when video returns".into(),
-        ));
+        // A test picture that did not start leaves black on air with every camera attached.
+        let attached = session.legs.iter().any(|leg| leg.is_capture) && !adapted;
+        let reason = if attached && inner.intent.suspension.is_none() {
+            "the stream shows black; pick an input that plays and try again"
+        } else {
+            "no camera is available; try again when video returns"
+        };
+        return Err(EngineError::ParamsInvalid(reason.into()));
     }
     let Some(ctx) = &session.rebind else {
         return Ok(None);
