@@ -141,6 +141,46 @@ async fn newer_camera_or_pattern_supersedes_a_late_picture() {
     }
 }
 
+/// Its input opens after the elements were let go of and before the first of them runs. A
+/// start called off right there has nothing to stop, but must not leave them to run along
+/// with the pipeline.
+#[tokio::test]
+async fn a_start_called_off_before_anything_runs_leaves_the_picture_locked() {
+    gst::init().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let elements = ["videotestsrc", "queue"].map(|f| gst::ElementFactory::make(f).build().unwrap());
+    pipeline.add_many(&elements).unwrap();
+    let locked = || elements.each_ref().map(|e| e.is_locked_state());
+    let (tx, mut opening) = tokio::sync::mpsc::channel(1);
+    let (resume, paused) = std::sync::mpsc::channel();
+    let paused = Mutex::new(paused);
+    let input = gst::Pad::builder(gst::PadDirection::Sink)
+        .activatemode_function(move |_, _, _, _| {
+            let _ = tx.try_send(());
+            let _ = paused.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            Ok(())
+        })
+        .build();
+    let pattern =
+        crate::engine::pattern::Pattern::new("a", input, elements.to_vec(), Arc::default());
+    assert_eq!(locked(), [true, true]);
+
+    let ticket = pattern.start(Arc::default());
+    tokio::time::timeout(Duration::from_secs(2), opening.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(locked(), [false, false]);
+    drop(ticket);
+    resume.send(()).unwrap();
+    until("the idle picture is locked", || locked() == [true, true]).await;
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let states = elements.each_ref().map(|e| e.current_state());
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_eq!(states, [gst::State::Null; 2]);
+}
+
 #[tokio::test]
 async fn duplicate_pick_does_not_displace_camera_before_the_frame() {
     let matrix = two_cameras("a-cam");
