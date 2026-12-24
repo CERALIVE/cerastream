@@ -324,7 +324,7 @@ impl Session {
 
     /// Point the program at `id` in the same turn that decided it, as `switch_input`
     /// does, so an operator's switch is never overwritten by an older decision.
-    fn show(&mut self, id: &str) -> Result<(), EngineError> {
+    pub(in crate::engine) fn show(&mut self, id: &str) -> Result<(), EngineError> {
         let (Some(switch), Some(pad)) = (&self.switch, self.leg_pad(id)) else {
             return Err(EngineError::DeviceNotFound(id.to_string()));
         };
@@ -333,7 +333,7 @@ impl Session {
             .map_err(|error| EngineError::Internal(format!("switch: {error}")))?;
         crate::engine::launch_watch::Selection::begin(switch, pad)?.apply()?;
         self.switch_engine = next;
-        self.active = id.to_string();
+        self.switched(id);
         Ok(())
     }
 

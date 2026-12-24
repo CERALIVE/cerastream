@@ -318,7 +318,7 @@ async fn audio_mix_disconnect_at_every_step_keeps_the_rebind_and_tells_the_other
         let mut events = subscribe(&live);
         let (at_step, release) = live.h.mix.hold_at(step);
         {
-            let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+            let mut request = std::pin::pin!(live.rebind("source", "hw:CARD=C"));
             assert!(!poll_once(request.as_mut()));
             reached(at_step).await;
         }
@@ -355,7 +355,7 @@ async fn audio_mix_disconnect_from_a_refused_rebind_tells_nobody() {
     let (drained, release) = live.h.mix.hold_at("drained");
     let (answered, let_go) = live.h.mix.hold_at("answered");
     {
-        let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+        let mut request = std::pin::pin!(live.rebind("source", "hw:CARD=C"));
         assert!(!poll_once(request.as_mut()));
         reached(drained).await;
     }
@@ -409,7 +409,7 @@ async fn audio_mix_disconnect_while_waiting_its_turn_changes_nothing() {
     let mut events = subscribe(&live);
     let turn = live.h.mix.hold_turn().await;
     {
-        let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+        let mut request = std::pin::pin!(live.rebind("source", "hw:CARD=C"));
         assert!(!poll_once(request.as_mut()));
         // Whatever the request left running gets to wait for the turn too.
         tokio::task::yield_now().await;
@@ -429,7 +429,7 @@ async fn audio_mix_disconnected_rebind_is_not_announced_after_stop() {
     let (drained, release) = live.h.mix.hold_at("drained");
     let (answered, let_go) = live.h.mix.hold_at("answered");
     {
-        let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+        let mut request = std::pin::pin!(live.rebind("source", "hw:CARD=C"));
         assert!(!poll_once(request.as_mut()));
         reached(drained).await;
     }

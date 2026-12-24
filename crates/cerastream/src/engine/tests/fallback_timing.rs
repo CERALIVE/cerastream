@@ -75,7 +75,7 @@ impl Fixture {
         .downcast::<gst::Pipeline>()
         .unwrap();
         let switch = pipeline.by_name("sw").unwrap();
-        let fallback = build_leg(
+        let (fallback, _) = build_leg(
             &pipeline,
             &switch,
             &caps.parse().unwrap(),

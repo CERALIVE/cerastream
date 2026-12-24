@@ -439,7 +439,7 @@ async fn audio_mix_rebind_survives_a_dropped_request() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
     {
-        let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
+        let mut request = std::pin::pin!(live.rebind("source", "hw:CARD=C"));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         // One poll submits the job; dropping the request is a client disconnect.
         let _ = std::future::Future::poll(request.as_mut(), &mut context);

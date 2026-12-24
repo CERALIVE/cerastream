@@ -214,6 +214,10 @@ The server watches for EOF during Prepare and scoped Start. It keeps dispatch
 serial, buffering at most 64 pipelined lines and 1 MiB plus the framing byte
 while waiting. Overflow closes the connection. Closure revokes this socket's
 reservations and signals cancellation before commit, not after it.
+
+A `switch-input` that waits for a test picture to start is the other exception to serial
+dispatch. The server serves the next request on that connection meanwhile, so a newer choice
+or a Stop is not held for the picture's two-second limit.
 Continue cleanup on a separately handshaked socket with `cancel-start` for
 that attempt only. Device-wide `stop` is an explicit operator action, never
 an automatic fallback for an ambiguous Start. A Cancel receipt covers its

@@ -96,7 +96,7 @@ pub(crate) fn build_leg(
     index: usize,
     pattern: &str,
     plan: PlatformPlan,
-) -> Result<gst::Pad, EngineError> {
+) -> Result<(gst::Pad, Vec<gst::Element>), EngineError> {
     let chain = synthetic_leg_plan(&caps.to_string(), pattern, plan)
         .iter()
         .map(|spec| {
@@ -106,6 +106,11 @@ pub(crate) fn build_leg(
         })
         .collect::<Result<Vec<_>, EngineError>>()?;
     let rate = &chain[chain.len() - 3];
+    if pattern != "black" {
+        // It starts long after the program did: never fill in the time before its first frame.
+        rate.set_property_checked("skip-to-first", true)
+            .map_err(property_error)?;
+    }
     let clock = pipeline.downgrade();
     rate.static_pad("sink")
         .ok_or_else(|| EngineError::Internal("videorate has no sink pad".to_string()))?
@@ -149,7 +154,7 @@ pub(crate) fn build_leg(
     queue_src
         .link(&sink_pad)
         .map_err(|e| EngineError::Internal(format!("link leg into switch: {e}")))?;
-    Ok(sink_pad)
+    Ok((sink_pad, chain))
 }
 
 /// Meter the ≤2-frame switch gap: a buffer probe on the realized switcher's src
@@ -163,14 +168,16 @@ pub(crate) fn attach_switch_metrics(
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("fallbackswitch has no src pad".to_string()))?;
     let meter = Arc::clone(metrics);
-    switch_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+    switch_src.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let now = Instant::now();
+        let position = super::build::buffer_time(pad, info);
         let mut m = meter.lock();
         if let Some((target, pre)) = m.pending.take() {
             let _ = target;
             m.last_gap_ms = Some(now.duration_since(pre).as_secs_f64() * 1000.0);
         }
         m.last_buffer = Some(now);
+        m.position = position.or(m.position);
         gst::PadProbeReturn::Ok
     });
     Ok(())

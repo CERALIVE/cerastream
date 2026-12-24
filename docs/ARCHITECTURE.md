@@ -257,6 +257,12 @@ Manual switches (`switch-input` IPC request) and automatic failover both go thro
 the transition is seamless. The engine's [camera coordinator](agents/video-discovery.md)
 feeds the `DEAD → PRE_ROLL` re-attach path without restarting the pipeline.
 
+The [test pictures](notes/synthetic-fallback-timing.md) are listed but do not run
+until an operator picks one. The program keeps its picture while the new one starts, so
+the two-frame gap target covers the output, not the time from the request to the cut. A
+switch to a camera, and the cut to black, wait for nothing. The live preview follows the
+same switch.
+
 Capture-family intent is resolved per device before pre-roll. An explicit
 `start.pipeline` family applies to the effective selected device; every
 non-selected fallback leg resolves from its own qualified caps. The same

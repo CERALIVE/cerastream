@@ -6,6 +6,11 @@ encoder, and ships the stream off the device over bonded SRT/SRTLA links. It als
 serves the control IPC, the local preview and the audio meter. cerastream is part
 of CeraLive; the user documentation lives at https://docs.ceralive.tv.
 
+[Test pictures](docs/notes/synthetic-fallback-timing.md) [EXISTS, host tests only].
+The moving ball (`a`) and colour bars (`b`) are drawn only while they are picked.
+The program keeps its picture until the new one can take over. Black standby always
+runs, so a lost camera is covered at once.
+
 [Program picture confirmation](docs/agents/picture.md) [EXISTS; host tests only].
 Start selects the requested camera before pictures can reach preview or
 the stream. It waits for program video, not the [preview's first frame](docs/PREVIEW.md).

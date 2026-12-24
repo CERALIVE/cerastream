@@ -20,7 +20,7 @@ mod posting;
 mod progress;
 pub(super) use outcome::Outcome;
 pub(super) use posting::{pipeline, watch, INPUT_LOST};
-use progress::Progress;
+pub(super) use progress::{timing, Progress};
 
 fn invalid(detail: &str) -> EngineError {
     EngineError::Internal(format!("program picture: {detail}"))
@@ -104,6 +104,7 @@ impl State {
 
 #[derive(Default)]
 pub(super) struct Watch {
+    patterns: Mutex<Vec<std::sync::Weak<super::pattern::Pattern>>>,
     /// Until the launch's last check, which reads which cameras they opened.
     pub(super) nodes: Mutex<Vec<super::play_state::NodeCamera>>,
     pub(super) state: Mutex<State>,
@@ -114,6 +115,8 @@ pub(super) struct Watch {
 }
 
 pub(super) struct Picture {
+    pub(super) patterns: Vec<Arc<super::pattern::Pattern>>,
+    pub(super) covered: Option<super::pattern::Covered>,
     pub(super) graph: Arc<Watch>,
     pub(super) removals: super::capture_rebind::Removals,
     #[cfg(test)]
@@ -121,11 +124,25 @@ pub(super) struct Picture {
 }
 
 impl Picture {
+    pub(super) fn add_pattern(
+        &mut self,
+        id: &'static str,
+        pad: &gst::Pad,
+        elements: Vec<gst::Element>,
+        program: &Arc<Mutex<super::SwitchMetrics>>,
+    ) {
+        let pattern = super::pattern::Pattern::new(id, pad.clone(), elements, Arc::clone(program));
+        self.graph.patterns.lock().push(Arc::downgrade(&pattern));
+        self.patterns.push(pattern);
+    }
+
     pub(super) fn bind(pipeline: &gst::Pipeline, codec: VideoCodec) -> Result<Self, EngineError> {
         let graph = watch(pipeline).ok_or_else(|| invalid("missing graph owner"))?;
         super::program_picture::bind(pipeline, codec, &graph)?;
         graph.observing.store(true, Ordering::Release);
         Ok(Self {
+            patterns: Vec::new(),
+            covered: None,
             graph,
             removals: Default::default(),
             #[cfg(test)]
@@ -141,6 +158,8 @@ impl Picture {
     #[cfg(test)]
     pub(super) fn fixture_with_frames(frames: Arc<AtomicU64>) -> Self {
         Self {
+            patterns: Vec::new(),
+            covered: None,
             graph: Arc::default(),
             removals: Default::default(),
             fixture: Some(frames),
@@ -428,8 +447,13 @@ impl Session {
         for leg in &self.legs {
             graph.register(&leg.sink_pad, &leg.elements, false)?;
         }
+        // A test picture starts once the graph plays; a camera is selected before that.
+        let initial = match self.pattern(&self.active) {
+            Some(_) => super::STANDBY_LEG_ID,
+            None => &self.active,
+        };
         let pad = self
-            .leg_pad(&self.active)
+            .leg_pad(initial)
             .ok_or_else(|| invalid("no selected pad"))?;
         Ok(Some((switch.clone(), pad.clone())))
     }

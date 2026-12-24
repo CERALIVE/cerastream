@@ -118,6 +118,11 @@ struct Probe {
     meter_bus: Mutex<Option<EventBus>>,
     /// Each `set-meter-targets` call's seams, in call order.
     retargets: Mutex<VecDeque<Retarget>>,
+    /// Whether a `switch-input` that has not returned waits for its picture to start.
+    switch_waits: bool,
+    switch_entered: Hook<oneshot::Sender<()>>,
+    /// Holds the first `switch-input`; the ones after it return at once.
+    switch_release: Hook<oneshot::Receiver<()>>,
     /// A level the meter publishes on `meter_bus` while it refuses a hydration,
     /// as E3's owed-snapshot repayment does.
     repayment: Mutex<Option<Event>>,
@@ -236,8 +241,19 @@ impl EngineControl for Probe {
     ) -> Result<ReloadConfigResult, EngineError> {
         unused()
     }
-    async fn switch_input(&self, _p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
-        unused()
+    async fn switch_input(&self, p: SwitchInputParams) -> Result<SwitchInputResult, EngineError> {
+        fire(&self.switch_entered);
+        let release = self.switch_release.lock().unwrap().take();
+        if let Some(release) = release {
+            let _ = release.await;
+        }
+        Ok(SwitchInputResult {
+            active_input: p.input_id,
+            mode: p.mode,
+        })
+    }
+    fn switch_waiting(&self) -> bool {
+        self.switch_waits
     }
     async fn switch_audio(&self, _p: SwitchAudioParams) -> Result<SwitchAudioResult, EngineError> {
         unused()
@@ -1682,4 +1698,65 @@ async fn a_half_closed_peer_gets_no_new_event_line_after_its_owed_output() {
         None,
         "a half-closed peer gets no new event line after its owed output"
     );
+}
+
+fn switch(id: u64, input: &str) -> Value {
+    request(id, "switch-input", json!({"input_id": input}))
+}
+
+/// A picture can take seconds to start. The connection that asked for it must still get a
+/// newer choice and a Stop through, and it still gets its own answer.
+#[tokio::test]
+async fn a_newer_choice_and_a_stop_overtake_a_switch_that_waits_for_its_picture() {
+    let (release, released) = oneshot::channel();
+    let probe = Arc::new(Probe {
+        switch_waits: true,
+        switch_release: hook(released),
+        ..Probe::default()
+    });
+    let server = TestServer::spawn(IpcServer::with_default_handshake(probe)).await;
+    let mut client = Client::connect(&server.path).await;
+    client.hello().await;
+    for line in [switch(2, "a"), switch(3, "camera"), stop(4)] {
+        client.send(line).await;
+    }
+    for id in [3, 4] {
+        let reply = client.expect("served past the waiting switch").await;
+        assert_eq!(reply["id"], id, "{reply}");
+    }
+    release.send(()).unwrap();
+    let reply = client.recv().await;
+    assert_eq!(
+        (&reply["id"], &reply["result"]["active_input"]),
+        (&json!(2), &json!("a"))
+    );
+}
+
+/// Any other switch keeps its connection until it is answered, as before.
+#[tokio::test]
+async fn a_switch_that_waits_for_no_picture_is_answered_before_the_next_request_runs() {
+    let (release, released) = oneshot::channel();
+    let (entered, switching) = oneshot::channel();
+    let probe = Arc::new(Probe {
+        switch_entered: hook(entered),
+        switch_release: hook(released),
+        ..Probe::default()
+    });
+    let server = TestServer::spawn(IpcServer::with_default_handshake(probe.clone())).await;
+    let mut client = Client::connect(&server.path).await;
+    client.hello().await;
+    client.subscribe(json!({"topics": ["error"]})).await;
+    client.send(switch(3, "camera")).await;
+    client.send(set_bitrate(4)).await;
+    timeout(WAIT, switching).await.unwrap().unwrap();
+    // The connection goes round once more with the next request already sent.
+    server.bus.publish(error_event("a turn of the loop".into()));
+    let event = client.recv().await;
+    assert_eq!(event["params"]["type"], "error", "{event}");
+    assert_eq!(probe.bitrate_calls.load(Ordering::SeqCst), 0);
+    release.send(()).unwrap();
+    for id in [3, 4] {
+        let reply = client.recv().await;
+        assert_eq!(reply["id"], id, "{reply}");
+    }
 }

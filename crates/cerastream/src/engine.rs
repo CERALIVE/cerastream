@@ -18,7 +18,7 @@
 //! behind the same `SwitchEngine`/`fallbackswitch` seam on hardware.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -59,6 +59,7 @@ use cerastream_transport::{Transport, TransportConfig, TransportError};
 use crate::spool::DiskSpool;
 
 mod encoder_probe;
+mod pattern;
 mod preview;
 mod preview_leg;
 mod preview_publish;
@@ -325,6 +326,8 @@ const PROGRAM_LEVEL_INTERVAL_NS: u64 = 100_000_000;
 #[derive(Default)]
 struct SwitchMetrics {
     last_buffer: Option<Instant>,
+    /// The running time that buffer carries: how far the program's own timeline is.
+    position: Option<gst::ClockTime>,
     pending: Option<(String, Instant)>,
     last_gap_ms: Option<f64>,
 }
@@ -806,6 +809,8 @@ pub struct Engine {
     lifecycle: Arc<runner::Lifecycle>,
     runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
+    /// How many `switch-input` calls wait for their picture to start.
+    waiting_switches: AtomicUsize,
     #[cfg(test)]
     prepare_insert_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
@@ -939,6 +944,7 @@ impl Engine {
             lifecycle: Arc::new(runner::Lifecycle::new(Arc::clone(&runner))),
             runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
+            waiting_switches: AtomicUsize::new(0),
             #[cfg(test)]
             prepare_insert_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1037,6 +1043,10 @@ impl Engine {
 impl EngineControl for Engine {
     fn serving(self: Arc<Self>) {
         self.runner.install(&self);
+    }
+
+    fn switch_waiting(&self) -> bool {
+        self.waiting_switches.load(Ordering::Acquire) != 0
     }
 
     fn authority_snapshot(&self, bus: &EventBus) -> Option<cerastream_ipc::events::EventEnvelope> {
@@ -1186,8 +1196,9 @@ impl EngineControl for Engine {
         // lock (or every other IPC call and the watchdog ping block on it) and
         // off the async worker (it sleeps), hence the metrics Arc extraction
         // and spawn_blocking.
-        let metrics = self.inner.lock().switch_live_input(&params)?;
-        let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&metrics))
+        let metrics = self.select_input(&params).await?;
+        let measured = Arc::clone(&metrics);
+        let gap_ms = tokio::task::spawn_blocking(move || wait_switch_gap(&measured))
             .await
             .unwrap_or(None);
         cerastream_core::jlog!(
@@ -1196,13 +1207,22 @@ impl EngineControl for Engine {
             params.input_id,
             gap_ms.unwrap_or(f64::NAN)
         );
-        self.publish(Event::Switch {
-            seq: 0,
-            active_input: params.input_id.clone(),
-            mode: params.mode,
-            reason: Some("manual".to_string()),
-            media_class: None,
-        });
+        {
+            // A choice replaced while its gap was measured would announce itself after its
+            // successor, and a dashboard would show the wrong input.
+            let inner = self.inner.lock();
+            if inner.session.as_ref().is_some_and(|session| {
+                session.active == params.input_id && Arc::ptr_eq(&session.metrics, &metrics)
+            }) {
+                self.publish(Event::Switch {
+                    seq: 0,
+                    active_input: params.input_id.clone(),
+                    mode: params.mode,
+                    reason: Some("manual".to_string()),
+                    media_class: None,
+                });
+            }
+        }
         Ok(SwitchInputResult {
             active_input: params.input_id,
             mode: params.mode,

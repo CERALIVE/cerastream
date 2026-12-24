@@ -2,16 +2,23 @@
 
 use cerastream_core::graph::config_mapping::framerate_to_wire;
 use cerastream_core::switching::SourceState;
+use cerastream_ipc::error::EngineError;
+use cerastream_ipc::events::Event;
 use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use super::capture::source_mode::SourceModeClass;
 use super::capture_resilience::recovery_lanes::{rank_failover_candidates, FailoverCandidate};
+use super::pattern::Ticket;
 use super::probe::caps_mode;
-use super::{Leg, Session, LEG_A, LEG_B, STANDBY_LEG_ID};
+use super::{Leg, Session, STANDBY_LEG_ID};
 
 pub(super) fn negotiated_capture_mode(leg: &Leg) -> Option<(u32, u32, f64)> {
     // Read the source's sticky caps before decode, scaling and retiming, not the capture plan.
@@ -48,6 +55,27 @@ fn ranked(legs: &[Leg], intent: Option<&str>, eligible: impl Fn(&Leg) -> bool) -
 }
 
 impl Session {
+    pub(super) fn pattern(&self, id: &str) -> Option<&Arc<super::pattern::Pattern>> {
+        self.picture.patterns.iter().find(|p| p.id == id)
+    }
+
+    /// Record that the program shows `id`, and stop the test picture it showed before.
+    pub(super) fn switched(&mut self, id: &str) {
+        if let Some(left) = self.pattern(&self.active).filter(|left| left.id != id) {
+            left.stop(&self.native.steps());
+            // Ready no longer: it starts again before it can be shown.
+            let left = left.id;
+            if let Err(error) = self
+                .switch_engine
+                .remove_source(left)
+                .and_then(|_| self.switch_engine.add_source(left))
+            {
+                cerastream_core::jlog!(Error, "test picture {left} was not reset: {error}");
+            }
+        }
+        self.record_active_input(id);
+    }
+
     pub(super) fn warming_spare(&self, now: std::time::Instant) -> Option<String> {
         let intent = self
             .rebind
@@ -85,6 +113,7 @@ impl Session {
             && self.switch_engine.state(&leg.id).is_some_and(|state| {
                 self.switch_engine.active() == Some(leg.id.as_str())
                     || state == SourceState::Standby
+                    || (state == SourceState::Probing && super::pattern::is_pattern(leg))
             })
     }
 
@@ -102,7 +131,7 @@ impl Session {
             .map(|leg| {
                 let kind = if leg.is_capture {
                     SessionSwitchTargetKind::Capture
-                } else if [LEG_A.0, LEG_B.0].contains(&leg.id.as_str()) {
+                } else if super::pattern::is_pattern(leg) {
                     SessionSwitchTargetKind::Synthetic
                 } else {
                     SessionSwitchTargetKind::Network
@@ -132,7 +161,117 @@ impl Session {
     }
 }
 
+/// Counted without the engine's lock, which the control server must not take to read on.
+struct WaitingSwitch<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingSwitch<'a> {
+    fn count(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::AcqRel);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingSwitch<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl super::Engine {
+    /// Put the operator's choice on air: at once, except a test picture, which has to
+    /// deliver first. The program keeps what it shows meanwhile. The wait ends when a newer
+    /// choice, a Stop or a settings change takes over, and the picture stops with it.
+    pub(super) async fn select_input(
+        &self,
+        params: &super::SwitchInputParams,
+    ) -> Result<Arc<Mutex<super::SwitchMetrics>>, EngineError> {
+        let (graph, ticket) = {
+            let mut inner = self.inner.lock();
+            match inner.start_picture(&params.input_id) {
+                Some(started) => started,
+                None => return inner.switch_live_input(params),
+            }
+        };
+        let _waiting = WaitingSwitch::count(&self.waiting_switches);
+        let since = Instant::now();
+        let waited = ticket.wait(|| {
+            let notice = self.inner.lock().bridge_picture(&graph, &ticket, since)?;
+            if let Some(notice) = notice {
+                self.publish(notice);
+            }
+            Ok(())
+        });
+        let shown = match waited.await {
+            Ok(()) => {
+                let mut inner = self.inner.lock();
+                inner
+                    .same_graph(&graph)
+                    .and_then(|_| ticket.check())
+                    .and_then(|_| inner.switch_live_input(params))
+                    .inspect(|_| ticket.commit())
+            }
+            Err(error) => Err(error),
+        };
+        shown.inspect_err(|error| {
+            cerastream_core::jlog!(Warning, "switch-input -> {}: {error}", params.input_id);
+        })
+    }
+}
+
 impl super::Inner {
+    /// Begin the test picture `id` names, unless it is on air. `None` leaves the
+    /// choice, or its refusal, to [`Self::switch_live_input`]. Either way it replaces a
+    /// choice that still waits for its picture. A graph that never played starts the
+    /// picture when it launches.
+    fn start_picture(&self, id: &str) -> Option<(Arc<super::launch_watch::Watch>, Ticket)> {
+        let session = self.session.as_ref()?;
+        if self.intent.route_reserved || session.switch_target_pad(id).is_none() {
+            return None;
+        }
+        let steps = session.native.steps();
+        for other in session.picture.patterns.iter().filter(|p| p.id != id) {
+            other.supersede(&steps);
+        }
+        let playing = session.pipeline.current_state() != gst::State::Null;
+        let pattern = session
+            .pattern(id)
+            .filter(|pattern| playing && !pattern.on_air())?;
+        Some((session.picture.graph.clone(), pattern.start(steps)))
+    }
+
+    /// The program while a picture starts: black covers an input that fell silent, until
+    /// that input plays again.
+    fn bridge_picture(
+        &mut self,
+        graph: &Arc<super::launch_watch::Watch>,
+        ticket: &Ticket,
+        since: Instant,
+    ) -> Result<Option<Event>, EngineError> {
+        let session = self.same_graph(graph)?;
+        if ticket.check()? {
+            return Ok(None);
+        }
+        let back = session.uncover(Instant::now());
+        if back.is_none() {
+            session.cover_silence(since)?;
+        }
+        Ok(back)
+    }
+
+    fn same_graph(
+        &mut self,
+        graph: &Arc<super::launch_watch::Watch>,
+    ) -> Result<&mut Session, EngineError> {
+        if self.intent.route_reserved {
+            return Err(EngineError::AlreadyStreaming);
+        }
+        let stopped = self.operator_stop_matched();
+        self.session
+            .as_mut()
+            .filter(|session| !stopped && Arc::ptr_eq(&session.picture.graph, graph))
+            .ok_or(EngineError::NotStreaming)
+    }
+
     /// A switch is acknowledged only if it owns the live pad. Once teardown
     /// is admitted the replacement owns it through its outcome gate.
     pub(super) fn switch_live_input(
@@ -140,7 +279,6 @@ impl super::Inner {
         params: &super::SwitchInputParams,
     ) -> Result<std::sync::Arc<parking_lot::Mutex<super::SwitchMetrics>>, super::EngineError> {
         use super::{EngineError, SessionMode};
-        use std::sync::Arc;
         use std::time::Instant;
 
         if self.intent.route_reserved {
@@ -170,6 +308,13 @@ impl super::Inner {
             .cloned()
             .ok_or_else(|| EngineError::DeviceNotFound(params.input_id.clone()))?;
         let mut next_switch = session.switch_engine.clone();
+        if session.pattern(&params.input_id).is_some()
+            && next_switch.state(&params.input_id) == Some(SourceState::Probing)
+        {
+            next_switch
+                .pre_rolled(&params.input_id)
+                .map_err(|e| EngineError::Internal(format!("test picture: {e}")))?;
+        }
         next_switch
             .switch_to(&params.input_id)
             .map_err(|e| EngineError::Internal(format!("switch: {e}")))?;
@@ -183,7 +328,7 @@ impl super::Inner {
         if session.active == STANDBY_LEG_ID {
             session.leave_standby();
         }
-        session.record_active_input(&params.input_id);
+        session.switched(&params.input_id);
         session.note_operator_switch(&params.input_id);
         let metrics = Arc::clone(&session.metrics);
         self.intent.on_switch_input(&params.input_id);
