@@ -56,6 +56,7 @@ async fn start_disconnected(
     connector: Arc<dyn Transport>,
     teardown_ms: u64,
     tail: &[u8],
+    spool: Option<Arc<crate::spool::DiskSpool>>,
 ) -> (
     Arc<Engine>,
     Server,
@@ -71,7 +72,11 @@ async fn start_disconnected(
         teardown_ms,
         ..ChangeDeadlines::PRODUCTION
     });
-    engine.set_test_session_factory(Arc::new(move || Ok(Session::fake(Arc::clone(&connector)))));
+    engine.set_test_session_factory(Arc::new(move || {
+        let mut session = Session::fake(Arc::clone(&connector));
+        session.spool = spool.clone();
+        Ok(session)
+    }));
     let server = Server::new(Arc::clone(&engine));
     let mut starter = Peer::connect(&server).await;
     let operator = Peer::connect(&server).await;
@@ -101,7 +106,7 @@ async fn ordinary_stop_releases_without_waiting_for_a_held_reconnect() {
         candidate_closed: AtomicUsize::new(0),
     });
     let (_engine, _server, mut operator, _, egress) =
-        start_disconnected(connector.clone(), 1_500, &[0x47; 188]).await;
+        start_disconnected(connector.clone(), 1_500, &[0x47; 188], None).await;
     timeout(Duration::from_secs(5), connector.entered.notified())
         .await
         .expect("egress did not enter reconnect");
@@ -157,7 +162,7 @@ async fn ordinary_stop_keeps_start_fenced_during_a_noncancellable_connect() {
         release: parking_lot::Mutex::new(held),
     });
     let (engine, _server, mut operator, id, egress) =
-        start_disconnected(connector.clone(), 0, &[0x47; 188]).await;
+        start_disconnected(connector.clone(), 0, &[0x47; 188], None).await;
     timeout(Duration::from_secs(5), connector.entered.notified())
         .await
         .expect("connect did not enter its noncancellable call");
@@ -247,7 +252,7 @@ async fn ordinary_stop_delivers_tail_when_reconnect_published_before_retirement(
     let mut tail = [0x47; 188];
     tail[4..14].copy_from_slice(b"final-tail");
     let (engine, server, mut operator, id, _) =
-        start_disconnected(connector.clone(), 4_000, &tail).await;
+        start_disconnected(connector.clone(), 4_000, &tail, None).await;
     let mut observer = Peer::connect(&server).await;
     let topics = json!(["status"]);
     let subscribed = observer

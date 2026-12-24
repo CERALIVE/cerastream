@@ -9,6 +9,7 @@ pub(crate) fn reconnect_reject_reason(err: &TransportError) -> i32 {
     match err {
         TransportError::Connect(reason) => *reason,
         TransportError::Send(_)
+        | TransportError::SendBufferFull
         | TransportError::Stats(_)
         | TransportError::Resolve(_)
         | TransportError::Property(_)
@@ -102,6 +103,7 @@ mod tests {
     fn every_local_transport_failure_stays_transient() {
         let failures = [
             TransportError::Send(7),
+            TransportError::SendBufferFull,
             TransportError::Stats(8),
             TransportError::Resolve("resolve".to_string()),
             TransportError::NotConnected,

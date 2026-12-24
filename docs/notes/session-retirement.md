@@ -189,8 +189,14 @@ only once the egress worker has finished applying its reconnect result:
 | Replacement succeeded, result not yet applied | Keep the ring open. A rewind can turn retained bytes back into unsent work. |
 | Success applied, including recovery of the original socket | Recheck the current unsent queue after any rewind. Only a replacement rewinds. |
 | Cancellation or failure not yet applied | Wait for the worker to settle the result, within the same budget. |
-| Cancellation or failure applied, link down, or retry window spent | Stop waiting. No usable sender or unresolved rewind remains. |
+| Link reported down, original socket still sending without a disk spool | Keep the usual 150 ms ring drain. The worker holds `reconnect_in_flight` while waiting for peer feedback. |
+| Cancellation or failure applied, link down with no send or recovery in flight, or retry window spent | Stop waiting. No usable sender or unresolved rewind remains. |
 | Egress worker already exited, or ring-drain deadline elapsed | Stop waiting regardless of the backlog. The existing release fence still applies. |
+
+Without a disk spool, each SRT send waits at most 250 ms on a full buffer.
+The worker stops retrying without requesting reconnect when Stop ends
+the ring drain or retirement blocks new sends. Canceling a handshake
+alone does not end retries.
 
 The handshake budget does not bound address resolution, native setup or
 native close. A synchronous connector that cannot be interrupted must return

@@ -9,7 +9,7 @@ async fn cancelled_reconnect_stays_held_until_stop_is_recorded_as_released() {
         candidate_closed: AtomicUsize::new(0),
     });
     let (engine, server, mut operator, id, egress) =
-        start_disconnected(connector.clone(), 0, &[0x47; 188]).await;
+        start_disconnected(connector.clone(), 0, &[0x47; 188], None).await;
 
     // Keep the session owned even after the dial observes cancellation.
     let (release, held) = oneshot::channel();

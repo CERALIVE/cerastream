@@ -47,16 +47,18 @@ pub(crate) struct SendBufferDetector {
 }
 
 impl SendBufferDetector {
-    pub(crate) fn observe_peer_feedback(&mut self, feedback: Option<u64>) {
-        if self
+    /// `true` when the peer answered since the last read.
+    pub(crate) fn observe_peer_feedback(&mut self, feedback: Option<u64>) -> bool {
+        let answered = self
             .last_peer_feedback
             .zip(feedback)
-            .is_some_and(|(previous, current)| current > previous)
-        {
+            .is_some_and(|(previous, current)| current > previous);
+        if answered {
             self.stale_samples = 0;
             self.latched = false;
         }
         self.last_peer_feedback = feedback;
+        answered
     }
 
     /// Feed one 20 ms sample; `true` exactly on the sample that declares the

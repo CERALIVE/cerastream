@@ -70,14 +70,19 @@ transport blip (e.g. a brief network interruption) always required a full proces
 and a new systemd-managed startup sequence.
 
 **Current:** the appsink pushes into the ring even when the receiver is unreachable
-([ADR-0009](ADR-0009-transport-survivability.md)). A failed send or the egress backlog
-detector raises a non-blocking reconnect request. The session's exclusive egress
+([ADR-0009](ADR-0009-transport-survivability.md)). Without a disk spool, a backlog
+alarm reports the link down but sends continue until peer feedback returns
+or a send fails. A full-buffer timeout retries the same bytes, not the connection.
+A real send failure in either mode or a backlog alarm with a disk spool raises
+a non-blocking reconnect request. The session's exclusive egress
 worker drains it via `reconnect_step`, which advances one `ReconnectController`
 episode by **at most one attempt per poll**:
 
 1. Exponential backoff, carried as a *deadline* in `ReconnectSchedule` — the tick returns
    immediately until it comes due
-2. Recheck the original socket when the backlog detector triggered the episode.
+2. Only for a disk-spool alarm, pause sends and check the original socket once
+   at the first deadline (1000 ms). Keep it without rewind if fresh stats show
+   a smaller backlog.
 3. If needed, call `transport.reconnect(cfg, cancel)` to replace it.
 
 On `ReconnectOutcome::Reconnected`, the same session resumes sending. Only an

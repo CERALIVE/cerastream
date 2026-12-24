@@ -50,6 +50,9 @@ const TS_PACKET_LEN: usize = 188;
 #[path = "reconnect_deadline.rs"]
 mod reconnect_deadline;
 
+#[path = "egress_doubt.rs"]
+mod egress_doubt;
+
 #[path = "skip_to_live.rs"]
 mod skip_to_live;
 
@@ -81,8 +84,12 @@ struct LinkTransport {
     on_start: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_send: Mutex<Option<Box<dyn FnMut() -> bool + Send>>>,
     next_acceptance: Mutex<Option<usize>>,
+    full_before_send: AtomicUsize,
     feedback_active: AtomicBool,
     feedback_counter: AtomicU64,
+    /// How far each stats read moves the peer's count; 0 is a silent peer.
+    feedback_step: AtomicU64,
+    stats_reads: AtomicUsize,
 }
 
 impl LinkTransport {
@@ -99,8 +106,11 @@ impl LinkTransport {
             on_start: Mutex::new(None),
             on_send: Mutex::new(None),
             next_acceptance: Mutex::new(None),
+            full_before_send: AtomicUsize::new(0),
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
+            feedback_step: AtomicU64::new(1),
+            stats_reads: AtomicUsize::new(0),
         }
     }
     fn set_up(&self, up: bool) {
@@ -145,6 +155,13 @@ impl Transport for LinkTransport {
         }
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        if self
+            .full_before_send
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(TransportError::SendBufferFull);
+        }
         let block = *self.send_block.lock();
         if let Some(block) = block {
             thread::sleep(block);
@@ -164,15 +181,18 @@ impl Transport for LinkTransport {
         }
     }
     fn stats(&self) -> Result<TransportStats, TransportError> {
+        self.stats_reads.fetch_add(1, Ordering::Relaxed);
         Ok(TransportStats {
             rtt_ms: *self.rtt_ms.lock(),
             send_rate_mbps: 0.0,
             send_buf_pkts: Some(self.snd_buf_pkts.load(Ordering::Relaxed)),
             pkt_send_loss: Some(0),
-            peer_feedback_packets: self
-                .feedback_active
-                .load(Ordering::Relaxed)
-                .then(|| self.feedback_counter.fetch_add(1, Ordering::Relaxed)),
+            peer_feedback_packets: self.feedback_active.load(Ordering::Relaxed).then(|| {
+                self.feedback_counter.fetch_add(
+                    self.feedback_step.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                )
+            }),
         })
     }
     fn stop(&self) {
@@ -202,7 +222,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn open_spool(dir: PathBuf, max_bytes: u64) -> DiskSpool {
+pub(super) fn open_spool(dir: PathBuf, max_bytes: u64) -> DiskSpool {
     let probe: FreeSpaceProbe = Arc::new(|_: &Path| Ok(1 << 30));
     DiskSpool::with_free_space_probe(
         dir,
@@ -781,7 +801,9 @@ fn the_early_detector_alone_arms_a_reconnect_and_the_stream_returns() {
     if !gst_ready("the_early_detector_alone_arms_a_reconnect_and_the_stream_returns") {
         return;
     }
-    let h = Harness::new(true, None, None);
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Arc::new(open_spool(dir.path().to_owned(), 1 << 20));
+    let h = Harness::new(true, Some(spool.clone()), None);
     // The far end is gone but the socket still accepts bytes — ADR-0009 §3.1's
     // ~5.2 s window. `send()` therefore keeps returning Ok and CANNOT be what
     // declares the outage; only the send-buffer depth can.
@@ -810,6 +832,7 @@ fn the_early_detector_alone_arms_a_reconnect_and_the_stream_returns() {
         "and once the reconnect lands the egress must come back up"
     );
     assert!(h.shutdown(handle), "bounded shutdown");
+    assert!(!spool.is_engaged());
 }
 
 // --------------------------------------------------------------------------
@@ -1039,19 +1062,19 @@ fn recovered_during_detector_backoff_with_spool_keeps_the_original_socket() {
 }
 
 fn check_recovered_during_detector_backoff(spool: Option<Arc<DiskSpool>>) {
-    // Given: the production worker trips the production detector while sends
-    // still succeed, then the original socket drains during its backoff.
     gst::init().expect("host GStreamer initialization");
     let h = Harness::new(true, spool, None);
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_step.store(0, Ordering::Relaxed);
     h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
     h.ring.push(&ts_chunk(1), 0);
     let handle = h.spawn_worker();
     let alarm = wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
     let sent_before_recovery = h.link.sent_len();
     h.link.set_snd_buf_pkts(0);
+    h.link.feedback_step.store(1, Ordering::Relaxed);
     h.ring.push(&ts_chunk(2), h.engine.now_ms());
 
-    // When: the existing reconnect deadline is processed by the real worker.
     let resumed = wait_until(Duration::from_secs(5), || {
         !h.down.load(Ordering::Acquire)
             && h.link.sent_len() > sent_before_recovery
@@ -1067,7 +1090,6 @@ fn check_recovered_during_detector_backoff(spool: Option<Arc<DiskSpool>>) {
     });
     let joined = h.shutdown(handle);
 
-    // Then: resume the unsent tail without retiring or replaying the live socket.
     assert!(alarm, "the detector must actually arm the reconnect");
     assert!(resumed, "the backoff must end and streaming must resume");
     assert!(joined, "bounded worker shutdown");
