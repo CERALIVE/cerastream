@@ -107,8 +107,8 @@ and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three wr
 sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
-**Egress recovery (2026-12-23):** measured on a workstation with the
-finished code, not on a board. By default the worker
+**Egress recovery (2026-12-23):** measured on a workstation and a
+[ROCK 5B+](notes/egress-reconnect-recovery.md#board-results-2026-12-24). By default the worker
 reports the link down but keeps sending on the original SRT socket. Accepted
 media counts for liveness, not recovery. Once the peer's ACK + NAK count
 rises, the next accepted send announces a resume without rewind. A full

@@ -2,8 +2,8 @@
 
 ## ROBUSTNESS FIXES (2026-06-19)
 
-**2026-12-23 amendment.** Recovery was measured with the finished code
-on a workstation, not on a board. The pause and one-second
+**2026-12-23 amendment.** Recovery was measured on a workstation and a
+[ROCK 5B+](../notes/egress-reconnect-recovery.md#board-results-2026-12-24). The pause and one-second
 recheck below now apply only with a disk spool. By default the alarm
 reports the link down but sends continue. Accepted media still counts
 for liveness. Only advancing peer ACK + NAK feedback clears the doubt,

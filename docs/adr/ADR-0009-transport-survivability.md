@@ -7,8 +7,8 @@ red-first test (`crates/cerastream/src/engine/tests/transport_survivability.rs`)
 The implementation map is §14.
 
 **2026-12-23:** The recovery comparison in §8 used the finished code
-with real SRT and SRTLA on a workstation. The board results below
-predate this change.
+with real SRT and SRTLA on a workstation. The board drills below predate
+this change. See the [ROCK 5B+ results for this change](../notes/egress-reconnect-recovery.md#board-results-2026-12-24).
 
 Contract cells C5–C7 — the **before**-picture on the shipping stack — are
 **MEASURED** on the board (§2.3): five all-uplinks-down cells at 2 s / 5 s / 15 s

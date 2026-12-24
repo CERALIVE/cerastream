@@ -1,7 +1,6 @@
 # Keep the SRT session through a short link outage
 
-Status: [EXISTS] The 2026-12-23 recovery change was measured on a
-workstation, not on a board.
+Status: [EXISTS] Tested on a workstation and a [ROCK 5B+](#board-results-2026-12-24).
 
 ## Recovery policy (2026-12-23)
 
@@ -88,6 +87,45 @@ over 100 ms. Missing media counts the production time of absent chunks.
 
 During the 8 s uplink-only cut, the viewer lost about 3 s more media
 despite spending less time stalled. Both versions replaced the socket once.
+
+## Board results (2026-12-24)
+
+The ROCK 5B+ encoded HDMI 1080p59.94 in hardware H.264 with an adaptive
+target of 500 to 6000 kbit/s and 2 s latency. An Ethernet-connected
+workstation ran `irl-srt-server` and made the cuts at a relay with 20 ms
+delay each way and 8 Mbit/s per path. Both `srtla_send` 4.3.1 and
+`srtla_rec` ran on the workstation, not the board. No modems or mobile
+network were involved. The board ran test builds of its Rockchip and
+libuvc GStreamer plugins, the same for both versions. The scene was nearly still, so every completed
+run also had to pass a live-picture check. All passed.
+
+Longest viewer gap in seconds per run, comparing `78cc04e6` with `c62be580`:
+
+| Case | Before | New code |
+| --- | --- | --- |
+| Only SRTLA link, 2 s cut | 8.96, 8.98, 8.98 | 2.05, 2.08, 2.04 |
+| One of two SRTLA links, 2 s cut | 10.48, 3.16, 3.17 | No stall (0.03, 0.02, 0.05) |
+| Direct SRT, 2 s cut | 8.61, 8.65, 8.59 | 1.97, 2.04, 2.04 |
+| Only SRTLA link, 12 s cut | 13.76, 13.74 | 14.32, 14.35 |
+| Direct SRT, 12 s cut | 13.66 | 12.29 |
+| 10 minutes without a cut | No stall | No stall |
+| Stop 1 s into a cut | Not run | 3 clean stops, no new connection |
+
+The new code kept the original publisher in all nine 2 s cuts. The old
+code replaced it every time. Both reconnected on every 12 s cut.
+After a 2 s cut on the only SRTLA link, the picture returned with damaged
+blocks until the next keyframe (one every 2 s). It was clean about 4 s
+after the cut ended with the new code, compared with 10 s before.
+
+Seconds from cut onset until the bitrate target returned to 5400 kbit/s:
+
+| Cut | Before | New code |
+| --- | --- | --- |
+| Only SRTLA link, 2 s | 13.9 to 14.0 | 28.0 to 34.3 |
+| One of two SRTLA links, 2 s | 26.1, 7.8, 8.7 | 5.9, 5.9, 13.0 |
+| Direct SRT, 2 s | 13.6 to 13.7 | 25.1 to 29.2 |
+| Only SRTLA link, 12 s | 18.8, 21.8 | 28.4, 41.6 |
+| Direct SRT, 12 s | 18.7 | 36.5 |
 
 The rest of this note records the earlier fixes and their measurements.
 
