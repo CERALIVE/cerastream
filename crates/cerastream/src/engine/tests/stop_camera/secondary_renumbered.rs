@@ -2,14 +2,14 @@
 //! number. Its ID follows the number, so the layout has to follow it: the live one, and the
 //! stored ones that a later change, a rollback or the loss of the first camera starts from.
 
-use super::super::camera_identity::{in_own_process, A};
+use super::super::camera_identity::{discovered, in_own_process, opened_ports, plug, A, SERIAL};
 use super::*;
 use cerastream_ipc::messages::ConfigChangePhase;
 
 const RENUMBERED: &str = "/dev/video5";
 
-/// A live layout whose second camera A was lost and is back as [`RENUMBERED`].
-async fn returned_renumbered(root: &std::path::Path) -> Cameras {
+/// A live layout whose second camera A stopped sending, and discovery's record of A.
+async fn second_camera_lost(root: &std::path::Path) -> (Cameras, DiscoveredDevice) {
     let cameras = swap_bench(root, Some(BOUND)).await;
     let engine = &cameras.engine;
     let a = engine.device_registry_guard().get(A).unwrap().clone();
@@ -21,15 +21,67 @@ async fn returned_renumbered(root: &std::path::Path) -> Cameras {
         .route(Some(read.upcast_ref()), "read failed");
     // The bench's stand-in for a rejoin carries the first second camera's name. Open A itself.
     REJOIN_SPEC.lock().retain(|(at, _)| at != &cameras.pipeline);
-    let renumbered = DiscoveredDevice {
+    (cameras, a)
+}
+
+/// `camera` as discovery lists it once the kernel gave it the number of [`RENUMBERED`].
+fn renumbered(camera: &DiscoveredDevice) -> DiscoveredDevice {
+    DiscoveredDevice {
         id: RENUMBERED.into(),
         path: Some(RENUMBERED.into()),
-        ..a
-    };
-    discover(engine, &[&cameras.primary, &cameras.secondary, &renumbered]);
+        ..camera.clone()
+    }
+}
+
+/// A live layout whose second camera A was lost and is back as [`RENUMBERED`].
+async fn returned_renumbered(root: &std::path::Path) -> Cameras {
+    let (cameras, a) = second_camera_lost(root).await;
+    let engine = &cameras.engine;
+    discover(
+        engine,
+        &[&cameras.primary, &cameras.secondary, &renumbered(&a)],
+    );
     engine.capture_rebind_tick();
     assert!(cameras.has_leg(RENUMBERED) && !cameras.has_leg(A));
     cameras
+}
+
+/// The inset is one input of the compositor, so one lost camera is one rejoin: its own. The
+/// other camera that fits its number or its serial is never opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_lost_second_camera_gets_the_inset_back() {
+    if !in_own_process(
+        module_path!(),
+        "only_the_lost_second_camera_gets_the_inset_back",
+    ) {
+        return;
+    }
+    for (case, back_as, other_as) in [
+        ("another camera has its number", RENUMBERED, A),
+        ("its twin is plugged in", A, RENUMBERED),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (cameras, a) = second_camera_lost(root.path()).await;
+        let (back, other) = if back_as == A {
+            let twin = discovered(A, "6-1", &plug("6-1", "6", "9", SERIAL, true));
+            (a, renumbered(&twin))
+        } else {
+            let mut other = discovered(A, "8-1", &plug("8-1", "8", "6", "K1L2M3N4O5", true));
+            other.serial = Some("UVC_Camera_other".into());
+            (renumbered(&a), other)
+        };
+        discover(
+            &cameras.engine,
+            &[&cameras.primary, &cameras.secondary, &other, &back],
+        );
+        let opens = opened_ports().len();
+        cameras.engine.capture_rebind_tick();
+        assert!(cameras.has_leg(back_as), "{case}");
+        assert!(!cameras.has_leg(other_as), "{case}");
+        assert_eq!(opened_ports()[opens..], [Some("5-1"); 2], "{case}");
+        assert_eq!(cameras.compositor.sink_pads().len(), 2, "{case}");
+        cameras.pipeline.set_state(gst::State::Null).unwrap();
+    }
 }
 
 /// Picking the camera the layout already shows opens nothing, and another one replaces it.

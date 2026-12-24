@@ -144,8 +144,9 @@ async fn a_camera_renumbered_between_two_rejoins_is_listed_once() {
     engine.stop(None).await.expect("the stream stops");
 }
 
-/// Two cameras of one model can report one serial, and then one pass tries both for A's
-/// route. A is still plugged in while its twin is tried.
+/// Two cameras of one model can report one serial. A pass that finds A tries A alone. Right
+/// after a failed attempt discovery misses A, and the next pass tries the twin it finds. A
+/// is still plugged in meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
     if !in_own_process(
@@ -181,6 +182,8 @@ async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
             });
         }
     });
+    recovery_pass(&engine);
+    assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
     recovery_pass(&engine);
     let expected = [A, "/dev/video5"].map(str::to_string).to_vec();
     assert_eq!(*seen.lock(), [("trying the twin", expected)]);

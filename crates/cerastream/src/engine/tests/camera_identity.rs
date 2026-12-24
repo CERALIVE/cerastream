@@ -43,7 +43,7 @@ mod silent_resize;
 mod unplug_during_change;
 
 /// The serial both units report: plausible, and unique until the twin arrives.
-const SERIAL: &str = "A1B2C3D4E5";
+pub(super) const SERIAL: &str = "A1B2C3D4E5";
 pub(super) const A: &str = "/dev/video2";
 const C: &str = "/dev/video3";
 
@@ -199,7 +199,7 @@ fn root() -> PathBuf {
 
 /// A unit of the one model these tests use at `port`, in sysfs and on the bus, listed
 /// `first` or last. Returns its interface directory, where a node's class link points.
-fn plug(
+pub(super) fn plug(
     port: &'static str,
     busnum: &'static str,
     devnum: &'static str,
@@ -240,7 +240,7 @@ fn plug(
 
 /// Discovery's record of the unit behind `interface`, node `id`, with the attachment
 /// it verified there.
-fn discovered(id: &str, port: &str, interface: &Path) -> DiscoveredDevice {
+pub(super) fn discovered(id: &str, port: &str, interface: &Path) -> DiscoveredDevice {
     let root = root();
     let node = root
         .join("sys/class/video4linux")
@@ -2225,6 +2225,105 @@ fn an_idle_preview_opens_its_own_camera_or_nothing() {
         expected.push((case, outcome));
     }
     assert_eq!(outcomes, expected);
+}
+
+/// A pass brings a lost camera back, and only that one: not the camera that has its number,
+/// nor its twin. It keeps its route, so it comes back from the next loss too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_lost_camera_comes_back_beside_another_that_fits() {
+    if !in_own_process(
+        module_path!(),
+        "only_the_lost_camera_comes_back_beside_another_that_fits",
+    ) {
+        return;
+    }
+    const RENUMBERED: &str = "/dev/video5";
+    let serial = || Some("UVC_Camera_video2".to_string());
+    for (case, back_as, other_as) in [
+        ("another camera has its number", RENUMBERED, A),
+        ("its twin is plugged in", A, RENUMBERED),
+    ] {
+        let fixture = Fixture::new();
+        let engine = standing_by(&fixture).await;
+        let twin = back_as == A;
+        let usb = if twin { SERIAL } else { "K1L2M3N4O5" };
+        let back = DiscoveredDevice {
+            serial: serial(),
+            ..discovered(back_as, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"))
+        };
+        let other = DiscoveredDevice {
+            serial: serial().filter(|_| twin),
+            ..discovered(other_as, "8-1", &plug("8-1", "8", "6", usb, true))
+        };
+        *engine.device_registry_guard() = registry_with_devices(vec![other, back]);
+        let _clock = rebind_clock(&engine);
+        for loss in 1..=2 {
+            let opens = opened_ports().len();
+            recovery_pass(&engine);
+            assert_eq!(
+                (
+                    &opened_ports()[opens..],
+                    active_input(&engine).as_deref(),
+                    waiting(&engine).0
+                ),
+                (&[Some("5-1"); 2][..], Some(back_as), vec![]),
+                "{case}, loss {loss}"
+            );
+            let source = {
+                let inner = engine.inner.lock();
+                let session = inner.session.as_ref().unwrap();
+                let leg = session.legs.iter().find(|leg| leg.id == back_as).unwrap();
+                leg.elements[0].clone()
+            };
+            CaptureErrorRouter::live(Arc::clone(&engine.inner))
+                .route(Some(source.upcast_ref()), "read failed");
+        }
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The twin is on air as the backup when A returns under another number. It is listed first
+/// and has A's identity, but it is not the camera that came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_camera_comes_back_beside_its_twin_on_air() {
+    if !in_own_process(
+        module_path!(),
+        "a_lost_camera_comes_back_beside_its_twin_on_air",
+    ) {
+        return;
+    }
+    const TWIN: &str = "/dev/video1";
+    const RENUMBERED: &str = "/dev/video5";
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let twin = DiscoveredDevice {
+        serial: a.serial.clone(),
+        ..discovered(TWIN, "6-1", &plug("6-1", "6", "9", SERIAL, true))
+    };
+    let engine = engine_with(&fixture, vec![twin.clone(), a.clone()]);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.expect("the Start streams A");
+    *engine.device_registry_guard() = registry_with_devices(vec![twin.clone()]);
+    let source = {
+        let inner = engine.inner.lock();
+        let pipeline = &inner.session.as_ref().unwrap().pipeline;
+        pipeline.by_name(&capture_leg_element_name(A, 0)).unwrap()
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "read failed");
+    assert_eq!(active_input(&engine).as_deref(), Some(TWIN));
+    let returned = DiscoveredDevice {
+        id: RENUMBERED.into(),
+        path: Some(RENUMBERED.into()),
+        ..a
+    };
+    *engine.device_registry_guard() = registry_with_devices(vec![twin, returned]);
+    let opens = opened_ports().len();
+    recovery_pass(&engine);
+    assert_eq!(opened_ports()[opens..], [Some("5-1"); 2]);
+    assert!(waiting(&engine).0.is_empty());
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// A lost camera whose node is gone rejoins on the first row discovery lists with its

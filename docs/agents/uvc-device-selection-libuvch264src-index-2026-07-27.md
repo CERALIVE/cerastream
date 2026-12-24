@@ -174,8 +174,8 @@ Limits:
   keeps its own attachment, so every open names its own record's unit, but a lost
   camera whose node is gone rejoins on the FIRST row with its stable identity
   (`capture_resilience::plan_rejoins`), which can be the other unit. A lost camera
-  whose node id another unit now holds rejoins as that unit under the same id, as
-  before.
+  whose node id another unit now holds rejoins as that unit under the same id only
+  while no row has its stable identity.
 
 A record without a verified attachment keeps the three tiers.
 

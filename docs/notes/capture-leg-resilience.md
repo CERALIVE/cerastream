@@ -998,6 +998,11 @@ self-release schedule.
 
 Rejoin routes that resolve to the same present device produce one job
 (`dedupe_rejoins`), so a renumbered device with two stale routes is probed once.
+Nor does one lost camera get two jobs (`plan_rejoins`). It has one place in the program:
+in a composition that is one compositor pad, and requesting it a second time returns an
+invalid pad. The row with its ID and its identity wins, then a row with its identity
+under a new ID, and the row that only has its ID replaces it when no row has its
+identity. A camera that has a leg is never a lost one's return, not even its twin.
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
 never be planned again. The same commit moves a layout's `secondary_input_id` to the
