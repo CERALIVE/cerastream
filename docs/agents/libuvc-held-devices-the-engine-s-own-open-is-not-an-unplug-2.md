@@ -83,6 +83,14 @@ the next rejoin opens. After the window discovery alone decides, so a camera the
 never takes back is reported lost. `plan_rebind_tick` never reads this record: it must
 not plan an open of a camera that is not back in discovery.
 
+A live swap of a composition's second camera keeps the same record. Its only writer
+is `CaptureRebindCtx::keep_listed`, so rejoins and swaps together keep one per USB
+unit. The new camera is listed from its probe until its leg holds it, or for the
+window after a swap that fails. The old one is listed for the window after the swap
+closes it. `prepare_composition_secondary` takes its camera from
+`Engine::build_cameras`, the set the change was validated against, so a camera a
+swap has just closed can be picked straight back.
+
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
 holds nothing once it closes, but its row is still missing then:
@@ -137,7 +145,8 @@ interface, and releases every claimed interface with VideoControl LAST).
 Coverage: `engine/tests/change_presence.rs` lists the camera at each step of an
 Apply and of an automatic rebuild, and not after an unplug or a swap during either.
 `engine/tests/rejoin_presence.rs` does the same for failing rejoins, and for an Apply
-right after one.
+right after one, and `engine/tests/stop_camera/secondary_presence.rs` for both cameras
+of a live swap.
 `engine::held_devices` unit tests cover the predicate over every capture
 family, and the merge, plus four `engine/tests/capture_resilience.rs` cases — a
 held leg survives its node vanishing, a held device stays in `list-devices`, an

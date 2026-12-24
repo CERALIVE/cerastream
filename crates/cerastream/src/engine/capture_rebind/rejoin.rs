@@ -7,27 +7,28 @@ impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
     /// camera meanwhile ([`CaptureRebindCtx::reopening`]).
     pub(super) fn run_rebind_job(&self, job: &RebindJob, custody: &JobCustody) -> Vec<Event> {
-        let camera = held_for(&job.build.leg_build(), &job.device);
-        let record = |over: bool| {
-            let Some(camera) = camera.clone() else {
-                return;
-            };
-            let Some(unit) = camera.usb_attachment.clone() else {
-                return;
-            };
-            let mut inner = self.inner.lock();
-            let session = inner.session.as_mut();
-            let session = session.filter(|session| session.session_id == job.session_id);
-            if let Some(ctx) = session.and_then(|session| session.rebind.as_mut()) {
-                let ended = over.then(|| ctx.now());
-                ctx.reopening.insert(unit, Reopening { camera, ended });
-            }
-        };
-        record(false);
+        self.record_opening(job);
         let leg = self.realize_rebind_job(job, custody);
         let notices = self.commit_rebind_job(job, leg);
-        record(true);
+        let mut inner = self.inner.lock();
+        let session = inner.session.as_mut();
+        if let Some(session) = session.filter(|session| session.session_id == job.session_id) {
+            session.opening_over(&job.device.id);
+        }
         notices
+    }
+
+    /// `job` is about to open its camera, which no leg holds until the job is committed.
+    pub(super) fn record_opening(&self, job: &RebindJob) {
+        let Some(camera) = held_for(&job.build.leg_build(), &job.device) else {
+            return;
+        };
+        let mut inner = self.inner.lock();
+        let session = inner.session.as_mut();
+        let session = session.filter(|session| session.session_id == job.session_id);
+        if let Some(ctx) = session.and_then(|session| session.rebind.as_mut()) {
+            ctx.keep_listed(camera, None);
+        }
     }
 
     /// The UNLOCKED half: probe the returned device and, when it is playable,

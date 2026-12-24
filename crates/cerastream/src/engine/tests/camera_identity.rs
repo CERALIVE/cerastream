@@ -164,6 +164,11 @@ fn selectors() -> Vec<Option<String>> {
         .collect()
 }
 
+/// `change` runs once, at the next open.
+pub(super) fn on_open(change: impl FnOnce() + Send + 'static) {
+    BUS.lock().as_mut().unwrap().on_open = Some(Box::new(change));
+}
+
 pub(super) fn on_close(open: usize, change: impl FnOnce() + Send + 'static) {
     BUS.lock().as_mut().unwrap().on_close = Some((open, Box::new(change)));
 }
@@ -296,11 +301,11 @@ fn lose_proof_of_a() {
 }
 
 /// libusb no longer lists A; its sysfs directory is still there.
-fn a_leaves_the_bus() {
+pub(super) fn a_leaves_the_bus() {
     a_on_the_bus(|units| units.retain(|unit| unit.port != "5-1"));
 }
 
-fn unplug_a() {
+pub(super) fn unplug_a() {
     let root = root();
     std::fs::remove_file(root.join("sys/bus/usb/devices/5-1")).unwrap();
     std::fs::remove_dir_all(root.join("sys/devices/usb5/5-1")).unwrap();
@@ -1010,7 +1015,7 @@ fn rediscover(engine: &Engine, cameras: &[DiscoveredDevice]) {
 }
 
 /// The live session's rebind clock, stepped by the test.
-fn rebind_clock(engine: &Engine) -> Arc<parking_lot::Mutex<Instant>> {
+pub(super) fn rebind_clock(engine: &Engine) -> Arc<parking_lot::Mutex<Instant>> {
     let now = Arc::new(parking_lot::Mutex::new(Instant::now()));
     let read = Arc::clone(&now);
     let mut inner = engine.inner.lock();
