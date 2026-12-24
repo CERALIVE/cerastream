@@ -2,6 +2,18 @@
 
 ## AUDIO SWITCHING (Phase 1.5)
 
+**Ordinary PipeWire microphone preflight [EXISTS; host tests only].**
+For both single and mixed inputs, a probe must reach PLAYING and close
+at NULL. It waits for a normalized buffer only to let the source task
+clear its initial stop flag before shutdown. If the remaining three-second
+open budget expires without a buffer, the check still closes. Even with
+no wait time left, a source that reaches PLAYING immediately can pass.
+Only the program bridge requires delivery, on its own three-second clock.
+The engine waits at most 250 ms for close and retains unfinished native
+work until NULL. A pending close refuses Start, including an internal
+restart that could otherwise substitute silence for a missing device.
+ALSA still checks PLAYING without requiring a buffer.
+
 **Vetted microphone recovery [PARTIAL; synthetic host evidence only].**
 `check-mic-routes` enumerates the USB report cohort independently of sound,
 joins current capture/control and udev evidence and compares two bounded snapshots.

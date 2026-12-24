@@ -33,6 +33,8 @@ pub(in crate::engine) struct CaptureRelease {
     cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     #[cfg(test)]
     settling: Mutex<Option<mpsc::Sender<()>>>,
+    #[cfg(test)]
+    pub(in crate::engine) defer_next_transition: Mutex<Option<(Instant, mpsc::Sender<Instant>)>>,
 }
 
 pub(in crate::engine) struct CaptureJob(Arc<CaptureRelease>);
@@ -255,7 +257,14 @@ impl CaptureRelease {
             return None;
         }
         let cancel = self.cancel();
+        #[cfg(test)]
+        let deferred = self.defer_next_transition.lock().take();
         self.run_native(element, until, move |element| {
+            #[cfg(test)]
+            if let Some((resume, observed)) = deferred {
+                std::thread::sleep(resume.saturating_duration_since(Instant::now()));
+                observed.send(Instant::now()).unwrap();
+            }
             (Instant::now() < until && cancel.as_ref().is_none_or(|cancel| cancel.check().is_ok()))
                 .then(|| step(element))
         })
@@ -339,7 +348,11 @@ impl CaptureRelease {
         self.close_until(element, self.deadline(wait))
     }
 
-    fn close_until(&self, element: &impl IsA<gst::Element>, until: Instant) -> bool {
+    pub(in crate::engine) fn close_until(
+        &self,
+        element: &impl IsA<gst::Element>,
+        until: Instant,
+    ) -> bool {
         let root = element.upcast_ref();
         self.can_open();
         {

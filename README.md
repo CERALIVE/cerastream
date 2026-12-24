@@ -11,8 +11,10 @@ Start selects the requested camera before pictures can reach preview or
 the stream. It waits for program video, not the [preview's first frame](docs/PREVIEW.md).
 The first MPEG-TS program map lists video and the attached
 audio tracks so players can discover both even when one starts late.
-A capture Start needs a camera. If its readiness probe closes slowly, Start
-can use the remaining probe time but still requires a confirmed close.
+A capture Start needs a camera. If the selected USB H.264 or H.265 camera
+fails negotiation, Start can check the same verified attachment once more
+within the original two seconds. A slow close can use the remaining probe
+time, but Start must confirm the close before opening the camera again.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. If a settings
 change cannot be confirmed while the stream continues, the engine reports
@@ -130,7 +132,10 @@ With Adaptive or AIMD, editing bitrate limits preserves the controller's
 response to congestion. A higher minimum can still raise the target.
 
 Use the audio identifiers returned by `list-devices`. PipeWire names pass
-through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
+through unchanged. The [PipeWire check](docs/agents/audio-switching-phase-1-5.md)
+can finish before audio arrives. Once the check closes, the program
+microphone gets its own chance to deliver audio.
+The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts
 ordinary hardware and plugin names without a fixed list of models.
 For RIST, specify the

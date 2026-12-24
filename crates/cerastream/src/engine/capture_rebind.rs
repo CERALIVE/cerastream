@@ -90,6 +90,7 @@ pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy)]
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
+    PickedStart(Option<&'a CaptureRelease>),
     /// A rejoin: every native step is admitted afresh on the job's graph.
     Rebind(&'a JobCustody),
 }
@@ -381,7 +382,7 @@ impl Engine {
         }
         let rejoin = match probe {
             CaptureProbe::Rebind(job) => Some(job),
-            CaptureProbe::Start(_) => None,
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) => None,
         };
         let prepare = rejoin
             .map(|job| job.next::<op::Prepare>("rejoin-prepare"))
@@ -408,7 +409,7 @@ impl Engine {
         };
         drop(prepare);
         let owner = match probe {
-            CaptureProbe::Start(owner) => owner,
+            CaptureProbe::Start(owner) | CaptureProbe::PickedStart(owner) => owner,
             CaptureProbe::Rebind(_) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
@@ -420,23 +421,50 @@ impl Engine {
         let probing = rejoin
             .map(|job| job.next::<op::Probe>("rejoin-probe"))
             .transpose()?;
-        if let Some(cause) = self
-            .refuse_open(device, rejoin.is_some())?
-            .or_else(|| moved_route(&spec, device))
-        {
+        let refused = || {
+            self.refuse_open(device, rejoin.is_some())
+                .map(|cause| cause.or_else(|| moved_route(&spec, device)))
+        };
+        if let Some(cause) = refused()? {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = match probe {
-            CaptureProbe::Start(_) => super::capture::probe_start_leg(&spec, owner, &|| {
-                let inner = self.inner.lock();
-                inner
-                    .rebuild_cancel
-                    .as_ref()
-                    .is_some_and(|(token, _)| token.check().is_err())
-                    || inner.attempt_owner.as_ref().is_some_and(|attempt| {
-                        attempt.cancelled.load(std::sync::atomic::Ordering::Acquire)
-                    })
-            })?,
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) => {
+                let cancelled = || {
+                    let inner = self.inner.lock();
+                    inner.operator_stop_matched()
+                        || inner
+                            .rebuild_cancel
+                            .as_ref()
+                            .is_some_and(|(token, _)| token.check().is_err())
+                        || inner.attempt_owner.as_ref().is_some_and(|attempt| {
+                            attempt.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                };
+                let deadline = owner.map_or_else(
+                    || Instant::now() + START_PROBE_TIMEOUT,
+                    |owner| owner.deadline(START_PROBE_TIMEOUT),
+                );
+                let check = || super::capture::probe_start_leg(&spec, owner, &cancelled, deadline);
+                let first = check()?;
+                // A newly attached USB camera can fail negotiation on its first open.
+                // Reuse its exact route only after the first close was confirmed.
+                if first == LegReadiness::Unavailable(CaptureCause::NegotiationFailed)
+                    && matches!(probe, CaptureProbe::PickedStart(_))
+                    && spec
+                        .elements
+                        .iter()
+                        .any(|e| e.factory == cerastream_core::sources::UVC_SOURCE_FACTORY)
+                    && Instant::now() < deadline
+                {
+                    if let Some(cause) = refused()? {
+                        return Ok(ProbedCaptureLeg::Unavailable(cause));
+                    }
+                    check()?
+                } else {
+                    first
+                }
+            }
             CaptureProbe::Rebind(_) => probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, owner)?,
         };
         drop(probing);
@@ -475,6 +503,7 @@ impl Engine {
         switch: &gst::Element,
         build: &CaptureLegBuild,
         picked: Option<&str>,
+        requested: Option<&str>,
         devices: &[DiscoveredDevice],
         legs: &mut Vec<Leg>,
         capture_targets: &mut BTreeMap<String, CaptureLegTarget>,
@@ -496,7 +525,14 @@ impl Engine {
                 &device_build,
                 device,
                 legs.len(),
-                CaptureProbe::Start(owner),
+                if requested == Some(device.id.as_str())
+                    && device.usb_attachment.is_some()
+                    && self.inner.lock().launching()
+                {
+                    CaptureProbe::PickedStart(owner)
+                } else {
+                    CaptureProbe::Start(owner)
+                },
             );
             if matches!(probed, Err(EngineError::StartCancelled)) {
                 return Err(EngineError::StartCancelled);
