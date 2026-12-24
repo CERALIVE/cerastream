@@ -373,9 +373,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         // Every other camera is still in discovery, which must not delay the teardown.
         inner.intent.route_reserved = true;
-        inner.rebuild_cameras = held;
+        inner.rebuild_cameras.clone_from(&held);
         inner.rebuild = super::held_devices::Rebuild {
             lost,
+            held,
             ..Default::default()
         };
         inner

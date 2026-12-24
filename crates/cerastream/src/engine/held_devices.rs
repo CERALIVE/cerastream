@@ -139,6 +139,9 @@ pub(crate) fn held_for(
 pub(super) struct Rebuild {
     /// The cameras the stream had lost, each with the identity its return is matched by.
     pub(super) lost: Vec<(String, Option<String>)>,
+    /// The cameras the replaced graph held through libuvc. No leg holds them from its
+    /// retirement until the next graph is live.
+    pub(super) held: Vec<DiscoveredDevice>,
     /// The operator's pick under the ID a mode switch followed it to.
     pub(super) followed: Option<String>,
     /// The change is restoring its proven settings, which never refuse their camera.
@@ -462,13 +465,20 @@ impl Engine {
             let registry = self.device_registry_guard();
             registry.list().into_iter().cloned().collect()
         };
-        let mut held = self
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .map(Session::held_devices)
-            .unwrap_or_default();
+        let (mut held, mut released) = {
+            let inner = self.inner.lock();
+            match &inner.session {
+                Some(session) => (session.held_devices(), Vec::new()),
+                None => (Vec::new(), inner.rebuild.held.clone()),
+            }
+        };
+        // A live change closes its camera and opens it again, and discovery misses it all
+        // that time. Only its verified USB unit, read here without the engine lock, tells
+        // that release from an unplug.
+        let root = super::capture::resolve::sysfs_root();
+        released.retain(|camera| attachment_stands(&root, camera));
+        let present = drop_renumbered(present, &released);
+        held.extend(released);
         // The IDLE preview opens a capture device too, and for a libuvc family it
         // detaches `uvcvideo` exactly like a streaming leg does. It is not a
         // `Session` leg, so `Session::held_devices` cannot see it — without this
@@ -509,9 +519,18 @@ pub(crate) fn merge_held(
 
 /// `present` with the cameras in `known` put back. This engine had them open a moment
 /// ago, and discovery lists a camera again only about half a second after its close.
-/// A row that is one of them under a new number is that same camera: it goes, so the
-/// camera is built once, under the ID the build was asked for.
+/// Each is built once, under the ID the build was asked for.
 pub(super) fn put_back(
+    present: Vec<DiscoveredDevice>,
+    known: &[DiscoveredDevice],
+) -> Vec<DiscoveredDevice> {
+    let mut cameras = merge_held(drop_renumbered(present, known), known);
+    cameras.sort_by(|left, right| left.id.cmp(&right.id));
+    cameras
+}
+
+/// `present` without the rows that are a camera in `known` under a new number.
+fn drop_renumbered(
     mut present: Vec<DiscoveredDevice>,
     known: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
@@ -525,9 +544,7 @@ pub(super) fn put_back(
                 && uvc_device_selector(row) == uvc_device_selector(camera)
         })
     });
-    let mut cameras = merge_held(present, known);
-    cameras.sort_by(|left, right| left.id.cmp(&right.id));
-    cameras
+    present
 }
 
 #[cfg(test)]

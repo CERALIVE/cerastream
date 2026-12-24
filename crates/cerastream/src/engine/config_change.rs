@@ -297,9 +297,10 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
-            let lost = inner.session.as_ref().map(Session::lost_cameras);
+            let replaced = inner.session.as_ref();
             inner.rebuild = super::held_devices::Rebuild {
-                lost: lost.unwrap_or_default(),
+                lost: replaced.map(Session::lost_cameras).unwrap_or_default(),
+                held: replaced.map(Session::held_devices).unwrap_or_default(),
                 ..Default::default()
             };
             inner.rebuild_cameras = cameras;

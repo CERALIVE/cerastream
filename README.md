@@ -40,6 +40,9 @@ backup. A change on an unused input does not shorten the chosen camera's
 time to start. If the camera on air fails during Apply or rollback, the
 stream can show black while an open backup warms up. The engine checks
 the backup's video and the send result within the original time limit.
+A settings change that restarts the stream closes and reopens a USB H.264
+or H.265 camera. The device list keeps the camera meanwhile, unless it is
+unplugged or swapped.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical

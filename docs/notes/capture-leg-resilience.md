@@ -577,6 +577,11 @@ Three properties make this a scoping, not a suppression:
 - **Nothing is held while idle.** With no live leg the set is empty, so a real
   unplug of the same camera between sessions reports lost exactly as before.
 
+A live rebuild has no leg between its two graphs, yet the camera never left. For that
+stretch only, `list-devices` also names the cameras the replaced graph held, each
+checked on every answer against the USB attachment discovery verified. An unplug or a
+swap during the change therefore reports lost at once.
+
 `held_for` is deliberately best-effort: a device whose `InputKind` cannot be
 resolved holds nothing, because claiming to hold a device whose leg then fails to
 build would keep a genuinely absent device listed for the whole session — the very
