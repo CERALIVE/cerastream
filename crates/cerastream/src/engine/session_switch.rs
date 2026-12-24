@@ -3,16 +3,13 @@
 use cerastream_core::graph::config_mapping::framerate_to_wire;
 use cerastream_core::switching::SourceState;
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
 use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::capture::source_mode::SourceModeClass;
 use super::capture_resilience::recovery_lanes::{rank_failover_candidates, FailoverCandidate};
@@ -76,25 +73,27 @@ impl Session {
         self.record_active_input(id);
     }
 
+    fn intent(&self) -> Option<&str> {
+        let intent = self.rebind.as_ref()?.operator_active.as_ref()?;
+        Some(&intent.id)
+    }
+
     pub(super) fn warming_spare(&self, now: std::time::Instant) -> Option<String> {
-        let intent = self
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.operator_active.as_ref());
-        ranked(&self.legs, intent.map(|a| a.id.as_str()), |leg| {
+        ranked(&self.legs, self.intent(), |leg| {
             leg.is_capture && leg.id != self.active && self.picture.graph.fresh(&leg.sink_pad, now)
         })
+    }
+
+    /// The camera that takes over from the one on air, before that one is dropped.
+    pub(super) fn other_camera(&self) -> Option<String> {
+        ranked(&self.legs, self.intent(), |leg| leg.id != self.active)
     }
 
     pub(crate) fn select_failover_leg(&self) -> Option<String> {
         if self.picture.graph.state.lock().provisional {
             return self.warming_spare(std::time::Instant::now());
         }
-        let intent = self
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.operator_active.as_ref());
-        failover_leg(&self.legs, intent.map(|active| active.id.as_str()))
+        failover_leg(&self.legs, self.intent())
     }
 
     fn switchable_leg(&self, leg: &Leg) -> bool {
@@ -161,19 +160,30 @@ impl Session {
     }
 }
 
-/// Counted without the engine's lock, which the control server must not take to read on.
-struct WaitingSwitch<'a>(&'a AtomicUsize);
+/// The test pictures that `switch-input` calls wait for, one entry per call. It has a lock of
+/// its own: the control server reads it and must not wait for the engine's.
+#[derive(Default)]
+pub(super) struct WaitingSwitches(Mutex<Vec<&'static str>>);
 
-impl<'a> WaitingSwitch<'a> {
-    fn count(waiting: &'a AtomicUsize) -> Self {
-        waiting.fetch_add(1, Ordering::AcqRel);
-        Self(waiting)
+struct WaitingSwitch<'a>(&'a WaitingSwitches, &'static str);
+
+impl WaitingSwitches {
+    pub(super) fn contains(&self, input: &str) -> bool {
+        self.0.lock().contains(&input)
+    }
+
+    fn enter(&self, picture: &'static str) -> WaitingSwitch<'_> {
+        self.0.lock().push(picture);
+        WaitingSwitch(self, picture)
     }
 }
 
 impl Drop for WaitingSwitch<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut waiting = self.0 .0.lock();
+        if let Some(entry) = waiting.iter().position(|picture| *picture == self.1) {
+            waiting.swap_remove(entry);
+        }
     }
 }
 
@@ -192,16 +202,9 @@ impl super::Engine {
                 None => return inner.switch_live_input(params),
             }
         };
-        let _waiting = WaitingSwitch::count(&self.waiting_switches);
-        let since = Instant::now();
-        let waited = ticket.wait(|| {
-            let notice = self.inner.lock().bridge_picture(&graph, &ticket, since)?;
-            if let Some(notice) = notice {
-                self.publish(notice);
-            }
-            Ok(())
-        });
-        let shown = match waited.await {
+        let _waiting = self.waiting_switches.enter(ticket.picture());
+        let waited = ticket.wait(|| self.inner.lock().same_graph(&graph)).await;
+        let shown = match waited {
             Ok(()) => {
                 let mut inner = self.inner.lock();
                 inner
@@ -239,36 +242,15 @@ impl super::Inner {
         Some((session.picture.graph.clone(), pattern.start(steps)))
     }
 
-    /// The program while a picture starts: black covers an input that fell silent, until
-    /// that input plays again.
-    fn bridge_picture(
-        &mut self,
-        graph: &Arc<super::launch_watch::Watch>,
-        ticket: &Ticket,
-        since: Instant,
-    ) -> Result<Option<Event>, EngineError> {
-        let session = self.same_graph(graph)?;
-        if ticket.check()? {
-            return Ok(None);
-        }
-        let back = session.uncover(Instant::now());
-        if back.is_none() {
-            session.cover_silence(since)?;
-        }
-        Ok(back)
-    }
-
-    fn same_graph(
-        &mut self,
-        graph: &Arc<super::launch_watch::Watch>,
-    ) -> Result<&mut Session, EngineError> {
+    /// Whether the stream a picture was picked for still goes on.
+    fn same_graph(&self, graph: &Arc<super::launch_watch::Watch>) -> Result<(), EngineError> {
         if self.intent.route_reserved {
             return Err(EngineError::AlreadyStreaming);
         }
-        let stopped = self.operator_stop_matched();
-        self.session
-            .as_mut()
-            .filter(|session| !stopped && Arc::ptr_eq(&session.picture.graph, graph))
+        let session = self.session.as_ref();
+        let same = session.is_some_and(|s| Arc::ptr_eq(&s.picture.graph, graph));
+        (same && !self.operator_stop_matched())
+            .then_some(())
             .ok_or(EngineError::NotStreaming)
     }
 

@@ -18,7 +18,10 @@ The program stays where it is.
 | Meanwhile | What happens |
 |---|---|
 | The input on air is lost | The usual loss rule: the best other camera, else black at once. |
-| It is still attached but silent for 500 ms | Black covers it (`pattern/cover.rs`). It returns by itself once it plays again, also after the request failed. An SRT input keeps its own 1.5 s rule. |
+| The camera on air is attached but silent | It has 500 ms from the pick. Then it is lost for want of a signal (`pattern/cover.rs`), and the same rule applies: another camera, else black. It is listed as degraded and comes back through the usual rejoin, once it delivers. |
+| The RTMP input on air is silent | Black after the same 500 ms, with a notice. The input returns by itself once it plays again, also after the request failed. |
+| The SRT input on air is silent | Its own 1.5 s rule. |
+| The output behind the switch is blocked | Nothing. The frame that is stuck in the input shows that this one still delivers. |
 | Another input is picked | The new choice wins. The first request answers `cerastream.state.start_cancelled`. |
 | The same picture is picked again | Both requests share one start. |
 | Stop, or a new graph | The request ends with it. |
@@ -29,12 +32,19 @@ program again at that cut. If the picture fails, the stream stays on black with 
 change is refused instead, because it has a working stream to go back to. Its rollback is not:
 a test picture must not end a live stream.
 
-Starting and stopping run on one native worker per picture, outside the engine lock, and
-register with the graph's Stop fence. The input on the switch closes first. A frame can wait in
-there for the whole latency, and closing the elements would wait with it, and so would Stop.
+Starting and stopping run on one native worker per picture, outside the engine lock, in steps
+that register with the graph's Stop fence. The input on the switch closes first, and no step
+waits for the frame in there. That frame can wait for the whole latency, or for a blocked
+output that only the teardown frees. `capture_rebind/removal.rs::close_off_air` flushes the
+input, tries its stream lock and gives up at once if a frame still holds it; the worker tries
+again 2 ms later. One flush is not enough: the switch ends the wait that exists at that moment,
+and a frame that is just entering begins to wait after it. Stop ends the worker's tries and
+does not wait for them. What a blocked output still holds then costs the clean end of the
+stream, not the Stop ([session retirement](session-retirement.md)).
 
 Host coverage: `engine/tests/patterns.rs`, `engine/tests/pattern_launch.rs`, the SRT cadence
-test in `srt_ingest_standby.rs` and the Stop test in `srt_stop_tail.rs`. A board has not run it.
+test in `srt_ingest_standby.rs`, the Stop tests in `srt_stop_tail.rs` and the RTMP test in
+`rtmp_ingest.rs`. A board has not run it.
 There, count RGA jobs and the `videotestsrc` threads with a camera on air (none for either
 picture), then switch camera, ball, bars, camera and check that the output keeps its cadence.
 

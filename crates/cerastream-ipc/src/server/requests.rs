@@ -69,7 +69,11 @@ impl IpcServer {
                 }
                 let id = req.id.clone();
                 let capabilities_call = req.method == "get-capabilities";
-                let switch = req.method == "switch-input";
+                let switch = (req.method == "switch-input").then(|| {
+                    let params = req.params.as_ref();
+                    let input = params.and_then(|p| p.get("input_id")?.as_str());
+                    Arc::from(input.unwrap_or_default())
+                });
                 let prepare = negotiated.is_some() && req.method == "prepare-start";
                 let scoped_start = negotiated.is_some()
                     && matches!(req.method.as_str(), "start" | "start-verified")
@@ -115,7 +119,7 @@ impl IpcServer {
         subscription: &mut Subscription,
         hydration: &mut Option<Hydration>,
     ) -> Result<(), ()> {
-        if !call.switch {
+        if call.switch.is_none() {
             // Its reply is queued below, before the writer can start a held level. A switch
             // that stepped aside leaves the retarget of a later request alone.
             outbox.end_retarget();

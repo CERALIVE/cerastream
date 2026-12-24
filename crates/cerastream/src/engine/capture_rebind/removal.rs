@@ -27,6 +27,43 @@ fn try_stream<T>(pad: &gst::Pad, work: impl FnOnce() -> T) -> Option<T> {
     Some(work())
 }
 
+/// Whether `switch` passes on what `pad` gets: it shows that input, or none yet.
+fn shows(switch: &gst::Element, pad: &gst::Pad) -> bool {
+    let active = switch
+        .property_value("active-pad")
+        .get::<Option<gst::Pad>>()
+        .ok()
+        .flatten();
+    active.as_ref().is_none_or(|selected| selected == pad)
+}
+
+/// Whether no push is under way in an input of the switch. One that waits, or that a full
+/// output holds, keeps the input busy.
+pub(in crate::engine) fn idle(pad: &gst::Pad) -> bool {
+    try_stream(pad, || ()).is_some()
+}
+
+/// Close an input of the switch without ever waiting for the frame in it. `false` while the
+/// switch still shows that input, or a frame is still in there.
+///
+/// The flush ends that frame's wait. GStreamer refuses one on a pad that is flushing already,
+/// so the flag goes first: a frame on its way in at the last flush began to wait only after
+/// it, and nothing else would end that.
+pub(in crate::engine) fn close_off_air(pad: &gst::Pad) -> bool {
+    if pad.mode() == gst::PadMode::None {
+        return true;
+    }
+    if pad
+        .parent_element()
+        .is_none_or(|switch| shows(&switch, pad))
+    {
+        return false;
+    }
+    pad.unset_pad_flags(gst::PadFlags::FLUSHING);
+    pad.send_event(gst::event::FlushStart::new());
+    try_stream(pad, || pad.set_active(false).is_ok()) == Some(true)
+}
+
 struct Removal {
     leg: Leg,
     identity: Option<String>,
@@ -77,9 +114,7 @@ impl Removals {
 
     pub(in crate::engine) fn quiescent(&self) -> bool {
         let pending = self.0.lock().clone();
-        pending
-            .iter()
-            .all(|r| try_stream(&r.leg.sink_pad, || ()).is_some())
+        pending.iter().all(|r| idle(&r.leg.sink_pad))
     }
 
     // A genuine re-add can be the very next registry snapshot. Give a push
@@ -128,12 +163,7 @@ impl Removal {
         // nonserialized event locally. Never send it toward the live tail.
         if let Some(switch) = pad.parent_element() {
             if switch.current_state() == gst::State::Playing {
-                let active = switch
-                    .property_value("active-pad")
-                    .get::<Option<gst::Pad>>()
-                    .ok()
-                    .flatten();
-                if active.as_ref().is_none_or(|selected| selected == pad) {
+                if shows(&switch, pad) {
                     return false;
                 }
                 self.flushing.call_once(|| {

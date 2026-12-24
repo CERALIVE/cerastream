@@ -4,6 +4,7 @@
 use super::*;
 use crate::engine::teardown::DRAIN_EOS_MS;
 use crate::engine::LEG_A;
+use cerastream_ipc::messages::StreamState;
 use std::time::Instant;
 
 fn on_eos(pad: &gst::Pad, seen: impl Fn() + Send + Sync + 'static) {
@@ -279,4 +280,71 @@ async fn stop_right_after_a_starting_test_picture_was_replaced_ends_in_time() {
     let stopped = Instant::now();
     program.stop().await;
     assert_ended_in_time(&ends, 1, stopped);
+}
+
+/// The flush that ends a frame's wait can come while that frame is still on its way into
+/// the switch. It begins to wait only afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_that_waits_after_the_flush_does_not_hold_stop() {
+    let gateway = Gateway::publishing();
+    let program = Program::start(&gateway).await;
+    let input = program.in_session(|session| session.leg_pad(LEG_B.0).unwrap().clone());
+    let (flushed, flushes) = mpsc::channel();
+    let flush = gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH;
+    input
+        .add_probe(flush, move |_, info| {
+            if let Some(gst::EventView::FlushStart(_)) = info.event().map(|event| event.view()) {
+                let _ = flushed.send(());
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    // The switch calls this for the first frame, after it let that in and before the frame
+    // waits. The second flush says that the first one is over.
+    let (entered, mut enters) = tokio::sync::mpsc::unbounded_channel();
+    let (again, flushed_again) = mpsc::channel();
+    let first = parking_lot::Mutex::new(Some(flushes));
+    input.connect_notify(Some("is-healthy"), move |_, _| {
+        let turn = first.lock().take();
+        if let Some(flushes) = turn {
+            let _ = entered.send(());
+            let _ = flushes.recv_timeout(Duration::from_secs(1));
+            let _ = again.send(flushes.recv_timeout(Duration::from_secs(1)).is_ok());
+        }
+    });
+    {
+        let replaced = program.switch(LEG_B.0);
+        tokio::pin!(replaced);
+        tokio::select! {
+            biased;
+            result = &mut replaced => panic!("on air before its first frame: {result:?}"),
+            frame = enters.recv() => frame.unwrap(),
+        }
+        let (replaced, newer) = tokio::join!(replaced, program.switch(SRT_LEG));
+        newer.unwrap();
+        assert!(replaced.is_err());
+    }
+    let repeated = flushed_again.recv_timeout(BOUND);
+    assert_eq!(repeated, Ok(true), "a later pick would wait for the frame");
+    let ends = ends(&program, 1);
+    let stopped = Instant::now();
+    program.stop().await;
+    assert_ended_in_time(&ends, 1, stopped);
+}
+
+/// Nothing but the teardown frees a blocked output, so it must not wait for the picture that
+/// is stuck in there on its way out.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_does_not_wait_for_a_test_picture_stuck_in_a_blocked_output() {
+    let gateway = Gateway::publishing();
+    let program = Program::start(&gateway).await;
+    program.switch(LEG_B.0).await.unwrap();
+    let blocked = BlockedOutput::of(&program.engine);
+    // The blocked output shows no picture of the next input, so the answer takes a while.
+    program.switch(SRT_LEG).await.unwrap();
+    let stopped = tokio::time::timeout(BOUND, program.engine.stop(None)).await;
+    let state = program.engine.inner.lock().state;
+    // A teardown that waits for the output after all can end now.
+    drop(blocked);
+    assert_eq!(state, StreamState::Idle, "{stopped:?}");
 }

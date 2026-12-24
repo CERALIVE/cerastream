@@ -52,14 +52,16 @@ impl IpcServer {
 
         loop {
             let watch_close = inflight.as_ref().is_some_and(|call| call.watch_close);
-            let switching = inflight.as_ref().is_some_and(|entry| entry.call.switch);
+            let switching = inflight
+                .as_ref()
+                .and_then(|entry| entry.call.switch.clone());
             // Dispatch remains serial, and a hydration is part of its subscribe, as in
             // base. Prepare and scoped Start read ahead so EOF can revoke a
             // reservation before insertion or use. A switch that waits for its picture
             // steps aside. Reading waits only for a backlog of replies the peer has not read.
             let reading = !outbox.closing()
                 && (watch_close
-                    || ((inflight.is_none() || switching)
+                    || ((inflight.is_none() || switching.is_some())
                         && !outbox.hydrating()
                         && !outbox.backlogged()));
             let stall = self
@@ -71,8 +73,8 @@ impl IpcServer {
                 // included, wins over an expired deadline, and a Stop is read at once.
                 biased;
                 line = async {
-                    if switching {
-                        self.overtakes_switch().await;
+                    if let Some(input) = &switching {
+                        self.overtakes_switch(input).await;
                     }
                     if !watch_close {
                         if let Some(raw) = read_ahead.pop_front() {
@@ -178,9 +180,9 @@ impl IpcServer {
 
     /// Let the running switch go first. Only one that then waits for its picture is
     /// overtaken, by a newer choice or a Stop: for any other this never returns.
-    async fn overtakes_switch(&self) {
+    async fn overtakes_switch(&self, input: &str) {
         tokio::task::yield_now().await;
-        if !self.engine.switch_waiting() {
+        if !self.engine.switch_waiting(input) {
             std::future::pending::<()>().await;
         }
     }

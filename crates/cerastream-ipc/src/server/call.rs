@@ -20,8 +20,8 @@ pub(super) struct Call {
     pub(super) capabilities_call: bool,
     /// A `stop`: its reply ends one hold on optional lines.
     pub(super) stop: bool,
-    /// A `switch-input`: it can leave the lane while it waits for its picture.
-    pub(super) switch: bool,
+    /// The input of a `switch-input`: it can leave the lane while it waits for its picture.
+    pub(super) switch: Option<Arc<str>>,
 }
 
 /// The one dispatch a connection may have running, held so the connection's
