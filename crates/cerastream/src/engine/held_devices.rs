@@ -579,12 +579,17 @@ impl Engine {
 /// class entry to start from and answered `None` — and letting that win erases
 /// the group of the very camera the engine is streaming from, unbinding Auto
 /// audio from its ALSA card mid-session.
+///
+/// A held camera's number is free, though, and the kernel can give it to the next
+/// camera plugged in. That one keeps its own row, with nothing carried into it. A
+/// number names one row, so the held camera has none meanwhile.
 pub(crate) fn merge_held(
     mut present: Vec<DiscoveredDevice>,
     held: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
     for device in held {
         match present.iter_mut().find(|p| p.id == device.id) {
+            Some(fresh) if another_camera(fresh, device) => {}
             Some(fresh) => {
                 carry_physical_identity(fresh, device);
                 carry_mode_ladders(fresh, device);
@@ -614,6 +619,16 @@ fn drop_renumbered(
 ) -> Vec<DiscoveredDevice> {
     present.retain(|row| !known.iter().any(|camera| renumbered(row, camera)));
     present
+}
+
+/// Whether `row`, which has `camera`'s number, is another camera: another model, or on
+/// another USB port. A row that names no port does not tell: its node was going away
+/// when discovery read it.
+fn another_camera(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
+    let port = row.physical_group_id.as_deref();
+    let held = camera.physical_group_id.as_deref();
+    uvc_device_selector(row) != uvc_device_selector(camera)
+        || (port.is_some() && held.is_some() && !same_physical_group(port, held))
 }
 
 /// Whether `row` is `camera` under a new number.
@@ -802,6 +817,39 @@ mod tests {
         camera.platform_hints.vendor_id = Some("2ca3".into());
         camera.platform_hints.product_id = Some(product.into());
         camera
+    }
+
+    /// The number of a camera the engine has open is free for the next one plugged in.
+    /// Only a row that can still be the held camera gets what a re-read lost.
+    #[test]
+    fn only_the_held_cameras_own_row_gets_its_port_and_formats() {
+        let two = "/dev/video2";
+        let held = [plugged(two, "usb:5-1", "0023").with_caps_entries(dual_format_entries())];
+        let h265 = vec![CapsEntry::new("video/x-h265")];
+        let no_port = DiscoveredDevice {
+            physical_group_id: None,
+            ..plugged(two, "usb:5-1", "0023")
+        };
+        for (case, row) in [
+            ("no port and no formats", no_port),
+            ("no formats", plugged(two, "usb:5-1", "0023")),
+        ] {
+            assert_eq!(
+                merge_held(vec![row], &held),
+                held,
+                "the held camera, {case}"
+            );
+        }
+        for (case, row) in [
+            ("another model", plugged(two, "usb:7-1", "0044")),
+            ("another model on its port", plugged(two, "usb:5-1", "0044")),
+            ("its twin on another port", plugged(two, "usb:7-1", "0023")),
+            ("no USB camera", DiscoveredDevice::video("HDMI", two)),
+        ] {
+            for row in [row.clone(), row.with_caps_entries(h265.clone())] {
+                assert_eq!(merge_held(vec![row.clone()], &held), [row], "{case}");
+            }
+        }
     }
 
     #[test]
