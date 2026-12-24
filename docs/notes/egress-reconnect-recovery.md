@@ -113,11 +113,14 @@ Longest viewer gap in seconds per run, comparing `78cc04e6` with `c62be580`:
 
 The new code kept the original publisher in all nine 2 s cuts. The old
 code replaced it every time. Both reconnected on every 12 s cut.
+In the third run with one of two links cut, the new code showed small
+damaged spots until the next keyframe. The picture kept moving.
+
 After a 2 s cut on the only SRTLA link, the picture returned with damaged
 blocks until the next keyframe (one every 2 s). It was clean about 4 s
 after the cut ended with the new code, compared with 10 s before.
 
-Seconds from cut onset until the bitrate target returned to 5400 kbit/s:
+Seconds from cut onset until the bitrate target first returned to 5400 kbit/s:
 
 | Cut | Before | New code |
 | --- | --- | --- |
