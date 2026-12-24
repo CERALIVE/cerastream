@@ -25,6 +25,8 @@ use crate::engine::platform_plan::PlatformPlan;
 use crate::engine::preview_publish::build_idle_preview_pipeline;
 use crate::engine::STANDBY_LEG_ID;
 
+#[path = "mjpeg_activation.rs"]
+mod mjpeg_activation;
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
 #[path = "replug_start.rs"]
@@ -61,6 +63,10 @@ struct Bus {
     /// Runs once, when this camera element (by index) is built: after the last
     /// check a leg's probe makes, before that element is activated.
     on_build: Option<(usize, Hook)>,
+    /// Runs once, when this camera element (by count) leaves NULL. The program's do so
+    /// after the last check, before any of them opens its camera.
+    on_ready: Option<(usize, Hook)>,
+    ready: usize,
     /// Runs once, when the transport connects: legs built, not yet opened.
     on_connect: Option<Hook>,
     transport_stops: usize,
@@ -160,6 +166,14 @@ pub(super) fn on_close(open: usize, change: impl FnOnce() + Send + 'static) {
 
 pub(super) fn on_build(element: usize, change: fn()) {
     BUS.lock().as_mut().unwrap().on_build = Some((element, Box::new(change)));
+}
+
+/// The file `device` names on a bench that has device files.
+pub(super) fn device_file(device: &str) -> Option<PathBuf> {
+    let files = BUS.lock().as_ref()?.root.join("dev");
+    files
+        .is_dir()
+        .then(|| files.join(device.trim_start_matches("/dev/")))
 }
 
 fn root() -> PathBuf {
@@ -289,6 +303,12 @@ fn unplug_a() {
     a_leaves_the_bus();
 }
 
+/// C, at 7-1, unplugged.
+fn unplug_c() {
+    std::fs::remove_file(root().join("sys/bus/usb/devices/7-1")).unwrap();
+    a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+}
+
 /// C, at 7-1, re-enumerated on its port at a new address.
 fn renumber_c() {
     std::fs::write(root().join("sys/devices/usb7/7-1/devnum"), "5\n").unwrap();
@@ -314,7 +334,7 @@ fn a_reports_another_product() {
 /// A unplugged and its twin plugged into the same port at the same address: only the
 /// kernel's device object is new. It exists before A's is gone, so it cannot reuse
 /// A's inode.
-fn replace_a_by_twin() {
+pub(super) fn replace_a_by_twin() {
     let usb5 = root().join("sys/devices/usb5");
     let twin = usb5.join("twin");
     std::fs::create_dir_all(twin.join("5-1:1.0")).unwrap();
@@ -376,6 +396,26 @@ mod camera {
             self.index.lock().to_value()
         }
 
+        // Fixed orientation needs an explicit plugin verdict before the probe.
+        fn signals() -> &'static [glib::subclass::Signal] {
+            use cerastream_core::sources::DELIVERABLE_FILTER_SIGNAL;
+            use glib::subclass::Signal;
+            static SIGNALS: std::sync::OnceLock<Vec<Signal>> = std::sync::OnceLock::new();
+            SIGNALS.get_or_init(|| {
+                vec![Signal::builder(DELIVERABLE_FILTER_SIGNAL)
+                    .param_types([
+                        gst::Caps::static_type(),
+                        u32::static_type(),
+                        u32::static_type(),
+                    ])
+                    .return_type::<gst::Caps>()
+                    .run_last()
+                    .action()
+                    .class_handler(|args| Some(args[1].clone()))
+                    .build()]
+            })
+        }
+
         fn constructed(&self) {
             self.parent_constructed();
             // The clock that paces the camera: one tiny frame per access unit.
@@ -424,6 +464,12 @@ mod camera {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::NullToReady {
+                super::run_hook(|bus| {
+                    bus.ready += 1;
+                    take_at(&mut bus.on_ready, bus.ready - 1)
+                });
+            }
             if step == gst::StateChange::ReadyToPaused {
                 let index = self.index.lock().clone();
                 let (open, port) = super::open(index.as_deref());
@@ -1107,6 +1153,75 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
         }
     }
     assert_eq!(outcomes, expected);
+}
+
+/// The device list holds microphones too. One named as the camera is no camera at all,
+/// and must not open whichever USB camera comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_microphone_named_as_the_camera_opens_none() {
+    if !in_own_process(
+        module_path!(),
+        "a_microphone_named_as_the_camera_opens_none",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let engine = engine_with(&fixture, vec![a.clone()]);
+    let microphone = DiscoveredDevice::audio("Fixture mic", "hw:4,0")
+        .with_alsa_card_id("Mic4")
+        .with_id("hw:CARD=Mic4");
+    fixture.list_card(&engine, microphone);
+    let mut params = uvc_start(&a, "fixed", Some("off"));
+    params.input_id = Some("hw:CARD=Mic4".into());
+    let started = engine.start(params).await;
+    assert!(
+        matches!(&started, Err(EngineError::DeviceNotFound(id)) if id == "hw:CARD=Mic4"),
+        "{started:?}"
+    );
+    assert!(engine.inner.lock().session.is_none());
+    // An open without an address takes the first camera on the bus.
+    assert!(selectors().iter().all(Option::is_some), "{:?}", selectors());
+}
+
+/// The last check has passed and the program is opening its cameras. Unplugging the
+/// unused one now is that camera's own loss: A streams and C stays rejoinable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spare_unplugged_at_its_own_open_never_fails_the_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_spare_unplugged_at_its_own_open_never_fails_the_pick",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let c = h265_camera();
+    let engine = Arc::new(engine_with(&fixture, vec![a.clone(), c]));
+    let (sent, payload) = tokio::sync::oneshot::channel();
+    {
+        let mut bus = BUS.lock();
+        let bus = bus.as_mut().unwrap();
+        bus.first_payload = Some(sent);
+        // One probe of each camera came first.
+        bus.on_ready = Some((2, Box::new(unplug_c)));
+    }
+    let started = engine.start(uvc_start(&a, "fixed", Some("off"))).await;
+    assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
+    assert_eq!(started.unwrap().state, StreamState::Streaming);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    assert_eq!(waiting(&engine).0, [C]);
+    let sent = tokio::time::timeout(Duration::from_secs(3), payload).await;
+    assert!(sent.unwrap().unwrap() > 0);
+    // A probe of each, the open C failed, and one more of A without C: a USB camera
+    // can refuse a needless quick reopen.
+    let once_more = [Some("5-1"), Some("7-1"), Some("5-1"), None, Some("5-1")];
+    assert_eq!(opened_ports(), once_more);
+    engine.stop(None).await.unwrap();
+    engine
+        .teardown_bounded(Duration::from_secs(10))
+        .await
+        .expect("both cameras close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

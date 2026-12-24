@@ -56,6 +56,9 @@ labels pass through unchanged. The sample deadline stays the same.
 Other JPEG sources do not use this check.
 See `crates/cerastream-core/tests/mjpeg_open.rs`.
 
+Program launch also checks [which camera opened](agents/picture.md) at
+READY. A valid JPEG alone cannot establish device identity.
+
 ALSA input strings are classified once as either physical-card addresses or opaque
 plugin PCMs. Card addresses continue to use registry identity and `/proc/asound`
 hotplug reconciliation. Opaque addresses such as

@@ -480,8 +480,14 @@ impl Engine {
                 let _attach = rejoin
                     .map(|job| job.next::<op::Attach>("rejoin-attach"))
                     .transpose()?;
-                realize_capture_leg_into(pipeline, target, &spec, index)
-                    .map(ProbedCaptureLeg::Playable)
+                let leg = realize_capture_leg_into(pipeline, target, &spec, index)?;
+                if let Some(graph) =
+                    super::launch_watch::watch(pipeline).filter(|_| rejoin.is_none())
+                {
+                    let node = super::play_state::NodeCamera::of(device, &leg.elements);
+                    graph.nodes.lock().extend(node);
+                }
+                Ok(ProbedCaptureLeg::Playable(leg))
             }
         }
     }

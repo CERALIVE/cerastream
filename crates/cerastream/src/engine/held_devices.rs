@@ -162,9 +162,10 @@ impl Session {
             .collect()
     }
 
-    /// A launch's last check before the program opens its cameras: the probe, and
-    /// then the transport connect, ran since each was resolved. A verified camera
-    /// that has left its attachment is refused here as `source-changed`, and the
+    /// A launch's last check before the program plays: the probe, and then the
+    /// transport connect, ran since each camera was resolved. A verified camera that
+    /// has left its attachment, or whose node opened another one
+    /// ([`super::play_state::open_nodes`]), is refused here as `source-changed`, and the
     /// launch ends as if its probe had refused it: the camera waits in the order one
     /// refusal pass over the same cameras gives (which one leaves standby first
     /// follows from it), and the camera the operator intends, the codec reported, the
@@ -190,10 +191,14 @@ impl Session {
                 "left its verified USB attachment",
             ));
         }
+        let unproved = super::play_state::unproved(&self.picture.graph);
         let moved: Vec<String> = self
             .legs
             .iter()
-            .filter(|leg| leg.held_device.as_deref().is_some_and(attachment_moved))
+            .filter(|leg| {
+                leg.held_device.as_deref().is_some_and(attachment_moved)
+                    || unproved.contains(&leg.id)
+            })
             .map(|leg| leg.id.clone())
             .collect();
         // The placeholder used to assemble a graph is never program content.
@@ -374,21 +379,26 @@ impl Engine {
             .is_some_and(|row| stable_identity(row) == stable_identity(device))
     }
 
-    /// The cameras a graph can be built from, in discovery's order: its rows, plus,
-    /// when the graph replaces a live one, those that were here before. Only opening
-    /// one again can tell whether it is still there.
+    /// The cameras a graph can be built from, in discovery's order: its rows, plus those
+    /// a fresh Start picked or, when the graph replaces a live one, that were here
+    /// before. Only opening one again can tell whether it is still there.
     pub(super) fn build_cameras(&self) -> Vec<DiscoveredDevice> {
         let mut present = capture_video_devices(&self.device_registry_guard());
         let inner = self.inner.lock();
-        // A fresh Start must check the attachment it held, not a replacement
-        // that discovery published under the same node while it was closing.
-        if let [held] = inner.rebuild_cameras.as_slice() {
-            if held.usb_attachment.is_some() && inner.launching() {
-                present
-                    .retain(|row| row.id != held.id || row.usb_attachment == held.usb_attachment);
-            }
-        }
-        put_back(present, &inner.rebuild_cameras)
+        // A fresh Start must check the unit it picked, not a replacement that
+        // discovery published under the same node since.
+        present.retain(|row| inner.still_picked(row));
+        let picked = inner
+            .start_picks
+            .iter()
+            .filter(|pick| pick.listed && present.iter().all(|row| row.id != pick.row.id));
+        let known: Vec<_> = inner
+            .rebuild_cameras
+            .iter()
+            .chain(picked.map(|pick| &pick.row))
+            .cloned()
+            .collect();
+        put_back(present, &known)
     }
 
     /// The cameras a Start builds its legs from, in discovery's order: [`Self::build_cameras`],

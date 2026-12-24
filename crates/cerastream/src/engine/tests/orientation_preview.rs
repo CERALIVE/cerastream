@@ -6,6 +6,15 @@ use cerastream_core::preview::{
 use gstreamer::{glib, subclass::prelude::*};
 
 static OPENS: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PROGRAM_OPEN: parking_lot::Mutex<Option<fn() -> std::fs::File>> =
+    parking_lot::Mutex::new(None);
+/// Runs just before the program, not its probe, opens this node.
+type NodeChange = (&'static str, fn());
+pub(super) static AT_PROGRAM_OPEN: parking_lot::Mutex<Option<NodeChange>> =
+    parking_lot::Mutex::new(None);
+static NODE_OPENS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// Send raw pictures, as a USB capture stick does.
+pub(super) static RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RECORDING: std::sync::OnceLock<super::recorded_camera::Recording> =
     std::sync::OnceLock::new();
 static REQUESTS: parking_lot::Mutex<Vec<(u32, u32, f64)>> = parking_lot::Mutex::new(Vec::new());
@@ -18,6 +27,8 @@ mod camera {
     #[derive(Default)]
     pub struct Camera {
         native: parking_lot::Mutex<Option<String>>,
+        device: parking_lot::Mutex<Option<String>>,
+        opened: parking_lot::Mutex<Option<std::fs::File>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for Camera {
@@ -28,15 +39,30 @@ mod camera {
     impl ObjectImpl for Camera {
         fn properties() -> &'static [glib::ParamSpec] {
             static PROPS: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
-            PROPS.get_or_init(|| vec![glib::ParamSpecString::builder("device").build()])
+            PROPS.get_or_init(|| {
+                vec![
+                    glib::ParamSpecString::builder("device").build(),
+                    glib::ParamSpecInt::builder("device-fd").read_only().build(),
+                ]
+            })
         }
         fn set_property(&self, _: usize, value: &glib::Value, _: &glib::ParamSpec) {
+            let id = value.get::<Option<String>>().unwrap();
             if strict::MODES.get().is_some() {
-                let id = value.get::<String>().unwrap();
-                *self.native.lock() = Some(strict::native(&id));
+                *self.native.lock() = Some(strict::native(id.as_deref().unwrap()));
             }
+            *self.device.lock() = id;
         }
-        fn property(&self, _: usize, _: &glib::ParamSpec) -> glib::Value {
+        fn property(&self, _: usize, spec: &glib::ParamSpec) -> glib::Value {
+            if spec.name() == "device-fd" {
+                use std::os::fd::AsRawFd;
+                return self
+                    .opened
+                    .lock()
+                    .as_ref()
+                    .map_or(-1, AsRawFd::as_raw_fd)
+                    .to_value();
+            }
             None::<String>.to_value()
         }
         fn constructed(&self) {
@@ -46,6 +72,16 @@ mod camera {
                 .build()
                 .unwrap();
             let bin = self.obj();
+            if RAW.load(Ordering::SeqCst) {
+                bin.add(&source).unwrap();
+                let pad = gst::GhostPad::from_template_with_target(
+                    &bin.pad_template("src").unwrap(),
+                    &source.static_pad("src").unwrap(),
+                )
+                .unwrap();
+                bin.add_pad(&pad).unwrap();
+                return;
+            }
             let recordings = RECORDING
                 .get()
                 .map(|one| vec![one.clone()])
@@ -93,7 +129,7 @@ mod camera {
                     "src",
                     gst::PadDirection::Src,
                     gst::PadPresence::Always,
-                    &"image/jpeg".parse::<gst::Caps>().unwrap(),
+                    &"image/jpeg; video/x-raw".parse::<gst::Caps>().unwrap(),
                 )
                 .unwrap()]
             })
@@ -102,6 +138,15 @@ mod camera {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::NullToReady && OPENS.load(Ordering::SeqCst) == 1 {
+                let hook = PROGRAM_OPEN.lock().take();
+                if let Some(open) = hook {
+                    *self.opened.lock() = Some(open());
+                }
+            }
+            if step == gst::StateChange::NullToReady && self.opened.lock().is_none() {
+                self.open_node()?;
+            }
             if step == gst::StateChange::ReadyToPaused {
                 // Like the device, reject an unsupported tuple on activation,
                 // not while the graph is still linking the source pad.
@@ -112,6 +157,9 @@ mod camera {
                         .set_property_from_str("caps", caps);
                 }
                 OPENS.fetch_add(1, Ordering::SeqCst);
+                if RAW.load(Ordering::SeqCst) {
+                    return self.parent_change_state(step);
+                }
                 let caps = self
                     .obj()
                     .static_pad("src")
@@ -129,12 +177,41 @@ mod camera {
         }
     }
     impl BinImpl for Camera {}
+    impl Camera {
+        /// Like `v4l2src`: whichever camera has the node now, or an error.
+        fn open_node(&self) -> Result<(), gst::StateChangeError> {
+            let Some(device) = self.device.lock().clone() else {
+                return Ok(());
+            };
+            let Some(node) = super::super::camera_identity::device_file(&device) else {
+                return Ok(());
+            };
+            let again = {
+                let mut opens = NODE_OPENS.lock();
+                let again = opens.contains(&device);
+                opens.push(device.clone());
+                again
+            };
+            let change = again
+                .then(|| AT_PROGRAM_OPEN.lock().take_if(|(at, _)| *at == device))
+                .flatten();
+            if let Some((_, change)) = change {
+                change();
+            }
+            let opened = std::fs::File::open(node).map_err(|error| {
+                gst::element_imp_error!(self, gst::ResourceError::NotFound, ["{device}: {error}"]);
+                gst::StateChangeError
+            })?;
+            *self.opened.lock() = Some(opened);
+            Ok(())
+        }
+    }
 }
 glib::wrapper! {
     pub struct Mjpeg(ObjectSubclass<camera::Camera>) @extends gst::Bin,gst::Element,gst::Object;
 }
 
-fn isolated() -> bool {
+pub(super) fn isolated() -> bool {
     const CHILD: &str = "CERASTREAM_ORIENT_JPEG";
     if std::env::var_os(CHILD).is_some() {
         gst::init().unwrap();

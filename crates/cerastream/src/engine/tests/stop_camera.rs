@@ -1044,15 +1044,17 @@ fn swap_in(cameras: &Cameras, id: &str) -> cerastream_ipc::messages::ChangeConfi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_activation_check_degrades_a_moved_secondary_and_fails_a_moved_primary() {
     use crate::engine::capture_resilience::StartOrigin;
+    use crate::engine::play_state::NodeCamera;
     use cerastream_ipc::error::{CaptureCauseEntry, EngineError};
     let mut outcomes = Vec::new();
     let mut expected = Vec::new();
-    for moved_primary in [false, true] {
+    // Through libuvc at its USB address, or through a node another camera now has.
+    for (moved_primary, node) in [(false, false), (true, false), (false, true), (true, true)] {
         let layout = json!({"layout":"pip-top-right"});
         let cameras = Cameras::on(HardwareKind::Generic, true, source(), layout);
         let (primary, secondary) = (cameras.primary.id.clone(), cameras.secondary.id.clone());
         let target = if moved_primary { &primary } else { &secondary };
-        let mut moved = DiscoveredDevice::video(target, "/dev/video9");
+        let mut moved = DiscoveredDevice::video("Moved", "/dev/video9").with_id(target);
         // No device object at any port has this inode: the attachment never stands.
         moved.usb_attachment = Some(UsbAttachment {
             port: "usb:5-1".into(),
@@ -1063,8 +1065,14 @@ async fn the_activation_check_degrades_a_moved_secondary_and_fails_a_moved_prima
         let outcome = {
             let mut inner = cameras.engine.inner.lock();
             let session = inner.session.as_mut().unwrap();
-            for leg in session.legs.iter_mut().filter(|leg| &leg.id == target) {
-                leg.held_device = Some(Box::new(moved.clone()));
+            if node {
+                let source = gst::ElementFactory::make("v4l2src").build().unwrap();
+                let opened = NodeCamera::of(&moved, &[source]).unwrap();
+                session.picture.graph.nodes.lock().push(opened);
+            } else {
+                for leg in session.legs.iter_mut().filter(|leg| &leg.id == target) {
+                    leg.held_device = Some(Box::new(moved.clone()));
+                }
             }
             for id in [&primary, &secondary] {
                 session.switch_engine.add_source(id).unwrap();

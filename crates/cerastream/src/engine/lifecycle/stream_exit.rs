@@ -24,6 +24,8 @@ impl Engine {
             inner.intent.clear_transaction();
             inner.intent.projection_diverged = false;
             inner.cancel_capture_transition();
+            // A Start waiting for discovery has no stream identity to stop yet.
+            inner.untargeted_stops += 1;
             let target = inner.current_stream().map(|(id, _)| id);
             inner.record_untargeted_stop();
             if let Some(record) = inner.current_record() {

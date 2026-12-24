@@ -8,6 +8,20 @@ This boundary precedes metrics, encoding and the preview split. A previously
 admitted picture can finish after a switch. Neither that picture nor a
 buffer waiting inside the selector can prove the next choice.
 
+**Cameras opened through a node [EXISTS, host tests only].** `/dev/videoN`
+names whichever camera has it at that moment. After the transport connects,
+`play_state::open_nodes` opens each MJPEG or USB raw source on its own at
+READY. `Session::refuse_moved_cameras` then compares the open `device-fd`
+with the kernel's entry and the USB unit each leg was built from. It decides
+as for a libuvc camera that moved: refuse the pick, drop a spare or a layout's
+second camera until it rejoins, reselect for an automatic Start or a live
+rebuild. Nothing plays before that.
+
+A libuvc source opens its exact USB address later, at PAUSED. If an unused
+one fails there, `Watch::set_aside_lost` takes it out and the rest play.
+A layout has no selector to fall back on: losing its second libuvc camera
+in that last step still fails the Start.
+
 `engine/program_map.rs` completes the local mux's opening PMTs before
 the appsink callback. Use the bound video PID and codec and the linked
 AAC or stereo Opus pads. Do not wait for sound or change the mux clock:

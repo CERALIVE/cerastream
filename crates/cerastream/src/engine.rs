@@ -696,6 +696,10 @@ pub(crate) struct Inner {
     /// those the old graph held through libuvc. Discovery lists one of these again
     /// only after the new graph has looked for it. Empty when no change is in flight.
     rebuild_cameras: Vec<DiscoveredDevice>,
+    /// The cameras the fresh Start in flight holds to the units it was asked for.
+    start_picks: Vec<lifecycle::Pick>,
+    /// Counts untargeted Stops, for a Start that has no identity to stop yet.
+    untargeted_stops: u64,
     /// What the change in flight carries over from the stream it replaces. Empty when
     /// no change is in flight.
     rebuild: held_devices::Rebuild,
@@ -807,6 +811,8 @@ pub struct Engine {
     #[cfg(test)]
     start_validation_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
+    listing_wait: Mutex<Option<tokio::sync::oneshot::Sender<Option<StartAttemptId>>>>,
+    #[cfg(test)]
     start_meter_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     start_commit_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
@@ -895,6 +901,8 @@ impl Engine {
                 proofs: lifecycle::Proofs::default(),
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
+                start_picks: Vec::new(),
+                untargeted_stops: 0,
                 rebuild: held_devices::Rebuild::default(),
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
@@ -935,6 +943,8 @@ impl Engine {
             prepare_insert_barrier: Mutex::new(None),
             #[cfg(test)]
             start_validation_barrier: Mutex::new(None),
+            #[cfg(test)]
+            listing_wait: Mutex::new(None),
             #[cfg(test)]
             start_meter_barrier: Mutex::new(None),
             #[cfg(test)]

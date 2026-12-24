@@ -41,6 +41,7 @@ use super::{Engine, Inner, Session};
 
 mod failed_launch;
 mod handoff;
+pub(super) use handoff::Pick;
 mod projection;
 mod stream_exit;
 
@@ -145,29 +146,26 @@ fn start_notices(session: &Session) -> Vec<Event> {
         .collect()
 }
 
-async fn play_graph(
+/// One native step of `pipeline` off the async worker, run by the owner of its
+/// verified microphones when it has them. Returns when the graph must be playing.
+async fn graph_step(
     pipeline: gst::Pipeline,
     verified: Option<Arc<super::mic_routes::CaptureRelease>>,
-    cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
-    selection: Option<(gst::Element, gst::Pad)>,
+    step: impl FnOnce(&gst::Element) -> Result<(), EngineError> + Send + 'static,
 ) -> Result<Instant, EngineError> {
     tokio::task::spawn_blocking(move || {
-        let request = move |pipeline: &gst::Element| {
-            super::play_state::request(pipeline, selection, cancel.as_deref())
-        };
         let Some(verified) = verified else {
-            request(pipeline.upcast_ref())?;
+            step(pipeline.upcast_ref())?;
             return Ok(Instant::now() + Duration::from_secs(5));
         };
         let due = verified.deadline(Duration::from_secs(5));
-        verified.retain(&pipeline);
         #[cfg(test)]
-        verified.timing.note("begin graph PLAYING");
+        verified.timing.note("begin graph step");
         verified
-            .transition_until(&pipeline, due, request)
+            .transition_until(&pipeline, due, step)
             .unwrap_or_else(|| {
                 #[cfg(test)]
-                verified.timing.note("graph PLAYING missing receipt");
+                verified.timing.note("graph step missing receipt");
                 Err(super::mic_routes::unavailable())
             })?;
         Ok(due)
@@ -176,17 +174,34 @@ async fn play_graph(
     .map_err(|error| EngineError::Internal(format!("play task failed: {error}")))?
 }
 
+/// A path names whichever camera has the node now, an open file only one. Opening those
+/// cameras first lets the launch's last check judge what the program will read.
+async fn open_node_cameras(
+    graph: Arc<super::launch_watch::Watch>,
+    pipeline: gst::Pipeline,
+    verified: Option<Arc<super::mic_routes::CaptureRelease>>,
+) -> Result<(), EngineError> {
+    if graph.nodes.lock().is_empty() {
+        return Ok(());
+    }
+    let open = move |_: &gst::Element| {
+        super::play_state::open_nodes(&graph);
+        Ok(())
+    };
+    graph_step(pipeline, verified, open).await.map(drop)
+}
+
 impl Engine {
     pub(crate) async fn start_impl(
         &self,
         mut params: StartParams,
     ) -> Result<StartResult, EngineError> {
         let requested = Instant::now();
-        // Serialize against stop()/shutdown() for this whole call so neither the
+        // Serialize against stop()/shutdown() from custody on so neither the
         // build nor the offloaded connect/play can interleave with a teardown
         // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
         // below because it is a tokio (not std) guard.
-        let _lifecycle = self.lifecycle.lock().await;
+        let (_lifecycle, _picks) = self.start_custody(&params, requested, None).await?;
         self.lifecycle_jobs.check_open()?;
         self.prepare_orientation(&mut params)?;
         self.lock_output(&mut params)?;
@@ -222,7 +237,10 @@ impl Engine {
     ) -> Result<StartResult, EngineError> {
         let requested = Instant::now();
         self.inner.lock().reservations.check(&id, connection)?;
-        let _lifecycle = self.lifecycle.lock().await;
+        let (_lifecycle, _picks) = self
+            .start_custody(&params, requested, Some((&id, connection)))
+            .await
+            .inspect_err(|_| self.inner.lock().reservations.consume(&id))?;
         self.lifecycle_jobs.check_open()?;
         self.inner.lock().reservations.check(&id, connection)?;
         #[cfg(test)]
@@ -523,11 +541,18 @@ impl Engine {
             return Err(EngineError::StartCancelled);
         }
         let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
-        let on_air = self.on_air_request(params.input_id.as_deref());
-        let refused = blocking_launch_work(rebuilding, || {
-            session.refuse_moved_cameras(camera_origin, on_air.as_deref())
+        let opened = open_node_cameras(
+            Arc::clone(&session.picture.graph),
+            session.pipeline.clone(),
+            session.mic_release.clone(),
+        );
+        let checked = opened.await.and_then(|()| {
+            let on_air = self.on_air_request(params.input_id.as_deref());
+            blocking_launch_work(rebuilding, || {
+                session.refuse_moved_cameras(camera_origin, on_air.as_deref())
+            })
         });
-        if let Err(error) = refused {
+        if let Err(error) = checked {
             return Err(self.fail_built(error, session, launch).await);
         }
 
@@ -547,11 +572,14 @@ impl Engine {
                 ));
             }
             let selection = session.arm_picture(strict)?;
-            let due = play_graph(
+            if let Some(verified) = &session.mic_release {
+                verified.retain(&session.pipeline);
+            }
+            let cancel = cancel.clone();
+            let due = graph_step(
                 session.pipeline.clone(),
                 session.mic_release.clone(),
-                cancel.clone(),
-                selection,
+                move |pipeline| super::play_state::request(pipeline, selection, cancel.as_deref()),
             )
             .await?;
             self.wait_for_program(&mut session, launch, due, &cancelled)
