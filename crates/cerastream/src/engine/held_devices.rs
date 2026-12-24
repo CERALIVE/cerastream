@@ -25,6 +25,7 @@
 //! before — so a genuine unplug of the same camera while it is idle still
 //! surfaces immediately.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use cerastream_core::graph::GraphSpec;
@@ -40,7 +41,7 @@ use super::build::{finish_standby_start, initial_selection};
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
 use super::capture_rebind::{none_reached_playing, CameraEdits, CaptureRebindCtx};
 use super::capture_resilience::recovery_lanes::should_reset_on_added;
-use super::capture_resilience::StartOrigin;
+use super::capture_resilience::{taken_by_another, StartOrigin};
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::{Engine, Leg, Session};
@@ -142,6 +143,11 @@ pub(crate) fn held_for(
 pub(super) struct Rebuild {
     /// The cameras the stream had lost, each with the identity its return is matched by.
     pub(super) lost: Vec<(String, Option<String>)>,
+    /// The identity of each camera the replaced stream had a route for, by ID.
+    pub(super) identities: BTreeMap<String, Option<String>>,
+    /// The first camera of the suspended layout this stream stands in for. Only a rejoin
+    /// opens it: that times its return and moves the layout to the number it returns under.
+    pub(super) layout_primary: Option<(String, Option<String>)>,
     /// The cameras the replaced stream had open through libuvc, or had just closed. No leg
     /// holds them from its retirement until the next graph is live.
     pub(super) held: Vec<DiscoveredDevice>,
@@ -164,6 +170,11 @@ impl Rebuild {
         held.extend(session.reopening_devices());
         Self {
             lost: session.lost_cameras(),
+            identities: session
+                .rebind
+                .as_ref()
+                .map(|ctx| ctx.identities.clone())
+                .unwrap_or_default(),
             held,
             ..Self::default()
         }
@@ -494,19 +505,23 @@ impl Engine {
     /// degraded, and the ordinary rejoin brings it back. One is the camera whose loss
     /// suspended passthrough, for a rebuild that stands in for that stream; the others
     /// are the cameras the replaced stream had lost, carried by every live rebuild
-    /// whatever camera it picks.
+    /// whatever camera it picks. A stream that stands in for a layout opens neither its
+    /// first camera nor one listed under a new number, unless it is `picked`: a camera
+    /// can share its identity with a twin.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
+        picked: Option<&str>,
         cameras: &[DiscoveredDevice],
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
-        let (suspended, carried) = {
+        let (suspended, carried, primary) = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_ref();
             let camera = camera.filter(|_| origin == StartOrigin::Internal);
             (
                 camera.map(|camera| camera.id.clone()),
                 inner.rebuild.lost.clone(),
+                inner.rebuild.layout_primary.clone(),
             )
         };
         let mut lost: Vec<(String, Option<String>)> = cameras
@@ -516,15 +531,34 @@ impl Engine {
             })
             .map(|camera| (camera.id.clone(), stable_identity(camera)))
             .collect();
+        let layout = primary.is_some();
+        let same = |camera: &DiscoveredDevice, identity: &Option<String>| {
+            identity.is_some() && stable_identity(camera) == *identity
+        };
         // A camera listed again, under any ID, is opened as itself instead.
+        let waiting: Vec<_> = primary.iter().chain(&carried).cloned().collect();
         let listed = |(id, identity): &(String, Option<String>)| {
             cameras.iter().any(|camera| {
-                &camera.id == id || (identity.is_some() && stable_identity(camera) == *identity)
+                if &camera.id == id {
+                    !layout || !taken_by_another(&stable_identity(camera), identity, &waiting)
+                } else {
+                    !layout && same(camera, identity)
+                }
             })
         };
-        lost.extend(carried.into_iter().filter(|camera| !listed(camera)));
+        let carried = carried.iter().filter(|camera| !listed(camera)).cloned();
+        for camera in primary.iter().cloned().chain(carried) {
+            if lost.iter().all(|(id, _)| *id != camera.0) {
+                lost.push(camera);
+            }
+        }
         let mut open = cameras.to_vec();
-        open.retain(|camera| lost.iter().all(|(id, _)| *id != camera.id));
+        open.retain(|camera| {
+            lost.iter().all(|(id, identity)| {
+                let moved = layout && picked != Some(&camera.id) && same(camera, identity);
+                *id != camera.id && !moved
+            })
+        });
         (lost, open)
     }
 

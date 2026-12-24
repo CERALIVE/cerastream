@@ -169,6 +169,9 @@ pub(crate) struct IntentState {
     /// The camera whose loss suspended passthrough, as last seen. Discovery lists it
     /// neither while it is unplugged nor just after the stand-in stream closes it.
     pub(super) suspended_camera: Option<Box<DiscoveredDevice>>,
+    /// The first camera of a suspended layout, with the identity its return is matched by.
+    /// It outlives a failed resume, whose safe harbor knows no camera.
+    pub(super) suspended_primary: Option<(String, Option<String>)>,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
@@ -188,6 +191,7 @@ impl IntentState {
         self.resume_attempts = 0;
         self.suspended_input_id = None;
         self.suspended_camera = None;
+        self.suspended_primary = None;
         self.projection_diverged = false;
         self.unconfirmed = false;
     }
@@ -201,6 +205,7 @@ impl IntentState {
         self.suspension = None;
         self.suspended_input_id = None;
         self.suspended_camera = None;
+        self.suspended_primary = None;
     }
 
     /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any

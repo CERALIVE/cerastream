@@ -337,7 +337,7 @@ impl Session {
         ))
     }
 
-    /// The composition primary rejoined: clear the latch and queue the
+    /// The composition primary, known as `route_id`, rejoined: clear the latch and queue the
     /// secondary for rebuild.
     ///
     /// The secondary is rebuilt even though it never failed. Its aggregator pad is
@@ -346,10 +346,10 @@ impl Session {
     /// task already stopped on that flow return, so without a rebuild the
     /// composition re-refuses the very next frame. It is degraded SILENTLY: this
     /// is part of the primary's recovery, not an independent capture failure.
-    fn resume_composition(&mut self, rejoined: &str, edits: &mut CameraEdits) {
+    fn resume_composition(&mut self, route_id: &str, edits: &mut CameraEdits) {
         let secondary = match self.composition.as_mut() {
             Some(composition)
-                if composition.is_down() && composition.primary_input_id == rejoined =>
+                if composition.is_down() && composition.primary_input_id == route_id =>
             {
                 composition.mark_up();
                 composition.secondary_input_id.clone()
@@ -790,6 +790,10 @@ impl Engine {
                 session.plan_failover(edits);
             }
 
+            self.set_aside_taken(&mut inner, &present);
+            let Some(session) = inner.session.as_mut() else {
+                return (notices, work);
+            };
             let present_identity: Vec<(String, Option<String>)> = present
                 .iter()
                 .map(|d| (d.id.clone(), stable_identity(d)))
@@ -998,12 +1002,21 @@ impl Session {
             .flatten()
     }
 
-    /// The cameras this stream lost, each with the identity its return is matched by.
-    /// A composition hands over none: its own suspend and resume bring them back.
-    pub(super) fn lost_cameras(&self) -> Vec<(String, Option<String>)> {
-        if self.composition.is_some() {
-            return Vec::new();
+    /// The lost camera `from` waits under the ID `to` from now on.
+    fn rename_waiting(&mut self, from: &str, to: &str) {
+        for id in self.degraded_inputs.iter_mut().filter(|id| *id == from) {
+            to.clone_into(id);
         }
+        if let Some(target) = self.capture_targets.remove(from) {
+            self.capture_targets.insert(to.to_owned(), target);
+        }
+        if let Some(ctx) = self.rebind.as_mut() {
+            ctx.rename_route(from, to);
+        }
+    }
+
+    /// The cameras this stream lost, each with the identity its return is matched by.
+    pub(super) fn lost_cameras(&self) -> Vec<(String, Option<String>)> {
         let lost = self.degraded_inputs.iter();
         lost.map(|id| (id.clone(), self.remembered_identity(id)))
             .collect()

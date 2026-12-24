@@ -638,7 +638,8 @@ impl Engine {
                 let first = || cameras.first().map(|device| device.id.as_str());
                 let selected = owner.as_deref().or_else(first);
                 let picked = params.input_id.as_deref().or_else(first);
-                let (lost, devices) = self.split_lost(camera_origin, &cameras);
+                let (lost, devices) =
+                    self.split_lost(camera_origin, params.input_id.as_deref(), &cameras);
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
                     intent,

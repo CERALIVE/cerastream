@@ -1,0 +1,334 @@
+//! The cameras of a live layout are lost and return, the first one under its old number or
+//! under another one. An ID follows the number, so the layout has to follow it too.
+
+use super::*;
+use crate::engine::composition_suspend::RESUME_STABLE_DWELL_MS;
+use crate::engine::held_devices::Rebuild;
+
+const IDS: [&str; 2] = ["a-cam", "a-renumbered"];
+
+fn first(id: &str) -> DiscoveredDevice {
+    DiscoveredDevice {
+        serial: Some("FIRST".into()),
+        ..camera(id, "image/jpeg")
+    }
+}
+
+fn second(id: &str) -> DiscoveredDevice {
+    DiscoveredDevice {
+        serial: Some("SECOND".into()),
+        ..camera(id, "image/jpeg")
+    }
+}
+
+/// A live layout of a-cam and b-cam, on proven settings.
+fn layout() -> Matrix {
+    let mut matrix = Matrix::streaming(vec![first("a-cam"), second("b-cam")], "a-cam");
+    matrix.composition();
+    let running = matrix.engine.inner.lock().current_params.clone().unwrap();
+    matrix.engine.force_known_good(running);
+    matrix
+}
+
+fn legs(matrix: &Matrix) -> Vec<String> {
+    let inner = matrix.engine.inner.lock();
+    let legs = &inner.session.as_ref().unwrap().legs;
+    let mut ids: Vec<_> = legs.iter().filter(|leg| leg.is_capture).collect();
+    ids.sort_by(|left, right| left.id.cmp(&right.id));
+    ids.iter().map(|leg| leg.id.clone()).collect()
+}
+
+#[test]
+fn a_first_camera_back_within_the_grace_resumes_its_layout() {
+    for id in IDS {
+        let matrix = layout();
+        matrix.registry(vec![second("b-cam")]);
+        matrix.registry(vec![first(id), second("b-cam")]);
+        {
+            let inner = matrix.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let layout = session.composition.as_ref().unwrap();
+            assert!(!layout.is_down(), "{id}: opened, but the layout stays down");
+            assert_eq!([&layout.primary_input_id, &session.active], [id, id]);
+        }
+        // The second camera's pad is stale after the fault: the next pass rebuilds it.
+        matrix.registry(vec![first(id), second("b-cam")]);
+        assert_eq!(legs(&matrix), [id, "b-cam"]);
+        let proven = matrix.engine.known_good.lock().confirmed_target().unwrap();
+        let inner = matrix.engine.inner.lock();
+        let stored = [
+            ("running", inner.current_params.clone().unwrap()),
+            ("asked for", inner.intent.intended.clone().unwrap()),
+            ("rollback", proven.params),
+        ]
+        .map(|(settings, params)| (settings, params.input_id));
+        let expected = ["running", "asked for", "rollback"];
+        assert_eq!(
+            stored,
+            expected.map(|settings| (settings, Some(id.to_string())))
+        );
+    }
+}
+
+/// Every camera that is back has been so for long enough. The change this queues, if any.
+fn settled(matrix: &Matrix) -> Option<(TransitionKind, StartParams)> {
+    {
+        let mut inner = matrix.engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        for back in ctx.committed_at.values_mut() {
+            *back = back
+                .checked_sub(Duration::from_millis(RESUME_STABLE_DWELL_MS))
+                .unwrap();
+        }
+    }
+    matrix.engine.composition_suspend_tick();
+    let inner = matrix.engine.inner.lock();
+    let request = inner.intent.pending.as_ref()?;
+    Some((request.kind, request.projection.clone()))
+}
+
+fn assert_resumes(matrix: &Matrix, first: &str, second: &str) {
+    let (kind, layout) = settled(matrix).expect("the layout resumes");
+    assert_eq!(kind, TransitionKind::Resume);
+    assert_eq!(layout.input_id.as_deref(), Some(first));
+    assert_eq!(layout.composition.unwrap().secondary_input_id, second);
+}
+
+/// The stream shows the second camera alone by the time the first one is back, or is just
+/// being rebuilt for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_camera_back_after_the_grace_resumes_its_layout() {
+    for id in IDS {
+        for during in [false, true] {
+            let matrix = layout();
+            matrix.registry(vec![second("b-cam")]);
+            if during {
+                let back = registry(vec![first(id), second("b-cam")]);
+                *matrix.engine.device_registry.lock().unwrap() = back;
+            }
+            matrix.suspend_to_second().await;
+            assert_eq!(legs(&matrix), ["b-cam"]);
+            matrix.registry(vec![first(id), second("b-cam")]);
+            assert_eq!(legs(&matrix), [id, "b-cam"], "{id}: not opened again");
+            assert_resumes(&matrix, id, "b-cam");
+        }
+    }
+}
+
+/// With both cameras gone the stream is on black. The first one back ends that, whichever it
+/// is, and the layout waits for the other.
+async fn both_lost(during: bool) {
+    for (back, late) in [
+        (first("a-cam"), second("b-cam")),
+        (first("a-renumbered"), second("b-renumbered")),
+        (second("b-cam"), first("a-renumbered")),
+        (second("b-renumbered"), first("a-cam")),
+    ] {
+        let mut matrix = layout();
+        matrix.registry(vec![]);
+        if during {
+            *matrix.engine.device_registry.lock().unwrap() = registry(vec![back.clone()]);
+        }
+        matrix.suspend_to_second().await;
+        matrix.registry(vec![back.clone()]);
+        assert_eq!(legs(&matrix), [back.id.as_str()], "not opened again");
+        let first_is_back = back.serial.as_deref() == Some("FIRST");
+        let gone = if first_is_back { "b-cam" } else { "a-cam" };
+        matrix.checkpoint(CaptureState::Degraded, &back.id, &[gone]);
+        assert!(settled(&matrix).is_none(), "one camera is still away");
+        matrix.registry(vec![back.clone(), late.clone()]);
+        let (first, second) = if first_is_back {
+            (&back.id, &late.id)
+        } else {
+            (&late.id, &back.id)
+        };
+        assert_resumes(&matrix, first, second);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layout_that_lost_both_cameras_gets_them_back() {
+    both_lost(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layout_whose_cameras_return_during_the_rebuild_gets_them_back() {
+    both_lost(true).await;
+}
+
+/// The safe harbor after a failed resume knows no camera, and the first one is unplugged
+/// again meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_camera_is_waited_for_after_a_failed_resume() {
+    let matrix = layout();
+    matrix.registry(vec![second("b-cam")]);
+    matrix.suspend_to_second().await;
+    matrix.registry(vec![first("a-cam"), second("b-cam")]);
+    assert_resumes(&matrix, "a-cam", "b-cam");
+    let harbor = standby_only_projection(&request("a-cam"), None);
+    let refused = EngineError::Internal("refused".into());
+    matrix.internal_factory(Arc::new(Mutex::new(vec![Err(refused), Ok(harbor)])));
+    let handle = tokio::runtime::Handle::current();
+    matrix.engine.internal_transition_tick(&handle);
+    matrix.await_transition().await;
+    assert_eq!(
+        matrix.engine.inner.lock().session.as_ref().unwrap().active,
+        STANDBY_LEG_ID
+    );
+    matrix.registry(vec![second("b-cam")]);
+    matrix.run_suspend().await;
+    assert_eq!(legs(&matrix), ["b-cam"]);
+    matrix.registry(vec![first("a-renumbered"), second("b-cam")]);
+    assert_resumes(&matrix, "a-renumbered", "b-cam");
+}
+
+/// Two cameras of one model can report the same serial. The one on air is never taken for
+/// the one that is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twin_of_the_lost_first_camera_stays_on_air() {
+    let twin = DiscoveredDevice {
+        id: "b-cam".into(),
+        path: Some("b-cam".into()),
+        ..first("a-cam")
+    };
+    let mut matrix = Matrix::streaming(vec![first("a-cam"), twin.clone()], "a-cam");
+    matrix.composition();
+    matrix.registry(vec![twin.clone()]);
+    matrix.suspend_to_second().await;
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    matrix.registry(vec![first("a-cam"), twin]);
+    assert_resumes(&matrix, "a-cam", "b-cam");
+}
+
+/// The first and the second camera of the layout asked for, and of the live one if there is
+/// one.
+fn named(matrix: &Matrix) -> Vec<[String; 2]> {
+    let inner = matrix.engine.inner.lock();
+    let asked = inner.intent.intended.clone().unwrap();
+    let second = asked.composition.unwrap().secondary_input_id;
+    let mut layouts = vec![[asked.input_id.unwrap(), second]];
+    if let Some(live) = &inner.session.as_ref().unwrap().composition {
+        layouts.push([
+            live.primary_input_id.clone(),
+            live.secondary_input_id.clone(),
+        ]);
+    }
+    layouts
+}
+
+/// The first camera is away, and the second one is plugged into another port and gets its
+/// number. It is still the second one, and no layout names one number twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_camera_on_the_first_ones_number_stays_the_second() {
+    for late in ["b-cam", "c-cam"] {
+        let mut matrix = layout();
+        matrix.registry(vec![second("b-cam")]);
+        matrix.suspend_to_second().await;
+        // Its old leg has to let go first, which can take more than one pass.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while legs(&matrix) != ["a-cam"] {
+            assert!(Instant::now() < deadline, "the second camera stays away");
+            matrix.registry(vec![second("a-cam")]);
+        }
+        assert_eq!(
+            named(&matrix),
+            [["serial:FIRST".into(), "a-cam".to_string()]]
+        );
+        matrix.checkpoint(CaptureState::Degraded, "a-cam", &["serial:FIRST"]);
+        assert!(settled(&matrix).is_none(), "the first camera is still away");
+        matrix.registry(vec![second("a-cam"), first(late)]);
+        assert_resumes(&matrix, late, "a-cam");
+    }
+}
+
+/// Both cameras are lost and come back with their numbers traded, as after a hub was
+/// unplugged: one by one or together, in the live layout or while the stream is rebuilt.
+#[tokio::test(flavor = "multi_thread")]
+async fn cameras_that_trade_numbers_keep_their_places() {
+    let traded = || [first("b-cam"), second("a-cam")];
+    let one_by_one = [vec![0], vec![1], vec![0, 1]];
+    for before in one_by_one {
+        let back: Vec<_> = before.iter().map(|at| traded()[*at].clone()).collect();
+        let live = layout();
+        live.registry(vec![]);
+        live.registry(back.clone());
+        live.registry(traded().to_vec());
+        live.registry(traded().to_vec());
+        let expected = ["b-cam".to_string(), "a-cam".to_string()];
+        assert_eq!(named(&live), [expected.clone(), expected], "{before:?}");
+        let up = |matrix: &Matrix| {
+            let inner = matrix.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            !session.composition.as_ref().unwrap().is_down()
+        };
+        assert!(up(&live), "{before:?}: the layout stays down");
+        assert_eq!(legs(&live), ["a-cam", "b-cam"], "{before:?}");
+        drop(live);
+
+        let rebuilt = layout();
+        rebuilt.registry(vec![]);
+        *rebuilt.engine.device_registry.lock().unwrap() = registry(back);
+        rebuilt.suspend_to_second().await;
+        rebuilt.registry(traded().to_vec());
+        assert_eq!(legs(&rebuilt), ["a-cam", "b-cam"], "{before:?}");
+        assert_resumes(&rebuilt, "b-cam", "a-cam");
+    }
+}
+
+/// Settings to go back to that show other cameras are none of a returned camera's business.
+#[test]
+fn a_layout_of_other_cameras_is_left_alone() {
+    let matrix = layout();
+    let mut other = matrix.engine.inner.lock().current_params.clone().unwrap();
+    other.input_id = Some("c-cam".into());
+    other.composition.as_mut().unwrap().secondary_input_id = "d-cam".into();
+    matrix.engine.force_known_good(other.clone());
+    matrix.registry(vec![]);
+    matrix.registry(vec![first("a-renumbered"), second("b-renumbered")]);
+    let moved = ["a-renumbered".to_string(), "b-renumbered".to_string()];
+    assert_eq!(named(&matrix), [moved.clone(), moved]);
+    let kept = matrix.engine.known_good.lock().confirmed_target().unwrap();
+    assert_eq!(kept.params, other);
+}
+
+/// A settings change fails because the first camera is gone, and its rollback stands in with
+/// the second one. A rebuild opens again what the engine had open through libuvc, but this
+/// camera has its kernel driver: only the layout knows of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
+    let matrix = layout();
+    let engine = &matrix.engine;
+    *engine.device_registry.lock().unwrap() = registry(vec![second("b-cam")]);
+    let (mut replaced, mut params) = {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.take().unwrap();
+        inner.rebuild = Rebuild::replacing(&session);
+        inner.rebuild.restoring = true;
+        inner.change_in_flight = true;
+        (session, inner.current_params.clone().unwrap())
+    };
+    let _ = replaced.pipeline.set_state(gst::State::Null);
+    replaced.teardown();
+    let built = engine.build_or_replace(&mut params, |params| {
+        if params.composition.is_some() {
+            return Err(EngineError::CaptureUnavailable {
+                message: "the first camera is gone".into(),
+                capture_causes: Vec::new(),
+            });
+        }
+        engine.build_session_with_origin(params, AudioBackend::Alsa, StartOrigin::Internal)
+    });
+    let session = built.expect("the second camera stands in");
+    session.pipeline.set_state(gst::State::Playing).unwrap();
+    {
+        let mut inner = engine.inner.lock();
+        inner.session = Some(session);
+        inner.rebuild = Rebuild::default();
+        inner.change_in_flight = false;
+    }
+    assert_eq!(legs(&matrix), ["b-cam"]);
+    matrix.registry(vec![first("a-renumbered"), second("b-cam")]);
+    assert_eq!(legs(&matrix), ["a-renumbered", "b-cam"], "not opened again");
+    let moved = ["a-renumbered".to_string(), "b-cam".to_string()];
+    assert_eq!(named(&matrix), [moved]);
+}

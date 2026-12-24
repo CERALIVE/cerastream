@@ -354,7 +354,8 @@ async fn a_change_while_the_microphone_does_not_open_keeps_the_stream() {
 }
 
 /// Picture-in-picture of A over a second camera, with a third plugged in and listed first.
-/// Without A, the rollback shows the second camera, as the live loss of A does.
+/// Without A, the rollback shows the second camera, as the live loss of A does. The layout
+/// comes back with A, whatever number A returns under.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollback_without_its_composition_primary_never_shows_a_third_camera() {
     if !in_own_process(
@@ -369,6 +370,7 @@ async fn a_rollback_without_its_composition_primary_never_shows_a_third_camera()
     let third = discovered(C, "7-1", &plug("7-1", "7", "3", "THIRD", false));
     let second = discovered(SECOND, "8-1", &plug("8-1", "8", "3", "SECOND", false));
     let others = vec![third, second];
+    let plugged_in = others.clone();
     // No host has the compositor, so the layout is put on record rather than streamed, and
     // the change takes it off: one that keeps it is refused before it starts.
     {
@@ -398,5 +400,29 @@ async fn a_rollback_without_its_composition_primary_never_shows_a_third_camera()
         "{result:?}"
     );
     assert_eq!(active_input(&engine).as_deref(), Some(SECOND));
+
+    const RETURNED: &str = "/dev/video9";
+    let a = DiscoveredDevice {
+        // The bench names a record's serial after its node, and this is still A.
+        serial: Some("UVC_Camera_video2".into()),
+        ..discovered(RETURNED, "5-1", &plug("5-1", "5", "9", SERIAL, false))
+    };
+    discovery_lists(&engine, [plugged_in, vec![a, microphone()]].concat());
+    engine.capture_rebind_tick();
+    {
+        let mut inner = engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        let back = ctx.committed_at.get_mut(RETURNED);
+        let back = back.expect("A is opened again");
+        *back = back
+            .checked_sub(Duration::from_millis(RESUME_STABLE_DWELL_MS))
+            .unwrap();
+    }
+    engine.composition_suspend_tick();
+    let resume = engine.inner.lock().intent.take_pending();
+    let resume = resume.expect("the layout resumes");
+    assert_eq!(resume.kind, TransitionKind::Resume);
+    assert_eq!(resume.projection.input_id.as_deref(), Some(RETURNED));
+    assert!(resume.projection.composition.is_some());
     engine.stop(None).await.expect("the stream stops");
 }

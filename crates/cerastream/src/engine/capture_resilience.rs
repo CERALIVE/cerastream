@@ -291,6 +291,19 @@ pub(crate) fn plan_rejoins(
     out
 }
 
+/// Whether the camera `present`, listed under the number of a lost camera `own`, is another
+/// one of the lost cameras `waiting`. A camera nobody waits for replaces the lost one.
+pub(crate) fn taken_by_another(
+    present: &Option<String>,
+    own: &Option<String>,
+    waiting: &[(String, Option<String>)],
+) -> bool {
+    own.is_some()
+        && present.is_some()
+        && present != own
+        && waiting.iter().any(|(_, identity)| identity == present)
+}
+
 impl CaptureRebindCtx {
     /// Build the rebind context at start: leg params, the id→stable-id map, and the
     /// operator's intended active (the raw request, else first playable capture).
@@ -314,11 +327,15 @@ impl CaptureRebindCtx {
             .into_iter()
             .map(|entry| (entry.device, entry.cause))
             .collect();
+        // A camera known lost waits under its remembered identity, whatever has its number.
         let mut ordered: Vec<(String, Option<String>)> = devices
             .iter()
-            .map(|d| (d.id.clone(), stable_identity(d)))
+            .map(|d| {
+                let lost = lost.iter().find(|(id, _)| id == &d.id);
+                let identity = lost.map_or_else(|| stable_identity(d), |(_, known)| known.clone());
+                (d.id.clone(), identity)
+            })
             .collect();
-        // A camera known lost without a record here waits under its remembered identity.
         let unlisted = lost
             .iter()
             .filter(|(id, _)| devices.iter().all(|d| &d.id != id));
@@ -434,6 +451,27 @@ impl CaptureRebindCtx {
             degraded_selected: None,
             capture_causes,
             cameras: Vec::new(),
+        }
+    }
+
+    /// The route `from` is known as `to` from now on.
+    pub(crate) fn rename_route(&mut self, from: &str, to: &str) {
+        fn rename<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) {
+            if let Some(entry) = map.remove(from) {
+                map.insert(to.to_owned(), entry);
+            }
+        }
+        rename(&mut self.builds, from, to);
+        rename(&mut self.identities, from, to);
+        rename(&mut self.lanes, from, to);
+        rename(&mut self.capture_keys, from, to);
+        rename(&mut self.capture_causes, from, to);
+        let selected = self.builds.get_mut(to).map(|build| &mut build.selected);
+        if let Some(selected) = selected.filter(|id| id.as_deref() == Some(from)) {
+            *selected = Some(to.to_owned());
+        }
+        if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == from) {
+            to.clone_into(&mut intent.id);
         }
     }
 

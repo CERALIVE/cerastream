@@ -40,8 +40,8 @@ carries the cameras the replaced stream had lost: one discovery does not list wa
 unopened under its remembered identity and rejoins like any other
 (`Engine::split_lost`). With every camera lost and the program already black, a
 settings change is refused before teardown, so the camera rejoins at the settings it
-had. A composition hands over none; its suspend and resume
-(section 3) own its cameras.
+had. A composition hands over its lost cameras to its stand-in stream
+(section 3).
 
 ### 1. Standby: a black leg that is always there and never selectable
 
@@ -167,8 +167,10 @@ The three producers:
   OWED-or-failed floor.) After `COMPOSITION_SUSPEND_GRACE_MS` (2000)
   without a rejoin the tick requests `Suspend`: a switching transcode session on
   the secondary alone, full-frame, `suspension.kind = composition_primary_absent`.
+  The stand-in starts with the lost cameras degraded and never opens the primary
+  itself: only a rejoin times its return and moves the stored layout to a new number.
   A primary committed and stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms
-  re-promotion dwell) requests `Resume`; a failed resume takes the safe harbor
+  re-promotion dwell), with the secondary not lost, requests `Resume`; a failed resume takes the safe harbor
   and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice
   and the session stays on the secondary. The primary's identity for resume is
   `IntentState.intended.input_id`, so an AUTO-resolved primary can be suspended
