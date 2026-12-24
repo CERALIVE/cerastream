@@ -559,10 +559,11 @@ async fn audio_mix_stop_fences_a_held_frame_from_the_successor_report() {
     let feed = |rx: &mpsc::Receiver<gst::Message>, card: &str| {
         let deadline = Instant::now() + Duration::from_secs(3);
         let (mut tail, mut input) = (None, None);
-        while tail.is_none() || input.is_none() {
+        // A level can include a moment the card delivered too late, and then names no card.
+        let (frame, tail, input) = loop {
             let message = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
+                .expect("a level of sound the card delivered in time");
             let structure = message.structure().unwrap();
             if structure.get::<u64>("running-time").unwrap() < 200_000_000 {
                 continue;
@@ -574,8 +575,13 @@ async fn audio_mix_stop_fences_a_held_frame_from_the_successor_report() {
             } else {
                 input = Some(reading);
             }
-        }
-        let (tail, input) = (tail.unwrap(), input.unwrap());
+            if let (Some(tail), Some(input)) = (&tail, &input) {
+                let frame = engine.streaming_levels.take();
+                if frame.card.is_some() {
+                    break (frame, tail.clone(), input.clone());
+                }
+            }
+        };
         let mut expected = Event::audio_level(
             MeterOwner::Streaming,
             Some(format!("card:{card}")),
@@ -590,7 +596,7 @@ async fn audio_mix_stop_fences_a_held_frame_from_the_successor_report() {
                 peak_db: input.peak_db,
             });
         }
-        (engine.streaming_levels.take(), expected)
+        (frame, expected)
     };
     let audio = |device: &str| {
         json!({"codec": "opus", "inputs": [
