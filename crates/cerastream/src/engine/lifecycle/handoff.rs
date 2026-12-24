@@ -6,14 +6,50 @@ use super::{
 use crate::engine::{
     audio_meter::mode::{meter_mode_for, MeterMode},
     capture::{self, CaptureIntent},
-    held_devices::camera_unavailable,
+    held_devices::{attachment_moved, camera_unavailable},
     output_size::{measure::StartCamera, needs_picture},
+    runner::LifecycleGuard,
 };
 use cerastream_core::config::AudioBackend;
-use cerastream_core::sources::{usb_attachment::UsbAttachment, DiscoveredDevice};
+use cerastream_core::sources::{usb_attachment::UsbAttachment, DeviceKind, DiscoveredDevice};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const LISTING_WAIT: Duration = Duration::from_secs(2);
+
+pub(super) struct Request {
+    since: Instant,
+    pick: Option<Box<DiscoveredDevice>>,
+}
+
+impl Request {
+    pub(super) fn new(since: Instant) -> Self {
+        Self { since, pick: None }
+    }
+
+    // A node-based open (e.g. MJPEG) needs the same protection as libuvc's
+    // address selector. A short libuvc read can hide the node, not its USB port.
+    pub(super) fn verify(&self, engine: &Engine) -> Result<(), EngineError> {
+        let Some(camera) = &self.pick else {
+            return Ok(());
+        };
+        let current = UsbAttachment::for_node(&capture::resolve::sysfs_root(), camera);
+        if attachment_moved(camera)
+            || (current.is_some() && current != camera.usb_attachment)
+            || engine
+                .device_registry_guard()
+                .get(&camera.id)
+                .is_some_and(|row| row.usb_attachment != camera.usb_attachment)
+        {
+            return Err(camera_unavailable(
+                &camera.id,
+                super::CaptureCause::SourceChanged,
+                "changed during Start",
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Inputs {
     // A preview or short libuvc open can hide the camera from discovery for the
@@ -24,50 +60,47 @@ pub(super) struct Inputs {
 }
 
 impl Engine {
-    /// The kernel can expose a pick before udev, caps probing and debounce
-    /// finish. Wait before orientation reads the list, never during a rebuild.
-    pub(super) async fn wait_for_pick(
-        &self,
-        params: &StartParams,
-        requested: Instant,
-        attempt: Option<(&StartAttemptId, StartConnection)>,
-    ) -> Result<(), EngineError> {
-        use crate::engine::output_size::measure::SLICE;
-
-        let Some(id) = params.input_id.as_deref() else {
-            return Ok(());
-        };
-        let Some(index) = id.strip_prefix("/dev/video") else {
-            return Ok(());
-        };
+    fn unlisted_pick<'a>(&self, params: &'a StartParams) -> Option<(&'a str, PathBuf)> {
+        let id = params.input_id.as_deref()?;
+        let index = id.strip_prefix("/dev/video")?;
         if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(());
+            return None;
         }
-        let stop = self.stop_listing_wait.notified();
-        let end = requested + LISTING_WAIT;
         if self.device_registry_guard().contains(id)
             || self.inner.lock().start_fenced()
             || self
                 .preview_leg
                 .present_device()
                 .is_some_and(|d| d.id == id)
-            || Instant::now() >= end
         {
-            return Ok(());
+            return None;
         }
-        let Ok(intent) = capture::capture_intent_from_pipeline(&params.pipeline) else {
-            return Ok(());
-        };
+        let intent = capture::capture_intent_from_pipeline(&params.pipeline).ok()?;
         if intent == CaptureIntent::TestPattern || capture::network_leg(intent).is_some() {
-            return Ok(());
+            return None;
         }
+        let node =
+            capture::resolve::sysfs_root().join(format!("sys/class/video4linux/video{index}"));
+        node.is_dir().then_some((id, node))
+    }
+
+    /// Wait without lifecycle custody. The same Stop subscription covers the
+    /// queue for the permit. Only the winner can install a camera at handoff.
+    pub(super) async fn start_custody(
+        &self,
+        params: &StartParams,
+        requested: Instant,
+        attempt: Option<(&StartAttemptId, StartConnection)>,
+    ) -> Result<(LifecycleGuard<'_>, Request), EngineError> {
+        use crate::engine::output_size::measure::SLICE;
+
+        let stop = self.stop_listing_wait.notified();
+        let Some((id, node)) = self.unlisted_pick(params) else {
+            return Ok((self.lifecycle.lock().await, Request::new(requested)));
+        };
         let root = capture::resolve::sysfs_root();
-        let node = root.join(format!("sys/class/video4linux/video{index}"));
-        if !node.is_dir() {
-            return Ok(());
-        }
-        // A newly listed row with the same number can belong to a different unit.
         let picked = UsbAttachment::for_node(&root, &DiscoveredDevice::video(id, id));
+        let end = requested + LISTING_WAIT;
         let began = Instant::now();
         #[cfg(test)]
         {
@@ -77,37 +110,84 @@ impl Engine {
             }
         }
         tokio::pin!(stop);
-        let result = loop {
-            tokio::select! {
-                biased;
-                () = &mut stop => break Err(EngineError::StartCancelled),
-                () = tokio::time::sleep_until((Instant::now() + SLICE).min(end).into()) => {}
-            }
+        let check = || {
             self.lifecycle_jobs.check_open()?;
             if let Some((id, connection)) = attempt {
                 self.inner.lock().reservations.check(id, connection)?;
             }
-            if let Some(row) = self.device_registry_guard().get(id) {
-                if row.usb_attachment != picked {
-                    break Err(camera_unavailable(
-                        id,
-                        super::CaptureCause::SourceChanged,
-                        "changed during discovery",
-                    ));
+            Ok::<(), EngineError>(())
+        };
+        let camera = loop {
+            let ended = Instant::now() >= end || !node.is_dir();
+            {
+                // Decide on one snapshot. An absent pick cannot be filled by
+                // another publication during audio handoff.
+                let registry = self.device_registry_guard();
+                if let Some(row) = registry.get(id) {
+                    break Ok(row.clone());
                 }
-                break Ok(());
+                if ended {
+                    break Err(
+                        if registry.list().iter().any(|d| d.kind == DeviceKind::Video) {
+                            EngineError::DeviceNotFound(id.into())
+                        } else {
+                            crate::engine::capture_rebind::no_capture_input()
+                        },
+                    );
+                }
             }
-            if Instant::now() >= end || !node.is_dir() {
-                // Keep the existing diagnoses for missing picks and empty rosters.
-                break Ok(());
+            tokio::select! {
+                biased;
+                () = &mut stop => return Err(EngineError::StartCancelled),
+                () = tokio::time::sleep_until((Instant::now() + SLICE).min(end).into()) => {}
             }
+            check()?;
         };
         cerastream_core::jlog!(
             Info,
             "Start waited {:?} for discovery of {id}",
             began.elapsed()
         );
-        result
+        let camera = camera?;
+        let acquire = self.lifecycle.lock();
+        tokio::pin!(acquire);
+        let permit = loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => return Err(EngineError::StartCancelled),
+                permit = &mut acquire => break permit,
+                () = tokio::time::sleep(SLICE) => check()?,
+            }
+        };
+        // Stop could have run between polling the notification and taking
+        // a newly released permit in the same select.
+        if stop.as_mut().enable() {
+            return Err(EngineError::StartCancelled);
+        }
+        check()?;
+        if !self.inner.lock().vacant() {
+            return Err(EngineError::AlreadyStreaming);
+        }
+        if camera.usb_attachment != picked
+            || UsbAttachment::for_node(&root, &camera) != picked
+            || self
+                .device_registry_guard()
+                .get(id)
+                .is_none_or(|row| row.usb_attachment != picked)
+        {
+            return Err(camera_unavailable(
+                id,
+                super::CaptureCause::SourceChanged,
+                "changed during discovery",
+            ));
+        }
+        Ok((
+            permit,
+            Request {
+                since: requested,
+                pick: Some(Box::new(camera)),
+            },
+        ))
     }
 
     pub(super) async fn handoff_inputs(
@@ -116,7 +196,7 @@ impl Engine {
         launch: Launch,
         scoped: bool,
         binding: Option<&BoundAudio>,
-        requested: Instant,
+        request: &Request,
         cancelled: impl Fn() -> bool,
     ) -> Result<Inputs, EngineError> {
         let check = || {
@@ -128,7 +208,9 @@ impl Engine {
         };
         check()?;
         let measure = launch.owns_identity() && needs_picture(params);
-        let camera = if launch.owns_identity() {
+        let camera = if let Some(pick) = request.pick.as_deref() {
+            Some(self.retain_start_camera(pick.clone()))
+        } else if launch.owns_identity() {
             self.keep_start_camera(params)
         } else {
             None
@@ -140,7 +222,10 @@ impl Engine {
             .map_err(|error| self.fail_launch(preview_lease_error(error), None, launch))?;
         check()?;
         if measure {
-            if let Err(error) = self.measure_released(params, launch, requested).await {
+            request
+                .verify(self)
+                .map_err(|error| self.fail_launch(error, None, launch))?;
+            if let Err(error) = self.measure_released(params, launch, request.since).await {
                 if self.inner.lock().retiring.is_some() {
                     return Err(error);
                 }
@@ -172,6 +257,9 @@ impl Engine {
                 self.fail_launch(EngineError::Internal(code.to_string()), None, launch)
             })?;
         check()?;
+        request
+            .verify(self)
+            .map_err(|error| self.fail_launch(error, None, launch))?;
         Ok(Inputs {
             _camera: camera,
             audio_backend,

@@ -314,7 +314,7 @@ fn a_reports_another_product() {
 /// A unplugged and its twin plugged into the same port at the same address: only the
 /// kernel's device object is new. It exists before A's is gone, so it cannot reuse
 /// A's inode.
-fn replace_a_by_twin() {
+pub(super) fn replace_a_by_twin() {
     let usb5 = root().join("sys/devices/usb5");
     let twin = usb5.join("twin");
     std::fs::create_dir_all(twin.join("5-1:1.0")).unwrap();

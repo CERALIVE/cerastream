@@ -62,6 +62,13 @@ pub(super) fn session_shape(session: &Session) -> SessionShape {
     }
 }
 
+pub(super) fn no_capture_input() -> EngineError {
+    EngineError::CaptureUnavailable {
+        message: "capture-source-unavailable: no capture input reached PLAYING".to_string(),
+        capture_causes: Vec::new(),
+    }
+}
+
 /// A Start none of whose cameras reached PLAYING, each with its reason.
 pub(super) fn none_reached_playing(unavailable: Vec<CaptureCauseEntry>) -> EngineError {
     let devices: Vec<&str> = unavailable
@@ -597,10 +604,7 @@ impl Engine {
             }
         }
         if outcomes.is_empty() && origin == StartOrigin::Operator {
-            return Err(EngineError::CaptureUnavailable {
-                message: "capture-source-unavailable: no capture input reached PLAYING".to_string(),
-                capture_causes: Vec::new(),
-            });
+            return Err(no_capture_input());
         }
         let causes = match plan_capture_start_with_origin(origin, &outcomes) {
             CaptureStartPlan::Fatal { unavailable } => {

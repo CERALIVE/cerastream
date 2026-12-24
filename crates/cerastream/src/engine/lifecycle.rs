@@ -182,13 +182,9 @@ impl Engine {
         mut params: StartParams,
     ) -> Result<StartResult, EngineError> {
         let requested = Instant::now();
-        // Serialize against stop()/shutdown() for this whole call so neither the
-        // build nor the offloaded connect/play can interleave with a teardown
-        // (C2/C4). Held until start returns; legal across the spawn_blocking awaits
-        // below because it is a tokio (not std) guard.
-        let _lifecycle = self.lifecycle.lock().await;
+        // Serialize validation and launch, not discovery, against teardown.
+        let (_lifecycle, request) = self.start_custody(&params, requested, None).await?;
         self.lifecycle_jobs.check_open()?;
-        self.wait_for_pick(&params, requested, None).await?;
         self.prepare_orientation(&mut params)?;
         self.lock_output(&mut params)?;
         {
@@ -209,7 +205,7 @@ impl Engine {
             None,
             None,
             Launch::Fresh,
-            requested,
+            request,
         )
         .await
     }
@@ -223,7 +219,10 @@ impl Engine {
     ) -> Result<StartResult, EngineError> {
         let requested = Instant::now();
         self.inner.lock().reservations.check(&id, connection)?;
-        let _lifecycle = self.lifecycle.lock().await;
+        let (_lifecycle, request) = self
+            .start_custody(&params, requested, Some((&id, connection)))
+            .await
+            .inspect_err(|_| self.inner.lock().reservations.consume(&id))?;
         self.lifecycle_jobs.check_open()?;
         self.inner.lock().reservations.check(&id, connection)?;
         #[cfg(test)]
@@ -235,9 +234,7 @@ impl Engine {
             }
         }
         let binding = match self
-            .wait_for_pick(&params, requested, Some((&id, connection)))
-            .await
-            .and_then(|()| self.prepare_orientation(&mut params))
+            .prepare_orientation(&mut params)
             .and_then(|()| self.lock_output(&mut params))
         {
             Err(error) => Err(error),
@@ -283,7 +280,7 @@ impl Engine {
             Some(owner),
             binding,
             Launch::Fresh,
-            requested,
+            request,
         )
         .await
     }
@@ -305,8 +302,15 @@ impl Engine {
             Launch::Recovery
         };
         self.claim_start(&params, origin, launch)?;
-        self.launch_graph(params, origin, None, binding, launch, Instant::now())
-            .await
+        self.launch_graph(
+            params,
+            origin,
+            None,
+            binding,
+            launch,
+            handoff::Request::new(Instant::now()),
+        )
+        .await
     }
 
     /// Every admission (scoped, legacy, rebuild) first finishes an unwound end
@@ -416,7 +420,7 @@ impl Engine {
         initial: Option<Arc<AttemptOwner>>,
         binding: Option<Arc<BoundAudio>>,
         launch: Launch,
-        requested: Instant,
+        request: handoff::Request,
     ) -> Result<StartResult, EngineError> {
         let attempt_id = self.inner.lock().attempt_id();
         let rebuilding = !launch.owns_identity();
@@ -436,7 +440,7 @@ impl Engine {
                 launch,
                 initial.is_some(),
                 binding.as_deref(),
-                requested,
+                &request,
                 cancelled,
             )
             .await?;
@@ -528,6 +532,7 @@ impl Engine {
         let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
         let on_air = self.on_air_request(params.input_id.as_deref());
         let refused = blocking_launch_work(rebuilding, || {
+            request.verify(self)?;
             session.refuse_moved_cameras(camera_origin, on_air.as_deref())
         });
         if let Err(error) = refused {

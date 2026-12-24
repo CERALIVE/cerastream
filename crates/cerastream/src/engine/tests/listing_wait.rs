@@ -4,6 +4,9 @@ use cerastream_ipc::messages::TargetedStopOutcome;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+#[path = "listing_handoff.rs"]
+mod handoff;
+
 fn pending_pick(fixture: &Fixture) -> (Arc<Engine>, DiscoveredDevice, oneshot::Receiver<usize>) {
     let a = bench(fixture.root());
     let twin = discovered(C, "6-1", &plug("6-1", "6", "9", SERIAL, true));

@@ -11,9 +11,12 @@ audio, the coordinator video, so a camera's events leave in commit order.
 expose `/dev/videoN` before udev, format probing and registry debounce finish.
 Before resolving orientation, Start gives discovery up to two seconds from
 the request to list that exact pick. A listed camera, a preview-held camera
-or an absent node needs no wait. Stop can interrupt the wait before any
-camera opens. A different USB attachment at the same node cannot satisfy
-the pick. The wait does not reset the match-feed clock, change the camera
+or an absent node needs no wait. Discovery runs outside the lifecycle
+lock so idle backend changes can finish. Stop can interrupt both discovery
+and the queue for that lock. A missing row ends the attempt. Recheck
+ownership and the USB attachment under the lock and retain the verified
+row through audio handoff and graph selection. A new camera at the same
+node cannot satisfy the pick. The wait does not reset the match-feed clock, change the camera
 probe deadline or apply to live rebuilds.
 
 A camera the release owner retains counts as held until a native NULL check

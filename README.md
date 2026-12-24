@@ -13,7 +13,9 @@ The first MPEG-TS program map lists video and the attached
 audio tracks so players can discover both even when one starts late.
 A capture Start needs a camera. Right after a replug, Start gives
 [discovery](docs/agents/video-discovery.md) up to two seconds from the
-request to list the selected video node. It never substitutes another camera.
+request to list the selected video node. You can still stop the attempt
+or change the idle audio backend while discovery runs. A replacement
+camera that takes the same device number cannot take the selection.
 If the selected USB H.264 or H.265 camera
 fails negotiation, Start can check the same verified attachment once more
 within the original two seconds. A slow close can use the remaining probe

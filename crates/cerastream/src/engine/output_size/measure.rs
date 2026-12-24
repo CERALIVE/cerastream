@@ -269,6 +269,11 @@ impl Drop for StartCamera {
 }
 
 impl Engine {
+    pub(in crate::engine) fn retain_start_camera(&self, camera: DiscoveredDevice) -> StartCamera {
+        self.inner.lock().rebuild_cameras.push(camera);
+        StartCamera(Arc::clone(&self.inner))
+    }
+
     pub(in crate::engine) fn keep_start_camera(&self, params: &StartParams) -> Option<StartCamera> {
         let input = if needs_picture(params) || params.orientation_owner.is_some() {
             let cameras = self
@@ -290,7 +295,6 @@ impl Engine {
         if !releases_v4l2_node(&input.kind) {
             return None;
         }
-        self.inner.lock().rebuild_cameras.push(input.camera?);
-        Some(StartCamera(Arc::clone(&self.inner)))
+        Some(self.retain_start_camera(input.camera?))
     }
 }

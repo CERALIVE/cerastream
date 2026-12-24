@@ -558,6 +558,59 @@ async fn late_camera_listing_never_sends_a_front_picture() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_mjpeg_pick_replaced_before_build_never_reaches_the_node() {
+    use crate::engine::tests::camera_identity::{bench, in_own_process, replace_a_by_twin, A};
+    if !in_own_process(
+        module_path!(),
+        "a_late_mjpeg_pick_replaced_before_build_never_reaches_the_node",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut pick = camera(A);
+    pick.usb_attachment = bench(fixture.root()).usb_attachment;
+    let (engine, record) = setup_cameras(&fixture, &["front"], false);
+    *record.scene.lock() = Scene::Open;
+    let (send, waiting) = tokio::sync::oneshot::channel();
+    *engine.listing_wait.lock() = Some(send);
+    let (entered, handoff) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *engine.start_meter_barrier.lock() = Some((entered, held));
+    let mut request = params("none");
+    request.input_id = Some(A.into());
+    let launch = engine.clone();
+    let start = tokio::spawn(async move { launch.start(request).await });
+    timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    *engine.device_registry_guard() = registry_with_devices(vec![camera("front"), pick.clone()]);
+    timeout(Duration::from_secs(1), handoff)
+        .await
+        .unwrap()
+        .unwrap();
+    replace_a_by_twin();
+    let twin =
+        cerastream_core::sources::usb_attachment::UsbAttachment::for_node(fixture.root(), &pick);
+    assert!(twin.is_some() && twin != pick.usb_attachment);
+    pick.usb_attachment = twin;
+    *engine.device_registry_guard() = registry_with_devices(vec![camera("front"), pick]);
+    resume.send(()).unwrap();
+    let result = start.await.unwrap();
+    if result.is_ok() {
+        engine.stop(None).await.unwrap();
+    }
+    assert!(
+        record.films.lock().is_empty(),
+        "built a graph for a reused node: {result:?}"
+    );
+    assert!(matches!(
+        result,
+        Err(EngineError::CaptureUnavailable { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_start_has_no_front_prefix() {
     prefix(false, false, false).await;
 }
