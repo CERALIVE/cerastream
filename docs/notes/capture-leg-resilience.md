@@ -186,8 +186,9 @@ cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
 nothing about the new settings. The rollback itself may stand by on black, so
 neither ends the stream. An unplugged USB camera takes its own microphone along:
-the rollback starts on silence for a microphone it cannot open, and the sound comes
-back with it (`Engine::microphone_origin`). The change itself still refuses a missing
+the rollback starts on silence for a microphone it cannot open, on its own or in a mix
+and whether or not discovery still lists it, and the sound comes back with it
+(`Engine::microphone_origin`, `AudioSafety::allows_silence`). The change itself still refuses a missing
 microphone, and the rollback still refuses one whose verified route it cannot prove
 again, which ends the stream. When the camera of a passthrough stream or of
 picture-in-picture is gone, the rollback runs what the live loss of that camera falls

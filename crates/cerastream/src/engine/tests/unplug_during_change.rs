@@ -6,6 +6,7 @@ use super::*;
 use cerastream_core::sources::PipeWireNodeIdentity;
 use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
+use crate::engine::audio::ProgramAudioBranch;
 use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 
 /// The microphone inside camera A, by the ID a saved setup names it with.
@@ -14,8 +15,11 @@ const MIC: &str = "hw:CARD=CameraA";
 mod microphone {
     use super::*;
 
-    /// Takes the place of `pipewiresrc`. Discovery alone decides whether the microphone
-    /// is there, as for a kernel-backed PipeWire node.
+    /// Refuses to open, and the number of times it was opened.
+    pub static STATE: parking_lot::Mutex<(bool, usize)> = parking_lot::Mutex::new((false, 0));
+
+    /// Takes the place of `pipewiresrc`. Discovery decides whether the microphone is there,
+    /// as for a kernel-backed PipeWire node, and [`STATE`] whether it opens.
     #[derive(Default)]
     pub struct Microphone;
 
@@ -71,6 +75,20 @@ mod microphone {
                 )
                 .unwrap()]
             })
+        }
+        fn change_state(
+            &self,
+            step: gst::StateChange,
+        ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::ReadyToPaused {
+                let mut state = STATE.lock();
+                state.1 += 1;
+                if state.0 {
+                    gst::element_imp_error!(self, gst::ResourceError::NotFound, ["not found"]);
+                    return Err(gst::StateChangeError);
+                }
+            }
+            self.parent_change_state(step)
         }
     }
     impl BinImpl for Microphone {}
@@ -171,29 +189,34 @@ fn track() -> serde_json::Value {
     serde_json::json!({"mode": "device", "device": MIC})
 }
 
-fn active_audio(engine: &Engine) -> Option<String> {
+fn mix() -> serde_json::Value {
+    serde_json::json!({"inputs": [{"input_id": MIC, "tracks": [1]}]})
+}
+
+/// The one microphone's branch, on its own or in a mix.
+fn sound(engine: &Engine) -> Arc<parking_lot::Mutex<ProgramAudioBranch>> {
     let inner = engine.inner.lock();
-    let audio = inner.session.as_ref()?.audio.as_ref()?;
-    let active = audio.lock().active_id();
-    Some(active)
+    let session = inner.session.as_ref().expect("a live session");
+    let mixed = || session.audio_mix.as_ref()?.device_branches().pop();
+    let branch = session.audio.clone().or_else(|| Some(mixed()?.1));
+    branch.expect("a microphone's branch")
+}
+
+fn active_audio(engine: &Engine) -> String {
+    sound(engine).lock().active_id()
 }
 
 /// Runs `back`, then waits until the program's sound comes from the microphone.
 async fn heard_again(engine: &Engine, back: impl FnOnce()) {
     let switched = Arc::new(Notify::new());
-    let switch = {
-        let inner = engine.inner.lock();
-        let audio = inner.session.as_ref().unwrap().audio.as_ref().unwrap();
-        let switch = audio.lock().output().clone();
-        switch
-    };
+    let switch = sound(engine).lock().output().clone();
     let handler = switch.connect_notify(Some("active-pad"), {
         let switched = Arc::clone(&switched);
         move |_, _| switched.notify_one()
     });
     back();
     let heard = tokio::time::timeout(Duration::from_secs(30), async {
-        while active_audio(engine).as_deref() != Some(MIC) {
+        while active_audio(engine) != MIC {
             switched.notified().await;
         }
     })
@@ -243,7 +266,7 @@ async fn a_camera_unplugged_with_its_microphone_during_a_change_keeps_the_stream
             unplug_during_change(&engine, when);
             let result = resize(&engine).await;
             stands_by_without_a(&engine, &result, &case);
-            assert_eq!(active_audio(&engine).as_deref(), Some("silence"), "{case}");
+            assert_eq!(active_audio(&engine), "silence", "{case}");
 
             plug_back_in(&engine);
             assert_eq!(active_input(&engine).as_deref(), Some(A), "{case}");
@@ -272,8 +295,7 @@ async fn a_mixed_microphone_unplugged_with_its_camera_keeps_the_stream() {
         return;
     }
     let fixture = Fixture::new();
-    let mix = serde_json::json!({"inputs": [{"input_id": MIC, "tracks": [1]}]});
-    let engine = streaming(&fixture, None, mix).await;
+    let engine = streaming(&fixture, None, mix()).await;
     unplug_during_change(&engine, Unplugged::OldGraphClosed);
     let result = resize(&engine).await;
     stands_by_without_a(&engine, &result, "mix");
@@ -298,7 +320,83 @@ async fn a_change_after_the_microphone_is_gone_keeps_the_stream() {
     let result = resize(&engine).await;
     assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
     assert_eq!(active_input(&engine).as_deref(), Some(A));
-    assert_eq!(active_audio(&engine).as_deref(), Some("silence"));
+    assert_eq!(active_audio(&engine), "silence");
     heard_again(&engine, || discovery_lists(&engine, vec![microphone()])).await;
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// A microphone that is still listed but does not open is as lost as one that is not, on
+/// its own or in a mix. The change and its rollback each try it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_while_the_microphone_does_not_open_keeps_the_stream() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_while_the_microphone_does_not_open_keeps_the_stream",
+    ) {
+        return;
+    }
+    for audio in [track(), mix()] {
+        let case = audio.to_string();
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, audio).await;
+        *microphone::STATE.lock() = (true, 0);
+        let result = resize(&engine).await;
+        assert_eq!(
+            (result.phase, result.state, microphone::STATE.lock().1),
+            (ConfigChangePhase::Reverted, StreamState::Streaming, 2),
+            "{case}: {result:?}"
+        );
+        assert_eq!(active_input(&engine).as_deref(), Some(A), "{case}");
+        assert_eq!(active_audio(&engine), "silence", "{case}");
+        heard_again(&engine, || microphone::STATE.lock().0 = false).await;
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Picture-in-picture of A over a second camera, with a third plugged in and listed first.
+/// Without A, the rollback shows the second camera, as the live loss of A does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_without_its_composition_primary_never_shows_a_third_camera() {
+    if !in_own_process(
+        module_path!(),
+        "a_rollback_without_its_composition_primary_never_shows_a_third_camera",
+    ) {
+        return;
+    }
+    const SECOND: &str = "/dev/video4";
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, track()).await;
+    let third = discovered(C, "7-1", &plug("7-1", "7", "3", "THIRD", false));
+    let second = discovered(SECOND, "8-1", &plug("8-1", "8", "3", "SECOND", false));
+    let others = vec![third, second];
+    // No host has the compositor, so the layout is put on record rather than streamed, and
+    // the change takes it off: one that keeps it is refused before it starts.
+    {
+        let mut inner = engine.inner.lock();
+        let mut composed = inner.current_params.clone().unwrap();
+        let layout = serde_json::json!({"secondary_input_id": SECOND, "layout": "pip-top-right"});
+        composed.composition = serde_json::from_value(layout).unwrap();
+        inner.intent.intended = Some(composed.clone());
+        inner.current_params = Some(composed.clone());
+        drop(inner);
+        engine.force_known_good(composed);
+    }
+    discovery_lists(&engine, [others.clone(), vec![microphone()]].concat());
+    on_close(opened_ports().len() - 1, {
+        let engine = Arc::clone(&engine);
+        move || {
+            unplug_a();
+            discovery_lists(&engine, others);
+        }
+    });
+    let change = serde_json::json!({"composition": null, "resolution": "1920x1080"});
+    let change = engine.change_config(serde_json::from_value(change).unwrap());
+    let result = change.await.expect("the Apply runs");
+    assert_eq!(
+        (result.phase, result.state),
+        (ConfigChangePhase::Reverted, StreamState::Streaming),
+        "{result:?}"
+    );
+    assert_eq!(active_input(&engine).as_deref(), Some(SECOND));
     engine.stop(None).await.expect("the stream stops");
 }
