@@ -14,6 +14,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use cerastream_bitrate::BalancerRunner;
+use cerastream_core::config::RelayProtocol;
 use cerastream_core::graph::VideoCodec;
 use cerastream_hal::{platform::Slot, Codec};
 use cerastream_ipc::error::{CaptureCause, EngineError};
@@ -789,13 +790,18 @@ impl Engine {
             let cfg = self.cfg.lock().clone();
             let live = session.bounds.get();
             let bitrate_cfg = bitrate_config(&cfg, live.min_kbps, live.max_kbps, algo);
-            let runner = BalancerRunner::new(
-                &bitrate_cfg,
-                None,
-                cfg.srt.latency as i32,
-                PAYLOAD_FULL as i32,
-            )
-            .expect("balancer algorithm is a known kind");
+            let (latency_ms, packet_bytes) = match cfg.srt.relay_protocol {
+                RelayProtocol::Srt | RelayProtocol::Srtla => {
+                    // Egress splits each mux buffer separately. Include the short
+                    // tail when estimating media bytes per queued packet.
+                    let link = &session.transport_cfg;
+                    let packets = PAYLOAD_FULL.div_ceil(link.effective_payload_size().max(1));
+                    (link.resolve_latency().applied, PAYLOAD_FULL / packets)
+                }
+                RelayProtocol::Rist => (cfg.srt.latency as i32, PAYLOAD_FULL),
+            };
+            let runner = BalancerRunner::new(&bitrate_cfg, None, latency_ms, packet_bytes as i32)
+                .expect("balancer algorithm is a known kind");
 
             let transport = Arc::clone(&session.transport);
             let unit = session.bitrate_unit;
