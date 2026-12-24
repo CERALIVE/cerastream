@@ -1,7 +1,8 @@
 //! Capture-source resolution (intent -> `InputKind`) and capture-leg assembly,
 //! extracted from the engine facade (E5, no behavior change).
 
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use gstreamer as gst;
@@ -19,6 +20,7 @@ use cerastream_hal::platform::Quirk;
 use cerastream_hal::{DecoderCodec, HardwareKind};
 use cerastream_ipc::error::{CaptureCause, EngineError};
 
+use super::authority::CutIn;
 use super::capture_resilience::LegReadiness;
 use super::devices::CaptureFamily;
 use super::encode::{link, make_from_spec};
@@ -26,6 +28,7 @@ use super::hardware::{source_kind_from_pipeline, TEST_PATTERN_ALIASES};
 use super::mic_routes::CaptureRelease;
 use super::platform_plan::PlatformPlan;
 use super::probe::{observe_then_close, release_unconfirmed, resolve_leg_decoder};
+use super::stop_ledger::StopRecord;
 
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
@@ -465,7 +468,27 @@ pub(crate) fn probe_capture_leg_spec(
     owner: Option<&CaptureRelease>,
 ) -> Result<LegReadiness, EngineError> {
     let probe = build_capture_probe(leg)?;
-    run_capture_probe(probe, Instant::now() + timeout, owner, None)
+    run_capture_probe(probe, Instant::now() + timeout, owner, ProbeWait::Rejoin)
+}
+
+enum ProbeWait<'a> {
+    Rejoin,
+    Start(&'a dyn Fn() -> bool),
+    Secondary(Option<Arc<StopRecord>>),
+}
+
+pub(super) fn probe_secondary_leg(
+    leg: &GraphSpec,
+    owner: &CaptureRelease,
+    stop: Option<Arc<StopRecord>>,
+) -> Result<LegReadiness, EngineError> {
+    let deadline = Instant::now() + super::capture_rebind::START_PROBE_TIMEOUT;
+    run_capture_probe(
+        build_capture_probe(leg)?,
+        deadline,
+        Some(owner),
+        ProbeWait::Secondary(stop),
+    )
 }
 
 pub(super) fn probe_start_leg(
@@ -481,7 +504,7 @@ pub(super) fn probe_start_leg(
     if Instant::now() >= deadline {
         return Ok(LegReadiness::Unavailable(CaptureCause::NegotiationFailed));
     }
-    run_capture_probe(probe, deadline, owner, Some(cancelled))
+    run_capture_probe(probe, deadline, owner, ProbeWait::Start(cancelled))
 }
 
 fn build_capture_probe(leg: &GraphSpec) -> Result<(gst::Pipeline, gst_app::AppSink), EngineError> {
@@ -536,18 +559,27 @@ fn run_capture_probe(
     (pipeline, appsink): (gst::Pipeline, gst_app::AppSink),
     probe_end: Instant,
     owner: Option<&CaptureRelease>,
-    start_cancelled: Option<&dyn Fn() -> bool>,
+    wait: ProbeWait<'_>,
 ) -> Result<LegReadiness, EngineError> {
+    let (start_cancelled, secondary) = match wait {
+        ProbeWait::Rejoin => (None, None),
+        ProbeWait::Start(cancelled) => (Some(cancelled), None),
+        ProbeWait::Secondary(stop) => (None, stop),
+    };
     let timeout = probe_end.saturating_duration_since(Instant::now());
     let end = owner.and_then(CaptureRelease::build_deadline);
     let start = start_cancelled.is_some();
     let (readiness, released) = observe_then_close(&pipeline, owner, move |pipeline| {
         // A guarded worker can still have graph time after Start's probe expired.
-        if start && Instant::now() >= probe_end {
+        if (start || secondary.is_some()) && Instant::now() >= probe_end {
             return LegReadiness::Unavailable(CaptureCause::NegotiationFailed);
         }
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
-        let sample_received = reached_playing && {
+        let sample_received = if !reached_playing {
+            false
+        } else if let Some(stop) = secondary {
+            secondary_picture(&appsink, probe_end, &stop)
+        } else {
             let timeout = if start {
                 probe_end.saturating_duration_since(Instant::now())
             } else {
@@ -611,6 +643,27 @@ fn run_capture_probe(
         return Err(release_unconfirmed(Some(owner)));
     }
     Ok(readiness)
+}
+
+// Retirement waits for the admitted probe. Check its own stream's Stop
+// between pulls, without locking the engine or restarting the picture budget.
+fn secondary_picture(sink: &gst_app::AppSink, end: Instant, stop: &StopRecord) -> bool {
+    while !stop.cuts_in(CutIn::Camera) {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let slice = remaining.min(Duration::from_millis(20));
+        let timeout =
+            gst::ClockTime::from_nseconds(u64::try_from(slice.as_nanos()).unwrap_or(u64::MAX));
+        if sink.try_pull_sample(timeout).is_some() {
+            return true;
+        }
+        if sink.is_eos() {
+            break;
+        }
+    }
+    false
 }
 
 pub(crate) enum CaptureProbeOutcome<'a> {
@@ -919,7 +972,12 @@ mod tests {
         };
         let control = camera("width=160,height=120");
         assert!(matches!(
-            run_capture_probe(control, Instant::now() + START_PROBE_TIMEOUT, None, None),
+            run_capture_probe(
+                control,
+                Instant::now() + START_PROBE_TIMEOUT,
+                None,
+                ProbeWait::Rejoin
+            ),
             Ok(LegReadiness::Playable)
         ));
         let wrong = camera("width=320,height=240");
@@ -930,7 +988,7 @@ mod tests {
             wrong,
             Instant::now() + START_PROBE_TIMEOUT,
             Some(&owner),
-            None,
+            ProbeWait::Rejoin,
         );
         let finished = std::time::Instant::now();
         assert!(owner.release_all());

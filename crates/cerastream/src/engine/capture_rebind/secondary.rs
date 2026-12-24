@@ -1,7 +1,9 @@
 use cerastream_ipc::error::CaptureCause;
 use gstreamer::prelude::*;
 
-use crate::engine::capture::{prepare_capture_leg, CaptureLegSpecError, PreparedCaptureLeg};
+use crate::engine::capture::{
+    prepare_capture_leg, probe_secondary_leg, CaptureLegSpecError, PreparedCaptureLeg,
+};
 use crate::engine::composition::{
     op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Restoration,
     SECONDARY_PAD_INDEX,
@@ -11,8 +13,8 @@ use std::sync::Arc;
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, capture_video_devices, probe_capture_leg_spec, CaptureLegTarget, Engine,
-    EngineError, Event, LegReadiness, RebindJob, Session, REBIND_PROBE_TIMEOUT,
+    bus_error, capture_video_devices, CaptureLegTarget, Engine, EngineError, Event, LegReadiness,
+    RebindJob, Session,
 };
 
 /// A probed replacement not yet enrolled in the live pipeline.
@@ -32,7 +34,7 @@ impl Engine {
             .into_iter()
             .find(|device| device.id == input_id)
             .ok_or_else(|| secondary_unavailable(input_id))?;
-        let (job, custody, inputs) = {
+        let (job, custody, inputs, stop) = {
             let inner = self.inner.lock();
             let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
             let composition = session
@@ -77,7 +79,12 @@ impl Engine {
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
             };
-            (job, custody, session.native.inputs.clone())
+            (
+                job,
+                custody,
+                session.native.inputs.clone(),
+                inner.held_record().cloned(),
+            )
         };
         let _input = inputs.try_open().ok_or(EngineError::AlreadyStreaming)?;
 
@@ -118,13 +125,12 @@ impl Engine {
         #[cfg(test)]
         self.pause_swap_preparation();
         let _probe = custody.next::<op::Probe>("swap-probe")?;
-        let leg =
-            match probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, Some(&self.kept_capture))? {
-                LegReadiness::Playable => prepare_capture_leg(&spec)?,
-                LegReadiness::Unavailable(cause) => {
-                    return Err(secondary_capture_unavailable(&job.device.id, cause));
-                }
-            };
+        let leg = match probe_secondary_leg(&spec, &self.kept_capture, stop)? {
+            LegReadiness::Playable => prepare_capture_leg(&spec)?,
+            LegReadiness::Unavailable(cause) => {
+                return Err(secondary_capture_unavailable(&job.device.id, cause));
+            }
+        };
         Ok(Some(PreparedSecondary { job, leg }))
     }
 

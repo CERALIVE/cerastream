@@ -44,7 +44,14 @@ secondary id returns `"secondary-unavailable"`.
 `change-config.composition` carries the complete object. On an already-composed
 session, a layout/alpha-only change writes `layout` on the running element and
 `alpha` on `sink_1`; it does not replace the pipeline. A changed secondary id runs
-through the existing capture-leg probe/realize/rebind path. Releasing `sink_1` on
+through the existing capture-leg probe/realize/rebind path. The replacement
+gets Start's two-second picture budget outside the engine lock. An operator
+Stop interrupts the wait, not a native driver call. The probe still has to
+close before the replacement can open on the live graph. Automatic recovery
+keeps its two 500 ms checks because the supervision loop handles returning
+cameras in sequence.
+
+Releasing `sink_1` on
 secondary loss leaves the compositor on its primary-only passthrough behavior, and
 the same bounded rejoin loop restores that exact leg. `sink_1` is an overlay, never
 a substitute program source, so a primary loss is never covered by the secondary
