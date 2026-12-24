@@ -104,7 +104,8 @@ impl State {
 
 #[derive(Default)]
 pub(super) struct Watch {
-    pub(super) video_opens: Mutex<Vec<super::play_state::VideoOpen>>,
+    /// Until the launch's last check, which reads which cameras they opened.
+    pub(super) nodes: Mutex<Vec<super::play_state::NodeCamera>>,
     pub(super) state: Mutex<State>,
     bindings: Mutex<Vec<Binding>>,
     actuator: Mutex<()>,
@@ -202,6 +203,32 @@ impl Watch {
         if let Some(open) = self.token(pad) {
             self.state.lock().inputs.remove(&open);
         }
+    }
+
+    /// Take the cameras that failed to open out of the graph's own state changes, so an
+    /// unused one cannot stop it playing. [`Session::consume_losses`] then drops them as
+    /// any camera lost during a launch. False when none failed, or the selected one did.
+    pub(super) fn set_aside_lost(&self) -> bool {
+        let (lost, selected) = {
+            let state = self.state.lock();
+            (state.lost(), state.selected)
+        };
+        if lost.is_empty() || selected.is_some_and(|open| lost.contains(&open)) {
+            return false;
+        }
+        let elements: Vec<gst::Element> = {
+            let bindings = self.bindings.lock();
+            let lost = bindings.iter().filter(|b| lost.contains(&b.open));
+            lost.flat_map(|b| &b.children)
+                .filter_map(|child| child.upgrade()?.downcast().ok())
+                .collect()
+        };
+        elements.iter().all(|element| {
+            // One that will not close stays in the graph's own teardown.
+            let closed = element.set_state(gst::State::Null).is_ok();
+            element.set_locked_state(closed);
+            closed
+        })
     }
 
     pub(super) fn commit_open(&self, pad: &gst::Pad, route: &str, device: &str) -> bool {

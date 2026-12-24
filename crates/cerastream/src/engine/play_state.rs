@@ -1,95 +1,97 @@
+use super::{capture::resolve::sysfs_root, launch_watch::Watch};
 use cerastream_core::sources::{usb_attachment::UsbAttachment, DiscoveredDevice};
-use cerastream_ipc::{error::CaptureCause, EngineError};
+use cerastream_ipc::EngineError;
 use gst::prelude::*;
 use gstreamer as gst;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
-/// One program open, not the earlier readiness probe. The graph owns the
-/// source; keeping a strong reference here would retain it during teardown.
-pub(super) struct VideoOpen {
+/// A program camera read through its `/dev/videoN` node. The number names whichever
+/// camera has it when it is opened, so only the open file tells which one that was.
+pub(super) struct NodeCamera {
+    /// Weak: the graph owns its source, and its teardown must be able to drop it.
     source: gst::glib::WeakRef<gst::Element>,
     camera: DiscoveredDevice,
-    class: Option<std::fs::File>,
+    entry: PathBuf,
+    registered: Option<u64>,
 }
 
-impl VideoOpen {
-    pub(super) fn bind(
-        pipeline: &gst::Pipeline,
-        camera: &DiscoveredDevice,
-        elements: &[gst::Element],
-    ) -> Result<(), EngineError> {
-        let Some(name) = camera.path.as_deref().and_then(|p| p.strip_prefix("/dev/")) else {
-            return Ok(());
+/// The kernel's registration behind a node: another one, even of the same number, is
+/// another object.
+fn registration(entry: &Path) -> Option<u64> {
+    Some(entry.metadata().ok()?.ino())
+}
+
+impl NodeCamera {
+    /// `None` for a leg that opens no node, and for a raw receiver wired to the board,
+    /// whose node no other camera can take.
+    pub(super) fn of(camera: &DiscoveredDevice, elements: &[gst::Element]) -> Option<Self> {
+        let made_by = |name: &str| {
+            let mut elements = elements.iter();
+            elements.find(|e| e.factory().is_some_and(|f| f.name() == name))
         };
-        let source = elements
-            .iter()
-            .find(|e| e.factory().is_some_and(|f| f.name() == "v4l2src"))
-            .ok_or_else(|| EngineError::Internal("missing MJPEG program source".into()))?;
-        let graph = super::launch_watch::watch(pipeline)
-            .ok_or_else(|| EngineError::Internal("missing MJPEG program owner".into()))?;
-        // Hold the kernel node itself across the open, including for non-USB
-        // sources. A reused number alone cannot identify the same registration.
-        let class = std::fs::File::open(
-            super::capture::resolve::sysfs_root()
-                .join("sys/class/video4linux")
-                .join(name),
-        )
-        .ok();
-        graph.video_opens.lock().push(Self {
+        let source = made_by("v4l2src")?;
+        if camera.usb_attachment.is_none() && made_by("jpegparse").is_none() {
+            return None;
+        }
+        let name = camera.path.as_deref()?.strip_prefix("/dev/")?;
+        let entry = sysfs_root().join("sys/class/video4linux").join(name);
+        Some(Self {
             source: source.downgrade(),
             camera: camera.clone(),
-            class,
-        });
-        Ok(())
+            registered: registration(&entry),
+            entry,
+        })
     }
 
-    fn matches(&self) -> bool {
-        let (Some(source), Some(class)) = (self.source.upgrade(), &self.class) else {
+    /// Whether the file its source holds open is the camera the leg was built from.
+    fn proved(&self) -> bool {
+        let Some(source) = self.source.upgrade() else {
             return false;
         };
-        let root = super::capture::resolve::sysfs_root();
-        let Some(path) = self
-            .camera
-            .path
-            .as_deref()
-            .and_then(|p| p.strip_prefix("/dev/"))
-        else {
-            return false;
-        };
-        let fd = source.property::<i32>("device-fd");
-        let entry = root.join("sys/class/video4linux").join(path);
-        let (Ok(before), Ok(after)) = (class.metadata(), entry.metadata()) else {
-            return false;
-        };
-        let (Ok(opened), Ok(node), Ok(number)) = (
-            std::fs::metadata(format!("/proc/self/fd/{fd}")),
-            std::fs::metadata(root.join("dev").join(path)),
-            std::fs::read_to_string(entry.join("dev")),
+        // A source that did not open reports -1, which names no file.
+        let file = format!("/proc/self/fd/{}", source.property::<i32>("device-fd"));
+        let (Ok(file), Ok(number)) = (
+            std::fs::metadata(file),
+            std::fs::read_to_string(self.entry.join("dev")),
         ) else {
             return false;
         };
-        let dev = opened.rdev();
-        let hints = &self.camera.platform_hints;
-        let usb = self
-            .camera
-            .physical_group_id
-            .as_deref()
-            .is_some_and(|g| g.starts_with("usb:"))
-            || hints.driver.as_deref() == Some("uvcvideo")
-            || hints.bus.as_deref().is_some_and(|b| b.starts_with("usb-"));
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && opened.file_type().is_char_device()
-            && opened.dev() == node.dev()
-            && opened.ino() == node.ino()
-            && dev == node.rdev()
-            && number.trim() == format!("{}:{}", libc::major(dev), libc::minor(dev))
-            && (!usb || self.camera.usb_attachment.is_some())
-            && UsbAttachment::for_node(&root, &self.camera) == self.camera.usb_attachment
+        let device = file.rdev();
+        // A file from an earlier registration of the number can deliver nothing.
+        number.trim() == format!("{}:{}", libc::major(device), libc::minor(device))
+            && UsbAttachment::for_node(&sysfs_root(), &self.camera) == self.camera.usb_attachment
+            && (self.camera.usb_attachment.is_some()
+                || self.registered.is_some() && registration(&self.entry) == self.registered)
     }
+}
+
+/// Open the graph's node cameras before the program plays, each on its own: one that
+/// is gone must not fail the state change of the others. [`unproved`] judges them.
+pub(super) fn open_nodes(graph: &Watch) {
+    let sources: Vec<gst::Element> = {
+        let nodes = graph.nodes.lock();
+        nodes.iter().filter_map(|n| n.source.upgrade()).collect()
+    };
+    for source in sources {
+        // Its error is this camera's alone. On the graph's bus it would end the Start.
+        let bus = source.bus();
+        source.set_bus(None);
+        if let Err(error) = source.set_state(gst::State::Ready) {
+            cerastream_core::jlog!(Warning, "{} did not open: {error}", source.name());
+        }
+        source.set_bus(bus.as_ref());
+    }
+}
+
+/// The node cameras whose open file is not the camera their leg was built from.
+pub(super) fn unproved(graph: &Watch) -> Vec<String> {
+    let nodes = std::mem::take(&mut *graph.nodes.lock());
+    let unproved = nodes.into_iter().filter(|node| !node.proved());
+    unproved.map(|node| node.camera.id).collect()
 }
 
 fn prepare(element: &gst::Element, wanted: gst::State) -> Result<(), EngineError> {
@@ -121,42 +123,34 @@ pub(super) fn request(
         }
     };
     check()?;
-    let opens = pipeline
-        .downcast_ref::<gst::Pipeline>()
-        .and_then(super::launch_watch::watch)
-        .map(|graph| std::mem::take(&mut *graph.video_opens.lock()))
-        .unwrap_or_default();
-    if selection.is_some() || !opens.is_empty() {
-        prepare(pipeline, gst::State::Ready)?;
-        check()?;
-        // v4l2src holds this fd from READY until NULL. No producer runs yet.
-        for open in opens {
-            if !open.matches() {
-                return Err(super::held_devices::camera_unavailable(
-                    &open.camera.id,
-                    CaptureCause::SourceChanged,
-                    "changed at program open",
+    let play = || {
+        if let Some((switch, pad)) = &selection {
+            prepare(pipeline, gst::State::Ready)?;
+            check()?;
+            if switch.parent().as_ref() != Some(pipeline.upcast_ref::<gst::Object>()) {
+                return Err(EngineError::Internal(
+                    "selected switch is not in the program".into(),
                 ));
             }
+            let selection = super::launch_watch::Selection::begin(switch, pad)?;
+            // Only the selector crosses its reset. No producer can run in READY.
+            prepare(switch, gst::State::Paused)?;
+            selection.apply()?;
+            check()?;
         }
-        check()?;
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
+        Ok(())
+    };
+    let played = play();
+    let graph = pipeline
+        .downcast_ref::<gst::Pipeline>()
+        .and_then(super::launch_watch::watch);
+    if played.is_err() && graph.is_some_and(|graph| graph.set_aside_lost()) {
+        return play();
     }
-    if let Some((switch, pad)) = selection {
-        if switch.parent().as_ref() != Some(pipeline.upcast_ref::<gst::Object>()) {
-            return Err(EngineError::Internal(
-                "selected switch is not in the program".into(),
-            ));
-        }
-        let selection = super::launch_watch::Selection::begin(&switch, &pad)?;
-        // Only the selector crosses its reset. No producer can run in READY.
-        prepare(&switch, gst::State::Paused)?;
-        selection.apply()?;
-        check()?;
-    }
-    pipeline
-        .set_state(gst::State::Playing)
-        .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
-    Ok(())
+    played
 }
 
 pub(super) fn settled(

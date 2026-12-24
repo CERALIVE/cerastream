@@ -62,13 +62,6 @@ pub(super) fn session_shape(session: &Session) -> SessionShape {
     }
 }
 
-pub(super) fn no_capture_input() -> EngineError {
-    EngineError::CaptureUnavailable {
-        message: "capture-source-unavailable: no capture input reached PLAYING".to_string(),
-        capture_causes: Vec::new(),
-    }
-}
-
 /// A Start none of whose cameras reached PLAYING, each with its reason.
 pub(super) fn none_reached_playing(unavailable: Vec<CaptureCauseEntry>) -> EngineError {
     let devices: Vec<&str> = unavailable
@@ -488,8 +481,11 @@ impl Engine {
                     .map(|job| job.next::<op::Attach>("rejoin-attach"))
                     .transpose()?;
                 let leg = realize_capture_leg_into(pipeline, target, &spec, index)?;
-                if rejoin.is_none() && spec.elements.iter().any(|e| e.factory == "jpegparse") {
-                    super::play_state::VideoOpen::bind(pipeline, device, &leg.elements)?;
+                if let Some(graph) =
+                    super::launch_watch::watch(pipeline).filter(|_| rejoin.is_none())
+                {
+                    let node = super::play_state::NodeCamera::of(device, &leg.elements);
+                    graph.nodes.lock().extend(node);
                 }
                 Ok(ProbedCaptureLeg::Playable(leg))
             }
@@ -607,7 +603,10 @@ impl Engine {
             }
         }
         if outcomes.is_empty() && origin == StartOrigin::Operator {
-            return Err(no_capture_input());
+            return Err(EngineError::CaptureUnavailable {
+                message: "capture-source-unavailable: no capture input reached PLAYING".to_string(),
+                capture_causes: Vec::new(),
+            });
         }
         let causes = match plan_capture_start_with_origin(origin, &outcomes) {
             CaptureStartPlan::Fatal { unavailable } => {

@@ -141,6 +141,7 @@ async fn ordinary_start_keeps_the_preview_camera_until_discovery_returns() {
     // One preview, one readiness probe, one program open. No feed or GOP probe.
     assert_eq!(opened_ports(), [Some("5-1"); 3]);
     assert!(engine.inner.lock().rebuild_cameras.is_empty());
+    assert!(engine.inner.lock().start_picks.is_empty());
     engine.preview_leg.deactivate();
     engine.stop(None).await.unwrap();
 }
@@ -170,6 +171,7 @@ async fn ordinary_start_refuses_a_twin_reusing_the_preview_node() {
     assert_eq!(verdict, changed());
     assert_eq!(opened_ports(), [Some("5-1")]);
     assert!(engine.inner.lock().rebuild_cameras.is_empty());
+    assert!(engine.inner.lock().start_picks.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -200,4 +202,5 @@ async fn ordinary_start_waits_for_preview_release_or_opens_nothing() {
     );
     assert_eq!(opened_ports(), [Some("5-1")]);
     assert!(engine.inner.lock().rebuild_cameras.is_empty());
+    assert!(engine.inner.lock().start_picks.is_empty());
 }

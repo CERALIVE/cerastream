@@ -63,6 +63,10 @@ struct Bus {
     /// Runs once, when this camera element (by index) is built: after the last
     /// check a leg's probe makes, before that element is activated.
     on_build: Option<(usize, Hook)>,
+    /// Runs once, when this camera element (by count) leaves NULL. The program's do so
+    /// after the last check, before any of them opens its camera.
+    on_ready: Option<(usize, Hook)>,
+    ready: usize,
     /// Runs once, when the transport connects: legs built, not yet opened.
     on_connect: Option<Hook>,
     transport_stops: usize,
@@ -162,6 +166,14 @@ pub(super) fn on_close(open: usize, change: impl FnOnce() + Send + 'static) {
 
 pub(super) fn on_build(element: usize, change: fn()) {
     BUS.lock().as_mut().unwrap().on_build = Some((element, Box::new(change)));
+}
+
+/// The file `device` names on a bench that has device files.
+pub(super) fn device_file(device: &str) -> Option<PathBuf> {
+    let files = BUS.lock().as_ref()?.root.join("dev");
+    files
+        .is_dir()
+        .then(|| files.join(device.trim_start_matches("/dev/")))
 }
 
 fn root() -> PathBuf {
@@ -289,6 +301,12 @@ fn unplug_a() {
     std::fs::remove_file(root.join("sys/bus/usb/devices/5-1")).unwrap();
     std::fs::remove_dir_all(root.join("sys/devices/usb5/5-1")).unwrap();
     a_leaves_the_bus();
+}
+
+/// C, at 7-1, unplugged.
+fn unplug_c() {
+    std::fs::remove_file(root().join("sys/bus/usb/devices/7-1")).unwrap();
+    a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
 }
 
 /// C, at 7-1, re-enumerated on its port at a new address.
@@ -446,6 +464,12 @@ mod camera {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::NullToReady {
+                super::run_hook(|bus| {
+                    bus.ready += 1;
+                    take_at(&mut bus.on_ready, bus.ready - 1)
+                });
+            }
             if step == gst::StateChange::ReadyToPaused {
                 let index = self.index.lock().clone();
                 let (open, port) = super::open(index.as_deref());
@@ -1129,6 +1153,42 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
         }
     }
     assert_eq!(outcomes, expected);
+}
+
+/// The last check has passed and the program is opening its cameras. Unplugging the
+/// unused one now is that camera's own loss: A streams and C stays rejoinable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spare_unplugged_at_its_own_open_never_fails_the_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_spare_unplugged_at_its_own_open_never_fails_the_pick",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let c = h265_camera();
+    let engine = Arc::new(engine_with(&fixture, vec![a.clone(), c]));
+    let (sent, payload) = tokio::sync::oneshot::channel();
+    {
+        let mut bus = BUS.lock();
+        let bus = bus.as_mut().unwrap();
+        bus.first_payload = Some(sent);
+        // One probe of each camera came first.
+        bus.on_ready = Some((2, Box::new(unplug_c)));
+    }
+    let started = engine.start(uvc_start(&a, "fixed", Some("off"))).await;
+    assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
+    assert_eq!(started.unwrap().state, StreamState::Streaming);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    assert_eq!(waiting(&engine).0, [C]);
+    let sent = tokio::time::timeout(Duration::from_secs(3), payload).await;
+    assert!(sent.unwrap().unwrap() > 0);
+    engine.stop(None).await.unwrap();
+    engine
+        .teardown_bounded(Duration::from_secs(10))
+        .await
+        .expect("both cameras close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

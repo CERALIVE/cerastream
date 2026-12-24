@@ -3,10 +3,10 @@ use crate::engine::{
     capture::{self, CaptureIntent},
     hardware::{platform_profile, resolve_video_codec},
     held_devices::{attachment_moved, releases_v4l2_node},
-    lifecycle::Launch,
+    lifecycle::{Launch, Pick},
     mic_routes::CaptureRelease,
     session::resolve_overrides,
-    Engine, Inner,
+    Engine,
 };
 use cerastream_core::graph::Resolution;
 use cerastream_core::sources::{DiscoveredDevice, InputKind};
@@ -258,43 +258,25 @@ impl Probe {
     }
 }
 
-/// libuvc hides its discovery row until after preview or a short read closes. A fresh
-/// Start carries that row through its build only, just like a GOP probe.
-pub(in crate::engine) struct StartCamera(Arc<parking_lot::Mutex<Inner>>);
-
-impl Drop for StartCamera {
-    fn drop(&mut self) {
-        self.0.lock().rebuild_cameras.clear();
-    }
-}
-
 impl Engine {
-    pub(in crate::engine) fn retain_start_camera(&self, camera: DiscoveredDevice) -> StartCamera {
-        self.inner.lock().rebuild_cameras.push(camera);
-        StartCamera(Arc::clone(&self.inner))
-    }
-
-    pub(in crate::engine) fn keep_start_camera(&self, params: &StartParams) -> Option<StartCamera> {
-        let input = if needs_picture(params) || params.orientation_owner.is_some() {
-            let cameras = self
-                .present_devices()
-                .into_iter()
-                .filter(|d| d.kind == cerastream_core::sources::DeviceKind::Video)
-                .collect::<Vec<_>>();
-            self.picture_input(params, &cameras).ok()?
-        } else {
-            // Ordinary Start may bridge only its explicit pick, never an arbitrary
-            // registry row. The probe must be able to verify the same attachment.
-            let id = params.input_id.as_ref()?;
-            let held = self.preview_leg.held_device()?;
-            if held.id != *id || held.usb_attachment.is_none() {
-                return None;
-            }
-            self.picture_input(params, &[held]).ok()?
-        };
-        if !releases_v4l2_node(&input.kind) {
-            return None;
+    /// libuvc hides its discovery row until after preview or a short read closes. A
+    /// Start that leaves its camera to the engine, but must turn or measure that one's
+    /// picture, holds it like a pick. A named camera is held from the request.
+    pub(in crate::engine) fn keep_start_camera(&self, params: &StartParams) {
+        if params.input_id.is_some()
+            || !(needs_picture(params) || params.orientation_owner.is_some())
+        {
+            return;
         }
-        Some(self.retain_start_camera(input.camera?))
+        let mut cameras = self.present_devices();
+        cameras.retain(|d| d.kind == cerastream_core::sources::DeviceKind::Video);
+        let input = self.picture_input(params, &cameras).ok();
+        if let Some(row) = input
+            .filter(|input| releases_v4l2_node(&input.kind))
+            .and_then(|input| input.camera)
+        {
+            let pick = Pick { row, listed: true };
+            self.inner.lock().start_picks.push(pick);
+        }
     }
 }

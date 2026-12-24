@@ -244,3 +244,103 @@ async fn stop_revokes_waiting_start_before_any_open() {
     assert!(opened_ports().is_empty());
     assert_eq!(payload.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 }
+
+/// The error a Start whose pick is not there gives, and whether it waited first.
+async fn refusal(present: bool, params: impl FnOnce(&mut StartParams)) -> (String, bool) {
+    let fixture = Fixture::new();
+    let (engine, a, _payload) = pending_pick(&fixture);
+    if !present {
+        unplug_a();
+        std::fs::remove_dir_all(root().join("sys/class/video4linux/video2")).unwrap();
+    }
+    let mut waited = observe(&engine);
+    let mut request = uvc_start(&a, "fixed", Some("off"));
+    params(&mut request);
+    let error = engine.start(request).await.unwrap_err();
+    (error.to_string(), waited.try_recv().is_ok())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pick_never_listed_keeps_the_error_of_the_step_that_needs_it() {
+    if !in_own_process(
+        module_path!(),
+        "a_pick_never_listed_keeps_the_error_of_the_step_that_needs_it",
+    ) {
+        return;
+    }
+    let turned = |params: &mut StartParams| {
+        params.source_orientation = Some(cerastream_ipc::messages::SourceOrientation::Landscape);
+    };
+    let (absent, waited) = refusal(false, turned).await;
+    assert!(!waited);
+    assert_eq!(refusal(true, turned).await, (absent, true));
+}
+
+/// Neither Start opens the pick, so neither may be held up by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_opens_no_camera_never_waits_for_one() {
+    if !in_own_process(
+        module_path!(),
+        "a_start_that_opens_no_camera_never_waits_for_one",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, a, _payload) = pending_pick(&fixture);
+    let mut waited = observe(&engine);
+    let mut request = uvc_start(&a, "fixed", Some("off"));
+    request.pipeline = "test".into();
+    let refused = engine.start(request.clone()).await;
+    assert!(matches!(refused, Err(EngineError::DeviceNotFound(_))));
+    request.pipeline = "libuvch264".into();
+    request.input_id = Some(C.into());
+    engine.start(request.clone()).await.unwrap();
+    request.input_id = Some(A.into());
+    let refused = engine.start(request).await;
+    assert!(matches!(refused, Err(EngineError::AlreadyStreaming)));
+    assert!(waited.try_recv().is_err());
+    engine.stop(None).await.unwrap();
+}
+
+/// A dual-camera layout names two cameras. The second can be the late one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_waits_for_its_second_camera_too() {
+    use crate::engine::composition::READY_TRIAL_SPEC;
+    use cerastream_core::graph::spec::ElementSpec;
+    if !in_own_process(module_path!(), "a_layout_waits_for_its_second_camera_too") {
+        return;
+    }
+    let mut ends = Vec::new();
+    for listed in [true, false] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let c = h265_camera();
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        *engine.device_registry_guard() = registry_with(a.clone());
+        READY_TRIAL_SPEC.lock().push((
+            std::ptr::from_ref(&engine) as usize,
+            ElementSpec::new("identity"),
+        ));
+        let mut params = uvc_start(&a, "fixed", Some("off"));
+        params.composition = Some(
+            serde_json::from_value(
+                serde_json::json!({"secondary_input_id": C, "layout": "pip-top-right"}),
+            )
+            .unwrap(),
+        );
+        let waiting = observe(&engine);
+        let start = engine.start(params);
+        tokio::pin!(start);
+        tokio::select! {
+            reply = &mut start => panic!("Start finished before discovery: {reply:?}"),
+            id = waiting => assert!(id.unwrap().is_none()),
+        }
+        if listed {
+            list(&engine, c);
+        }
+        ends.push(start.await.unwrap_err().to_string());
+    }
+    // No RK3588 compositor here: finding both cameras is as far as this Start gets.
+    assert!(!ends[0].contains(C), "{ends:?}");
+    assert!(ends[1].contains(C), "{ends:?}");
+}

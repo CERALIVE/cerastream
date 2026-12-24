@@ -156,3 +156,69 @@ async fn stop_interrupts_the_queue_between_discovery_and_claim() {
     assert!(opened_ports().is_empty());
     assert_eq!(payload.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 }
+
+/// One camera can have two nodes. Holding the picked one must not cost the Start its
+/// other node as a spare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picks_other_node_stays_a_spare() {
+    if !in_own_process(module_path!(), "a_picks_other_node_stays_a_spare") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let other = discovered(C, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"));
+    let engine = engine_with(&fixture, vec![a.clone(), other]);
+    engine
+        .start(uvc_start(&a, "fixed", Some("off")))
+        .await
+        .unwrap();
+    let captures: Vec<_> = {
+        let inner = engine.inner.lock();
+        let legs = &inner.session.as_ref().unwrap().legs;
+        let captures = legs.iter().filter(|leg| leg.is_capture);
+        captures.map(|leg| leg.id.clone()).collect()
+    };
+    assert_eq!(captures, [A, C]);
+    engine.stop(None).await.unwrap();
+}
+
+/// The pick was already listed when Start was pressed, so nothing waits. Its node can
+/// still pass to another camera while the audio is handed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listed_pick_cannot_be_replaced_during_audio_handoff() {
+    if !in_own_process(
+        module_path!(),
+        "listed_pick_cannot_be_replaced_during_audio_handoff",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, mut a, mut payload) = pending_pick(&fixture);
+    list(&engine, a.clone());
+    let mut waiting = observe(&engine);
+    let (entered, handoff) = oneshot::channel();
+    let (resume, held) = oneshot::channel();
+    *engine.start_meter_barrier.lock() = Some((entered, held));
+    let start = tokio::spawn(prepared_start(engine.clone(), picked_params()));
+    timeout(Duration::from_secs(1), handoff)
+        .await
+        .unwrap()
+        .unwrap();
+    replace_a_by_twin();
+    a.usb_attachment = UsbAttachment::for_node(&root(), &a);
+    list(&engine, a);
+    resume.send(()).unwrap();
+    let reply = start.await.unwrap();
+    if reply["result"]["state"] == "streaming" {
+        engine.stop(None).await.unwrap();
+    }
+    assert_eq!(
+        reply["error"]["data"]["capture_causes"],
+        serde_json::json!([{"device": A, "cause": "source-changed"}]),
+        "{reply} {:?}",
+        opened_ports()
+    );
+    assert!(!opened_ports().contains(&Some("twin at 5-1")));
+    assert_eq!(payload.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    assert!(waiting.try_recv().is_err());
+}

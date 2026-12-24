@@ -10,14 +10,18 @@ audio, the coordinator video, so a camera's events leave in commit order.
 **Fresh Start after a replug [EXISTS, host tests only].** The kernel can
 expose `/dev/videoN` before udev, format probing and registry debounce finish.
 Before resolving orientation, Start gives discovery up to two seconds from
-the request to list that exact pick. A listed camera, a preview-held camera
-or an absent node needs no wait. Discovery runs outside the lifecycle
-lock so idle backend changes can finish. Stop can interrupt both discovery
-and the queue for that lock. A missing row ends the attempt. Recheck
-ownership and the USB attachment under the lock and retain the verified
-row through audio handoff and graph selection. A new camera at the same
-node cannot satisfy the pick. The wait does not reset the match-feed clock, change the camera
-probe deadline or apply to live rebuilds.
+the request to list each camera it names, including the second one of a
+layout. A listed or preview-held camera, an absent node and a Start that
+opens no camera need no wait. The wait runs outside the lifecycle lock, so
+idle backend changes can finish, and Stop can interrupt both it and the
+queue for that lock. A camera still missing gets the error of whichever step
+looks for it. Live rebuilds never wait, and no other Start deadline moves.
+
+`Inner::start_picks` holds each named camera to the USB unit it was at the
+request. `build_cameras` ignores a row of another unit on the same node and
+puts back a row that libuvc hides. If the picked unit left during audio
+handoff, Start refuses it as `source-changed` before opening any camera.
+A camera nobody had at the request is whichever one arrives.
 
 A camera the release owner retains counts as held until a native NULL check
 verifies it. Each retained element has at most one such check in flight, on its own

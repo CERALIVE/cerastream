@@ -696,6 +696,10 @@ pub(crate) struct Inner {
     /// those the old graph held through libuvc. Discovery lists one of these again
     /// only after the new graph has looked for it. Empty when no change is in flight.
     rebuild_cameras: Vec<DiscoveredDevice>,
+    /// The cameras the fresh Start in flight holds to the units it was asked for.
+    start_picks: Vec<lifecycle::Pick>,
+    /// Counts untargeted Stops, for a Start that has no identity to stop yet.
+    untargeted_stops: u64,
     /// What the change in flight carries over from the stream it replaces. Empty when
     /// no change is in flight.
     rebuild: held_devices::Rebuild,
@@ -802,7 +806,6 @@ pub struct Engine {
     lifecycle: Arc<runner::Lifecycle>,
     runner: Arc<runner::Runner>,
     lifecycle_jobs: Arc<lifecycle_jobs::LifecycleJobs>,
-    stop_listing_wait: tokio::sync::Notify,
     #[cfg(test)]
     prepare_insert_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
@@ -898,6 +901,8 @@ impl Engine {
                 proofs: lifecycle::Proofs::default(),
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
+                start_picks: Vec::new(),
+                untargeted_stops: 0,
                 rebuild: held_devices::Rebuild::default(),
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
@@ -934,7 +939,6 @@ impl Engine {
             lifecycle: Arc::new(runner::Lifecycle::new(Arc::clone(&runner))),
             runner,
             lifecycle_jobs: Arc::new(lifecycle_jobs::LifecycleJobs::default()),
-            stop_listing_wait: tokio::sync::Notify::new(),
             #[cfg(test)]
             prepare_insert_barrier: Mutex::new(None),
             #[cfg(test)]
