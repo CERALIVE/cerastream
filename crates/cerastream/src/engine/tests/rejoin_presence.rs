@@ -42,7 +42,7 @@ fn silent_rejoin(engine: &Arc<Engine>, during: fn()) -> Vec<(&'static str, Vec<S
             on_close(probe + 1, move || note("closed"));
         }
     });
-    engine.capture_rebind_tick();
+    recovery_pass(engine);
     let mut seen = std::mem::take(&mut *seen.lock());
     seen.push(("failed", listed(engine)));
     seen
@@ -134,7 +134,7 @@ async fn a_camera_renumbered_between_two_rejoins_is_listed_once() {
         ..discovered("/dev/video5", "5-1", &interface)
     };
     discovery_lists(&engine, vec![renumbered]);
-    engine.capture_rebind_tick();
+    recovery_pass(&engine);
     assert_eq!(active_input(&engine).as_deref(), Some("/dev/video5"));
     route_loss(&engine, "/dev/video5", "read failed");
     discovery_lists(&engine, vec![a]);
@@ -181,7 +181,7 @@ async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
             });
         }
     });
-    engine.capture_rebind_tick();
+    recovery_pass(&engine);
     let expected = [A, "/dev/video5"].map(str::to_string).to_vec();
     assert_eq!(*seen.lock(), [("trying the twin", expected)]);
     engine.stop(None).await.expect("the stream stops");
