@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{stable_identity, DiscoveredDevice};
 use cerastream_ipc::error::{
     CaptureCause, CaptureCauseEntry, EngineError, ProcessErrorCode, ProcessErrorSource,
@@ -35,7 +36,9 @@ use super::capture_resilience::{
 };
 use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
-use super::held_devices::{leg_input_kind, merge_held, moved_leg, moved_route, releases_v4l2_node};
+use super::held_devices::{
+    held_for, leg_input_kind, merge_held, moved_leg, moved_route, releases_v4l2_node, Reopening,
+};
 use super::mic_routes::CaptureRelease;
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
@@ -150,6 +153,9 @@ pub(crate) struct CaptureRebindCtx {
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
     pub last_self_release: BTreeMap<String, Instant>,
+    /// The last rejoin of each USB unit. Not by route: twins report one serial, so one
+    /// route can try both, and a renumbered camera changes its route.
+    pub reopening: BTreeMap<UsbAttachment, Reopening>,
     pub committed_at: BTreeMap<String, Instant>,
     #[cfg(test)]
     pub test_clock: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
@@ -174,7 +180,7 @@ pub(crate) struct CaptureRebindCtx {
 }
 
 impl CaptureRebindCtx {
-    fn now(&self) -> Instant {
+    pub(super) fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(clock) = &self.test_clock {
             return clock();
@@ -221,6 +227,7 @@ impl CaptureRebindCtx {
             lanes: BTreeMap::new(),
             previous_present: BTreeSet::new(),
             last_self_release: BTreeMap::new(),
+            reopening: BTreeMap::new(),
             committed_at: BTreeMap::new(),
             test_clock: None,
             operator_active: None,
@@ -682,8 +689,7 @@ impl Engine {
             let Some(_input) = inputs.try_open() else {
                 continue;
             };
-            let outcome = self.realize_rebind_job(&job, &custody);
-            notices.extend(self.commit_rebind_job(&job, outcome));
+            notices.extend(self.run_rebind_job(&job, &custody));
         }
         for notice in notices {
             self.publish(notice);

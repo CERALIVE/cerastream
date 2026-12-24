@@ -582,6 +582,10 @@ stretch only, `list-devices` also names the cameras the replaced graph held, eac
 checked on every answer against the USB attachment discovery verified. An unplug or a
 swap during the change therefore reports lost at once.
 
+A rejoin opens its camera before any leg holds it, and a failed one closes it again.
+`list-devices` names that camera under the same check, during the attempt and for the
+self-release window after it. The rejoin planner still sees discovery alone.
+
 `held_for` is deliberately best-effort: a device whose `InputKind` cannot be
 resolved holds nothing, because claiming to hold a device whose leg then fails to
 build would keep a genuinely absent device listed for the whole session — the very

@@ -4,9 +4,35 @@
 use super::*;
 
 impl Engine {
+    /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
+    /// camera meanwhile ([`CaptureRebindCtx::reopening`]).
+    pub(super) fn run_rebind_job(&self, job: &RebindJob, custody: &JobCustody) -> Vec<Event> {
+        let camera = held_for(&job.build.leg_build(), &job.device);
+        let record = |over: bool| {
+            let Some(camera) = camera.clone() else {
+                return;
+            };
+            let Some(unit) = camera.usb_attachment.clone() else {
+                return;
+            };
+            let mut inner = self.inner.lock();
+            let session = inner.session.as_mut();
+            let session = session.filter(|session| session.session_id == job.session_id);
+            if let Some(ctx) = session.and_then(|session| session.rebind.as_mut()) {
+                let ended = over.then(|| ctx.now());
+                ctx.reopening.insert(unit, Reopening { camera, ended });
+            }
+        };
+        record(false);
+        let leg = self.realize_rebind_job(job, custody);
+        let notices = self.commit_rebind_job(job, leg);
+        record(true);
+        notices
+    }
+
     /// The UNLOCKED half: probe the returned device and, when it is playable,
     /// realize its leg. This is the part that waits on GStreamer.
-    pub(super) fn realize_rebind_job(
+    fn realize_rebind_job(
         &self,
         job: &RebindJob,
         custody: &JobCustody,
@@ -140,11 +166,7 @@ impl Engine {
     /// session while the probe runs, and the bus-error degrade path can move the
     /// device meanwhile. A leg realized for a session that no longer exists is torn
     /// back out rather than spliced into whatever is live now.
-    pub(super) fn commit_rebind_job(
-        &self,
-        job: &RebindJob,
-        leg: Option<RealizedCaptureLeg>,
-    ) -> Vec<Event> {
+    fn commit_rebind_job(&self, job: &RebindJob, leg: Option<RealizedCaptureLeg>) -> Vec<Event> {
         let mut notices = Vec::new();
         let mut inner = self.inner.lock();
         // A change in flight may still move this route's rectangle or opacity,

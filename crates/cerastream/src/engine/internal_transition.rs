@@ -361,7 +361,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             session.remember_running_cameras(&mut request.projection);
         }
         let held = session.held_devices();
-        let lost = session.lost_cameras();
+        let rebuild = super::held_devices::Rebuild::replacing(session);
         // Admit teardown under the same lock as reload. Once admitted, the
         // transaction must finish normally rather than discard its replacement.
         let adaptation = inner
@@ -373,12 +373,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         // Every other camera is still in discovery, which must not delay the teardown.
         inner.intent.route_reserved = true;
-        inner.rebuild_cameras.clone_from(&held);
-        inner.rebuild = super::held_devices::Rebuild {
-            lost,
-            held,
-            ..Default::default()
-        };
+        inner.rebuild_cameras = held;
+        inner.rebuild = rebuild;
         inner
             .adapted_backup()
             .filter(|p| p.locked_size.is_some())

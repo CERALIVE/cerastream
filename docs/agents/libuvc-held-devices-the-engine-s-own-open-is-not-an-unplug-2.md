@@ -69,6 +69,20 @@ the idle preview: a camera unplugged or swapped during the change is gone from t
 next one. Discovery alone still decides for a camera without that attachment, and
 for every family that keeps its V4L2 node.
 
+A rejoin has the gap too, once per attempt. It opens the returned camera twice, for
+its probe and for its leg, and no leg holds it before the commit. After a replug on
+the same ROCK, three attempts got no picture and the fourth did, and CeraUI went from
+"detected again" to "source lost" and back each time. `CaptureRebindCtx::reopening`
+records the last rejoin of each USB unit. It is not kept by route: twins report one
+serial, so one route can try both, and a renumbered camera changes its route.
+`Engine::present_devices` lists the camera from the first open until
+`SELF_CAUSED_ADD_WINDOW_MS` after the rejoin ends, the time in which discovery adding
+it again is still our own doing. The same attachment check applies to every answer. A
+row discovery has for that camera wins, whatever its number, because that is the one
+the next rejoin opens. After the window discovery alone decides, so a camera the kernel
+never takes back is reported lost. `plan_rebind_tick` never reads this record: it must
+not plan an open of a camera that is not back in discovery.
+
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
 holds nothing once it closes, but its row is still missing then:
@@ -122,6 +136,8 @@ interface, and releases every claimed interface with VideoControl LAST).
 
 Coverage: `engine/tests/change_presence.rs` lists the camera at each step of an
 Apply and of an automatic rebuild, and not after an unplug or a swap during either.
+`engine/tests/rejoin_presence.rs` does the same for failing rejoins, and for an Apply
+right after one.
 `engine::held_devices` unit tests cover the predicate over every capture
 family, and the merge, plus four `engine/tests/capture_resilience.rs` cases — a
 held leg survives its node vanishing, a held device stays in `list-devices`, an
