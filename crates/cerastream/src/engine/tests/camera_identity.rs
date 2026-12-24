@@ -35,6 +35,8 @@ mod preview_handoff;
 mod rejoin_presence;
 #[path = "replug_start.rs"]
 mod replug_start;
+#[path = "unplug_during_change.rs"]
+mod unplug_during_change;
 
 /// The serial both units report: plausible, and unique until the twin arrives.
 const SERIAL: &str = "A1B2C3D4E5";

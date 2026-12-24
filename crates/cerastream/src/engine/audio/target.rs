@@ -7,6 +7,7 @@ use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::error::EngineError;
 use cerastream_transport::ReconnectCancel;
 
+use super::super::capture_resilience::StartOrigin;
 use super::super::mic_routes::CaptureRelease;
 use super::audio_device_unavailable;
 
@@ -36,6 +37,18 @@ impl AudioSafety {
             return Err(EngineError::StartCancelled);
         }
         Ok(())
+    }
+
+    /// Whether silence may stand in for a microphone that does not open: never on an
+    /// operator's launch, nor while a PipeWire open that failed has yet to close.
+    pub(in crate::engine) fn allows_silence(
+        &self,
+        origin: StartOrigin,
+        backend: AudioBackend,
+    ) -> bool {
+        origin == StartOrigin::Internal
+            && !(backend == AudioBackend::Pipewire
+                && self.kept.as_ref().is_some_and(|kept| !kept.can_open()))
     }
 
     pub(in crate::engine) fn close(&self, element: &gstreamer::Element) -> bool {

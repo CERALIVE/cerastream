@@ -149,6 +149,9 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
+    /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
+    /// what the live loss of that camera falls back to.
+    pub(super) stood_in: bool,
     /// That restore keeps the backup on air while camera recovery is pending.
     pub(super) backing_up: bool,
     /// During Apply on a fallback, the primary still owns the capture preset.

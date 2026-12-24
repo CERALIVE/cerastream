@@ -328,6 +328,7 @@ struct SwitchMetrics {
     last_buffer: Option<Instant>,
     /// The running time that buffer carries: how far the program's own timeline is.
     position: Option<gst::ClockTime>,
+    /// The switch input whose first frame is awaited, and the last frame before the cut.
     pending: Option<(String, Instant)>,
     last_gap_ms: Option<f64>,
 }

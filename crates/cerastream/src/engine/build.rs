@@ -16,6 +16,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
+#[cfg(test)]
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::{RealizedGraph, SourceKind};
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
@@ -352,11 +353,31 @@ impl Engine {
         }
     }
 
+    /// The origin a launch's microphone decisions follow. A rollback puts back a stream
+    /// that was on air, and an unplugged USB camera takes its own microphone along: one the
+    /// rollback cannot open is a live loss, silent until it returns. Every other launch
+    /// keeps its own rule. So does a microphone whose route was verified before Start: a
+    /// rollback refuses it without its proof.
+    pub(super) fn microphone_origin(
+        &self,
+        origin: StartOrigin,
+        bound: Option<&super::mic_routes::BoundAudio>,
+    ) -> StartOrigin {
+        let verified = bound.is_some_and(|bound| bound.capture_release().is_some());
+        if !verified && self.inner.lock().rebuild.restoring {
+            StartOrigin::Internal
+        } else {
+            origin
+        }
+    }
+
     /// The camera a launch asks to put on air. A rollback rebuilds the proven graph as
     /// proven, its camera keeping the capture route it was proven with, but puts back
     /// the operator's current pick: a live switch moves the program, never the proven
     /// settings. While camera recovery is pending, the rollback keeps the backup that
-    /// was on air, its own target. Every other launch asks for its own pick.
+    /// was on air, its own target, and one that stands in for a layout or passthrough
+    /// whose camera is gone keeps the camera it stands in with. Every other launch asks
+    /// for its own pick.
     pub(super) fn on_air_request(&self, requested: Option<&str>) -> Option<String> {
         let inner = self.inner.lock();
         let pick = inner
@@ -365,7 +386,9 @@ impl Engine {
             .as_ref()
             .and_then(|p| p.input_id.clone());
         let restored = inner.rebuild.followed.clone().or(pick);
-        let restored = restored.filter(|_| inner.rebuild.restoring && !inner.rebuild.backing_up);
+        let rebuild = &inner.rebuild;
+        let restored =
+            restored.filter(|_| rebuild.restoring && !rebuild.backing_up && !rebuild.stood_in);
         restored.or_else(|| requested.map(str::to_string))
     }
 
@@ -955,11 +978,7 @@ impl Engine {
                     });
                 // Silence may stand in for an absent mic, not an outstanding
                 // probe close. Let failed-launch retirement own that handoff.
-                if missing
-                    && (origin == StartOrigin::Operator
-                        || (backend == AudioBackend::Pipewire
-                            && safety.kept.as_ref().is_some_and(|owner| !owner.can_open())))
-                {
+                if missing && !safety.allows_silence(origin, backend) {
                     return Err(audio_device_unavailable(backend, &device));
                 }
                 let resolved = resolved_result

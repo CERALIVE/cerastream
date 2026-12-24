@@ -254,7 +254,7 @@ impl Engine {
             audio: params.audio.as_ref(),
             is_network: network_leg(resolved.intent).is_some(),
             backend: resolved.audio_backend,
-            origin,
+            origin: self.microphone_origin(origin, resolved.bound_audio.as_deref()),
             bound: resolved.bound_audio.as_ref(),
             safety: &resolved.safety,
         })

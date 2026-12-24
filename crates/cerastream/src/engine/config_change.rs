@@ -57,7 +57,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::{
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, StartParams, StreamState,
     REASON_TEARDOWN_TIMEOUT,
@@ -884,6 +884,13 @@ impl Engine {
                             .is_some_and(|intended| intended != &good.params);
                         if let Some(route) = route {
                             route.settle(inner, None);
+                        }
+                        if inner.rebuild.stood_in {
+                            inner.intent.suspension = super::intent::suspension_after_success(
+                                TransitionKind::Suspend,
+                                self.now_ms(),
+                                inner.intent.intended.as_ref(),
+                            );
                         }
                         inner.report_suspension();
                         inner.settle_claimed();
