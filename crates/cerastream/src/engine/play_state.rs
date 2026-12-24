@@ -138,9 +138,14 @@ pub(super) fn request(
             selection.apply()?;
             check()?;
         }
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
+        // Cameras open on the way to PAUSED. When one fails with PLAYING still pending,
+        // GStreamer resumes that attempt on a thread of its own, which opens the others
+        // once more than the replay below needs.
+        for state in [gst::State::Paused, gst::State::Playing] {
+            pipeline
+                .set_state(state)
+                .map_err(|e| EngineError::Internal(format!("set PLAYING: {e}")))?;
+        }
         Ok(())
     };
     let played = play();

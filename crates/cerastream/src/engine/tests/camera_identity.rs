@@ -1155,6 +1155,35 @@ async fn a_camera_moved_during_connect_degrades_the_start_as_a_refused_probe_doe
     assert_eq!(outcomes, expected);
 }
 
+/// The device list holds microphones too. One named as the camera is no camera at all,
+/// and must not open whichever USB camera comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_microphone_named_as_the_camera_opens_none() {
+    if !in_own_process(
+        module_path!(),
+        "a_microphone_named_as_the_camera_opens_none",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let engine = engine_with(&fixture, vec![a.clone()]);
+    let microphone = DiscoveredDevice::audio("Fixture mic", "hw:4,0")
+        .with_alsa_card_id("Mic4")
+        .with_id("hw:CARD=Mic4");
+    fixture.list_card(&engine, microphone);
+    let mut params = uvc_start(&a, "fixed", Some("off"));
+    params.input_id = Some("hw:CARD=Mic4".into());
+    let started = engine.start(params).await;
+    assert!(
+        matches!(&started, Err(EngineError::DeviceNotFound(id)) if id == "hw:CARD=Mic4"),
+        "{started:?}"
+    );
+    assert!(engine.inner.lock().session.is_none());
+    // An open without an address takes the first camera on the bus.
+    assert!(selectors().iter().all(Option::is_some), "{:?}", selectors());
+}
+
 /// The last check has passed and the program is opening its cameras. Unplugging the
 /// unused one now is that camera's own loss: A streams and C stays rejoinable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1184,6 +1213,10 @@ async fn a_spare_unplugged_at_its_own_open_never_fails_the_pick() {
     assert_eq!(waiting(&engine).0, [C]);
     let sent = tokio::time::timeout(Duration::from_secs(3), payload).await;
     assert!(sent.unwrap().unwrap() > 0);
+    // A probe of each, the open C failed, and one more of A without C: a USB camera
+    // can refuse a needless quick reopen.
+    let once_more = [Some("5-1"), Some("7-1"), Some("5-1"), None, Some("5-1")];
+    assert_eq!(opened_ports(), once_more);
     engine.stop(None).await.unwrap();
     engine
         .teardown_bounded(Duration::from_secs(10))

@@ -11,7 +11,7 @@ use crate::engine::{
     runner::LifecycleGuard,
 };
 use cerastream_core::config::AudioBackend;
-use cerastream_core::sources::{usb_attachment::UsbAttachment, DiscoveredDevice};
+use cerastream_core::sources::{usb_attachment::UsbAttachment, DeviceKind, DiscoveredDevice};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,9 +59,10 @@ pub(super) struct Inputs {
 }
 
 impl Engine {
-    /// The cameras `params` names that can be told apart. One nobody has yet is
-    /// whichever arrives; one that had already left is refused by its own probe. While
-    /// an earlier stream holds the engine, an unlisted camera is not worth a wait.
+    /// The cameras `params` names that can be told apart. A name nobody has yet, or
+    /// whose listed unit had already left, is whatever discovery lists when the graph
+    /// is built. While an earlier stream holds the engine, an unlisted camera is not
+    /// worth a wait.
     fn picks(&self, params: &StartParams) -> Vec<Pick> {
         let opens_a_camera = capture_intent_from_pipeline(&params.pipeline).is_ok_and(|intent| {
             intent != CaptureIntent::TestPattern && network_leg(intent).is_none()
@@ -70,7 +71,8 @@ impl Engine {
             return Vec::new();
         }
         let fenced = self.inner.lock().start_fenced();
-        let present = self.present_devices();
+        let mut present = self.present_devices();
+        present.retain(|row| row.kind == DeviceKind::Video);
         let second = params.composition.as_ref().map(|c| &c.secondary_input_id);
         let named = params.input_id.iter().chain(second);
         named

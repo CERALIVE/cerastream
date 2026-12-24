@@ -175,9 +175,7 @@ async fn graph_step(
 }
 
 /// A path names whichever camera has the node now, an open file only one. Opening those
-/// cameras first lets the launch's last check judge what the program will read. Their
-/// graph is not retained yet: that check may still drop a camera, which must then be
-/// free to rejoin.
+/// cameras first lets the launch's last check judge what the program will read.
 async fn open_node_cameras(
     graph: Arc<super::launch_watch::Watch>,
     pipeline: gst::Pipeline,

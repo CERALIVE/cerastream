@@ -21,7 +21,19 @@ looks for it. Live rebuilds never wait, and no other Start deadline moves.
 request. `build_cameras` ignores a row of another unit on the same node and
 puts back a row that libuvc hides. If the picked unit left during audio
 handoff, Start refuses it as `source-changed` before opening any camera.
-A camera nobody had at the request is whichever one arrives.
+Only video rows can be picks: a microphone ID stays `device not found`.
+
+A reconnect cannot be told from a twin, so the same camera is refused too:
+
+- Any USB camera that reconnects between the request and its program open,
+  even if discovery lists it again before the graph is built.
+- An MJPEG or USB raw camera that reconnected just before the request, if
+  its old row is still listed when the graph is built.
+
+A name nobody had at the request, or whose listed unit had already left, is
+not held. It means whatever discovery lists when the graph is built, so an
+H.264 or H.265 camera listed again by then streams. One still on its old
+row is refused by its probe.
 
 A camera the release owner retains counts as held until a native NULL check
 verifies it. Each retained element has at most one such check in flight, on its own
