@@ -30,6 +30,8 @@
 //! [`MAX_CONSECUTIVE_RELEASE_FAILURES`] times in a row, the meter stops
 //! retrying it at all for [`RELEASE_BACKOFF_WINDOW`], rather than re-arming on
 //! the very next reconcile the moment the quarantine happens to clear.
+//! [`super::AudioMeter::retire_live`] never waits for a release, so it counts only a
+//! target that had parked or gone silent.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -107,9 +109,15 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// every `self.live = …` retirement site goes through — never assign over
     /// or clear `self.live` directly, or the old sidecar's `Drop` may abandon
     /// its still-releasing pipeline exactly as described above.
+    ///
+    /// Nothing waits for the release here, so a real one is always still
+    /// outstanding when first polled. That counts only against a capture that has
+    /// parked or gone silent: a working one is closed because another target comes
+    /// first, however often that happens.
     pub(super) fn retire_live(&mut self, now: Instant) {
         if let Some(live) = self.live.take() {
-            self.retire_sidecar(live.host.into_sidecar(), live.route, now);
+            let working = live.host.is_metering() && !live.is_untriggered(now);
+            self.retire(live.host.into_sidecar(), live.route, working, now);
         }
     }
 
@@ -120,12 +128,22 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// recorded so a target that keeps failing eventually backs off.
     pub(super) fn retire_sidecar(
         &mut self,
-        mut sidecar: F::Sidecar,
+        sidecar: F::Sidecar,
         route: CaptureRoute,
         now: Instant,
     ) {
+        self.retire(sidecar, route, false, now);
+    }
+
+    fn retire(
+        &mut self,
+        mut sidecar: F::Sidecar,
+        route: CaptureRoute,
+        working: bool,
+        now: Instant,
+    ) {
         let released_cleanly = sidecar.poll_release();
-        self.record_release_outcome(&route, released_cleanly, now);
+        self.record_release_outcome(&route, released_cleanly || working, now);
         if !released_cleanly {
             self.quarantine.push(Quarantined { sidecar, route });
         }
@@ -195,14 +213,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
         });
     }
 
-    fn record_release_outcome(
-        &mut self,
-        route: &CaptureRoute,
-        released_cleanly: bool,
-        now: Instant,
-    ) {
+    fn record_release_outcome(&mut self, route: &CaptureRoute, healthy: bool, now: Instant) {
         let key = release_key(route.backend, &route.device);
-        if released_cleanly {
+        if healthy {
             self.release_health.remove(&key);
             return;
         }
