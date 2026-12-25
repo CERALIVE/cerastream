@@ -152,7 +152,7 @@ impl Backup {
     fn rejoin(&self) {
         *self.engine.device_registry_guard() =
             registry_with_devices(vec![self.front.clone(), self.rear.clone()]);
-        self.engine.capture_rebind_tick();
+        self.engine.settled_rebind_tick();
     }
     async fn restore(&self, fail: bool) {
         self.rejoin();

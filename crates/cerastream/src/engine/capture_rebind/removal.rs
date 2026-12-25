@@ -238,6 +238,35 @@ impl Removal {
 }
 
 impl Engine {
+    /// Test seam: [`Self::capture_rebind_tick`], run again while the old connection of a listed
+    /// camera is still closing, as supervision does. A pass skips a returning camera until then.
+    /// The pass that finds it closed is the last one, and has to bring the camera back. A camera
+    /// that is gone is not waited for, so its loss stays one pass.
+    #[cfg(test)]
+    pub(in crate::engine) fn settled_rebind_tick(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.capture_rebind_tick();
+            let present = capture_video_devices(&self.device_registry_guard());
+            let present = self.returning_cameras(present);
+            let returning = |r: &Arc<Removal>| {
+                present.iter().any(|d| {
+                    d.id == r.leg.id || r.identity.is_some() && stable_identity(d) == r.identity
+                })
+            };
+            let closing = {
+                let inner = self.inner.lock();
+                let session = inner.session.as_ref();
+                session.is_some_and(|s| s.picture.removals.0.lock().iter().any(returning))
+            };
+            if !closing {
+                return;
+            }
+            assert!(Instant::now() < deadline, "an old connection never closed");
+            std::thread::yield_now();
+        }
+    }
+
     pub(super) fn retry_removals(&self, present: &[DiscoveredDevice]) {
         let (pipeline, removals) = {
             let inner = self.inner.lock();
