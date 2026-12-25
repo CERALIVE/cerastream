@@ -338,7 +338,8 @@ async fn a_camera_picked_in_the_preview_starts_by_its_listed_name() {
 }
 
 /// The preview of A ends, and A comes back under a new number, as another camera has its own.
-/// A Start in that moment has both cameras, and has each of them open once.
+/// A Start in that moment has both cameras, and has each of them open once. Discovery can still
+/// have the row of the one that the preview has just opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_right_after_a_preview_opens_each_camera_once() {
     if !in_own_process(
@@ -347,7 +348,8 @@ async fn a_start_right_after_a_preview_opens_each_camera_once() {
     ) {
         return;
     }
-    for picks_the_other in [false, true] {
+    for (picks_the_other, late) in [(false, false), (true, false), (true, true)] {
+        let case = format!("picks the other: {picks_the_other}, late: {late}");
         let fixture = Fixture::new();
         let engine = Arc::new(engine_with(&fixture, vec![bench(fixture.root())]));
         engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
@@ -360,6 +362,9 @@ async fn a_start_right_after_a_preview_opens_each_camera_once() {
         if picks_the_other {
             let name = sorted(&engine).pop().unwrap();
             assert_eq!(preview(&name), PreviewActivation::Active);
+            if late {
+                rows = vec![other];
+            }
             params.input_id = Some(name);
         } else {
             engine.preview_leg.deactivate();
@@ -367,16 +372,46 @@ async fn a_start_right_after_a_preview_opens_each_camera_once() {
             params.input_id = Some(A_NOW.into());
         }
         discovery_lists(&engine, rows);
+        assert_eq!(sorted(&engine).len(), 2, "{case}: {:?}", sorted(&engine));
         let started = engine.start(params.clone()).await;
         started.expect("the Start streams the picked camera");
-        assert_eq!(active_input(&engine), params.input_id, "{picks_the_other}");
+        assert_eq!(active_input(&engine), params.input_id, "{case}");
         let port = if picks_the_other { T } else { "5-1" };
-        assert_eq!(on_air(&engine).1, port, "{picks_the_other}");
+        assert_eq!(on_air(&engine).1, port, "{case}");
         let open = ["usb:5-1", "usb:8-1"];
-        assert_eq!(open_ports(&engine), open, "{picks_the_other}");
-        assert!(waiting(&engine).0.is_empty(), "{picks_the_other}");
+        assert_eq!(open_ports(&engine), open, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
         engine.stop(None).await.expect("the stream stops");
     }
+}
+
+/// Several restarts in a row, with streams so short that the record of their Start still counts.
+/// Each Start waits for A, and C comes back meanwhile under another number. It is there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quick_restarts_have_each_camera_once() {
+    if !in_own_process(module_path!(), "quick_restarts_have_each_camera_once") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, true).await;
+    for number in ["/dev/video5", "/dev/video6", "/dev/video7"] {
+        discovery_lists(&engine, vec![]);
+        engine.stop(None).await.expect("the stream stops");
+        let names = sorted(&engine);
+        assert_eq!(names.len(), 2, "{number}: {names:?}");
+        let (send, asked) = tokio::sync::oneshot::channel();
+        *engine.listing_wait.lock() = Some(send);
+        let returned = async {
+            asked.await.expect("the Start waits for A");
+            let c = h265_only(back(number, "7-1"));
+            discovery_lists(&engine, vec![back(A, "5-1"), c]);
+        };
+        let (started, ()) = tokio::join!(engine.start(request(None)), returned);
+        started.expect("A streams");
+        assert_eq!(open_ports(&engine), PORTS, "{number}");
+        assert!(waiting(&engine).0.is_empty(), "{number}");
+    }
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// The preview has C open, so discovery lists A alone.

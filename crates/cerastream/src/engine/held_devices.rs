@@ -825,6 +825,12 @@ impl Engine {
         // USB unit, read here without the engine lock, tells that from an unplug.
         let root = super::capture::resolve::sysfs_root();
         released.retain(|camera| attachment_stands(&root, camera));
+        // The IDLE preview opens a capture device too, and for a libuvc family it
+        // detaches `uvcvideo` exactly like a streaming leg does. It is not a
+        // `Session` leg, so `Session::held_devices` cannot see it — without this
+        // the camera vanished from `list-devices` for as long as its own preview
+        // was on screen, and CeraUI dropped the row.
+        held.extend(self.preview_leg.present_device());
         // One that is open has no node. A row for the node it was opened from is only late, but
         // the USB device can have another input, with a node of its own.
         present.retain(|row| {
@@ -837,12 +843,6 @@ impl Engine {
         reopening.retain(|camera| {
             attachment_stands(&root, camera) && !present.iter().any(|row| renumbered(row, camera))
         });
-        // The IDLE preview opens a capture device too, and for a libuvc family it
-        // detaches `uvcvideo` exactly like a streaming leg does. It is not a
-        // `Session` leg, so `Session::held_devices` cannot see it — without this
-        // the camera vanished from `list-devices` for as long as its own preview
-        // was on screen, and CeraUI dropped the row.
-        held.extend(self.preview_leg.present_device());
         merge_held(beside(present, &held, &known), &reopening)
     }
 }

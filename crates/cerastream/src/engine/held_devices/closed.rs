@@ -106,9 +106,9 @@ impl Inner {
         cameras.extend(session.reopening_devices());
         // A Start that fails has closed cameras no leg of it has.
         let mut closed = self.closed.lock();
-        cameras.extend_from_slice(closed.recent());
-        *closed = Closed::new(cameras);
-        closed.clone()
+        let record = Closed::since(cameras, closed.recent());
+        *closed = record.clone();
+        record
     }
 }
 
