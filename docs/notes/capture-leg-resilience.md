@@ -1264,6 +1264,19 @@ passthrough policy. A resume is judged on the REALIZED mode after `start_locked`
 before the outcome gate: an Auto request that resolves to transcode is a
 successful start but a failed resume, exactly like a force-mode GOP refusal.
 Three failed resumes end in one notice with the transcode session left suspended.
+
+A settings change while the backup is on air ends the wait if that backup can send the
+size that is set: the change is for the backup then. If the backup is too small for it,
+only the lost camera can send that size, so the change is applied and the wait goes on.
+Passthrough then resumes with the new settings. That holds only if the change leaves the
+camera, the layout and the passthrough choice alone, and if the lost camera lists the
+size and still passes the static gates; a resume that must fail would only interrupt the
+stream. A suspended layout follows the same rule. See `small_backup.rs`, called by
+`change_config` before it retires the graph and again when the change is applied.
+
+If the settings name no camera, the applied change goes back to the lost one as well
+(`on_air_request`).
+
 An active, healthy passthrough session reports `normal` with its input id (a
 matrix finding; it reported no capture block before).
 
@@ -1333,7 +1346,15 @@ session's, answering `Native`, `Retimed`, `Rescaled`, `RetimedRescaled` or
 `Unusable`. A width-list structure that cannot spell its width keeps the session
 geometry at the known height and is judged device-wide for rate; a genuinely
 1080p-max ladder selects 1080p under a 2160p session; missing evidence keeps the
-session values so the existing refusal stays visible. `CaptureLegBuild::per_device`
+session values so the existing refusal stays visible. If only a resolution is set, a
+backup is limited to it all the same and keeps its own rate. A USB camera with none of
+the preset sizes opens at [one of its own](../adr/schema.md#camera-own-size), like a
+picked one (`orientation::own_mode`). So the picked camera also opens beside the backup
+that a stream adapted to, where it counts as a backup, and the stream goes back to it. One
+whose preset sizes are all too large, or that has no preset rate, opens at the best other
+mode it lists within the session's (`best_own_mode`). In both cases the class stays
+`Unusable`, and status reports the real size.
+`CaptureLegBuild::per_device`
 applies BOTH axes to every NON-selected capture leg at start and at rejoin
 (`capture_rebind.rs` recomputes the verdict from the freshly returned device and
 carries it through the unlocked probe into the generation-fenced commit). The
@@ -1342,6 +1363,11 @@ that cannot do what the operator asked survives; its `source_mode` reports the
 session mode as `Native` only if its ladder can reach it, else `Unusable`.
 `Leg.source_mode` is `None` for synthetic, network and composition legs. RK3588
 HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
+
+A small backup that opens must not make a change stick that the operator's camera can
+never play. If that camera does not list the size a change sets, and every open backup
+is smaller than it, the change is undone (`refuse_a_size_no_camera_has`), whichever of
+them is on air. A camera with only 4:3 sizes lacks none: it opens whatever is set.
 
 ### Ranked failover, synthetic excluded
 

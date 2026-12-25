@@ -1,0 +1,132 @@
+//! A settings change of a live stream whose backup is smaller than the resolution that is set.
+//!
+//! A backup is opened at the size it has, so the change is applied with the backup on air. That
+//! must not cost the operator the camera they picked. A suspended stream goes on waiting for it,
+//! because only that camera can send what was set. And a size that camera does not have either
+//! is undone, or it would stay closed for the rest of the stream.
+
+use cerastream_core::sources::DiscoveredDevice;
+use cerastream_ipc::error::{CaptureCause, EngineError};
+use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::messages::StartParams;
+
+use super::capture::{requested_capture_mode, CaptureLegBuild};
+use super::capture_resilience::StartOrigin;
+use super::held_devices::camera_unavailable;
+use super::rate_adapt::count_as_back;
+use super::session::resolve_session_encode;
+use super::stream_cameras::Place;
+use super::{Engine, Inner, Leg};
+
+impl Inner {
+    /// Records an applied change as what the operator asked for. That ends a suspension, unless
+    /// the new graph still stands in for the lost camera ([`Engine::waits_through`]).
+    pub(super) fn settle_change(&mut self, intended: StartParams, running: &StartParams) {
+        let suspension = self.intent.suspension.filter(|_| self.rebuild.stands_in);
+        self.intent.set_intended(intended, running);
+        let Some(waiting) = suspension else {
+            return self.settle_deviation(None, 0);
+        };
+        self.settle_deviation(Some(waiting.kind), waiting.since_ms);
+        if let Some(session) = self.session.as_mut() {
+            let pick = session.cameras.pick().map(|own| own.id().to_owned());
+            if let Some(id) = pick {
+                count_as_back(session, &id);
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// Whether a suspended stream goes on waiting for its camera once the change from `base` to
+    /// `next`, which runs as `projection`, is applied. A change that the backup on air can play is
+    /// for that backup. One it is too small for is for the camera that is lost, if that can send it
+    /// and the operator still wants it in its place.
+    pub(super) fn waits_through(
+        &self,
+        base: &StartParams,
+        next: &StartParams,
+        projection: &StartParams,
+    ) -> bool {
+        let moved = base.input_id != next.input_id
+            || base.composition != next.composition
+            || base.video_passthrough != next.video_passthrough;
+        let (backup, camera) = {
+            let inner = self.inner.lock();
+            let suspension = inner.intent.suspension;
+            if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
+                return false;
+            }
+            let cameras = inner.cameras();
+            let on_air = inner.session.as_ref().map(|session| &session.active);
+            let backup = on_air.and_then(|id| cameras.place(id)?.camera());
+            let camera = cameras.pick().and_then(Place::camera);
+            let Some((backup, camera)) = backup.zip(camera) else {
+                return false;
+            };
+            (backup.clone(), camera.clone())
+        };
+        let (Ok(resolved), Ok(input_mode)) = (
+            resolve_session_encode(self.platform, projection),
+            requested_capture_mode(next.input_mode),
+        ) else {
+            return false;
+        };
+        let build = CaptureLegBuild {
+            out_caps: "",
+            intent: resolved.intent,
+            selected: Some(&camera.id),
+            overrides: &resolved.requested,
+            plan: self.plan,
+            video: resolved.video,
+            input_mode,
+        };
+        let resumed = StartParams {
+            input_id: Some(camera.id.clone()),
+            ..next.clone()
+        };
+        build.is_too_small(&backup)
+            && !build.lacks_the_size(&camera)
+            && (next.composition.is_some() || self.may_pass_through(&resumed, &resolved))
+    }
+
+    /// Refuses a change to a size that the operator's camera does not have and that every open
+    /// backup is too small for, so that it is undone. That camera is the one the change names, or
+    /// else the stream's pick, also while a backup is on air. A camera that opened has the size,
+    /// whatever it lists.
+    pub(super) fn refuse_a_size_no_camera_has(
+        &self,
+        origin: StartOrigin,
+        params: &StartParams,
+        build: &CaptureLegBuild,
+        cameras: &[DiscoveredDevice],
+        legs: &[Leg],
+    ) -> Result<(), EngineError> {
+        let inner = self.inner.lock();
+        let rebuild = &inner.rebuild;
+        let change = inner.change_in_flight && !rebuild.restoring;
+        if !change || origin != StartOrigin::Operator {
+            return Ok(());
+        }
+        let known = |id: &str| {
+            let listed = cameras.iter().find(|camera| camera.id == id);
+            listed.or_else(|| rebuild.cameras.place(id)?.camera())
+        };
+        let too_small = |leg: &Leg| known(&leg.id).is_some_and(|own| build.is_too_small(own));
+        let named = params.input_id.as_ref();
+        let named = named.filter(|id| rebuild.picked.contains(id));
+        let wanted = rebuild.followed.as_ref().or(named).map(String::as_str);
+        let wanted = wanted.or_else(|| rebuild.cameras.pick().map(Place::id));
+        let mut open = legs.iter().filter(|leg| leg.is_capture);
+        match wanted.filter(|id| known(id).is_some_and(|own| build.lacks_the_size(own))) {
+            Some(wanted) if open.all(|leg| leg.id != *wanted && too_small(leg)) => {
+                Err(camera_unavailable(
+                    wanted,
+                    CaptureCause::NegotiationFailed,
+                    "does not have the resolution that is set",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}

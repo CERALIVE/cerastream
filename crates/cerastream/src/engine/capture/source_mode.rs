@@ -1,6 +1,8 @@
 use cerastream_core::graph::config_mapping::framerate_from_wire;
 use cerastream_core::graph::{Framerate, Overrides, Resolution};
-use cerastream_core::sources::DiscoveredDevice;
+use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
+
+use super::orientation::{fraction, lacks_standard_sizes, ExactMode};
 
 pub(crate) const FRAMERATES_DESCENDING: [Framerate; 6] = [
     Framerate::F60,
@@ -125,10 +127,78 @@ pub(crate) fn resolve_source_mode(
     }
 }
 
+/// `session` for a backup that can use any rate it has, unless one is set.
+pub(crate) fn at_any_rate(session: &Overrides) -> Overrides {
+    Overrides {
+        framerate: session.framerate.or(Some(Framerate::F60)),
+        ..session.clone()
+    }
+}
+
+/// The largest size within the session's that a camera with none of the presets has, at its
+/// fastest rate within the session's. `None` if it lists none, so its refusal stays visible.
+pub(crate) fn best_own_mode(
+    device: &DiscoveredDevice,
+    media_type: &str,
+    session: &Overrides,
+) -> Option<ExactMode> {
+    let session = at_any_rate(session);
+    if resolve_source_mode(device, media_type, &session).class != SourceModeClass::Unusable {
+        return None;
+    }
+    let (max_w, max_h) = session.resolution?.dims();
+    let ceiling = rate_value(session.framerate?.fraction())?;
+    let entries = device.caps_entries.iter();
+    let modes = entries
+        .filter(|entry| entry.media_type == media_type)
+        .filter_map(|entry| Some((entry.width.zip(entry.height)?, &entry.framerates)))
+        .filter(|((w, h), _)| *w <= max_w && *h <= max_h)
+        .flat_map(|(size, rates)| {
+            let rates = rates.iter().filter_map(|rate| fraction(rate));
+            rates.map(move |rate| ExactMode { size, rate })
+        });
+    modes.filter(|mode| mode.fps() <= ceiling).max_by(|a, b| {
+        let area = |mode: &ExactMode| mode.size.0 * mode.size.1;
+        area(a).cmp(&area(b)).then(a.fps().total_cmp(&b.fps()))
+    })
+}
+
+/// Whether `device` lists modes, but none of `size`. A width given only as a range can be any. A
+/// camera with only 4:3 sizes lacks none: it opens at one of its own, whatever is set.
+pub(crate) fn lacks_size(device: &DiscoveredDevice, media_type: &str, size: Resolution) -> bool {
+    let (width, height) = size.dims();
+    lists_only(device, media_type, |entry| {
+        entry.width.is_some_and(|w| w != width) || entry.height.is_some_and(|h| h != height)
+    }) && !lacks_standard_sizes(device, media_type)
+}
+
+/// Whether `device` lists modes, but none that reaches `size`. A camera with only 4:3 sizes reaches
+/// the one that has as many lines.
+pub(crate) fn falls_short(device: &DiscoveredDevice, media_type: &str, size: Resolution) -> bool {
+    let (width, height) = size.dims();
+    let by_lines = lacks_standard_sizes(device, media_type);
+    lists_only(device, media_type, |entry| {
+        let narrow = entry.width.is_some_and(|w| w < width) && !by_lines;
+        narrow || entry.height.is_some_and(|h| h < height)
+    })
+}
+
+fn lists_only(
+    device: &DiscoveredDevice,
+    media_type: &str,
+    other: impl Fn(&CapsEntry) -> bool,
+) -> bool {
+    let entries = device.caps_entries.iter();
+    let mut modes = entries
+        .filter(|entry| entry.media_type == media_type)
+        .peekable();
+    modes.peek().is_some() && modes.all(other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cerastream_core::sources::{CapsEntry, DeviceKind};
+    use cerastream_core::sources::DeviceKind;
 
     fn session(resolution: Resolution, framerate: Framerate) -> Overrides {
         Overrides {
@@ -140,6 +210,45 @@ mod tests {
 
     fn camera(entries: Vec<CapsEntry>) -> DiscoveredDevice {
         DiscoveredDevice::new(DeviceKind::Video, "Camera", None, None).with_caps_entries(entries)
+    }
+
+    #[test]
+    fn a_camera_without_a_preset_uses_its_largest_mode_within_the_session() {
+        let mode = |(w, h), rate| CapsEntry::new("image/jpeg").dims(w, h).framerate(rate);
+        let own = |entries, resolution, framerate| {
+            let session = Overrides {
+                resolution: Some(resolution),
+                framerate,
+                ..Overrides::default()
+            };
+            best_own_mode(&camera(entries), "image/jpeg", &session)
+        };
+        let old = || {
+            vec![
+                mode((1600, 1200), "30/1"),
+                mode((640, 480), "15/1"),
+                mode((640, 480), "30/1"),
+                mode((320, 240), "30/1"),
+            ]
+        };
+        let found = |size, rate| Some(ExactMode { size, rate });
+        let f25 = Some(Framerate::F25);
+        assert_eq!(
+            own(old(), Resolution::P1080, None),
+            found((640, 480), (30, 1))
+        );
+        assert_eq!(
+            own(old(), Resolution::P1080, f25),
+            found((640, 480), (15, 1))
+        );
+        assert_eq!(
+            own(old(), Resolution::P2160, None),
+            found((1600, 1200), (30, 1))
+        );
+        // One with a preset opens at that, and one that lists nothing is still refused.
+        let preset = vec![mode((640, 480), "30/1"), mode((1280, 720), "30/1")];
+        assert_eq!(own(preset, Resolution::P1080, None), None);
+        assert_eq!(own(vec![], Resolution::P1080, None), None);
     }
 
     fn brio() -> DiscoveredDevice {

@@ -64,6 +64,7 @@ mod preview_leg;
 mod preview_publish;
 mod session;
 mod session_switch;
+mod small_backup;
 mod transport;
 #[cfg(test)]
 pub(crate) use self::session::{resolve_overrides, resolve_session_encode, ResolvedEncode};

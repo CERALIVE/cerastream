@@ -25,7 +25,7 @@ static ODD: OnceLock<(u32, u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn native(id: &str) -> String {
-    if let Some(sizes) = OWN.get() {
+    if let Some(sizes) = OWN.get().filter(|_| id != "rear" || REAR.get().is_none()) {
         return sizes
             .iter()
             .map(|(w, h)| format!("image/jpeg,width={w},height={h},framerate=30/1"))

@@ -2,10 +2,12 @@
 //! the rejoin is committed. The camera is still plugged in, and `list-devices` says so for
 //! as long as the USB unit discovery verified stands at its port, and no longer.
 
-use super::change_presence::{discovery_lists, listed};
-use super::number_taken::{streaming, taker};
+use super::change_presence::{discovery_lists, listed, rebuild, Change};
+use super::lost_together::settle;
+use super::number_taken::{on_air, open_cameras, streaming, taker};
 use super::*;
 use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
+use cerastream_ipc::messages::ConfigChangePhase;
 
 type Listed = Arc<parking_lot::Mutex<Vec<(&'static str, Vec<String>)>>>;
 
@@ -305,5 +307,117 @@ async fn a_change_right_after_a_failed_rejoin_keeps_the_camera_listed() {
         let expected = [("connecting", expected)];
         assert_eq!(*seen.lock(), expected, "taken: {taken}, {result:?}");
         engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A, and C with one H.265 mode of this width.
+pub(super) fn beside_a(fixture: &Fixture, width: u32) -> Engine {
+    let a = bench(fixture.root());
+    let entries = vec![CapsEntry::new("video/x-h265")
+        .dims(width, 480)
+        .framerate("30/1")];
+    let c = h265_camera()
+        .with_caps(CapsSummary::from_entries(&entries))
+        .with_caps_entries(entries);
+    engine_with(fixture, vec![a, c])
+}
+
+/// C, the backup, is smaller than the resolution that is set. It is opened at the size it has, at
+/// a Start and through a change while it is on air, also without a set frame rate, and also if its
+/// size is none of the engine's. That A was just tried again, and failed, makes no difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smaller_backup_is_used_at_any_resolution() {
+    if !in_own_process(module_path!(), "a_smaller_backup_is_used_at_any_resolution") {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for (width, rate) in [(852, None), (640, None), (640, Some(30.0))] {
+        let case = format!("{width}x480, rate {rate:?}");
+        for failed_rejoin in [false, true] {
+            let fixture = Fixture::new();
+            let engine = Arc::new(beside_a(&fixture, width));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+            params.input_id = Some(A.into());
+            params.framerate = rate;
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start streams A");
+            engine.force_known_good(params);
+            route_loss(&engine, A, "read failed");
+            if failed_rejoin {
+                silent_rejoin(&engine, || ());
+            }
+            let apply = serde_json::json!({"resolution": "1920x1080"});
+            let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+            let result = apply.await.expect("the Apply runs");
+            if result.phase != ConfigChangePhase::Applied {
+                let reason = &result.reason;
+                wrong.push(format!("{case}, failed rejoin {failed_rejoin}: {reason:?}"));
+            }
+            assert_eq!(on_air(&engine).0, C, "{case}");
+            if rate.is_some() && result.phase == ConfigChangePhase::Applied {
+                let inner = engine.inner.lock();
+                let source = inner.session.as_ref().unwrap().active_source_mode();
+                let source = source.expect("status shows the camera's own mode");
+                let shown = (source.width, source.height, source.rescaled);
+                assert_eq!(shown, (width, 480, true), "{case}");
+            }
+            engine.stop(None).await.expect("the stream stops");
+        }
+
+        let fixture = Fixture::new();
+        let engine = beside_a(&fixture, width);
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        params.resolution = Some("1920x1080".into());
+        params.framerate = rate;
+        engine.start(params).await.expect("the Start streams A");
+        if open_cameras(&engine).len() != 2 {
+            wrong.push(format!("{case}, a Start: waits for {:?}", waiting(&engine)));
+        }
+        engine.stop(None).await.expect("the stream stops");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A change to a size that A does not have, and that its backup is too small for, is undone,
+/// whichever is on air, also in a stream that adapted to the backup. Applied, it would leave the
+/// stream on the backup, and A closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_that_no_camera_has_is_undone() {
+    if !in_own_process(module_path!(), "a_size_that_no_camera_has_is_undone") {
+        return;
+    }
+    for (size, rate) in [
+        ("3840x2160", None),
+        ("3840x2160", Some(30.0)),
+        ("1280x720", None),
+    ] {
+        for (a_is_lost, adapted) in [(false, false), (true, false), (true, true)] {
+            let case = format!("{size}, rate {rate:?}, A lost {a_is_lost}, adapted {adapted}");
+            let fixture = Fixture::new();
+            let engine = Arc::new(beside_a(&fixture, 852));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+            params.input_id = Some(A.into());
+            params.framerate = rate;
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start streams A");
+            engine.force_known_good(params);
+            if a_is_lost {
+                route_loss(&engine, A, "read failed");
+            }
+            if adapted {
+                rebuild(&engine, Change::Automatic).await;
+            }
+            let before = on_air(&engine).0;
+            let apply = serde_json::json!({"resolution": size});
+            let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+            let result = apply.await.expect("the Apply runs");
+            assert_eq!(result.phase, ConfigChangePhase::Reverted, "{case}");
+            assert_eq!(on_air(&engine).0, before, "{case}");
+            settle(&engine);
+            assert_eq!(on_air(&engine).0, A, "{case}");
+            assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
     }
 }

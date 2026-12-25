@@ -6,6 +6,7 @@ use super::change_presence::{discovery_lists, rebuild, run_queued, Change};
 use super::number_taken::{
     on_air, open_cameras, oriented, same_serial, stops_sending, streaming, A_NOW,
 };
+use super::rejoin_presence::beside_a;
 use super::*;
 
 /// Where a camera is plugged in, and the number discovery lists it under, if it does yet.
@@ -731,6 +732,149 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
         }
         engine.stop(None).await.expect("the stream stops");
     }
+}
+
+/// A is passed through and is lost, and the backup on air is smaller than the resolution a change
+/// sets. The change is applied, and the stream still waits for A: once A is back, it passes through
+/// again, with the new settings. So it does if discovery lists A again before that change. A size
+/// that A does not have either is undone, and A passes through again as before. The operator can
+/// also have left the pick to the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resumes_after_a_change_the_backup_is_too_small_for() {
+    use crate::engine::SessionMode::Passthrough;
+    use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+
+    if !in_own_process(
+        module_path!(),
+        "passthrough_resumes_after_a_change_the_backup_is_too_small_for",
+    ) {
+        return;
+    }
+    let cases = [
+        (852, false, "1920x1080", Applied),
+        (852, true, "1920x1080", Applied),
+        (640, false, "1920x1080", Applied),
+        (640, true, "1920x1080", Applied),
+        (852, false, "3840x2160", Reverted),
+        (852, true, "3840x2160", Reverted),
+    ];
+    let mut wrong = Vec::new();
+    for (width, listed_before, size, phase) in cases {
+        for (rate, pick) in [(None, Some(A)), (Some(30.0), Some(A)), (None, None)] {
+            let case = format!(
+                "{width}x480, {size}, rate {rate:?}, pick {pick:?}, A listed: {listed_before}"
+            );
+            let fixture = Fixture::new();
+            let engine = Arc::new(beside_a(&fixture, width));
+            let c = engine.device_registry_guard().get(C).unwrap().clone();
+            let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+            params.input_id = pick.map(str::to_owned);
+            params.framerate = rate;
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start passes A through");
+            engine.force_known_good(params);
+            a_leaves_the_bus();
+            discovery_lists(&engine, vec![c]);
+            passthrough_fails(&engine).await;
+            settle(&engine);
+            assert_eq!(on_air(&engine).0, C, "{case}");
+
+            let back = if listed_before { A } else { A_NOW };
+            let a_is_back = || plugged_in(&engine, [Some((Some(back), "5-1")), None]);
+            if listed_before {
+                a_is_back();
+            }
+            let apply = serde_json::json!({"resolution": size});
+            let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+            let result = apply.await.expect("the Apply runs");
+            if result.phase != phase {
+                wrong.push(format!("{case}: {result:?}"));
+            }
+            a_is_back();
+            // With A there, a change that is undone passes it through again at once.
+            if engine.inner.lock().session.as_ref().unwrap().mode != Passthrough {
+                settle(&engine);
+                if on_air(&engine).0 != back {
+                    wrong.push(format!("{case}: {:?} stays on air", on_air(&engine)));
+                }
+                engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+            }
+            if engine.inner.lock().intent.pending.is_some() {
+                run_queued(&engine).await;
+            }
+            let (mode, resumed) = {
+                let inner = engine.inner.lock();
+                let params = inner.current_params.as_ref().unwrap();
+                let mode = inner.session.as_ref().unwrap().mode;
+                (mode, params.resolution.clone())
+            };
+            let expected = (phase == Applied).then_some(size);
+            if (mode, resumed.as_deref()) != (Passthrough, expected) {
+                wrong.push(format!("{case}: ends in {mode:?} at {resumed:?}"));
+            }
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The first camera of a layout is lost, and the second one, alone on air, is smaller than the
+/// resolution a change sets. The change is applied, and the layout still comes back with the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_resumes_after_a_change_its_second_camera_is_too_small_for() {
+    use crate::engine::intent::Suspension;
+    use cerastream_ipc::events::SuspensionKind::CompositionPrimaryAbsent;
+    use cerastream_ipc::messages::ConfigChangePhase::Applied;
+
+    if !in_own_process(
+        module_path!(),
+        "a_layout_resumes_after_a_change_its_second_camera_is_too_small_for",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = Arc::new(beside_a(&fixture, 852));
+    let c = engine.device_registry_guard().get(C).unwrap().clone();
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    let started = engine.start(params.clone()).await;
+    started.expect("the Start streams A");
+    engine.force_known_good(params);
+    unplug_a();
+    stops_sending(&engine, A);
+    discovery_lists(&engine, vec![c]);
+    settle(&engine);
+    store_layout(&engine, A, C);
+    engine.inner.lock().intent.suspension = Some(Suspension {
+        kind: TransitionKind::Suspend,
+        suspension_kind: CompositionPrimaryAbsent,
+        since_ms: 1,
+    });
+
+    let apply = serde_json::json!({"resolution": "1920x1080"});
+    let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+    let result = apply.await.expect("the Apply runs");
+    assert_eq!(result.phase, Applied, "{result:?}");
+    assert_eq!(on_air(&engine).0, C);
+    plugged_in(&engine, [Some((Some(A_NOW), "5-1")), None]);
+    settle(&engine);
+    {
+        let mut inner = engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+        ctx.committed_at.insert(A_NOW.into(), long_ago.unwrap());
+    }
+    engine.composition_suspend_tick();
+    {
+        let inner = engine.inner.lock();
+        let request = inner.intent.pending.as_ref().expect("the layout resumes");
+        assert_eq!(request.kind, TransitionKind::Resume);
+        let layout = &request.projection;
+        assert_eq!(layout.input_id.as_deref(), Some(A_NOW));
+        assert_eq!(layout.resolution.as_deref(), Some("1920x1080"));
+        assert_eq!(layout.composition.as_ref().unwrap().secondary_input_id, C);
+    }
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// A hub drops the camera that is passed through and its backup, which has the same identity.

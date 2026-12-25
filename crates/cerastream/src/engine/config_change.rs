@@ -325,6 +325,8 @@ impl Engine {
                 self.source_default_resolution(&merged)?,
             ),
         };
+        let waits = route.is_none() && self.waits_through(&base, &merged, &projection);
+        self.inner.lock().rebuild.stands_in |= waits;
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
@@ -696,8 +698,7 @@ impl Engine {
                     if let Some(route) = route {
                         route.settle(inner, Some((intended, &projection)));
                     } else {
-                        inner.intent.set_intended(intended, &projection);
-                        inner.settle_deviation(None, 0);
+                        inner.settle_change(intended, &projection);
                     }
 
                     inner.report_suspension();
