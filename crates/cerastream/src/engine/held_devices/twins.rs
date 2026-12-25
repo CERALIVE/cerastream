@@ -12,7 +12,7 @@ use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevi
 use super::{another_camera, at_port, attachment_moved, name_apart, renumbered, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
-use crate::engine::stream_cameras::Place;
+use crate::engine::stream_cameras::{Place, StreamCameras};
 use crate::engine::Engine;
 
 /// The rows of discovery by their IDs, each with its number and the ID of the place it fills.
@@ -103,8 +103,9 @@ impl Engine {
     /// A row that fills the place of a lost one (`StreamCameras::fill`) under another number is
     /// not opened either, unless it is `picked`: every stored name still means the old ID, and only
     /// the rejoin moves those. Nor is a twin of a lost one that is still plugged in. Both are
-    /// taken out of `cameras`, so the new stream has no second record of them. The cameras that
-    /// were beside a passed through one are backups now, and are waited for if they are gone too.
+    /// taken out of `cameras`, so the new stream has no second record of them. Every other camera of
+    /// the stream that is not opened is waited for too, also one that was only beside a passed
+    /// through one, unless another camera has its ID now.
     /// A stream that stands in for a layout never opens its first camera.
     pub(in crate::engine) fn split_lost(
         &self,
@@ -200,14 +201,14 @@ impl Engine {
         });
         let (open, opened): (Vec<_>, Vec<_>) =
             open.map(|(row, place)| (row.clone(), *place)).unzip();
-        for twin in places.places().filter(|own| own.is_idle()) {
+        for place in places.places() {
             let mut opened = opened.iter().flatten();
             let mut used = open
                 .iter()
                 .map(|row| &row.id)
                 .chain(lost.iter().map(|(id, _)| id));
-            if opened.all(|own| !std::ptr::eq(*own, twin)) && used.all(|id| id != twin.id()) {
-                lost.push(twin.stored());
+            if opened.all(|own| !std::ptr::eq(*own, place)) && used.all(|id| id != place.id()) {
+                lost.push(place.stored());
             }
         }
         cameras.extend(gone);
@@ -216,26 +217,26 @@ impl Engine {
         (lost, open)
     }
 
-    /// The cameras discovery lists beside `camera` that report its identity.
-    pub(in crate::engine) fn twins_of(&self, camera: &DiscoveredDevice) -> Vec<DiscoveredDevice> {
+    /// The record of the stream's cameras once `camera` is passed through.
+    pub(in crate::engine) fn passing_through(&self, camera: &DiscoveredDevice) -> StreamCameras {
         let mut twins = self.build_cameras();
         twins.retain(|row| is_twin(row, camera));
-        twins
+        let record = self.inner.lock().cameras().clone();
+        record.passing_through(camera, twins)
     }
 
-    /// Passthrough has one camera open. This keeps those with its identity that are plugged in
-    /// beside it, as `present` has them, until it is unplugged. Only that tells them from its
-    /// return on another port.
+    /// Passthrough has one camera open. This gives those with its identity a place beside it, as
+    /// `present` has them, until it is unplugged. Only that tells them from its return on another
+    /// port.
     pub(in crate::engine) fn see_beside(&self, present: &[DiscoveredDevice]) {
         let passed_through = {
             let inner = self.inner.lock();
             inner.session.as_ref().and_then(|session| {
                 let camera = session.passthrough_camera.clone()?;
-                let twins = session.cameras.beside();
-                Some((session.session_id.clone(), camera, twins))
+                Some((session.session_id.clone(), camera, session.cameras.clone()))
             })
         };
-        let Some((session_id, camera, mut noted)) = passed_through else {
+        let Some((session_id, camera, record)) = passed_through else {
             return;
         };
         let mut twins: Vec<_> = present
@@ -243,20 +244,19 @@ impl Engine {
             .filter(|row| is_twin(row, &camera))
             .cloned()
             .collect();
-        let root = sysfs_root();
-        if twins.is_empty() && noted.is_empty() || !still_plugged_in(&root, &camera) {
+        let beside = record.places().filter(|own| own.is_idle());
+        let noted: Vec<_> = beside.filter_map(Place::camera).cloned().collect();
+        let alone = twins.is_empty() && record.places().all(Place::is_open);
+        if alone || !still_plugged_in(&sysfs_root(), &camera) {
             return;
         }
         // The kernel can have given one the number of the open camera.
         name_apart(&mut twins, std::slice::from_ref(&*camera), &noted);
-        noted.retain(|twin| {
-            still_plugged_in(&root, twin) && twins.iter().all(|row| !at_port(row, twin))
-        });
-        twins.extend(noted);
+        let seen = record.passing_through(&camera, twins);
         let mut inner = self.inner.lock();
         let session = inner.session.as_mut();
         if let Some(session) = session.filter(|session| session.session_id == session_id) {
-            session.cameras.set_beside(twins);
+            session.cameras.set_beside(seen);
         }
     }
 }
@@ -278,15 +278,16 @@ mod tests {
     /// The places `rows` fill once `main` at port 1 and `spare` at port 2 are lost, with `input`,
     /// the second input of that one.
     fn filled(picks: &[&str], rows: &[(&str, &str)]) -> Vec<Option<String>> {
+        // One more that is not lost.
         let known = [
             camera("spare", "usb:2"),
             camera("input", "usb:2"),
             camera("main", "usb:1"),
+            camera("beside", "usb:3"),
         ];
-        let lost = known.each_ref().map(|own| own.id.clone());
+        let lost = ["spare", "input", "main"].map(str::to_owned);
         let cameras = known.map(|own| (own.id.clone(), stable_identity(&own), Some(own)));
         let mut places = StreamCameras::of_graph(cameras, &lost, None);
-        places.set_beside(vec![camera("beside", "usb:3")]);
         places.set_picks(picks);
         let rows: Vec<_> = rows.iter().map(|(id, port)| camera(id, port)).collect();
         let filled = places.fill(&rows).into_iter();

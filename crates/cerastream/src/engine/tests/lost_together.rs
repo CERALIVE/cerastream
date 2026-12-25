@@ -1091,6 +1091,87 @@ async fn a_backup_replugged_after_a_refused_change_has_one_place() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// A hub drops both cameras, and the backup is back on the number of the picked one. A setting
+/// changes before the engine has noticed anything. The stream still waits for the picked one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_right_after_a_hub_drop_keeps_the_place_of_the_one_that_is_gone() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_right_after_a_hub_drop_keeps_the_place_of_the_one_that_is_gone",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, true).await;
+        discovery_lists(&engine, vec![]);
+        unplug_a();
+        unplug_c();
+        let backup = |id| {
+            plugged_in(&engine, [None, Some((Some(id), "7-1"))]);
+        };
+        backup(A);
+        rebuild(&engine, change).await;
+        backup(A);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "7-1", "{change:?}");
+        assert_eq!(waiting(&engine).0.len(), 1, "{change:?}");
+        plugged_in(&engine, [Some((Some("/dev/video5"), "5-1")), None]);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "5-1", "{change:?}");
+        assert_eq!(open_cameras(&engine).len(), 2, "{change:?}");
+        assert!(waiting(&engine).0.is_empty(), "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The backup is unplugged while its twin is passed through, and that one is unplugged later. Both
+/// are back, the backup at its own port with the picked number, and each is itself. If the backup
+/// is back alone, it counts as the picked one, but the other one is opened too once it is back. A
+/// change that was undone in between makes no difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_unplugged_beside_a_passed_through_camera_is_not_forgotten() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_unplugged_beside_a_passed_through_camera_is_not_forgotten",
+    ) {
+        return;
+    }
+    for (undone, alone) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("undone {undone}, alone {alone}");
+        let fixture = Fixture::new();
+        let engine = passing_through_with_a_twin(&fixture).await;
+        unplug_c();
+        discovery_lists(&engine, vec![]);
+        engine.capture_rebind_tick();
+        if undone {
+            refused_change(&engine).await;
+            engine.capture_rebind_tick();
+        }
+        unplug_a();
+        passthrough_fails(&engine).await;
+        plug("7-1", "7", "9", SERIAL, false);
+        if alone {
+            discovery_lists(&engine, vec![same_serial(A, "7-1")]);
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "7-1", "{case}");
+        }
+        plug("6-1", "6", "8", SERIAL, false);
+        let both = [(A, "7-1"), ("/dev/video6", "6-1")];
+        let both = both.map(|(id, port)| same_serial(id, port));
+        discovery_lists(&engine, both.to_vec());
+        settle(&engine);
+        assert_eq!(
+            on_air(&engine).1,
+            if alone { "7-1" } else { "6-1" },
+            "{case}"
+        );
+        assert_eq!(open_cameras(&engine).len(), 2, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The backup of a passed through camera that hangs has the same identity, and is plugged in at
 /// another port. After a change the stream does not wait for it at the port it left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

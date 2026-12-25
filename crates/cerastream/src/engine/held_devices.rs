@@ -229,6 +229,12 @@ impl StreamCameras {
         let elsewhere = |row: &DiscoveredDevice| {
             opened(&row.id).is_some_and(|path| Some(path) != row.path.as_ref())
         };
+        // The engine has not noticed yet that this one was replugged, and it has the number of another
+        // open camera.
+        let replugged = |row: &DiscoveredDevice, place: Option<&Place>| {
+            let own = place.filter(|own| live && own.is_open() && own.id() != row.id);
+            own.is_some() && self.place(&row.id).is_some_and(Place::is_open)
+        };
         let filled = self.fill(&rows);
         let identities: Vec<_> = rows.iter().map(stable_identity).collect();
         let own_id = |at: usize| {
@@ -268,7 +274,7 @@ impl StreamCameras {
         let named = named.filter_map(|(((mut row, identity), own), place)| {
             if let Some(id) = own {
                 row.id = id;
-            } else if taken.contains(&row.id) || elsewhere(&row) {
+            } else if taken.contains(&row.id) || elsewhere(&row) || replugged(&row, *place) {
                 // One without an identity of its own is known by its USB port.
                 let own = known.iter().find(|own| renumbered(&row, own));
                 if let Some(own) = own.filter(|own| taken.insert(own.id.clone())) {
@@ -876,9 +882,13 @@ fn taken(present: &[DiscoveredDevice], camera: &DiscoveredDevice) -> bool {
 }
 
 /// Whether `row` is `camera` under a new number. Its microphone is on the same USB port and
-/// can report the same model.
+/// can report the same model. A camera of that model with another serial is another one.
 fn renumbered(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
-    row.id != camera.id && at_port(row, camera)
+    let serials = row
+        .portable_serial
+        .as_ref()
+        .zip(camera.portable_serial.as_ref());
+    row.id != camera.id && at_port(row, camera) && serials.is_none_or(|(row, own)| row == own)
 }
 
 /// Whether `row` is a camera of the same model on the USB port of `camera`.

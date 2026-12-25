@@ -1075,11 +1075,18 @@ A stored pick means the camera that has a place under that ID, not whichever has
 Only a change that names a camera picks by number. A backup that is on air for passthrough is
 never kept as the camera to pass through, so a refused change cannot put it in the pick's place.
 When the operator's own stream is back, nothing is suspended or adapted any more, whatever
-brought it back. `Inner::settle_deviation` is the only code that starts or ends either.
+brought it back. Apart from a Start or a Stop, `Inner::settle_deviation` is the only code that
+starts or ends either.
+
+A place never goes away in a change. Every camera of the stream that the new graph does not open
+is waited for (`Engine::split_lost`), also if the change runs before the engine has noticed that it
+is gone. Only another camera that takes its place ends that.
 
 A passthrough stream has only its own camera open. The cameras with the same identity that were
 plugged in beside it have a place too (`Engine::see_beside`, at the Start and in every recovery
-pass). The stream that stands in opens them as backups, or waits for them. One
+pass). One that is unplugged keeps its place. If the passed through camera is gone later too, a
+single camera at that port can be either, and counts as the picked one; if both are back, the port
+tells. The stream that stands in opens them as backups, or waits for them. One
 that is plugged in later is a backup if the lost camera is still plugged in. One that got the
 number of the passed through camera has a name of its own, as in `list-devices`. While the other
 stream stands in, a camera can return under another number or at another port. It keeps its place

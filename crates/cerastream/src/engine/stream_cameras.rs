@@ -37,6 +37,9 @@ pub(super) struct Place {
     /// The ID passthrough was picked under, if the stream that stands in for it has the camera
     /// under another one. Passthrough resumes under this one.
     picked_as: Option<String>,
+    /// It was unplugged while the one beside it was passed through. If that one is gone too, a
+    /// single camera at this port can be either, and counts as the pick.
+    left: bool,
 }
 
 impl Place {
@@ -110,16 +113,67 @@ impl StreamCameras {
         record
     }
 
-    /// The camera a graph passes through, and those with its identity that are plugged in `beside`.
-    pub(super) fn of_passthrough(camera: &DiscoveredDevice, beside: Vec<DiscoveredDevice>) -> Self {
-        let own = (
-            camera.id.clone(),
-            stable_identity(camera),
-            Some(camera.clone()),
-        );
-        let mut record = Self::of_graph([own], &[], Some(&camera.id));
-        record.set_beside(beside);
+    /// This record while `camera` is passed through: it is open, and the cameras of the stream with
+    /// its identity have a place beside it. The `twins` are those discovery lists. It reads the USB
+    /// ports, so call it without the engine lock.
+    pub(super) fn passing_through(
+        &self,
+        camera: &DiscoveredDevice,
+        twins: Vec<DiscoveredDevice>,
+    ) -> Self {
+        let root = sysfs_root();
+        let identity = stable_identity(camera);
+        let mut record = self.clone();
+        let is_twin = |own: &Place| identity.is_some() && own.identity == identity;
         record
+            .places
+            .retain(|own| own.id == camera.id || is_twin(own));
+        record.opened(&camera.id, camera);
+        record.set_picks(&[&camera.id]);
+        record.set_home(Some(&camera.id));
+        let filled = record.fill(&twins);
+        let own_key = record.key_of(&camera.id);
+        let keys: Vec<_> = filled.iter().map(|own| own.map(|own| own.key)).collect();
+        for place in record.places.iter_mut().filter(|own| own.id != camera.id) {
+            place.state = State::Idle;
+            // Another camera can have its number by now, and so its ID.
+            place.left = !keys.contains(&Some(place.key))
+                && !matches!(&place.camera, Some(own) if still_plugged_in(&root, own));
+        }
+        for (twin, key) in twins.into_iter().zip(keys) {
+            let key = key.filter(|_| key != own_key);
+            let key = key.unwrap_or_else(|| {
+                record.next_key += 1;
+                record.next_key - 1
+            });
+            record.set_aside(&twin.id, key);
+            record.places.retain(|own| own.key != key);
+            record.places.push(Place {
+                key,
+                id: twin.id.clone(),
+                identity: identity.clone(),
+                camera: Some(twin),
+                state: State::Idle,
+                picked_as: None,
+                left: false,
+            });
+        }
+        record
+    }
+
+    /// The ID `id` is that of the place `key` from now on. Any other place that has it gets its
+    /// identity as its ID.
+    fn set_aside(&mut self, id: &str, key: u32) {
+        let at = self
+            .places
+            .iter()
+            .position(|own| own.id == id && own.key != key);
+        let Some(at) = at else { return };
+        let mut aside = self.places[at].identity.clone().unwrap_or_default();
+        while self.place(&aside).is_some() {
+            aside.push('\'');
+        }
+        self.places[at].id = aside;
     }
 
     /// This record once `graph` runs. A camera keeps its place by its ID.
@@ -141,13 +195,20 @@ impl StreamCameras {
         let home = home.map(|place| place.id.clone());
         for place in graph.places {
             let own = self.place(&place.id);
+            let left = place.left;
             next.add(place.id, place.identity, place.camera, place.state);
-            if let (Some(own), Some(place)) = (own, next.places.last_mut()) {
+            let Some(place) = next.places.last_mut() else {
+                continue;
+            };
+            place.left = left;
+            if let Some(own) = own {
                 place.key = own.key;
                 place.picked_as.clone_from(&own.picked_as);
-                if place.camera.is_none() {
+                // One without a camera that left has lost its port to another one.
+                if place.camera.is_none() && !left {
                     place.camera.clone_from(&own.camera);
                 }
+                place.left |= own.left && place.is_lost();
             }
         }
         next.home = home.and_then(|id| next.key_of(&id));
@@ -156,6 +217,9 @@ impl StreamCameras {
             Picks::Home => next.home.into_iter().collect(),
             Picks::Layout(ids) => ids.iter().filter_map(|id| next.key_of(id)).collect(),
         };
+        let open = next.places.iter().filter(|place| place.is_open());
+        let open: Vec<_> = open.filter_map(|place| place.camera.clone()).collect();
+        open.iter().for_each(|camera| next.take_port(camera));
         // The pick has a place whatever runs.
         for key in &next.picks {
             if let (None, Some(own)) = (next.by_key(*key), self.by_key(*key)) {
@@ -184,6 +248,7 @@ impl StreamCameras {
             camera,
             state,
             picked_as: None,
+            left: false,
         });
         self.next_key += 1;
     }
@@ -335,10 +400,21 @@ impl StreamCameras {
             self.add(id.to_owned(), None, None, State::Lost);
         }
         self.rename(id, &camera.id);
+        self.take_port(camera);
         if let Some(place) = self.place_mut(&camera.id) {
+            place.left = false;
             place.identity = stable_identity(camera);
             place.camera = Some(camera.clone());
             place.state = State::Open;
+        }
+    }
+
+    /// `camera` is open at the port of one that left, so that one gets its place back from any port.
+    fn take_port(&mut self, camera: &DiscoveredDevice) {
+        for place in self.places.iter_mut().filter(|place| place.left) {
+            place
+                .camera
+                .take_if(|own| own.id != camera.id && at_port(camera, own));
         }
     }
 
@@ -444,18 +520,12 @@ impl StreamCameras {
         }
     }
 
-    /// The cameras without a route, which are plugged in beside the one that is passed through.
-    pub(super) fn beside(&self) -> Vec<DiscoveredDevice> {
-        let idle = self.places.iter().filter(|place| place.is_idle());
-        idle.filter_map(|place| place.camera.clone()).collect()
-    }
-
-    pub(super) fn set_beside(&mut self, cameras: Vec<DiscoveredDevice>) {
+    /// The places beside the camera that is passed through are those of `seen`.
+    pub(super) fn set_beside(&mut self, seen: Self) {
         self.places.retain(|place| !place.is_idle());
-        for camera in cameras {
-            let identity = stable_identity(&camera);
-            self.add(camera.id.clone(), identity, Some(camera), State::Idle);
-        }
+        let beside = seen.places.into_iter().filter(Place::is_idle);
+        self.places.extend(beside);
+        self.next_key = self.next_key.max(seen.next_key);
     }
 
     /// This record for a build that puts `picked` on air.
@@ -504,7 +574,11 @@ impl StreamCameras {
         let root = sysfs_root();
         let identities: Vec<_> = rows.iter().map(stable_identity).collect();
         let mut filled: Vec<Option<&'a Place>> = vec![None; rows.len()];
-        let mut order: Vec<&'a Place> = self.places().collect();
+        let mut order: Vec<&'a Place> = self.places().filter(|place| !place.left).collect();
+        let left: Vec<&'a Place> = self.places().filter(|place| place.left).collect();
+        let at = |row: &DiscoveredDevice, place: &Place| {
+            place.camera.as_ref().is_some_and(|own| at_port(row, own))
+        };
         let mut give = |order: &[&'a Place], fits: &dyn Fn(&DiscoveredDevice, &Place) -> bool| {
             for &place in order {
                 if filled.iter().flatten().any(|own| own.key == place.key) {
@@ -515,8 +589,10 @@ impl StreamCameras {
                         && identities[*at] == place.identity
                         && fits(&rows[*at], place)
                 });
-                // Of several rows, the one with its number.
-                if let Some(at) = free.min_by_key(|at| rows[*at].id != place.id) {
+                // Of several rows, not the one of a camera that left, then the one with its number.
+                let of_another = |row| left.iter().any(|own| own.key != place.key && at(row, own));
+                let last = |at: &usize| (of_another(&rows[*at]), rows[*at].id != place.id);
+                if let Some(at) = free.min_by_key(last) {
                     filled[at] = Some(place);
                 }
             }
@@ -527,9 +603,7 @@ impl StreamCameras {
         give(&order, &|row, place| {
             row.id == place.id && place.camera.as_ref().is_none_or(|own| there(row, own))
         });
-        give(&order, &|row, place| {
-            place.camera.as_ref().is_some_and(|own| at_port(row, own))
-        });
+        give(&order, &at);
         // A port that none of them had: one that is unplugged.
         let unplugged = |row: &DiscoveredDevice, place: &Place| {
             let own = place.camera.as_ref();
@@ -544,7 +618,12 @@ impl StreamCameras {
                 row.id == place.id && unplugged(row, place)
             });
         }
-        give(&order, &unplugged);
+        let (picks, others): (Vec<_>, Vec<_>) =
+            order.iter().partition(|place| pick(place).is_some());
+        give(&picks, &unplugged);
+        give(&left, &at);
+        give(&others, &unplugged);
+        give(&left, &unplugged);
         filled
     }
 }

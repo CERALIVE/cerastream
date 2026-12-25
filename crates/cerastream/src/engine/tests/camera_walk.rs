@@ -61,6 +61,8 @@ struct Camera {
     /// The stream has a place for it: it was there when the stream was built, or it is a backup
     /// of the one that is passed through.
     joined: bool,
+    /// It was unplugged while its twin was passed through.
+    left: bool,
     row: DiscoveredDevice,
 }
 
@@ -107,6 +109,7 @@ impl Bench {
             listed: name == 'A',
             hangs: false,
             joined: false,
+            left: false,
             row: first.clone(),
         };
         let mut cameras = vec![camera('A', "5-1", 2), camera('C', "7-1", 3)];
@@ -161,20 +164,37 @@ impl Bench {
             let Some(session) = inner.session.as_ref().filter(has_cameras) else {
                 return;
             };
+            // A camera whose place another one took is a new one once it is back.
+            for camera in &mut self.cameras {
+                let port = &camera.row.physical_group_id;
+                let is_it = |own: &DiscoveredDevice| {
+                    own.physical_group_id == *port && own.serial == camera.row.serial
+                };
+                let mut places = session.cameras.places().filter_map(Place::camera);
+                camera.joined &= !self.taken_over || camera.plugged || places.any(is_it);
+            }
             let passed_through = session.passthrough_camera.is_some();
             (session.session_id.clone(), passed_through)
         };
         let replaced = self.stream != stream;
         let open = self.open();
         let is_open = open.iter().any(|(_, own)| own.is_some());
-        let suspended = !passed_through && self.passed_through;
+        // Passthrough has a place for its own camera and the twins beside it.
+        let twins_only = passed_through || self.passed_through;
         for camera in &mut self.cameras {
-            let has_place = camera.joined && (!suspended || camera.is_twin());
+            let has_place = camera.joined && (!twins_only || camera.is_twin());
+            let is_there = camera.plugged && camera.listed;
             if replaced {
-                camera.joined = camera.plugged && camera.listed || !passed_through && has_place;
+                camera.joined = is_there || has_place;
             } else if passed_through && is_open && camera.is_twin() {
-                camera.joined = camera.plugged && camera.listed;
+                camera.joined |= is_there;
             }
+            if passed_through && is_open {
+                camera.left = !camera.plugged;
+            }
+        }
+        for at in open.into_iter().filter_map(|(_, own)| own) {
+            self.cameras[at].left = false;
         }
         (self.stream, self.passed_through) = (stream, passed_through);
     }
@@ -319,7 +339,11 @@ impl Bench {
                 let pick_is_away = !pick.plugged || moved(pick);
                 // One that the stream does not know fits the picked one's place too.
                 let is_new = other.plugged && !other.joined;
-                (moved(other) || is_new) && pick_is_away || moved(pick) && pick.port == other.seen
+                // Alone in its port, one that left can be the pick too.
+                let alone = other.left && other.plugged && !pick.plugged;
+                (moved(other) || is_new) && pick_is_away
+                    || moved(pick) && pick.port == other.seen
+                    || alone
             });
         }
         for camera in self.cameras.iter_mut().filter(|camera| camera.plugged) {
@@ -360,6 +384,7 @@ impl Bench {
             }
         }
         recovery_pass(&self.engine);
+        self.join();
         self.now += Duration::from_secs(seconds);
         self.engine.passthrough_suspend_tick_at(self.now);
         self.engine.rate_adapt_tick_at(self.now);

@@ -1567,7 +1567,7 @@ async fn launch_refusing(
         let camera = discovered(L, "8-1", &plug("8-1", "8", "2", "L0S7C4M3R4", false));
         let mut inner = engine.inner.lock();
         let rebuild = &mut inner.rebuild;
-        rebuild.cameras = StreamCameras::of_passthrough(&camera, Vec::new());
+        rebuild.cameras = StreamCameras::default().passing_through(&camera, Vec::new());
         rebuild.cameras.set_picks(&[L]);
         rebuild.suspends_passthrough = true;
         drop(inner);

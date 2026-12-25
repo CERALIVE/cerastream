@@ -459,6 +459,51 @@ async fn a_camera_that_gets_the_live_ones_number_is_listed_beside_it() {
     }
 }
 
+/// The backup is unplugged, and a camera of its model with another serial is plugged into its port.
+/// That one has the number of the camera on air, not of the backup, so it takes no place. The
+/// backup goes back to its own, at another port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_serial_in_the_port_of_a_lost_camera_is_another_camera() {
+    if !in_own_process(
+        module_path!(),
+        "another_serial_in_the_port_of_a_lost_camera_is_another_camera",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, true).await;
+    discovery_lists(&engine, vec![]);
+    unplug_c();
+    stops_sending(&engine, C);
+    settle(&engine);
+    assert_eq!(waiting(&engine).0, [C]);
+    let other = DiscoveredDevice {
+        serial: Some("UVC_Camera_other".into()),
+        ..discovered(A, "7-1", &plug("7-1", "7", "9", "K1L2M3N4O5", false))
+    };
+    discovery_lists(&engine, vec![other.clone()]);
+    settle(&engine);
+    let ports = || {
+        let open = super::number_taken::open_cameras(&engine).into_iter();
+        open.filter_map(|(_, port)| port).collect::<Vec<_>>()
+    };
+    assert_eq!(ports(), ["usb:5-1"]);
+    assert_eq!(waiting(&engine).0, [C]);
+    let backup = DiscoveredDevice {
+        serial: Some("UVC_Camera_video3".into()),
+        ..discovered(
+            "/dev/video5",
+            "9-1",
+            &plug("9-1", "9", "9", "Z9Y8X7W6V5", false),
+        )
+    };
+    discovery_lists(&engine, vec![other, backup]);
+    settle(&engine);
+    assert_eq!(ports(), ["usb:5-1", "usb:9-1"]);
+    assert!(waiting(&engine).0.is_empty());
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// Both cameras are lost, and A's close never ends. They come back on each other's numbers. C
 /// is another camera than the one that is still closing, and goes on air. A waits until its
 /// close has ended.

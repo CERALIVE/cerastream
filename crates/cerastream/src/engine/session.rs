@@ -711,10 +711,7 @@ impl Engine {
             gop_probe_outcome: "eligible",
             transcode_reason: None,
             gop_probe_ms: Some(gop_probe_ms),
-            cameras: super::stream_cameras::StreamCameras::of_passthrough(
-                camera,
-                self.twins_of(camera),
-            ),
+            cameras: self.passing_through(camera),
             rebind: None,
             srt: None,
             standby_since: None,
