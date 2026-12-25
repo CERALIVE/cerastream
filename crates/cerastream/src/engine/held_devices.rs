@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use cerastream_core::graph::GraphSpec;
+use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
     stable_identity, uvc_device_selector, DiscoveredDevice, InputKind, UVC_SOURCE_FACTORY,
@@ -834,11 +835,14 @@ impl Engine {
         // the camera vanished from `list-devices` for as long as its own preview
         // was on screen, and CeraUI dropped the row.
         held.extend(self.preview_leg.present_device());
-        // One that is open has no node. A row for the node it was opened from is only late, but
-        // the USB device can have another input, with a node of its own.
+        // One that is open has no node. A row for the node it was opened from, or for one that is
+        // gone, is only late, but the USB device can have another input, with a node of its own.
         present.retain(|row| {
-            let own = |camera| renumbered(row, camera) && row.path == camera.path;
-            !held.iter().any(own)
+            let own = |camera| renumbered(row, camera);
+            let late = |camera: &DiscoveredDevice| {
+                row.path == camera.path || UsbAttachment::for_node(&root, row).is_none()
+            };
+            !held.iter().any(|camera| own(camera) && late(camera))
         });
         let present = drop_renumbered(present, &released);
         held.extend(released);

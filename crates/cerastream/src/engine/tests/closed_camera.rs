@@ -46,7 +46,7 @@ fn open_ports(engine: &Engine) -> Vec<String> {
 }
 
 /// The kernel has not given `id` its node back yet.
-fn no_node(id: &str) {
+pub(super) fn no_node(id: &str) {
     let class = root().join("sys/class/video4linux");
     std::fs::remove_dir_all(class.join(id.trim_start_matches("/dev/"))).unwrap();
 }
@@ -284,6 +284,61 @@ async fn a_preview_right_after_a_stop_shows_the_closed_camera() {
         assert_eq!(opened_ports()[before..], ports, "{open_before}");
         engine.preview_leg.deactivate();
     }
+}
+
+/// An MJPEG preview opens a node, and right after a Stop the node of A's number can be the other
+/// camera's. The preview of A never shows that one, and works once discovery has A back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mjpeg_preview_right_after_a_stop_never_shows_another_camera() {
+    if !in_own_process(
+        module_path!(),
+        "an_mjpeg_preview_right_after_a_stop_never_shows_another_camera",
+    ) {
+        return;
+    }
+    gst::Element::register(None, "v4l2src", gst::Rank::PRIMARY, Mjpeg::static_type()).unwrap();
+    let decoder = gst::ElementFactory::find("jpegdec").unwrap();
+    decoder.set_rank(gst::Rank::PRIMARY);
+    let both_formats = |camera: DiscoveredDevice| {
+        let entry = |format: &str| CapsEntry::new(format).dims(1920, 1080).framerate("30/1");
+        let entries = ["video/x-h264", "image/jpeg"].map(entry).to_vec();
+        camera
+            .with_caps(CapsSummary::from_entries(&entries))
+            .with_caps_entries(entries)
+    };
+    let fixture = Fixture::new();
+    let cameras = vec![both_formats(bench(fixture.root()))];
+    let engine = Arc::new(engine_with(&fixture, cameras));
+    engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+    std::fs::create_dir_all(root().join("dev")).unwrap();
+    for node in ["video2", "video4"] {
+        std::os::unix::fs::symlink("/dev/null", root().join("dev").join(node)).unwrap();
+    }
+    let control = engine.preview_leg_control();
+    let preview = |id: &str| {
+        let settings = PreviewCapture {
+            input_mode: Some("mjpeg".into()),
+            resolution: Some("1920x1080".into()),
+            framerate: Some(30.0),
+            ..PreviewCapture::default()
+        };
+        control.open_preview(Some(id), settings, true)
+    };
+    assert_eq!(preview(A), Some(PreviewActivation::Active), "its own node");
+    engine.preview_leg.deactivate();
+
+    engine.start(request(None)).await.expect("A streams");
+    let other = taker(&["image/jpeg"]);
+    discovery_lists(&engine, vec![other.clone()]);
+    record_ends(&engine);
+    engine.stop(None).await.expect("the stream stops");
+    assert!(sorted(&engine).contains(&A.to_string()), "A is listed");
+    let refused = PreviewActivation::Failed(PreviewSourceFailure::SourceUnavailable);
+    assert_eq!(preview(A), Some(refused), "the node is the other camera's");
+
+    discovery_lists(&engine, vec![other, both_formats(back(A_NOW, "5-1"))]);
+    assert_eq!(preview(A_NOW), Some(PreviewActivation::Active), "A is back");
+    engine.preview_leg.deactivate();
 }
 
 /// A is in the preview when an MJPEG camera gets its number. The operator picks that one, which
