@@ -47,6 +47,11 @@ use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::{Engine, Inner, Leg, Session};
 
+mod closed;
+mod twins;
+pub(super) use closed::{listed_as, Closed};
+use twins::{without_replugged, Twins};
+
 /// Whether a capture leg of this kind drives its device through libuvc, and so
 /// releases the v4l2 node for the leg's whole lifetime.
 ///
@@ -206,10 +211,16 @@ impl OwnIds {
     /// listed. It is opened by its path or its USB address, never by its ID.
     ///
     /// No other row gets the ID of a camera that is open on another path, or its unplug would
-    /// not show. A camera the stream does not know is listed by its identity instead. A row
-    /// of one it knows is left out: discovery's old one, or a camera replugged so quickly
-    /// that its dead leg is still `live`, which has to be lost first.
-    fn apply(&self, rows: Vec<DiscoveredDevice>, live: bool) -> Vec<DiscoveredDevice> {
+    /// not show. A camera the stream does not know is listed by its identity instead, or by its
+    /// USB port if it reports none or one of the `known` cameras has it. A row on the port of
+    /// that one is left out: it is discovery's old one. On another port it can still be that
+    /// camera, replugged so quickly that its dead leg is still `live`: it is a [`Twins`] entry.
+    fn apply(
+        &self,
+        rows: Vec<DiscoveredDevice>,
+        live: bool,
+        known: &[&DiscoveredDevice],
+    ) -> (Vec<DiscoveredDevice>, Twins) {
         let is = |id: &String, identity: &Option<String>| {
             identity.is_some() && self.identities.get(id) == Some(identity)
         };
@@ -243,18 +254,32 @@ impl OwnIds {
                 }
             }
         }
-        let known = |identity: &String| self.identities.values().flatten().any(|id| id == identity);
+        let mut twins = Twins::new();
         let named = rows.into_iter().zip(identities).zip(own);
-        named
-            .filter_map(|((mut row, identity), own)| {
-                if let Some(id) = own {
-                    row.id = id;
-                } else if taken.contains(&row.id) || elsewhere(&row) {
-                    row.id = identity.filter(|id| !known(id) && taken.insert(id.clone()))?;
+        let named = named.filter_map(|((mut row, identity), own)| {
+            if let Some(id) = own {
+                row.id = id;
+            } else if taken.contains(&row.id) || elsewhere(&row) {
+                let mut names = self.identities.values();
+                let shared = identity.is_some() && names.any(|known| *known == identity);
+                let mut own = known.to_vec();
+                own.retain(|camera| shared && stable_identity(camera) == identity);
+                let twin = !own.is_empty() && own.iter().all(|camera| another_camera(&row, camera));
+                if shared && !twin {
+                    return None;
                 }
-                Some(row)
-            })
-            .collect()
+                let name = identity.filter(|_| !shared);
+                let name = name.or_else(|| row.physical_group_id.clone());
+                let mut id = name.unwrap_or_else(|| row.id.clone());
+                while self.identities.contains_key(&id) || !taken.insert(id.clone()) {
+                    id.push('\'');
+                }
+                twins.extend(own.into_iter().map(|camera| (id.clone(), camera.clone())));
+                row.id = id;
+            }
+            Some(row)
+        });
+        (named.collect(), twins)
     }
 }
 
@@ -307,10 +332,11 @@ impl Inner {
         })
     }
 
-    /// Discovery's `rows`, each camera of the stream under the ID the stream knows it by.
-    fn under_own_ids(&self, rows: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    /// Discovery's `rows`, each camera of the stream under the ID the stream knows it by, for
+    /// [`without_replugged`].
+    fn under_own_ids(&self, rows: Vec<DiscoveredDevice>) -> (Vec<DiscoveredDevice>, Twins) {
         let live = self.session.as_ref().is_some_and(|s| s.rebind.is_some());
-        self.own_ids().apply(rows, live)
+        self.own_ids().apply(rows, live, &self.known_cameras(&[]))
     }
 }
 
@@ -632,10 +658,12 @@ impl Engine {
     }
 
     /// The cameras a graph can be built from, in discovery's order: its rows, plus those
-    /// a fresh Start picked or, when the graph replaces a live one, that were here
-    /// before. Only opening one again can tell whether it is still there.
+    /// a fresh Start picked, or found although this engine has just closed them, or, when
+    /// the graph replaces a live one, that were here before. Only opening one again can
+    /// tell whether it is still there.
     pub(super) fn build_cameras(&self) -> Vec<DiscoveredDevice> {
         let present = capture_video_devices(&self.device_registry_guard());
+        let present = self.with_closed(present);
         let mut present = self.without_takers(present, &[]);
         let inner = self.inner.lock();
         // A fresh Start must check the unit it picked, not a replacement that
@@ -741,9 +769,14 @@ impl Engine {
 
     /// Shared presence snapshot, before current-signal/capability projection.
     pub(super) fn present_devices(&self) -> Vec<DiscoveredDevice> {
+        self.with_closed(self.listed_devices())
+    }
+
+    /// What discovery lists, and what this engine has open.
+    pub(super) fn listed_devices(&self) -> Vec<DiscoveredDevice> {
         let present = self.discovered_devices();
-        let present = self.inner.lock().under_own_ids(present);
-        self.with_open_devices(present)
+        let named = self.inner.lock().under_own_ids(present);
+        self.with_open_devices(without_replugged(named))
     }
 
     /// [`Self::present_devices`] for a change of the running stream, which picks the cameras
@@ -768,15 +801,15 @@ impl Engine {
         present: Vec<DiscoveredDevice>,
         picked: &[String],
     ) -> Vec<DiscoveredDevice> {
-        let (present, taken) = {
+        let (named, taken) = {
             let inner = self.inner.lock();
-            let present = inner.under_own_ids(present);
+            let named = inner.under_own_ids(present);
             let known = inner.known_cameras(picked).into_iter();
-            let taken = known.filter(|camera| taken(&present, camera)).cloned();
+            let taken = known.filter(|camera| taken(&named.0, camera)).cloned();
             let taken: Vec<_> = taken.collect();
-            (present, taken)
+            (named, taken)
         };
-        without_numbers_of(&taken, present)
+        without_numbers_of(&taken, without_replugged(named))
     }
 
     /// [`Self::without_takers`] for a recovery pass. It leaves out no camera the stream lost
@@ -785,25 +818,25 @@ impl Engine {
         &self,
         present: Vec<DiscoveredDevice>,
     ) -> Vec<DiscoveredDevice> {
-        let (present, taken) = {
+        let (named, taken) = {
             let inner = self.inner.lock();
             let Some(session) = &inner.session else {
                 return present;
             };
-            let present = inner.under_own_ids(present);
+            let named = inner.under_own_ids(present);
             let lost = session.lost_cameras();
             let own = |row: &DiscoveredDevice| {
                 let identity = stable_identity(row);
                 let mut others = lost.iter().filter(|(id, _)| *id != row.id);
                 identity.is_some() && others.any(|(_, known)| *known == identity)
             };
-            let new: Vec<_> = present.iter().filter(|row| !own(row)).cloned().collect();
+            let new: Vec<_> = named.0.iter().filter(|row| !own(row)).cloned().collect();
             let known = session.known_cameras();
             let taken = known.filter(|camera| taken(&new, camera)).cloned();
             let taken: Vec<_> = taken.collect();
-            (present, taken)
+            (named, taken)
         };
-        without_numbers_of(&taken, present)
+        without_numbers_of(&taken, without_replugged(named))
     }
 
     /// `present` with the cameras this engine has open, or had a moment ago.
@@ -929,9 +962,11 @@ fn taken(present: &[DiscoveredDevice], camera: &DiscoveredDevice) -> bool {
     rows.any(|row| row.id == camera.id && another_camera(row, camera))
 }
 
-/// Whether `row` is `camera` under a new number.
+/// Whether `row` is `camera` under a new number. Its microphone is on the same USB port and
+/// can report the same model.
 fn renumbered(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     row.id != camera.id
+        && row.kind == camera.kind
         && same_physical_group(
             row.physical_group_id.as_deref(),
             camera.physical_group_id.as_deref(),

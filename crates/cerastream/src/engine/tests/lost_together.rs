@@ -10,7 +10,7 @@ use super::*;
 type Place = (Option<&'static str>, &'static str);
 
 /// A and C, each where it is now, if it is plugged in and answers.
-fn plugged_in(engine: &Engine, places: [Option<Place>; 2]) {
+pub(super) fn plugged_in(engine: &Engine, places: [Option<Place>; 2]) {
     let own = [
         (SERIAL, "UVC_Camera_video2"),
         ("Z9Y8X7W6V5", "UVC_Camera_video3"),
@@ -31,7 +31,7 @@ fn plugged_in(engine: &Engine, places: [Option<Place>; 2]) {
 }
 
 /// Long enough for every camera that is back to be opened, and for the pick to be on air.
-fn settle(engine: &Engine) {
+pub(super) fn settle(engine: &Engine) {
     let clock = rebind_clock(engine);
     for _ in 0..4 {
         recovery_pass(engine);

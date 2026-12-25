@@ -702,6 +702,9 @@ pub(crate) struct Inner {
     rebuild_cameras: Vec<DiscoveredDevice>,
     /// The cameras the fresh Start in flight holds to the units it was asked for.
     start_picks: Vec<lifecycle::Pick>,
+    /// The cameras of the last Start or of the last stream, until discovery can have them
+    /// back. A running stream has records of its own for the cameras it knows.
+    closed: held_devices::Closed,
     /// Counts untargeted Stops, for a Start that has no identity to stop yet.
     untargeted_stops: u64,
     /// What the change in flight carries over from the stream it replaces. Empty when
@@ -907,6 +910,7 @@ impl Engine {
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
                 start_picks: Vec::new(),
+                closed: held_devices::Closed::default(),
                 untargeted_stops: 0,
                 rebuild: held_devices::Rebuild::default(),
                 stop_ledger: stop_ledger::StopLedger::default(),

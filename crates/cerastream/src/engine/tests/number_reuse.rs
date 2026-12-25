@@ -4,6 +4,8 @@
 
 use super::super::orientation_preview::Mjpeg;
 use super::change_presence::{discovery_lists, listed};
+use super::lost_together::{plugged_in, settle};
+use super::number_taken::{on_air, stops_sending, streaming};
 use super::*;
 use cerastream_ipc::messages::ConfigChangePhase;
 
@@ -216,4 +218,92 @@ async fn a_mode_switch_after_which_two_cameras_traded_numbers_keeps_the_pick() {
         assert_eq!(active_input(&engine).as_deref(), Some(A), "{step}");
         engine.stop(None).await.expect("the stream stops");
     }
+}
+
+/// A stream of A, with C as its backup. C was plugged in again and got A's number, and keeps
+/// the ID it had.
+async fn c_on_as_number(fixture: &Fixture) -> Arc<Engine> {
+    let engine = streaming(fixture, None, true).await;
+    unplug_c();
+    stops_sending(&engine, C);
+    discovery_lists(&engine, vec![]);
+    settle(&engine);
+    plugged_in(&engine, [None, Some((Some(A), "7-1"))]);
+    settle(&engine);
+    discovery_lists(&engine, vec![]);
+    let own = [(A, "usb:5-1"), (C, "usb:7-1")].map(|(id, port)| (id.into(), port.into()));
+    assert_eq!(behind(&engine), own);
+    engine
+}
+
+/// A third camera gets the number that is C's ID. It reports the serial of one of the two, or
+/// nothing that tells it from any other. `list-devices` names it all the same, and that name
+/// picks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_camera_on_the_id_of_another_is_listed_whatever_it_reports() {
+    if !in_own_process(
+        module_path!(),
+        "a_third_camera_on_the_id_of_another_is_listed_whatever_it_reports",
+    ) {
+        return;
+    }
+    for (case, usb, serial) in [
+        ("a twin of A", SERIAL, Some("UVC_Camera_video2")),
+        ("a twin of C", "Z9Y8X7W6V5", Some("UVC_Camera_video3")),
+        ("no identity", "K1L2M3N4O5", None),
+    ] {
+        let fixture = Fixture::new();
+        let engine = c_on_as_number(&fixture).await;
+        let interface = plug("8-1", "8", "6", usb, false);
+        let mut third = discovered(C, "8-1", &interface);
+        third.serial = serial.map(String::from);
+        if serial.is_none() {
+            third.platform_hints.vendor_id = None;
+            third.platform_hints.product_id = None;
+        }
+        discovery_lists(&engine, vec![third]);
+        let mut ports: Vec<_> = rows(&engine)
+            .into_iter()
+            .map(|row| row.1.unwrap())
+            .collect();
+        ports.sort();
+        assert_eq!(ports, ["usb:5-1", "usb:7-1", "usb:8-1"], "{case}");
+        let mut third = rows(&engine).into_iter();
+        let third = third.find(|row| row.1.as_deref() == Some("usb:8-1"));
+        let id = third.unwrap().0;
+        assert!(![A, C].contains(&id.as_str()), "{case}");
+        settle(&engine);
+        assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+
+        let pick = serde_json::json!({"input_id": id});
+        let change = engine.change_config(serde_json::from_value(pick).unwrap());
+        let result = change.await.expect("the Apply runs");
+        assert_eq!(on_air(&engine), (id, "8-1".into()), "{case}: {result:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// C is plugged into another port so quickly that the stream has not lost it yet, and gets the
+/// number that is its own ID. It is one camera, not C and a twin of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_replugged_before_it_is_lost_is_listed_once() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_replugged_before_it_is_lost_is_listed_once",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = c_on_as_number(&fixture).await;
+    unplug_c();
+    let interface = plug("8-1", "8", "6", "Z9Y8X7W6V5", false);
+    let replugged = DiscoveredDevice {
+        serial: Some("UVC_Camera_video3".into()),
+        ..discovered(C, "8-1", &interface)
+    };
+    discovery_lists(&engine, vec![replugged]);
+    let mut cameras = listed(&engine);
+    cameras.sort();
+    assert_eq!(cameras, [A, C]);
+    engine.stop(None).await.expect("the stream stops");
 }

@@ -68,10 +68,10 @@ fn unplug_during_open_stays_absent_after_activation() {
 }
 
 #[test]
-fn active_preview_lists_the_camera_until_unplug_or_stop() {
+fn a_previewed_camera_is_listed_until_it_is_unplugged() {
     if !in_own_process(
         module_path!(),
-        "active_preview_lists_the_camera_until_unplug_or_stop",
+        "a_previewed_camera_is_listed_until_it_is_unplugged",
     ) {
         return;
     }
@@ -96,6 +96,10 @@ fn active_preview_lists_the_camera_until_unplug_or_stop() {
             );
         }
         engine.preview_leg.deactivate();
+        if !unplug {
+            assert_eq!(engine.list_devices_result().devices, before, "just closed");
+            unplug_a();
+        }
         assert!(engine.list_devices_result().devices.is_empty());
     }
 }

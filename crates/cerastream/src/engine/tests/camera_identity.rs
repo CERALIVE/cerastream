@@ -27,6 +27,8 @@ use crate::engine::STANDBY_LEG_ID;
 
 #[path = "change_presence.rs"]
 mod change_presence;
+#[path = "closed_camera.rs"]
+mod closed_camera;
 #[path = "lost_together.rs"]
 mod lost_together;
 #[path = "mjpeg_activation.rs"]

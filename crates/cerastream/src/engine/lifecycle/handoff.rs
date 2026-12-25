@@ -6,7 +6,7 @@ use super::{
 use crate::engine::{
     audio_meter::mode::{meter_mode_for, MeterMode},
     capture::{capture_intent_from_pipeline, network_leg, resolve::sysfs_root, CaptureIntent},
-    held_devices::{attachment_moved, camera_unavailable},
+    held_devices::{attachment_moved, camera_unavailable, listed_as, Closed},
     output_size::{measure::SLICE, needs_picture},
     runner::LifecycleGuard,
 };
@@ -24,14 +24,18 @@ pub(in crate::engine) struct Pick {
     pub(in crate::engine) row: DiscoveredDevice,
     /// Discovery's own row. Until it lists the camera only the kernel's unit is known.
     pub(in crate::engine) listed: bool,
+    /// This engine has just closed the camera, so the row is what it knew of it.
+    pub(in crate::engine) closed: bool,
 }
 
-/// A Start's hold on its picks, until its launch finishes or unwinds.
-pub(super) struct Picks(Arc<parking_lot::Mutex<Inner>>);
+/// A Start's hold on its picks, and on the cameras it can close again before the stream has
+/// them, until its launch finishes or unwinds.
+pub(super) struct Picks(Arc<parking_lot::Mutex<Inner>>, Closed);
 
 impl Drop for Picks {
     fn drop(&mut self) {
         self.0.lock().start_picks.clear();
+        self.1.done();
     }
 }
 
@@ -71,22 +75,29 @@ impl Engine {
             return Vec::new();
         }
         let fenced = self.inner.lock().start_fenced();
-        let mut present = self.present_devices();
-        present.retain(|row| row.kind == DeviceKind::Video);
+        let mut open = self.listed_devices();
+        open.retain(|row| row.kind == DeviceKind::Video);
+        let present = self.with_closed(open.clone());
         let second = params.composition.as_ref().map(|c| &c.secondary_input_id);
         let named = params.input_id.iter().chain(second);
         named
             .filter_map(|id| {
                 if let Some(row) = present.iter().find(|row| row.id == *id) {
+                    let closed = open.iter().all(|row| row.id != *id);
                     return (!attachment_moved(row)).then(|| Pick {
                         row: row.clone(),
-                        listed: true,
+                        listed: !closed || fenced,
+                        closed,
                     });
                 }
                 (!fenced && kernel_has(id)).then(|| {
                     let mut row = DiscoveredDevice::video(id, id);
                     row.usb_attachment = UsbAttachment::for_node(&sysfs_root(), &row);
-                    Pick { row, listed: false }
+                    Pick {
+                        row,
+                        listed: false,
+                        closed: false,
+                    }
                 })
             })
             .collect()
@@ -102,6 +113,8 @@ impl Engine {
         attempt: Option<(&StartAttemptId, StartConnection)>,
     ) -> Result<(LifecycleGuard<'_>, Picks), EngineError> {
         let stops = self.inner.lock().untargeted_stops;
+        // The wait can outlast the record of a camera that was closed just before.
+        let before = self.present_devices();
         let mut picks = self.picks(params);
         let custody = if picks.iter().all(|pick| pick.listed) {
             self.lifecycle.lock().await
@@ -143,20 +156,37 @@ impl Engine {
             check()?;
             custody
         };
-        self.inner.lock().start_picks = picks;
-        Ok((custody, Picks(Arc::clone(&self.inner))))
+        // Its checks and its preview handoff close cameras that no stream has yet.
+        let mut cameras = self.present_devices();
+        cameras.extend(before);
+        let closed = Closed::new(cameras);
+        {
+            let mut inner = self.inner.lock();
+            inner.start_picks = picks;
+            inner.closed = closed.clone();
+        }
+        Ok((custody, Picks(Arc::clone(&self.inner), closed)))
     }
 
     /// Until each pick is listed, its node is gone, or `until`: a pick not listed by
-    /// then gets the error of whichever step looks for it.
+    /// then gets the error of whichever step looks for it. One this engine has just closed
+    /// has no node for a moment and can get another number. It is opened by its record if
+    /// discovery is late.
     async fn await_listing(&self, picks: &mut [Pick], until: Instant) {
         let began = Instant::now();
         loop {
             for pick in picks.iter_mut().filter(|pick| !pick.listed) {
-                if let Some(row) = self.device_registry_guard().get(&pick.row.id) {
+                let registry = self.device_registry_guard();
+                let row = if pick.closed {
+                    listed_as(&pick.row, &registry.list())
+                } else {
+                    registry.get(&pick.row.id)
+                };
+                if let Some(row) = row {
                     // Still the unit that was picked, whatever discovery found there.
                     let usb_attachment = pick.row.usb_attachment.take();
                     pick.row = DiscoveredDevice {
+                        id: pick.row.id.clone(),
                         usb_attachment,
                         ..row.clone()
                     };
@@ -164,11 +194,15 @@ impl Engine {
                 }
             }
             let mut unlisted = picks.iter().filter(|pick| !pick.listed);
-            if Instant::now() >= until || !unlisted.any(|pick| kernel_has(&pick.row.id)) {
+            let comes = |pick: &Pick| {
+                kernel_has(&pick.row.id) || pick.closed && !attachment_moved(&pick.row)
+            };
+            if Instant::now() >= until || !unlisted.any(comes) {
                 break;
             }
             tokio::time::sleep_until((Instant::now() + SLICE).min(until).into()).await;
         }
+        picks.iter_mut().for_each(|pick| pick.listed |= pick.closed);
         cerastream_core::jlog!(Info, "Start waited {:?} for discovery", began.elapsed());
     }
 

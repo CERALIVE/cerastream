@@ -57,7 +57,7 @@ them back for every graph it builds. An automatic rebuild keeps only the held on
 it must not wait for the discovery lock before its teardown. A row on the same USB
 port with the same product is that camera under a new number, so it is dropped, and
 the build keeps the ID it was asked for. Only opening such a camera again can tell
-whether it is still there. A Start that replaces no live graph asks discovery alone.
+whether it is still there.
 
 `list-devices` had the same gap. Between two graphs no leg holds the camera, so
 each of 23 live resolution changes on a ROCK 5B+ (December 24, 2026) dropped the
@@ -92,6 +92,18 @@ window after a swap that fails. The old one is listed for the window after the s
 closes it. `prepare_composition_secondary` takes its camera from
 `Engine::build_cameras`, the set the change was validated against, so a camera a
 swap has just closed can be picked straight back.
+
+**A camera that is closed for good has the gap as well.** After a Stop, after a Start that
+failed, and when the idle preview ends, also by a Start that has no use for its camera, no
+record above names it. It was not in `list-devices` for that half second, and a Start in
+that time, as in a profile change, was refused or ran without its backup. `Inner::closed`
+therefore keeps the cameras of the last graph that was retired, and those present when the
+last Start began, because a Start closes some itself. `SharedPreviewLegState::closed` does
+the same for the preview. A record ends `SELF_CAUSED_ADD_WINDOW_MS` after the close
+(`held_devices::Closed`), and every answer checks the USB attachment. `Engine::with_closed`
+adds these cameras to `list-devices` and to the cameras a graph is built from. It leaves
+out what the running stream knows itself. A Start waits for discovery to list a pick that
+was just closed, under whatever number, and opens it by the record if discovery is late.
 
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
@@ -197,6 +209,8 @@ vouching for its device. `engine/tests/number_reuse.rs` lists another camera on 
 of an open one, `engine/tests/number_taken.rs` rebuilds, rolls back and recovers a stream
 beside one, `engine/tests/lost_together.rs` loses both cameras of a stream, and
 `engine/tests/take_over.rs` pins who takes over after an unplug.
+`engine/tests/closed_camera.rs` lists the cameras after a Stop, a failed Start, a preview
+that ended, and starts again before discovery has them back.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md) §7.
 

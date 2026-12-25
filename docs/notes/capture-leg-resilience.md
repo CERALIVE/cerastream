@@ -1057,6 +1057,7 @@ often the old one of the other. `held_devices::OwnIds` keeps them apart:
 | Lost, back on a number that is the ID of another open camera, or that another returned one keeps as its ID | The one it had |
 | Lost, back on any other number | That number; the stream follows it, as above |
 | Not of this stream, on a number that is the ID of a camera open on another one | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
+| The same, but it reports no identity, or that of one of the stream's cameras | Its USB port, for example `usb:8-1` |
 
 Recovery, `list-devices` and every rebuild name discovery's rows this way, and a camera is
 opened by its path or its USB address, never by its ID. A rebuild has no legs to ask, and
@@ -1070,7 +1071,9 @@ of the closed ones still have their old paths, so `Engine::follow_camera` compar
 only: the picked camera follows its number unless that is the ID of any other one.
 
 Discovery's list is read before the engine lock is taken, never under it. Two cameras that
-report one serial cannot be told apart like this.
+report one serial are told apart by their USB ports, and only while the stream's own one is
+still plugged in. If it is not, the other row can be that same camera, replugged before the
+stream has noticed the loss, so `list-devices` leaves the row out until then.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
