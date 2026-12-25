@@ -220,7 +220,7 @@ impl Bench {
         let port = self.cameras[at].port;
         std::fs::remove_file(root().join("sys/bus/usb/devices").join(port)).unwrap();
         let device = format!("sys/devices/usb{}/{port}", &port[..1]);
-        std::fs::remove_dir_all(root().join(device)).unwrap();
+        leaves_sysfs(&root().join(device));
         self.leaves_the_bus(at);
         let camera = &mut self.cameras[at];
         (camera.plugged, camera.hangs) = (false, false);

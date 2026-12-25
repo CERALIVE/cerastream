@@ -363,8 +363,17 @@ pub(super) fn a_leaves_the_bus() {
 pub(super) fn unplug_a() {
     let root = root();
     std::fs::remove_file(root.join("sys/bus/usb/devices/5-1")).unwrap();
-    std::fs::remove_dir_all(root.join("sys/devices/usb5/5-1")).unwrap();
+    leaves_sysfs(&root.join("sys/devices/usb5/5-1"));
     a_leaves_the_bus();
+}
+
+/// Takes a USB unit out of sysfs. The kernel gives no later unit the inode number of an earlier
+/// one, but the filesystem these tests run on can. So the old directory stays, out of the way.
+pub(super) fn leaves_sysfs(unit: &Path) {
+    let gone = root().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let count = std::fs::read_dir(&gone).unwrap().count();
+    std::fs::rename(unit, gone.join(count.to_string())).unwrap();
 }
 
 /// C, at 7-1, unplugged.
@@ -396,8 +405,7 @@ fn a_reports_another_product() {
 }
 
 /// A unplugged and its twin plugged into the same port at the same address: only the
-/// kernel's device object is new. It exists before A's is gone, so it cannot reuse
-/// A's inode.
+/// kernel's device object is new.
 pub(super) fn replace_a_by_twin() {
     let usb5 = root().join("sys/devices/usb5");
     let twin = usb5.join("twin");
@@ -411,7 +419,7 @@ pub(super) fn replace_a_by_twin() {
     ] {
         std::fs::write(twin.join(name), format!("{value}\n")).unwrap();
     }
-    std::fs::remove_dir_all(usb5.join("5-1")).unwrap();
+    leaves_sysfs(&usb5.join("5-1"));
     std::fs::rename(&twin, usb5.join("5-1")).unwrap();
     a_on_the_bus(|units| {
         for unit in units.iter_mut().filter(|unit| unit.port == "5-1") {
