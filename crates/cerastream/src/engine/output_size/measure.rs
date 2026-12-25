@@ -149,6 +149,8 @@ pub(in crate::engine) struct Probe {
 pub(in crate::engine) struct InputSlot {
     opening: Arc<tokio::sync::RwLock<()>>,
     picked: Arc<AtomicBool>,
+    /// The rejoin this copy belongs to leaves for a pick.
+    leaving: Arc<AtomicBool>,
     retained: Arc<parking_lot::Mutex<Option<Arc<CaptureRelease>>>>,
 }
 
@@ -187,9 +189,21 @@ impl InputSlot {
         PickedInput(self)
     }
 
-    /// Whether a rejoin has to leave the slot to a pick.
+    /// The slot as one rejoin sees it.
+    pub(in crate::engine) fn for_rejoin(&self) -> Self {
+        Self {
+            leaving: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether this rejoin has to leave the slot to a pick. Once it has to, it does, also
+    /// when that pick gives up before the rejoin has closed its camera.
     pub(in crate::engine) fn picked(&self) -> bool {
-        self.picked.load(Ordering::Acquire)
+        if self.picked.load(Ordering::Acquire) {
+            self.leaving.store(true, Ordering::Release);
+        }
+        self.leaving.load(Ordering::Acquire)
     }
 
     pub(in crate::engine) fn try_measure(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {

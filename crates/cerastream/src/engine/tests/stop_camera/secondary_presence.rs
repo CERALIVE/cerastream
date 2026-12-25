@@ -8,6 +8,7 @@ use super::super::camera_identity::{
 };
 use super::*;
 use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
+use crate::engine::held_devices::Opener;
 use cerastream_ipc::messages::ConfigChangePhase;
 
 type Seen = Arc<parking_lot::Mutex<Vec<(&'static str, bool)>>>;
@@ -240,14 +241,15 @@ async fn a_layout_change_does_not_end_the_rejoin_it_overlaps() {
         let mut legs = session.legs.iter_mut();
         let leg = legs.find(|leg| leg.id == A).unwrap();
         let camera = leg.held_device.take().unwrap();
-        session.rebind.as_mut().unwrap().keep_listed(camera, None);
+        let ctx = session.rebind.as_mut().unwrap();
+        ctx.keep_listed(camera, Opener::Rejoin, None);
     });
     let layout_only = swap_in(&cameras, A);
     assert_eq!(layout_only.phase, ConfigChangePhase::Applied);
     let window = Duration::from_millis(SELF_CAUSED_ADD_WINDOW_MS);
     *clock.lock() += window;
     assert!(lists_a(&cameras.engine), "the rejoin still runs");
-    rejoin(|session| session.opening_over(A));
+    rejoin(|session| session.opening_over(A, Opener::Rejoin));
     assert!(lists_a(&cameras.engine));
     *clock.lock() += window;
     assert!(!lists_a(&cameras.engine));

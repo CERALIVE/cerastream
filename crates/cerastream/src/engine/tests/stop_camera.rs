@@ -453,20 +453,30 @@ fn hold_close(camera: &HeldNull) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
     (at, release)
 }
 
-/// The stand-in's element factory, so a capture spec can name it.
-const HELD_FACTORY: &str = "cerastreamheldnull";
+/// The stand-in as an element of a capture spec.
+fn held_element() -> ElementSpec {
+    const FACTORY: &str = "cerastreamheldnull";
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        gst::init().unwrap();
+        gst::Element::register(None, FACTORY, gst::Rank::NONE, HeldNull::static_type()).unwrap();
+    });
+    ElementSpec::new(FACTORY)
+}
 
 /// Hold the open (NULL to READY) of the stand-in a spec creates as `name`,
 /// inside its native transition, until released.
 fn hold_open(name: String) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-    static REGISTERED: std::sync::Once = std::sync::Once::new();
-    REGISTERED.call_once(|| {
-        gst::Element::register(None, HELD_FACTORY, gst::Rank::NONE, HeldNull::static_type())
-            .unwrap();
-    });
+    hold_step(name, gst::StateChange::NullToReady)
+}
+
+/// Hold the next `step` of the stand-in a spec creates as `name`, the same way.
+fn hold_step(name: String, step: gst::StateChange) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
     let (entered, at) = oneshot::channel();
     let (release, wait) = mpsc::channel();
-    held_null::OPEN_HELD.lock().push((name, (entered, wait)));
+    held_null::STEP_HELD
+        .lock()
+        .push((name, step, (entered, wait)));
     (at, release)
 }
 
@@ -1723,8 +1733,8 @@ mod held_null {
 
     pub(super) type Hold = (oneshot::Sender<()>, mpsc::Receiver<()>);
 
-    /// Opens (NULL to READY) to hold, by element name: a spec creates the stand-in.
-    pub(super) static OPEN_HELD: parking_lot::Mutex<Vec<(String, Hold)>> =
+    /// Steps to hold, by element name: a spec creates the stand-in.
+    pub(super) static STEP_HELD: parking_lot::Mutex<Vec<(String, gst::StateChange, Hold)>> =
         parking_lot::Mutex::new(Vec::new());
 
     #[derive(Default)]
@@ -1763,18 +1773,16 @@ mod held_null {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-            if step == gst::StateChange::NullToReady {
-                let name = self.obj().name();
-                let opening = {
-                    let mut held = OPEN_HELD.lock();
-                    held.iter()
-                        .position(|(at, _)| at.as_str() == name.as_str())
-                        .map(|index| held.remove(index).1)
-                };
-                if let Some((entered, resume)) = opening {
-                    let _ = entered.send(());
-                    let _ = resume.recv_timeout(BOUND);
-                }
+            let name = self.obj().name();
+            let named = {
+                let mut held = STEP_HELD.lock();
+                held.iter()
+                    .position(|(at, held, _)| at.as_str() == name.as_str() && *held == step)
+                    .map(|index| held.remove(index).2)
+            };
+            if let Some((entered, resume)) = named {
+                let _ = entered.send(());
+                let _ = resume.recv_timeout(BOUND);
             }
             let closing = (step == gst::StateChange::ReadyToNull)
                 .then(|| self.closing.lock().take())
@@ -2264,7 +2272,7 @@ async fn a_renumbered_camera_is_held_by_its_serial_identity() {
 async fn a_full_apply_never_reopens_a_camera_an_entered_probe_owns() {
     let frames = Frames::new("entered-probe");
     let mut probe = GraphSpec::new();
-    probe.push(ElementSpec::new(HELD_FACTORY));
+    probe.push(held_element());
     probe.push(ElementSpec::new("videotestsrc"));
     let cameras = Cameras::on(
         HardwareKind::Generic,

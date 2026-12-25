@@ -236,6 +236,74 @@ async fn a_pick_is_refused_while_a_rejoin_cannot_leave() {
     assert_eq!(cameras.compositor.sink_pads().len(), 2);
 }
 
+/// A camera can close so slowly that the pick gives up while the rejoin leaves for it, during
+/// its check or in the graph. The rejoin still left for a pick, so it is no failed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejoin_that_leaves_too_late_for_a_pick_is_no_failed_one() {
+    for (step, admitted, silent, graph) in [
+        ("rejoin-probe", true, true, gst::State::Null),
+        // No picture flows in a graph at READY, and the rejoin waits for one.
+        ("rejoin-picture", false, false, gst::State::Ready),
+    ] {
+        let mut camera = GraphSpec::new();
+        camera.push(held_element());
+        let picture = camera.push(ElementSpec::new("videotestsrc"));
+        if silent {
+            let valve = camera.push(ElementSpec::new("valve").prop("drop", "true"));
+            camera.link(picture, valve);
+        }
+        let layout = json!({"layout":"pip-top-right"});
+        let kind = HardwareKind::Rk3588;
+        let cameras = Cameras::closing_within(Some(BOUND), kind, false, camera, layout);
+        cameras.pipeline.set_state(graph).unwrap();
+        let picked = another();
+        discover(
+            &cameras.engine,
+            &[&cameras.primary, &cameras.secondary, &picked],
+        );
+        let mut events = cameras.engine.bus.get().unwrap().subscribe();
+        let (waiting, rejoin) = cameras.hold(step, admitted);
+        let tick = cameras.tick();
+        reached(waiting, step).await;
+        let (closing, closed) = hold_step(
+            capture_leg_element_name(&cameras.secondary.id, 0),
+            gst::StateChange::ReadyToNull,
+        );
+
+        let mut pick = pick(&cameras, &picked).await;
+        reached(pick.asked, "the pick's wait").await;
+        rejoin.send(()).unwrap();
+        reached(closing, "the close of a rejoin that leaves").await;
+        pick.go.send(()).unwrap();
+        let reply = pick.peer.next().await;
+        assert_eq!(reply["result"]["phase"], "reverted", "{step}: {reply}");
+        closed.send(()).unwrap();
+        joined(tick);
+
+        let failed = {
+            let inner = cameras.engine.inner.lock();
+            let lanes = &inner
+                .session
+                .as_ref()
+                .unwrap()
+                .rebind
+                .as_ref()
+                .unwrap()
+                .lanes;
+            let lane = lanes.get(&cameras.secondary.id);
+            lane.map_or(0, |lane| lane.fast_attempts)
+        };
+        assert_eq!(failed, 0, "{step}: counted as a failed attempt");
+        while let Ok(event) = events.try_recv() {
+            let refused = matches!(&event.params, Event::Error { reason: Some(reason), .. }
+                if reason.contains("refused"));
+            assert!(!refused, "{step}: {:?}", event.params);
+        }
+        assert!(cameras.degraded(&cameras.secondary.id), "{step}");
+        cameras.pipeline.set_state(gst::State::Null).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operator_stop_ends_a_picks_wait_for_a_rejoin() {
     let cameras = Cameras::new(false, source());

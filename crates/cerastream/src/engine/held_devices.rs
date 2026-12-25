@@ -183,10 +183,19 @@ impl Rebuild {
     }
 }
 
+/// What opens a camera that no leg holds yet. Each ends only what it opened itself: a swap
+/// can be refused while a rejoin still has that very camera open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Opener {
+    Rejoin,
+    Swap,
+}
+
 /// A camera a rejoin or a live swap opens through libuvc, which no leg holds until that is
 /// committed, or the one a swap has just closed.
 pub(crate) struct Reopening {
     pub(super) camera: Box<DiscoveredDevice>,
+    pub(super) by: Opener,
     /// When the rejoin or swap ended, whatever came of it.
     pub(super) ended: Option<Instant>,
 }
@@ -194,9 +203,14 @@ pub(crate) struct Reopening {
 impl CaptureRebindCtx {
     /// Keeps `camera` listed while it is opened, or once it is closed, from `ended` on. One
     /// whose USB unit discovery did not verify is not kept.
-    pub(super) fn keep_listed(&mut self, camera: Box<DiscoveredDevice>, ended: Option<Instant>) {
+    pub(super) fn keep_listed(
+        &mut self,
+        camera: Box<DiscoveredDevice>,
+        by: Opener,
+        ended: Option<Instant>,
+    ) {
         if let Some(unit) = camera.usb_attachment.clone() {
-            self.reopening.insert(unit, Reopening { camera, ended });
+            self.reopening.insert(unit, Reopening { camera, by, ended });
         }
     }
 }
@@ -210,11 +224,12 @@ impl Inner {
 
 impl Session {
     /// The rejoin or swap that opened camera `id` is over, whatever came of it.
-    pub(super) fn opening_over(&mut self, id: &str) {
+    pub(super) fn opening_over(&mut self, id: &str, by: Opener) {
         if let Some(ctx) = self.rebind.as_mut() {
             let now = ctx.now();
             let mut openings = ctx.reopening.values_mut();
-            if let Some(opening) = openings.find(|o| o.camera.id == id && o.ended.is_none()) {
+            let mine = |o: &&mut Reopening| o.camera.id == id && o.by == by && o.ended.is_none();
+            if let Some(opening) = openings.find(mine) {
                 opening.ended = Some(now);
             }
         }

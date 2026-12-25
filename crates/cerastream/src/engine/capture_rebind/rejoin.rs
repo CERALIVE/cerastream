@@ -8,19 +8,19 @@ impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
     /// camera meanwhile ([`CaptureRebindCtx::reopening`]).
     pub(super) fn run_rebind_job(&self, job: &RebindJob, custody: &JobCustody) -> Vec<Event> {
-        self.record_opening(job);
+        self.record_opening(job, Opener::Rejoin);
         let leg = self.realize_rebind_job(job, custody);
         let notices = self.commit_rebind_job(job, leg);
         let mut inner = self.inner.lock();
         let session = inner.session.as_mut();
         if let Some(session) = session.filter(|session| session.session_id == job.session_id) {
-            session.opening_over(&job.device.id);
+            session.opening_over(&job.device.id, Opener::Rejoin);
         }
         notices
     }
 
     /// `job` is about to open its camera, which no leg holds until the job is committed.
-    pub(super) fn record_opening(&self, job: &RebindJob) {
+    pub(super) fn record_opening(&self, job: &RebindJob, by: Opener) {
         let Some(camera) = held_for(&job.build.leg_build(), &job.device) else {
             return;
         };
@@ -28,7 +28,7 @@ impl Engine {
         let session = inner.session.as_mut();
         let session = session.filter(|session| session.session_id == job.session_id);
         if let Some(ctx) = session.and_then(|session| session.rebind.as_mut()) {
-            ctx.keep_listed(camera, None);
+            ctx.keep_listed(camera, by, None);
         }
     }
 
@@ -195,7 +195,9 @@ impl Engine {
             return notices;
         };
         let Some(leg) = leg else {
-            if let Some(ctx) = session.rebind.as_mut() {
+            // One that left for a pick did not fail, also when that change is over by now.
+            let ctx = session.rebind.as_mut();
+            if let Some(ctx) = ctx.filter(|_| !job.inputs.picked()) {
                 let now = ctx.now();
                 ctx.lanes
                     .entry(job.route_id.clone())

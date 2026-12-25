@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, LegReadiness, RebindJob,
-    Session, START_PROBE_TIMEOUT,
+    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, LegReadiness, Opener,
+    RebindJob, Session, START_PROBE_TIMEOUT,
 };
 
 /// A probed replacement not yet enrolled in the live pipeline.
@@ -132,7 +132,7 @@ impl Engine {
         #[cfg(test)]
         self.pause_swap_preparation();
         let _probe = custody.next::<op::Probe>("swap-probe")?;
-        self.record_opening(&job);
+        self.record_opening(&job, Opener::Swap);
         let leg = match probe_secondary_leg(&spec, &self.kept_capture, stop)? {
             LegReadiness::Playable => prepare_capture_leg(&spec)?,
             LegReadiness::Unavailable(cause) => {
@@ -312,7 +312,7 @@ impl StagedSecondary {
         record_attached(&mut notices, session, &self.job, self.leg, edits);
         if let (Some(camera), Some(ctx)) = (closed, session.rebind.as_mut()) {
             let now = ctx.now();
-            ctx.keep_listed(camera, Some(now));
+            ctx.keep_listed(camera, Opener::Swap, Some(now));
         }
         notices
     }

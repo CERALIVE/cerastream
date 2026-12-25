@@ -38,7 +38,7 @@ use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
     attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
-    releases_v4l2_node, Reopening,
+    releases_v4l2_node, Opener, Reopening,
 };
 use super::mic_routes::CaptureRelease;
 use super::output_size::measure::{InputSlot, SLICE};
@@ -924,7 +924,7 @@ impl Engine {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
                     pipeline: session.pipeline.clone(),
-                    inputs: session.native.inputs.clone(),
+                    inputs: session.native.inputs.for_rejoin(),
                     target,
                     build,
                     source_mode,

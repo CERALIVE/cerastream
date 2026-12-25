@@ -56,9 +56,10 @@ a second time returns an invalid object. So `prepare_composition_secondary` take
 the session's `InputSlot` alone (`InputSlot::pick`), where a rejoin only shares it.
 A rejoin under way closes what it opened and leaves: at its next native step, or
 within 20 ms while it waits for a picture. That is no failed attempt and sends no
-notice. One that is stuck in a driver call holds the pick for two seconds at most.
-The pick is then refused (`capture-source-unavailable`, like a camera whose close is
-unconfirmed) and the stream goes on as it was.
+notice, also when its camera closes so slowly that the pick gives up first
+(`InputSlot::for_rejoin` remembers it). One that is stuck in a driver call holds the pick
+for two seconds at most. The pick is then refused (`capture-source-unavailable`, like a
+camera whose close is unconfirmed) and the stream goes on as it was.
 A job planned before the pick is not begun after it (`RebindJob::wanted`), because
 the change is in flight or has given the place to another camera.
 
