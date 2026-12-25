@@ -129,6 +129,9 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// The device the operator picked in CeraUI's audio-source selector, which the
     /// meter should try FIRST. `None` = the picker is on Auto.
     preferred: Option<String>,
+    /// Whether the registry listed the pick at the last look. An opaque one stays a
+    /// candidate once it is gone, so the candidates alone do not tell.
+    pick_listed: bool,
     /// The ALSA device the PROGRAM pipeline opened for this session, set while a
     /// stream owns the handle. Levels metered off the program tail belong to this
     /// card, which is not necessarily the one the idle sidecar had settled on.
@@ -190,6 +193,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             retry_at: None,
             refused: None,
             preferred: None,
+            pick_listed: false,
             streaming_device: None,
             streaming_identity: None,
             program: None,
@@ -250,9 +254,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// Move the operator's selected card to the head of the candidate list. Only
     /// the ORDER changes — `reconcile` still walks the list and skips a demoted
     /// entry, so this cannot pin the meter to a card that delivers nothing. `false`
-    /// when that card is not listed. An opaque address never is, so its open decides.
+    /// when that card is not listed. An opaque address may never be, so its open
+    /// decides. Once a listed one is gone, its demotion ends as for any other card.
     fn preferred_first(
-        &self,
+        &mut self,
         candidates: &mut Vec<MeterTarget>,
         registry: &MeterCandidates,
     ) -> bool {
@@ -265,11 +270,16 @@ impl<F: SidecarFactory> AudioMeter<F> {
         };
         if candidates.iter().any(is_preferred) {
             candidates.sort_by_key(|candidate| !is_preferred(candidate));
+            self.pick_listed = true;
             return true;
         }
         match AlsaPcmSpec::classify(preferred) {
             AlsaPcmSpec::Card { .. } => false,
             AlsaPcmSpec::Opaque(device) => {
+                if std::mem::take(&mut self.pick_listed) {
+                    self.untriggered.remove(&device);
+                    self.pipewire_retried_targets.remove(&device);
+                }
                 candidates.insert(0, MeterTarget::opaque(device));
                 true
             }
@@ -2351,6 +2361,52 @@ mod tests {
                 "{pick}"
             );
         }
+    }
+
+    /// A pick with a colon in its name stays a candidate once it is gone, so its silence has
+    /// to be forgotten with it. Otherwise the other microphone's level would stay.
+    #[test]
+    fn a_silent_pick_with_a_colon_in_its_name_is_missing_once_it_is_gone() {
+        const PICK: &str = "bluez_input.AA:BB:CC:DD:EE:FF";
+        let t0 = Instant::now();
+        let gone = registry(&[("a-mini", "MINI")], t0);
+        let mut listed = registry(&[("a-mini", "MINI")], t0);
+        listed.observe_added(
+            DiscoveredDevice::audio("Headset", PICK).with_pipewire_node(PipeWireNodeIdentity {
+                node_name: Some(PICK.to_string()),
+                ..PipeWireNodeIdentity::default()
+            }),
+            t0,
+        );
+        listed.flush(t0);
+        let mini = Some((Some("card:MINI".to_string()), 2));
+        let (mut meter, opened) = meter_with_backend(two_live_cards(), AudioBackend::Pipewire);
+        meter.set_preferred_device(Some(PICK.to_string()));
+
+        for round in 0..2 {
+            let start = t0 + TICK * 80 * round;
+            opened.borrow_mut().clear();
+            meter
+                .factory
+                .cards
+                .insert(PICK.to_string(), Card::NeverTriggers);
+            let silent = run(&mut meter, &listed, start);
+            assert_eq!(last_level(&silent), mini, "a silent pick yields");
+            let probes = opened.borrow().iter().filter(|d| *d == PICK).count();
+            assert_eq!(probes, 2, "round {round}: a first try and one retry");
+
+            meter.factory.cards.insert(PICK.to_string(), Card::Refused);
+            let missing = run(&mut meter, &gone, start + TICK * 40);
+            assert_eq!(last_level(&missing), None, "round {round}: {missing:?}");
+            assert!(meter.hydration().as_ref().is_some_and(is_unavailable));
+        }
+
+        meter
+            .factory
+            .cards
+            .insert(PICK.to_string(), Card::Producing);
+        let back = run(&mut meter, &listed, t0 + TICK * 160);
+        assert!(last_level(&back).is_some_and(|level| Some(level) != mini));
     }
 
     #[test]
