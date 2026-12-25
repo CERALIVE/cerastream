@@ -126,13 +126,10 @@ This changes test resource admission, not production clocks or buffering.
 All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
 observation deadlines and pipeline-identity assertions remain unchanged.
 
-An input's packets start at a fixed point of the mixer's 10 ms, set by the
-moment that input started. The mixer waits for a packet at most until the 10 ms
-it starts in are over. An input that happens to start just before their end has
-almost no time to spare and loses the first samples of its packets, up to every
-one of them. A busy host makes such a start more likely. The check that an input
-is gone does not take those gaps in another input for the input itself: it looks
-for 5 ms without the input's tone in each 10 ms.
+A busy host can still hold up a capture packet longer than the mixer waits for it,
+and the packet then loses its first samples. The check that an input is gone does
+not take such gaps in another input for the input itself: it looks for 5 ms
+without the input's tone in each 10 ms.
 
 The delayed-camera rebind test uses one private clock for the program and
 its synthetic captures, including a camera opened mid-stream, on both audio
@@ -269,6 +266,13 @@ idle capture sidecar. The idle meter coordinator is unchanged. Raising a live
 input delay takes effect after already queued audio (at most its previous delay),
 then inserts silence equal to the difference on that input; lowering it drops
 the difference.
+Mixers wait 10 ms longer for a packet than their sources ask for (`latency`). An
+input's packets start at places in the mixer's 10 ms steps that never change while
+it runs. A packet that starts at the very end of a step is let go by its capture's
+switch in the same moment the mixer would go on. Without the extra time it is about
+0.1 ms late and loses its first samples, for the whole stream. Measured with the
+real engine over a private PipeWire: 1024-sample packets lost 1 to 7 samples about
+three times a second. The extra time delays the program sound, not its timestamps.
 Mixers set `discont-wait` to zero: a source timestamp discontinuity is handled
 when it arrives, rather than hidden until a later delay segment resynchronizes
 the input. Live pad-offset changes add `new_delay - previous_delay` to the
