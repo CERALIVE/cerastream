@@ -906,3 +906,89 @@ async fn a_twin_that_returns_during_a_change_keeps_its_own_place() {
         }
     }
 }
+
+/// The backup sends a smaller picture, and the stream adapts to it once the pick is lost. The
+/// pick is still the operator's: from another port it goes back on air, before its lost twin,
+/// also if it is back just as the stream adapts or changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_goes_back_on_air_from_another_port_after_an_adaptation() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_goes_back_on_air_from_another_port_after_an_adaptation",
+    ) {
+        return;
+    }
+    for (pick, back_as, during) in [
+        (A, A, ""),
+        (A, C, ""),
+        (A, "/dev/video6", ""),
+        (C, A, ""),
+        (C, C, ""),
+        (C, "/dev/video6", ""),
+        (C, A, "the adaptation"),
+        (C, A, "an Apply"),
+        (C, A, "a rebuild"),
+    ] {
+        let case = format!("{pick} is picked, back as {back_as} during {during:?}");
+        let twin = if pick == A { C } else { A };
+        let fixture = Fixture::new();
+        let first = bench(fixture.root());
+        let entry = CapsEntry::new("video/x-h264")
+            .dims(852, 480)
+            .framerate("30/1");
+        let interface = plug(T, "8", "6", "K1L2M3N4O5", false);
+        let backup = discovered(A_NOW, T, &interface)
+            .with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
+            .with_caps_entries(vec![entry]);
+        plug("7-1", "7", "3", SERIAL, false);
+        let cameras = vec![first, same_serial(C, "7-1"), backup];
+        let engine = Arc::new(engine_with(&fixture, cameras));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(pick.into());
+        params.resolution = Some("1920x1080".into());
+        params.framerate = Some(30.0);
+        params.failover_rate_policy = Some(cerastream_ipc::events::FailoverRatePolicy::Adapt);
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start streams the pick");
+        engine.force_known_good(params);
+        discovery_lists(&engine, vec![]);
+        for lost in [twin, pick] {
+            if lost == A {
+                unplug_a();
+            } else {
+                unplug_c();
+            }
+            stops_sending(&engine, lost);
+            settle(&engine);
+        }
+        assert_eq!(on_air(&engine).1, T, "{case}: the backup");
+        let adapts = Instant::now() + Duration::from_secs(600);
+        engine.rate_adapt_tick_at(adapts);
+        let returns = || {
+            plug("6-1", "6", "9", SERIAL, false);
+            discovery_lists(&engine, vec![same_serial(back_as, "6-1")]);
+        };
+        if during == "the adaptation" {
+            returns();
+        }
+        run_queued(&engine).await;
+        assert_eq!(on_air(&engine).1, T, "{case}: adapted to the backup");
+
+        if during != "the adaptation" {
+            returns();
+        }
+        match during {
+            "an Apply" => rebuild(&engine, Change::Apply).await,
+            "a rebuild" => rebuild(&engine, Change::Automatic).await,
+            _ => {}
+        }
+        settle(&engine);
+        engine.rate_adapt_tick_at(adapts + Duration::from_secs(600));
+        let restores = engine.inner.lock().intent.pending.is_some();
+        assert!(restores, "{case}: the pick is back");
+        returns();
+        run_queued(&engine).await;
+        assert_eq!(on_air(&engine).1, "6-1", "{case}: the pick is on air");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}

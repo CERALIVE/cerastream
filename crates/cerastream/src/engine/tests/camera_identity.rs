@@ -701,8 +701,9 @@ type Mode = (&'static str, i32, i32);
 
 /// The modes the stand-in camera sends. A leg asking for another links, and is
 /// refused once it negotiates, as by a camera without that mode.
-const MODES: [Mode; 3] = [
+const MODES: [Mode; 4] = [
     ("video/x-h264", 640, 480),
+    ("video/x-h264", 852, 480),
     ("video/x-h264", 1920, 1080),
     ("video/x-h265", 640, 480),
 ];

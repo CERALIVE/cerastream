@@ -1049,9 +1049,10 @@ pass, every rebuild and `list-devices` ask it. It matches all listed rows at onc
 2. A camera that is still plugged in keeps its place, also while it hangs, and in the half
    second in which discovery misses one the engine has just closed.
 3. A row on any other port gets the place of a camera with its identity that is unplugged: the
-   operator's pick first, then the others. Of several rows, the one with the old number of that
-   place gets it. A layout has two picks, so there a row with the old number of one of them gets
-   that one's place, before the main camera goes first.
+   operator's pick first, then the others. A stream that adapted to a backup asks for that one
+   itself, but the pick stays the operator's (`Inner::picks`). Of several rows, the one with the
+   old number of that place gets it. A layout has two picks, so there a row with the old number
+   of one of them gets that one's place, before the main camera goes first.
 
 A row that fills no place is another camera. If a camera with its identity is waited for and
 still plugged in, a settings change leaves the row closed, and it takes over once that one is
@@ -1064,7 +1065,8 @@ that is plugged in later is a backup if the lost camera is still plugged in.
 
 The port cannot decide everything. If two such cameras are both unplugged and one comes back on
 a port that neither had, it goes on air as the pick, also if it was the backup. If one is
-plugged into the port of the other, it is taken for that one.
+plugged into the port of the other, it is taken for that one. So a passed through camera in the
+port of its backup is on air, but not passed through again.
 
 Two cameras of one layout never take each other's place either. A layout names its cameras
 by number, so every live or stored one follows a camera that `set_aside_taken` renames.

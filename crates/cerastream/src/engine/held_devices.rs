@@ -382,8 +382,11 @@ impl Inner {
                 .session
                 .as_ref()
                 .and_then(|session| session.rebind.as_ref());
-            let on_air = routes.and_then(|ctx| Some(ctx.operator_active.as_ref()?.id.clone()));
-            let picked = on_air.or_else(|| intended?.input_id.clone());
+            // A stream that adapted to a backup has asked for that one.
+            let adapted = self.rate_adapt_origin.as_ref();
+            let picked = adapted.or_else(|| routes?.operator_active.as_ref());
+            let picked = picked.map(|pick| pick.id.clone());
+            let picked = picked.or_else(|| intended?.input_id.clone());
             picked.into_iter().collect()
         })
     }
