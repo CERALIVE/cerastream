@@ -514,7 +514,7 @@ async fn ordinary_live_loss_preserves_the_same_standby_accounting() {
         .until(|| film.program.lock().last() == Some(&16))
         .await;
     let black = air(&engine).unwrap();
-    engine.capture_rebind_tick();
+    engine.settled_rebind_tick();
     record
         .until(|| film.program.lock().last() == Some(&81))
         .await;

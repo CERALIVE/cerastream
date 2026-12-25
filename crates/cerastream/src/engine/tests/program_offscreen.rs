@@ -263,7 +263,7 @@ async fn a_pending_change_vetoes_only_the_returning_camera_it_names() {
         }));
         *engine.device_registry_guard() =
             registry_with_devices(vec![camera("front"), camera("rear"), camera("third")]);
-        engine.capture_rebind_tick();
+        engine.settled_rebind_tick();
         let (returned, pending) = {
             let inner = engine.inner.lock();
             let s = inner.session.as_ref().unwrap();
