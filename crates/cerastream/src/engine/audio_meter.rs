@@ -934,6 +934,8 @@ mod tests {
         EndsAfterFirstLevel,
         /// Delivers nothing, and is not closed yet when first asked.
         DeadAndSlowToClose,
+        /// Delivers, and like every real one is not closed yet when first asked.
+        ProducingAndSlowToClose,
     }
 
     /// Which devices are open RIGHT NOW, shared with the factory that made them.
@@ -993,7 +995,9 @@ mod tests {
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
                 }
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
-                Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
+                Card::Producing | Card::ProducingAndSlowToClose => {
+                    Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+                }
                 Card::Quiet => Some(AudioLevel::new(0, vec![-72.0, -73.0], vec![-66.0, -67.0])),
                 Card::StaleAfterReopen if self.reopened => None,
                 Card::StaleAfterReopen => {
@@ -1013,7 +1017,11 @@ mod tests {
         fn poll_release(&mut self) -> bool {
             let closed = self.close();
             let asked = std::mem::replace(&mut self.asked_to_close, true);
-            closed && (asked || self.card != Card::DeadAndSlowToClose)
+            let slow = matches!(
+                self.card,
+                Card::DeadAndSlowToClose | Card::ProducingAndSlowToClose
+            );
+            closed && (asked || !slow)
         }
     }
 
@@ -2432,6 +2440,69 @@ mod tests {
                 meter.set_preferred_device(Some(pick.to_string()));
                 let events = run(&mut meter, &listed, t0 + TICK * 40 * round);
                 assert_eq!(last_level(&events), mini, "{backend:?} {round}: {events:?}");
+            }
+        }
+    }
+
+    /// With nothing picked, the preferred microphone takes the meter over whenever it is
+    /// plugged in, and the other one is closed for it. That must not count against it.
+    #[test]
+    fn replugging_the_preferred_microphone_does_not_silence_the_other_one() {
+        const OTHER: &str = "hw:CARD=usbaudio";
+        let t0 = Instant::now();
+        let both = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let other = registry(&[("b-usb", "usbaudio")], t0);
+        for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+            let factory = FakeFactory::default()
+                .with("hw:CARD=MINI", Card::ProducingAndSlowToClose)
+                .with(OTHER, Card::ProducingAndSlowToClose);
+            let (mut meter, _) = meter_with_backend(factory, backend);
+            let states = [(&other, "card:usbaudio"), (&both, "card:MINI")];
+            for (round, (listed, card)) in (0..12).zip(states.into_iter().cycle()) {
+                let events = run(&mut meter, listed, t0 + TICK * 40 * round);
+                let shown = Some((Some(card.to_string()), 2));
+                assert_eq!(last_level(&events), shown, "{backend:?} {round}");
+            }
+
+            // A loose plug: the other one is closed again before its first level.
+            let start = t0 + TICK * 40 * 12;
+            let cards = &mut meter.factory.cards;
+            cards.insert(OTHER.to_string(), Card::DeadAndSlowToClose);
+            for (step, listed) in (0..12).zip([&other, &both].into_iter().cycle()) {
+                meter.tick(listed, start + TICK * step);
+            }
+            let cards = &mut meter.factory.cards;
+            cards.insert(OTHER.to_string(), Card::ProducingAndSlowToClose);
+            let events = run(&mut meter, &other, start + TICK * 12);
+            let shown = Some((Some("card:usbaudio".to_string()), 2));
+            assert_eq!(last_level(&events), shown, "{backend:?} loose plug");
+        }
+    }
+
+    /// The pause itself stays: microphones that deliver nothing and close slowly are not
+    /// opened again and again.
+    #[test]
+    fn dead_microphones_that_close_slowly_are_still_paused() {
+        let t0 = Instant::now();
+        let both = [("a-mini", "MINI"), ("b-usb", "usbaudio")];
+        // A lone ALSA one has parked by the time it is closed, one of two has not.
+        for (backend, cards) in [
+            (AudioBackend::Alsa, &both[..1]),
+            (AudioBackend::Alsa, &both[..]),
+            (AudioBackend::Pipewire, &both[..]),
+        ] {
+            let listed = registry(cards, t0);
+            let factory = FakeFactory::default()
+                .with("hw:CARD=MINI", Card::DeadAndSlowToClose)
+                .with("hw:CARD=usbaudio", Card::DeadAndSlowToClose);
+            let (mut meter, opened) = meter_with_backend(factory, backend);
+            for tick in 0..1000 {
+                meter.tick(&listed, t0 + TICK * tick);
+            }
+            for (_, card) in cards {
+                let device = format!("hw:CARD={card}");
+                let opens = opened.borrow().iter().filter(|d| **d == device).count();
+                assert_eq!(opens, 3, "{backend:?} {cards:?} {card}");
             }
         }
     }

@@ -42,6 +42,10 @@ Two changes close it, matching the fix's own two-shape brief:
   stops being retried every reconcile cycle, not only a target whose release
   hangs forever. The count and the pause end when the target leaves the list and
   when the operator picks another source: a paused pick would stop the whole meter.
+  `retire_live` does not wait for a release, and no real one is finished when first
+  polled, so it counts only a microphone that has parked or gone silent. One it closes
+  while it works is not counted, and its count ends: with nothing picked, plugging a
+  preferred microphone in and out closes the other one each time.
 
 Reproduced host-side (no board) with a fake sidecar whose release never
 completes: `an_unreleasable_capture_node_costs_a_bounded_number_of_pipelines_not_one_per_retry`
