@@ -241,6 +241,38 @@ async fn a_second_camera_on_the_first_ones_number_stays_the_second() {
     }
 }
 
+/// A third camera that gets the lost first one's number takes its place, also with the
+/// second one gone. The first one is back under another number then, and stays off air.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_third_camera_on_the_first_ones_number_takes_its_place() {
+    let third = || DiscoveredDevice {
+        serial: Some("THIRD".into()),
+        ..camera("a-cam", "image/jpeg")
+    };
+    for left in [vec![second("b-cam")], vec![]] {
+        for during in [false, true] {
+            let case = format!("left={}, during={during}", left.len());
+            let matrix = layout();
+            matrix.registry(left.clone());
+            let plugged = [vec![third()], left.clone()].concat();
+            if during {
+                *matrix.engine.device_registry.lock().unwrap() = registry(plugged.clone());
+            }
+            matrix.suspend_to_second().await;
+            matrix.registry(plugged);
+            matrix.registry(vec![third(), second("b-cam"), first("c-cam")]);
+            assert_eq!(legs(&matrix), ["a-cam", "b-cam"], "{case}");
+            let on_air = {
+                let inner = matrix.engine.inner.lock();
+                let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+                ctx.identities["a-cam"].clone()
+            };
+            assert_eq!(on_air.as_deref(), Some("serial:THIRD"), "{case}");
+            assert_resumes(&matrix, "a-cam", "b-cam");
+        }
+    }
+}
+
 /// Both cameras are lost and come back with their numbers traded, as after a hub was
 /// unplugged: one by one or together, in the live layout or while the stream is rebuilt.
 #[tokio::test(flavor = "multi_thread")]

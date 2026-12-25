@@ -169,6 +169,9 @@ The three producers:
   the secondary alone, full-frame, `suspension.kind = composition_primary_absent`.
   The stand-in starts with the lost cameras degraded and never opens the primary
   itself: only a rejoin times its return and moves the stored layout to a new number.
+  A third camera that gets the lost primary's number takes its place, by design: the
+  layout resumes with it, and the old primary, back under another number, stays off air
+  ([§10](../notes/capture-leg-resilience.md#dedupe-and-re-promotion-dwell)).
   A primary committed and stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms
   re-promotion dwell), with the secondary not lost, requests `Resume`; a failed resume takes the safe harbor
   and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice

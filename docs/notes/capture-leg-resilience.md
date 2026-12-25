@@ -1007,12 +1007,21 @@ primary (`input_id`), to the new ID, in the live session and in every stored
 suspend after the loss of the primary asks for a camera that is gone, and a primary
 that returned is opened while its layout stays down.
 
-A number is matched before an identity, so a camera nobody waits for can replace a lost
-one. A layout is stricter, because it gives each camera its place: when one lost camera
-returns on the number of another lost one, that other one waits under its identity
-instead (`Engine::set_aside_taken`). `degraded_inputs` names it by that until it returns.
-Without this the two would trade places, or the stored layout would name one number for
-both.
+A number is matched before an identity, so another camera that gets a lost one's number
+takes its place. This is intended: the stream gets its picture back from whatever camera
+is plugged in. It holds for a layout too, before and after its stand-in stream starts, and
+with both cameras lost: when the first camera is unplugged and a third one gets its
+number, the layout comes back with the third one as its primary. The first camera is then
+no longer waited for. Back under another number, it stays off air until the operator picks
+it. A twin that reports the lost camera's serial is taken for that camera, even if it was
+plugged in all along. Any other camera on a number nobody lost takes no place.
+
+Two cameras of one layout never take each other's place. When one lost camera returns on
+the number of another lost one, that other one waits under its identity instead
+(`Engine::set_aside_taken`). Until it returns, `degraded_inputs` names it by that, and so
+does `active_input` if it is the primary of a layout whose stand-in stream has not started
+yet. Without this the two would trade places, or the stored layout would name one number
+for both.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
