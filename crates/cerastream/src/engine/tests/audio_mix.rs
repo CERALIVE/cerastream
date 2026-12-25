@@ -503,6 +503,23 @@ fn audio_mix_four_tracks_carry_one_input_without_a_gap() {
     h.finish_capture().assert_streams_and_av_origin(4);
 }
 
+/// Packets that start just before the end of the mixer's 10 ms arrive as it stops waiting
+/// for them. The place never changes, so what one of them loses, all of them do.
+#[test]
+fn audio_mix_microphone_with_an_unlucky_start_loses_nothing() {
+    let h = Harness::new(json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1]}]}));
+    let mixer = h.pipeline.by_name("a_mix_1").unwrap();
+    // Seven samples.
+    mixer.static_pad("sink_0").unwrap().set_offset(-145_833);
+    h.play();
+    let samples = h.window(1, 400, 1400);
+    assert!(goertzel(&samples, 400.0) > -30.0);
+    // The tone repeats every 120 samples, and a missing piece does not.
+    let broken = |step: &&[f64; 480]| (0..360).any(|at| (step[at] - step[at + 120]).abs() > 0.01);
+    let broken = samples.as_chunks::<480>().0.iter().filter(broken).count();
+    assert!(broken <= 10, "the tone breaks in {broken} of 100 steps");
+}
+
 #[test]
 fn audio_mix_gain_rejects_nonfinite_values_and_accepts_exact_bounds() {
     let mut start = params(json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1]}]}));
