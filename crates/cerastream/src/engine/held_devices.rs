@@ -54,7 +54,7 @@ pub(super) use apart::{beside, keep_name};
 use apart::{name_apart, name_of};
 pub(super) use closed::{beside_closed, listed_as, Closed, SharedClosed};
 pub(super) use twins::StillHere;
-use twins::{without_replugged, Twins};
+use twins::{at_its_port, without_replugged, Twins};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
 /// releases the v4l2 node for the leg's whole lifetime.
@@ -237,11 +237,17 @@ impl OwnIds {
         let mut taken = BTreeSet::new();
         let mut own: Vec<Option<String>> = Vec::new();
         for (row, identity) in rows.iter().zip(&identities) {
+            // Of two twins, the USB port tells which one it is, before its number.
+            let port = at_its_port(row, known);
+            let is = |id: &String| is(id, identity) && port.is_none_or(|own| own == id);
             let mut open = self.open.iter();
             let on_its_path =
-                open.find(|(id, path)| path.is_some() && **path == row.path && is(id, identity));
-            let number = Some(&row.id).filter(|id| waits(id) && is(id, identity));
-            let id = on_its_path.map(|(id, _)| id).or(number);
+                open.find(|(id, path)| path.is_some() && **path == row.path && is(id));
+            // Under a free number the rejoin moves every stored name to that instead.
+            let clash = self.identities.contains_key(&row.id);
+            let port = port.filter(|id| clash && waits(id));
+            let number = Some(&row.id).filter(|id| waits(id) && is(id));
+            let id = on_its_path.map(|(id, _)| id).or(port).or(number);
             own.push(id.filter(|id| taken.insert((*id).clone())).cloned());
         }
         // An ID given here can be the number of a row before it, which then needs its own.
@@ -715,9 +721,9 @@ impl Engine {
     /// are the cameras the replaced stream had lost, carried by every live rebuild
     /// whatever camera it picks. One that is back under a new number is not opened either,
     /// unless it is `picked`: every stored name still means its old ID, and only the
-    /// rejoin moves those. A camera that was open can share its identity with a twin that
-    /// is lost, and is no return of that one. A stream that stands in for a layout never
-    /// opens its first camera.
+    /// rejoin moves those. A camera that was open, or that is waited for itself, can share its
+    /// identity with a twin that is lost, and is no return of that one. Nor is the backup of a
+    /// passthrough stream. A stream that stands in for a layout never opens its first camera.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
@@ -729,7 +735,7 @@ impl Engine {
             let camera = inner.intent.suspended_camera.as_ref();
             let camera = camera.filter(|_| origin == StartOrigin::Internal);
             (
-                camera.map(|camera| camera.id.clone()),
+                camera.cloned(),
                 inner.rebuild.lost.clone(),
                 inner.rebuild.layout_primary.clone(),
                 inner.intent.own_ids.open.clone(),
@@ -738,24 +744,28 @@ impl Engine {
         let mut lost: Vec<(String, Option<String>)> = cameras
             .iter()
             .filter(|camera| {
-                Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera)
+                let own = suspended.as_ref().is_some_and(|own| own.id == camera.id);
+                own && !self.still_committed(camera)
             })
             .map(|camera| (camera.id.clone(), stable_identity(camera)))
             .collect();
         let layout = primary.is_some();
-        let returned = |camera: &DiscoveredDevice, identity: &Option<String>| {
-            identity.is_some()
-                && stable_identity(camera) == *identity
-                && !was_open.contains_key(&camera.id)
+        let waiting: Vec<_> = primary.iter().chain(&carried).cloned().collect();
+        let returned = |camera: &DiscoveredDevice, id: &String, identity: &Option<String>| {
+            // Passthrough has no other camera open. Only the USB port tells its own from a twin.
+            let own = suspended.as_ref().filter(|own| own.id == *id);
+            let twin = was_open.contains_key(&camera.id)
+                || waiting.contains(&(camera.id.clone(), identity.clone()))
+                || own.is_some_and(|own| !renumbered(camera, own));
+            identity.is_some() && stable_identity(camera) == *identity && !twin
         };
         // A camera listed again under its ID, or picked, is opened as itself instead.
-        let waiting: Vec<_> = primary.iter().chain(&carried).cloned().collect();
         let listed = |(id, identity): &(String, Option<String>)| {
             cameras.iter().any(|camera| {
                 if &camera.id == id {
                     !layout || !taken_by_another(&stable_identity(camera), identity, &waiting)
                 } else {
-                    !layout && picked == Some(&camera.id) && returned(camera, identity)
+                    !layout && picked == Some(&camera.id) && returned(camera, id, identity)
                 }
             })
         };
@@ -768,7 +778,7 @@ impl Engine {
         let mut open = cameras.to_vec();
         open.retain(|camera| {
             lost.iter().all(|(id, identity)| {
-                let moved = picked != Some(&camera.id) && returned(camera, identity);
+                let moved = picked != Some(&camera.id) && returned(camera, id, identity);
                 *id != camera.id && !moved
             })
         });

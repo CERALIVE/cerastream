@@ -282,6 +282,95 @@ async fn a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// The model and serial of A at `port`, listed under `id`.
+fn same_serial(id: &str, port: &str) -> DiscoveredDevice {
+    let interface = root().join(format!("sys/devices/usb{}/{port}/{port}:1.0", &port[..1]));
+    DiscoveredDevice {
+        serial: Some("UVC_Camera_video2".into()),
+        ..discovered(id, port, &interface)
+    }
+}
+
+/// The pick drops out for a moment and is listed under another number: that of its twin, which
+/// is unplugged, or which the engine has open, or one nobody had. It goes back on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_goes_back_on_air_whatever_number_its_twin_has() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_goes_back_on_air_whatever_number_its_twin_has",
+    ) {
+        return;
+    }
+    for (unplugged, back_as) in [(true, A), (true, "/dev/video6"), (false, A)] {
+        let case = format!("the twin is unplugged: {unplugged}, back as {back_as}");
+        let fixture = Fixture::new();
+        let twin = bench(fixture.root());
+        plug("7-1", "7", "3", SERIAL, false);
+        let backup = discovered(A_NOW, T, &plug(T, "8", "6", "K1L2M3N4O5", false));
+        let cameras = vec![twin, same_serial(C, "7-1"), backup];
+        let engine = Arc::new(engine_with(&fixture, cameras));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(C.into());
+        let started = engine.start(params).await;
+        started.expect("the Start streams the pick");
+        discovery_lists(&engine, vec![]);
+        if unplugged {
+            unplug_a();
+            stops_sending(&engine, A);
+            settle(&engine);
+        }
+        assert_eq!(on_air(&engine), (C.into(), "7-1".into()), "{case}");
+
+        stops_sending(&engine, C);
+        settle(&engine);
+        assert_ne!(on_air(&engine).1, "7-1", "{case}: a backup");
+        discovery_lists(&engine, vec![same_serial(back_as, "7-1")]);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "7-1", "{case}: the pick is back");
+        let twin: &[&str] = if unplugged { &[A] } else { &[] };
+        assert_eq!(waiting(&engine).0, twin, "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Both twins stop sending and stay plugged in. The engine closes the backup first, so the
+/// kernel gives each the number of the other one. The pick is still the camera at its port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twins_that_trade_numbers_while_plugged_in_keep_their_places() {
+    if !in_own_process(
+        module_path!(),
+        "twins_that_trade_numbers_while_plugged_in_keep_their_places",
+    ) {
+        return;
+    }
+    for change in [None, Some(Change::Apply), Some(Change::Automatic)] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        plug("7-1", "7", "3", SERIAL, false);
+        let engine = Arc::new(engine_with(&fixture, vec![a, same_serial(C, "7-1")]));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start streams A");
+        engine.force_known_good(params);
+        for id in [C, A] {
+            stops_sending(&engine, id);
+        }
+        let traded = vec![same_serial(A, "7-1"), same_serial(C, "5-1")];
+        discovery_lists(&engine, traded.clone());
+        settle(&engine);
+        assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{change:?}");
+        if let Some(change) = change {
+            // The change closes both, and discovery has them back as before.
+            rebuild(&engine, change).await;
+            settle(&engine);
+            assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{change:?}");
+        }
+        assert!(waiting(&engine).0.is_empty(), "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// A stopped sending and the backup is on air. No change and no pass puts the camera that
 /// has A's number in A's place while A is plugged in. Once A is unplugged it is A's
 /// replacement, as any camera under a lost one's number is.

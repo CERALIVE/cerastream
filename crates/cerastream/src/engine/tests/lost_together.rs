@@ -260,6 +260,118 @@ async fn a_change_opens_the_backup_again_that_has_the_picks_number() {
     }
 }
 
+/// The camera that is passed through stops sending, and the stream that stands in is live.
+async fn passthrough_fails(engine: &Arc<Engine>) {
+    let source = {
+        let inner = engine.inner.lock();
+        let elements = inner.session.as_ref().unwrap().pipeline.children();
+        let mut sources = elements.into_iter();
+        sources.find(|element| element.name().starts_with("passthrough:"))
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner)).route(
+        Some(source.expect("the camera").upcast_ref()),
+        "read failed",
+    );
+    run_queued(engine).await;
+}
+
+/// A second camera on C's number and port. It has A's identity, as any two cameras of one model
+/// have if they report no serial.
+fn c_like(a: &DiscoveredDevice) -> DiscoveredDevice {
+    DiscoveredDevice {
+        serial: a.serial.clone(),
+        ..discovered(C, "7-1", &plug("7-1", "7", "3", SERIAL, false))
+    }
+}
+
+/// A is passed through and is lost. Its backup has the same identity, and is on air at once, as
+/// itself. A is waited for, and never passed through in the shape of the backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_does_not_take_its_backup_for_the_lost_camera() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_does_not_take_its_backup_for_the_lost_camera",
+    ) {
+        return;
+    }
+    for unplugged in [false, true] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let c = c_like(&a);
+        let engine = Arc::new(engine_with(&fixture, vec![a.clone(), c.clone()]));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+        params.input_id = Some(A.into());
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start passes A through");
+        engine.force_known_good(params);
+        discovery_lists(&engine, vec![c]);
+        if unplugged {
+            unplug_a();
+        } else {
+            a_leaves_the_bus();
+        }
+        passthrough_fails(&engine).await;
+        let backup = (C.to_string(), "7-1".to_string());
+        assert_eq!(on_air(&engine), backup, "unplugged: {unplugged}");
+        assert_eq!(waiting(&engine).0, [A], "unplugged: {unplugged}");
+        discovery_lists(&engine, vec![]);
+        settle(&engine);
+        engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+        assert!(engine.inner.lock().intent.pending.is_none());
+        assert_eq!(on_air(&engine), backup, "unplugged: {unplugged}");
+        assert_eq!(waiting(&engine).0, [A], "unplugged: {unplugged}");
+
+        plugged_in(&engine, [Some((Some(A), "5-1")), None]);
+        settle(&engine);
+        assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{unplugged}");
+        assert!(waiting(&engine).0.is_empty(), "unplugged: {unplugged}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A is unplugged, a camera with its identity is silent but listed, and a third one is on air.
+/// A change still waits for both, and the silent one comes back as itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_does_not_take_a_lost_backup_for_the_other_lost_camera() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_does_not_take_a_lost_backup_for_the_other_lost_camera",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let c = c_like(&a);
+        let third = discovered(A_NOW, "8-1", &plug("8-1", "8", "6", "K1L2M3N4O5", false));
+        let engine = Arc::new(engine_with(&fixture, vec![a, c.clone(), h265_only(third)]));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start streams A");
+        engine.force_known_good(params);
+        unplug_a();
+        a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+        for id in [A, C] {
+            stops_sending(&engine, id);
+        }
+        discovery_lists(&engine, vec![c.clone()]);
+        settle(&engine);
+        rebuild(&engine, change).await;
+        assert_eq!(on_air(&engine).1, "8-1", "{change:?}");
+        let mut lost = waiting(&engine).0;
+        lost.sort();
+        assert_eq!(lost, [A, C], "{change:?}");
+        plug("7-1", "7", "3", SERIAL, false);
+        discovery_lists(&engine, vec![c]);
+        settle(&engine);
+        let c = (C.to_string(), Some("usb:7-1".to_string()));
+        assert!(open_cameras(&engine).contains(&c), "{change:?}");
+        assert_eq!(waiting(&engine).0, [A], "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// A passed through and hangs, still plugged in. The backup of the stream that stands in gets
 /// A's number. It stays on air, also after a change and if it keeps its node while it is open.
 /// Once A is back, A passes through again, and not the camera that has its number.
@@ -275,18 +387,8 @@ async fn passthrough_resumes_its_camera_when_the_backup_got_its_number() {
     for change in [None, Some(Change::Apply), Some(Change::Automatic)] {
         let fixture = Fixture::new();
         let engine = streaming(&fixture, Some("on"), true).await;
-        let source = {
-            let inner = engine.inner.lock();
-            let elements = inner.session.as_ref().unwrap().pipeline.children();
-            let mut sources = elements.into_iter();
-            sources.find(|element| element.name().starts_with("passthrough:"))
-        };
         a_leaves_the_bus();
-        CaptureErrorRouter::live(Arc::clone(&engine.inner)).route(
-            Some(source.expect("the camera").upcast_ref()),
-            "read failed",
-        );
-        run_queued(&engine).await;
+        passthrough_fails(&engine).await;
         assert_eq!(on_air(&engine), (C.into(), "7-1".into()));
 
         unplug_c();

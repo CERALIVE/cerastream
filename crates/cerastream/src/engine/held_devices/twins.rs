@@ -6,12 +6,32 @@ use cerastream_core::sources::{
     same_physical_group, stable_identity, still_plugged_in, DiscoveredDevice,
 };
 
-use super::{another_camera, name_apart, taken};
+use super::{another_camera, name_apart, renumbered, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::Engine;
 
 /// The IDs of rows that report the identity of a camera of the stream, each with that camera.
 pub(super) type Twins = Vec<(String, DiscoveredDevice)>;
+
+/// If several of the `known` cameras report the identity of `row`, the ID of the one that was
+/// on its USB port. The kernel gives a camera that comes back any free number, so the number
+/// can be that of its twin.
+pub(super) fn at_its_port<'a>(
+    row: &DiscoveredDevice,
+    known: &'a [&DiscoveredDevice],
+) -> Option<&'a String> {
+    let identity = stable_identity(row)?;
+    let twins = || {
+        let same = |own: &&&DiscoveredDevice| stable_identity(own).as_ref() == Some(&identity);
+        known.iter().filter(same)
+    };
+    let mut named = twins().filter(|own| own.id == row.id && !another_camera(row, own));
+    let own = named
+        .next()
+        .or_else(|| twins().find(|own| renumbered(row, own)))?;
+    let shared = twins().any(|twin| another_camera(row, twin));
+    shared.then_some(&own.id)
+}
 
 /// `present` without the rows that are a camera of the stream on its new port. It reads the
 /// USB ports, so call it without the engine lock.
@@ -29,12 +49,21 @@ pub(super) fn without_replugged(
 
 /// The cameras of the stream that are still plugged in while discovery lists another one with
 /// their identity: just after the engine has closed one, or while it hangs. The other one is
-/// not its return.
+/// not its return. Nor is a row the return of one camera if it is that one's twin, and the
+/// stream waits for the twin as well.
 #[derive(Default)]
-pub(in crate::engine) struct StillHere(Vec<DiscoveredDevice>);
+pub(in crate::engine) struct StillHere {
+    here: Vec<DiscoveredDevice>,
+    /// The ID of each such row, with that of the camera it is.
+    twins: Vec<(String, String)>,
+}
 
 impl StillHere {
-    fn among(known: &[DiscoveredDevice], present: &[DiscoveredDevice]) -> Self {
+    fn among(
+        known: &[DiscoveredDevice],
+        lost: &[(String, Option<String>)],
+        present: &[DiscoveredDevice],
+    ) -> Self {
         let root = sysfs_root();
         let has_twin = |camera: &&DiscoveredDevice| {
             let identity = stable_identity(camera);
@@ -43,9 +72,18 @@ impl StillHere {
             };
             identity.is_some() && present.iter().any(twin)
         };
-        let known = known.iter().filter(has_twin);
-        let here = known.filter(|camera| still_plugged_in(&root, camera));
-        Self(here.cloned().collect())
+        let here = known.iter().filter(has_twin);
+        let here = here.filter(|camera| still_plugged_in(&root, camera));
+        let all: Vec<_> = known.iter().collect();
+        let twins = present.iter().filter_map(|row| {
+            let own = at_its_port(row, &all)?;
+            let waited_for = lost.iter().any(|(id, _)| id == own);
+            waited_for.then(|| (row.id.clone(), own.clone()))
+        });
+        Self {
+            here: here.cloned().collect(),
+            twins: twins.collect(),
+        }
     }
 
     /// Whether `row` cannot be `camera`, whatever identity it reports.
@@ -56,9 +94,11 @@ impl StillHere {
     ) -> bool {
         camera.is_some_and(|camera| {
             let port = camera.physical_group_id.as_deref();
-            let mut here = self.0.iter();
+            let mut here = self.here.iter();
+            let mut twins = self.twins.iter();
             another_camera(row, camera)
-                && here.any(|own| same_physical_group(own.physical_group_id.as_deref(), port))
+                && (here.any(|own| same_physical_group(own.physical_group_id.as_deref(), port))
+                    || twins.any(|(id, own)| *id == row.id && *own != camera.id))
         })
     }
 }
@@ -81,7 +121,7 @@ impl Engine {
             (inner.under_own_ids(present), session.lost_cameras(), known)
         };
         let mut present = without_replugged(named);
-        let here = StillHere::among(&known, &present);
+        let here = StillHere::among(&known, &lost, &present);
         let record = |id: &str| known.iter().find(|camera| camera.id == id);
         let own = |row: &DiscoveredDevice| {
             let identity = stable_identity(row);
