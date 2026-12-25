@@ -23,8 +23,9 @@ The historical SRT builder endpoint is UDP loopback; the live engine pulls\n\
 MediaMTX through srtsrc. Ingest audio is AAC; output Opus is separately selectable.\n\
 HDMI current-format negotiation can bypass conversion for exact-target NV12;\n\
 see [HDMI negotiation](notes/hdmirx-negotiation.md).\n\n\
-PipeWire capture streams use `stream-properties=\"props,node.group=(string)pipewire.dummy\"`\n\
-through the shared source constructor, including program inputs and the idle meter.\n\
+PipeWire capture streams join `node.group=(string)pipewire.dummy` through the shared\n\
+source constructor, including program inputs and the idle meter. Program streams also set\n\
+`node.dont-fallback` and `node.dont-move`: a missing microphone ends the stream.\n\
 The runtime capture bridge is `pipewiresrc -> normalize -> appsink` feeding a stable\n\
 live, time-format `appsrc` in the program graph. Both pipelines share the system\n\
 monotonic clock and base time; capture PTS survives the hand-over. The program\n\

@@ -351,7 +351,20 @@ impl SourceSpec {
     }
 }
 
-/// Build the backend-specific capture source from an already-resolved target.
+/// Stream properties that keep a PipeWire stream on its `target.object`. In WirePlumber
+/// 0.5.8 (the image's) to 0.5.21, `linking/find-defined-target.lua` otherwise lets a
+/// missing target fall through to the default source, and lets metadata replace the
+/// target; with these, a missing target is an error and the stream is destroyed.
+/// `node.dont-reconnect` is not ours to set or omit: `pipewiresrc` 1.4.2 (the image's)
+/// always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, which `pw_stream` turns into
+/// that property. With it, 0.5.8 `linking/prepare-link.lua` never links a handled stream
+/// again and reports nothing, so if the target is back before the policy looks, the
+/// stream stays silent until its owner opens a new one.
+pub(crate) const PINNED_STREAM_PROPERTIES: &str =
+    ",node.dont-fallback=(string)true,node.dont-move=(string)true";
+
+/// Build the backend-specific capture source from an already-resolved target, which it
+/// never leaves for another input.
 /// Persisted-selection translation lives in [`super::pw_identity`].
 #[must_use]
 pub fn audio_capture_source(backend: AudioBackend, target: &str) -> ElementSpec {
@@ -361,7 +374,7 @@ pub fn audio_capture_source(backend: AudioBackend, target: &str) -> ElementSpec 
             .prop("target-object", target)
             .prop(
                 "stream-properties",
-                "props,node.group=(string)pipewire.dummy",
+                format!("props,node.group=(string)pipewire.dummy{PINNED_STREAM_PROPERTIES}"),
             ),
     }
     .with_role(Role::AudioSource)
@@ -722,6 +735,25 @@ mod tests {
         assert_eq!(s.head().prop_value("target-object"), Some(target));
         assert_eq!(s.head().prop_value("device"), None);
         assert_eq!(s.audio, Some(Tap::at(0)));
+    }
+
+    /// WirePlumber links a stream whose microphone is missing to the default input, and
+    /// lets metadata move one, unless the stream itself forbids both.
+    #[test]
+    fn a_pipewire_microphone_is_never_replaced_by_another_input() {
+        let source = audio_capture_source(AudioBackend::Pipewire, "alsa_input.usb-mic");
+
+        assert_eq!(
+            source.prop_value("target-object"),
+            Some("alsa_input.usb-mic")
+        );
+        assert_eq!(
+            source.prop_value("stream-properties"),
+            Some(
+                "props,node.group=(string)pipewire.dummy,\
+                 node.dont-fallback=(string)true,node.dont-move=(string)true"
+            )
+        );
     }
 
     #[test]

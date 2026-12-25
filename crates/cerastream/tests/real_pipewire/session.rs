@@ -49,6 +49,7 @@ impl Fixture {
                 "wireplumber",
                 "pw-dump",
                 "pw-top",
+                "pw-cli",
                 "inotifywait",
                 "timeout",
             ],

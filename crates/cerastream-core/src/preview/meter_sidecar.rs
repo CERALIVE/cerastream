@@ -10,7 +10,7 @@
 
 use crate::config::AudioBackend;
 use crate::graph::spec::{ElementSpec, GraphSpec};
-use crate::sources::spec::audio_capture_source;
+use crate::sources::spec::{audio_capture_source, PINNED_STREAM_PROPERTIES};
 use crate::switching::DEFAULT_AUDIO_CAPS;
 
 /// The `level` element's post interval (100 ms ⇒ ≤10 Hz), matching the streaming
@@ -32,10 +32,11 @@ pub fn build_meter_sidecar_spec(device: &str) -> GraphSpec {
     build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, device)
 }
 
-/// Build the idle meter sidecar through `backend`. Only the capture source differs;
-/// level cadence and sink remain identical.
+/// Build the sidecar of a pinned idle target through `backend`: its stream errors rather
+/// than move to another device. Only the capture source differs between backends; level
+/// cadence and sink remain identical.
 #[must_use]
-pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
+pub fn build_pinned_meter_sidecar_spec(backend: AudioBackend, device: &str) -> GraphSpec {
     let mut g = GraphSpec::new();
     let source = audio_capture_source(backend, device).with_name(names::SRC);
     let source = match backend {
@@ -74,26 +75,14 @@ pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str
     g
 }
 
-/// Stream properties that keep a PipeWire stream on its `target.object`. In WirePlumber
-/// 0.5.8 (the image's) and 0.5.19, `linking/find-defined-target.lua` otherwise lets a
-/// missing target fall through to the default source, and lets metadata replace the
-/// target; with these, a missing target is an error and the stream is destroyed.
-/// `node.dont-reconnect` is not ours to set or omit: `pipewiresrc` 1.4.2 (the image's)
-/// always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, which `pw_stream` turns into
-/// that property. With it, 0.5.8 `linking/prepare-link.lua` never links a handled stream
-/// again and reports nothing, so if the target is back before the policy looks, the
-/// stream stays silent until the meter re-realizes it.
-const PINNED_STREAM_PROPERTIES: &str =
-    ",node.dont-fallback=(string)true,node.dont-move=(string)true";
-
-/// Build the sidecar of a pinned idle target: the same graph, on a stream that errors
-/// rather than move to another device.
+/// Build the single preference's sidecar: the same graph, on a stream that is not pinned
+/// (ADR-0007 §14).
 #[must_use]
-pub fn build_pinned_meter_sidecar_spec(backend: AudioBackend, device: &str) -> GraphSpec {
-    let mut graph = build_meter_sidecar_spec_with_backend(backend, device);
+pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
+    let mut graph = build_pinned_meter_sidecar_spec(backend, device);
     for (key, value) in &mut graph.elements[0].props {
         if key == "stream-properties" {
-            value.push_str(PINNED_STREAM_PROPERTIES);
+            *value = value.replace(PINNED_STREAM_PROPERTIES, "");
         }
     }
     graph
@@ -1111,12 +1100,13 @@ mod tests {
     }
 
     #[test]
-    fn pinning_leaves_the_program_and_single_preference_streams_unchanged() {
+    fn pinning_leaves_the_single_preference_and_alsa_captures_unchanged() {
         use crate::config::AudioBackend;
 
-        let program = audio_capture_source(AudioBackend::Pipewire, "alsa_input.usb-mic");
+        let preference =
+            build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "alsa_input.usb-mic");
         assert_eq!(
-            program.props,
+            preference.elements[0].props,
             [
                 (
                     "target-object".to_string(),
@@ -1128,9 +1118,6 @@ mod tests {
                 ),
             ]
         );
-        let preference =
-            build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "alsa_input.usb-mic");
-        assert_eq!(preference.elements[0].props, program.props);
         let alsa = build_pinned_meter_sidecar_spec(AudioBackend::Alsa, "hw:CARD=usbaudio");
         assert_eq!(
             alsa.elements[0].props,
