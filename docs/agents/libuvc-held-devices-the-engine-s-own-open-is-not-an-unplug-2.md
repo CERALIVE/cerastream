@@ -135,6 +135,17 @@ Board-proven end to end: with the engine holding the Osmo in an H.264 preview
 modes and 13 `video/x-h264` modes — the caps row byte-identical to the idle
 baseline (`sha256[0:16] = 70eecdcc7ec99af2` both times).
 
+**Only the held camera's own row gets its ladders and group back.** Its node is gone
+while the engine has it open, so its number is free, and the kernel can give it to the
+next camera plugged in. Matched by number alone, an H.265 camera was also listed with the
+H.264 and MJPEG formats of the camera on air. `merge_held` therefore asks
+`another_camera` first: a row of another model (`vid:pid`), or on another USB port, keeps
+what discovery read and gets nothing else. A row without a port does not count as another
+one, because a read that lands while the node goes away finds none. Nor does an identical
+camera on the same port: its formats are the same, and the USB attachment check above
+drops the old one wherever no leg holds it. One number is one row, so while the new
+camera has it, the held one is not in `list-devices`.
+
 **It does not make the node survive, and it is not the whole fix.** The node is
 still gone while the camera is open. Making it come BACK afterwards — rather than
 leaving the USB interface bound to no driver at all until a manual
@@ -151,7 +162,8 @@ of a live swap.
 family, and the merge, plus four `engine/tests/capture_resilience.rs` cases — a
 held leg survives its node vanishing, a held device stays in `list-devices`, an
 MJPEG leg still degrades (the negative control), and a degraded leg stops
-vouching for its device.
+vouching for its device. `engine/tests/number_reuse.rs` lists another camera on the number
+of an open one.
 
 Policy record: [`docs/notes/capture-leg-resilience.md`](../notes/capture-leg-resilience.md) §7.
 

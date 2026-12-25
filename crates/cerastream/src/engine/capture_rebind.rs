@@ -37,7 +37,8 @@ use super::capture_resilience::{
 use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
-    held_for, leg_input_kind, merge_held, moved_leg, moved_route, releases_v4l2_node, Reopening,
+    attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
+    releases_v4l2_node, Reopening,
 };
 use super::mic_routes::CaptureRelease;
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
@@ -94,6 +95,8 @@ pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     PickedStart(Option<&'a CaptureRelease>),
+    /// The camera a live size change puts on air.
+    Resize(Option<&'a CaptureRelease>),
     /// A rejoin: every native step is admitted afresh on the job's graph.
     Rebind(&'a JobCustody),
 }
@@ -390,7 +393,7 @@ impl Engine {
         }
         let rejoin = match probe {
             CaptureProbe::Rebind(job) => Some(job),
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) => None,
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => None,
         };
         let prepare = rejoin
             .map(|job| job.next::<op::Prepare>("rejoin-prepare"))
@@ -417,7 +420,9 @@ impl Engine {
         };
         drop(prepare);
         let owner = match probe {
-            CaptureProbe::Start(owner) | CaptureProbe::PickedStart(owner) => owner,
+            CaptureProbe::Start(owner)
+            | CaptureProbe::PickedStart(owner)
+            | CaptureProbe::Resize(owner) => owner,
             CaptureProbe::Rebind(_) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
@@ -437,7 +442,7 @@ impl Engine {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = match probe {
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) => {
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => {
                 let cancelled = || {
                     let inner = self.inner.lock();
                     inner.operator_stop_matched()
@@ -449,26 +454,51 @@ impl Engine {
                             attempt.cancelled.load(std::sync::atomic::Ordering::Acquire)
                         })
                 };
-                let deadline = owner.map_or_else(
-                    || Instant::now() + START_PROBE_TIMEOUT,
-                    |owner| owner.deadline(START_PROBE_TIMEOUT),
-                );
-                let check = || super::capture::probe_start_leg(&spec, owner, &cancelled, deadline);
-                let first = check()?;
-                // A newly attached USB camera can fail negotiation on its first open.
+                let limit = || {
+                    owner.map_or_else(
+                        || Instant::now() + START_PROBE_TIMEOUT,
+                        |owner| owner.deadline(START_PROBE_TIMEOUT),
+                    )
+                };
+                let check = |deadline, give_up| {
+                    super::capture::probe_start_leg(&spec, owner, &cancelled, deadline, give_up)
+                };
+                let deadline = limit();
+                let first = check(deadline, None)?;
+                let timed_out = Instant::now() >= deadline;
                 // Reuse its exact route only after the first close was confirmed.
-                if first == LegReadiness::Unavailable(CaptureCause::NegotiationFailed)
-                    && matches!(probe, CaptureProbe::PickedStart(_))
-                    && spec
-                        .elements
-                        .iter()
-                        .any(|e| e.factory == cerastream_core::sources::UVC_SOURCE_FACTORY)
-                    && Instant::now() < deadline
-                {
+                let again = match (probe, first) {
+                    // A newly attached USB camera can fail negotiation on its first open.
+                    (
+                        CaptureProbe::PickedStart(_),
+                        LegReadiness::Unavailable(CaptureCause::NegotiationFailed),
+                    ) if !timed_out
+                        && spec
+                            .elements
+                            .iter()
+                            .any(|e| e.factory == cerastream_core::sources::UVC_SOURCE_FACTORY) =>
+                    {
+                        Some((deadline, None))
+                    }
+                    // Now and then a USB camera opens and never sends a picture.
+                    (
+                        CaptureProbe::Resize(_),
+                        LegReadiness::Unavailable(CaptureCause::NoSignal),
+                    ) if timed_out => {
+                        let give_up = self.stopped_or_unplugged(device);
+                        (!give_up()).then(|| (limit(), Some(give_up)))
+                    }
+                    _ => None,
+                };
+                if let Some((deadline, give_up)) = again {
                     if let Some(cause) = refused()? {
                         return Ok(ProbedCaptureLeg::Unavailable(cause));
                     }
-                    check()?
+                    let second = check(deadline, give_up)?;
+                    if cancelled() {
+                        return Err(EngineError::StartCancelled);
+                    }
+                    second
                 } else {
                     first
                 }
@@ -500,6 +530,19 @@ impl Engine {
         }
     }
 
+    /// Whether a second try of `device` is pointless by now: a Stop waits for the stream, or
+    /// the camera's USB unit left its port.
+    fn stopped_or_unplugged(&self, device: &DiscoveredDevice) -> super::capture::GiveUp {
+        let stream = self.inner.lock().held_record().cloned();
+        let camera = device.clone();
+        Box::new(move || {
+            stream
+                .as_ref()
+                .is_some_and(|stream| stream.cause().is_some())
+                || attachment_moved(&camera)
+        })
+    }
+
     /// Probe and splice the discoverable capture legs, applying the degrade policy
     /// (Todo 35): playable legs are pushed onto `legs`; the signal-less ids are
     /// returned as the degraded set. A build failure of the `picked` device stays
@@ -526,6 +569,10 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
+        let (launching, resizing) = {
+            let inner = self.inner.lock();
+            (inner.launching(), inner.resizing())
+        };
         for device in devices {
             capture_targets.insert(device.id.clone(), target.clone());
             let (overrides, source_mode) = build.per_device(device);
@@ -533,20 +580,23 @@ impl Engine {
                 overrides: &overrides,
                 ..*build
             };
+            let id = Some(device.id.as_str());
+            let probe = if device.usb_attachment.is_none() {
+                CaptureProbe::Start(owner)
+            } else if requested == id && launching {
+                CaptureProbe::PickedStart(owner)
+            } else if picked == id && resizing {
+                CaptureProbe::Resize(owner)
+            } else {
+                CaptureProbe::Start(owner)
+            };
             let probed = self.realize_capture_leg_probed(
                 pipeline,
                 &target,
                 &device_build,
                 device,
                 legs.len(),
-                if requested == Some(device.id.as_str())
-                    && device.usb_attachment.is_some()
-                    && self.inner.lock().launching()
-                {
-                    CaptureProbe::PickedStart(owner)
-                } else {
-                    CaptureProbe::Start(owner)
-                },
+                probe,
             );
             if matches!(probed, Err(EngineError::StartCancelled)) {
                 return Err(EngineError::StartCancelled);

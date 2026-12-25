@@ -29,12 +29,16 @@ use crate::engine::STANDBY_LEG_ID;
 mod change_presence;
 #[path = "mjpeg_activation.rs"]
 mod mjpeg_activation;
+#[path = "number_reuse.rs"]
+mod number_reuse;
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
 #[path = "rejoin_presence.rs"]
 mod rejoin_presence;
 #[path = "replug_start.rs"]
 mod replug_start;
+#[path = "silent_resize.rs"]
+mod silent_resize;
 #[path = "unplug_during_change.rs"]
 mod unplug_during_change;
 
@@ -78,6 +82,8 @@ struct Bus {
     transport_stops: usize,
     first_payload: Option<tokio::sync::oneshot::Sender<usize>>,
     silence_next_decoder: bool,
+    /// The next decoder's stream ends at once, with no picture and no error.
+    end_next_decoder: bool,
     /// The pacing floor the transport was last given, kbps.
     paced: Option<u32>,
 }
@@ -569,6 +575,9 @@ mod decoder {
                 raw.static_pad("src")
                     .unwrap()
                     .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+            }
+            if std::mem::take(&mut BUS.lock().as_mut().unwrap().end_next_decoder) {
+                source.set_property("num-buffers", 0);
             }
             for (template, target) in [
                 ("sink", sink.static_pad("sink").unwrap()),
@@ -1884,6 +1893,22 @@ async fn standing_by(fixture: &Fixture) -> Engine {
     engine
 }
 
+/// The recovery pass that tries a lost camera again. A pass skips a camera whose old leg
+/// still has a frame on its way out, and how many do is up to the machine.
+fn recovery_pass(engine: &Engine) {
+    let retiring = || {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().expect("a live session");
+        let removals = &session.picture.removals;
+        let mut lost = session.degraded_inputs.iter();
+        lost.any(|id| removals.holds(id))
+    };
+    engine.capture_rebind_tick();
+    while retiring() {
+        engine.capture_rebind_tick();
+    }
+}
+
 async fn silent_reopen(backup: bool) {
     let fixture = Fixture::new();
     let mut cameras = vec![bench(fixture.root())];
@@ -1915,7 +1940,7 @@ async fn silent_reopen(backup: bool) {
         BUS.lock().as_mut().unwrap().silence_next_decoder = true;
     });
     let began = Instant::now();
-    engine.capture_rebind_tick();
+    recovery_pass(&engine);
     assert!(began.elapsed() < Duration::from_secs(3));
     assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
     let refused = left(&engine, &mut events);
@@ -2010,7 +2035,7 @@ async fn a_rejoin_brings_back_the_probed_camera_or_keeps_standby() {
         } else {
             on_build(3, change);
         }
-        engine.capture_rebind_tick();
+        recovery_pass(&engine);
         let after = (active_input(&engine), waiting(&engine));
         let stopped = engine.stop(None).await.map(drop).map_err(|e| e.to_string());
         outcomes.push((case, after, opened_ports()[2..].to_vec(), stopped));
@@ -2039,7 +2064,7 @@ async fn a_rejoin_refused_at_either_check_leaves_the_stream_alike() {
         } else {
             renumber_a();
         }
-        engine.capture_rebind_tick();
+        recovery_pass(&engine);
         outcomes.push(left(&engine, &mut events));
         assert_eq!(opened_ports().len(), if at_activation { 3 } else { 2 });
         engine.stop(None).await.expect("the stream stops");
@@ -2072,7 +2097,7 @@ async fn a_rejoin_after_re_enumeration_follows_discoverys_fresh_record() {
         let fixture = Fixture::new();
         let engine = standing_by(&fixture).await;
         change();
-        engine.capture_rebind_tick();
+        recovery_pass(&engine);
         let stale = (waiting(&engine), opened_ports().len());
         let fresh = discovered(A, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"));
         *engine.device_registry_guard() = registry_with_devices(vec![fresh]);

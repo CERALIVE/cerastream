@@ -75,6 +75,8 @@ async fn audio_mix_live_mute_silences_only_that_input_and_its_meter() {
     let applied = live
         .update(json!([{"input_id": "hw:CARD=B", "mute": true}]))
         .await;
+    // What this input had taken by now still plays for its 300 ms delay, and nothing after it.
+    let silent_from = live.h.running_ns().div_ceil(1_000_000) + 300;
     assert!(applied.inputs[0].mute);
     let muted = live.level("a_in_level_1", |l| {
         l.rms_db.iter().chain(&l.peak_db).all(|db| *db < -70.0)
@@ -87,14 +89,13 @@ async fn audio_mix_live_mute_silences_only_that_input_and_its_meter() {
     let wire = serde_json::to_value(event).unwrap();
     assert_eq!(wire["inputs"][1]["rms_db"], json!(muted.rms_db));
     assert_eq!(wire["inputs"][1]["peak_db"], json!(muted.peak_db));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let samples = live.h.next_second(1, deadline);
-        assert!(goertzel(&samples, 440.0) > -30.0);
-        if goertzel(&samples, 1000.0) < -70.0 {
-            break;
-        }
+    let played = live.h.window(1, 0, silent_from + 1000);
+    for second in played.as_chunks::<48_000>().0 {
+        assert!(goertzel(second, 400.0) > -30.0);
     }
+    let after = &played[usize::try_from(silent_from * 48).unwrap()..];
+    assert!(goertzel(after, 400.0) > -30.0);
+    absent(after, 1000.0, "the muted input");
     live.same_pipeline();
 }
 
@@ -119,13 +120,13 @@ async fn assert_delay_increase(from_ms: u64, to_ms: u64) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let samples = live.h.next_second(1, deadline);
     let mut samples = [samples, live.h.next_second(1, deadline)].concat();
-    // Exact 20 ms windows reject the 1000 Hz tone while retaining the 440 Hz input.
+    // Exact 20 ms windows reject the 1000 Hz tone while retaining the 400 Hz input.
     let windows = samples.as_chunks_mut::<960>().0;
     let mut silence = None;
     let mut returned = None;
     for (index, window) in windows.iter().enumerate() {
         assert!(
-            goertzel(window, 440.0) > -30.0,
+            goertzel(window, 400.0) > -30.0,
             "unaffected input dropped at {index}"
         );
         let audible = goertzel(window, 1000.0) > -30.0;
@@ -182,7 +183,7 @@ async fn audio_mix_live_delay_decrease_drops_only_the_difference_without_silence
     let after = live.h.window(1, 3000, 4500);
     let mut first_new_delay = None;
     for (index, window) in after.as_chunks::<2400>().0.iter().enumerate() {
-        assert!(goertzel(window, 440.0) > -30.0, "unaffected input dropped");
+        assert!(goertzel(window, 400.0) > -30.0, "unaffected input dropped");
         assert!(mean_source_ms(window) > 1000.0, "delayed input fell silent");
         let output_ms = 3025.0 + f64::from(u32::try_from(index).unwrap()) * 50.0;
         if (mean_source_ms(window) - output_ms - old_origin - 500.0).abs() < 50.0 {
@@ -233,7 +234,7 @@ async fn audio_mix_live_applied_values_survive_reconnect_and_rebuild() {
         let h = Harness::new(serde_json::to_value(saved.audio.unwrap()).unwrap());
         h.play();
         let samples = h.window(1, 500, 1500);
-        let gain = goertzel(&samples, 440.0);
+        let gain = goertzel(&samples, 400.0);
         assert!((gain + 32.0).abs() < 2.0, "retained gain={gain}");
         assert!(goertzel(&samples, 1000.0) < -70.0, "retained mute");
         assert_eq!(

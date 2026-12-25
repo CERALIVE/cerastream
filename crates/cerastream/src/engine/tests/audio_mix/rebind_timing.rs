@@ -136,6 +136,10 @@ impl Harness {
                 && bridge.watch(&receiver, "src", "bridge-accepted")
             {
                 bridge.hooked.lock().push(receiver.name().to_string());
+                // That filter drops what is over 20 ms late.
+                let late = gst::ClockTime::from_mseconds(15);
+                let clock = bridge.clock.downcast_ref::<FixtureClock>().unwrap();
+                clock.follow(&receiver.static_pad("src").unwrap(), late);
             }
         });
         Report {
@@ -178,7 +182,7 @@ impl Drop for Report {
         if !self.samples.is_empty() {
             eprintln!(
                 "camera dB {:?}, mic dB {:?}",
-                slices(&self.samples, 660.0),
+                slices(&self.samples, 600.0),
                 slices(&self.samples, 1000.0)
             );
         }

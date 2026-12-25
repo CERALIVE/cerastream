@@ -40,7 +40,7 @@ also_on_pipewire!(
 
 fn playing() -> Live {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 500), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 500), 400.0) > -30.0);
     live
 }
 
