@@ -224,7 +224,7 @@ async fn orientation_strict_rejoin_keeps_serial_a_after_apply_on_b() {
     engine.capture_rebind_tick();
     let returned = device("renumbered", "serial-A", &BOTH);
     *engine.device_registry_guard() = registry_with_devices(vec![rear.clone(), returned.clone()]);
-    engine.capture_rebind_tick();
+    engine.settled_rebind_tick();
     let rejoined = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let current = engine
