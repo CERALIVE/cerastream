@@ -176,11 +176,19 @@ impl Bench {
         };
         let named: Vec<_> = waits.into_iter().map(is_there).chain(open).collect();
         let suspended = !passed_through && self.passed_through;
+        let plugged = self.cameras_that(|camera| camera.plugged);
+        let numbers: Vec<_> = plugged
+            .into_iter()
+            .map(|at| (at, self.cameras[at].number))
+            .collect();
         for (at, camera) in self.cameras.iter_mut().enumerate() {
             // One with the number of another one that is still plugged in is left out.
             let left_out = named
                 .iter()
-                .any(|(id, own)| own.is_some_and(|own| own != at) && *id == camera.row.id);
+                .any(|(id, own)| own.is_some_and(|own| own != at) && *id == camera.row.id)
+                || numbers
+                    .iter()
+                    .any(|(own, number)| *own != at && *number == camera.number);
             let has_place = camera.joined && (!suspended || camera.is_twin());
             if replaced {
                 // Out of a passthrough stream its backup has no other ID to be known by.
@@ -331,7 +339,9 @@ impl Bench {
             self.undecidable |= others.any(|at| {
                 let other = &self.cameras[*at];
                 let pick_is_away = !pick.plugged || moved(pick);
-                moved(other) && pick_is_away || moved(pick) && pick.port == other.seen
+                // One that the stream does not know fits the picked one's place too.
+                let is_new = other.plugged && !other.joined;
+                (moved(other) || is_new) && pick_is_away || moved(pick) && pick.port == other.seen
             });
         }
         for camera in self.cameras.iter_mut().filter(|camera| camera.plugged) {
@@ -592,6 +602,8 @@ impl Bench {
 
 /// One sequence. The error tells what happened, and what is wrong after it.
 async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
+    // The last one printed is the one that panicked.
+    println!("sequence {number}");
     let mut random = Random::new(number);
     let fixture = Fixture::new();
     let mut world = Bench::start(&fixture, &mut random).await;

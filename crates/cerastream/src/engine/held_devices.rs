@@ -52,7 +52,7 @@ mod apart;
 mod closed;
 mod twins;
 pub(super) use apart::{beside, keep_name};
-use apart::{name_apart, name_of};
+use apart::{name_apart, name_backups, name_of};
 pub(super) use closed::{beside_closed, listed_as, Closed, SharedClosed};
 use twins::Places;
 pub(super) use twins::Returns;
@@ -296,9 +296,7 @@ impl OwnIds {
                     row.id = id;
                 }
             }
-            if let Some(place) = place {
-                returns.add(&row.id, &place.id);
-            }
+            returns.add(&row, place.map(|own| &own.id));
             Some(row)
         });
         (named.collect(), returns)
@@ -793,15 +791,18 @@ impl Engine {
         present: Vec<DiscoveredDevice>,
         picked: &[String],
     ) -> Vec<DiscoveredDevice> {
-        let (name, known, asked) = {
+        let (name, known, backups, asked) = {
             let inner = self.inner.lock();
             let known: Vec<_> = inner.known_cameras(picked).into_iter().cloned().collect();
+            let live = inner.session.as_ref().map(|own| &own.passthrough_twins);
+            let backups = live.unwrap_or(&inner.intent.passthrough_twins).clone();
             let asked = [picked, &inner.rebuild.picked].concat();
-            (inner.own_names(), known, asked)
+            (inner.own_names(), known, backups, asked)
         };
         let (mut present, _) = name(present);
         let named = name_apart(&mut present, &known, &known);
         present.retain(|row| !named.contains(&row.id) || asked.contains(&row.id));
+        name_backups(&mut present, &backups, &known, &asked);
         present
     }
 

@@ -390,7 +390,7 @@ impl Engine {
     }
 
     /// Suspended passthrough means its camera by the ID that was picked, also once that is back
-    /// under another number. That ends when another camera of the stream returns on the picked one.
+    /// under another number. That ends when another camera has the picked one.
     fn follow_suspended(&self, inner: &mut crate::engine::Inner, returns: &Returns) {
         let routes = inner
             .session
@@ -401,8 +401,7 @@ impl Engine {
         let Some((own, camera)) = own.zip(suspended) else {
             return;
         };
-        let taken = returns.place_of(&camera.id).is_some_and(|id| id != own.id);
-        if taken {
+        if own.id != camera.id && returns.is_taken(&camera.id, &own.id) {
             let (from, to) = (camera.id.clone(), own.id.clone());
             self.move_picks(inner, &from, &to);
         }

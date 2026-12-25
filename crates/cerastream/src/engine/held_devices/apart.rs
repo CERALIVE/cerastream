@@ -5,7 +5,7 @@
 
 use cerastream_core::sources::{stable_identity, still_plugged_in, DeviceKind, DiscoveredDevice};
 
-use super::{another_camera, merge_held, renumbered};
+use super::{another_camera, at_port, merge_held, renumbered};
 use crate::engine::capture::resolve::sysfs_root;
 
 /// The name of `row`, whose number is the ID of another camera: its identity, or its USB port
@@ -56,6 +56,35 @@ pub(super) fn name_apart(
         names.push(name);
     }
     names
+}
+
+/// Gives the `backups`, which were plugged in beside a passed through camera, their own IDs if they
+/// are back on the number of another camera of the stream. That one is gone, but they are no new
+/// cameras that take over from it. One that is `asked` for by the number keeps it.
+pub(super) fn name_backups(
+    rows: &mut [DiscoveredDevice],
+    backups: &[DiscoveredDevice],
+    knows: &[DiscoveredDevice],
+    asked: &[String],
+) {
+    let own_id = |row: &DiscoveredDevice| {
+        let own = backups.iter().find(|own| renumbered(row, own))?;
+        let known = knows.iter().any(|known| at_port(known, own));
+        let mut others = knows.iter().chain(backups);
+        let anothers = others.any(|other| other.id == row.id);
+        (!known && anothers && !asked.contains(&row.id)).then(|| own.id.clone())
+    };
+    let own_ids: Vec<_> = rows.iter().map(own_id).collect();
+    // They can have traded numbers, so all of them give theirs up first.
+    for at in (0..rows.len()).filter(|at| own_ids[*at].is_some()) {
+        let used = |id: &String| rows.iter().any(|row| row.id == *id);
+        rows[at].id = name_of(&rows[at], true, used);
+    }
+    for (at, id) in own_ids.into_iter().enumerate() {
+        if let Some(id) = id.filter(|id| rows.iter().all(|row| row.id != *id)) {
+            rows[at].id = id;
+        }
+    }
 }
 
 /// The name another camera had while its number was taken stays good after that. If no row has

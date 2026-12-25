@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevice};
 
-use super::{another_camera, at_port, attachment_moved, name_apart, renumbered, taken};
+use super::{another_camera, at_port, attachment_moved, name_apart, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
 use crate::engine::{Engine, Inner};
@@ -138,19 +138,27 @@ impl Places {
     }
 }
 
-/// The rows of discovery that fill a place, each with the ID of that place.
+/// The rows of discovery by their IDs, each with its number and the ID of the place it fills.
 #[derive(Default)]
-pub(in crate::engine) struct Returns(Vec<(String, String)>);
+pub(in crate::engine) struct Returns(Vec<(String, Option<String>, Option<String>)>);
 
 impl Returns {
-    pub(super) fn add(&mut self, row: &str, place: &str) {
-        self.0.push((row.to_owned(), place.to_owned()));
+    pub(super) fn add(&mut self, row: &DiscoveredDevice, place: Option<&String>) {
+        let place = place.cloned();
+        self.0.push((row.id.clone(), row.path.clone(), place));
     }
 
     /// The ID of the place that `row` fills.
     pub(in crate::engine) fn place_of(&self, row: &str) -> Option<&str> {
         let mut rows = self.0.iter();
-        rows.find(|(id, _)| id == row).map(|(_, own)| own.as_str())
+        rows.find(|(id, ..)| id == row)?.2.as_deref()
+    }
+
+    /// Whether another camera than the one in the place `own` has the number `id` now.
+    pub(in crate::engine) fn is_taken(&self, id: &str, own: &str) -> bool {
+        self.0.iter().any(|(_, number, place)| {
+            number.as_deref() == Some(id) && place.as_deref() != Some(own)
+        })
     }
 
     /// Whether `row` is not the return of the camera `id`, whatever identity it reports. A camera
@@ -161,7 +169,8 @@ impl Returns {
 
     /// The place `from` is known as `to` from now on.
     pub(in crate::engine) fn rename(&mut self, from: &str, to: &str) {
-        for (_, own) in self.0.iter_mut().filter(|(_, own)| own == from) {
+        let places = self.0.iter_mut().filter_map(|(.., own)| own.as_mut());
+        for own in places.filter(|own| *own == from) {
             to.clone_into(own);
         }
     }
@@ -257,7 +266,8 @@ impl Engine {
         picked: Option<&str>,
         cameras: &mut Vec<DiscoveredDevice>,
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
-        let (suspended, carried, primary, places) = {
+        let rebuilds = self.inner.lock().change_in_flight;
+        let (suspended, carried, primary, places, picked) = {
             let inner = self.inner.lock();
             let suspended = inner.intent.suspended_camera.as_deref();
             let suspended = suspended.filter(|_| origin == StartOrigin::Internal);
@@ -273,16 +283,23 @@ impl Engine {
             let places = Places::new(&inner.rebuild.known, &waiting, identities, picks);
             let twins = &inner.intent.passthrough_twins;
             let twins = suspended.map_or(&[][..], |_| twins);
-            (suspended.cloned(), carried, primary, places.beside(twins))
+            let places = places.beside(twins);
+            // A stored pick is the camera that has a place under that ID. Another one can have the
+            // number by now, and is picked only if this change names it.
+            let named = |id: &str| inner.rebuild.picked.iter().any(|own| own == id);
+            let has_place = |id: &str| places.iter().any(|own| own.id == id);
+            let picked = picked.filter(|id| named(id) || !has_place(id));
+            (suspended.cloned(), carried, primary, places, picked)
         };
         // The record of the camera passthrough lost is among `cameras`, also while that is gone. So is
-        // that of one replugged before its loss was noticed, beside the row it has now.
+        // that of one replugged before its loss was noticed, beside the row it has now. A Start opens
+        // the unit it was asked for, so there only the open can tell.
         let suspended = suspended.map(|camera| camera.id);
         let is_gone = |camera: &DiscoveredDevice| {
             suspended.as_ref() == Some(&camera.id) && !self.still_committed(camera)
-                || attachment_moved(camera) && cameras.iter().any(|row| renumbered(row, camera))
+                || rebuilds && attachment_moved(camera)
         };
-        let (mut gone, mut rows): (Vec<_>, Vec<_>) =
+        let (mut gone, rows): (Vec<_>, Vec<_>) =
             cameras.iter().cloned().partition(|camera| is_gone(camera));
         cameras.clear();
         let filled = places.fill(&rows);
@@ -307,15 +324,6 @@ impl Engine {
         for camera in primary.iter().cloned().chain(carried) {
             if lost.iter().all(|(id, _)| *id != camera.0) {
                 lost.push(camera);
-            }
-        }
-        // The backup of the camera that was passed through can be back on the number of that one.
-        // It is opened under its own.
-        let numbers: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
-        for (row, place) in rows.iter_mut().zip(&filled) {
-            let own = place.filter(|own| own.beside && !numbers.contains(&own.id));
-            if let Some(own) = own.filter(|_| lost.iter().any(|(id, _)| *id == row.id)) {
-                row.id.clone_from(&own.id);
             }
         }
         // A twin that fills no place can still take over from a camera that is waited for, unless that

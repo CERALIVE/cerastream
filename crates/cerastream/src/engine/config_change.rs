@@ -892,6 +892,13 @@ impl Engine {
                                 self.now_ms(),
                                 inner.intent.intended.as_ref(),
                             );
+                        } else if inner
+                            .intent
+                            .suspension
+                            .is_some_and(|suspension| suspension.kind != TransitionKind::Adapt)
+                        {
+                            // Its camera was back, so the whole stream is.
+                            inner.intent.end_suspension();
                         }
                         inner.report_suspension();
                         inner.settle_claimed();

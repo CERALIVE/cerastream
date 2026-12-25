@@ -362,6 +362,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         let held = session.held_devices();
         let mut rebuild = super::held_devices::Rebuild::replacing(&mut inner);
+        rebuild.picked.clear();
         if request.kind == TransitionKind::Suspend {
             rebuild.layout_primary = inner.intent.suspended_primary.clone();
         }
@@ -444,10 +445,14 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 inner.report_suspension();
                 return;
             }
+            if request.kind == TransitionKind::Restore {
+                // Nothing is adapted any more, and no tick says so while the pick is passed through.
+                inner.rate_adapt_restore_pending = false;
+                inner.rate_adapt_projection = None;
+                inner.rate_adapt_origin = None;
+            }
             if request.kind == TransitionKind::Resume {
-                inner.intent.suspended_input_id = None;
-                inner.intent.suspended_camera = None;
-                inner.intent.suspended_primary = None;
+                inner.intent.end_suspension();
             }
             inner.intent.suspension =
                 suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());

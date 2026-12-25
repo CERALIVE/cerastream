@@ -1021,6 +1021,13 @@ async fn goes_back_from_a_smaller_backup(adapts: bool, unconfirmed: bool) {
         run_queued(&engine).await;
     }
     assert_eq!(on_air(&engine).1, "5-1", "the pick is on air");
+    if adapts {
+        assert_eq!(open_cameras(&engine).len(), 1, "it is passed through");
+        unplug_a();
+        super::lost_together::passthrough_fails(&engine).await;
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, T, "the pick is lost again");
+    }
     engine.stop(None).await.expect("the stream stops");
 }
 

@@ -85,6 +85,12 @@ impl Engine {
                     .then(|| without_passthrough(params))
             })?;
         inner.rebuild.stood_in = true;
+        // Its loss may not have been noticed before the change.
+        if params.composition.is_none() && inner.intent.suspended_camera.is_none() {
+            let mut known = inner.rebuild.known.iter();
+            let camera = known.find(|own| Some(&own.id) == params.input_id.as_ref());
+            inner.intent.suspended_camera = camera.cloned().map(Box::new);
+        }
         if params.composition.is_some() {
             let primary = params.input_id.clone().map(|id| {
                 let identity = inner.intent.own_ids.identities.get(&id).cloned().flatten();

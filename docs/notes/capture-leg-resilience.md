@@ -1063,6 +1063,12 @@ its old record and the row it has now, and treats it like any lost camera: it wa
 the recovery pass right after opens the row and moves the stored names. Opening the row at once
 would leave a second place that waits for the old number.
 
+A stored pick means the camera that has a place under that ID, not whichever has the number now.
+Only a change that names a camera picks by number. A backup that is on air for passthrough is
+never kept as the camera to pass through, so a refused change cannot put it in the pick's place.
+When the operator's own stream is back, nothing is suspended or adapted any more, whatever
+brought it back.
+
 A passthrough stream has only its own camera open. The cameras with the same identity that were
 plugged in beside it have a place too (`Session::passthrough_twins`, noted at the Start and in
 every recovery pass). The stream that stands in opens them as backups, or waits for them. One

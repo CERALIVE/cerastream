@@ -974,8 +974,7 @@ async fn passthrough_resumes_the_camera_that_took_over() {
     settle(&engine);
     assert_eq!(on_air(&engine), (A.into(), "8-1".into()));
 
-    a_on_the_bus(|units| units.retain(|unit| unit.port != "8-1"));
-    std::fs::remove_dir_all(root().join("sys/devices/usb8/8-1")).unwrap();
+    unplug("8-1");
     unplug_c();
     stops_sending(&engine, A);
     stops_sending(&engine, C);
@@ -1006,31 +1005,90 @@ async fn a_passed_through_camera_back_unnoticed_has_one_place_after_a_change() {
         return;
     }
     // The cameras are encoded in the smallest size, and refuse the last one, so that is undone.
-    for size in ["1920x1080", "852x480", "1280x720"] {
+    // The backup can have dropped out with it, and is back later.
+    let sizes = ["1920x1080", "852x480", "1280x720"];
+    for (size, away) in sizes.iter().flat_map(|size| [(size, false), (size, true)]) {
         for back_as in [C, "/dev/video5"] {
-            let case = format!("{size}, back as {back_as}");
+            let case = format!("{size}, back as {back_as}, backup away: {away}");
             let fixture = Fixture::new();
             let engine = passing_through_with_a_twin(&fixture).await;
             unplug_a();
             plug("5-1", "5", "8", SERIAL, false);
             let backup = if back_as == C { "/dev/video4" } else { C };
-            let returns = || {
-                let cameras = vec![same_serial(back_as, "5-1"), same_serial(backup, "7-1")];
+            let returns = |away: bool| {
+                let mut cameras = vec![same_serial(back_as, "5-1"), same_serial(backup, "7-1")];
+                cameras.truncate(if away { 1 } else { 2 });
                 discovery_lists(&engine, cameras);
             };
-            returns();
+            if away {
+                unplug_c();
+            }
+            returns(away);
             let change = serde_json::json!({ "resolution": size });
             let change = engine.change_config(serde_json::from_value(change).unwrap());
             change.await.expect("the Apply runs");
-            returns();
+            returns(away);
             settle(&engine);
-            assert_eq!(on_air(&engine), (back_as.into(), "5-1".into()), "{case}");
+            if away {
+                assert_eq!(on_air(&engine).1, "5-1", "{case}");
+                plug("7-1", "7", "9", SERIAL, false);
+                returns(false);
+                settle(&engine);
+            }
+            assert_eq!(on_air(&engine).1, "5-1", "{case}");
             assert_eq!(open_cameras(&engine).len(), 2, "{case}");
             let waits = waiting(&engine).0;
             assert!(waits.is_empty(), "{case}: waits for {waits:?}");
             engine.stop(None).await.expect("the stream stops");
         }
     }
+}
+
+/// A refused change brings passthrough back early. Then the backup is replugged and the camera is
+/// lost, and the engine notices both at once. The backup has one place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_replugged_after_a_refused_change_has_one_place() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_replugged_after_a_refused_change_has_one_place",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    let both_drop_out = || {
+        unplug_a();
+        unplug_c();
+        discovery_lists(&engine, vec![]);
+    };
+    rebuild(&engine, Change::Apply).await;
+    both_drop_out();
+    passthrough_fails(&engine).await;
+    plug("5-1", "5", "8", SERIAL, false);
+    plug("7-1", "7", "9", SERIAL, false);
+    let cameras = vec![
+        same_serial("/dev/video7", "5-1"),
+        same_serial("/dev/video6", "7-1"),
+    ];
+    discovery_lists(&engine, cameras.clone());
+    recovery_pass(&engine);
+    engine.passthrough_suspend_tick_at(Instant::now());
+    assert_eq!(open_cameras(&engine).len(), 2);
+    refused_change(&engine).await;
+    discovery_lists(&engine, cameras);
+    recovery_pass(&engine);
+    assert_eq!(open_cameras(&engine).len(), 1, "passthrough is back");
+    assert!(engine.inner.lock().intent.suspension.is_none());
+
+    both_drop_out();
+    plug("7-1", "7", "10", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial("/dev/video7", "7-1")]);
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "7-1");
+    assert_eq!(open_cameras(&engine).len(), 1);
+    assert_eq!(waiting(&engine).0, [A]);
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// The backup of a passed through camera that hangs has the same identity, and is plugged in at
@@ -1199,6 +1257,197 @@ async fn a_backup_on_the_number_of_the_passed_through_camera_keeps_its_place() {
     assert_eq!(on_air(&engine).1, "5-1");
     assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// The camera that is passed through is unplugged, and two changes are refused. The backup is on air,
+/// but that does not make it the camera to pass through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_changes_do_not_pass_the_backup_through() {
+    if !in_own_process(
+        module_path!(),
+        "refused_changes_do_not_pass_the_backup_through",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    unplug_a();
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    for _ in 0..2 {
+        refused_change(&engine).await;
+        assert_eq!(on_air(&engine).1, "7-1");
+        assert_eq!(waiting(&engine).0, [A]);
+    }
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert_eq!(open_cameras(&engine).len(), 2);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// Both cameras drop out of the stream that stands in for passthrough. The backup is back on the
+/// number that was picked, just as a setting changes. It is still the backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_on_the_picked_number_during_a_change_is_no_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_on_the_picked_number_during_a_change_is_no_pick",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    let third = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+    let third = DiscoveredDevice {
+        serial: Some("UVC_Camera_other".into()),
+        ..discovered("/dev/video6", "8-1", &third)
+    };
+    discovery_lists(&engine, vec![same_serial(C, "7-1"), third]);
+    unplug_a();
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    back_at_home(&engine, "/dev/video7");
+    unplug_a();
+    unplug_c();
+    stops_sending(&engine, "/dev/video7");
+    stops_sending(&engine, C);
+    plug("7-1", "7", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(A, "7-1")]);
+    let smaller = serde_json::json!({ "resolution": "852x480" });
+    let smaller = engine.change_config(serde_json::from_value(smaller).unwrap());
+    smaller.await.expect("the Apply runs");
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "8-1", "the third one");
+    assert_eq!(open_cameras(&engine).len(), 2);
+    assert_eq!(waiting(&engine).0.len(), 1, "{:?}", waiting(&engine).0);
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert_eq!(open_cameras(&engine).len(), 3);
+    assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The camera that is passed through moves to another port and has its backup's number, and that
+/// one has the picked number. A setting changes before the engine has noticed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_camera_that_traded_numbers_with_its_backup_is_still_the_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_moved_camera_that_traded_numbers_with_its_backup_is_still_the_pick",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    unplug_a();
+    unplug_c();
+    plug("8-1", "8", "8", SERIAL, false);
+    plug("7-1", "7", "9", SERIAL, false);
+    let cameras = || vec![same_serial(A, "7-1"), same_serial(C, "8-1")];
+    discovery_lists(&engine, cameras());
+    rebuild(&engine, Change::Apply).await;
+    discovery_lists(&engine, cameras());
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "8-1");
+    assert_eq!(open_cameras(&engine).len(), 2);
+    assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// Three cameras have one serial. The one that is passed through is unplugged, and the other two
+/// drop out too and are back with numbers of the first two. Each is still itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_backups_with_new_numbers_are_still_backups() {
+    if !in_own_process(
+        module_path!(),
+        "two_backups_with_new_numbers_are_still_backups",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    let backups = |numbers: [&str; 2], devnum| {
+        plug("7-1", "7", devnum, SERIAL, false);
+        plug("6-1", "6", devnum, SERIAL, false);
+        let [first, second] = numbers;
+        let cameras = vec![same_serial(first, "7-1"), same_serial(second, "6-1")];
+        discovery_lists(&engine, cameras);
+    };
+    unplug_c();
+    backups([C, "/dev/video4"], "8");
+    recovery_pass(&engine);
+    unplug_a();
+    unplug_c();
+    unplug("6-1");
+    backups([A, C], "9");
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    assert_eq!(open_cameras(&engine).len(), 2);
+    assert_eq!(waiting(&engine).0.len(), 1, "{:?}", waiting(&engine).0);
+    engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+    let resumes = engine.inner.lock().intent.pending.is_some();
+    assert!(!resumes, "no backup is passed through");
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert_eq!(open_cameras(&engine).len(), 3);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The camera that was passed through is back under another number, and a new camera has the one
+/// that was picked. When the first one is unplugged again, the new one is not taken for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_camera_on_the_picked_number_is_no_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_new_camera_on_the_picked_number_is_no_pick",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    unplug_a();
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    let new = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+    let new = DiscoveredDevice {
+        serial: Some("UVC_Camera_other".into()),
+        ..discovered(A, "8-1", &new)
+    };
+    plug("5-1", "5", "8", SERIAL, false);
+    let cameras = vec![new.clone(), same_serial("/dev/video5", "5-1")];
+    discovery_lists(&engine, cameras);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "5-1");
+    discovery_lists(&engine, vec![new]);
+    recovery_pass(&engine);
+    unplug_a();
+    rebuild(&engine, Change::Apply).await;
+    settle(&engine);
+    back_at_home(&engine, "/dev/video6");
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// A change to a size that no camera sends, which is undone.
+async fn refused_change(engine: &Arc<Engine>) {
+    let refused = serde_json::json!({ "resolution": "1280x720" });
+    let refused = engine.change_config(serde_json::from_value(refused).unwrap());
+    let refused = refused.await.expect("the change is undone");
+    let undone = cerastream_ipc::messages::ConfigChangePhase::Reverted;
+    assert_eq!(refused.phase, undone);
+}
+
+/// The picked camera is plugged in at its own port again, and has the number `id`.
+fn back_at_home(engine: &Engine, id: &str) {
+    plug("5-1", "5", "8", SERIAL, false);
+    discovery_lists(engine, vec![same_serial(id, "5-1")]);
+    settle(engine);
+}
+
+/// The camera at `port` is unplugged.
+fn unplug(port: &str) {
+    std::fs::remove_file(root().join("sys/bus/usb/devices").join(port)).unwrap();
+    a_on_the_bus(|units| units.retain(|unit| unit.port != port));
 }
 
 /// A is passed through, and C has its identity. Discovery lists neither.

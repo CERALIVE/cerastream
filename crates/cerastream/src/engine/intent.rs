@@ -210,6 +210,11 @@ impl IntentState {
     /// means nothing is running right now to deviate from it.
     pub(crate) fn clear_transaction(&mut self) {
         self.pending = None;
+        self.end_suspension();
+    }
+
+    /// The stream the operator asked for is back, or another one has taken its place.
+    pub(super) fn end_suspension(&mut self) {
         self.suspension = None;
         self.suspended_input_id = None;
         self.suspended_camera = None;
