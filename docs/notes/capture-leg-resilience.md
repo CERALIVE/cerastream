@@ -1035,29 +1035,36 @@ with both cameras lost: when the first camera is unplugged and a third one gets 
 number, the layout comes back with the third one as its primary. The first camera is then
 no longer waited for. Back under another number, it stays off air until the operator picks
 it. A twin that reports the lost camera's serial takes its place too, but only once the lost
-one is unplugged. Until then it is another camera, although discovery gives both one
-identity: it is on another USB port, and the lost one is still on its own
-(`held_devices::StillHere`). This also covers the half second in which discovery misses a
-camera the engine has just closed. A twin that has a leg is a backup like any other, and
-never becomes the operator's pick by its serial while the pick is live or waited for. Any
-other camera on a number nobody lost takes no place.
+one is unplugged. Any other camera on a number nobody lost takes no place.
 
-If the stream uses both twins, the USB port each was on tells which one a row is, before its
-number or serial (`held_devices::twins::at_its_port`). One that comes back gets the lowest free
-number, and that can be the other one's. Matched by the number, the picked camera filled its
-twin's place and stayed off air although it worked. Two cameras of one model that report no
-serial have one identity too.
+#### Which returning camera fills which place
 
-A row on a port that neither had can be either of them, if it is unplugged
-(`held_devices::twins::place_twins`). It is the one the operator picked, if that is one of
-those, because that is the one wanted on air. A twin that is still plugged in keeps its place. A
-row of a camera whose dead leg is still open waits until the engine has noticed the loss, or it
-would fill the place of the twin until then.
+Two cameras of one model can report one serial, or none, and discovery then gives them one
+identity. A returned camera gets the lowest free number, which can be the other one's. So only
+the USB port tells them apart. `held_devices::twins::Places::fill` is the one rule. The recovery
+pass, every rebuild and `list-devices` ask it. It matches all listed rows at once, in this order:
 
-A passthrough stream has only its own camera open. When that is lost, a camera with the same
-identity is its backup if the lost one is still plugged in, or if it was there before the loss
-(`Session::passthrough_twins`, noted at the Start and in every recovery pass). Any other one
-is the lost camera, back on another port, and is left to the rejoin (`Engine::split_lost`).
+1. A row on the port that a camera of the stream was on, with its identity, is that camera. Its
+   number does not matter, nor its USB address, which a hub reset changes.
+2. A camera that is still plugged in keeps its place, also while it hangs, and in the half
+   second in which discovery misses one the engine has just closed.
+3. A row on any other port gets the place of a camera with its identity that is unplugged: the
+   operator's pick first, then the others. Of several rows, the one with the old number of that
+   place gets it. A layout has two picks, so there a row with the old number of one of them gets
+   that one's place, before the main camera goes first.
+
+A row that fills no place is another camera. If a camera with its identity is waited for and
+still plugged in, a settings change leaves the row closed, and it takes over once that one is
+unplugged.
+
+A passthrough stream has only its own camera open. The cameras with the same identity that were
+plugged in beside it have a place too (`Session::passthrough_twins`, noted at the Start and in
+every recovery pass). The stream that stands in opens them as backups, or waits for them. One
+that is plugged in later is a backup if the lost camera is still plugged in.
+
+The port cannot decide everything. If two such cameras are both unplugged and one comes back on
+a port that neither had, it goes on air as the pick, also if it was the backup. If one is
+plugged into the port of the other, it is taken for that one.
 
 Two cameras of one layout never take each other's place either. A layout names its cameras
 by number, so every live or stored one follows a camera that `set_aside_taken` renames.

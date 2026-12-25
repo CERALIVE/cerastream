@@ -38,7 +38,7 @@ use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
     attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
-    releases_v4l2_node, Opener, Reopening, StillHere,
+    releases_v4l2_node, Opener, Reopening, Returns,
 };
 use super::mic_routes::CaptureRelease;
 use super::output_size::measure::{InputSlot, SLICE};
@@ -714,7 +714,7 @@ impl Engine {
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
         self.note_twins(&registry);
-        let (registry, still_here) = self.returning_cameras(registry);
+        let (registry, returns) = self.returning_cameras(registry);
         self.retry_removals(&registry);
 
         let read = {
@@ -728,7 +728,7 @@ impl Engine {
             read.poll();
         }
         let mut edits = CameraEdits::default();
-        let (mut notices, work) = self.plan_rebind_tick(registry, &still_here, &mut edits);
+        let (mut notices, work) = self.plan_rebind_tick(registry, returns, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {
             // Before the check that the stream still wants the job: a pick that comes after
@@ -762,7 +762,7 @@ impl Engine {
     fn plan_rebind_tick(
         &self,
         registry: Vec<DiscoveredDevice>,
-        still_here: &StillHere,
+        mut returns: Returns,
         edits: &mut CameraEdits,
     ) -> (Vec<Event>, Vec<RebindJob>) {
         let mut notices: Vec<Event> = Vec::new();
@@ -851,7 +851,7 @@ impl Engine {
                 session.plan_failover(edits);
             }
 
-            self.set_aside_taken(&mut inner, &present, still_here);
+            self.set_aside_taken(&mut inner, &mut returns);
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
@@ -881,11 +881,7 @@ impl Engine {
                 &session.degraded_inputs,
                 &present_identity,
                 |id| session.remembered_identity(id),
-                |id, row| {
-                    let own = session.rebind.as_ref().and_then(|ctx| ctx.known.get(id));
-                    let mut rows = present.iter().filter(|device| device.id == row);
-                    rows.any(|device| still_here.tells_apart(own, device))
-                },
+                |id, row| returns.is_another(id, row),
                 |id| {
                     session
                         .rebind

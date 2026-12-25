@@ -688,11 +688,14 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
         };
         let mut beside = Vec::new();
         beside.extend(engine.device_registry_guard().get(C).cloned());
-        unplug_a();
         if port == "7-1" {
+            // The backup has left its port before A is unplugged.
             unplug_c();
             beside.clear();
+            discovery_lists(&engine, vec![]);
+            recovery_pass(&engine);
         }
+        unplug_a();
         if change.is_some() {
             discovery_lists(&engine, beside.clone());
             passthrough_fails(&engine).await;
@@ -725,5 +728,129 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
             assert_eq!(resumed, crate::engine::SessionMode::Passthrough, "{case}");
         }
         engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A hub drops the camera that is passed through and its backup, which has the same identity.
+/// Both come back on their own ports with a new USB address, the backup first. It is on air as
+/// itself, and only A is passed through again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resumes_its_own_camera_after_a_hub_drop() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_resumes_its_own_camera_after_a_hub_drop",
+    ) {
+        return;
+    }
+    for before_the_stand_in in [true, false] {
+        for number in [C, A] {
+            let case = format!("before the stand-in: {before_the_stand_in}, back as {number}");
+            let fixture = Fixture::new();
+            let a = bench(fixture.root());
+            let c = c_like(&a);
+            let engine = Arc::new(engine_with(&fixture, vec![a.clone(), c.clone()]));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+            params.input_id = Some(A.into());
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start passes A through");
+            engine.force_known_good(params);
+            discovery_lists(&engine, vec![c]);
+            recovery_pass(&engine);
+            unplug_a();
+            unplug_c();
+            let back = |id: &str, port: &'static str| DiscoveredDevice {
+                serial: a.serial.clone(),
+                ..discovered(id, port, &plug(port, &port[..1], "9", SERIAL, false))
+            };
+            discovery_lists(&engine, vec![]);
+            if before_the_stand_in {
+                discovery_lists(&engine, vec![back(number, "7-1")]);
+            }
+            passthrough_fails(&engine).await;
+            if before_the_stand_in {
+                assert_eq!(
+                    on_air(&engine).1,
+                    "7-1",
+                    "{case}: there is no black picture"
+                );
+            } else {
+                discovery_lists(&engine, vec![back(number, "7-1")]);
+            }
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "7-1", "{case}: the backup");
+            engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+            assert!(engine.inner.lock().intent.pending.is_none(), "{case}");
+
+            let number = if number == A { C } else { A };
+            discovery_lists(&engine, vec![back(number, "5-1")]);
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "5-1", "{case}: A is back");
+            engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+            run_queued(&engine).await;
+            let resumed = engine.inner.lock().session.as_ref().unwrap().mode;
+            assert_eq!(resumed, crate::engine::SessionMode::Passthrough, "{case}");
+            assert_eq!(opened_ports().pop(), Some(Some("5-1")), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// A and its backup have one identity, and both are unplugged. The backup is plugged in at
+/// another port first, and nothing tells that it is not A, so it goes on air. A is plugged in
+/// where it was. Both are open then, and the stream waits for no camera that is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_back_at_its_port_is_opened_although_its_backup_has_its_place() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_back_at_its_port_is_opened_although_its_backup_has_its_place",
+    ) {
+        return;
+    }
+    for passthrough in [None, Some("on")] {
+        for number in [A, C, "/dev/video5"] {
+            let case = format!("passthrough {passthrough:?}, the backup back as {number}");
+            let fixture = Fixture::new();
+            let a = bench(fixture.root());
+            let c = c_like(&a);
+            let engine = Arc::new(engine_with(&fixture, vec![a.clone(), c.clone()]));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
+            params.input_id = Some(A.into());
+            engine.start(params.clone()).await.expect("A streams");
+            engine.force_known_good(params);
+            discovery_lists(&engine, vec![c]);
+            recovery_pass(&engine);
+            unplug_a();
+            if passthrough.is_some() {
+                passthrough_fails(&engine).await;
+            } else {
+                stops_sending(&engine, A);
+            }
+            discovery_lists(&engine, vec![]);
+            settle(&engine);
+            unplug_c();
+            stops_sending(&engine, C);
+            settle(&engine);
+            assert_eq!(waiting(&engine).0.len(), 2, "{case}");
+
+            let back = |id: &str, port: &'static str| DiscoveredDevice {
+                serial: a.serial.clone(),
+                ..discovered(id, port, &plug(port, &port[..1], "9", SERIAL, false))
+            };
+            let backup = back(number, "9-1");
+            discovery_lists(&engine, vec![backup.clone()]);
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "9-1", "{case}");
+            let number = if number == A { C } else { A };
+            discovery_lists(&engine, vec![backup, back(number, "5-1")]);
+            settle(&engine);
+            let ports = open_cameras(&engine)
+                .into_iter()
+                .filter_map(|(_, port)| port);
+            let mut ports: Vec<_> = ports.collect();
+            ports.sort();
+            assert_eq!(ports, ["usb:5-1", "usb:9-1"], "{case}");
+            assert!(waiting(&engine).0.is_empty(), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
     }
 }

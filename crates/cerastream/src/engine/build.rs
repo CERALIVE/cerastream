@@ -633,13 +633,13 @@ impl Engine {
                 legs.push(passive_leg(source_kind.as_str().to_string(), pad));
                 srt = leg;
             } else if !matches!(intent, CaptureIntent::TestPattern) {
-                let cameras = self.start_cameras(resolved.probed.get());
+                let mut cameras = self.start_cameras(resolved.probed.get());
                 let owner = self.capture_mode_owner(params);
-                let first = || cameras.first().map(|device| device.id.as_str());
-                let selected = owner.as_deref().or_else(first);
-                let picked = params.input_id.as_deref().or_else(first);
+                let first = cameras.first().map(|device| device.id.clone());
+                let selected = owner.as_deref().or(first.as_deref());
+                let picked = params.input_id.as_deref().or(first.as_deref());
                 let (lost, devices) =
-                    self.split_lost(camera_origin, params.input_id.as_deref(), &cameras);
+                    self.split_lost(camera_origin, params.input_id.as_deref(), &mut cameras);
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
                     intent,

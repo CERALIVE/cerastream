@@ -824,3 +824,85 @@ async fn the_pick_goes_back_on_air_before_its_loss_was_noticed() {
     assert_eq!(waiting(&engine).0, [C]);
     engine.stop(None).await.expect("the stream stops");
 }
+
+/// The twin of the pick is unplugged. The pick is unplugged too, and is back at another port
+/// just as the stream changes. It goes back on air all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_goes_back_on_air_from_another_port_during_a_change() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_goes_back_on_air_from_another_port_during_a_change",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        for back_as in ["/dev/video6", A, C] {
+            let case = format!("{change:?}, back as {back_as}");
+            let fixture = Fixture::new();
+            let engine = with_a_twin(&fixture, C).await;
+            let running = engine.inner.lock().current_params.clone().unwrap();
+            engine.force_known_good(running);
+            unplug_a();
+            stops_sending(&engine, A);
+            settle(&engine);
+            unplug_c();
+            stops_sending(&engine, C);
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, T, "{case}: the backup");
+
+            plug("6-1", "6", "9", SERIAL, false);
+            discovery_lists(&engine, vec![same_serial(back_as, "6-1")]);
+            rebuild(&engine, change).await;
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "6-1", "{case}: the pick is back");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// The pick is unplugged and its twin drops out too. The twin is back on its own port just as the
+/// stream changes, under any number. It gets its own place, and that of the pick stays free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_that_returns_during_a_change_keeps_its_own_place() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_that_returns_during_a_change_keeps_its_own_place",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        for back_as in ["/dev/video5", C, A] {
+            let case = format!("{change:?}, back as {back_as}");
+            let fixture = Fixture::new();
+            let engine = with_a_twin(&fixture, A).await;
+            let running = engine.inner.lock().current_params.clone().unwrap();
+            engine.force_known_good(running);
+            unplug_a();
+            unplug_c();
+            for id in [A, C] {
+                stops_sending(&engine, id);
+            }
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, T, "{case}: the backup");
+
+            plug("7-1", "7", "8", SERIAL, false);
+            discovery_lists(&engine, vec![same_serial(back_as, "7-1")]);
+            rebuild(&engine, change).await;
+            settle(&engine);
+            assert_eq!(open_cameras(&engine).len(), 2, "{case}: the twin is open");
+            assert_eq!(
+                waiting(&engine).0.len(),
+                1,
+                "{case}: the pick is waited for"
+            );
+
+            plug("5-1", "5", "9", SERIAL, false);
+            let number = if back_as == A { C } else { A };
+            discovery_lists(&engine, vec![same_serial(number, "5-1")]);
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "5-1", "{case}: the pick is back");
+            assert!(waiting(&engine).0.is_empty(), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}

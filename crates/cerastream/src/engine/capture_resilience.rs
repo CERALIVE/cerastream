@@ -283,7 +283,7 @@ pub(crate) fn plan_rejoins(
     probe_due: impl Fn(&str) -> bool,
 ) -> Vec<Rejoin> {
     let mut renumbered =
-        match_renumbered_returns(degraded_ids, present, &identity_of, is_twin, &probe_due);
+        match_renumbered_returns(degraded_ids, present, &identity_of, &is_twin, &probe_due);
     renumbered.retain(|r| {
         let own = (r.degraded_id.clone(), identity_of(&r.degraded_id));
         !present.contains(&own)
@@ -292,7 +292,7 @@ pub(crate) fn plan_rejoins(
         .iter()
         .filter(|id| present.iter().any(|(pid, _)| pid == *id))
         .filter(|id| !renumbered.iter().any(|r| r.degraded_id == **id))
-        .filter(|id| probe_due(id))
+        .filter(|id| !is_twin(id, id) && probe_due(id))
         .map(|id| Rejoin {
             present_id: id.clone(),
             cleared_degraded_id: None,
@@ -305,19 +305,6 @@ pub(crate) fn plan_rejoins(
         });
     }
     out
-}
-
-/// Whether the camera `present`, listed under the number of a lost camera `own`, is another
-/// one of the lost cameras `waiting`. A camera nobody waits for replaces the lost one.
-pub(crate) fn taken_by_another(
-    present: &Option<String>,
-    own: &Option<String>,
-    waiting: &[(String, Option<String>)],
-) -> bool {
-    own.is_some()
-        && present.is_some()
-        && present != own
-        && waiting.iter().any(|(_, identity)| identity == present)
 }
 
 impl CaptureRebindCtx {

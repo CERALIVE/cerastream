@@ -367,3 +367,41 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
 
 #[path = "traded_numbers.rs"]
 mod traded_numbers;
+
+/// Both cameras of a layout report one serial and are on a hub, which is plugged in at another
+/// port. They are listed one after the other, each under its own number. The main camera is
+/// still the main one, and the inset is still the inset.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_cameras_with_one_serial_keep_their_places_when_their_hub_moves() {
+    let on = |id: &str, hub: &str| {
+        let port = if id == "a-cam" { 1 } else { 2 };
+        DiscoveredDevice {
+            physical_group_id: Some(format!("usb:{hub}.{port}")),
+            ..first(id)
+        }
+    };
+    for order in [["b-cam", "a-cam"], ["a-cam", "b-cam"]] {
+        let cameras = vec![on("a-cam", "5-1"), on("b-cam", "5-1")];
+        let mut matrix = Matrix::streaming(cameras, "a-cam");
+        matrix.composition();
+        matrix.registry(vec![]);
+        matrix.suspend_to_second().await;
+        let moved = order.map(|id| on(id, "6-1"));
+        matrix.registry(vec![moved[0].clone()]);
+        matrix.registry(moved.to_vec());
+        let (_, resumed) = settled(&matrix).expect("the layout resumes");
+        let layout = resumed.composition.unwrap();
+        let shown = [resumed.input_id.unwrap(), layout.secondary_input_id];
+        let inner = matrix.engine.inner.lock();
+        let known = &inner
+            .session
+            .as_ref()
+            .unwrap()
+            .rebind
+            .as_ref()
+            .unwrap()
+            .known;
+        let ports = shown.map(|id| known[&id].physical_group_id.clone().unwrap());
+        assert_eq!(ports, ["usb:6-1.1", "usb:6-1.2"], "{order:?}");
+    }
+}

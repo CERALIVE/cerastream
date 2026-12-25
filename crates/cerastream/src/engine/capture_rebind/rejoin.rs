@@ -2,7 +2,6 @@
 //! commit back under `inner` against the session that asked.
 
 use super::*;
-use crate::engine::capture_resilience::taken_by_another;
 
 impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
@@ -357,28 +356,19 @@ impl Engine {
     /// When a camera this stream lost returns on the number of another one it lost, the
     /// number is no longer the other one's: that one waits under its identity instead, and
     /// the layouts that name it follow. So each comes back as itself and in its own place,
-    /// whether the other one does or not. A twin of the other one is not its return.
-    pub(super) fn set_aside_taken(
-        &self,
-        inner: &mut crate::engine::Inner,
-        present: &[DiscoveredDevice],
-        still_here: &StillHere,
-    ) {
+    /// whether the other one does or not.
+    pub(super) fn set_aside_taken(&self, inner: &mut crate::engine::Inner, returns: &mut Returns) {
         let Some(session) = &inner.session else {
             return;
         };
-        let waiting = session.lost_cameras();
-        let known: Vec<_> = session.known_cameras().cloned().collect();
-        for (id, own) in &waiting {
-            let taken = present.iter().filter(|row| row.id == *id).any(|row| {
-                let mut waiting = waiting.clone();
-                waiting.retain(|(other, _)| {
-                    let other = known.iter().find(|camera| camera.id == *other);
-                    !still_here.tells_apart(other, row)
-                });
-                taken_by_another(&stable_identity(row), own, &waiting)
-            });
-            let Some(identity) = own.as_ref().filter(|_| taken) else {
+        let mut taken = session.lost_cameras();
+        let waiting = session.degraded_inputs.clone();
+        taken.retain(|(id, _)| {
+            let own = returns.place_of(id).filter(|own| own != id);
+            own.is_some_and(|own| waiting.iter().any(|id| id == own))
+        });
+        for (id, own) in &taken {
+            let Some(identity) = own else {
                 continue;
             };
             let session = inner.session.as_mut();
@@ -392,6 +382,7 @@ impl Engine {
                 aside.push('\'');
             }
             session.rename_waiting(id, &aside);
+            returns.rename(id, &aside);
             self.move_layout(inner, id, &aside);
             self.move_picks(inner, id, &aside);
         }
