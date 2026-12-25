@@ -1,5 +1,4 @@
-//! A start waits for, or refuses, every capture that may still hold its card, and only
-//! target captures are pinned to their device.
+//! A start waits for, or refuses, every capture that may still hold its card.
 use super::*;
 
 /// A real sidecar's release: never complete at a zero-wait poll, complete within the
@@ -151,25 +150,4 @@ fn a_quarantined_shared_capture_never_refuses_a_pipewire_program() {
             clock.now()
         )
         .is_ok());
-}
-
-#[test]
-fn only_target_captures_open_streams_pinned_to_their_device() {
-    let mut clock = Clock::new();
-    let devices = registry(&[("a-usb", "usbaudio")], clock.t0);
-    let factory = FakeFactory::default().with(USB, Card::Producing);
-    let pinned = Rc::clone(&factory.pinned);
-    let opened = Rc::clone(&factory.opened);
-    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
-    clock.run(&mut meter, &devices, 2);
-    assert_eq!(opened.borrow().len(), 1);
-    assert!(
-        pinned.borrow().is_empty(),
-        "the single preference is not pinned"
-    );
-
-    meter.set_targets(&[target("mic", USB)]);
-    clock.run(&mut meter, &devices, 2);
-
-    assert_eq!(*pinned.borrow(), [USB]);
 }

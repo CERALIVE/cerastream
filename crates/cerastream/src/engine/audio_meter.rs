@@ -13,6 +13,7 @@
 
 mod barrier;
 mod demotion;
+mod missing;
 pub(super) mod mode;
 mod program_report;
 mod quarantine;
@@ -23,15 +24,18 @@ use std::time::Instant;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{AudioMeterHost, MeterSidecar, MeterSidecarPipeline, StartFailure};
-use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice};
+use cerastream_core::sources::{
+    resolve_pipewire_target, AlsaPcmSpec, DeviceRegistry, DiscoveredDevice,
+};
 use cerastream_ipc::events::Event;
 
 use self::barrier::{Barrier, Program};
 use self::demotion::Live;
+use self::missing::Refused;
 use self::mode::MeterMode;
 use self::quarantine::{CaptureRoute, Quarantine, ReleaseHealth};
 use super::meter_bridge::{drain_events, observation_to_event};
-use super::meter_select::{idle_candidates, idle_devices, MeterTarget, MeterTargetKind};
+use super::meter_select::{idle_candidates, idle_devices, MeterTarget};
 
 /// The registry's devices, copied under its lock; a tick selects only the backends it
 /// needs, after the lock is released.
@@ -45,6 +49,15 @@ impl MeterCandidates {
     fn of(&self, backend: AudioBackend) -> Vec<MeterTarget> {
         idle_candidates(&self.0, backend)
     }
+
+    /// The PipeWire target `selection` opens, resolved as the program resolves it.
+    fn resolve(&self, backend: AudioBackend, selection: &str) -> Option<&str> {
+        let nodes = self.0.iter().filter_map(|d| d.pipewire_node.as_ref());
+        match backend {
+            AudioBackend::Alsa => None,
+            AudioBackend::Pipewire => resolve_pipewire_target(selection, nodes),
+        }
+    }
 }
 
 /// How the coordinator realizes the idle sidecar for a device. Abstracted behind a
@@ -53,23 +66,14 @@ impl MeterCandidates {
 pub(crate) trait SidecarFactory {
     type Sidecar: MeterSidecar;
 
-    /// Realize and open `device` through `backend`. A failed open hands back the
-    /// sidecar it realized, when there is one, so its release is retired, never dropped.
+    /// Realize and open `device`, and never another one, through `backend`. A failed open
+    /// hands back the sidecar it realized, when there is one, so its release is retired,
+    /// never dropped.
     fn open(
         &mut self,
         backend: AudioBackend,
         device: &str,
     ) -> Result<Self::Sidecar, Option<Self::Sidecar>>;
-
-    /// [`Self::open`] for a pinned target, whose stream must never be moved to
-    /// another device. A factory whose backend cannot reroute needs no override.
-    fn open_pinned(
-        &mut self,
-        backend: AudioBackend,
-        device: &str,
-    ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
-        self.open(backend, device)
-    }
 }
 
 /// The production factory: the live backend-specific gst meter sidecar.
@@ -103,14 +107,6 @@ impl SidecarFactory for GstSidecarFactory {
     ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
         opened(MeterSidecarPipeline::realize_with_backend(backend, device))
     }
-
-    fn open_pinned(
-        &mut self,
-        backend: AudioBackend,
-        device: &str,
-    ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
-        opened(MeterSidecarPipeline::realize_pinned(backend, device))
-    }
 }
 
 /// The engine's always-on audio-meter coordinator. `None` live host until a capture
@@ -127,6 +123,9 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     pipewire_retried_targets: BTreeSet<String>,
     /// When to re-arm every demotion, set only while EVERY candidate is demoted.
     retry_at: Option<Instant>,
+    /// The stream a pick just lost, or could not open, while still listed (see
+    /// [`missing`]).
+    refused: Option<Refused>,
     /// The device the operator picked in CeraUI's audio-source selector, which the
     /// meter should try FIRST. `None` = the picker is on Auto.
     preferred: Option<String>,
@@ -153,10 +152,10 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// Per-target consecutive-release-failure streaks and the backoff they
     /// trip; see [`quarantine`].
     release_health: ReleaseHealth,
-    /// The end marker a program's Stop published while no idle host or roster reported:
-    /// nothing else retains it, so hydration reproduces it from here. Cleared only when
-    /// something newer is published, the roster changes, or a program that took the
-    /// lease reaches PLAYING.
+    /// The end marker a program's Stop or a missing pick published while no idle host or
+    /// roster reported: nothing else retains it, so hydration reproduces it from here.
+    /// Cleared only when something newer is published, the roster changes, or a program
+    /// that took the lease reaches PLAYING.
     ended: Option<Event>,
     /// Test-only: the last `audio-level` event the bridge published, cleared at a roster
     /// fence; [`Self::check_hydration`] holds hydration to it.
@@ -189,6 +188,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             untriggered: BTreeSet::new(),
             pipewire_retried_targets: BTreeSet::new(),
             retry_at: None,
+            refused: None,
             preferred: None,
             streaming_device: None,
             streaming_identity: None,
@@ -211,6 +211,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.untriggered.clear();
         self.pipewire_retried_targets.clear();
         self.retry_at = None;
+        self.refused = None;
         self.regroup_targets();
     }
 
@@ -225,7 +226,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// Point the idle meter at the device the operator selected, or back to the
     /// engine's own pick when the selector is on Auto (`None`). The preference only
     /// REORDERS candidates — [`Self::reconcile`]'s delivery-confirmation still
-    /// demotes it if it cannot produce audio.
+    /// demotes it if it cannot produce audio. While it is missing nothing is metered
+    /// (see [`missing`]).
     #[cfg(test)]
     pub(crate) fn preferred_device(&self) -> Option<&str> {
         self.preferred.as_deref()
@@ -242,31 +244,34 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.untriggered.clear();
         self.pipewire_retried_targets.clear();
         self.retry_at = None;
+        self.refused = None;
     }
 
     /// Move the operator's selected card to the head of the candidate list. Only
     /// the ORDER changes — `reconcile` still walks the list and skips a demoted
-    /// entry, so this cannot pin the meter to a card that delivers nothing.
-    fn preferred_first(&self, candidates: &mut Vec<MeterTarget>) {
+    /// entry, so this cannot pin the meter to a card that delivers nothing. `false`
+    /// when that card is not listed. An opaque address never is, so its open decides.
+    fn preferred_first(
+        &self,
+        candidates: &mut Vec<MeterTarget>,
+        registry: &MeterCandidates,
+    ) -> bool {
         let Some(preferred) = self.preferred.as_deref() else {
-            return;
+            return true;
         };
-        match cerastream_core::sources::AlsaPcmSpec::classify(preferred) {
-            cerastream_core::sources::AlsaPcmSpec::Card { card_id, .. } => {
-                candidates.sort_by_key(|candidate| match &candidate.kind {
-                    MeterTargetKind::Card {
-                        card_id: candidate_id,
-                    } => candidate_id != &card_id,
-                    MeterTargetKind::Opaque => true,
-                });
-            }
-            cerastream_core::sources::AlsaPcmSpec::Opaque(device) => {
-                if !candidates
-                    .iter()
-                    .any(|candidate| candidate.device == device)
-                {
-                    candidates.insert(0, MeterTarget::opaque(device));
-                }
+        let target = registry.resolve(self.backend, preferred);
+        let is_preferred = |candidate: &MeterTarget| {
+            candidate.same_endpoint(preferred) || target == Some(&candidate.capture_target)
+        };
+        if candidates.iter().any(is_preferred) {
+            candidates.sort_by_key(|candidate| !is_preferred(candidate));
+            return true;
+        }
+        match AlsaPcmSpec::classify(preferred) {
+            AlsaPcmSpec::Card { .. } => false,
+            AlsaPcmSpec::Opaque(device) => {
+                candidates.insert(0, MeterTarget::opaque(device));
+                true
             }
         }
     }
@@ -328,10 +333,10 @@ impl<F: SidecarFactory> AudioMeter<F> {
         } else {
             (selected, None)
         };
-        self.preferred_first(&mut candidates);
+        let listed = self.preferred_first(&mut candidates, registry);
         self.resolve_streaming_identity(&candidates);
         if !self.targets.is_active() {
-            self.reconcile(&candidates, now);
+            self.reconcile(&candidates, listed, now);
         } else if self.barrier().is_none() {
             // Targets replace the single-preference sidecar, which must not share their cards.
             if let Some(live) = self.live.take() {
@@ -340,15 +345,23 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         let mut events = Vec::new();
         let engine_resolves_handoff = self.engine_resolves_handoff();
+        let mut lost = None;
         if let Some(live) = self.live.as_mut() {
             // The barrier's own expiry is the liveness backstop for a caller that
             // never resolves the handoff.
             if !engine_resolves_handoff {
+                let metering = live.host.is_metering();
                 live.host.tick(now);
+                lost =
+                    (metering && live.host.is_parked()).then(|| live.route.capture_target.clone());
             }
             live.note_owner_window(now);
             events = drain_events(&mut live.host);
         }
+        if let Some(target) = lost {
+            self.note_refused(target, now);
+        }
+        events.extend(self.report_missing(listed));
         events.extend(self.tick_targets(registry, targeted, now));
         events
     }
@@ -574,7 +587,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// (Re)build the live host when the selected device changes, but only while the
     /// host is idle-stable. ALSA is not stable while program-owned; PipeWire remains
     /// stable because its independent sidecar keeps running concurrently.
-    fn reconcile(&mut self, candidates: &[MeterTarget], now: Instant) {
+    fn reconcile(&mut self, candidates: &[MeterTarget], listed: bool, now: Instant) {
         // A demotion lasts only as long as the device stays enumerated, so an
         // unplug/replug always earns a fresh probe.
         self.untriggered
@@ -585,9 +598,17 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 .any(|candidate| &candidate.capture_target == target)
         });
         self.prune_release_health(candidates);
+        self.forget_unlisted_refusal(candidates);
         // A program in flight owns the cards: nothing below opens, swaps or drops a
         // sidecar under it.
         if self.barred(self.backend) {
+            return;
+        }
+        // Any other card's level would pass for the missing pick's.
+        if !listed {
+            if let Some(live) = self.live.as_mut().filter(|l| l.host.is_idle_stable()) {
+                live.host.on_device_removed(now);
+            }
             return;
         }
         if self.retain_silent_pipewire_candidate(candidates, now) {
@@ -599,6 +620,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let target = candidates
             .iter()
             .find(|c| !self.untriggered.contains(&c.device));
+        if target.is_some_and(|t| self.awaits_retry(t, now)) {
+            return;
+        }
         match (target, self.live.as_mut()) {
             (Some(t), Some(live)) if live.route.device == t.device => {
                 let target_changed = self.backend == AudioBackend::Pipewire
@@ -653,12 +677,14 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let sidecar = match self.factory.open(self.backend, &target.capture_target) {
             Ok(sidecar) => sidecar,
             Err(failed) => {
+                self.note_refused(target.capture_target.clone(), now);
                 if let Some(sidecar) = failed {
                     self.retire_sidecar(sidecar, CaptureRoute::new(self.backend, target), now);
                 }
                 return None;
             }
         };
+        self.refused = None;
         Some(Live {
             host: AudioMeterHost::new(sidecar, target.identity.clone()),
             route: CaptureRoute::new(self.backend, target),
@@ -889,6 +915,10 @@ mod tests {
         StaleAfterReopen,
         ReadyOnSecondRealization,
         RecoversAfterLongPause,
+        /// Its microphone is gone: the open fails.
+        Refused,
+        /// Delivers once, then its microphone is pulled and the stream ends.
+        EndsAfterFirstLevel,
     }
 
     /// Which devices are open RIGHT NOW, shared with the factory that made them.
@@ -935,9 +965,11 @@ mod tests {
                 Card::RecoversAfterLongPause => {
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
                 }
-                Card::NeverTriggers | Card::ReadyOnSecondRealization => None,
-                Card::StopsAfterFirstLevel if self.delivered_once => None,
-                Card::StopsAfterFirstLevel => {
+                Card::NeverTriggers | Card::ReadyOnSecondRealization | Card::Refused => None,
+                Card::StopsAfterFirstLevel | Card::EndsAfterFirstLevel if self.delivered_once => {
+                    None
+                }
+                Card::StopsAfterFirstLevel | Card::EndsAfterFirstLevel => {
                     self.delivered_once = true;
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
                 }
@@ -954,6 +986,10 @@ mod tests {
         fn is_open(&self) -> bool {
             self.open
         }
+
+        fn take_device_error(&mut self) -> bool {
+            self.card == Card::EndsAfterFirstLevel && self.delivered_once
+        }
     }
 
     /// Serves a scripted card per `hw:CARD=…` string and records every open, so a
@@ -965,8 +1001,6 @@ mod tests {
         pub(super) opened: Rc<RefCell<Vec<String>>>,
         /// Every open with the backend it went through.
         pub(super) routes: Rc<RefCell<Vec<(AudioBackend, String)>>>,
-        /// The opens that asked for a stream pinned to its device.
-        pub(super) pinned: Rc<RefCell<Vec<String>>>,
         pub(super) held: Held,
         pub(super) open_calls: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
@@ -998,6 +1032,10 @@ mod tests {
                     Card::Producing
                 }
                 Card::ReadyOnSecondRealization => Card::NeverTriggers,
+                Card::Refused => {
+                    self.opened.borrow_mut().push(device.to_string());
+                    return Err(None);
+                }
                 other => other,
             };
             if self.live_instances.get() > 0 {
@@ -1019,15 +1057,6 @@ mod tests {
                 live_instances: Rc::clone(&self.live_instances),
                 delivered_once: false,
             })
-        }
-
-        fn open_pinned(
-            &mut self,
-            backend: AudioBackend,
-            device: &str,
-        ) -> Result<FakeSidecar, Option<FakeSidecar>> {
-            self.pinned.borrow_mut().push(device.to_string());
-            self.open(backend, device)
         }
     }
 
@@ -2202,10 +2231,9 @@ mod tests {
         );
     }
 
-    /// Returning the picker to Auto hands selection back to the engine, and a
-    /// preference naming a card that is not present is simply inert.
+    /// Returning the picker to Auto hands selection back to the engine.
     #[test]
-    fn clearing_or_missing_a_preference_falls_back_to_the_engines_own_pick() {
+    fn clearing_a_preference_falls_back_to_the_engines_own_pick() {
         let t0 = Instant::now();
         let registry = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
 
@@ -2218,14 +2246,128 @@ mod tests {
             Some((Some("card:MINI".to_string()), 2)),
             "Auto must restore the engine's own delivery-based pick"
         );
+    }
 
-        let (mut absent, _) = meter(two_live_cards());
-        absent.set_preferred_device(Some("hw:CARD=ghost".to_string()));
+    /// CeraUI cannot tell whose level it is once the picked card is gone, so a level from
+    /// another microphone would be shown as the picked one's.
+    #[test]
+    fn a_missing_pick_is_never_replaced_by_another_microphone() {
+        for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+            let t0 = Instant::now();
+            let both = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+            let unplugged = registry(&[("a-mini", "MINI")], t0);
+            let (mut meter, opened) = meter_with_backend(two_live_cards(), backend);
+            meter.set_preferred_device(Some("hw:CARD=usbaudio".to_string()));
+
+            let absent = run(&mut meter, &unplugged, t0);
+            assert_eq!(absent.len(), 1, "the gap is reported once: {absent:?}");
+            assert!(is_unavailable(&absent[0]));
+            assert_eq!(meter.hydration(), Some(absent[0].clone()));
+
+            let plugged = run(&mut meter, &both, t0 + TICK * 40);
+            assert_eq!(
+                last_level(&plugged),
+                Some((Some("card:usbaudio".to_string()), 2))
+            );
+
+            let pulled = run(&mut meter, &unplugged, t0 + TICK * 80);
+            assert_eq!(last_level(&pulled), None, "{backend:?}: {pulled:?}");
+            assert!(meter.hydration().as_ref().is_some_and(is_unavailable));
+
+            let back = run(&mut meter, &both, t0 + TICK * 120);
+            assert_eq!(
+                last_level(&back),
+                Some((Some("card:usbaudio".to_string()), 2))
+            );
+            assert!(
+                opened
+                    .borrow()
+                    .iter()
+                    .all(|card| card == "hw:CARD=usbaudio"),
+                "the other microphone is never opened: {opened:?}"
+            );
+        }
+    }
+
+    /// The list is a moment behind a pull, and a saved name that is no card is always
+    /// taken as listed. The stream then ends or never opens.
+    #[test]
+    fn a_pick_that_ends_its_stream_while_listed_is_tried_again_and_never_replaced() {
+        const PICK: &str = "hw:CARD=usbaudio";
+        let t0 = Instant::now();
+        let listed = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let factory = two_live_cards().with(PICK, Card::EndsAfterFirstLevel);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+        meter.set_preferred_device(Some(PICK.to_string()));
+
+        meter.tick(&listed, t0);
+        meter.factory.cards.insert(PICK.to_string(), Card::Refused);
+        let gone = run(&mut meter, &listed, t0 + TICK);
+        assert_eq!(last_level(&gone), None, "{gone:?}");
+        assert!(meter.hydration().as_ref().is_some_and(is_unavailable));
         assert_eq!(
-            last_level(&run(&mut absent, &registry, t0)),
-            Some((Some("card:MINI".to_string()), 2)),
-            "a preference for an unplugged card must not silence the meter"
+            opened.borrow().len(),
+            4,
+            "one retry every two seconds over eight seconds: {opened:?}"
         );
+
+        meter
+            .factory
+            .cards
+            .insert(PICK.to_string(), Card::Producing);
+        let back = run(&mut meter, &listed, t0 + TICK * 41);
+        assert_eq!(
+            last_level(&back),
+            Some((Some("card:usbaudio".to_string()), 2))
+        );
+        assert!(!opened.borrow().contains(&"hw:CARD=MINI".to_string()));
+    }
+
+    /// The program opens a pick by its card, its node name or its serial.
+    #[test]
+    fn a_pick_named_by_its_pipewire_node_is_not_missing() {
+        const NODE: &str = "alsa_input.usb-Rode_AI-Micro.analog-stereo";
+        let t0 = Instant::now();
+        let mut registry = registry(&[("a-mini", "MINI")], t0);
+        registry.observe_added(
+            DiscoveredDevice::audio("RODE AI-Micro", "b-usb")
+                .with_alsa_card_id("usbaudio")
+                .with_pipewire_node(PipeWireNodeIdentity {
+                    node_name: Some(NODE.to_string()),
+                    object_serial: Some("71".to_string()),
+                    alsa_card_id: Some("usbaudio".to_string()),
+                    ..PipeWireNodeIdentity::default()
+                }),
+            t0,
+        );
+        registry.flush(t0);
+        for pick in ["hw:CARD=usbaudio", NODE, "71"] {
+            let factory = two_live_cards().with(NODE, Card::Producing);
+            let (mut meter, _) = meter_with_backend(factory, AudioBackend::Pipewire);
+            meter.set_preferred_device(Some(pick.to_string()));
+            assert_eq!(
+                last_level(&run(&mut meter, &registry, t0)),
+                Some((Some("card:usbaudio".to_string()), 2)),
+                "{pick}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_pick_ends_the_previous_microphones_level() {
+        let t0 = Instant::now();
+        let listed = registry(&[("a-mini", "MINI")], t0);
+        let factory = two_live_cards().with(BLUEALSA, Card::Refused);
+        let (mut meter, _) = meter_with_backend(factory, AudioBackend::Pipewire);
+        meter.set_preferred_device(Some("hw:CARD=MINI".to_string()));
+        assert!(last_level(&run(&mut meter, &listed, t0)).is_some());
+
+        meter.set_preferred_device(Some(BLUEALSA.to_string()));
+        let events = run(&mut meter, &listed, t0 + TICK * 40);
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(is_unavailable(&events[0]));
+        assert_eq!(meter.hydration(), Some(events[0].clone()));
     }
 
     /// CeraUI resolves the selector to `hw:CARD=<id>`, but the same card is spelled
