@@ -2321,6 +2321,21 @@ fn live_cameras(engine: &Engine) -> Vec<String> {
     cameras.map(|leg| leg.id.clone()).collect()
 }
 
+/// The stream stands in for a layout of `first` and `second`, which it goes back to later.
+fn store_layout(engine: &Engine, first: &str, second: &str) {
+    let layout = serde_json::json!({"secondary_input_id": second, "layout": "pip-top-right"});
+    let mut inner = engine.inner.lock();
+    let intended = inner.intent.intended.as_mut();
+    let intended = intended.expect("the stream's request");
+    intended.input_id = Some(first.into());
+    intended.composition = Some(serde_json::from_value(layout).unwrap());
+}
+
+fn stored_second(engine: &Engine) -> String {
+    let intended = engine.inner.lock().intent.intended.clone().unwrap();
+    intended.composition.unwrap().secondary_input_id
+}
+
 /// `camera`, still on its port, as discovery lists it under the number of `id`.
 fn numbered(camera: &DiscoveredDevice, id: &str) -> DiscoveredDevice {
     let port = camera.physical_group_id.as_deref().unwrap();
@@ -2439,16 +2454,7 @@ async fn a_stored_layout_keeps_its_second_camera_when_another_gets_its_number() 
     const RENUMBERED: &str = "/dev/video5";
     let fixture = Fixture::new();
     let (engine, [a, c]) = both_lost(&fixture).await;
-    let layout = serde_json::json!({"secondary_input_id": C, "layout": "pip-top-right"});
-    {
-        let mut inner = engine.inner.lock();
-        let intended = inner
-            .intent
-            .intended
-            .as_mut()
-            .expect("the stream's request");
-        intended.composition = Some(serde_json::from_value(layout).unwrap());
-    }
+    store_layout(&engine, A, C);
     let listed = vec![numbered(&a, C), numbered(&c, RENUMBERED)];
     *engine.device_registry_guard() = registry_with_devices(listed);
     let _clock = rebind_clock(&engine);
@@ -2456,10 +2462,84 @@ async fn a_stored_layout_keeps_its_second_camera_when_another_gets_its_number() 
         recovery_pass(&engine);
     }
     assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
-    let intended = engine.inner.lock().intent.intended.clone().unwrap();
-    let second = intended.composition.unwrap().secondary_input_id;
-    assert_eq!(second, RENUMBERED);
+    assert_eq!(stored_second(&engine), RENUMBERED);
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// The first camera of a stored layout is gone, and the stream shows the second one, A,
+/// alone. A and the spare C are lost, and only one of them opens again. That one goes on air
+/// under whatever number it has, and the layout goes on naming A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_stands_in_for_a_layout_shows_the_camera_that_opens() {
+    if !in_own_process(
+        module_path!(),
+        "a_stream_that_stands_in_for_a_layout_shows_the_camera_that_opens",
+    ) {
+        return;
+    }
+    const GONE: &str = "/dev/video9";
+    const RENUMBERED: &str = "/dev/video5";
+    for (case, a_is, c_is, a_opens, new_camera) in [
+        (
+            "C has A's number, A does not open",
+            RENUMBERED,
+            A,
+            false,
+            false,
+        ),
+        (
+            "A has C's number, C does not open",
+            C,
+            RENUMBERED,
+            true,
+            false,
+        ),
+        (
+            "the same, a new camera has A's number",
+            C,
+            RENUMBERED,
+            true,
+            true,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (engine, [a, c]) = both_lost(&fixture).await;
+        store_layout(&engine, GONE, A);
+        let mut listed = vec![numbered(&a, a_is), numbered(&c, c_is)];
+        if new_camera {
+            let port = plug("8-1", "8", "6", "K1L2M3N4O5", true);
+            listed.push(DiscoveredDevice {
+                serial: Some("UVC_Camera_new".into()),
+                ..discovered(A, "8-1", &port)
+            });
+        }
+        let silent = if a_opens { "7-1" } else { "5-1" };
+        a_on_the_bus(|units| units.retain(|unit| unit.port != silent));
+        *engine.device_registry_guard() = registry_with_devices(listed);
+        let clock = rebind_clock(&engine);
+        let opens = opened_ports().len();
+        for _ in 0..12 {
+            recovery_pass(&engine);
+            *clock.lock() += Duration::from_secs(35);
+        }
+        let (on_air, camera) = if a_opens { (a_is, &a) } else { (c_is, &c) };
+        assert_eq!(active_input(&engine).as_deref(), Some(on_air), "{case}");
+        assert_eq!(live_cameras(&engine), [on_air], "{case}");
+        let identity = {
+            let inner = engine.inner.lock();
+            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+            ctx.identities[on_air].clone()
+        };
+        let own = cerastream_core::sources::stable_identity(camera);
+        assert_eq!(identity, own, "{case}");
+        let opened = opened_ports()[opens..].to_vec();
+        assert!(!opened.contains(&Some("8-1")), "{case}: {opened:?}");
+        let still_away = waiting(&engine).0;
+        assert_eq!(still_away.len(), 1, "{case}: {still_away:?}");
+        let second = if a_opens { a_is } else { &still_away[0] };
+        assert_eq!(stored_second(&engine), second, "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
 }
 
 /// Twins have one identity, and here both lost their numbers to other cameras. They still
