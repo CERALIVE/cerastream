@@ -307,9 +307,10 @@ impl SharedPreviewLeg {
         };
         let frame = state.frame.clone();
         let held = state.idle_held.clone();
+        let closed = state.closed.recent().to_vec();
         let previous = state.idle_key.clone();
         let result = parking_lot::MutexGuard::unlocked(state, || {
-            planner.resolve(&id, &frame, held.as_deref(), previous.as_ref())
+            planner.resolve(&id, &frame, held.as_deref(), &closed, previous.as_ref())
         });
         let (key, device) = match result {
             Ok(planned) => planned,
@@ -332,11 +333,13 @@ impl SharedPreviewLeg {
             return state.release_failure();
         }
         let frame = state.frame.clone();
+        let closed = state.closed.recent().to_vec();
         state.opening = (device.usb_attachment.is_some()
             && super::held_devices::releases_v4l2_node(&key.kind))
         .then(|| Box::new(device.clone()));
-        let outcome =
-            parking_lot::MutexGuard::unlocked(state, || planner.open(&key, &device, &frame));
+        let outcome = parking_lot::MutexGuard::unlocked(state, || {
+            planner.open(&key, &device, &frame, &closed)
+        });
         let opened = state.opening.take();
         if let Some(device) = opened.filter(|_| !matches!(outcome, IdleBuildOutcome::Built(..))) {
             state.closed = Closed::new(vec![*device]);

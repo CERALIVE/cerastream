@@ -2,10 +2,13 @@
 //! Discovery lists it again only about half a second later, maybe under another number. It is
 //! plugged in all the time: `list-devices` names it, and a Start in that time can use it.
 
+use super::super::orientation_preview::Mjpeg;
 use super::change_presence::{discovery_lists, listed};
-use super::number_taken::{on_air, open_cameras, streaming, taker, A_NOW, T};
+use super::number_reuse::{behind, newcomer};
+use super::number_taken::{on_air, open_cameras, oriented, streaming, taker, A_NOW, T};
 use super::*;
 use crate::engine::held_devices::Closed;
+use cerastream_core::preview::leg_control::PreviewCapture;
 
 const PORTS: [&str; 2] = ["usb:5-1", "usb:7-1"];
 
@@ -23,7 +26,7 @@ fn request(passthrough: Option<&str>) -> StartParams {
 }
 
 /// The camera at `port` as discovery lists it once it has it back, under `id`.
-fn back(id: &str, port: &str) -> DiscoveredDevice {
+pub(super) fn back(id: &str, port: &str) -> DiscoveredDevice {
     let usb = format!("sys/devices/usb{}/{port}/{port}:1.0", &port[..1]);
     let own = if port == "5-1" { "video2" } else { "video3" };
     DiscoveredDevice {
@@ -48,12 +51,72 @@ fn no_node(id: &str) {
     std::fs::remove_dir_all(class.join(id.trim_start_matches("/dev/"))).unwrap();
 }
 
+/// The record of the cameras that were closed has ended.
+fn record_ends(engine: &Engine) {
+    *engine.inner.lock().closed.lock() = Closed::default();
+}
+
+/// Starts `params`. If the Start waits for discovery, that lists `rows` only then, and the wait
+/// outlasts the record. The answer is whether it waited.
+async fn start_then_list(
+    engine: &Engine,
+    params: StartParams,
+    rows: impl FnOnce() -> Vec<DiscoveredDevice>,
+) -> bool {
+    let (send, waiting) = tokio::sync::oneshot::channel();
+    *engine.listing_wait.lock() = Some(send);
+    let start = engine.start(params);
+    tokio::pin!(start);
+    let early = tokio::select! {
+        reply = &mut start => Some(reply),
+        _ = waiting => None,
+    };
+    let waited = early.is_none();
+    let started = match early {
+        Some(reply) => reply,
+        None => {
+            record_ends(engine);
+            discovery_lists(engine, rows());
+            start.await
+        }
+    };
+    started.expect("the Start streams");
+    waited
+}
+
+/// How discovery can have A and C back while a Start waits, and the node A has then.
+const BACK: [(&str, &str); 8] = [
+    ("A alone", A),
+    ("A alone, under a new number", A_NOW),
+    ("both", A),
+    ("both, A under a new number", A_NOW),
+    ("both, with traded numbers", C),
+    ("both, C on A's number and A under a new one", A_NOW),
+    ("C alone, on A's number", A),
+    ("neither", A),
+];
+
+fn both_back(case: &str) -> Vec<DiscoveredDevice> {
+    let c = |id: &str| h265_only(back(id, "7-1"));
+    let a = |id: &str| back(id, "5-1");
+    match case {
+        "A alone" => vec![a(A)],
+        "A alone, under a new number" => vec![a(A_NOW)],
+        "both" => vec![a(A), c(C)],
+        "both, A under a new number" => vec![c(C), a(A_NOW)],
+        "both, with traded numbers" => vec![c(A), a(C)],
+        "both, C on A's number and A under a new one" => vec![c(A), a(A_NOW)],
+        "C alone, on A's number" => vec![c(A)],
+        _ => vec![],
+    }
+}
+
 /// A stream of A, with C as its backup, that ends long after its Start. Discovery has neither
 /// camera back yet.
 async fn stopped(fixture: &Fixture) -> Arc<Engine> {
     let engine = streaming(fixture, None, true).await;
     discovery_lists(&engine, vec![]);
-    engine.inner.lock().closed = Closed::default();
+    record_ends(&engine);
     engine.stop(None).await.expect("the stream stops");
     engine
 }
@@ -86,43 +149,61 @@ async fn a_start_right_after_a_stop_has_every_camera_again() {
     ) {
         return;
     }
-    for back_as in [Some(A), Some(A_NOW), None] {
+    for (case, node) in BACK {
         let fixture = Fixture::new();
         let engine = stopped(&fixture).await;
+        no_node(A);
         no_node(C);
-        if back_as != Some(A) {
-            no_node(A);
-        }
-        let (send, waiting) = tokio::sync::oneshot::channel();
-        *engine.listing_wait.lock() = Some(send);
-        let start = engine.start(request(None));
-        tokio::pin!(start);
-        let early = tokio::select! {
-            reply = &mut start => Some(reply),
-            _ = waiting => None,
-        };
-        assert!(early.is_none(), "{back_as:?}: {early:?}");
-        // The wait outlasts the record.
-        engine.inner.lock().closed = Closed::default();
-        if let Some(id) = back_as {
-            discovery_lists(&engine, vec![back(id, "5-1")]);
-        }
-        let started = start.await;
-        started.unwrap_or_else(|error| panic!("{back_as:?}: {error:?}"));
-        assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{back_as:?}");
-        assert_eq!(open_ports(&engine), PORTS, "{back_as:?}");
+        let waited = start_then_list(&engine, request(None), || both_back(case)).await;
+        assert!(waited, "{case}");
+        assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+        assert_eq!(open_ports(&engine), PORTS, "{case}");
+        assert_eq!(sorted(&engine), [A, C], "{case}");
         let path = {
             let inner = engine.inner.lock();
             let context = inner.session.as_ref().unwrap().rebind.as_ref();
             context.unwrap().known[A].path.clone()
         };
-        assert_eq!(path.as_deref(), back_as.or(Some(A)), "the node it has now");
+        assert_eq!(path.as_deref(), Some(node), "{case}: the node it has now");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The same with an orientation, which is prepared for the camera before the stream opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_right_after_a_stop_turns_the_camera_it_names() {
+    if !in_own_process(
+        module_path!(),
+        "a_start_right_after_a_stop_turns_the_camera_it_names",
+    ) {
+        return;
+    }
+    let landscape = Some(cerastream_ipc::messages::SourceOrientation::Landscape);
+    let owner = |engine: &Engine| {
+        let params = engine.inner.lock().current_params.clone();
+        params.unwrap().orientation_owner.expect("a turned camera")
+    };
+    for (case, _) in BACK {
+        let fixture = Fixture::new();
+        let engine = oriented(&fixture, landscape).await;
+        let before = owner(&engine);
+        discovery_lists(&engine, vec![]);
+        record_ends(&engine);
+        engine.stop(None).await.expect("the stream stops");
+        no_node(A);
+        no_node(C);
+        let mut params = request(None);
+        params.source_orientation = landscape;
+        start_then_list(&engine, params, || both_back(case)).await;
+        assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+        assert_eq!(owner(&engine), before, "{case}");
         engine.stop(None).await.expect("the stream stops");
     }
 }
 
 /// Another camera got A's number while A was live. Right after the Stop both are listed as they
-/// were, and a Start opens the one it names. It waits for A's new number, but not for ever.
+/// were, and a Start opens the one it names, with the other as its backup. It waits for A's new
+/// number, but not for ever. The other one's name is still good once discovery has A back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_right_after_a_stop_does_not_take_another_camera_for_the_closed_one() {
     if !in_own_process(
@@ -131,43 +212,127 @@ async fn a_start_right_after_a_stop_does_not_take_another_camera_for_the_closed_
     ) {
         return;
     }
-    for (picks_a, relisted) in [(true, true), (true, false), (false, false)] {
-        let fixture = Fixture::new();
-        let engine = streaming(&fixture, None, false).await;
-        let other = taker(&["video/x-h264", "video/x-h265"]);
-        discovery_lists(&engine, vec![other.clone()]);
-        engine.inner.lock().closed = Closed::default();
-        let live = sorted(&engine);
-        engine.stop(None).await.expect("the stream stops");
-        assert_eq!(sorted(&engine), live);
-        assert_eq!((live.len(), live[0].as_str()), (2, A));
-        let (id, port) = if picks_a {
-            (A.to_string(), "5-1")
-        } else {
-            (live[1].clone(), T)
-        };
-        let mut params = request(None);
-        params.input_id = Some(id.clone());
-        let (send, waiting) = tokio::sync::oneshot::channel();
-        *engine.listing_wait.lock() = Some(send);
-        let start = engine.start(params);
-        tokio::pin!(start);
-        let early = tokio::select! {
-            reply = &mut start => Some(reply),
-            _ = waiting => None,
-        };
-        assert_eq!(early.is_none(), picks_a, "{id}: it waits for A only");
-        if relisted {
-            discovery_lists(&engine, vec![other, back(A_NOW, "5-1")]);
+    for kind in ["a new camera", "one that reports nothing"] {
+        for (picks_a, a_is_back) in [
+            (true, "during the wait"),
+            (true, "never"),
+            (false, "never"),
+            (false, "before the Start"),
+        ] {
+            let case = format!("{kind}, picks A: {picks_a}, A is back {a_is_back}");
+            let fixture = Fixture::new();
+            let engine = streaming(&fixture, None, false).await;
+            let other = newcomer(kind);
+            discovery_lists(&engine, vec![other.clone()]);
+            record_ends(&engine);
+            let live = sorted(&engine);
+            engine.stop(None).await.expect("the stream stops");
+            assert_eq!(sorted(&engine), live, "{case}");
+            assert_eq!((live.len(), live[0].as_str()), (2, A), "{case}");
+            let relisted = vec![other.clone(), back(A_NOW, "5-1")];
+            if a_is_back == "before the Start" {
+                discovery_lists(&engine, relisted.clone());
+                assert_eq!(sorted(&engine), [A, A_NOW], "{case}");
+            }
+            let id = if picks_a { A } else { live[1].as_str() };
+            let mut params = request(None);
+            params.input_id = Some(id.into());
+            let during = a_is_back == "during the wait";
+            let rows = || if during { relisted } else { vec![other] };
+            let waited = start_then_list(&engine, params, rows).await;
+            assert_eq!(waited, picks_a, "{case}: it waits for A only");
+            let port = if picks_a { "5-1" } else { T };
+            assert_eq!(on_air(&engine), (id.into(), port.into()), "{case}");
+            assert_eq!(open_ports(&engine), ["usb:5-1", "usb:8-1"], "{case}");
+            assert_eq!(listed(&engine).len(), 2, "{case}");
+            engine.stop(None).await.expect("the stream stops");
         }
-        let started = match early {
-            Some(reply) => reply,
-            None => start.await,
-        };
-        started.unwrap_or_else(|error| panic!("{id}: {error:?}"));
-        assert_eq!(on_air(&engine), (id, port.into()));
-        engine.stop(None).await.expect("the stream stops");
     }
+}
+
+/// Another camera got A's number while A was live. The preview of A, open since before the Stop
+/// or opened right after it, shows A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_right_after_a_stop_shows_the_closed_camera() {
+    if !in_own_process(
+        module_path!(),
+        "a_preview_right_after_a_stop_shows_the_closed_camera",
+    ) {
+        return;
+    }
+    for open_before in [true, false] {
+        let fixture = Fixture::new();
+        let engine = Arc::new(engine_with(&fixture, vec![bench(fixture.root())]));
+        engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+        let preview = |id: &str| engine.preview_leg.activate(Some(id));
+        if open_before {
+            assert_eq!(preview(A), PreviewActivation::Active);
+        }
+        engine.start(request(None)).await.expect("A streams");
+        let other = taker(&["video/x-h264", "video/x-h265"]);
+        discovery_lists(&engine, vec![other]);
+        record_ends(&engine);
+        let name = sorted(&engine).pop().unwrap();
+        let before = opened_ports().len();
+        engine.stop(None).await.expect("the stream stops");
+        assert_eq!(preview(A), PreviewActivation::Active, "{open_before}");
+        assert_eq!(opened_ports()[before..], [Some("5-1")], "{open_before}");
+        // The preview closes a camera too.
+        assert_eq!(preview(&name), PreviewActivation::Active, "{open_before}");
+        assert_eq!(preview(A), PreviewActivation::Active, "{open_before}");
+        let ports = [Some("5-1"), Some(T), Some("5-1")];
+        assert_eq!(opened_ports()[before..], ports, "{open_before}");
+        engine.preview_leg.deactivate();
+    }
+}
+
+/// A is in the preview when an MJPEG camera gets its number. The operator picks that one, which
+/// moves the preview, and presses Start. Discovery has A back by then, and the other camera
+/// under the number alone. The name it was picked by is still good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_picked_in_the_preview_starts_by_its_listed_name() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_picked_in_the_preview_starts_by_its_listed_name",
+    ) {
+        return;
+    }
+    gst::Element::register(None, "v4l2src", gst::Rank::PRIMARY, Mjpeg::static_type()).unwrap();
+    let decoder = gst::ElementFactory::find("jpegdec").unwrap();
+    decoder.set_rank(gst::Rank::PRIMARY);
+    let fixture = Fixture::new();
+    let engine = Arc::new(engine_with(&fixture, vec![bench(fixture.root())]));
+    engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+    let preview = engine.preview_leg.activate(Some(A));
+    assert_eq!(preview, PreviewActivation::Active);
+    let other = taker(&["image/jpeg"]);
+    std::fs::create_dir_all(root().join("dev")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", root().join("dev/video2")).unwrap();
+    let class = root().join("sys/class/video4linux/video2");
+    std::fs::write(class.join("dev"), "1:3\n").unwrap();
+    discovery_lists(&engine, vec![other.clone()]);
+    let name = sorted(&engine).pop().unwrap();
+    assert_eq!(sorted(&engine), [A, &name]);
+    let settings = PreviewCapture {
+        input_mode: Some("mjpeg".into()),
+        resolution: Some("1920x1080".into()),
+        framerate: Some(30.0),
+        ..PreviewCapture::default()
+    };
+    let control = engine.preview_leg_control();
+    let moved = control.open_preview(Some(&name), settings, true);
+    assert_eq!(moved, Some(PreviewActivation::Active));
+    discovery_lists(&engine, vec![other, back(A_NOW, "5-1")]);
+
+    let mut params = request(None);
+    params.input_id = Some(name.clone());
+    params.pipeline = "usb_mjpeg".into();
+    let started = engine.start(params).await;
+    started.expect("the Start streams the picked camera");
+    assert_eq!(active_input(&engine), Some(name.clone()));
+    let open = behind(&engine);
+    assert!(open.contains(&(name, format!("usb:{T}"))), "{open:?}");
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// The preview has C open, so discovery lists A alone.
@@ -249,21 +414,13 @@ async fn a_cameras_microphone_is_not_taken_for_the_camera() {
     discovery_lists(&engine, vec![microphone.clone()]);
     let all = [A, C, microphone.id.as_str()];
     assert_eq!(sorted(&engine), all, "live");
-    engine.inner.lock().closed = Closed::default();
+    record_ends(&engine);
     engine.stop(None).await.expect("the stream stops");
     assert_eq!(sorted(&engine), all, "just closed");
 
-    let (send, waiting) = tokio::sync::oneshot::channel();
-    *engine.listing_wait.lock() = Some(send);
-    let start = engine.start(request(None));
-    tokio::pin!(start);
-    let early = tokio::select! {
-        reply = &mut start => Some(reply),
-        _ = waiting => None,
-    };
-    assert!(early.is_none(), "it waits for the camera: {early:?}");
-    discovery_lists(&engine, vec![microphone, back(A, "5-1")]);
-    start.await.expect("the Start streams A");
+    let rows = || vec![microphone, back(A, "5-1")];
+    let waited = start_then_list(&engine, request(None), rows).await;
+    assert!(waited, "it waits for the camera");
     assert_eq!(on_air(&engine), (A.into(), "5-1".into()));
     assert_eq!(open_ports(&engine), PORTS);
     engine.stop(None).await.expect("the stream stops");
@@ -285,7 +442,8 @@ impl Transport for Refusing {
     fn stop(&self) {}
 }
 
-/// A Start opens each camera once to check it, long before the stream has it.
+/// A Start opens each camera once to check it, long before the stream has it. The spare is
+/// another camera, or the pick is the second input of one USB device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cameras_stay_listed_through_a_start_that_fails() {
     if !in_own_process(
@@ -294,21 +452,32 @@ async fn cameras_stay_listed_through_a_start_that_fails() {
     ) {
         return;
     }
-    let fixture = Fixture::new();
-    let cameras = vec![bench(fixture.root()), h265_camera()];
-    let mut engine = engine_with(&fixture, cameras);
-    fixture.set_transport(&mut engine, Arc::new(Refusing));
-    let engine = Arc::new(engine);
-    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    BUS.lock().as_mut().unwrap().on_connect = Some(Box::new({
-        let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
-        move || {
-            discovery_lists(&engine, vec![]);
-            *seen.lock() = sorted(&engine);
-        }
-    }));
-    let refused = engine.start(request(None)).await;
-    assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(*seen.lock(), [A, C], "while the Start connects");
-    assert_eq!(sorted(&engine), [A, C], "after it failed");
+    for one_device in [false, true] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let (pick, cameras) = if one_device {
+            (A_NOW, vec![a, back(A_NOW, "5-1")])
+        } else {
+            (A, vec![a, h265_camera()])
+        };
+        let mut ids: Vec<_> = cameras.iter().map(|camera| camera.id.clone()).collect();
+        ids.sort();
+        let mut engine = engine_with(&fixture, cameras);
+        fixture.set_transport(&mut engine, Arc::new(Refusing));
+        let engine = Arc::new(engine);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        BUS.lock().as_mut().unwrap().on_connect = Some(Box::new({
+            let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
+            move || {
+                discovery_lists(&engine, vec![]);
+                *seen.lock() = sorted(&engine);
+            }
+        }));
+        let mut params = request(None);
+        params.input_id = Some(pick.into());
+        let refused = engine.start(params).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(*seen.lock(), ids, "while the Start connects");
+        assert_eq!(sorted(&engine), ids, "after it failed");
+    }
 }

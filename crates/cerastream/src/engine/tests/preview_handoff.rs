@@ -132,10 +132,13 @@ fn a_camera_that_gets_the_previewed_ones_number_is_listed_beside_it() {
     assert_eq!(opened_ports(), [Some("5-1")], "still A");
     assert_eq!(preview(&rows[1].1), PreviewActivation::Active);
     assert_eq!(opened_ports(), [Some("5-1"), Some("8-1")]);
-    // Discovery has it under the number alone. The viewer still asks for the name.
+    // The preview has just closed A, which has no number yet.
+    assert_eq!(preview(A), PreviewActivation::Active);
+    assert_eq!(opened_ports()[2..], [Some("5-1")], "A again");
+    // Discovery has the other one under the number alone. The viewer still asks for the name.
     engine.preview_leg.deactivate();
     assert_eq!(preview(&rows[1].1), PreviewActivation::Active);
-    assert_eq!(opened_ports()[1..], [Some("8-1"); 2]);
+    assert_eq!(opened_ports()[3..], [Some("8-1")]);
     engine.preview_leg.deactivate();
 }
 

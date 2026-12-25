@@ -6,7 +6,7 @@ use super::{
 use crate::engine::{
     audio_meter::mode::{meter_mode_for, MeterMode},
     capture::{capture_intent_from_pipeline, network_leg, resolve::sysfs_root, CaptureIntent},
-    held_devices::{attachment_moved, camera_unavailable, listed_as, Closed},
+    held_devices::{attachment_moved, camera_unavailable, keep_name, listed_as, Closed},
     output_size::{measure::SLICE, needs_picture},
     runner::LifecycleGuard,
 };
@@ -66,23 +66,25 @@ impl Engine {
     /// The cameras `params` names that can be told apart. A name nobody has yet, or
     /// whose listed unit had already left, is whatever discovery lists when the graph
     /// is built. While an earlier stream holds the engine, an unlisted camera is not
-    /// worth a wait.
-    fn picks(&self, params: &StartParams) -> Vec<Pick> {
+    /// worth a wait. The other answer is every camera that is here, under the names the picks
+    /// use.
+    fn picks(&self, params: &StartParams) -> (Vec<Pick>, Vec<DiscoveredDevice>) {
+        let open = self.listed_devices();
+        let mut present = self.with_closed(open.clone());
         let opens_a_camera = capture_intent_from_pipeline(&params.pipeline).is_ok_and(|intent| {
             intent != CaptureIntent::TestPattern && network_leg(intent).is_none()
         });
         if !opens_a_camera {
-            return Vec::new();
+            return (Vec::new(), present);
         }
         let fenced = self.inner.lock().start_fenced();
-        let mut open = self.listed_devices();
-        open.retain(|row| row.kind == DeviceKind::Video);
-        let present = self.with_closed(open.clone());
         let second = params.composition.as_ref().map(|c| &c.secondary_input_id);
         let named = params.input_id.iter().chain(second);
-        named
+        let picks = named
             .filter_map(|id| {
-                if let Some(row) = present.iter().find(|row| row.id == *id) {
+                keep_name(&mut present, id);
+                let mut cameras = present.iter().filter(|row| row.kind == DeviceKind::Video);
+                if let Some(row) = cameras.find(|row| row.id == *id) {
                     let closed = listed_as(row, &open.iter().collect::<Vec<_>>()).is_none();
                     return (!attachment_moved(row)).then(|| Pick {
                         row: row.clone(),
@@ -100,7 +102,8 @@ impl Engine {
                     }
                 })
             })
-            .collect()
+            .collect();
+        (picks, present)
     }
 
     /// Lifecycle custody for a fresh Start, with its picks held to the cameras they
@@ -114,8 +117,7 @@ impl Engine {
     ) -> Result<(LifecycleGuard<'_>, Picks), EngineError> {
         let stops = self.inner.lock().untargeted_stops;
         // The wait can outlast the record of a camera that was closed just before.
-        let before = self.present_devices();
-        let mut picks = self.picks(params);
+        let (mut picks, before) = self.picks(params);
         let custody = if picks.iter().all(|pick| pick.listed) {
             self.lifecycle.lock().await
         } else {
@@ -157,13 +159,11 @@ impl Engine {
             custody
         };
         // Its checks and its preview handoff close cameras that no stream has yet.
-        let mut cameras = self.present_devices();
-        cameras.extend(before);
-        let closed = Closed::new(cameras);
+        let closed = Closed::since(before, self.present_devices());
         {
             let mut inner = self.inner.lock();
             inner.start_picks = picks;
-            inner.closed = closed.clone();
+            *inner.closed.lock() = closed.clone();
         }
         Ok((custody, Picks(Arc::clone(&self.inner), closed)))
     }

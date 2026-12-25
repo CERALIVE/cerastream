@@ -3,7 +3,7 @@
 //! one that was closed a moment ago, for as long as that is plugged in. The other camera gets
 //! a name of its own, so both are listed, and either can be picked.
 
-use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevice};
+use cerastream_core::sources::{stable_identity, still_plugged_in, DeviceKind, DiscoveredDevice};
 
 use super::{another_camera, merge_held, renumbered};
 use crate::engine::capture::resolve::sysfs_root;
@@ -56,6 +56,22 @@ pub(super) fn name_apart(
         names.push(name);
     }
     names
+}
+
+/// The name another camera had while its number was taken stays good after that. If no row has
+/// `id`, the one camera it fits gets it again.
+pub(in crate::engine) fn keep_name(rows: &mut [DiscoveredDevice], id: &str) {
+    if rows.iter().any(|row| row.id == id) {
+        return;
+    }
+    let mut named = rows.iter_mut().filter(|row| {
+        let port = row.physical_group_id.as_deref();
+        row.kind == DeviceKind::Video
+            && (port == Some(id) || stable_identity(row).as_deref() == Some(id))
+    });
+    if let (Some(row), None) = (named.next(), named.next()) {
+        id.clone_into(&mut row.id);
+    }
 }
 
 /// `rows` with `cameras`, which the engine has open or has just closed.

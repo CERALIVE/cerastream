@@ -4,6 +4,7 @@
 
 use super::super::orientation_preview::Mjpeg;
 use super::change_presence::{discovery_lists, listed, rebuild, Change};
+use super::closed_camera::back;
 use super::lost_together::{plugged_in, settle};
 use super::number_taken::{on_air, stops_sending, streaming, taker, T};
 use super::*;
@@ -105,7 +106,7 @@ fn released(camera: &DiscoveredDevice, id: &str) -> DiscoveredDevice {
 }
 
 /// The USB port of the camera behind each open ID.
-fn behind(engine: &Engine) -> Vec<(String, String)> {
+pub(super) fn behind(engine: &Engine) -> Vec<(String, String)> {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().unwrap();
     let known = &session.rebind.as_ref().unwrap().known;
@@ -323,9 +324,30 @@ async fn a_camera_replugged_before_it_is_lost_is_listed_once() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// One USB device can have two camera inputs, each with a node. The engine has one open, and
+/// discovery still lists the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_input_of_a_live_camera_stays_listed() {
+    if !in_own_process(
+        module_path!(),
+        "the_other_input_of_a_live_camera_stays_listed",
+    ) {
+        return;
+    }
+    for passthrough in [None, Some("on")] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, passthrough, false).await;
+        discovery_lists(&engine, vec![back("/dev/video5", "5-1")]);
+        let mut cameras = listed(&engine);
+        cameras.sort();
+        assert_eq!(cameras, [A, "/dev/video5"], "{passthrough:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The camera at 8-1 that got A's number: a new one, a twin of A, or one that reports nothing
 /// that tells it from any other.
-fn newcomer(kind: &str) -> DiscoveredDevice {
+pub(super) fn newcomer(kind: &str) -> DiscoveredDevice {
     let mut camera = taker(&["video/x-h264", "video/x-h265"]);
     match kind {
         "a new camera" => {}

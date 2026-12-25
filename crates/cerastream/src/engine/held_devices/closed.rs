@@ -22,7 +22,25 @@ pub(in crate::engine) struct Closed {
     at: Arc<OnceLock<Instant>>,
 }
 
+/// The record of the last stream and the last Start. The idle preview reads it too, and never
+/// takes the engine lock.
+pub(in crate::engine) type SharedClosed = Arc<parking_lot::Mutex<Closed>>;
+
 impl Closed {
+    /// The cameras of `before`, and those that came since. Each has one name, its first.
+    pub(in crate::engine) fn since(
+        before: Vec<DiscoveredDevice>,
+        now: Vec<DiscoveredDevice>,
+    ) -> Self {
+        let mut cameras = before;
+        for row in now {
+            if listed_as(&row, &cameras.iter().collect::<Vec<_>>()).is_none() {
+                cameras.push(row);
+            }
+        }
+        Self::new(cameras)
+    }
+
     pub(in crate::engine) fn new(cameras: Vec<DiscoveredDevice>) -> Self {
         Self {
             cameras,
@@ -62,45 +80,74 @@ impl Inner {
         let mut cameras = session.held_devices();
         cameras.extend(session.reopening_devices());
         // A Start that fails has closed cameras no leg of it has.
-        cameras.extend_from_slice(self.closed.recent());
-        self.closed = Closed::new(cameras);
-        self.closed.clone()
+        let mut closed = self.closed.lock();
+        cameras.extend_from_slice(closed.recent());
+        *closed = Closed::new(cameras);
+        closed.clone()
     }
 }
 
 impl Engine {
-    /// `rows` with the cameras this engine has just closed, but for those the stream knows, or
-    /// had lost before the change that is running. One that is listed again, under whatever
-    /// number, has its row. Only the USB unit discovery verified, read here without the engine
-    /// lock, tells the others from an unplug.
+    /// `rows` [`beside_closed`] ones, but for those the stream knows, or had lost before the
+    /// change that is running.
     pub(in crate::engine) fn with_closed(
         &self,
-        mut rows: Vec<DiscoveredDevice>,
+        rows: Vec<DiscoveredDevice>,
     ) -> Vec<DiscoveredDevice> {
-        let (mut closed, known, lost) = {
+        let (picks, mut closed, known, lost) = {
             let inner = self.inner.lock();
             let known: Vec<_> = match &inner.session {
                 Some(session) => session.known_cameras().cloned().collect(),
                 None => inner.rebuild.known.clone(),
             };
-            let lost = inner.rebuild.lost.clone();
-            (inner.closed.recent().to_vec(), known, lost)
+            let picks = inner.start_picks.iter().filter(|pick| pick.listed);
+            let picks: Vec<_> = picks.map(|pick| pick.row.clone()).collect();
+            let closed = inner.closed.lock().recent().to_vec();
+            (picks, closed, known, inner.rebuild.lost.clone())
         };
         closed.extend(self.preview_leg.closed_device());
-        let root = sysfs_root();
-        for camera in closed.clone() {
-            let own =
-                |known: &DiscoveredDevice| known.id == camera.id || renumbered(known, &camera);
-            if !known.iter().any(own)
-                && lost.iter().all(|(id, _)| *id != camera.id)
-                && !rows.iter().any(|row| renumbered(row, &camera))
-                && attachment_stands(&root, &camera)
-            {
-                rows = beside(rows, &[camera], &closed);
+        let of_the_stream = |camera: &DiscoveredDevice| {
+            let own = |known: &DiscoveredDevice| known.id == camera.id || renumbered(known, camera);
+            lost.iter().any(|(id, _)| *id == camera.id) || known.iter().any(own)
+        };
+        beside_closed(rows, &picks, &closed, of_the_stream)
+    }
+}
+
+/// `rows` with the `closed` cameras and the `picks` of the Start that is running, but for those
+/// to `skip`. Discovery can have one back under another number, and another camera under its
+/// own. A closed one then has its new row, but a pick keeps its name until the stream has it.
+/// Only the USB unit discovery verified, read here, so call it without the engine lock, tells
+/// the others from an unplug.
+pub(in crate::engine) fn beside_closed(
+    mut rows: Vec<DiscoveredDevice>,
+    picks: &[DiscoveredDevice],
+    closed: &[DiscoveredDevice],
+    skip: impl Fn(&DiscoveredDevice) -> bool,
+) -> Vec<DiscoveredDevice> {
+    let root = sysfs_root();
+    let has_its_name = |row: &DiscoveredDevice, camera: &DiscoveredDevice| {
+        row.id == camera.id && !another_camera(row, camera)
+    };
+    for (at, camera) in picks.iter().chain(closed).enumerate() {
+        if skip(camera) || !attachment_stands(&root, camera) {
+            continue;
+        }
+        // The other input of the same USB device has a name of its own in the record.
+        let moved = |row: &DiscoveredDevice| {
+            renumbered(row, camera) && !closed.iter().any(|own| has_its_name(row, own))
+        };
+        if rows.iter().all(|row| !has_its_name(row, camera)) {
+            if let Some(row) = rows.iter_mut().find(|row| moved(row)) {
+                if at >= picks.len() {
+                    continue;
+                }
+                row.id.clone_from(&camera.id);
             }
         }
-        rows
+        rows = beside(rows, std::slice::from_ref(camera), closed);
     }
+    rows
 }
 
 #[cfg(test)]

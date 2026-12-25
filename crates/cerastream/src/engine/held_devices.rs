@@ -50,9 +50,9 @@ use super::{Engine, Inner, Leg, Session};
 mod apart;
 mod closed;
 mod twins;
-pub(super) use apart::beside;
+pub(super) use apart::{beside, keep_name};
 use apart::{name_apart, name_of};
-pub(super) use closed::{listed_as, Closed};
+pub(super) use closed::{beside_closed, listed_as, Closed, SharedClosed};
 pub(super) use twins::StillHere;
 use twins::{without_replugged, Twins};
 
@@ -823,7 +823,7 @@ impl Engine {
     }
 
     /// `present` with the cameras this engine has open, or had a moment ago.
-    fn with_open_devices(&self, present: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    fn with_open_devices(&self, mut present: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
         let (mut held, mut released, mut reopening, known) = {
             let inner = self.inner.lock();
             let known: Vec<_> = inner.known_cameras(&[]).into_iter().cloned().collect();
@@ -851,8 +851,14 @@ impl Engine {
         // USB unit, read here without the engine lock, tells that from an unplug.
         let root = super::capture::resolve::sysfs_root();
         released.retain(|camera| attachment_stands(&root, camera));
+        // One that is open has no node. A row for the node it was opened from is only late, but
+        // the USB device can have another input, with a node of its own.
+        present.retain(|row| {
+            let own = |camera| renumbered(row, camera) && row.path == camera.path;
+            !held.iter().any(own)
+        });
+        let present = drop_renumbered(present, &released);
         held.extend(released);
-        let present = drop_renumbered(present, &held);
         // The next rejoin opens the row discovery has by then, under whatever number.
         reopening.retain(|camera| {
             attachment_stands(&root, camera) && !present.iter().any(|row| renumbered(row, camera))

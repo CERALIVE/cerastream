@@ -105,6 +105,19 @@ adds these cameras to `list-devices` and to the cameras a graph is built from. I
 out what the running stream knows itself. A Start waits for discovery to list a pick that
 was just closed, under whatever number, and opens it by the record if discovery is late.
 
+**A name that was picked stays with its camera until the stream has it.** After a Stop each
+camera gets the first free number, so two can come back with traded ones. For as long as a
+Start runs, its picks (`Inner::start_picks`) own their names in the list too, and another
+camera on such a number gets its own name back, or one of its own. Otherwise the Start would
+drop that one as a backup, and turn the picture by the settings of the wrong camera. The
+idle preview reads the same record (`held_devices::beside_closed`), so it shows the camera
+that `list-devices` names. A name that another camera had only while its number was taken is
+still good for a Start and for the preview after that (`held_devices::keep_name`).
+
+**One USB device can have two camera inputs, each with a node.** Another node on a camera's
+port is not that camera under a new number if the record names it, or if the camera is open
+and was opened from another node.
+
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
 holds nothing once it closes, but its row is still missing then:
