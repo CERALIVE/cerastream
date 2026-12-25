@@ -104,6 +104,41 @@ fn a_previewed_camera_is_listed_until_it_is_unplugged() {
     }
 }
 
+/// Another camera gets the number of the previewed one. Both are listed, the preview stays where
+/// it is, and the other one can be previewed by its listed name.
+#[test]
+fn a_camera_that_gets_the_previewed_ones_number_is_listed_beside_it() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_that_gets_the_previewed_ones_number_is_listed_beside_it",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = engine_with(&fixture, vec![bench(fixture.root())]);
+    engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+    let preview = |id: &str| engine.preview_leg.activate(Some(id));
+    assert_eq!(preview(A), PreviewActivation::Active);
+    let other = super::number_taken::taker(&["video/x-h264"]);
+    *engine.device_registry_guard() = registry_with_devices(vec![other]);
+    let rows = engine.list_devices_result().devices.into_iter();
+    let mut rows: Vec<_> = rows
+        .map(|row| (row.physical_group_id.unwrap(), row.input_id))
+        .collect();
+    rows.sort();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0], ("usb:5-1".into(), A.into()));
+    assert_eq!(preview(A), PreviewActivation::Active);
+    assert_eq!(opened_ports(), [Some("5-1")], "still A");
+    assert_eq!(preview(&rows[1].1), PreviewActivation::Active);
+    assert_eq!(opened_ports(), [Some("5-1"), Some("8-1")]);
+    // Discovery has it under the number alone. The viewer still asks for the name.
+    engine.preview_leg.deactivate();
+    assert_eq!(preview(&rows[1].1), PreviewActivation::Active);
+    assert_eq!(opened_ports()[1..], [Some("8-1"); 2]);
+    engine.preview_leg.deactivate();
+}
+
 /// The viewer opened A, detaching its video node. Only HDMI remains committed.
 fn previewing(fixture: &Fixture) -> (Engine, DiscoveredDevice) {
     let hdmi = hdmi_capture_size::Hdmi::static_type();

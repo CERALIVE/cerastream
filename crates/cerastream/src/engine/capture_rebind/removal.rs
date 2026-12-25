@@ -220,6 +220,7 @@ impl Removal {
             element.set_locked_state(true);
             if let Some(owner) = kept {
                 owner.close(element);
+                owner.identify(element, &self.identity);
             } else if element.set_state(gst::State::Null).is_err()
                 || !matches!(
                     element.state(gst::ClockTime::ZERO),

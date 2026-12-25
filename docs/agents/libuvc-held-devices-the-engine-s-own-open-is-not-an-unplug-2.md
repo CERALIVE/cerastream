@@ -157,10 +157,17 @@ H.264 and MJPEG formats of the camera on air. `merge_held` therefore asks
 what discovery read and gets nothing else. A row without a port does not count as another
 one, because a read that lands while the node goes away finds none. Nor does an identical
 camera on the same port: its formats are the same, and the USB attachment check above
-drops the old one wherever no leg holds it. One number is one row, so while the new
-camera has it, the held one is not in `list-devices`. Unless the new one is the stream's
-own other camera, back after a replug: that one keeps the ID it had, so both are listed,
-and it rejoins under it (`held_devices::OwnIds`,
+drops the old one wherever no leg holds it.
+
+**Both cameras are listed.** One number is one row, and the held camera had none while the
+new one had its number. CeraUI looks for the live camera's identity in the list, so it
+warned that a healthy camera was lost. The number is now the held camera's ID for as long
+as that is plugged in. The new one is listed by its identity, or by its USB port
+(`held_devices::apart`). This also holds for a camera the idle preview has open, between the
+two graphs of a change, and right after a close. No change of the running stream opens the
+new one by itself, not even as a backup. The operator can pick it by the listed name, also
+as a second camera or for the preview. If the new one is the stream's own other camera, back after a replug, it
+keeps the ID it had and rejoins under it (`held_devices::OwnIds`,
 [which ID a camera has](../notes/capture-leg-resilience.md#which-id-a-camera-has)).
 
 **A graph asks for a number and means a camera.** Matched by number, a settings change, its

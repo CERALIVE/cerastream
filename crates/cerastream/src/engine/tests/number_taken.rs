@@ -383,7 +383,7 @@ async fn a_rebuild_keeps_the_replugged_camera_when_another_has_its_number() {
 }
 
 /// The change has closed A, and discovery lists it under a new number, as its own is taken.
-/// Both cameras are plugged in, and `list-devices` names both.
+/// Both cameras are plugged in, and `list-devices` names both, as before the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_lists_the_camera_that_got_a_new_number() {
     if !in_own_process(
@@ -397,17 +397,24 @@ async fn a_change_lists_the_camera_that_got_a_new_number() {
         let engine = streaming(&fixture, None, false).await;
         let other = taker(&["video/x-h264"]);
         discovery_lists(&engine, vec![other.clone()]);
+        let names = |engine: &Engine| -> Vec<_> {
+            let rows = engine.list_devices_result().devices.into_iter();
+            rows.map(|row| (row.input_id, row.physical_group_id.unwrap()))
+                .collect()
+        };
+        let before = names(&engine);
+        assert_eq!(before.len(), 2, "{change:?}");
+        assert!(before.contains(&(A.into(), "usb:5-1".into())), "{change:?}");
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         on_close(opened_ports().len() - 1, {
             let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
             move || {
                 discovery_lists(&engine, vec![other, a_renumbered()]);
-                let rows = engine.list_devices_result().devices;
-                seen.lock().extend(rows.into_iter().map(|row| row.input_id));
+                *seen.lock() = names(&engine);
             }
         });
         rebuild(&engine, change).await;
-        assert_eq!(*seen.lock(), [A, A_NOW], "{change:?}");
+        assert_eq!(*seen.lock(), before, "{change:?}");
         engine.stop(None).await.expect("the stream stops");
     }
 }

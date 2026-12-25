@@ -6,7 +6,7 @@ use cerastream_core::sources::{
     same_physical_group, stable_identity, still_plugged_in, DiscoveredDevice,
 };
 
-use super::{another_camera, taken, without_numbers_of};
+use super::{another_camera, name_apart, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::Engine;
 
@@ -64,9 +64,10 @@ impl StillHere {
 }
 
 impl Engine {
-    /// [`Self::without_takers`] for a recovery pass. It leaves out no camera the stream lost
-    /// itself: [`Self::set_aside_taken`] gives that one its own place, whatever number it has.
-    /// The second answer tells such a camera from its twin.
+    /// `present` for a recovery pass: another camera on the number of one that is still plugged
+    /// in is named apart, so it is no return of that one. A camera the stream lost itself keeps
+    /// the number it has, and [`Self::set_aside_taken`] gives it its own place. The second
+    /// answer tells such a camera from its twin.
     pub(in crate::engine) fn returning_cameras(
         &self,
         present: Vec<DiscoveredDevice>,
@@ -79,7 +80,7 @@ impl Engine {
             let known: Vec<_> = session.known_cameras().cloned().collect();
             (inner.under_own_ids(present), session.lost_cameras(), known)
         };
-        let present = without_replugged(named);
+        let mut present = without_replugged(named);
         let here = StillHere::among(&known, &present);
         let record = |id: &str| known.iter().find(|camera| camera.id == id);
         let own = |row: &DiscoveredDevice| {
@@ -93,6 +94,7 @@ impl Engine {
         let new: Vec<_> = present.iter().filter(|row| !own(row)).cloned().collect();
         let mut taken_from = known.clone();
         taken_from.retain(|camera| taken(&new, camera));
-        (without_numbers_of(&taken_from, present), here)
+        name_apart(&mut present, &taken_from, &known);
+        (present, here)
     }
 }

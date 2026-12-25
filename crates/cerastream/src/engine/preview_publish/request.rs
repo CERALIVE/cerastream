@@ -1,9 +1,11 @@
 use super::*;
 use crate::engine::{
     capture::{self, orientation},
+    held_devices::beside,
     output_size,
     preview_leg::CaptureGeometryStore,
 };
+use cerastream_core::sources::stable_identity;
 use cerastream_core::{graph::config_mapping, preview::leg_control::PreviewCapture};
 use cerastream_ipc::messages::{CaptureDeviceKind, OrientationOwner, SourceOrientation};
 use PreviewSourceFailure::{SourceOrientationUnavailable as Refused, SourceUnavailable};
@@ -40,8 +42,19 @@ impl IdlePlanner {
                 .lock()
                 .map_err(|_| PreviewSourceFailure::PipelineFailed)?,
         );
-        let device = select_idle_device(&cameras, id)
-            .or_else(|_| held.filter(|d| d.id == id).ok_or(SourceUnavailable))?;
+        let held: Vec<_> = held.into_iter().cloned().collect();
+        let mut cameras = beside(cameras, &held, &[]);
+        // The name another camera had while its number was taken stays good after that.
+        if cameras.iter().all(|camera| camera.id != id) {
+            let named = |camera: &&mut DiscoveredDevice| {
+                stable_identity(camera).as_deref() == Some(id)
+                    || camera.physical_group_id.as_deref() == Some(id)
+            };
+            if let Some(camera) = cameras.iter_mut().find(named) {
+                id.clone_into(&mut camera.id);
+            }
+        }
+        let device = select_idle_device(&cameras, id)?;
         if crate::engine::held_devices::attachment_moved(device) {
             return Err(SourceUnavailable);
         }

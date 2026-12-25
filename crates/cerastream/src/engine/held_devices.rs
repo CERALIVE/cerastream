@@ -31,8 +31,7 @@ use std::time::Instant;
 use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
-    stable_identity, still_plugged_in, uvc_device_selector, DiscoveredDevice, InputKind,
-    UVC_SOURCE_FACTORY,
+    stable_identity, uvc_device_selector, DiscoveredDevice, InputKind, UVC_SOURCE_FACTORY,
 };
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::ListDevicesResult;
@@ -45,10 +44,14 @@ use super::capture_resilience::recovery_lanes::should_reset_on_added;
 use super::capture_resilience::{taken_by_another, StartOrigin};
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
+use super::mic_routes::CameraKeys;
 use super::{Engine, Inner, Leg, Session};
 
+mod apart;
 mod closed;
 mod twins;
+pub(super) use apart::beside;
+use apart::{name_apart, name_of};
 pub(super) use closed::{listed_as, Closed};
 pub(super) use twins::StillHere;
 use twins::{without_replugged, Twins};
@@ -261,6 +264,12 @@ impl OwnIds {
             if let Some(id) = own {
                 row.id = id;
             } else if taken.contains(&row.id) || elsewhere(&row) {
+                // One without an identity of its own is known by its USB port.
+                let own = known.iter().find(|own| renumbered(&row, own));
+                if let Some(own) = own.filter(|own| taken.insert(own.id.clone())) {
+                    row.id.clone_from(&own.id);
+                    return Some(row);
+                }
                 let mut names = self.identities.values();
                 let shared = identity.is_some() && names.any(|known| *known == identity);
                 let mut own = known.to_vec();
@@ -269,12 +278,9 @@ impl OwnIds {
                 if shared && !twin {
                     return None;
                 }
-                let name = identity.filter(|_| !shared);
-                let name = name.or_else(|| row.physical_group_id.clone());
-                let mut id = name.unwrap_or_else(|| row.id.clone());
-                while self.identities.contains_key(&id) || !taken.insert(id.clone()) {
-                    id.push('\'');
-                }
+                let used = |id: &String| self.identities.contains_key(id) || taken.contains(id);
+                let id = name_of(&row, shared, used);
+                taken.insert(id.clone());
                 twins.extend(own.into_iter().map(|camera| (id.clone(), camera.clone())));
                 row.id = id;
             }
@@ -609,9 +615,10 @@ impl Engine {
         self.kept_capture.retains(&self.release_keys(device), wait)
     }
 
-    fn release_keys(&self, device: &DiscoveredDevice) -> Vec<String> {
+    fn release_keys(&self, device: &DiscoveredDevice) -> CameraKeys {
         let mut ids = vec![device.id.clone()];
-        if let Some(identity) = stable_identity(device) {
+        let identity = stable_identity(device);
+        if let Some(identity) = &identity {
             let inner = self.inner.lock();
             if let Some(ctx) = inner
                 .session
@@ -626,7 +633,7 @@ impl Engine {
                 );
             }
         }
-        ids
+        CameraKeys { ids, identity }
     }
 
     /// Why a camera open is refused at its entry: busy while an earlier close
@@ -793,37 +800,50 @@ impl Engine {
     }
 
     /// `present` without the cameras that have the number of one the running stream uses, or
-    /// lost, while that one is still plugged in. The kernel gives an open camera's number to
-    /// the next one plugged in, and a graph or a rejoin that asks for the number means the
-    /// stream's camera. Once that is unplugged, whatever has its number takes its place.
-    /// Two cameras of the stream can have traded numbers, so each gets its own ID first.
+    /// lost, while that one is still plugged in, unless `picked` or the running change names
+    /// them as `list-devices` does. The kernel gives an open camera's number to the next one
+    /// plugged in, and a graph or a rejoin that asks for the number means the stream's camera.
+    /// Once that is unplugged, whatever has its number takes its place. Two cameras of the
+    /// stream can have traded numbers, so each gets its own ID first.
     pub(super) fn without_takers(
         &self,
         present: Vec<DiscoveredDevice>,
         picked: &[String],
     ) -> Vec<DiscoveredDevice> {
-        let (named, taken) = {
+        let (named, known, asked) = {
             let inner = self.inner.lock();
-            let named = inner.under_own_ids(present);
-            let known = inner.known_cameras(picked).into_iter();
-            let taken = known.filter(|camera| taken(&named.0, camera)).cloned();
-            let taken: Vec<_> = taken.collect();
-            (named, taken)
+            let known: Vec<_> = inner.known_cameras(picked).into_iter().cloned().collect();
+            let asked = [picked, &inner.rebuild.picked].concat();
+            (inner.under_own_ids(present), known, asked)
         };
-        without_numbers_of(&taken, without_replugged(named))
+        let mut present = without_replugged(named);
+        let named = name_apart(&mut present, &known, &known);
+        present.retain(|row| !named.contains(&row.id) || asked.contains(&row.id));
+        present
     }
 
     /// `present` with the cameras this engine has open, or had a moment ago.
     fn with_open_devices(&self, present: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
-        let (mut held, mut released, mut reopening) = {
+        let (mut held, mut released, mut reopening, known) = {
             let inner = self.inner.lock();
+            let known: Vec<_> = inner.known_cameras(&[]).into_iter().cloned().collect();
             match &inner.session {
                 Some(session) => (
                     session.held_devices(),
                     Vec::new(),
                     session.reopening_devices(),
+                    known,
                 ),
-                None => (Vec::new(), inner.rebuild.held.clone(), Vec::new()),
+                // One the replaced stream had lost is only waited for, as before the change.
+                None => {
+                    let lost = |camera: &DiscoveredDevice| {
+                        let mut lost = inner.rebuild.lost.iter();
+                        lost.any(|(id, _)| *id == camera.id)
+                    };
+                    let held = inner.rebuild.held.iter().cloned();
+                    let (reopening, released) = held.partition(lost);
+                    (Vec::new(), released, reopening, known)
+                }
             }
         };
         // A live change closes its camera and opens it again, and a rejoin or a swap opens
@@ -831,23 +851,19 @@ impl Engine {
         // USB unit, read here without the engine lock, tells that from an unplug.
         let root = super::capture::resolve::sysfs_root();
         released.retain(|camera| attachment_stands(&root, camera));
-        // A row of its own again, unless its old number, where it is listed, is taken.
-        let mut renumbered_from = released.clone();
-        renumbered_from.retain(|camera| !taken(&present, camera));
-        let present = drop_renumbered(present, &renumbered_from);
         held.extend(released);
+        let present = drop_renumbered(present, &held);
         // The next rejoin opens the row discovery has by then, under whatever number.
         reopening.retain(|camera| {
             attachment_stands(&root, camera) && !present.iter().any(|row| renumbered(row, camera))
         });
-        held.extend(reopening);
         // The IDLE preview opens a capture device too, and for a libuvc family it
         // detaches `uvcvideo` exactly like a streaming leg does. It is not a
         // `Session` leg, so `Session::held_devices` cannot see it — without this
         // the camera vanished from `list-devices` for as long as its own preview
         // was on screen, and CeraUI dropped the row.
         held.extend(self.preview_leg.present_device());
-        merge_held(present, &held)
+        merge_held(beside(present, &held, &known), &reopening)
     }
 }
 
@@ -865,8 +881,8 @@ impl Engine {
 /// audio from its ALSA card mid-session.
 ///
 /// A held camera's number is free, though, and the kernel can give it to the next
-/// camera plugged in. That one keeps its own row, with nothing carried into it. A
-/// number names one row, so the held camera has none meanwhile.
+/// camera plugged in. Nothing is carried into the row of that one, and [`beside`]
+/// names it apart first, or the held camera would have no row.
 pub(crate) fn merge_held(
     mut present: Vec<DiscoveredDevice>,
     held: &[DiscoveredDevice],
@@ -913,21 +929,6 @@ fn another_camera(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     let held = camera.physical_group_id.as_deref();
     uvc_device_selector(row) != uvc_device_selector(camera)
         || (port.is_some() && held.is_some() && !same_physical_group(port, held))
-}
-
-/// `present` without the rows on the numbers of those `cameras` that are still plugged in. It
-/// reads the USB ports, so call it without the engine lock.
-fn without_numbers_of(
-    cameras: &[DiscoveredDevice],
-    mut present: Vec<DiscoveredDevice>,
-) -> Vec<DiscoveredDevice> {
-    let root = super::capture::resolve::sysfs_root();
-    for camera in cameras {
-        if still_plugged_in(&root, camera) {
-            present.retain(|row| row.id != camera.id);
-        }
-    }
-    present
 }
 
 /// Whether another camera is listed under `camera`'s number.

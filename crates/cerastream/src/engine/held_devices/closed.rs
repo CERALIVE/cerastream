@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use cerastream_core::sources::{attachment_stands, DiscoveredDevice};
 
-use super::{another_camera, merge_held, renumbered};
+use super::{another_camera, beside, renumbered};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::recovery_lanes::should_reset_on_added;
 use crate::engine::{Engine, Inner, Session};
@@ -69,31 +69,34 @@ impl Inner {
 }
 
 impl Engine {
-    /// `rows` with the cameras this engine has just closed, but for those the stream knows. One
-    /// that is listed again, under whatever number, has its row. Only the USB unit discovery
-    /// verified, read here without the engine lock, tells the others from an unplug.
+    /// `rows` with the cameras this engine has just closed, but for those the stream knows, or
+    /// had lost before the change that is running. One that is listed again, under whatever
+    /// number, has its row. Only the USB unit discovery verified, read here without the engine
+    /// lock, tells the others from an unplug.
     pub(in crate::engine) fn with_closed(
         &self,
         mut rows: Vec<DiscoveredDevice>,
     ) -> Vec<DiscoveredDevice> {
-        let (mut closed, known) = {
+        let (mut closed, known, lost) = {
             let inner = self.inner.lock();
             let known: Vec<_> = match &inner.session {
                 Some(session) => session.known_cameras().cloned().collect(),
                 None => inner.rebuild.known.clone(),
             };
-            (inner.closed.recent().to_vec(), known)
+            let lost = inner.rebuild.lost.clone();
+            (inner.closed.recent().to_vec(), known, lost)
         };
         closed.extend(self.preview_leg.closed_device());
         let root = sysfs_root();
-        for camera in closed {
+        for camera in closed.clone() {
             let own =
                 |known: &DiscoveredDevice| known.id == camera.id || renumbered(known, &camera);
             if !known.iter().any(own)
+                && lost.iter().all(|(id, _)| *id != camera.id)
                 && !rows.iter().any(|row| renumbered(row, &camera))
                 && attachment_stands(&root, &camera)
             {
-                rows = merge_held(rows, &[camera]);
+                rows = beside(rows, &[camera], &closed);
             }
         }
         rows

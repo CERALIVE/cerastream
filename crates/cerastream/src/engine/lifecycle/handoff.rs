@@ -83,7 +83,7 @@ impl Engine {
         named
             .filter_map(|id| {
                 if let Some(row) = present.iter().find(|row| row.id == *id) {
-                    let closed = open.iter().all(|row| row.id != *id);
+                    let closed = listed_as(row, &open.iter().collect::<Vec<_>>()).is_none();
                     return (!attachment_moved(row)).then(|| Pick {
                         row: row.clone(),
                         listed: !closed || fenced,

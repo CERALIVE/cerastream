@@ -1061,7 +1061,7 @@ often the old one of the other. `held_devices::OwnIds` keeps them apart:
 | Live, on the path it was opened by (`CaptureRebindCtx::known`) | The one it has |
 | Lost, back on a number that is the ID of another open camera, or that another returned one keeps as its ID | The one it had |
 | Lost, back on any other number | That number; the stream follows it, as above |
-| Not of this stream, on a number that is the ID of a camera open on another one | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
+| Not of this stream, on a number that is the ID of an open camera, or of one closed a moment ago | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
 | The same, but it reports no identity, or that of one of the stream's cameras | Its USB port, for example `usb:8-1` |
 
 Recovery, `list-devices` and every rebuild name discovery's rows this way, and a camera is

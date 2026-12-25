@@ -3,7 +3,7 @@
 //! plugged in all the time: `list-devices` names it, and a Start in that time can use it.
 
 use super::change_presence::{discovery_lists, listed};
-use super::number_taken::{on_air, open_cameras, streaming, A_NOW};
+use super::number_taken::{on_air, open_cameras, streaming, taker, A_NOW, T};
 use super::*;
 use crate::engine::held_devices::Closed;
 
@@ -117,6 +117,55 @@ async fn a_start_right_after_a_stop_has_every_camera_again() {
             context.unwrap().known[A].path.clone()
         };
         assert_eq!(path.as_deref(), back_as.or(Some(A)), "the node it has now");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Another camera got A's number while A was live. Right after the Stop both are listed as they
+/// were, and a Start opens the one it names. It waits for A's new number, but not for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_right_after_a_stop_does_not_take_another_camera_for_the_closed_one() {
+    if !in_own_process(
+        module_path!(),
+        "a_start_right_after_a_stop_does_not_take_another_camera_for_the_closed_one",
+    ) {
+        return;
+    }
+    for (picks_a, relisted) in [(true, true), (true, false), (false, false)] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, false).await;
+        let other = taker(&["video/x-h264", "video/x-h265"]);
+        discovery_lists(&engine, vec![other.clone()]);
+        engine.inner.lock().closed = Closed::default();
+        let live = sorted(&engine);
+        engine.stop(None).await.expect("the stream stops");
+        assert_eq!(sorted(&engine), live);
+        assert_eq!((live.len(), live[0].as_str()), (2, A));
+        let (id, port) = if picks_a {
+            (A.to_string(), "5-1")
+        } else {
+            (live[1].clone(), T)
+        };
+        let mut params = request(None);
+        params.input_id = Some(id.clone());
+        let (send, waiting) = tokio::sync::oneshot::channel();
+        *engine.listing_wait.lock() = Some(send);
+        let start = engine.start(params);
+        tokio::pin!(start);
+        let early = tokio::select! {
+            reply = &mut start => Some(reply),
+            _ = waiting => None,
+        };
+        assert_eq!(early.is_none(), picks_a, "{id}: it waits for A only");
+        if relisted {
+            discovery_lists(&engine, vec![other, back(A_NOW, "5-1")]);
+        }
+        let started = match early {
+            Some(reply) => reply,
+            None => start.await,
+        };
+        started.unwrap_or_else(|error| panic!("{id}: {error:?}"));
+        assert_eq!(on_air(&engine), (id, port.into()));
         engine.stop(None).await.expect("the stream stops");
     }
 }

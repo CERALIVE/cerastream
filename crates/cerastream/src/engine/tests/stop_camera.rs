@@ -569,10 +569,7 @@ async fn camera_rejoin_starts_no_native_step_after_a_matched_stop() {
     );
     assert!(!cameras.has_leg(&cameras.secondary.id));
     assert!(
-        !cameras
-            .engine
-            .kept_capture
-            .holds(std::slice::from_ref(&cameras.secondary.id)),
+        !cameras.engine.camera_held(&cameras.secondary),
         "the admitted probe never released its camera"
     );
     cameras.retire(&mut observer, parked).await;
