@@ -122,6 +122,8 @@ async fn wait_pad(engine: &Engine, id: &str, expected: (u32, u32, f64)) {
             if let Some(mode) = mode {
                 break mode;
             }
+            // A pass skips the camera while its old connection is still closing.
+            engine.capture_rebind_tick();
             tokio::task::yield_now().await;
         }
     })
