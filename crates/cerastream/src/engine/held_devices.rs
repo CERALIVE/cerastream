@@ -50,6 +50,7 @@ use super::{Engine, Inner, Leg, Session};
 mod closed;
 mod twins;
 pub(super) use closed::{listed_as, Closed};
+pub(super) use twins::StillHere;
 use twins::{without_replugged, Twins};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
@@ -806,33 +807,6 @@ impl Engine {
             let named = inner.under_own_ids(present);
             let known = inner.known_cameras(picked).into_iter();
             let taken = known.filter(|camera| taken(&named.0, camera)).cloned();
-            let taken: Vec<_> = taken.collect();
-            (named, taken)
-        };
-        without_numbers_of(&taken, without_replugged(named))
-    }
-
-    /// [`Self::without_takers`] for a recovery pass. It leaves out no camera the stream lost
-    /// itself: [`Self::set_aside_taken`] gives that one its own place, whatever number it has.
-    pub(super) fn returning_cameras(
-        &self,
-        present: Vec<DiscoveredDevice>,
-    ) -> Vec<DiscoveredDevice> {
-        let (named, taken) = {
-            let inner = self.inner.lock();
-            let Some(session) = &inner.session else {
-                return present;
-            };
-            let named = inner.under_own_ids(present);
-            let lost = session.lost_cameras();
-            let own = |row: &DiscoveredDevice| {
-                let identity = stable_identity(row);
-                let mut others = lost.iter().filter(|(id, _)| *id != row.id);
-                identity.is_some() && others.any(|(_, known)| *known == identity)
-            };
-            let new: Vec<_> = named.0.iter().filter(|row| !own(row)).cloned().collect();
-            let known = session.known_cameras();
-            let taken = known.filter(|camera| taken(&new, camera)).cloned();
             let taken: Vec<_> = taken.collect();
             (named, taken)
         };

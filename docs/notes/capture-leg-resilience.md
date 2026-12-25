@@ -1034,8 +1034,13 @@ is plugged in. It holds for a layout too, before and after its stand-in stream s
 with both cameras lost: when the first camera is unplugged and a third one gets its
 number, the layout comes back with the third one as its primary. The first camera is then
 no longer waited for. Back under another number, it stays off air until the operator picks
-it. A twin that reports the lost camera's serial is taken for that camera, even if it was
-plugged in all along. Any other camera on a number nobody lost takes no place.
+it. A twin that reports the lost camera's serial takes its place too, but only once the lost
+one is unplugged. Until then it is another camera, although discovery gives both one
+identity: it is on another USB port, and the lost one is still on its own
+(`held_devices::StillHere`). This also covers the half second in which discovery misses a
+camera the engine has just closed. A twin that has a leg is a backup like any other, and
+never becomes the operator's pick by its serial while the pick is live or waited for. Any
+other camera on a number nobody lost takes no place.
 
 Two cameras of one layout never take each other's place either. A layout names its cameras
 by number, so every live or stored one follows a camera that `set_aside_taken` renames.

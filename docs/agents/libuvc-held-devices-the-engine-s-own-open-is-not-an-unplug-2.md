@@ -73,8 +73,8 @@ A rejoin has the gap too, once per attempt. It opens the returned camera twice, 
 its probe and for its leg, and no leg holds it before the commit. After a replug on
 the same ROCK, three attempts got no picture and the fourth did, and CeraUI went from
 "detected again" to "source lost" and back each time. `CaptureRebindCtx::reopening`
-records the last rejoin of each USB unit. It is not kept by route: twins report one
-serial, so one route can try both, and a renumbered camera changes its route.
+records the last rejoin of each USB unit. It is not kept by route: once a camera is
+unplugged its route can try a twin of it, and a renumbered camera changes its route.
 `Engine::present_devices` lists the camera from the first open until
 `SELF_CAUSED_ADD_WINDOW_MS` after the rejoin ends, the time in which discovery adding
 it again is still our own doing. Each entry says whether a rejoin or a swap made it, and

@@ -227,11 +227,13 @@ pub(crate) struct RenumberedReturn {
 }
 
 /// Find degraded legs that returned under a different node id, matched by
-/// reboot-stable identity — the renumber case a plain-id reconcile misses.
+/// reboot-stable identity — the renumber case a plain-id reconcile misses. `is_twin` tells
+/// that a listed camera is another one than the lost camera, though their identity is one.
 pub(crate) fn match_renumbered_returns(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
+    is_twin: impl Fn(&str, &str) -> bool,
     probe_due: impl Fn(&str) -> bool,
 ) -> Vec<RenumberedReturn> {
     let mut out = Vec::new();
@@ -246,6 +248,7 @@ pub(crate) fn match_renumbered_returns(
             pid != degraded_id
                 && !degraded_ids.iter().any(|d| d == pid)
                 && psid.as_deref() == Some(want.as_str())
+                && !is_twin(degraded_id, pid)
         });
         if let Some((present_id, _)) = successor {
             out.push(RenumberedReturn {
@@ -276,9 +279,11 @@ pub(crate) fn plan_rejoins(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
+    is_twin: impl Fn(&str, &str) -> bool,
     probe_due: impl Fn(&str) -> bool,
 ) -> Vec<Rejoin> {
-    let mut renumbered = match_renumbered_returns(degraded_ids, present, &identity_of, &probe_due);
+    let mut renumbered =
+        match_renumbered_returns(degraded_ids, present, &identity_of, is_twin, &probe_due);
     renumbered.retain(|r| {
         let own = (r.degraded_id.clone(), identity_of(&r.degraded_id));
         !present.contains(&own)
@@ -853,6 +858,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |id| (id == "/dev/video1").then(|| "usb:19f7:0080".to_string()),
+            |_, _| false,
             |_| true,
         );
         assert_eq!(
@@ -871,6 +877,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |_| Some("usb:19f7:0080".to_string()),
+            |_, _| false,
             |_| true,
         );
         assert!(matches.is_empty(), "a mismatched stable id is not a return");
@@ -935,7 +942,7 @@ mod tests {
         ] {
             let ids: Vec<String> = lost.iter().map(|(id, _)| id.clone()).collect();
             let identity_of = |id: &str| lost.iter().find(|(lost, _)| lost == id)?.1.clone();
-            let planned = plan_rejoins(&ids, &present, identity_of, |_| true);
+            let planned = plan_rejoins(&ids, &present, identity_of, |_, _| false, |_| true);
             let expected: Vec<Rejoin> = expected
                 .into_iter()
                 .map(|(present_id, cleared)| Rejoin {
@@ -945,5 +952,23 @@ mod tests {
                 .collect();
             assert_eq!(planned, expected, "{case}");
         }
+    }
+
+    /// Discovery lists a twin of the lost camera first, or alone.
+    #[test]
+    fn a_twin_is_no_return_of_the_camera_it_is_told_apart_from() {
+        let row = |id: &str| (id.to_string(), Some("a".to_string()));
+        let lost = ["video2".to_string()];
+        let is_twin = |lost: &str, id: &str| (lost, id) == ("video2", "video5");
+        let plan = |present: &[_]| {
+            let identity_of = |_: &str| Some("a".to_string());
+            plan_rejoins(&lost, present, identity_of, is_twin, |_| true)
+        };
+        assert_eq!(plan(&[row("video5")]), []);
+        let own = Rejoin {
+            present_id: "video7".into(),
+            cleared_degraded_id: Some("video2".into()),
+        };
+        assert_eq!(plan(&[row("video5"), row("video7")]), [own]);
     }
 }

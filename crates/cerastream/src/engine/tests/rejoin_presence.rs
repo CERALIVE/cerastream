@@ -191,13 +191,14 @@ async fn a_camera_back_on_the_number_of_a_live_one_keeps_its_id() {
 }
 
 /// Two cameras of one model can report one serial. A pass that finds A tries A alone. Right
-/// after a failed attempt discovery misses A, and the next pass tries the twin it finds. A
-/// is still plugged in meanwhile.
+/// after a failed attempt discovery misses A, and the next pass leaves the twin it finds
+/// alone: A is still plugged in, and listed. Once A is unplugged, the twin is tried for the
+/// same route, and does not keep A listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
+async fn a_twin_is_tried_only_once_the_camera_is_unplugged() {
     if !in_own_process(
         module_path!(),
-        "a_twin_tried_for_the_same_route_does_not_hide_the_camera",
+        "a_twin_is_tried_only_once_the_camera_is_unplugged",
     ) {
         return;
     }
@@ -210,28 +211,33 @@ async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
     };
     discovery_lists(&engine, vec![a, twin.clone()]);
     let probe = opened_ports().len();
-    let seen = Listed::default();
-    BUS.lock().as_mut().unwrap().on_open = Some(Box::new({
+    on_open({
         let engine = Arc::clone(&engine);
         move || discovery_lists(&engine, vec![twin])
-    }));
-    on_close(probe, {
-        let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
-        move || {
-            BUS.lock().as_mut().unwrap().silence_next_decoder = true;
-            on_close(probe + 1, move || {
-                BUS.lock().as_mut().unwrap().on_open = Some(Box::new(move || {
-                    discovery_lists(&engine, vec![]);
-                    let cameras = listed(&engine);
-                    seen.lock().push(("trying the twin", cameras));
-                }));
-            });
-        }
+    });
+    on_close(probe, || {
+        BUS.lock().as_mut().unwrap().silence_next_decoder = true;
     });
     recovery_pass(&engine);
     assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
     recovery_pass(&engine);
-    let expected = [A, "/dev/video5"].map(str::to_string).to_vec();
+    assert_eq!(opened_ports()[probe..], [Some("5-1"); 2], "A is plugged in");
+    let mut cameras = listed(&engine);
+    cameras.sort();
+    assert_eq!(cameras, [A, "/dev/video5"]);
+
+    unplug_a();
+    let seen = Listed::default();
+    on_open({
+        let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
+        move || {
+            discovery_lists(&engine, vec![]);
+            let cameras = listed(&engine);
+            seen.lock().push(("trying the twin", cameras));
+        }
+    });
+    recovery_pass(&engine);
+    let expected = vec!["/dev/video5".to_string()];
     assert_eq!(*seen.lock(), [("trying the twin", expected)]);
     engine.stop(None).await.expect("the stream stops");
 }

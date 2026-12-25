@@ -4,11 +4,13 @@
 //! one in its place while it is plugged in.
 
 use super::change_presence::{discovery_lists, rebuild, run_queued, Change};
+use super::lost_together::settle;
 use super::*;
 
 pub(in crate::engine::tests) const T: &str = "8-1";
 /// A's node once the engine has closed A: its own number is taken.
 pub(super) const A_NOW: &str = "/dev/video4";
+const TWIN: &str = "/dev/video5";
 
 /// The other camera, at 8-1 under A's number, with the formats discovery has read so far.
 pub(in crate::engine::tests) fn taker(formats: &[&str]) -> DiscoveredDevice {
@@ -207,6 +209,77 @@ async fn a_camera_the_rebuild_cannot_open_is_waited_for_not_replaced() {
         assert_eq!(active_input(&engine).as_deref(), Some(A_NOW));
         engine.stop(None).await.expect("the stream stops");
     }
+}
+
+/// A twin of A, which reports A's serial, on its own port and number.
+fn twin() -> DiscoveredDevice {
+    DiscoveredDevice {
+        serial: Some("UVC_Camera_video2".into()),
+        ..discovered(TWIN, "6-1", &plug("6-1", "6", "9", SERIAL, false))
+    }
+}
+
+/// Discovery misses A just after the engine has closed it, and then its twin looks like A under
+/// a new number. It is not, while A is plugged in. Once A is unplugged, the twin takes over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_replaces_a_lost_camera_only_once_it_is_unplugged() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_replaces_a_lost_camera_only_once_it_is_unplugged",
+    ) {
+        return;
+    }
+    for change in [None, Some(Change::Apply), Some(Change::Automatic)] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, true).await;
+        lose_a(&engine);
+        discovery_lists(&engine, vec![twin()]);
+        recovery_pass(&engine);
+        if let Some(change) = change {
+            rebuild(&engine, change).await;
+        }
+        let clock = rebind_clock(&engine);
+        recovery_pass(&engine);
+        assert!(!opened_ports().contains(&Some("6-1")), "{change:?}");
+        assert_eq!(active_input(&engine).as_deref(), Some(C), "{change:?}");
+        assert_eq!(waiting(&engine).0, [A], "{change:?}");
+
+        unplug_a();
+        recovery_pass(&engine);
+        *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+        recovery_pass(&engine);
+        assert_eq!(on_air(&engine), (TWIN.into(), "6-1".into()), "{change:?}");
+        assert!(waiting(&engine).0.is_empty(), "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A and C hang, and a twin of C gets A's number. It replaces neither of them. Once A is
+/// unplugged it replaces A, not C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, true).await;
+    lose_a(&engine);
+    stops_sending(&engine, C);
+    let twin = DiscoveredDevice {
+        serial: Some("UVC_Camera_video3".into()),
+        ..discovered(A, T, &plug(T, "8", "6", "Z9Y8X7W6V5", false))
+    };
+    discovery_lists(&engine, vec![twin]);
+    settle(&engine);
+    assert!(!opened_ports().contains(&Some(T)), "both are plugged in");
+    unplug_a();
+    settle(&engine);
+    assert_eq!(on_air(&engine), (A.into(), T.into()));
+    assert_eq!(waiting(&engine).0, [C]);
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// A stopped sending and the backup is on air. No change and no pass puts the camera that

@@ -38,7 +38,7 @@ use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
     attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
-    releases_v4l2_node, Opener, Reopening,
+    releases_v4l2_node, Opener, Reopening, StillHere,
 };
 use super::mic_routes::CaptureRelease;
 use super::output_size::measure::{InputSlot, SLICE};
@@ -713,7 +713,7 @@ impl Engine {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
-        let registry = self.returning_cameras(registry);
+        let (registry, still_here) = self.returning_cameras(registry);
         self.retry_removals(&registry);
 
         let read = {
@@ -727,7 +727,7 @@ impl Engine {
             read.poll();
         }
         let mut edits = CameraEdits::default();
-        let (mut notices, work) = self.plan_rebind_tick(registry, &mut edits);
+        let (mut notices, work) = self.plan_rebind_tick(registry, &still_here, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {
             // Before the check that the stream still wants the job: a pick that comes after
@@ -761,6 +761,7 @@ impl Engine {
     fn plan_rebind_tick(
         &self,
         registry: Vec<DiscoveredDevice>,
+        still_here: &StillHere,
         edits: &mut CameraEdits,
     ) -> (Vec<Event>, Vec<RebindJob>) {
         let mut notices: Vec<Event> = Vec::new();
@@ -849,7 +850,7 @@ impl Engine {
                 session.plan_failover(edits);
             }
 
-            self.set_aside_taken(&mut inner, &present);
+            self.set_aside_taken(&mut inner, &present, still_here);
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
@@ -879,6 +880,11 @@ impl Engine {
                 &session.degraded_inputs,
                 &present_identity,
                 |id| session.remembered_identity(id),
+                |id, row| {
+                    let own = session.rebind.as_ref().and_then(|ctx| ctx.known.get(id));
+                    let mut rows = present.iter().filter(|device| device.id == row);
+                    rows.any(|device| still_here.tells_apart(own, device))
+                },
                 |id| {
                     session
                         .rebind
@@ -1033,8 +1039,13 @@ impl Session {
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
-        // Another one with its serial does not replace the pick while that is live.
-        if device.id != intent.id && self.legs.iter().any(|leg| leg.id == intent.id) {
+        // Another one with its serial does not replace the pick while that is live or waited
+        // for. The commit of a rejoin ends the wait, also for a camera that replaces it.
+        let mut waiting = self.degraded_inputs.iter();
+        let mut legs = self.legs.iter();
+        if device.id != intent.id
+            && (legs.any(|leg| leg.id == intent.id) || waiting.any(|id| *id == intent.id))
+        {
             return false;
         }
         if !self

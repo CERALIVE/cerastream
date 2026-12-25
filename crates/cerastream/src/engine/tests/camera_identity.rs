@@ -2657,7 +2657,7 @@ fn a_rejoin_takes_the_first_row_discovery_cannot_tell_apart() {
         ("/dev/video6".to_string(), identity()),
     ];
     assert_eq!(
-        plan_rejoins(&lost, &twins, |_| identity(), |_| true),
+        plan_rejoins(&lost, &twins, |_| identity(), |_, _| false, |_| true),
         [Rejoin {
             present_id: "/dev/video5".into(),
             cleared_degraded_id: Some(A.into()),

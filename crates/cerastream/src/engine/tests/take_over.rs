@@ -57,6 +57,34 @@ fn a_twin_that_returns_as_the_backup_does_not_replace_the_live_pick() {
     assert_eq!(session.active, "a-cam");
 }
 
+/// The pick's twin dropped out and is back, as the second backup. When the pick stops sending,
+/// the first backup is on air, and stays there. The pick is still the pick once it is back.
+#[test]
+fn a_twin_among_the_backups_does_not_become_the_pick() {
+    let pick = |id: &str| unit(id, "FIRST", "1-1");
+    let backup = || unit("b-cam", "SECOND", "1-2");
+    let twin = || unit("c-cam", "FIRST", "1-3");
+    let mut matrix = Matrix::streaming(vec![pick("a-cam"), backup(), twin()], "a-cam");
+    let (start, clock) = matrix.clock();
+    matrix.registry(vec![pick("a-cam"), backup()]);
+    matrix.registry(vec![pick("a-cam"), backup(), twin()]);
+    let active = |matrix: &Matrix| {
+        let inner = matrix.engine.inner.lock();
+        inner.session.as_ref().unwrap().active.clone()
+    };
+    *matrix.engine.device_registry.lock().unwrap() = registry(vec![backup(), twin()]);
+    matrix.error("a-cam");
+    for dwells in [1, 2] {
+        matrix.tick_at(start, &clock, dwells * REPROMOTE_DWELL_MS);
+    }
+    assert_eq!(active(&matrix), "b-cam", "the pick is waited for");
+    matrix.registry(vec![backup(), twin(), pick("d-cam")]);
+    for dwells in [3, 4] {
+        matrix.tick_at(start, &clock, dwells * REPROMOTE_DWELL_MS);
+    }
+    assert_eq!(active(&matrix), "d-cam", "the pick is back");
+}
+
 /// The pick is back under a new number. Any other camera can get the old one, so nothing the
 /// stream stored may still name it.
 #[test]
