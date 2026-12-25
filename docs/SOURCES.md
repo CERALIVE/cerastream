@@ -159,6 +159,10 @@ source→sink probe, the PipeWire probe negotiates through `audioconvert`,
 this avoids the real-hardware PAUSED stall of a bare `pipewiresrc → fakesink` graph.
 An explicit selection that has no live node still fails within the same bound with
 the existing `audio-device-unavailable:` prefix; it never opens another microphone.
+Neither does one that is gone while the registry still lists it: the program's streams set
+`node.dont-fallback` and `node.dont-move`, so WirePlumber ends a stream whose target is
+missing instead of linking it to the default input. The leg then stays on silence and is
+rebuilt as described next.
 Device-to-silence failover, the three-second rebuild cadence, and sticky recovery
 behavior are shared across both backends. After a registry-confirmed removal, a rebuilt
 device leg must deliver a fresh buffer before it can be selected again; the switch pad's
