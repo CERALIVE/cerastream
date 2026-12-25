@@ -116,7 +116,7 @@ fn dual_format(avc: [(u32, u32); 2]) -> DiscoveredDevice {
     camera
 }
 
-fn rig(fixture: &Fixture, avc: [(u32, u32); 2]) -> Arc<Engine> {
+pub(super) fn rig(fixture: &Fixture, avc: [(u32, u32); 2]) -> Arc<Engine> {
     gst::Element::register(
         None,
         UVC_SOURCE_FACTORY,

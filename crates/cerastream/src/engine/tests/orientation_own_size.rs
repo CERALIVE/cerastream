@@ -1,0 +1,139 @@
+//! A USB camera that has none of the sizes a stream can be set to, as one with only 4:3
+//! sizes. No orientation is saved. Read what its source sends, not what the settings say.
+use super::*;
+
+fn rig(fixture: &Fixture, sizes: &'static [(u32, u32)]) -> Arc<Engine> {
+    OWN.set(sizes).unwrap();
+    // The requested sizes link as on a real source. The camera itself refuses them.
+    record_sizes(&[sizes, &[(1920, 1080), (1280, 720), (852, 480)]].concat());
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    *engine.device_registry_guard() = registry_with(device("front", "serial-A", sizes));
+    Arc::new(engine)
+}
+
+async fn start_at(engine: &Arc<Engine>, resolution: &str, choice: serde_json::Value) {
+    let mut start = json!({"pipeline":"v4l_mjpeg","picture_shape":null,"resolution":resolution});
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(choice.as_object().unwrap().clone());
+    launch_as(engine, start).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_only_four_by_three_sizes_starts_at_one_of_them() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, &[(1440, 1080), (960, 720)]);
+    for (resolution, choice, size, output) in [
+        ("1920x1080", json!({}), (1440, 1080), "1920x1080"),
+        ("1280x720", json!({}), (960, 720), "1280x720"),
+        // Without a pick, the first camera is the chosen one.
+        (
+            "1280x720",
+            json!({"pipeline":"auto","input_id":null}),
+            (960, 720),
+            "1280x720",
+        ),
+        (
+            "1920x1080",
+            json!({"picture_shape":"match-feed"}),
+            (1440, 1080),
+            "1440x1080",
+        ),
+        // Smaller than every size it has: the picture is scaled down.
+        ("852x480", json!({}), (960, 720), "852x480"),
+    ] {
+        eprintln!("own size: {resolution} {choice}");
+        start_at(&engine, resolution, choice).await;
+        check_output(&engine, "front", size, output).await;
+        engine.stop(None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_only_four_by_three_sizes_follows_a_change_and_a_replug() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, &[(1440, 1080), (960, 720)]);
+    start_at(&engine, "1920x1080", json!({})).await;
+    for (resolution, size) in [("1280x720", (960, 720)), ("1920x1080", (1440, 1080))] {
+        let result = engine
+            .change_config(serde_json::from_value(json!({"resolution":resolution})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+        check_output(&engine, "front", size, resolution).await;
+    }
+    *engine.device_registry_guard() = registry_with_devices(vec![]);
+    engine.capture_rebind_tick();
+    assert!(matrix::pad(&engine, "front").is_none());
+    *engine.device_registry_guard() =
+        registry_with(device("front", "serial-A", OWN.get().unwrap()));
+    engine.settled_rebind_tick();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while matrix::pad(&engine, "front").is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the camera came back");
+    check_output(&engine, "front", (1440, 1080), "1920x1080").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// One of its sizes can be set, so asking for another is a mistake that must show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_one_standard_size_is_still_refused_at_another() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, &[(1440, 1080), (1280, 720)]);
+    let refused = engine
+        .start(
+            serde_json::from_value(json!({
+                "pipeline":"v4l_mjpeg","input_id":"front","resolution":"1920x1080","framerate":30,
+                "video_passthrough":"off","audio":{"mode":"none"},
+                "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+                "bitrate":{"min_bitrate":500,"max_bitrate":3000,"balancer":"fixed"}
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(EngineError::CaptureUnavailable { .. })),
+        "{refused:?}"
+    );
+    start_at(&engine, "1280x720", json!({})).await;
+    check_output(&engine, "front", (1280, 720), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The size goes by the format the camera is opened in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_only_four_by_three_sizes_in_h264_keeps_1080p_in_mjpeg() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = family::rig(&fixture, [(1440, 1080), (960, 720)]);
+    for (choice, media, size) in [
+        (json!({"pipeline":"auto"}), "video/x-h264", (1440, 1080)),
+        (
+            json!({"pipeline":"auto","input_mode":"mjpeg"}),
+            "image/jpeg",
+            (1920, 1080),
+        ),
+    ] {
+        start_at(&engine, "1920x1080", choice).await;
+        let (opened, w, h, _) = matrix::pad(&engine, "front").unwrap();
+        assert_eq!((opened.as_str(), w, h), (media, size.0, size.1));
+        engine.stop(None).await.unwrap();
+    }
+}
