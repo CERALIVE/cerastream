@@ -1125,6 +1125,56 @@ async fn a_change_right_after_a_hub_drop_keeps_the_place_of_the_one_that_is_gone
     }
 }
 
+/// A hub drops the camera on air and its backup, and a third camera has the number of the backup.
+/// The stream that is built then opens the third one, but the backup keeps its place. It is not
+/// taken for the picked camera when it is back first, and that one is on air again once it is back
+/// at another port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_whose_number_another_camera_has_keeps_its_place() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_whose_number_another_camera_has_keeps_its_place",
+    ) {
+        return;
+    }
+    for (passes, change) in [(true, false), (true, true), (false, true)] {
+        let case = format!("passes through: {passes}, a change: {change}");
+        let fixture = Fixture::new();
+        let engine = if passes {
+            passing_through_with_a_twin(&fixture).await
+        } else {
+            encoding_with_a_twin(&fixture).await
+        };
+        unplug_a();
+        unplug_c();
+        let third = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+        let third = DiscoveredDevice {
+            serial: Some("UVC_Camera_other".into()),
+            ..discovered(C, "8-1", &third)
+        };
+        discovery_lists(&engine, vec![third]);
+        if change {
+            rebuild(&engine, Change::Apply).await;
+        } else {
+            passthrough_fails(&engine).await;
+        }
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "8-1", "{case}");
+        assert_eq!(waiting(&engine).0.len(), 2, "{case}");
+        plug("7-1", "7", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video7", "7-1")]);
+        settle(&engine);
+        assert_eq!(waiting(&engine).0.len(), 1, "{case}");
+        plug("3-1", "3", "8", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video5", "3-1")]);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "3-1", "{case}");
+        assert_eq!(open_cameras(&engine).len(), 3, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The backup is unplugged while its twin is passed through, and that one is unplugged later. Both
 /// are back, the backup at its own port with the picked number, and each is itself. If the backup
 /// is back alone, it counts as the picked one, but the other one is opened too once it is back. A
@@ -1546,6 +1596,76 @@ async fn a_third_camera_on_the_picked_number_is_a_backup_once_passthrough_ends()
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// The camera that is passed through is replugged at another port, and another one has the number
+/// that was picked. The engine or a change notices only then. The other one is a backup, and the
+/// picked camera is on air again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_camera_is_the_pick_although_a_third_one_has_its_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_moved_camera_is_the_pick_although_a_third_one_has_its_number",
+    ) {
+        return;
+    }
+    // The engine never adapts a stream that is passed through.
+    for change in [None, Some(Change::Apply)] {
+        let fixture = Fixture::new();
+        let engine = passing_through_with_a_twin(&fixture).await;
+        let third = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+        let third = DiscoveredDevice {
+            serial: Some("UVC_Camera_other".into()),
+            ..discovered(A, "8-1", &third)
+        };
+        unplug_a();
+        plug("3-1", "3", "8", SERIAL, false);
+        let cameras = || {
+            let a = same_serial("/dev/video6", "3-1");
+            vec![same_serial(C, "7-1"), third.clone(), a]
+        };
+        discovery_lists(&engine, cameras());
+        match change {
+            None => passthrough_fails(&engine).await,
+            Some(change) => rebuild(&engine, change).await,
+        }
+        discovery_lists(&engine, cameras());
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "3-1", "{change:?}");
+        assert_eq!(open_cameras(&engine).len(), 3, "{change:?}");
+        assert!(waiting(&engine).0.is_empty(), "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The camera that was passed through is away. The stream has a size it cannot pass through, then
+/// the old one again, and the change after that is undone. The backup that was on air all the time
+/// is still no pick, and the picked camera is passed through once it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_undone_after_passthrough_ended_does_not_pass_the_backup_through() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_undone_after_passthrough_ended_does_not_pass_the_backup_through",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    unplug_a();
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    for size in ["852x480", "1920x1080"] {
+        let change = serde_json::json!({ "resolution": size });
+        let change = engine.change_config(serde_json::from_value(change).unwrap());
+        change.await.expect("the change runs");
+        settle(&engine);
+    }
+    refused_change(&engine).await;
+    assert_eq!(on_air(&engine).1, "7-1");
+    assert_eq!(waiting(&engine).0, [A]);
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// A change to a size that no camera sends, which is undone.
 async fn refused_change(engine: &Arc<Engine>) {
     let refused = serde_json::json!({ "resolution": "1280x720" });
@@ -1570,13 +1690,22 @@ fn unplug(port: &str) {
 
 /// A is passed through, and C has its identity. Discovery lists neither.
 async fn passing_through_with_a_twin(fixture: &Fixture) -> Arc<Engine> {
+    with_a_twin(fixture, Some("on")).await
+}
+
+/// The same, but A is encoded, so C is open too.
+async fn encoding_with_a_twin(fixture: &Fixture) -> Arc<Engine> {
+    with_a_twin(fixture, None).await
+}
+
+async fn with_a_twin(fixture: &Fixture, passthrough: Option<&str>) -> Arc<Engine> {
     let a = bench(fixture.root());
     let c = c_like(&a);
     let engine = Arc::new(engine_with(fixture, vec![a, c]));
-    let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
     params.input_id = Some(A.into());
     let started = engine.start(params.clone()).await;
-    started.expect("the Start passes A through");
+    started.expect("the Start streams A");
     engine.force_known_good(params);
     discovery_lists(&engine, vec![]);
     engine

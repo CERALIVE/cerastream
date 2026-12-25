@@ -346,8 +346,11 @@ impl Bench {
                     || alone
             });
         }
+        let pick_is_there = self.cameras[self.pick].plugged;
         for camera in self.cameras.iter_mut().filter(|camera| camera.plugged) {
             (camera.seen, camera.listed) = (camera.port, true);
+            // Listed beside the pick, it is known from now on.
+            camera.left &= !pick_is_there;
         }
     }
 

@@ -369,20 +369,15 @@ impl Engine {
             let own = returns.place_of(id).filter(|own| own != id);
             own.is_some_and(|own| waiting.iter().any(|id| id == own))
         });
-        for (id, own) in &taken {
-            let Some(identity) = own else {
-                continue;
-            };
+        for (id, _) in taken.iter().filter(|(_, own)| own.is_some()) {
             let session = inner.session.as_mut();
             let Some(session) = session.filter(|session| !session.picture.removals.holds(id))
             else {
                 continue;
             };
-            // Twins have one identity, and each keeps its own place in the line.
-            let mut aside = identity.clone();
-            while session.cameras.is_lost(&aside) {
-                aside.push('\'');
-            }
+            let Some(aside) = session.cameras.name_aside(id, &[]) else {
+                continue;
+            };
             session.rename_waiting(id, &aside);
             returns.rename(id, &aside);
             self.move_layout(inner, id, &aside);

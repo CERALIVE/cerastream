@@ -1080,10 +1080,16 @@ starts or ends either.
 
 A place never goes away in a change. Every camera of the stream that the new graph does not open
 is waited for (`Engine::split_lost`), also if the change runs before the engine has noticed that it
-is gone. Only another camera that takes its place ends that.
+is gone. If another camera has its number by then, it waits under its identity instead
+(`StreamCameras::set_aside`). Only the picked camera can lose its place there, to the camera that
+got its number. The place also knows the USB port
+where discovery lists its camera now, before that is open again (`Engine::see`, in every recovery
+pass and before every change). So a backup that is back at another port is not taken for the picked
+camera if that one is unplugged a moment later. While both are away, nothing can tell, and nothing
+is noted.
 
 A passthrough stream has only its own camera open. The cameras with the same identity that were
-plugged in beside it have a place too (`Engine::see_beside`, at the Start and in every recovery
+plugged in beside it have a place too (`Engine::see`, at the Start and in every recovery
 pass). One that is unplugged keeps its place. If the passed through camera is gone later too, a
 single camera at that port can be either, and counts as the picked one; if both are back, the port
 tells. The stream that stands in opens them as backups, or waits for them. One

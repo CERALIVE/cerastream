@@ -8,7 +8,9 @@ use cerastream_ipc::events::{FailoverRatePolicy, TransitionKind};
 use cerastream_ipc::messages::VideoPassthrough;
 
 pub(super) struct Route {
-    pub previous: StartParams,
+    previous: StartParams,
+    /// The camera of `previous` once a refused change is undone.
+    goes_back_to: Option<String>,
     same_family: bool,
     previous_origin: Option<ActiveIntent>,
     preset_owner: Option<String>,
@@ -149,6 +151,7 @@ pub(super) fn select(
         (None, None)
     };
     let mut previous = running.clone();
+    let mut goes_back_to = previous.input_id.clone();
     // switch-input changes the pad without rebuilding current_params.
     if session
         .legs
@@ -156,8 +159,10 @@ pub(super) fn select(
         .any(|leg| leg.is_capture && leg.id == session.active)
     {
         previous.input_id = Some(session.active.clone());
+        goes_back_to = Some(session.goes_back_to(&previous).to_owned());
     }
     Ok(Some(Route {
+        goes_back_to,
         unconfirmed,
         limit,
         implicit,
@@ -203,6 +208,14 @@ impl Route {
     /// The next graph keeps the backup on air, and the operator's pick stays.
     pub(super) fn stands_in(&self) -> bool {
         self.retain
+    }
+
+    /// The settings that run again if the change is refused.
+    pub(super) fn goes_back_to(&self) -> StartParams {
+        StartParams {
+            input_id: self.goes_back_to.clone(),
+            ..self.previous.clone()
+        }
     }
 
     pub(super) fn is_recovering(&self) -> bool {

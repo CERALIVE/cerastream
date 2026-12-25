@@ -336,6 +336,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     if cancel.load(Ordering::SeqCst) || engine.lifecycle_jobs.check_open().is_err() {
         return;
     }
+    engine.see_now();
     // A stop() may have won the lifecycle race while we waited for it.
     let on_air = {
         let mut inner = engine.inner.lock();

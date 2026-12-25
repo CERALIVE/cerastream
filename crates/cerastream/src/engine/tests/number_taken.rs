@@ -937,6 +937,53 @@ async fn a_twin_that_returns_during_a_change_keeps_its_own_place() {
     }
 }
 
+/// One of two twins hung. It is back at another port, and discovery lists it while the other one is
+/// still there. That one is unplugged before the first one is open again, and is back later. Each of them
+/// is itself: the picked one is on air, and the other one does not take its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_listed_at_another_port_is_itself_when_the_other_one_leaves() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_listed_at_another_port_is_itself_when_the_other_one_leaves",
+    ) {
+        return;
+    }
+    let sees = [None, Some(Change::Apply), Some(Change::Automatic)];
+    for (pick, change) in sees.into_iter().flat_map(|own| [(A, own), (C, own)]) {
+        let case = format!("pick {pick}, {change:?}");
+        let fixture = Fixture::new();
+        let engine = with_a_twin(&fixture, pick).await;
+        let running = engine.inner.lock().current_params.clone().unwrap();
+        engine.force_known_good(running);
+        // The engine tries it again later each time, so it is not open at once when it is back.
+        a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+        stops_sending(&engine, C);
+        discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+        settle(&engine);
+        unplug_c();
+        plug("9-1", "9", "8", SERIAL, false);
+        let moved = || same_serial("/dev/video5", "9-1");
+        discovery_lists(&engine, vec![moved()]);
+        match change {
+            None => recovery_pass(&engine),
+            Some(change) => rebuild(&engine, change).await,
+        }
+        unplug_a();
+        stops_sending(&engine, A);
+        discovery_lists(&engine, vec![moved()]);
+        settle(&engine);
+        // The port the first one had tells nothing any more.
+        plug("7-1", "7", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video6", "7-1")]);
+        settle(&engine);
+        let picked = if pick == A { "7-1" } else { "9-1" };
+        assert_eq!(on_air(&engine).1, picked, "{case}");
+        assert_eq!(open_cameras(&engine).len(), 3, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The pick is unplugged. Its twin drops out too and is back under another number, and a setting
 /// changes before the engine has noticed, or the operator picks that number. The twin has one place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

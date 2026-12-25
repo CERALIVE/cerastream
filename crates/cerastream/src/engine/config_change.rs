@@ -276,6 +276,7 @@ impl Engine {
         #[cfg(test)]
         terminal::reach_claimed(self).await;
         self.await_picture_release().await?;
+        self.see_now();
         let mut cameras = self.stream_devices(&[]);
         cameras.retain(|device| device.kind == DeviceKind::Video);
         if let Some(read) = &picture {
@@ -493,20 +494,21 @@ impl Engine {
         if route.unconfirmed {
             return confirmed;
         }
+        let previous = route.goes_back_to();
         let inner = self.inner.lock();
         if inner.adapted_backup().is_none()
             && confirmed
                 .as_ref()
-                .is_none_or(|good| good.params == route.previous)
+                .is_none_or(|good| good.params == previous)
         {
             return confirmed;
         }
         let bound_audio = inner.intent.bound_audio.clone();
         drop(inner);
         Some(super::change_policy::KnownGoodTarget {
-            mode_owner: route.mode_owner(&route.previous),
-            input_identity: self.capture_input_identity(&route.previous),
-            params: route.previous.clone(),
+            mode_owner: route.mode_owner(&previous),
+            input_identity: self.capture_input_identity(&previous),
+            params: previous,
             bound_audio,
         })
     }

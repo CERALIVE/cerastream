@@ -14,6 +14,14 @@ impl Session {
             .map(str::to_owned)
     }
 
+    /// The camera a stream with `params` goes back to after a refused change: the one on air.
+    /// Passthrough has one camera, so a backup that is on air for it is none to go back to.
+    pub(super) fn goes_back_to(&self, params: &StartParams) -> &str {
+        let passes = params.video_passthrough == Some(VideoPassthrough::On);
+        let home = self.cameras.home_id().filter(|_| passes);
+        home.unwrap_or(&self.active)
+    }
+
     fn eligible(&self) -> bool {
         if self.rebind.is_some() || self.srt.is_some() {
             return self.legs.iter().any(|leg| {
@@ -29,13 +37,7 @@ impl Session {
 
 impl KnownGoodTarget {
     pub(super) fn witness(&mut self, session: &Session) {
-        // Passthrough has one camera. A backup that is on air for it is no camera to go back to.
-        if self.params.video_passthrough == Some(VideoPassthrough::On)
-            && session
-                .cameras
-                .home_id()
-                .is_some_and(|own| own != session.active)
-        {
+        if session.goes_back_to(&self.params) != session.active {
             return;
         }
         if session.rebind.is_some()

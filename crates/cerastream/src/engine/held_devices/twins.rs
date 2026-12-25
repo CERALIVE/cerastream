@@ -12,6 +12,7 @@ use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevi
 use super::{another_camera, at_port, attachment_moved, name_apart, renumbered, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
+use crate::engine::devices::capture_video_devices;
 use crate::engine::stream_cameras::{Place, StreamCameras};
 use crate::engine::Engine;
 
@@ -105,7 +106,8 @@ impl Engine {
     /// the rejoin moves those. Nor is a twin of a lost one that is still plugged in. Both are
     /// taken out of `cameras`, so the new stream has no second record of them. Every other camera of
     /// the stream that is not opened is waited for too, also one that was only beside a passed
-    /// through one, unless another camera has its ID now.
+    /// through one. If another camera has its ID now, it waits under another one
+    /// (`StreamCameras::set_aside`), unless it is the `requested` one: that camera takes over.
     /// A stream that stands in for a layout never opens its first camera.
     pub(in crate::engine) fn split_lost(
         &self,
@@ -141,7 +143,7 @@ impl Engine {
         // that of one replugged before its loss was noticed, beside the row it has now: at its port,
         // or at one where the stream knows no camera. Without such a row only the open can tell.
         let is_known = |row: &DiscoveredDevice| {
-            let mut known = places.places().filter_map(Place::camera);
+            let mut known = places.places().filter_map(Place::last_seen);
             known.any(|own| at_port(row, own))
         };
         let is_elsewhere = |camera: &DiscoveredDevice| {
@@ -201,14 +203,26 @@ impl Engine {
         });
         let (open, opened): (Vec<_>, Vec<_>) =
             open.map(|(row, place)| (row.clone(), *place)).unzip();
+        let mut used: Vec<_> = open.iter().map(|row| row.id.clone()).collect();
         for place in places.places() {
             let mut opened = opened.iter().flatten();
-            let mut used = open
-                .iter()
-                .map(|row| &row.id)
-                .chain(lost.iter().map(|(id, _)| id));
-            if opened.all(|own| !std::ptr::eq(*own, place)) && used.all(|id| id != place.id()) {
+            let waits = lost.iter().any(|(id, _)| id == place.id());
+            if waits || opened.any(|own| std::ptr::eq(*own, place)) {
+                continue;
+            }
+            if used.iter().all(|id| id != place.id()) {
                 lost.push(place.stored());
+                continue;
+            }
+            // The camera with the number of the unplugged one that was picked takes over from it.
+            if requested == Some(place.id()) {
+                continue;
+            }
+            let mut inner = self.inner.lock();
+            let aside = inner.rebuild.cameras.set_aside(place.id(), &used);
+            if let Some(aside) = aside.map(Place::stored) {
+                used.push(aside.0.clone());
+                lost.push(aside);
             }
         }
         cameras.extend(gone);
@@ -225,18 +239,41 @@ impl Engine {
         record.passing_through(camera, twins)
     }
 
-    /// Passthrough has one camera open. This gives those with its identity a place beside it, as
-    /// `present` has them, until it is unplugged. Only that tells them from its return on another
-    /// port.
-    pub(in crate::engine) fn see_beside(&self, present: &[DiscoveredDevice]) {
-        let passed_through = {
+    /// [`Self::see`], just before a change closes the stream. That must not wait for discovery. If
+    /// it is busy, what the last recovery pass saw has to do.
+    pub(in crate::engine) fn see_now(&self) {
+        let Ok(registry) = self.device_registry.try_lock() else {
+            return;
+        };
+        let present = capture_video_devices(&registry);
+        drop(registry);
+        self.see(&present);
+    }
+
+    /// The record learns where the cameras of the stream are that are not open, from discovery's
+    /// `present`. That tells them apart later, when another one is unplugged as well. Every recovery
+    /// pass does this, and every change before it closes the stream.
+    ///
+    /// Passthrough has one camera open. Those with its identity have a place beside it until it is
+    /// unplugged. Any other stream knows the port of a lost camera before it is open again.
+    pub(in crate::engine) fn see(&self, present: &[DiscoveredDevice]) {
+        let stream = {
             let inner = self.inner.lock();
-            inner.session.as_ref().and_then(|session| {
-                let camera = session.passthrough_camera.clone()?;
-                Some((session.session_id.clone(), camera, session.cameras.clone()))
+            inner.session.as_ref().map(|session| {
+                let camera = session.passthrough_camera.clone();
+                (session.session_id.clone(), camera, session.cameras.clone())
             })
         };
-        let Some((session_id, camera, record)) = passed_through else {
+        let Some((session_id, camera, record)) = stream else {
+            return;
+        };
+        let Some(camera) = camera else {
+            let back = record.back_elsewhere(present);
+            let mut inner = self.inner.lock();
+            let session = inner.session.as_mut();
+            if let Some(session) = session.filter(|session| session.session_id == session_id) {
+                session.cameras.follow(back);
+            }
             return;
         };
         let mut twins: Vec<_> = present

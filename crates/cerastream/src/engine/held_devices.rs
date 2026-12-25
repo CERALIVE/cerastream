@@ -236,6 +236,10 @@ impl StreamCameras {
             own.is_some() && self.place(&row.id).is_some_and(Place::is_open)
         };
         let filled = self.fill(&rows);
+        // Another row is the camera with this ID.
+        let anothers = |row: &DiscoveredDevice, place: Option<&Place>| {
+            place.is_none() && filled.iter().flatten().any(|own| own.id() == row.id)
+        };
         let identities: Vec<_> = rows.iter().map(stable_identity).collect();
         let own_id = |at: usize| {
             filled[at]
@@ -274,7 +278,11 @@ impl StreamCameras {
         let named = named.filter_map(|(((mut row, identity), own), place)| {
             if let Some(id) = own {
                 row.id = id;
-            } else if taken.contains(&row.id) || elsewhere(&row) || replugged(&row, *place) {
+            } else if taken.contains(&row.id)
+                || elsewhere(&row)
+                || replugged(&row, *place)
+                || anothers(&row, *place)
+            {
                 // One without an identity of its own is known by its USB port.
                 let own = known.iter().find(|own| renumbered(&row, own));
                 if let Some(own) = own.filter(|own| taken.insert(own.id.clone())) {
