@@ -247,6 +247,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         // and the newly selected card has to earn its own probe window.
         self.untriggered.clear();
         self.pipewire_retried_targets.clear();
+        self.release_health.clear();
         self.retry_at = None;
         self.refused = None;
     }
@@ -279,6 +280,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 if std::mem::take(&mut self.pick_listed) {
                     self.untriggered.remove(&device);
                     self.pipewire_retried_targets.remove(&device);
+                    self.release_health
+                        .retain(|(_, endpoint), _| *endpoint != device);
                 }
                 candidates.insert(0, MeterTarget::opaque(device));
                 true
@@ -929,6 +932,8 @@ mod tests {
         Refused,
         /// Delivers once, then its microphone is pulled and the stream ends.
         EndsAfterFirstLevel,
+        /// Delivers nothing, and is not closed yet when first asked.
+        DeadAndSlowToClose,
     }
 
     /// Which devices are open RIGHT NOW, shared with the factory that made them.
@@ -947,6 +952,7 @@ mod tests {
         reopened: bool,
         live_instances: Rc<Cell<usize>>,
         delivered_once: bool,
+        asked_to_close: bool,
     }
 
     impl MeterSidecar for FakeSidecar {
@@ -975,7 +981,10 @@ mod tests {
                 Card::RecoversAfterLongPause => {
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
                 }
-                Card::NeverTriggers | Card::ReadyOnSecondRealization | Card::Refused => None,
+                Card::NeverTriggers
+                | Card::ReadyOnSecondRealization
+                | Card::Refused
+                | Card::DeadAndSlowToClose => None,
                 Card::StopsAfterFirstLevel | Card::EndsAfterFirstLevel if self.delivered_once => {
                     None
                 }
@@ -999,6 +1008,12 @@ mod tests {
 
         fn take_device_error(&mut self) -> bool {
             self.card == Card::EndsAfterFirstLevel && self.delivered_once
+        }
+
+        fn poll_release(&mut self) -> bool {
+            let closed = self.close();
+            let asked = std::mem::replace(&mut self.asked_to_close, true);
+            closed && (asked || self.card != Card::DeadAndSlowToClose)
         }
     }
 
@@ -1066,6 +1081,7 @@ mod tests {
                 reopened: false,
                 live_instances: Rc::clone(&self.live_instances),
                 delivered_once: false,
+                asked_to_close: false,
             })
         }
     }
@@ -2363,22 +2379,71 @@ mod tests {
         }
     }
 
+    const HEADSET: &str = "bluez_input.AA:BB:CC:DD:EE:FF";
+
+    fn mini_and_headset(t0: Instant) -> DeviceRegistry {
+        let mut listed = registry(&[("a-mini", "MINI")], t0);
+        let node = PipeWireNodeIdentity {
+            node_name: Some(HEADSET.to_string()),
+            ..PipeWireNodeIdentity::default()
+        };
+        listed.observe_added(
+            DiscoveredDevice::audio("Headset", HEADSET).with_pipewire_node(node),
+            t0,
+        );
+        listed.flush(t0);
+        listed
+    }
+
+    /// Three slow closes in a row pause a microphone for minutes, and the meter with it when
+    /// it is the pick. Closes from before it was gone must not count.
+    #[test]
+    fn a_dead_pick_that_comes_straight_back_does_not_stop_the_meter() {
+        let t0 = Instant::now();
+        let gone = registry(&[("a-mini", "MINI")], t0);
+        let listed = mini_and_headset(t0);
+        let mini = Some((Some("card:MINI".to_string()), 2));
+        let factory = two_live_cards().with(HEADSET, Card::DeadAndSlowToClose);
+        let (mut meter, _) = meter_with_backend(factory, AudioBackend::Pipewire);
+        meter.set_preferred_device(Some(HEADSET.to_string()));
+
+        for round in 0..3 {
+            let start = t0 + TICK * 50 * round;
+            let events = run(&mut meter, &listed, start);
+            assert_eq!(last_level(&events), mini, "round {round}: {events:?}");
+            let cards = &mut meter.factory.cards;
+            cards.insert(HEADSET.to_string(), Card::Refused);
+            meter.tick(&gone, start + TICK * 40);
+            let cards = &mut meter.factory.cards;
+            cards.insert(HEADSET.to_string(), Card::DeadAndSlowToClose);
+        }
+    }
+
+    #[test]
+    fn picking_a_dead_microphone_again_does_not_stop_the_meter() {
+        const DEAD: &str = "hw:CARD=usbaudio";
+        let t0 = Instant::now();
+        let listed = registry(&[("a-mini", "MINI"), ("b-usb", "usbaudio")], t0);
+        let mini = Some((Some("card:MINI".to_string()), 2));
+        for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+            let factory = two_live_cards().with(DEAD, Card::DeadAndSlowToClose);
+            let (mut meter, _) = meter_with_backend(factory, backend);
+            for (round, pick) in (0..8).zip([DEAD, "hw:CARD=MINI"].into_iter().cycle()) {
+                meter.set_preferred_device(Some(pick.to_string()));
+                let events = run(&mut meter, &listed, t0 + TICK * 40 * round);
+                assert_eq!(last_level(&events), mini, "{backend:?} {round}: {events:?}");
+            }
+        }
+    }
+
     /// A pick with a colon in its name stays a candidate once it is gone, so its silence has
     /// to be forgotten with it. Otherwise the other microphone's level would stay.
     #[test]
     fn a_silent_pick_with_a_colon_in_its_name_is_missing_once_it_is_gone() {
-        const PICK: &str = "bluez_input.AA:BB:CC:DD:EE:FF";
+        const PICK: &str = HEADSET;
         let t0 = Instant::now();
         let gone = registry(&[("a-mini", "MINI")], t0);
-        let mut listed = registry(&[("a-mini", "MINI")], t0);
-        listed.observe_added(
-            DiscoveredDevice::audio("Headset", PICK).with_pipewire_node(PipeWireNodeIdentity {
-                node_name: Some(PICK.to_string()),
-                ..PipeWireNodeIdentity::default()
-            }),
-            t0,
-        );
-        listed.flush(t0);
+        let listed = mini_and_headset(t0);
         let mini = Some((Some("card:MINI".to_string()), 2));
         let (mut meter, opened) = meter_with_backend(two_live_cards(), AudioBackend::Pipewire);
         meter.set_preferred_device(Some(PICK.to_string()));
