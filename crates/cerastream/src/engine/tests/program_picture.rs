@@ -806,7 +806,7 @@ async fn retry_trial(backup: bool, shape: bool) {
     if backup {
         *engine.device_registry_guard() = registry_with_devices(vec![camera("front")]);
     } else {
-        engine.capture_rebind_tick();
+        engine.settled_rebind_tick();
         record
             .until(|| trial.program.lock().last().is_some_and(|&y| y > 200))
             .await;
@@ -895,7 +895,7 @@ async fn a_delayed_error_cannot_consume_the_replacements_watch() {
     record
         .until(|| record.last().program.lock().last() == Some(&16))
         .await;
-    engine.capture_rebind_tick();
+    engine.settled_rebind_tick();
     assert_eq!(current(&engine).0, "rear", "{}", rejoin_details(&engine));
     let watch = Arc::new(SourceChanges::Mock(AtomicBool::new(true)));
     engine
@@ -953,7 +953,7 @@ async fn a_change_claim_does_not_consume_an_hdmi_loss_on_the_wrong_tick() {
             .await;
     }
     *record.scene.lock() = Scene::Open;
-    engine.capture_rebind_tick();
+    engine.settled_rebind_tick();
     let returned = current(&engine).0;
     let details = rejoin_details(&engine);
     engine.stop(None).await.unwrap();
