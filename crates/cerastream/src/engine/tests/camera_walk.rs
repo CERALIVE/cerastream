@@ -54,6 +54,8 @@ struct Camera {
     seen: &'static str,
     number: usize,
     plugged: bool,
+    /// Discovery has listed it since it was plugged in.
+    listed: bool,
     hangs: bool,
     /// The stream has a place for it: it was there when the stream was built, or it is a backup
     /// of the one that is passed through.
@@ -101,6 +103,7 @@ impl Bench {
             seen: home,
             number,
             plugged: name == 'A',
+            listed: name == 'A',
             hangs: false,
             joined: false,
             row: first.clone(),
@@ -150,7 +153,7 @@ impl Bench {
 
     /// Which cameras have a place in the stream, once that can have been replaced.
     fn join(&mut self) {
-        let (stream, passed_through) = {
+        let (stream, passed_through, waits) = {
             let inner = self.engine.inner.lock();
             let has_cameras =
                 |own: &&Session| own.rebind.is_some() || own.passthrough_camera.is_some();
@@ -158,25 +161,33 @@ impl Bench {
                 return;
             };
             let passed_through = session.passthrough_camera.is_some();
-            (session.session_id.clone(), passed_through)
+            let known = session.rebind.as_ref().map(|ctx| &ctx.known);
+            let port = |id: &String| known?.get(id)?.physical_group_id.clone();
+            let waits = session.degraded_inputs.iter();
+            let waits: Vec<_> = waits.map(|id| (id.clone(), port(id))).collect();
+            (session.session_id.clone(), passed_through, waits)
         };
         let replaced = self.stream != stream;
         let open = self.open();
         let is_open = open.iter().any(|(_, own)| own.is_some());
+        let is_there = |(id, port): (String, Option<String>)| {
+            let is = |own: &Camera| own.plugged && own.row.physical_group_id == port;
+            (id, self.cameras.iter().position(is))
+        };
+        let named: Vec<_> = waits.into_iter().map(is_there).chain(open).collect();
         let suspended = !passed_through && self.passed_through;
         for (at, camera) in self.cameras.iter_mut().enumerate() {
-            // One with the number of an open camera is left out.
-            let of_an_open_one = |(id, own): &(String, Option<usize>)| {
-                own.is_some_and(|own| own != at) && *id == camera.row.id
-            };
-            let left_out = open.iter().any(of_an_open_one);
+            // One with the number of another one that is still plugged in is left out.
+            let left_out = named
+                .iter()
+                .any(|(id, own)| own.is_some_and(|own| own != at) && *id == camera.row.id);
             let has_place = camera.joined && (!suspended || camera.is_twin());
             if replaced {
                 // Out of a passthrough stream its backup has no other ID to be known by.
-                camera.joined = camera.plugged && !left_out
+                camera.joined = camera.plugged && camera.listed && !left_out
                     || !passed_through && has_place && !(suspended && left_out);
             } else if passed_through && is_open && camera.is_twin() {
-                camera.joined = camera.plugged;
+                camera.joined = camera.plugged && camera.listed;
             }
         }
         (self.stream, self.passed_through) = (stream, passed_through);
@@ -216,7 +227,7 @@ impl Bench {
         );
         let camera = &mut self.cameras[at];
         (camera.port, camera.number) = (port, number);
-        (camera.plugged, camera.hangs) = (true, false);
+        (camera.plugged, camera.listed, camera.hangs) = (true, false, false);
         self.cameras[at].row = self.row(at);
     }
 
@@ -324,7 +335,7 @@ impl Bench {
             });
         }
         for camera in self.cameras.iter_mut().filter(|camera| camera.plugged) {
-            camera.seen = camera.port;
+            (camera.seen, camera.listed) = (camera.port, true);
         }
     }
 
@@ -479,8 +490,12 @@ impl Bench {
                 self.log.push("time".into());
                 self.settle().await;
             }
-            83..=91 => self.change(random, "1920x1080").await,
-            92..=99 => self.change(random, "852x480").await,
+            83..=89 => self.change(random, "1920x1080").await,
+            // No camera can send that one, so the change is undone. D would be scaled.
+            90..=93 if self.cameras.iter().all(Camera::is_twin) => {
+                self.change(random, "1280x720").await;
+            }
+            90..=99 => self.change(random, "852x480").await,
             _ => {}
         }
     }

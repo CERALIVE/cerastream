@@ -1074,7 +1074,7 @@ impl Session {
     }
 
     /// The lost camera `from` waits under the ID `to` from now on.
-    fn rename_waiting(&mut self, from: &str, to: &str) {
+    pub(super) fn rename_waiting(&mut self, from: &str, to: &str) {
         for id in self.degraded_inputs.iter_mut().filter(|id| *id == from) {
             to.clone_into(id);
         }

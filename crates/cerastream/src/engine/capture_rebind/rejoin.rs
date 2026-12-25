@@ -402,7 +402,7 @@ impl Engine {
             return;
         };
         let taken = returns.place_of(&camera.id).is_some_and(|id| id != own.id);
-        if taken && own.stable_id == stable_identity(camera) {
+        if taken {
             let (from, to) = (camera.id.clone(), own.id.clone());
             self.move_picks(inner, &from, &to);
         }

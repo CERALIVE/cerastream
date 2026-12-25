@@ -907,6 +907,60 @@ async fn a_twin_that_returns_during_a_change_keeps_its_own_place() {
     }
 }
 
+/// The pick is unplugged. Its twin drops out too and is back under another number, and a setting
+/// changes before the engine has noticed, or the operator picks that number. The twin has one place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_back_unnoticed_has_one_place_after_a_change() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_back_unnoticed_has_one_place_after_a_change",
+    ) {
+        return;
+    }
+    for (back_as, picked) in [(A, false), ("/dev/video5", false), ("/dev/video5", true)] {
+        let case = format!("back as {back_as}, picked {picked}");
+        let fixture = Fixture::new();
+        let first = bench(fixture.root());
+        plug("7-1", "7", "3", SERIAL, false);
+        let cameras = vec![first, same_serial(C, "7-1"), smaller_backup()];
+        let engine = Arc::new(engine_with(&fixture, cameras));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start streams the pick");
+        engine.force_known_good(params);
+        discovery_lists(&engine, vec![]);
+        unplug_a();
+        stops_sending(&engine, A);
+        settle(&engine);
+
+        unplug_c();
+        plug("7-1", "7", "9", SERIAL, false);
+        let returns = || discovery_lists(&engine, vec![same_serial(back_as, "7-1")]);
+        returns();
+        if picked {
+            let pick = serde_json::json!({ "input_id": back_as });
+            let pick = engine.change_config(serde_json::from_value(pick).unwrap());
+            pick.await.expect("the pick runs");
+        } else {
+            rebuild(&engine, Change::Apply).await;
+        }
+        returns();
+        settle(&engine);
+        assert_eq!(open_cameras(&engine).len(), 2, "{case}");
+        let waits = waiting(&engine).0;
+        assert_eq!(waits.len(), 1, "{case}: waits for {waits:?}");
+
+        plug("5-1", "5", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video7", "5-1")]);
+        settle(&engine);
+        let on_air = on_air(&engine).1;
+        assert_eq!(on_air, if picked { "7-1" } else { "5-1" }, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The pick should be passed through and is lost. The stream adapts to a smaller backup, or an
 /// Apply asks for the size of that. The backup is encoded, so the pick still has its place and goes
 /// back on air.
@@ -918,12 +972,13 @@ async fn a_backup_is_not_passed_through_in_place_of_the_pick() {
     ) {
         return;
     }
-    for adapts in [true, false] {
-        goes_back_from_a_smaller_backup(adapts).await;
+    for (adapts, unconfirmed) in [(true, false), (false, false), (false, true)] {
+        goes_back_from_a_smaller_backup(adapts, unconfirmed).await;
     }
 }
 
-async fn goes_back_from_a_smaller_backup(adapts: bool) {
+/// `unconfirmed` is a stream whose picture no change could confirm.
+async fn goes_back_from_a_smaller_backup(adapts: bool, unconfirmed: bool) {
     let fixture = Fixture::new();
     let first = bench(fixture.root());
     let engine = Arc::new(engine_with(&fixture, vec![first, smaller_backup()]));
@@ -951,6 +1006,7 @@ async fn goes_back_from_a_smaller_backup(adapts: bool) {
         engine.rate_adapt_tick_at(later);
         run_queued(&engine).await;
     } else {
+        engine.inner.lock().intent.unconfirmed = unconfirmed;
         smaller().await.expect("the Apply runs");
     }
     assert_eq!(on_air(&engine).1, T, "still the backup");

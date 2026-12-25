@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevice};
 
-use super::{another_camera, at_port, name_apart, taken};
+use super::{another_camera, at_port, attachment_moved, name_apart, renumbered, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
 use crate::engine::{Engine, Inner};
@@ -177,27 +177,30 @@ impl Inner {
     /// The stream that stands in for passthrough can have had a camera back under another number or
     /// at another port. Before that stream is replaced, what passthrough keeps of its cameras
     /// follows, or the next stream has two places for such a camera. The one that is resumed keeps
-    /// the ID that was picked. The answer is the ID the stream waits for it under, if that is
-    /// another one.
-    pub(super) fn follow_stand_in(&mut self) -> Option<String> {
-        let session = self.session.as_ref()?;
-        let ctx = session.rebind.as_ref()?;
-        let suspended = self.intent.suspended_camera.as_deref()?;
+    /// the ID that was picked, so if the stream waits for it under another one, it gets that again.
+    pub(super) fn follow_stand_in(&mut self) {
+        let picks = self.picks();
+        let session = self.session.as_mut();
+        let Some((session, suspended)) = session.zip(self.intent.suspended_camera.as_deref_mut())
+        else {
+            return;
+        };
+        let Some(ctx) = &session.rebind else {
+            return;
+        };
         let identity = stable_identity(suspended);
         let of_it = |id: &String| identity.is_some() && ctx.identities.get(id) == Some(&identity);
         // The stream has it under the ID of its pick. Another camera can have the picked ID by now.
-        let picks = self.picks();
         let own = picks.first().filter(|own| of_it(own));
         let own = own.unwrap_or(&suspended.id).clone();
         let beside = |camera: &&DiscoveredDevice| camera.id != own && of_it(&camera.id);
-        let twins = ctx.known.values().filter(beside).cloned().collect();
-        let waits = own != suspended.id && session.degraded_inputs.contains(&own);
-        let renamed = ctx.known.get(&own).filter(|_| waits).cloned();
-        let id = suspended.id.clone();
-        self.intent.passthrough_twins = twins;
-        let camera = DiscoveredDevice { id, ..renamed? };
-        self.intent.suspended_camera = Some(Box::new(camera));
-        Some(own)
+        self.intent.passthrough_twins = ctx.known.values().filter(beside).cloned().collect();
+        let renamed = ctx.known.get(&own).filter(|_| own != suspended.id).cloned();
+        if let Some(camera) = renamed.filter(|_| session.degraded_inputs.contains(&own)) {
+            let id = suspended.id.clone();
+            session.rename_waiting(&own, &id);
+            *suspended = DiscoveredDevice { id, ..camera };
+        }
     }
 }
 
@@ -272,17 +275,17 @@ impl Engine {
             let twins = suspended.map_or(&[][..], |_| twins);
             (suspended.cloned(), carried, primary, places.beside(twins))
         };
-        // The record of the camera passthrough lost is among `cameras`, also while that is gone.
+        // The record of the camera passthrough lost is among `cameras`, also while that is gone. So is
+        // that of one replugged before its loss was noticed, beside the row it has now.
         let suspended = suspended.map(|camera| camera.id);
         let is_gone = |camera: &DiscoveredDevice| {
             suspended.as_ref() == Some(&camera.id) && !self.still_committed(camera)
+                || attachment_moved(camera) && cameras.iter().any(|row| renumbered(row, camera))
         };
-        let (gone, mut rows): (Vec<_>, Vec<_>) = cameras.drain(..).partition(is_gone);
+        let (mut gone, mut rows): (Vec<_>, Vec<_>) =
+            cameras.iter().cloned().partition(|camera| is_gone(camera));
+        cameras.clear();
         let filled = places.fill(&rows);
-        let mut lost: Vec<(String, Option<String>)> = gone
-            .iter()
-            .map(|camera| (camera.id.clone(), stable_identity(camera)))
-            .collect();
         // A camera listed again under its ID, or picked, is opened as itself instead.
         let listed = |id: &String| {
             rows.iter().zip(&filled).any(|(row, place)| {
@@ -295,6 +298,11 @@ impl Engine {
                 }
             })
         };
+        gone.retain(|camera| !listed(&camera.id));
+        let mut lost: Vec<(String, Option<String>)> = gone
+            .iter()
+            .map(|camera| (camera.id.clone(), stable_identity(camera)))
+            .collect();
         let carried = carried.iter().filter(|(id, _)| !listed(id)).cloned();
         for camera in primary.iter().cloned().chain(carried) {
             if lost.iter().all(|(id, _)| *id != camera.0) {
@@ -310,21 +318,23 @@ impl Engine {
                 row.id.clone_from(&own.id);
             }
         }
-        // A twin that fills no place can still take over from a camera that is waited for. Beside
-        // the one passthrough lost, no other camera was open, so there it is a backup.
+        // A twin that fills no place can still take over from a camera that is waited for, unless that
+        // one is back already. Beside the one passthrough lost, no other camera was open, so there
+        // it is a backup.
+        let is_lost = |own: &String| lost.iter().any(|(id, _)| id == own);
+        let is_back = |own: &String| filled.iter().flatten().any(|place| place.id == *own);
         let left = |row: &DiscoveredDevice, place: Option<&Place>| {
             let identity = stable_identity(row);
-            let others =
-                |(id, _): &&(String, _)| identity.is_some() && suspended.as_ref() != Some(id);
-            let mut waiting = lost.iter().filter(others);
+            let takes_over = |(id, own): &(String, Option<String>)| {
+                *own == identity && suspended.as_ref() != Some(id) && !is_back(id)
+            };
             place.map_or_else(
-                || waiting.any(|(_, own)| *own == identity),
-                |own| own.waits && own.id != row.id,
+                || identity.is_some() && lost.iter().any(takes_over),
+                |own| own.id != row.id && is_lost(&own.id),
             )
         };
-        let is_lost = |row: &DiscoveredDevice| lost.iter().any(|(id, _)| *id == row.id);
         let open = rows.iter().zip(&filled).filter(|(row, place)| {
-            !is_lost(row) && (picked == Some(&row.id) || !left(row, **place))
+            !is_lost(&row.id) && (picked == Some(&row.id) || !left(row, **place))
         });
         let (open, opened): (Vec<_>, Vec<_>) =
             open.map(|(row, place)| (row.clone(), *place)).unzip();

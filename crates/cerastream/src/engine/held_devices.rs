@@ -182,11 +182,8 @@ pub(super) struct Rebuild {
 impl Rebuild {
     /// For the stream that takes the place of the one `inner` has.
     pub(super) fn replacing(inner: &mut Inner) -> Self {
-        let renamed = inner.follow_stand_in();
-        let is_renamed = |id: &String| renamed.as_ref() == Some(id);
+        inner.follow_stand_in();
         inner.intent.own_ids = inner.own_ids();
-        let identities = &mut inner.intent.own_ids.identities;
-        identities.retain(|id, _| !is_renamed(id));
         let Some(session) = &inner.session else {
             return Self::default();
         };
@@ -194,16 +191,12 @@ impl Rebuild {
             let twins = &session.passthrough_twins;
             inner.intent.passthrough_twins.clone_from(twins);
         }
-        let mut lost = session.lost_cameras();
-        lost.retain(|(id, _)| !is_renamed(id));
-        let mut known: Vec<_> = inner.known_cameras(&[]).into_iter().cloned().collect();
-        known.retain(|camera| !is_renamed(&camera.id));
         let mut held = session.held_devices();
         held.extend(session.reopening_devices());
         Self {
-            lost,
+            lost: session.lost_cameras(),
             held,
-            known,
+            known: inner.known_cameras(&[]).into_iter().cloned().collect(),
             picked: inner.rebuild.picked.clone(),
             ..Self::default()
         }
@@ -613,8 +606,12 @@ impl Inner {
             return self.rebuild.known.iter().collect();
         };
         // The stream that stands in for passthrough may have its camera under a new number,
-        // but passthrough resumes it under the one that was picked.
-        let suspended = self.intent.suspended_camera.as_deref();
+        // but passthrough resumes it under the one that was picked. Once another camera of the
+        // stream has that number, the record means nothing any more.
+        let mut of_the_stream = session.known_cameras();
+        let suspended = self.intent.suspended_camera.as_deref().filter(|own| {
+            of_the_stream.all(|camera| camera.id != own.id || !another_camera(camera, own))
+        });
         let live = |id: &String| session.held_devices().iter().any(|held| held.id == *id);
         let picked = |id: &String| picked.contains(id) || self.rebuild.picked.contains(id);
         let known = session.known_cameras().chain(suspended);
