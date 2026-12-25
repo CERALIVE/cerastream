@@ -2,6 +2,7 @@
 //! commit back under `inner` against the session that asked.
 
 use super::*;
+use crate::engine::capture_resilience::taken_by_another;
 
 impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
@@ -230,22 +231,8 @@ impl Engine {
     // Only a successfully attached, identity-verified successor may move
     // the bindings. Rebuilds clone stream parameters, not the rejoined leg.
     fn follow_rejoined_camera(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
-        // A layout names its second camera by an ID that changes with the camera's number.
-        let follow_layout = |layout: &mut cerastream_ipc::messages::CompositionConfig| {
-            if layout.secondary_input_id == job.route_id {
-                layout.secondary_input_id.clone_from(&job.device.id);
-            }
-        };
-        let session = inner.session.as_mut();
-        if let Some(live) = session.and_then(|session| session.composition.as_mut()) {
-            let mut layout = live.config().clone();
-            follow_layout(&mut layout);
-            live.commit(layout);
-        }
+        self.move_layout(inner, &job.route_id, &job.device.id);
         let follow = |params: &mut cerastream_ipc::messages::StartParams| {
-            if let Some(layout) = params.composition.as_mut() {
-                follow_layout(layout);
-            }
             let Some(owner) = params.orientation_owner.as_mut() else {
                 return;
             };
@@ -269,6 +256,84 @@ impl Engine {
             follow(params);
         }
         self.known_good.lock().update_camera_bindings(follow);
+    }
+
+    /// A layout names its cameras by IDs that change with their numbers: moves the one that
+    /// `from` names to `to`, in the live layout and in every stored one.
+    fn move_layout(&self, inner: &mut crate::engine::Inner, from: &str, to: &str) {
+        let follow = |params: &mut cerastream_ipc::messages::StartParams| {
+            let Some(layout) = params.composition.as_mut() else {
+                return;
+            };
+            if layout.secondary_input_id == from {
+                to.clone_into(&mut layout.secondary_input_id);
+            }
+            if params.input_id.as_deref() == Some(from) {
+                params.input_id = Some(to.to_owned());
+            }
+        };
+        if let Some(session) = inner.session.as_mut() {
+            if let Some(live) = session.composition.as_mut() {
+                if live.primary_input_id == from {
+                    to.clone_into(&mut live.primary_input_id);
+                    to.clone_into(&mut session.active);
+                }
+                if live.secondary_input_id == from {
+                    let mut layout = live.config().clone();
+                    to.clone_into(&mut layout.secondary_input_id);
+                    live.commit(layout);
+                }
+            }
+        }
+        for params in [
+            inner.current_params.as_mut(),
+            inner.intent.intended.as_mut(),
+            inner.intent.pending.as_mut().map(|r| &mut r.projection),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            follow(params);
+        }
+        if let Some((id, _)) = &mut inner.intent.suspended_primary {
+            if id == from {
+                to.clone_into(id);
+            }
+        }
+        self.known_good.lock().update_camera_bindings(follow);
+    }
+
+    /// A layout gives each camera its place. When one it lost returns on the number of
+    /// another one it lost, the number is no longer the other one's: that one waits under
+    /// its identity instead, so that neither takes the other's place.
+    pub(super) fn set_aside_taken(
+        &self,
+        inner: &mut crate::engine::Inner,
+        present: &[DiscoveredDevice],
+    ) {
+        let intended = inner.intent.intended.as_ref();
+        if intended.is_none_or(|params| params.composition.is_none()) {
+            return;
+        }
+        let Some(session) = inner.session.as_ref() else {
+            return;
+        };
+        let waiting: Vec<_> = session
+            .degraded_inputs
+            .iter()
+            .map(|id| (id.clone(), session.remembered_identity(id)))
+            .collect();
+        let taken = waiting.iter().filter_map(|(id, own)| {
+            let row = present.iter().find(|row| &row.id == id)?;
+            let taken = taken_by_another(&stable_identity(row), own, &waiting);
+            (taken && !session.picture.removals.holds(id)).then_some((id, own.as_ref()?))
+        });
+        for (id, identity) in taken.collect::<Vec<_>>() {
+            if let Some(session) = inner.session.as_mut() {
+                session.rename_waiting(id, identity);
+            }
+            self.move_layout(inner, id, identity);
+        }
     }
 }
 
@@ -404,7 +469,7 @@ pub(super) fn record_attached(
             }
         }
     }
-    session.resume_composition(&job.device.id, edits);
+    session.resume_composition(&job.route_id, edits);
     notices.push(capture_rejoined_notice(&job.device.id));
     // Standby exit is the ONE re-promotion case with no dwell (Todo 7): a
     // real camera returning while the program is on the passive standby leg

@@ -397,6 +397,12 @@ impl Matrix {
     }
 
     async fn suspend_composition(&mut self) {
+        self.suspend_to_second().await;
+        self.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam", "b-cam"]);
+    }
+
+    /// The grace after the loss of a-cam is over: rebuild the stream on b-cam alone.
+    async fn suspend_to_second(&self) {
         let since = Instant::now()
             .checked_sub(Duration::from_millis(2100))
             .unwrap();
@@ -410,6 +416,10 @@ impl Matrix {
             .as_mut()
             .unwrap()
             .mark_down_since(since);
+        self.run_suspend().await;
+    }
+
+    async fn run_suspend(&self) {
         self.engine.composition_suspend_tick();
         let projection = {
             let inner = self.engine.inner.lock();
@@ -422,7 +432,6 @@ impl Matrix {
         self.engine
             .internal_transition_tick(&tokio::runtime::Handle::current());
         self.await_transition().await;
-        self.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
     }
 }
 
@@ -1750,6 +1759,8 @@ async fn matrix_passthrough_force_source_loss_and_return() {
     passthrough_loss_and_return(VideoPassthrough::Force).await;
 }
 
+#[path = "capture_layout_return.rs"]
+mod layout_return;
 #[path = "capture_live_eos.rs"]
 mod live_eos;
 #[path = "capture_rebind_start.rs"]

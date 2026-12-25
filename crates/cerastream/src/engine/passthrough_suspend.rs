@@ -85,6 +85,14 @@ impl Engine {
                     .then(|| without_passthrough(params))
             })?;
         inner.rebuild.stood_in = true;
+        if params.composition.is_some() {
+            let primary = params.input_id.clone().map(|id| {
+                let identity = inner.rebuild.identities.get(&id).cloned().flatten();
+                (id, identity)
+            });
+            inner.rebuild.layout_primary.clone_from(&primary);
+            inner.intent.suspended_primary = primary;
+        }
         Some(stand_in)
     }
 
