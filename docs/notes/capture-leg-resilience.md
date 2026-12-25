@@ -218,9 +218,10 @@ stream, and the next recovery pass opens the camera and puts it back in its plac
 picks the new number itself, it opens the camera at once.
 A composition hands over its lost cameras too, to the stream that stands in for it
 ("Composition: down latch, then suspend, then resume" below).
-No rebuild and no recovery pass opens another camera because it has the number of one the
-stream uses or lost, while that one is still plugged in (`Engine::without_takers`). Whatever
-camera has the number of an unplugged one takes over, and so does one the operator picks by a
+No rebuild and no recovery pass puts another camera in the place of one the stream uses or
+lost because it has that one's number, while that one is still plugged in
+(`Engine::without_takers`). A rebuild opens the other camera as a backup, under the name
+`list-devices` has for it. Whatever camera has the number of an unplugged one takes over, and so does one the operator picks by a
 lost camera's number. A camera the stream lost itself is always opened, as itself, whatever
 number it returns on (`Engine::returning_cameras`).
 

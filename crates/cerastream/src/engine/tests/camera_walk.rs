@@ -153,7 +153,7 @@ impl Bench {
 
     /// Which cameras have a place in the stream, once that can have been replaced.
     fn join(&mut self) {
-        let (stream, passed_through, waits) = {
+        let (stream, passed_through) = {
             let inner = self.engine.inner.lock();
             let has_cameras =
                 |own: &&Session| own.rebind.is_some() || own.passthrough_camera.is_some();
@@ -161,31 +161,16 @@ impl Bench {
                 return;
             };
             let passed_through = session.passthrough_camera.is_some();
-            let known = session.rebind.as_ref().map(|ctx| &ctx.known);
-            let port = |id: &String| known?.get(id)?.physical_group_id.clone();
-            let waits = session.degraded_inputs.iter();
-            let waits: Vec<_> = waits.map(|id| (id.clone(), port(id))).collect();
-            (session.session_id.clone(), passed_through, waits)
+            (session.session_id.clone(), passed_through)
         };
         let replaced = self.stream != stream;
         let open = self.open();
         let is_open = open.iter().any(|(_, own)| own.is_some());
-        let is_there = |(id, port): (String, Option<String>)| {
-            let is = |own: &Camera| own.plugged && own.row.physical_group_id == port;
-            (id, self.cameras.iter().position(is))
-        };
-        let named: Vec<_> = waits.into_iter().map(is_there).chain(open).collect();
         let suspended = !passed_through && self.passed_through;
-        for (at, camera) in self.cameras.iter_mut().enumerate() {
-            // One with the number of another one that is still plugged in is left out.
-            let left_out = named
-                .iter()
-                .any(|(id, own)| own.is_some_and(|own| own != at) && *id == camera.row.id);
+        for camera in &mut self.cameras {
             let has_place = camera.joined && (!suspended || camera.is_twin());
             if replaced {
-                // Out of a passthrough stream its backup has no other ID to be known by.
-                camera.joined = camera.plugged && camera.listed && !left_out
-                    || !passed_through && has_place && !(suspended && left_out);
+                camera.joined = camera.plugged && camera.listed || !passed_through && has_place;
             } else if passed_through && is_open && camera.is_twin() {
                 camera.joined = camera.plugged && camera.listed;
             }

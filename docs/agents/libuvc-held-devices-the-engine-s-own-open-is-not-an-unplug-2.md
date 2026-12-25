@@ -186,8 +186,8 @@ new one had its number. CeraUI looks for the live camera's identity in the list,
 warned that a healthy camera was lost. The number is now the held camera's ID for as long
 as that is plugged in. The new one is listed by its identity, or by its USB port
 (`held_devices::apart`). This also holds for a camera the idle preview has open, between the
-two graphs of a change, and right after a close. No change of the running stream opens the
-new one by itself, not even as a backup. The operator can pick it by the listed name, also
+two graphs of a change, and right after a close. The next settings change opens the new
+one as a backup under that name, unless one camera is passed through. The operator can pick it by the listed name, also
 as a second camera or for the preview. If the new one is the stream's own other camera, back after a replug, it
 keeps the ID it had and rejoins under it (`held_devices::OwnIds`,
 [which ID a camera has](../notes/capture-leg-resilience.md#which-id-a-camera-has)).
@@ -196,8 +196,8 @@ keeps the ID it had and rejoins under it (`held_devices::OwnIds`,
 rollback and an automatic rebuild closed the live camera and opened the one that had its
 number, and so did a recovery pass after a loss. `CaptureRebindCtx::known` therefore keeps
 the last camera of each route, `Rebuild::known` carries it from one graph to the next, and
-`Engine::without_takers` leaves out a row `another_camera` tells apart from it, for as long
-as the route's own camera is still plugged in (`still_plugged_in`: its model is at its USB
+`Engine::without_takers` names a row `another_camera` tells apart from it, or leaves it out of
+a running stream, for as long as the route's own camera is still plugged in (`still_plugged_in`: its model is at its USB
 port, whatever its address, and udev knows no other serial for it). `build_cameras` and
 `stream_devices` go through it; `present_devices`, and so `list-devices`, does not. A camera that fails
 to reopen is waited for and rejoins under the number it has now. Two cases stay as they

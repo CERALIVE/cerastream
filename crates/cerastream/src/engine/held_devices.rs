@@ -166,8 +166,6 @@ pub(super) struct Rebuild {
     pub(super) picked: Vec<String>,
     /// The operator's pick under the ID a mode switch followed it to.
     pub(super) followed: Option<String>,
-    /// The replaced stream passed one camera through, and had none of the others open.
-    pub(super) from_passthrough: bool,
     /// The change asks for another resolution.
     pub(super) resized: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
@@ -200,7 +198,6 @@ impl Rebuild {
             held,
             known: inner.known_cameras(&[]).into_iter().cloned().collect(),
             picked: inner.rebuild.picked.clone(),
-            from_passthrough: session.passthrough_camera.is_some(),
             ..Self::default()
         }
     }
@@ -790,8 +787,8 @@ impl Engine {
     /// Once that is unplugged, whatever has its number takes its place. Two cameras of the
     /// stream can have traded numbers, so each gets its own ID first.
     ///
-    /// The stream that takes the place of a passthrough one opens every camera, so there the
-    /// others stay, under the names `list-devices` has for them.
+    /// A stream that takes the place of another one opens every camera, so while it is built the
+    /// others stay, under the names `list-devices` has for them. They are backups then.
     pub(super) fn without_takers(
         &self,
         present: Vec<DiscoveredDevice>,
@@ -803,7 +800,7 @@ impl Engine {
             let live = inner.session.as_ref().map(|own| &own.passthrough_twins);
             let backups = live.unwrap_or(&inner.intent.passthrough_twins).clone();
             let asked = [picked, &inner.rebuild.picked].concat();
-            let opens_all = inner.session.is_none() && inner.rebuild.from_passthrough;
+            let opens_all = inner.session.is_none();
             (inner.own_names(), known, backups, asked, opens_all)
         };
         let (mut present, _) = name(present);

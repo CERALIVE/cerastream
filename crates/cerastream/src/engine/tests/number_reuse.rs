@@ -373,8 +373,8 @@ fn name_at(engine: &Engine, port: &str) -> Option<String> {
 }
 
 /// A is on air when another camera is plugged in and gets its free number. Both are listed all
-/// the time, also while a change has closed A. No change opens the other one by itself, and its
-/// listed name picks it.
+/// the time, also while a change has closed A. A change makes the other one a backup under its
+/// listed name, unless A is passed through, and that name picks it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_that_gets_the_live_ones_number_is_listed_beside_it() {
     if !in_own_process(
@@ -414,13 +414,14 @@ async fn a_camera_that_gets_the_live_ones_number_is_listed_beside_it() {
             expected.sort();
             assert_eq!(closed, expected, "{case}: between two graphs");
             assert_eq!(both("after a change"), name, "{case}");
-            assert!(!opened_ports().contains(&Some(T)), "{case}");
+            let is_backup = opened_ports().contains(&Some(T));
+            assert_eq!(is_backup, passthrough.is_none(), "{case}");
             // A change that names it, as its first or its second camera, finds it.
             for picked in [vec![], vec![name.clone()]] {
                 engine.inner.lock().rebuild.picked.clone_from(&picked);
                 let cameras = engine.build_cameras();
                 let found = cameras.iter().any(|camera| camera.id == name);
-                assert_eq!(found, !picked.is_empty(), "{case}");
+                assert_eq!(found, is_backup || !picked.is_empty(), "{case}");
             }
             engine.inner.lock().rebuild.picked.clear();
             assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");

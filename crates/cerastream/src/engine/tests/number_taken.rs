@@ -125,12 +125,21 @@ async fn a_rebuild_reopens_the_live_camera_when_another_has_its_number() {
                 let opens = opened_ports().len();
                 rebuild(&engine, change).await;
                 let reopened = &opened_ports()[opens..];
-                assert!(!reopened.is_empty(), "{case}");
-                assert!(reopened.iter().all(|port| *port == Some("5-1")), "{case}");
-                assert_eq!(active_input(&engine).as_deref(), Some(A), "{case}");
+                // The other one is a backup, unless A is passed through.
+                let is_backup = passthrough.is_none() && formats.contains(&"video/x-h264");
+                assert!(reopened.contains(&Some("5-1")), "{case}");
+                assert_eq!(reopened.contains(&Some(T)), is_backup, "{case}");
+                assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+                let mut open = open_cameras(&engine);
+                assert_eq!(open.len(), if is_backup { 2 } else { 1 }, "{case}");
+                open.retain(|(id, _)| id == A);
                 let a = (A.to_string(), Some("usb:5-1".to_string()));
-                assert_eq!(open_cameras(&engine), [a], "{case}");
-                assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+                assert_eq!(open, [a], "{case}");
+                // Here one that sends JPEG has no node to open, so the stream waits for it.
+                let waits = waiting(&engine).0;
+                let jpeg = passthrough.is_none() && formats.contains(&"image/jpeg");
+                assert_eq!(waits.len(), usize::from(jpeg), "{case}: {waits:?}");
+                assert!(waits.iter().all(|id| id != A), "{case}: {waits:?}");
                 engine.stop(None).await.expect("the stream stops");
             }
         }
@@ -138,14 +147,14 @@ async fn a_rebuild_reopens_the_live_camera_when_another_has_its_number() {
 }
 
 /// Naming A's number in the change is naming the camera on air, and undoing a change the
-/// camera cannot take puts that one back.
+/// camera cannot take puts that one back. The camera that has the number now is a backup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_apply_and_its_rollback_open_only_the_live_camera() {
+async fn an_apply_and_its_rollback_keep_the_live_camera() {
     use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
 
     if !in_own_process(
         module_path!(),
-        "an_apply_and_its_rollback_open_only_the_live_camera",
+        "an_apply_and_its_rollback_keep_the_live_camera",
     ) {
         return;
     }
@@ -162,18 +171,23 @@ async fn an_apply_and_its_rollback_open_only_the_live_camera() {
         discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
         let change = engine.change_config(serde_json::from_value(apply.clone()).unwrap());
         let result = change.await.expect("the Apply runs");
-        let live = active_input(&engine);
+        let (mut own, others): (Vec<_>, Vec<_>) = opened_ports()
+            .into_iter()
+            .partition(|port| *port == Some("5-1"));
+        own.truncate(opens + 1);
         assert_eq!(
-            (result.phase, live.as_deref(), opened_ports()),
-            (phase, Some(A), vec![Some("5-1"); opens]),
+            (result.phase, on_air(&engine), own),
+            (phase, (A.into(), "5-1".into()), vec![Some("5-1"); opens]),
             "{apply}: {result:?}"
         );
+        assert!(others.contains(&Some(T)), "{apply}: {others:?}");
+        assert_eq!(open_cameras(&engine).len(), 2, "{apply}");
         engine.stop(None).await.expect("the stream stops");
     }
 }
 
-/// The rebuild cannot open A, which is still plugged in. The stream stands by for A, which
-/// returns under the number it has now.
+/// The rebuild cannot open A, which is still plugged in. The camera that has its number is on air
+/// as a backup, and the stream waits for A, which goes back on air under the number it has now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_the_rebuild_cannot_open_is_waited_for_not_replaced() {
     if !in_own_process(
@@ -193,12 +207,14 @@ async fn a_camera_the_rebuild_cannot_open_is_waited_for_not_replaced() {
         discovery_lists(&engine, vec![other.clone()]);
         on_close(1, gone);
         rebuild(&engine, Change::Automatic).await;
-        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
-        let _clock = rebind_clock(&engine);
+        assert_eq!(on_air(&engine).1, T);
+        assert_eq!(waiting(&engine).0, [A]);
+        let clock = rebind_clock(&engine);
         let opens = opened_ports().len();
         recovery_pass(&engine);
         assert_eq!(opened_ports()[opens..], [], "the other camera is not A");
-        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+        assert_eq!(on_air(&engine).1, T);
+        assert_eq!(waiting(&engine).0, [A]);
 
         if back {
             plug("5-1", "5", "4", SERIAL, false);
@@ -206,7 +222,10 @@ async fn a_camera_the_rebuild_cannot_open_is_waited_for_not_replaced() {
         discovery_lists(&engine, vec![other, a_renumbered()]);
         recovery_pass(&engine);
         assert_eq!(opened_ports()[opens..], [Some("5-1"); 2]);
-        assert_eq!(active_input(&engine).as_deref(), Some(A_NOW));
+        *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+        recovery_pass(&engine);
+        assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()));
+        assert!(waiting(&engine).0.is_empty());
         engine.stop(None).await.expect("the stream stops");
     }
 }
@@ -372,8 +391,8 @@ async fn twins_that_trade_numbers_while_plugged_in_keep_their_places() {
 }
 
 /// A stopped sending and the backup is on air. No change and no pass puts the camera that
-/// has A's number in A's place while A is plugged in. Once A is unplugged it is A's
-/// replacement, as any camera under a lost one's number is.
+/// has A's number in A's place while A is plugged in. A change makes it one more backup. Without
+/// one it is A's replacement once A is unplugged, as any camera under a lost one's number is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_pick_is_replaced_only_once_it_is_unplugged() {
     if !in_own_process(
@@ -382,23 +401,33 @@ async fn a_lost_pick_is_replaced_only_once_it_is_unplugged() {
     ) {
         return;
     }
-    for change in [Change::Apply, Change::Automatic] {
+    for change in [None, Some(Change::Apply), Some(Change::Automatic)] {
         let fixture = Fixture::new();
         let engine = streaming(&fixture, None, true).await;
         lose_a(&engine);
         discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
         recovery_pass(&engine);
-        rebuild(&engine, change).await;
+        assert!(!opened_ports().contains(&Some(T)), "{change:?}");
+        if let Some(change) = change {
+            rebuild(&engine, change).await;
+        }
         let _clock = rebind_clock(&engine);
         recovery_pass(&engine);
-        assert!(!opened_ports().contains(&Some(T)), "{change:?}");
+        let is_backup = opened_ports().contains(&Some(T));
+        assert_eq!(is_backup, change.is_some(), "{change:?}");
         assert_eq!(active_input(&engine).as_deref(), Some(C), "{change:?}");
         assert_eq!(waiting(&engine).0, [A], "{change:?}");
 
         unplug_a();
         recovery_pass(&engine);
-        assert_eq!(opened_ports().last(), Some(&Some(T)), "{change:?}");
-        assert!(waiting(&engine).0.is_empty(), "{change:?}");
+        let ports: Vec<_> = open_cameras(&engine).into_iter().map(|own| own.1).collect();
+        assert!(ports.contains(&Some(format!("usb:{T}"))), "{change:?}");
+        assert_eq!(ports.len(), 2, "{change:?}: {ports:?}");
+        assert_eq!(
+            waiting(&engine).0.is_empty(),
+            change.is_none(),
+            "{change:?}"
+        );
         engine.stop(None).await.expect("the stream stops");
     }
 }
@@ -567,7 +596,8 @@ async fn matching_the_picture_keeps_the_live_camera() {
             let applied = cerastream_ipc::messages::ConfigChangePhase::Applied;
             assert_eq!(result.expect(&case).phase, applied, "{case}");
             assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
-            assert!(!opened_ports().contains(&Some(T)), "{case}");
+            let is_backup = formats.contains(&"video/x-h264");
+            assert_eq!(opened_ports().contains(&Some(T)), is_backup, "{case}");
             engine.stop(None).await.expect("the stream stops");
         }
     }
