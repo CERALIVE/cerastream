@@ -165,7 +165,7 @@ impl Matrix {
 
     fn registry(&self, devices: Vec<DiscoveredDevice>) {
         *self.engine.device_registry.lock().expect("registry") = registry(devices);
-        self.engine.capture_rebind_tick();
+        self.engine.settled_rebind_tick();
     }
 
     fn error(&mut self, id: &str) {

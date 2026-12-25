@@ -126,6 +126,11 @@ This changes test resource admission, not production clocks or buffering.
 All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
 observation deadlines and pipeline-identity assertions remain unchanged.
 
+A busy host can still hold up a capture packet longer than the mixer waits for it,
+and the packet then loses its first samples. The check that an input is gone does
+not take such gaps in another input for the input itself: it looks for 5 ms
+without the input's tone in each 10 ms.
+
 The delayed-camera rebind test uses one private clock for the program and
 its synthetic captures, including a camera opened mid-stream, on both audio
 backends. Between reads by any of these tasks, media time advances by at most
@@ -261,6 +266,15 @@ idle capture sidecar. The idle meter coordinator is unchanged. Raising a live
 input delay takes effect after already queued audio (at most its previous delay),
 then inserts silence equal to the difference on that input; lowering it drops
 the difference.
+Mixers wait 10 ms longer for a packet than their sources ask for (`latency`). An
+input's packets start at places in the mixer's 10 ms steps that never change while
+it runs. A packet that starts at the very end of a step is let go by its capture's
+switch in the same moment the mixer would go on. Without the extra time it is about
+0.1 ms late and loses its first samples, for the whole stream. Measured with the
+real engine over a private PipeWire: 1024-sample packets lost 1 to 7 samples about
+three times a second. The 10 ms are only the longest extra wait: the mixer goes on as
+soon as every input has delivered. The program sound is later, by up to 10 ms, only
+while a microphone is late or has failed. Its timestamps do not change.
 Mixers set `discont-wait` to zero: a source timestamp discontinuity is handled
 when it arrives, rather than hidden until a later delay segment resynchronizes
 the input. Live pad-offset changes add `new_delay - previous_delay` to the

@@ -14,7 +14,7 @@ CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipew
 Without the environment variable, daemon cases print `SKIP` and return before
 opening GStreamer or starting a process. In required mode, missing tools are a
 failure. Prerequisites are PipeWire, WirePlumber 0.5, `pw-dump`, `pw-top`,
-`inotifywait`, GNU `timeout`, and GStreamer's `pipewiresrc`, `appsink`,
+`pw-cli`, `inotifywait`, GNU `timeout`, and GStreamer's `pipewiresrc`, `appsink`,
 `appsrc`, audio conversion and test-source plugins. The stock configuration
 files must exist under `/usr/share/pipewire` and `/usr/share/wireplumber`.
 
@@ -41,7 +41,7 @@ both `+` and `=` mark followers (`=` denotes asynchronous nodes).
 - C1: the virtual source has `node.driver = true`, `priority.driver = 2000`,
   and no group override. Both source and capture stream follow that source.
 - C2: the actual shared engine source constructor gives `pipewiresrc`
-  `stream-properties="props,node.group=(string)pipewire.dummy"`. The printed
+  `node.group=(string)pipewire.dummy` in its `stream-properties`. The printed
   PASS/FAIL means whether **both** source and stream follow Dummy-Driver.
   A separate case realizes the actual meter-sidecar graph and requires the same
   driver relationship.
@@ -52,6 +52,12 @@ both `+` and `=` mark followers (`=` denotes asynchronous nodes).
 - C4: only the virtual source gets `node.group = pipewire.dummy` and
   `priority.driver = 0`; there is no stream property. PASS/FAIL has the same
   meaning as C2.
+
+The missing-microphone case opens the same constructor and bridge on a source that is not
+there, while the session's own source is the default input. The capture must fail. Once the
+microphone is plugged in, the stream must hear that one alone, and fail when it is pulled.
+PipeWire 1.6.12's `pipewiresrc` takes up to 30 seconds to close a refused stream, so the case
+is slow there; 1.4.2 closes at once.
 
 C3 starts a live `audiotestsrc` through the engine's actual capture-bridge builder.
 Capture buffers carry a source-time PCM marker after conversion, immediately

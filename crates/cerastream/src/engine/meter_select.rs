@@ -12,19 +12,12 @@ use cerastream_core::sources::{
     DiscoveredDevice,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum MeterTargetKind {
-    Card { card_id: String },
-    Opaque,
-}
-
 /// The idle ALSA device the meter should sample, plus its stable identity.
 #[derive(Clone)]
 pub(super) struct MeterTarget {
     pub(super) device: String,
     pub(super) capture_target: String,
     pub(super) identity: Option<String>,
-    pub(super) kind: MeterTargetKind,
 }
 
 impl MeterTarget {
@@ -33,7 +26,6 @@ impl MeterTarget {
             capture_target: device.clone(),
             device,
             identity: None,
-            kind: MeterTargetKind::Opaque,
         }
     }
 
@@ -77,23 +69,12 @@ pub(super) fn idle_candidates(
         .filter_map(|device| {
             let (selection, capture_target) = idle_selection(device, backend)?;
             Some(MeterTarget {
-                kind: target_kind(&selection),
                 device: selection,
                 capture_target,
                 identity: stable_identity(device),
             })
         })
         .collect()
-}
-
-/// A candidate's identity is classified from its own selection string, exactly as
-/// `preferred_first` classifies the operator's preference — the two must agree or a
-/// preference can never match the candidate it names.
-fn target_kind(selection: &str) -> MeterTargetKind {
-    match AlsaPcmSpec::classify(selection) {
-        AlsaPcmSpec::Card { card_id, .. } => MeterTargetKind::Card { card_id },
-        AlsaPcmSpec::Opaque(_) => MeterTargetKind::Opaque,
-    }
 }
 
 /// The persisted selection and the live capture target for one idle candidate.
@@ -212,17 +193,14 @@ mod tests {
 
         let candidates = select_idle_candidates(&registry, AudioBackend::Pipewire);
 
+        let card = |index: usize| {
+            let spec = AlsaPcmSpec::classify(&candidates[index].device);
+            spec.card_id().map(str::to_string)
+        };
+        assert_eq!(card(0).as_deref(), Some(BT_NODE));
         assert_eq!(
-            candidates[0].kind,
-            MeterTargetKind::Card {
-                card_id: BT_NODE.to_string()
-            }
-        );
-        assert_eq!(
-            candidates[1].kind,
-            MeterTargetKind::Card {
-                card_id: "usbaudio".to_string()
-            },
+            card(1).as_deref(),
+            Some("usbaudio"),
             "a card candidate keeps the bare card id a preference classifies to"
         );
         assert!(candidates[0].same_endpoint(BT_NODE));

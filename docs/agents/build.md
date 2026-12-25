@@ -191,7 +191,7 @@ These tests stay outside this rule and still pass in CI:
 
 - `meter_sidecar_live` needs a real sound card. Without one it does nothing.
 - `real_pipewire` is opt-in through `CERASTREAM_RUN_REAL_PIPEWIRE=required`. Without it,
-  five of its seven tests do nothing.
+  six of its eight tests do nothing.
 - `restart_completeness` uses the same opt-in session. Without it, the restart, START,
   STOP and READY order checks run, but
   `kill9_restart_exposes_a_complete_device_list_and_accepts_a_start` compares empty

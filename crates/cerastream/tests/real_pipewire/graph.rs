@@ -93,6 +93,25 @@ impl Graph {
         });
     }
 
+    pub fn wait_node(&mut self, name: &str) {
+        self.wait(name, |graph| graph.node(name).is_some());
+    }
+
+    /// Wait until the capture stream hears `source` and nothing else.
+    pub fn wait_heard(&mut self, source: &str) {
+        self.wait("the stream hears one source", |graph| {
+            let id = |name| graph.node(name).map(|node| &node["id"]);
+            let mut heard = graph.objects.values().filter_map(|object| {
+                let link = &object["info"];
+                (object["type"] == "PipeWire:Interface:Link"
+                    && Some(&link["input-node-id"]) == id("cerastream-test-stream"))
+                .then_some(&link["output-node-id"])
+            });
+            let first = heard.next();
+            first.is_some() && first == id(source) && heard.all(|other| Some(other) == first)
+        });
+    }
+
     fn nodes(&self) -> Vec<(&Value, &Value, &Value, &Value)> {
         self.objects
             .values()

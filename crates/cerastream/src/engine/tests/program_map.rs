@@ -338,7 +338,7 @@ async fn both_tracks_stay_mapped_on_black_reconnect_and_camera_return() {
         .until(|| record.resumed.load(Ordering::Acquire) != 0)
         .await;
     next_tables(&record, &film, record.resumed.load(Ordering::Acquire)).await;
-    engine.capture_rebind_tick();
+    engine.settled_rebind_tick();
     record
         .until(|| film.program.lock().last() == Some(&235))
         .await;
