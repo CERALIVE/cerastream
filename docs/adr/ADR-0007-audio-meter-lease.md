@@ -730,13 +730,13 @@ running engine advertises `audio-idle-input-meters`.
   single preference included. Under WirePlumber 0.5.8 (the image's) a stream that was
   already handled is then never linked again and gets no error, so a target that is back
   before the policy looks leaves the stream silent: it reads `no_signal`, and its one
-  fresh realization (§5.1) opens a new stream. The program's streams get no new property.
+  fresh realization (§5.1) opens a new stream. The program's streams carry the same two
+  properties, so a missing microphone is never replaced on air.
   Source-proven from WirePlumber 0.5.8 and 0.5.19 and PipeWire 1.4.2;
   the properties are unit-tested, one test reading them back from a real `pipewiresrc`.
-  The single preference was exercised with virtual microphones on PipeWire 1.4.2 with
-  WirePlumber 0.5.8 (x86-64) and on 1.6.12 with 0.5.21: pulled while still listed, pulled
-  and withdrawn, back at once, and an address without a device. Nothing here is
-  board-observed.
+  A missing, returned and pulled target, for the program and for the single preference, was
+  exercised with virtual sources on PipeWire 1.4.2 with WirePlumber 0.5.8 (x86-64) and on
+  1.6.12 with 0.5.21. Nothing here is board-observed.
 - **A rebound id never replays its old device.** Every `set-meter-targets` and every
   backend change drops the hydration snapshot of the targets. A changed list also fences
   the `audio-level` events already queued to existing subscribers: levels are published,

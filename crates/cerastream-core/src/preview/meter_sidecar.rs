@@ -38,12 +38,7 @@ pub fn build_meter_sidecar_spec(device: &str) -> GraphSpec {
 #[must_use]
 pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
     let mut g = GraphSpec::new();
-    let mut source = audio_capture_source(backend, device).with_name(names::SRC);
-    for (key, value) in &mut source.props {
-        if key == "stream-properties" {
-            value.push_str(PINNED_STREAM_PROPERTIES);
-        }
-    }
+    let source = audio_capture_source(backend, device).with_name(names::SRC);
     let source = match backend {
         AudioBackend::Alsa => source
             .prop("provide-clock", "false")
@@ -79,18 +74,6 @@ pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str
     g.link(level, sink);
     g
 }
-
-/// Stream properties that keep a PipeWire stream on its `target.object`. In WirePlumber
-/// 0.5.8 (the image's) and 0.5.19, `linking/find-defined-target.lua` otherwise lets a
-/// missing target fall through to the default source, and lets metadata replace the
-/// target; with these, a missing target is an error and the stream is destroyed.
-/// `node.dont-reconnect` is not ours to set or omit: `pipewiresrc` 1.4.2 (the image's)
-/// always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, which `pw_stream` turns into
-/// that property. With it, 0.5.8 `linking/prepare-link.lua` never links a handled stream
-/// again and reports nothing, so if the target is back before the policy looks, the
-/// stream stays silent until the meter re-realizes it.
-const PINNED_STREAM_PROPERTIES: &str =
-    ",node.dont-fallback=(string)true,node.dont-move=(string)true";
 
 #[cfg(feature = "gst")]
 pub use live::MeterSidecarPipeline;
@@ -1098,23 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn pinning_leaves_the_program_stream_unchanged() {
-        use crate::config::AudioBackend;
-
-        let program = audio_capture_source(AudioBackend::Pipewire, "alsa_input.usb-mic");
-        assert_eq!(
-            program.props,
-            [
-                (
-                    "target-object".to_string(),
-                    "alsa_input.usb-mic".to_string()
-                ),
-                (
-                    "stream-properties".to_string(),
-                    "props,node.group=(string)pipewire.dummy".to_string()
-                ),
-            ]
-        );
+    fn an_alsa_capture_needs_no_pin() {
         assert_eq!(
             build_meter_sidecar_spec("hw:CARD=usbaudio").elements[0]
                 .prop_value("stream-properties"),

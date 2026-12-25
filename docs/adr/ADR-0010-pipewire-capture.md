@@ -344,9 +344,10 @@ invalidation and removes one fresh PipeWire client/thread graph per retry interv
 
 ### Capture clock and hand-over bound (2026-11-15) [EXISTS; host verified only]
 
-The shared `audio_capture_source` constructor sets
-`stream-properties="props,node.group=(string)pipewire.dummy"` for every PipeWire
-capture, including preflight, program inputs and the meter. No card, board,
+The shared `audio_capture_source` constructor puts every PipeWire capture, including
+preflight, program inputs and the meter, in `node.group=(string)pipewire.dummy` through
+`stream-properties`. It also [pins the stream to its target](ADR-0007-audio-meter-lease.md).
+No card, board,
 device-tree or transport name participates. The stock Dummy-Driver schedules both
 the stream and its source. That PipeWire change left ALSA capture policy unchanged.
 
