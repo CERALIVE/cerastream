@@ -284,7 +284,9 @@ impl Engine {
         let beside = record.places().filter(|own| own.is_idle());
         let noted: Vec<_> = beside.filter_map(Place::camera).cloned().collect();
         let alone = twins.is_empty() && record.places().all(Place::is_open);
-        if alone || !still_plugged_in(&sysfs_root(), &camera) {
+        // One that was replugged has been away. A camera that is gone now was not unplugged beside it.
+        let stayed = !attachment_moved(&camera) && still_plugged_in(&sysfs_root(), &camera);
+        if alone || !stayed {
             return;
         }
         // The kernel can have given one the number of the open camera.

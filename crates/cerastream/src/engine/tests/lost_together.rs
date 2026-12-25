@@ -1175,6 +1175,42 @@ async fn a_backup_whose_number_another_camera_has_keeps_its_place() {
     }
 }
 
+/// A hub drops the passed through camera and its backup, and the first one is back at its port before
+/// the engine has noticed. That is not the same as the backup being unplugged beside it. So the
+/// backup is itself when it is back alone later, and the picked camera is on air once it is back too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_dropped_with_a_camera_that_was_back_at_once_is_a_backup() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_dropped_with_a_camera_that_was_back_at_once_is_a_backup",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    unplug_a();
+    unplug_c();
+    plug("5-1", "5", "8", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(A_NOW, "5-1")]);
+    passthrough_fails(&engine).await;
+    discovery_lists(&engine, vec![same_serial(A_NOW, "5-1")]);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert_eq!(waiting(&engine).0, [C]);
+
+    unplug_a();
+    stops_sending(&engine, A_NOW);
+    plug("7-1", "7", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial("/dev/video6", "7-1")]);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "7-1");
+    back_at_home(&engine, A);
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert_eq!(open_cameras(&engine).len(), 2);
+    assert!(waiting(&engine).0.is_empty());
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// While the passed through camera is away, the operator picks a third one of another model, and that
 /// one is passed through. The backup is unplugged meanwhile. It is still a camera of the stream: it
 /// does not take the place of the picked one when it is back with the number of that one, and all
