@@ -51,6 +51,18 @@ close before the replacement can open on the live graph. Automatic recovery
 keeps its two 500 ms checks because the supervision loop handles returning
 cameras in sequence.
 
+A pick goes before a rejoin. Both need `sink_1`, and requesting a compositor pad
+a second time returns an invalid object. So `prepare_composition_secondary` takes
+the session's `InputSlot` alone (`InputSlot::pick`), where a rejoin only shares it.
+A rejoin under way closes what it opened and leaves: at its next native step, or
+within 20 ms while it waits for a picture. That is no failed attempt and sends no
+notice, also when its camera closes so slowly that the pick gives up first
+(`InputSlot::for_rejoin` remembers it). One that is stuck in a driver call holds the pick
+for two seconds at most. The pick is then refused (`capture-source-unavailable`, like a
+camera whose close is unconfirmed) and the stream goes on as it was.
+A job planned before the pick is not begun after it (`RebindJob::wanted`), because
+the change is in flight or has given the place to another camera.
+
 Releasing `sink_1` on
 secondary loss leaves the compositor on its primary-only passthrough behavior, and
 the same bounded rejoin loop restores that exact leg. `sink_1` is an overlay, never
