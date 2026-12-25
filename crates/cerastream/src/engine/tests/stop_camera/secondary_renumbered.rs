@@ -2,8 +2,11 @@
 //! number. Its ID follows the number, so the layout has to follow it: the live one, and the
 //! stored ones that a later change, a rollback or the loss of the first camera starts from.
 
-use super::super::camera_identity::{discovered, in_own_process, opened_ports, plug, A, SERIAL};
+use super::super::camera_identity::{
+    discovered, in_own_process, on_open, opened_ports, plug, rebind_clock, A, SERIAL,
+};
 use super::*;
+use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
 use cerastream_ipc::messages::ConfigChangePhase;
 
 const RENUMBERED: &str = "/dev/video5";
@@ -82,6 +85,64 @@ async fn only_the_lost_second_camera_gets_the_inset_back() {
         assert_eq!(cameras.compositor.sink_pads().len(), 2, "{case}");
         cameras.pipeline.set_state(gst::State::Null).unwrap();
     }
+}
+
+/// The driver keeps the rejoin in its open. The operator picks that very camera, which is
+/// listed under its new number, and is refused. The rejoin still has it open, and only that
+/// rejoin's end lets go of its place in `list-devices`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_pick_does_not_unlist_the_camera_a_rejoin_has_open() {
+    if !in_own_process(
+        module_path!(),
+        "a_refused_pick_does_not_unlist_the_camera_a_rejoin_has_open",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (cameras, a) = second_camera_lost(root.path()).await;
+    let engine = &cameras.engine;
+    let clock = rebind_clock(engine);
+    let listed = || {
+        let devices = engine.list_devices_result().devices;
+        devices.iter().any(|row| row.input_id == RENUMBERED)
+    };
+    let others = [&cameras.primary, &cameras.secondary];
+    discover(engine, &[others[0], others[1], &renumbered(&a)]);
+    let (entered, opening) = oneshot::channel();
+    let (resume, held) = mpsc::channel();
+    on_open(move || {
+        entered.send(()).unwrap();
+        held.recv_timeout(BOUND).unwrap();
+    });
+    let tick = cameras.tick();
+    reached(opening, "the rejoin's open").await;
+    // The kernel driver lets go of the node, so discovery misses the camera once the pick waits.
+    let (waiting, go) = cameras.hold("swap-wait", false);
+    let unlisted = {
+        let engine = Arc::clone(engine);
+        let others = others.map(DiscoveredDevice::clone);
+        std::thread::spawn(move || {
+            waiting.blocking_recv().unwrap();
+            discover(&engine, &others.each_ref());
+            go.send(()).unwrap();
+        })
+    };
+    let refused = swap_in(&cameras, RENUMBERED);
+    joined(unlisted);
+    assert_eq!(refused.phase, ConfigChangePhase::Reverted);
+    let reason = refused.reason.unwrap();
+    assert!(reason.contains("did not reach PLAYING"), "{reason}");
+    assert!(listed(), "while the rejoin opens it");
+    let window = Duration::from_millis(SELF_CAUSED_ADD_WINDOW_MS);
+    *clock.lock() += window;
+    assert!(listed(), "after the refused pick");
+
+    resume.send(()).unwrap();
+    joined(tick);
+    assert!(cameras.has_leg(RENUMBERED));
+    *clock.lock() += window;
+    assert!(listed(), "live again");
+    cameras.pipeline.set_state(gst::State::Null).unwrap();
 }
 
 /// Picking the camera the layout already shows opens nothing, and another one replaces it.

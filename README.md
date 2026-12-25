@@ -33,6 +33,8 @@ previous settings return. Stop, or unplugging the camera, ends that wait at once
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
+If the engine is just reopening a lost second camera, your choice goes first: it
+ends that attempt, which can take up to two more seconds.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. That includes
 unplugging it in the middle of a settings change: if its own microphone was in

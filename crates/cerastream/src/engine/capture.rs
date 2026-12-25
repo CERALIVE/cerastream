@@ -466,16 +466,18 @@ pub(crate) fn probe_capture_leg_spec(
     leg: &GraphSpec,
     timeout: std::time::Duration,
     owner: Option<&CaptureRelease>,
+    give_up: Option<GiveUp>,
 ) -> Result<LegReadiness, EngineError> {
     let probe = build_capture_probe(leg)?;
-    run_capture_probe(probe, Instant::now() + timeout, owner, ProbeWait::Rejoin)
+    let wait = ProbeWait::Rejoin(give_up);
+    run_capture_probe(probe, Instant::now() + timeout, owner, wait)
 }
 
 /// Whether to give up waiting for a picture. Asked on the thread that waits.
 pub(super) type GiveUp = Box<dyn Fn() -> bool + Send>;
 
 enum ProbeWait<'a> {
-    Rejoin,
+    Rejoin(Option<GiveUp>),
     Start(&'a dyn Fn() -> bool),
     /// A Start's second try.
     Again(&'a dyn Fn() -> bool, GiveUp),
@@ -573,25 +575,31 @@ fn run_capture_probe(
     owner: Option<&CaptureRelease>,
     wait: ProbeWait<'_>,
 ) -> Result<LegReadiness, EngineError> {
+    let rejoin = matches!(wait, ProbeWait::Rejoin(_));
     let (start_cancelled, give_up) = match wait {
-        ProbeWait::Rejoin => (None, None),
         ProbeWait::Start(cancelled) => (Some(cancelled), None),
         ProbeWait::Again(cancelled, give_up) => (Some(cancelled), Some(give_up)),
-        ProbeWait::Secondary(give_up) => (None, give_up),
+        ProbeWait::Rejoin(give_up) | ProbeWait::Secondary(give_up) => (None, give_up),
     };
     let timeout = probe_end.saturating_duration_since(Instant::now());
     let end = owner.and_then(CaptureRelease::build_deadline);
     let start = start_cancelled.is_some();
     let (readiness, released) = observe_then_close(&pipeline, owner, move |pipeline| {
         // A guarded worker can still have graph time after Start's probe expired.
-        if (start || give_up.is_some()) && Instant::now() >= probe_end {
+        if (start || give_up.is_some()) && !rejoin && Instant::now() >= probe_end {
             return LegReadiness::Unavailable(CaptureCause::NegotiationFailed);
         }
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
         let sample_received = if !reached_playing {
             false
         } else if let Some(give_up) = give_up {
-            picture_unless(&appsink, probe_end, &give_up)
+            // The time a rejoin's camera took to open is not taken from its picture's.
+            let end = if rejoin {
+                Instant::now() + timeout
+            } else {
+                probe_end
+            };
+            picture_unless(&appsink, end, &give_up)
         } else {
             let timeout = if start {
                 probe_end.saturating_duration_since(Instant::now())
@@ -906,7 +914,7 @@ mod tests {
         init();
         let leg = leg_with("rc-mode", "cbr");
         assert!(matches!(
-            probe_capture_leg_spec(&leg, Duration::from_millis(50), None),
+            probe_capture_leg_spec(&leg, Duration::from_millis(50), None, None),
             Err(EngineError::Internal(_))
         ));
     }
@@ -916,7 +924,7 @@ mod tests {
         init();
         let leg = leg_with("pattern", "not-a-pattern");
         assert!(matches!(
-            probe_capture_leg_spec(&leg, Duration::from_millis(50), None),
+            probe_capture_leg_spec(&leg, Duration::from_millis(50), None, None),
             Err(EngineError::Internal(_))
         ));
     }
@@ -954,7 +962,7 @@ mod tests {
     fn an_accepted_property_still_realizes_and_probes() {
         init();
         let leg = leg_with("pattern", "ball");
-        assert!(probe_capture_leg_spec(&leg, Duration::from_millis(500), None).is_ok());
+        assert!(probe_capture_leg_spec(&leg, Duration::from_millis(500), None, None).is_ok());
     }
 
     #[test]
@@ -989,7 +997,7 @@ mod tests {
                 control,
                 Instant::now() + START_PROBE_TIMEOUT,
                 None,
-                ProbeWait::Rejoin
+                ProbeWait::Rejoin(None)
             ),
             Ok(LegReadiness::Playable)
         ));
@@ -1001,7 +1009,7 @@ mod tests {
             wrong,
             Instant::now() + START_PROBE_TIMEOUT,
             Some(&owner),
-            ProbeWait::Rejoin,
+            ProbeWait::Rejoin(None),
         );
         let finished = std::time::Instant::now();
         assert!(owner.release_all());
@@ -1026,10 +1034,10 @@ mod tests {
         let owner = CaptureRelease::building(start + Duration::from_millis(950), None);
         let wait = Duration::from_secs(2);
         assert!(matches!(
-            probe_capture_leg_spec(&leg, wait, Some(&owner)),
+            probe_capture_leg_spec(&leg, wait, Some(&owner), None),
             Ok(LegReadiness::Playable)
         ));
-        let second = probe_capture_leg_spec(&leg, wait, Some(&owner));
+        let second = probe_capture_leg_spec(&leg, wait, Some(&owner), None);
         let elapsed = start.elapsed();
         assert!(
             owner.release_all(),

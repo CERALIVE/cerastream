@@ -77,7 +77,9 @@ records the last rejoin of each USB unit. It is not kept by route: twins report 
 serial, so one route can try both, and a renumbered camera changes its route.
 `Engine::present_devices` lists the camera from the first open until
 `SELF_CAUSED_ADD_WINDOW_MS` after the rejoin ends, the time in which discovery adding
-it again is still our own doing. The same attachment check applies to every answer. A
+it again is still our own doing. Each entry says whether a rejoin or a swap made it, and
+only that one ends it: a swap to the same camera can be refused while the rejoin still has
+it open. The same attachment check applies to every answer. A
 row discovery has for that camera wins, whatever its number, because that is the one
 the next rejoin opens. After the window discovery alone decides, so a camera the kernel
 never takes back is reported lost. `plan_rebind_tick` never reads this record: it must

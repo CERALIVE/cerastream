@@ -1014,6 +1014,8 @@ under its identity instead (`Engine::set_aside_taken`), and `degraded_inputs` na
 by that until it returns. So both come back as themselves: also when only one of them
 opens, when their numbers are swapped, and when a new camera took the first one's number.
 Only making the number wait would leave two swapped cameras waiting for each other.
+An operator's pick of another second camera needs that same pad and goes first: the
+rejoin leaves it ([composition](../agents/rk3588-composition-is-a-distinct-session-mode.md)).
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
 never be planned again. The same commit moves a layout's `secondary_input_id`, and its

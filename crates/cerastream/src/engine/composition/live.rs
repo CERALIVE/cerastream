@@ -10,6 +10,7 @@ use super::compensation::ChangeFailure;
 use crate::engine::authority::CutIn;
 use crate::engine::capture::CaptureLegTarget;
 use crate::engine::config_change::ChangeClaim;
+use crate::engine::held_devices::Opener;
 use crate::engine::runner::LifecycleGuard;
 use crate::engine::stop_ledger::verdict::Terminal;
 use crate::engine::{Engine, Inner};
@@ -85,21 +86,14 @@ impl Engine {
         owner: Option<LiveOwner<'_, '_>>,
     ) -> ChangeConfigResult {
         let secondary = composition.secondary_input_id.clone();
-        // With no swap, an open of this camera still under way is a rejoin's.
-        let swapping = {
-            let inner = self.inner.lock();
-            let session = inner.session.as_ref();
-            let live = session.and_then(|session| session.composition.as_ref());
-            live.is_some_and(|live| live.secondary_input_id != secondary)
-        };
         let terminal =
             match self.apply_live_composition(attempt_id, composition, merged, intended, owner) {
                 Ok(terminal) => terminal,
                 Err(failure) => self.settle_failure(attempt_id, failure),
             };
         let mut inner = self.inner.lock();
-        if let Some(session) = inner.session.as_mut().filter(|_| swapping) {
-            session.opening_over(&secondary);
+        if let Some(session) = inner.session.as_mut() {
+            session.opening_over(&secondary, Opener::Swap);
         }
         self.finish_change(&mut inner, attempt_id, terminal)
     }
