@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, CaptureLegTarget, Engine, EngineError, Event, LegReadiness, RebindJob, Session,
+    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, LegReadiness, Opener,
+    RebindJob, Session, START_PROBE_TIMEOUT,
 };
 
 /// A probed replacement not yet enrolled in the live pipeline.
@@ -36,7 +37,7 @@ impl Engine {
             .into_iter()
             .find(|device| device.id == input_id)
             .ok_or_else(|| secondary_unavailable(input_id))?;
-        let (job, custody, inputs, stop) = {
+        let (job, custody, stop) = {
             let inner = self.inner.lock();
             let session = inner.session.as_ref().ok_or(EngineError::NotStreaming)?;
             let composition = session
@@ -80,24 +81,28 @@ impl Engine {
                 source_mode: None,
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
+                inputs: session.native.inputs.clone(),
             };
-            (
-                job,
-                custody,
-                session.native.inputs.clone(),
-                inner.held_record().cloned(),
-            )
+            (job, custody, inner.held_record().cloned())
         };
-        let _input = inputs.try_open().ok_or(EngineError::AlreadyStreaming)?;
+        // A rejoin under way may have this place in the layout, or this very camera. The
+        // operator's pick goes first, so the rejoin closes what it opened and leaves.
+        let busy = || secondary_capture_unavailable(&job.device.id, CaptureCause::DeviceBusy);
+        let picked = job.inputs.pick();
+        #[cfg(test)]
+        crate::engine::composition::reach(&job.pipeline, "swap-wait", false);
+        let _input = picked
+            .take(Instant::now() + START_PROBE_TIMEOUT, || {
+                stop.as_ref()
+                    .is_some_and(|stop| stop.cuts_in(CutIn::Camera))
+            })
+            .ok_or_else(busy)?;
 
         #[cfg(test)]
         self.pause_swap_preparation();
         // A camera whose earlier close is still unconfirmed is not opened again,
         // read before the spec (it may read the device: HDMI timings) and the probe.
-        let held = || {
-            self.camera_held(&job.device)
-                .then(|| secondary_capture_unavailable(&job.device.id, CaptureCause::DeviceBusy))
-        };
+        let held = || self.camera_held(&job.device).then(busy);
         if let Some(busy) = held() {
             return Err(busy);
         }
@@ -127,7 +132,7 @@ impl Engine {
         #[cfg(test)]
         self.pause_swap_preparation();
         let _probe = custody.next::<op::Probe>("swap-probe")?;
-        self.record_opening(&job);
+        self.record_opening(&job, Opener::Swap);
         let leg = match probe_secondary_leg(&spec, &self.kept_capture, stop)? {
             LegReadiness::Playable => prepare_capture_leg(&spec)?,
             LegReadiness::Unavailable(cause) => {
@@ -307,7 +312,7 @@ impl StagedSecondary {
         record_attached(&mut notices, session, &self.job, self.leg, edits);
         if let (Some(camera), Some(ctx)) = (closed, session.rebind.as_mut()) {
             let now = ctx.now();
-            ctx.keep_listed(camera, Some(now));
+            ctx.keep_listed(camera, Opener::Swap, Some(now));
         }
         notices
     }

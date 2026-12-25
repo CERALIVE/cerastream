@@ -105,7 +105,8 @@ resolves its nodes; early validation admits only recoverable kernel cards, and t
 mix builder admits only inputs whose recovery produced a node. The image throttles
 attempts for 30 seconds. A missing helper, a failed helper or no resulting node keeps
 exactly the previous outcome: an operator start returns its existing typed error and
-an internal start keeps its lost-source (silence) fallback. ALSA capture and ready
+an internal start, or the rollback of a live change, keeps its lost-source (silence)
+fallback. ALSA capture and ready
 PipeWire nodes keep their paths.
 See [ADR-0010](../adr/ADR-0010-pipewire-capture.md).
 
@@ -125,13 +126,17 @@ This changes test resource admission, not production clocks or buffering.
 All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
 observation deadlines and pipeline-identity assertions remain unchanged.
 
-The delayed-camera PipeWire rebind test uses one private clock for the
-program and its synthetic captures, including a camera opened mid-stream.
-Between reads by any of these tasks, media time advances by at most one
-10 ms packet. A pause across the whole fixture therefore cannot make a
-burst of generated packets stale. If only the camera stalls, the other
-tasks keep the clock moving. The production bridge still drops samples
-older than 20 ms and test deadlines still use wall time.
+The delayed-camera rebind test uses one private clock for the program and
+its synthetic captures, including a camera opened mid-stream, on both audio
+backends. Between reads by any of these tasks, media time advances by at most
+one 10 ms packet. Time also waits for the camera's own threads: it runs at
+most 15 ms past the sound that left the new camera's PipeWire bridge, and at
+most 100 ms past the sound the delayed leg has taken. A busy host that keeps
+one of these threads waiting while the others run therefore cannot make
+generated packets stale. After one second without a packet, time runs on and
+the test fails. Sound the engine drops fails it too, because no clock brings it
+back. The production bridge still drops samples older than 20 ms, the switch
+still fails over after 200 ms, and test deadlines still use wall time.
 
 The companion bridge-reuse unit regression observes final teardown through a
 GObject finalization notification, bounded to three seconds, before its unchanged

@@ -57,7 +57,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::Event;
+use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::{
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, StartParams, StreamState,
     REASON_TEARDOWN_TIMEOUT,
@@ -253,6 +253,7 @@ impl Engine {
             }
             let _ = claim.attempt.set(attempt.clone());
             inner.claim_in_flight();
+            inner.rebuild.picked = super::change_policy::picked_cameras(&base, &delta);
             #[cfg(test)]
             terminal::change_panic(self, "claimed");
             if let Some(stream) = stream {
@@ -275,7 +276,7 @@ impl Engine {
         #[cfg(test)]
         terminal::reach_claimed(self).await;
         self.await_picture_release().await?;
-        let mut cameras = self.present_devices();
+        let mut cameras = self.stream_devices(&[]);
         cameras.retain(|device| device.kind == DeviceKind::Video);
         if let Some(read) = &picture {
             cameras = read.cameras(cameras);
@@ -298,8 +299,7 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
-            let replaced = inner.session.as_ref();
-            inner.rebuild = replaced.map(Rebuild::replacing).unwrap_or_default();
+            inner.rebuild = Rebuild::replacing(&mut inner);
             inner.rebuild_cameras = cameras;
             let route = recovery::select(
                 &inner,
@@ -312,6 +312,7 @@ impl Engine {
         };
 
         let mut merged = merge_delta(&base, &delta);
+        self.inner.lock().rebuild.resized = merged.resolution != base.resolution;
         self.apply_size(&delta, &mut merged, picture)?;
         let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
@@ -885,6 +886,13 @@ impl Engine {
                         if let Some(route) = route {
                             route.settle(inner, None);
                         }
+                        if inner.rebuild.stood_in {
+                            inner.intent.suspension = super::intent::suspension_after_success(
+                                TransitionKind::Suspend,
+                                self.now_ms(),
+                                inner.intent.intended.as_ref(),
+                            );
+                        }
                         inner.report_suspension();
                         inner.settle_claimed();
                         self.finish_change(inner, attempt_id, reverted)
@@ -954,7 +962,11 @@ impl Engine {
             });
             (selected, held)
         };
-        let device = held.or_else(|| self.device_registry_guard().get(&selected).cloned())?;
+        let listed = || {
+            let mut cameras = self.present_devices().into_iter();
+            cameras.find(|camera| camera.id == selected)
+        };
+        let device = held.or_else(listed)?;
         usb_identity_of(&device)
     }
 

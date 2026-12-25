@@ -313,7 +313,8 @@ impl Engine {
         origin: StartOrigin,
         binding: Option<Arc<BoundAudio>>,
     ) -> Result<StartResult, EngineError> {
-        self.validate_start_config(&params, origin, binding.as_deref())?;
+        let microphones = self.microphone_origin(origin, binding.as_deref());
+        self.validate_start_config(&params, microphones, binding.as_deref())?;
         let launch = if origin == StartOrigin::Operator {
             Launch::Apply
         } else {
@@ -464,19 +465,19 @@ impl Engine {
             )
         });
         let release = capture.as_ref().and_then(|plan| plan.capture_owner());
-        let build = || {
+        let build = |params: &StartParams| {
             self.make_session(
-                &params,
+                params,
                 inputs.audio_backend,
                 origin,
-                capture,
+                capture.clone(),
                 super::audio::AudioSafety {
                     cancel: cancel.clone(),
                     kept: Some(Arc::clone(&self.kept_capture)),
                 },
             )
         };
-        let result = blocking_launch_work(rebuilding, build);
+        let result = blocking_launch_work(rebuilding, || self.build_or_replace(&mut params, build));
         let mut session = match result {
             Ok(s) => s,
             Err(error) => {
@@ -708,7 +709,7 @@ impl Engine {
             if origin == StartOrigin::Internal || inner.intent.suspension.is_some() {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
             }
-            session.failover_rate_policy = inner.failover_rate_policy;
+            session.take_over(&inner);
             inner.counter += 1;
             if launch.owns_identity() {
                 inner.settled_encode_generation = inner.counter;

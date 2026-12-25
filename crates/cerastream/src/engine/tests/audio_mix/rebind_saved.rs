@@ -45,7 +45,7 @@ fn pair(picture: &str, sound: &str) -> (Option<String>, Option<String>) {
 /// Picture A and its sound, started and proven good.
 fn proven() -> Live {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 500), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 500), 400.0) > -30.0);
     let start = {
         let mut inner = live.h.engine.inner.lock();
         let mut start = inner.current_params.clone().unwrap();
@@ -256,7 +256,7 @@ async fn audio_mix_switch_made_while_a_candidate_proves_itself_outlives_it() {
     let live = proven();
     let next = Harness::new(source_and_mic("hw:CARD=A"));
     next.play();
-    assert!(goertzel(&next.window(1, 200, 500), 440.0) > -30.0);
+    assert!(goertzel(&next.window(1, 200, 500), 400.0) > -30.0);
     let opened = changes(&live, 0, switched_candidate(&next, 0));
     live.h.engine.change_config(resize()).await.unwrap();
     assert_eq!(intended(&live), pair("video-C", "hw:CARD=C"));
@@ -272,7 +272,7 @@ async fn audio_mix_switch_made_while_a_rollback_proves_itself_outlives_it() {
     let live = proven();
     let next = Harness::new(source_and_mic("hw:CARD=A"));
     next.play();
-    assert!(goertzel(&next.window(1, 200, 500), 440.0) > -30.0);
+    assert!(goertzel(&next.window(1, 200, 500), 400.0) > -30.0);
     let opened = changes(&live, 1, switched_candidate(&next, 1));
     let change = live.h.engine.change_config(resize()).await.unwrap();
     assert_eq!(change.phase, ConfigChangePhase::Reverted);
@@ -311,7 +311,7 @@ async fn audio_mix_rollback_during_camera_recovery_keeps_the_backups_sound() {
     }
     let next = Harness::new(source_and_mic("hw:CARD=A"));
     next.play();
-    assert!(goertzel(&next.window(1, 200, 500), 440.0) > -30.0);
+    assert!(goertzel(&next.window(1, 200, 500), 400.0) > -30.0);
     let candidate = Mutex::new(Some(next.session()));
     let opened = changes(&live, 1, move |engine, call| {
         if call == 0 {

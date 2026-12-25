@@ -27,11 +27,18 @@ If the selected USB H.264 or H.265 camera
 fails negotiation, Start can check the same verified attachment once more
 within the original two seconds. A slow close can use the remaining probe
 time, but Start must confirm the close before opening the camera again.
+If a USB camera sends no picture within two seconds of a live resolution
+change, the engine opens it once more, for up to two more seconds, before the
+previous settings return. Stop, or unplugging the camera, ends that wait at once.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
+If the engine is just reopening a lost second camera, your choice goes first: it
+ends that attempt, which can take up to two more seconds.
 Once live, losing the last camera
-keeps the stream on black and the camera eligible to return. If a settings
+keeps the stream on black and the camera eligible to return. That includes
+unplugging it in the middle of a settings change: if its own microphone was in
+use, the stream is also silent until both are back. If a settings
 change cannot be confirmed while the stream continues, the engine reports
 `rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
 is not saved. The next edit uses the last accepted settings. A new camera
@@ -77,6 +84,8 @@ On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.
 If you keep the backup and change frame rate, the camera keeps its working
 capture resolution, regardless of the output shape.
+A camera on air stays on air through a settings change, even if another
+camera plugged in since has its device number.
 Apply can open a newly listed camera. Clear the selection to let the engine
 choose automatically. A quick switch requires an already open camera.
 While camera loss leaves the program black, Apply asks you to try again and

@@ -42,7 +42,7 @@ fn silent_rejoin(engine: &Arc<Engine>, during: fn()) -> Vec<(&'static str, Vec<S
             on_close(probe + 1, move || note("closed"));
         }
     });
-    engine.capture_rebind_tick();
+    recovery_pass(engine);
     let mut seen = std::mem::take(&mut *seen.lock());
     seen.push(("failed", listed(engine)));
     seen
@@ -134,7 +134,7 @@ async fn a_camera_renumbered_between_two_rejoins_is_listed_once() {
         ..discovered("/dev/video5", "5-1", &interface)
     };
     discovery_lists(&engine, vec![renumbered]);
-    engine.capture_rebind_tick();
+    recovery_pass(&engine);
     assert_eq!(active_input(&engine).as_deref(), Some("/dev/video5"));
     route_loss(&engine, "/dev/video5", "read failed");
     discovery_lists(&engine, vec![a]);
@@ -144,8 +144,55 @@ async fn a_camera_renumbered_between_two_rejoins_is_listed_once() {
     engine.stop(None).await.expect("the stream stops");
 }
 
-/// Two cameras of one model can report one serial, and then one pass tries both for A's
-/// route. A is still plugged in while its twin is tried.
+/// A streams through libuvc, which takes its node away, and the kernel gives the free number
+/// to C when that is plugged in again. C keeps the ID the stream knows it by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_back_on_the_number_of_a_live_one_keeps_its_id() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_back_on_the_number_of_a_live_one_keeps_its_id",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let cameras = vec![bench(fixture.root()), h265_camera()];
+    let mut returned = cameras[1].clone();
+    let engine = Arc::new(engine_with(&fixture, cameras));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.expect("the Start streams A");
+    let both_listed = |step| {
+        let mut cameras = listed(&engine);
+        cameras.sort();
+        assert_eq!(cameras, [A, C], "{step}");
+    };
+    discovery_lists(&engine, vec![]);
+    both_listed("both are open");
+
+    route_loss(&engine, C, "unplugged");
+    let interface = plug("7-1", "7", "4", "Z9Y8X7W6V5", false);
+    returned.usb_attachment = discovered(A, "7-1", &interface).usb_attachment;
+    returned.id = A.into();
+    returned.path = Some(A.into());
+    discovery_lists(&engine, vec![returned]);
+    both_listed("C is back on A's number");
+    let before = opened_ports().len();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !waiting(&engine).0.is_empty() {
+        assert!(Instant::now() < deadline, "C is not opened again");
+        engine.capture_rebind_tick();
+    }
+    let opened = opened_ports().split_off(before);
+    assert!(!opened.is_empty() && opened.iter().all(|port| *port == Some("7-1")));
+    discovery_lists(&engine, vec![]);
+    both_listed("both are open again");
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// Two cameras of one model can report one serial. A pass that finds A tries A alone. Right
+/// after a failed attempt discovery misses A, and the next pass tries the twin it finds. A
+/// is still plugged in meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
     if !in_own_process(
@@ -181,7 +228,9 @@ async fn a_twin_tried_for_the_same_route_does_not_hide_the_camera() {
             });
         }
     });
-    engine.capture_rebind_tick();
+    recovery_pass(&engine);
+    assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
+    recovery_pass(&engine);
     let expected = [A, "/dev/video5"].map(str::to_string).to_vec();
     assert_eq!(*seen.lock(), [("trying the twin", expected)]);
     engine.stop(None).await.expect("the stream stops");

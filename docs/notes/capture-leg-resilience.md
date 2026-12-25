@@ -159,6 +159,16 @@ on its first open after a replug. With a verified attachment, Start checks
 that camera once more after a confirmed close, using only the time left
 in the same two-second probe window. Busy, moved and silent cameras do not
 get this retry. Neither do Auto, backup probes or live rebuilds.
+A live size change has a retry of its own (`CaptureProbe::Resize`): a USB camera
+now and then opens and never sends a picture, and the next open works. When the
+camera the change puts on air stayed silent for its whole two-second window, the
+change opens it once more, for up to two more seconds, before it rolls back. The
+main camera of a picture-in-picture layout gets it too. Any Stop, or the camera
+leaving its USB port, ends that wait at once. No other refusal gets it, nor do
+backups, a layout's second camera, changes that keep the resolution, rollbacks,
+automatic rebuilds or inputs without a verified USB attachment, HDMI included.
+Passthrough has its own check of up to four seconds (`probe_gop`) and no retry.
+If that check sees nothing, the change transcodes, and that check has the retry.
 Auto can use another playable camera. If the operator named the refused camera,
 the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
 and the ordered causes. The provisional pad in the unstarted graph never puts a
@@ -185,7 +195,15 @@ A settings change whose
 cameras all fail, so that it would stand by on black where the replaced stream
 showed a camera, fails with `no_camera` and rolls back, because black proves
 nothing about the new settings. The rollback itself may stand by on black, so
-neither ends the stream. Choosing the test pattern is not such a failure. Every
+neither ends the stream. An unplugged USB camera takes its own microphone along:
+the rollback starts on silence for a microphone it cannot open, on its own or in a mix
+and whether or not discovery still lists it, and the sound comes back with it
+(`Engine::microphone_origin`, `AudioSafety::allows_silence`). The change itself still refuses a missing
+microphone, and the rollback still refuses one whose verified route it cannot prove
+again, which ends the stream. When the camera of a passthrough stream or of
+picture-in-picture is gone, the rollback runs what the live loss of that camera falls
+back to, re-encoded standby or the second camera, and resumes the same way
+(`Engine::stand_in_for_rollback`). Choosing the test pattern is not such a failure. Every
 such rebuild, a change that picks another camera included, also carries every
 camera the replaced stream had lost. A settings change while every camera is lost
 and the program is already black is refused before teardown instead (camera Apply
@@ -194,7 +212,13 @@ opened: it waits in `degraded_inputs` under its remembered identity, with its
 switch target, and rejoins like any lost camera (`Engine::split_lost`, the path
 the camera whose loss suspended passthrough takes). If a change newly picks one
 of them, it is refused as unavailable and the change rolls back.
-A composition hands over none: its own suspend and resume bring its cameras back.
+A composition hands over its lost cameras too, to the stream that stands in for it
+("Composition: down latch, then suspend, then resume" below).
+No rebuild and no recovery pass opens another camera because it has the number of one the
+stream uses or lost, while that one is still plugged in (`Engine::without_takers`). Whatever
+camera has the number of an unplugged one takes over, and so does one the operator picks by a
+lost camera's number. A camera the stream lost itself is always opened, as itself, whatever
+number it returns on (`Engine::returning_cameras`).
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
 capture leg's readiness (`engine/capture_resilience.rs`):
@@ -980,9 +1004,69 @@ self-release schedule.
 
 Rejoin routes that resolve to the same present device produce one job
 (`dedupe_rejoins`), so a renumbered device with two stale routes is probed once.
+Nor does one lost camera get two jobs (`plan_rejoins`). It has one place in the program:
+in a composition that is one compositor pad, and requesting it a second time returns an
+invalid pad. The row with its ID and its identity wins, then a row with its identity
+under a new ID, and the row that only has its ID replaces it when no row has its
+identity. A camera that has a leg is never a lost one's return, not even its twin.
+When one lost camera returns on the number of another lost one, that other one waits
+under its identity instead (`Engine::set_aside_taken`), and `degraded_inputs` names it
+by that until it returns. So both come back as themselves: also when only one of them
+opens, when their numbers are swapped, and when a new camera took the first one's number.
+Only making the number wait would leave two swapped cameras waiting for each other.
+An operator's pick of another second camera needs that same pad and goes first: the
+rejoin leaves it ([composition](../agents/rk3588-composition-is-a-distinct-session-mode.md)).
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
-never be planned again.
+never be planned again. The same commit moves a layout's `secondary_input_id`, and its
+primary (`input_id`), to the new ID, in the live session and in every stored
+`StartParams`. Otherwise the next switch of the second camera has no rebind route, a
+suspend after the loss of the primary asks for a camera that is gone, and a primary
+that returned is opened while its layout stays down.
+
+Another camera that gets a lost one's number takes its place, unless the lost one is
+listed too. This is intended: the stream gets its picture back from whatever camera
+is plugged in. It holds for a layout too, before and after its stand-in stream starts, and
+with both cameras lost: when the first camera is unplugged and a third one gets its
+number, the layout comes back with the third one as its primary. The first camera is then
+no longer waited for. Back under another number, it stays off air until the operator picks
+it. A twin that reports the lost camera's serial is taken for that camera, even if it was
+plugged in all along. Any other camera on a number nobody lost takes no place.
+
+Two cameras of one layout never take each other's place either. A layout names its cameras
+by number, so every live or stored one follows a camera that `set_aside_taken` renames.
+`active_input` then names it by its identity too, if it is the primary of a layout whose
+stand-in stream has not started yet. Without this the two would trade places, or the stored
+layout would name one number for both.
+
+### Which ID a camera has
+
+A camera's ID is the number the stream knows it by, not always the one it has now. A
+camera open through libuvc has no node, so the kernel gives its number to the next one
+plugged in, and that can be the stream's other camera. An MJPEG or raw camera then keeps
+that node while it streams, so the first camera gets another number when it returns,
+often the old one of the other. `held_devices::OwnIds` keeps them apart:
+
+| Camera in discovery's list | Its ID |
+| --- | --- |
+| Live, on the path it was opened by (`CaptureRebindCtx::known`) | The one it has |
+| Lost, back on a number that is the ID of another open camera, or that another returned one keeps as its ID | The one it had |
+| Lost, back on any other number | That number; the stream follows it, as above |
+| Not of this stream, on a number that is the ID of a camera open on another one | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
+
+Recovery, `list-devices` and every rebuild name discovery's rows this way, and a camera is
+opened by its path or its USB address, never by its ID. A rebuild has no legs to ask, and
+the safe harbor has no camera: `IntentState::own_ids` carries the record there, so a
+camera that is plugged in is not missed, and the picture not black, because it runs under
+another number. `without_takers` compares numbers, so it runs on the rows named this way:
+in the other order it takes a camera that traded numbers for a stranger.
+
+A mode switch closes every camera, and they can come back with traded numbers. The records
+of the closed ones still have their old paths, so `Engine::follow_camera` compares IDs
+only: the picked camera follows its number unless that is the ID of any other one.
+
+Discovery's list is read before the engine lock is taken, never under it. Two cameras that
+report one serial cannot be told apart like this.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
@@ -1064,10 +1148,16 @@ an internal `Suspend`: a switching transcode session on the secondary alone,
 full-frame. Capture status reports `suspension.kind = composition_primary_absent`
 with `since_ms` and `resume_attempts`.
 
+The stand-in stream starts with the composition's lost cameras degraded, so either one
+rejoins when it returns. It never opens the primary itself, not even one discovery
+already lists again: only a rejoin records when the primary came back and moves the
+stored layout to the ID it came back under. `IntentState.suspended_primary` keeps the
+primary's identity across a failed resume, because the safe harbor knows no camera.
+
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
-and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell), `Resume` requests
-the original composition. A resume that fails takes the safe harbor and is
+and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not
+lost, `Resume` requests the original composition. A resume that fails takes the safe harbor and is
 followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
 published and the session stays suspended on the secondary. A primary the operator
 never named (auto-resolved) can be suspended but not resumed; that is recorded as
@@ -1211,8 +1301,9 @@ three-second return requests `Restore` with the whole original request.
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live
-libuvc leg that hides its own node. A different camera at the same node ID is
-not detected and behaves as on main. A manual switch supersedes the request.
+libuvc leg that hides its own node. A different camera at the same node ID never
+stands in for one that is still plugged in; once that is unplugged, it is not
+told apart. A manual switch supersedes the request.
 Dropping a stale request does not retire the graph, spend a restore attempt, or
 clear the rejoin roster.
 `reload-config` changes the policy immediately, including while idle.
@@ -1276,7 +1367,8 @@ Before a queued restore retires the live graph, the engine drops the request
 if rejoin state or committed discovery already shows that the queued camera
 ID is absent, or if you selected another input. Discovery is checked only when
 it can be read without waiting. With Adapt enabled, a later stable rejoin can
-queue a fresh restore. A different camera at the same node ID is not detected.
+queue a fresh restore. A different camera at the same node ID is not detected
+once the queued camera is unplugged.
 A failure after teardown admission can still leave the stream on black standby.
 Manual switches never trigger adaptation. Capture recovery is host-tested
 against a 29-scenario failure matrix, not on boards. An earlier design kept the

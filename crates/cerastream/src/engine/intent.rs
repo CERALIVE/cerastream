@@ -30,7 +30,7 @@ use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 use std::sync::Arc;
 
-use super::{mic_routes::BoundAudio, Inner};
+use super::{held_devices::OwnIds, mic_routes::BoundAudio, Inner};
 
 impl Inner {
     /// A gated backup (or the black picture covering its restore) owns the
@@ -169,6 +169,12 @@ pub(crate) struct IntentState {
     /// The camera whose loss suspended passthrough, as last seen. Discovery lists it
     /// neither while it is unplugged nor just after the stand-in stream closes it.
     pub(super) suspended_camera: Option<Box<DiscoveredDevice>>,
+    /// The first camera of a suspended layout, with the identity its return is matched by.
+    /// It outlives a failed resume, whose safe harbor knows no camera.
+    pub(super) suspended_primary: Option<(String, Option<String>)>,
+    /// Which camera each ID meant in the last stream that was replaced. A rebuild names its
+    /// cameras by it, and so does the safe harbor, which has none.
+    pub(super) own_ids: OwnIds,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
@@ -188,6 +194,8 @@ impl IntentState {
         self.resume_attempts = 0;
         self.suspended_input_id = None;
         self.suspended_camera = None;
+        self.suspended_primary = None;
+        self.own_ids = OwnIds::default();
         self.projection_diverged = false;
         self.unconfirmed = false;
     }
@@ -201,6 +209,7 @@ impl IntentState {
         self.suspension = None;
         self.suspended_input_id = None;
         self.suspended_camera = None;
+        self.suspended_primary = None;
     }
 
     /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any

@@ -476,6 +476,38 @@ async fn a_refused_libuvc_mode_rolls_back_to_the_v4l2_one_at_the_returned_node()
     assert_eq!(engine.known_good.lock().confirmed(), Some(restored));
 }
 
+/// B was plugged in again and runs on A's old number, under the ID it had. The mode switch
+/// closes A, which comes back on the number of that ID, and is still A.
+#[tokio::test]
+async fn a_camera_back_on_the_number_of_anothers_id_is_opened_as_itself() {
+    for refused in ["", "usb_mjpeg"] {
+        let node = "/dev/video2".to_string();
+        let (engine, _) = fixture("/dev/video1", BarrierOutcome::Resolved { node });
+        engine.force_known_good(current_params());
+        let b = DiscoveredDevice {
+            path: Some("/dev/video1".into()),
+            ..camera("camera-B", "/dev/video2")
+        };
+        let opened = rebuilds(&engine, vec![camera("camera-A", "/dev/video1"), b], refused);
+
+        let phase = apply(&engine, request()).await;
+
+        let on_a = |pipeline: &str| (pipeline.to_string(), "/dev/video2".to_string());
+        let mut expected = vec![on_a("usb_mjpeg")];
+        let mut settings = request();
+        if !refused.is_empty() {
+            expected.push(on_a("libuvch264"));
+            settings = current_params();
+        }
+        assert_eq!(phase == ConfigChangePhase::Reverted, !refused.is_empty());
+        assert_eq!(*opened.lock(), expected);
+        assert_eq!(engine.known_good.lock().confirmed(), Some(settings));
+        let inner = engine.inner.lock();
+        let ids = inner.rebuild_cameras.iter().map(|camera| &camera.id);
+        assert_eq!(ids.collect::<Vec<_>>(), ["/dev/video1", "/dev/video2"]);
+    }
+}
+
 /// Two units of one model report one identity. The one the Apply moved to came back
 /// under a new number; the proven one it left did not.
 #[tokio::test]

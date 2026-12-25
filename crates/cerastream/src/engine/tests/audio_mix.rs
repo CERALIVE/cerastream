@@ -184,7 +184,7 @@ fn audio_mix_two_tones_share_track_one() {
     ]}));
     h.play();
     let samples = h.window(1, 200, 1200);
-    for tone in [440.0, 1000.0] {
+    for tone in [400.0, 1000.0] {
         let db = goertzel(&samples, tone);
         eprintln!("audio_mix Track 1 {tone}Hz={db:.2}dBFS");
         assert!(db > -30.0, "{tone}Hz={db}");
@@ -200,7 +200,7 @@ fn audio_mix_muted_input_is_inaudible_after_its_volume() {
     ]}));
     h.play();
     let samples = h.window(1, 200, 1200);
-    assert!(goertzel(&samples, 440.0) > -30.0);
+    assert!(goertzel(&samples, 400.0) > -30.0);
     let db = goertzel(&samples, 1000.0);
     eprintln!("audio_mix muted 1000Hz={db:.2}dBFS");
     assert!(db < -70.0, "{db}");
@@ -216,7 +216,7 @@ fn audio_mix_minus_twenty_db_reduces_that_tone_by_twenty_db() {
         h.play();
         let samples = h.window(1, 200, 1200);
         assert!(goertzel(&samples, 1000.0) > -30.0);
-        goertzel(&samples, 440.0)
+        goertzel(&samples, 400.0)
     };
     let difference = measure(-20.0) - measure(0.0);
     eprintln!("audio_mix gain delta={difference:.2}dB");
@@ -232,14 +232,14 @@ fn audio_mix_two_muxed_tracks_are_isolated_and_keep_av_origin() {
     h.play();
     let one = h.window(1, 200, 1200);
     let two = h.window(2, 200, 1200);
-    assert!(goertzel(&one, 440.0) > -30.0);
+    assert!(goertzel(&one, 400.0) > -30.0);
     assert!(goertzel(&one, 1000.0) < -70.0);
     assert!(goertzel(&two, 1000.0) > -30.0);
-    assert!(goertzel(&two, 440.0) < -70.0);
+    assert!(goertzel(&two, 400.0) < -70.0);
     let capture = h.finish_capture();
     capture.assert_streams_and_av_origin(2);
     let decoded = capture.decode_track(0);
-    assert!(goertzel(&decoded, 440.0) > -30.0);
+    assert!(goertzel(&decoded, 400.0) > -30.0);
     assert!(goertzel(&decoded, 1000.0) < -60.0);
 }
 
@@ -250,12 +250,12 @@ fn audio_mix_one_input_can_feed_both_muxed_tracks() {
     ]}));
     h.play();
     for track in [1, 2] {
-        assert!(goertzel(&h.window(track, 200, 1200), 440.0) > -30.0);
+        assert!(goertzel(&h.window(track, 200, 1200), 400.0) > -30.0);
     }
     let capture = h.finish_capture();
     capture.assert_streams_and_av_origin(2);
     for track in [0, 1] {
-        assert!(goertzel(&capture.decode_track(track), 440.0) > -30.0);
+        assert!(goertzel(&capture.decode_track(track), 400.0) > -30.0);
     }
 }
 
@@ -267,7 +267,7 @@ fn audio_mix_delayed_input_starts_at_three_hundred_ms() {
     ]}));
     h.play();
     let samples = h.window(1, 0, 1000);
-    assert!(goertzel(&samples[..2400], 440.0) > -30.0);
+    assert!(goertzel(&samples[..2400], 400.0) > -30.0);
     let onset = samples
         .as_chunks::<960>()
         .0
@@ -359,7 +359,7 @@ fn audio_mix_device_two_loss_keeps_device_one_audible() {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let samples = h.next_second(1, deadline);
-        assert!(goertzel(&samples, 440.0) > -30.0, "unaffected input lost");
+        assert!(goertzel(&samples, 400.0) > -30.0, "unaffected input lost");
         if goertzel(&samples, 1000.0) < -70.0 {
             break;
         }
@@ -498,7 +498,7 @@ fn audio_mix_four_tracks_carry_one_input_without_a_gap() {
     ]}));
     h.play();
     for track in 1..=4 {
-        assert!(goertzel(&h.window(track, 200, 1200), 440.0) > -30.0);
+        assert!(goertzel(&h.window(track, 200, 1200), 400.0) > -30.0);
     }
     h.finish_capture().assert_streams_and_av_origin(4);
 }

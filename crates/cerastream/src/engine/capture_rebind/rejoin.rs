@@ -2,24 +2,25 @@
 //! commit back under `inner` against the session that asked.
 
 use super::*;
+use crate::engine::capture_resilience::taken_by_another;
 
 impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
     /// camera meanwhile ([`CaptureRebindCtx::reopening`]).
     pub(super) fn run_rebind_job(&self, job: &RebindJob, custody: &JobCustody) -> Vec<Event> {
-        self.record_opening(job);
+        self.record_opening(job, Opener::Rejoin);
         let leg = self.realize_rebind_job(job, custody);
         let notices = self.commit_rebind_job(job, leg);
         let mut inner = self.inner.lock();
         let session = inner.session.as_mut();
         if let Some(session) = session.filter(|session| session.session_id == job.session_id) {
-            session.opening_over(&job.device.id);
+            session.opening_over(&job.device.id, Opener::Rejoin);
         }
         notices
     }
 
     /// `job` is about to open its camera, which no leg holds until the job is committed.
-    pub(super) fn record_opening(&self, job: &RebindJob) {
+    pub(super) fn record_opening(&self, job: &RebindJob, by: Opener) {
         let Some(camera) = held_for(&job.build.leg_build(), &job.device) else {
             return;
         };
@@ -27,7 +28,7 @@ impl Engine {
         let session = inner.session.as_mut();
         let session = session.filter(|session| session.session_id == job.session_id);
         if let Some(ctx) = session.and_then(|session| session.rebind.as_mut()) {
-            ctx.keep_listed(camera, None);
+            ctx.keep_listed(camera, by, None);
         }
     }
 
@@ -78,7 +79,7 @@ impl Engine {
             &job.build.leg_build(),
             &job.device,
             job.index,
-            CaptureProbe::Rebind(custody),
+            CaptureProbe::Rebind(custody, &job.inputs),
         );
         {
             let mut inner = self.inner.lock();
@@ -100,10 +101,15 @@ impl Engine {
         let mut refused = moved_leg(&leg.elements, &job.device);
         let owner = super::super::launch_watch::watch(&job.pipeline)
             .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
+        let discard = |leg: RealizedCaptureLeg| {
+            if let Some(graph) = &owner {
+                graph.forget(&leg.sink_pad);
+            }
+            discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+        };
         if let Some(graph) = &owner {
             if let Err(error) = graph.register(&leg.sink_pad, &leg.elements, true) {
-                graph.forget(&leg.sink_pad);
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                discard(leg);
                 return Err(error);
             }
         }
@@ -117,19 +123,17 @@ impl Engine {
                 gst::PadProbeReturn::Ok
             });
         // Activate consumers before a live source can push into an inactive pad.
-        // Each start is its own admission: once a Stop matches, none follows. A
-        // leg that fails to start is not brought back.
+        // Each start is its own admission: once a Stop matches or a pick wants the
+        // slot, none follows. A leg that fails to start is not brought back.
         for element in leg.elements.iter().rev() {
             if refused.is_some() {
                 break;
             }
-            let _start = match custody.next::<op::Activate>("rejoin-activate") {
+            let start = custody.next::<op::Activate>("rejoin-activate");
+            let _start = match start.and_then(|start| job.unless_picked(start)) {
                 Ok(start) => start,
                 Err(error) => {
-                    if let Some(graph) = &owner {
-                        graph.forget(&leg.sink_pad);
-                    }
-                    discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                    discard(leg);
                     return Err(error);
                 }
             };
@@ -139,53 +143,47 @@ impl Engine {
         }
         // A graph still assembled in NULL has no running sources. Every live
         // graph must deliver a buffer to this exact input before it can rejoin.
-        if refused.is_none()
-            && job.pipeline.current_state() != gst::State::Null
-            && picture.recv_timeout(REBIND_PROBE_TIMEOUT).is_err()
-        {
-            refused = Some(CaptureCause::NoSignal);
+        let mut outcome = Ok(refused);
+        if refused.is_none() && job.pipeline.current_state() != gst::State::Null {
+            #[cfg(test)]
+            crate::engine::composition::reach(&job.pipeline, "rejoin-picture", false);
+            outcome = job
+                .shows_picture(&picture)
+                .map(|shown| (!shown).then_some(CaptureCause::NoSignal));
         }
         if let Some(watch) = watch {
             leg.sink_pad.remove_probe(watch);
         }
-        match refused {
-            Some(cause) => {
-                if let Some(graph) = &owner {
-                    graph.forget(&leg.sink_pad);
-                }
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+        match outcome {
+            Ok(None) => Ok(ProbedCaptureLeg::Playable(leg)),
+            Ok(Some(cause)) => {
+                discard(leg);
                 Ok(ProbedCaptureLeg::Unavailable(cause))
             }
-            None => Ok(ProbedCaptureLeg::Playable(leg)),
+            Err(error) => {
+                discard(leg);
+                Err(error)
+            }
         }
     }
 
     /// Reacquire the lock and commit — but only if the answer is still ABOUT the
     /// session that asked, and that session still wants this device back.
     ///
-    /// Both conditions are real: a `stop` or a `change-config` can replace the
-    /// session while the probe runs, and the bus-error degrade path can move the
+    /// Both conditions are real ([`RebindJob::wanted`]): a `stop` or a `change-config` can
+    /// replace the session while the probe runs, and the bus-error degrade path can move the
     /// device meanwhile. A leg realized for a session that no longer exists is torn
     /// back out rather than spliced into whatever is live now.
     fn commit_rebind_job(&self, job: &RebindJob, leg: Option<RealizedCaptureLeg>) -> Vec<Event> {
         let mut notices = Vec::new();
         let mut inner = self.inner.lock();
-        // A change in flight may still move this route's rectangle or opacity,
-        // and one that changed either since the plan leaves the attached pad
-        // stale: the next tick attaches again with the current target.
-        let stale = inner.operator_stop_matched()
-            || inner.change_in_flight
-            || inner.session.as_ref().is_none_or(|session| {
-                session.session_id != job.session_id
-                    || session.capture_targets.get(&job.route_id) != Some(&job.target)
-            });
         let owner = super::super::launch_watch::watch(&job.pipeline)
             .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
         let failed = owner
             .as_ref()
             .zip(leg.as_ref())
             .is_some_and(|(g, l)| !g.commit_open(&l.sink_pad, &job.route_id, &job.device.id));
-        if stale || failed {
+        if failed || !job.wanted(&inner) {
             if let Some((graph, l)) = owner.as_ref().zip(leg.as_ref()) {
                 graph.forget(&l.sink_pad);
             }
@@ -197,7 +195,9 @@ impl Engine {
             return notices;
         };
         let Some(leg) = leg else {
-            if let Some(ctx) = session.rebind.as_mut() {
+            // One that left for a pick did not fail, also when that change is over by now.
+            let ctx = session.rebind.as_mut();
+            if let Some(ctx) = ctx.filter(|_| !job.inputs.picked()) {
                 let now = ctx.now();
                 ctx.lanes
                     .entry(job.route_id.clone())
@@ -209,7 +209,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
-                self.follow_orientation_owner(&mut inner, job);
+                self.follow_rejoined_camera(&mut inner, job);
                 drop(inner);
                 edits.run(
                     Some(&self.kept_capture),
@@ -228,16 +228,29 @@ impl Engine {
     }
 
     // Only a successfully attached, identity-verified successor may move
-    // the binding. Rebuilds clone stream parameters, not the rejoined leg.
-    fn follow_orientation_owner(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
+    // the bindings. Rebuilds clone stream parameters, not the rejoined leg.
+    fn follow_rejoined_camera(&self, inner: &mut crate::engine::Inner, job: &RebindJob) {
+        self.move_layout(inner, &job.route_id, &job.device.id);
+        // Suspended passthrough resumes its camera under the ID that was picked, unless another
+        // camera of the stream has that number and this one was set aside.
+        let suspended = inner.intent.suspended_camera.as_ref();
+        let resumes = suspended.is_some_and(|camera| camera.id == job.route_id);
+        let waited_under = job.route_id.trim_end_matches('\'');
+        if !resumes || stable_identity(&job.device).as_deref() == Some(waited_under) {
+            self.move_picks(inner, &job.route_id, &job.device.id);
+        }
         let follow = |params: &mut cerastream_ipc::messages::StartParams| {
             let Some(owner) = params.orientation_owner.as_mut() else {
                 return;
             };
             if crate::engine::capture::orientation::owns(&owner.id, &owner.identity, &job.device) {
-                owner.id.clone_from(&job.device.id);
-                if job.route_id != job.device.id && params.input_id.as_ref() == Some(&job.route_id)
-                {
+                // A camera that was set aside returns by its identity, not by its old number.
+                let known = [
+                    std::mem::replace(&mut owner.id, job.device.id.clone()),
+                    job.route_id.clone(),
+                ];
+                let input = params.input_id.as_ref();
+                if job.route_id != job.device.id && input.is_some_and(|id| known.contains(id)) {
                     params.input_id = Some(job.device.id.clone());
                 }
             }
@@ -254,6 +267,126 @@ impl Engine {
             follow(params);
         }
         self.known_good.lock().update_camera_bindings(follow);
+    }
+
+    /// Without a layout, every stored name of the camera `from` moves to `to`: any other
+    /// camera can get the old number.
+    fn move_picks(&self, inner: &mut crate::engine::Inner, from: &str, to: &str) {
+        let follow = |id: &mut String| {
+            if id == from {
+                to.clone_into(id);
+            }
+        };
+        let follow_params = |params: &mut cerastream_ipc::messages::StartParams| {
+            if params.composition.is_none() {
+                params.input_id.iter_mut().for_each(follow);
+            }
+        };
+        let mut known_good = self.known_good.lock();
+        known_good.update_camera_bindings(follow_params);
+        known_good.update_mode_owner(follow);
+        for params in [
+            inner.current_params.as_mut(),
+            inner.intent.intended.as_mut(),
+            inner.intent.pending.as_mut().map(|r| &mut r.projection),
+            inner.rate_adapt_projection.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            follow_params(params);
+        }
+        let queued = inner.intent.pending.as_mut();
+        let suspended = inner.intent.suspended_camera.as_mut();
+        [
+            inner.intent.suspended_input_id.as_mut(),
+            suspended.map(|camera| &mut camera.id),
+            queued.and_then(|request| request.restore_input_id.as_mut()),
+            inner.rate_adapt_origin.as_mut().map(|pick| &mut pick.id),
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(follow);
+    }
+
+    /// A layout names its cameras by IDs that change with their numbers: moves the one that
+    /// `from` names to `to`, in the live layout and in every stored one.
+    fn move_layout(&self, inner: &mut crate::engine::Inner, from: &str, to: &str) {
+        let follow = |params: &mut cerastream_ipc::messages::StartParams| {
+            let Some(layout) = params.composition.as_mut() else {
+                return;
+            };
+            if layout.secondary_input_id == from {
+                to.clone_into(&mut layout.secondary_input_id);
+            }
+            if params.input_id.as_deref() == Some(from) {
+                params.input_id = Some(to.to_owned());
+            }
+        };
+        if let Some(session) = inner.session.as_mut() {
+            if let Some(live) = session.composition.as_mut() {
+                if live.primary_input_id == from {
+                    to.clone_into(&mut live.primary_input_id);
+                    to.clone_into(&mut session.active);
+                }
+                if live.secondary_input_id == from {
+                    let mut layout = live.config().clone();
+                    to.clone_into(&mut layout.secondary_input_id);
+                    live.commit(layout);
+                }
+            }
+        }
+        for params in [
+            inner.current_params.as_mut(),
+            inner.intent.intended.as_mut(),
+            inner.intent.pending.as_mut().map(|r| &mut r.projection),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            follow(params);
+        }
+        if let Some((id, _)) = &mut inner.intent.suspended_primary {
+            if id == from {
+                to.clone_into(id);
+            }
+        }
+        self.known_good.lock().update_camera_bindings(follow);
+    }
+
+    /// When a camera this stream lost returns on the number of another one it lost, the
+    /// number is no longer the other one's: that one waits under its identity instead, and
+    /// the layouts that name it follow. So each comes back as itself and in its own place,
+    /// whether the other one does or not.
+    pub(super) fn set_aside_taken(
+        &self,
+        inner: &mut crate::engine::Inner,
+        present: &[DiscoveredDevice],
+    ) {
+        let Some(waiting) = inner.session.as_ref().map(Session::lost_cameras) else {
+            return;
+        };
+        for (id, own) in &waiting {
+            let taken = present
+                .iter()
+                .any(|row| row.id == *id && taken_by_another(&stable_identity(row), own, &waiting));
+            let Some(identity) = own.as_ref().filter(|_| taken) else {
+                continue;
+            };
+            let session = inner.session.as_mut();
+            let Some(session) = session.filter(|session| !session.picture.removals.holds(id))
+            else {
+                continue;
+            };
+            // Twins have one identity, and each keeps its own place in the line.
+            let mut aside = identity.clone();
+            while session.degraded_inputs.contains(&aside) {
+                aside.push('\'');
+            }
+            session.rename_waiting(id, &aside);
+            self.move_layout(inner, id, &aside);
+            self.move_picks(inner, id, &aside);
+        }
     }
 }
 
@@ -275,12 +408,15 @@ impl CaptureRebindCtx {
         let Some(owner) = build.overrides.camera.as_ref() else {
             return;
         };
-        if degraded.contains(&owner.id) {
+        let owned = |camera: &DiscoveredDevice| {
+            crate::engine::capture::orientation::owns(&owner.id, &owner.identity, camera)
+        };
+        // A camera that was set aside waits under its identity.
+        let waits = |id: &String| *id == owner.id || self.known.get(id).is_some_and(owned);
+        if degraded.iter().any(waits) {
             return;
         }
-        let mut matches = present
-            .iter()
-            .filter(|d| crate::engine::capture::orientation::owns(&owner.id, &owner.identity, d));
+        let mut matches = present.iter().filter(|d| owned(d));
         let Some(device) = matches.next() else { return };
         if matches.next().is_some() || targets.contains_key(&device.id) {
             return;
@@ -288,7 +424,7 @@ impl CaptureRebindCtx {
         let id = device.id.clone();
         let returning = template.with_selected(id.clone());
         self.builds.insert(id.clone(), returning);
-        self.identities.insert(id.clone(), stable_identity(device));
+        self.remember(device);
         targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
         degraded.push(id);
     }
@@ -372,8 +508,7 @@ pub(super) fn record_attached(
         if job.route_id == job.device.id {
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
-            ctx.identities
-                .insert(job.device.id.clone(), stable_identity(&job.device));
+            ctx.remember(&job.device);
         } else {
             ctx.replace_route(&job.route_id, &job.device, job.build.clone());
             session.capture_targets.remove(&job.route_id);
@@ -389,7 +524,7 @@ pub(super) fn record_attached(
             }
         }
     }
-    session.resume_composition(&job.device.id, edits);
+    session.resume_composition(&job.route_id, edits);
     notices.push(capture_rejoined_notice(&job.device.id));
     // Standby exit is the ONE re-promotion case with no dwell (Todo 7): a
     // real camera returning while the program is on the passive standby leg
@@ -432,6 +567,45 @@ pub(super) struct RebindJob {
     pub(super) source_mode: Option<crate::engine::capture::source_mode::SourceMode>,
     pub(super) route_id: String,
     pub(super) index: usize,
+    pub(super) inputs: InputSlot,
+}
+
+impl RebindJob {
+    /// Whether the live stream still waits for this rejoin.
+    ///
+    /// A change in flight may still move this route's rectangle or opacity, and one that
+    /// changed either since the plan leaves the attached pad stale: the next tick attaches
+    /// again with the current target. A change can also give the place to another camera.
+    pub(super) fn wanted(&self, inner: &crate::engine::Inner) -> bool {
+        !inner.operator_stop_matched()
+            && !inner.change_in_flight
+            && inner.session.as_ref().is_some_and(|session| {
+                session.session_id == self.session_id
+                    && session.degraded_inputs.contains(&self.route_id)
+                    && session.capture_targets.get(&self.route_id) == Some(&self.target)
+            })
+    }
+
+    fn unless_picked<T>(&self, step: T) -> Result<T, EngineError> {
+        if self.inputs.picked() {
+            return Err(EngineError::StartCancelled);
+        }
+        Ok(step)
+    }
+
+    /// Whether the opened camera sends a picture in time. An error once a pick wants the slot.
+    fn shows_picture(&self, picture: &std::sync::mpsc::Receiver<()>) -> Result<bool, EngineError> {
+        let end = Instant::now() + REBIND_PROBE_TIMEOUT;
+        loop {
+            self.unless_picked(())?;
+            let left = end.saturating_duration_since(Instant::now());
+            match picture.recv_timeout(left.min(SLICE)) {
+                Ok(()) => return Ok(true),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                Err(_) => return Ok(false),
+            }
+        }
+    }
 }
 
 /// Undo a leg realized for a session that is no longer live: back to NULL, its

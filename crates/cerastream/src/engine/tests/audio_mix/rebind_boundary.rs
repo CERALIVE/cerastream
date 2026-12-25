@@ -81,7 +81,7 @@ async fn audio_mix_rebind_at_500_plus_300_has_no_old_pcm_at_reply() {
     // The encoder can already hold samples timestamped after an early reply.
     // Verify the old tone without consuming those samples from the boundary receivers.
     for track in [live.h.encoder_input(1), live.h.encoder_input(2)] {
-        assert!(goertzel(&encoder_window(&track, 1_200_000_000, 1_700_000_000), 440.0) > -30.0);
+        assert!(goertzel(&encoder_window(&track, 1_200_000_000, 1_700_000_000), 400.0) > -30.0);
     }
     let from = live.h.running_ns();
     let result = live.rebind("source", "silence").await.unwrap();
@@ -125,7 +125,7 @@ async fn audio_mix_rebind_refuses_while_the_second_affected_encoder_is_held() {
     }
     let live = Live::on(h, audio);
     let (one, mic) = (live.h.encoder_input(1), live.h.encoder_input(3));
-    assert!(goertzel(&encoder_window(&one, 1_200_000_000, 1_700_000_000), 440.0) > -30.0);
+    assert!(goertzel(&encoder_window(&one, 1_200_000_000, 1_700_000_000), 400.0) > -30.0);
     let second = live.h.encoder_sink(2);
     let (held, entered) = mpsc::sync_channel(1);
     let probe = second
@@ -170,7 +170,7 @@ async fn audio_mix_rebind_refuses_while_the_second_affected_encoder_is_held() {
     );
     let restored = encoder_window(&one, refused + 900_000_000, refused + 1_400_000_000);
     assert!(
-        goertzel(&restored, 440.0) > -30.0,
+        goertzel(&restored, 400.0) > -30.0,
         "the restored capture reaches the first encoder"
     );
     always_audible(

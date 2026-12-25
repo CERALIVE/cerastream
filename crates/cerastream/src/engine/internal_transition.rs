@@ -361,7 +361,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             session.remember_running_cameras(&mut request.projection);
         }
         let held = session.held_devices();
-        let rebuild = super::held_devices::Rebuild::replacing(session);
+        let mut rebuild = super::held_devices::Rebuild::replacing(&mut inner);
+        if request.kind == TransitionKind::Suspend {
+            rebuild.layout_primary = inner.intent.suspended_primary.clone();
+        }
         // Admit teardown under the same lock as reload. Once admitted, the
         // transaction must finish normally rather than discard its replacement.
         let adaptation = inner
@@ -444,6 +447,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             if request.kind == TransitionKind::Resume {
                 inner.intent.suspended_input_id = None;
                 inner.intent.suspended_camera = None;
+                inner.intent.suspended_primary = None;
             }
             inner.intent.suspension =
                 suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());

@@ -40,8 +40,8 @@ carries the cameras the replaced stream had lost: one discovery does not list wa
 unopened under its remembered identity and rejoins like any other
 (`Engine::split_lost`). With every camera lost and the program already black, a
 settings change is refused before teardown, so the camera rejoins at the settings it
-had. A composition hands over none; its suspend and resume
-(section 3) own its cameras.
+had. A composition hands over its lost cameras to its stand-in stream
+(section 3).
 
 ### 1. Standby: a black leg that is always there and never selectable
 
@@ -98,7 +98,9 @@ Three rules keep the slow lane from becoming a livelock, and each is a test:
   recorded at both sites. Fake-clock proof: a self-caused remove/re-add cycle
   repeating every slow interval produced exactly 10 probes in 60 simulated
   seconds; the budget never refilled on our own churn.
-- **Rejoins dedupe on the present device** (`dedupe_rejoins`), and a renumbered
+- **Rejoins dedupe on the present device** (`dedupe_rejoins`) and on the lost one
+  (`plan_rejoins`: one job per lost camera, itself before its number; a number that
+  another lost camera returned on is given up first, `set_aside_taken`), and a renumbered
   route stays in `degraded_inputs` through its probe, cleared only on a
   successful commit. Clearing it first meant a failed probe could never be
   planned again.
@@ -167,8 +169,13 @@ The three producers:
   OWED-or-failed floor.) After `COMPOSITION_SUSPEND_GRACE_MS` (2000)
   without a rejoin the tick requests `Suspend`: a switching transcode session on
   the secondary alone, full-frame, `suspension.kind = composition_primary_absent`.
+  The stand-in starts with the lost cameras degraded and never opens the primary
+  itself: only a rejoin times its return and moves the stored layout to a new number.
+  A third camera that gets the lost primary's number takes its place, by design: the
+  layout resumes with it, and the old primary, back under another number, stays off air
+  ([§10](../notes/capture-leg-resilience.md#dedupe-and-re-promotion-dwell)).
   A primary committed and stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms
-  re-promotion dwell) requests `Resume`; a failed resume takes the safe harbor
+  re-promotion dwell), with the secondary not lost, requests `Resume`; a failed resume takes the safe harbor
   and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice
   and the session stays on the secondary. The primary's identity for resume is
   `IntentState.intended.input_id`, so an AUTO-resolved primary can be suspended

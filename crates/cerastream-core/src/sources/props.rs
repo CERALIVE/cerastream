@@ -80,7 +80,7 @@ pub(super) fn pipewire_node_identity(
     pipewire_node_identity_with(props, super::alsa_hotplug::alsa_card_id_from_index)
 }
 
-fn pipewire_node_identity_with(
+pub(super) fn pipewire_node_identity_with(
     props: Option<&gst::Structure>,
     card_id_from_index: impl FnOnce(&str) -> Option<String>,
 ) -> Option<PipeWireNodeIdentity> {

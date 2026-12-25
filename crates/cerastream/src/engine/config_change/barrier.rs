@@ -33,13 +33,16 @@ impl Engine {
     ///
     /// Returns the held destination's stable USB identity, including when its
     /// node has vanished from the registry. Wire omission/null is not ownership.
-    pub(super) fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
+    pub(in crate::engine) fn pending_mode_barrier(
+        &self,
+        merged: &StartParams,
+    ) -> Option<UsbIdentity> {
         #[cfg(test)]
         if let Some(io) = self.test_change_io.lock().as_ref() {
             let v4l2 = merged.pipeline == "usb_mjpeg";
             return io.barrier.clone().filter(|_| v4l2);
         }
-        let mut devices = self.present_devices();
+        let mut devices = self.stream_devices(&[]);
         devices.retain(|device| device.kind == DeviceKind::Video);
         devices.sort_by(|left, right| left.id.cmp(&right.id));
         let input = self.picture_input(merged, &devices).ok()?;
@@ -69,7 +72,8 @@ impl Engine {
     }
 
     /// The camera is proven back at `node`, which can be another number than it left:
-    /// what is built next, and the rollback target, follow it there.
+    /// what is built next, and the rollback target, follow it there. When that number is the
+    /// ID of another camera, this one keeps its own ID: the two can have traded numbers.
     pub(super) fn follow_camera(
         &self,
         identity: &UsbIdentity,
@@ -78,22 +82,28 @@ impl Engine {
         previous: Option<&mut crate::engine::change_policy::KnownGoodTarget>,
     ) -> String {
         // Use discovery's node -> id owner; never alias the stale path.
-        let fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
+        let mut fresh = DiscoveredDevice::new(DeviceKind::Video, "", Some(node), None);
+        {
+            let mut inner = self.inner.lock();
+            let taken = inner.rebuild_cameras.iter().any(|c| c.id == fresh.id);
+            if let Some(camera) = released_camera(&mut inner.rebuild_cameras, identity, input_id) {
+                if taken {
+                    fresh.id.clone_from(&camera.id);
+                }
+                camera.id.clone_from(&fresh.id);
+                camera.path = fresh.path;
+            }
+            let intended = inner.intent.intended.as_ref();
+            if input_id.is_some() && intended.and_then(|p| p.input_id.as_deref()) == input_id {
+                inner.rebuild.followed = Some(fresh.id.clone());
+            }
+        }
         if let Some(previous) = previous {
             previous.relocate(identity, input_id, &fresh.id);
         }
         self.known_good
             .lock()
             .relocate_confirmed_input(identity, input_id, &fresh.id);
-        let mut inner = self.inner.lock();
-        if let Some(camera) = released_camera(&mut inner.rebuild_cameras, identity, input_id) {
-            camera.id.clone_from(&fresh.id);
-            camera.path = fresh.path;
-        }
-        let intended = inner.intent.intended.as_ref();
-        if input_id.is_some() && intended.and_then(|p| p.input_id.as_deref()) == input_id {
-            inner.rebuild.followed = Some(fresh.id.clone());
-        }
         fresh.id
     }
 

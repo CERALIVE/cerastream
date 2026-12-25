@@ -126,7 +126,7 @@ fn normalize_usb_id(raw: &str) -> String {
 /// barrier only observes.
 pub(crate) fn await_mode_switch_node(identity: &UsbIdentity, port: Option<&str>) -> BarrierOutcome {
     await_mode_switch_node_with(
-        std::path::Path::new(cerastream_core::sources::node_loss::SYSFS_ROOT),
+        &super::super::capture::resolve::sysfs_root(),
         identity,
         port,
         DEFAULT_MODE_BARRIER_BOUND,

@@ -2,6 +2,7 @@
 //! bitrate/bus control loops, extracted from the engine facade (E5, no behavior
 //! change).
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -157,9 +158,18 @@ pub(crate) fn build_leg(
     Ok((sink_pad, chain))
 }
 
+thread_local! {
+    /// The switch input this thread last brought a frame to. The switch pushes a frame out
+    /// on the thread that brought it in, so at its output this is where the frame is from.
+    static SWITCH_INPUT: RefCell<Option<gst::glib::GString>> = const { RefCell::new(None) };
+}
+
 /// Meter the ≤2-frame switch gap: a buffer probe on the realized switcher's src
 /// pad records the inter-buffer gap across a pending manual switch (the same
 /// probe the hand-built terminal installed).
+///
+/// At the cut, a frame of the replaced input can still be on its way out. Only one that
+/// came in on the new input ends the gap.
 pub(crate) fn attach_switch_metrics(
     switch: &gst::Element,
     metrics: &Arc<Mutex<SwitchMetrics>>,
@@ -167,13 +177,29 @@ pub(crate) fn attach_switch_metrics(
     let switch_src = switch
         .static_pad("src")
         .ok_or_else(|| EngineError::Internal("fallbackswitch has no src pad".to_string()))?;
+    let follow = |input: &gst::Pad| {
+        let name = input.name();
+        input.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            SWITCH_INPUT.set(Some(name.clone()));
+            gst::PadProbeReturn::Ok
+        });
+    };
+    switch.sink_pads().iter().for_each(follow);
+    // A camera that rejoins comes back on a new pad.
+    switch.connect_pad_added(move |_, pad| {
+        if pad.direction() == gst::PadDirection::Sink {
+            follow(pad);
+        }
+    });
     let meter = Arc::clone(metrics);
     switch_src.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let now = Instant::now();
         let position = super::build::buffer_time(pad, info);
         let mut m = meter.lock();
-        if let Some((target, pre)) = m.pending.take() {
-            let _ = target;
+        let ended = m.pending.take_if(|(input, _)| {
+            SWITCH_INPUT.with_borrow(|from| from.as_deref() == Some(input.as_str()))
+        });
+        if let Some((_, pre)) = ended {
             m.last_gap_ms = Some(now.duration_since(pre).as_secs_f64() * 1000.0);
         }
         m.last_buffer = Some(now);

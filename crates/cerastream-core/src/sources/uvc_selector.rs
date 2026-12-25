@@ -85,7 +85,7 @@ use std::path::{Path, PathBuf};
 
 use super::device::DiscoveredDevice;
 use super::naming::{normalize_hex_id, uvc_device_selector};
-use super::physical_group::usb_device_dir_under_root;
+use super::physical_group::{cached_usb_serial, usb_device_dir_under_root};
 
 /// Shortest serial that can carry an identity; below this it is vendor filler.
 const MIN_SERIAL_LEN: usize = 4;
@@ -195,9 +195,28 @@ pub fn attachment_stands(root: &Path, device: &DiscoveredDevice) -> bool {
         return false;
     };
     attachment.stands(root)
-        && uvc_device_selector(device).is_none_or(|expected| {
-            usb_port_dir(root, &attachment.port).is_some_and(|dir| describes(&dir, &expected))
-        })
+        && (uvc_device_selector(device).is_none() || model_at_port(root, device).is_some())
+}
+
+/// Whether `device` is still plugged in, as far as its USB port tells: a camera of its
+/// model is there, and udev knows no other serial for it. Unlike [`attachment_stands`] this
+/// holds once it has re-enumerated, so it never says that the address of the record may be
+/// opened.
+#[must_use]
+pub fn still_plugged_in(root: &Path, device: &DiscoveredDevice) -> bool {
+    model_at_port(root, device).is_some_and(|dir| {
+        let there = cached_usb_serial(root, &dir).ok().flatten();
+        let own = device.portable_serial.as_ref();
+        own.zip(there.as_ref())
+            .is_none_or(|(own, there)| own == there)
+    })
+}
+
+/// The unit at `device`'s USB port, if it is of its model.
+fn model_at_port(root: &Path, device: &DiscoveredDevice) -> Option<PathBuf> {
+    let port = &device.usb_attachment.as_ref()?.port;
+    let model = uvc_device_selector(device)?;
+    usb_port_dir(root, port).filter(|dir| describes(dir, &model))
 }
 
 /// The USB `serial` of `usb_dir`, but only when it is plausible AND no other
@@ -681,6 +700,37 @@ mod tests {
 
         fs::remove_dir_all(&device).unwrap();
         assert!(!attachment.stands(&tree.root), "unplugged");
+    }
+
+    /// A camera that re-enumerates is still plugged in. An unplugged one is not, nor one
+    /// with another model or another serial at its port, nor one discovery found no port for.
+    #[test]
+    fn a_re_enumerated_camera_is_still_plugged_in() {
+        let tree = SysfsTree::new("plugged-in");
+        let unit = tree.usb_device(&osmo("9-1", Some("A1B2C3D4E5"), "9", "4"));
+        tree.video_node("video1", &unit);
+        let mut record = discovered(&tree, camera("/dev/video1", "2ca3", "0023"));
+        record.portable_serial = Some("A1B2C3D4E5".into());
+        let device = unit.parent().expect("the device directory").to_path_buf();
+        assert!(still_plugged_in(&tree.root, &record), "as discovered");
+        fs::create_dir_all(tree.root.join("run/udev/data")).unwrap();
+        fs::write(device.join("dev"), "189:1027\n").unwrap();
+        for (serial, own) in [("K1L2M3N4O5", false), ("A1B2C3D4E5", true)] {
+            let known = format!("E:ID_SERIAL_SHORT={serial}\n");
+            fs::write(tree.root.join("run/udev/data/c189:1027"), known).unwrap();
+            assert_eq!(still_plugged_in(&tree.root, &record), own, "{serial}");
+        }
+        let unverified = camera("/dev/video1", "2ca3", "0023");
+        assert!(!still_plugged_in(&tree.root, &unverified), "no port");
+
+        fs::write(device.join("devnum"), "8\n").unwrap();
+        assert!(!attachment_stands(&tree.root, &record));
+        assert!(still_plugged_in(&tree.root, &record), "re-enumerated");
+        fs::write(device.join("idProduct"), "0080\n").unwrap();
+        assert!(!still_plugged_in(&tree.root, &record), "another model");
+
+        fs::remove_dir_all(&device).unwrap();
+        assert!(!still_plugged_in(&tree.root, &record), "unplugged");
     }
 
     /// A verified attachment whose unit reports another model than the record names,

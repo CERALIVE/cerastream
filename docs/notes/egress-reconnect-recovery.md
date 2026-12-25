@@ -179,11 +179,44 @@ Two earlier attempts that day stopped during runs of the old code and are
 not counted. In one the scene was too plain. In the other the recorder on
 the workstation lost packets.
 
+**Busy moving scene (2026-12-25)**
+
+The scene above was still, so we repeated the direct SRT cuts with a busy
+one. A USB camera sent 1080p30 as MJPG. It filmed a screen that played a
+lively full-screen video with a hard scene change every 2.6 to 5.4 s. The
+engine builds, the link and the way of counting were the same. The two
+values in a cell are two cut moments within the keyframe interval, in
+seconds.
+
+| Direct SRT | Damage, before | Damage, new code | Bitrate back, before | Bitrate back, new code |
+| --- | --- | --- | --- | --- |
+| H.264 | 1.70, 1.00 | 0.07, 0.07 | 27.1, 26.5 | 28.1, 26.5 |
+| H.265 | 1.74, 1.01 | 0.07, 0.10 | 27.1, 28.5 | 28.1, 26.5 |
+
+Each of the four counted cuts with the new code brought exactly one
+requested picture. The viewer had a clean picture 0.07 to 0.10 s after
+data came back, instead of 1.0 to 1.7 s. Every run had one alarm and
+stalled for 1.97 to 2.04 s.
+
+The requested picture was 36 to 40 KB, 0.53 to 0.63 of the median keyframe
+before the cut. It is small because the bitrate target is only 2.4 to
+2.7 Mbit/s when the link returns. So it is slightly coarser than the
+keyframes before the cut.
+
+The bitrate came back between 2.1 s sooner and 1.0 s later. Two cuts per
+codec cannot rule out a rare fault or show a small difference in alarms
+or bitrate.
+
+One H.265 run of the new code was repeated because the view of the camera
+was blocked for 6 s. The load on the workstation was above our own limit
+of 30 during some runs. No packet was lost and no picture was damaged
+outside the cuts.
+
 **What it costs**
 
-- The bitrate comes back about 1 s later. The median of six pairs was
-  1.07 s with H.264 and 1.03 s with H.265. Single pairs ranged from 2.0 s
-  sooner to 5.1 s later.
+- The bitrate comes back about 1 s later. With the still scene the median
+  of six pairs was 1.07 s with H.264 and 1.03 s with H.265. Single pairs
+  ranged from 2.0 s sooner to 5.1 s later.
 - Packet loss without a cut can trigger requests too. With 0.5% loss for
   three minutes there were 4 requests with H.264 and none with H.265.
   The H.264 picture was damaged for about 49 s in total and the bitrate
@@ -199,11 +232,10 @@ the workstation lost packets.
 
 **What was not shown on the board**
 
-- A busy moving scene. The scene was still. A busy one could give a
-  larger requested picture and another alarm. The workstation tests used
-  moving noise.
+- This change on the current main. Both sessions ran it on `b88cba2c`.
+- A moving scene over SRTLA, with packet loss, or at 60 pictures per second.
 - The old code under packet loss without a cut. Only the new code ran it.
-- Manual keyframe requests. None were sent during the session.
+- Manual keyframe requests. None were sent during the sessions.
 - Stop during a cut. It was not run for this change. The three clean
   stops [below](#board-results-2026-12-24) are from the earlier session
   retention test.

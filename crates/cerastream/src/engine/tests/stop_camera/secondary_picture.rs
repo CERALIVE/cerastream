@@ -36,7 +36,7 @@ async fn delayed_picture(microseconds: &str) {
     assert!(cameras.has_leg(&replacement.id));
 }
 
-fn silent(frames: &Frames) -> GraphSpec {
+pub(super) fn silent(frames: &Frames) -> GraphSpec {
     let mut spec = frames.spec();
     let valve = spec.push(ElementSpec::new("valve").prop("drop", "true"));
     spec.link(valve - 1, valve);

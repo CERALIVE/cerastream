@@ -254,7 +254,7 @@ pub(in crate::engine) static STEP_HELD: Mutex<
 > = Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn reach(pipeline: &gst::Pipeline, step: &'static str, admitted: bool) {
+pub(in crate::engine) fn reach(pipeline: &gst::Pipeline, step: &'static str, admitted: bool) {
     let held = {
         let mut held = STEP_HELD.lock();
         held.iter()

@@ -37,9 +37,11 @@ use super::capture_resilience::{
 use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
-    held_for, leg_input_kind, merge_held, moved_leg, moved_route, releases_v4l2_node, Reopening,
+    attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
+    releases_v4l2_node, Opener, Reopening,
 };
 use super::mic_routes::CaptureRelease;
+use super::output_size::measure::{InputSlot, SLICE};
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
 /// The session shape [`plan_capture_loss`] needs to disposition a loss, derived
@@ -94,8 +96,11 @@ pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     PickedStart(Option<&'a CaptureRelease>),
-    /// A rejoin: every native step is admitted afresh on the job's graph.
-    Rebind(&'a JobCustody),
+    /// The camera a live size change puts on air.
+    Resize(Option<&'a CaptureRelease>),
+    /// A rejoin: every native step is admitted afresh on the job's graph, and none once a
+    /// pick wants the slot.
+    Rebind(&'a JobCustody, &'a InputSlot),
 }
 
 /// Test seam: the capture spec a rejoin on this pipeline realizes instead of
@@ -166,6 +171,9 @@ pub(crate) struct CaptureRebindCtx {
     /// Reboot-stable identity per capture leg id, so a degraded id's remembered
     /// identity resolves a renumbered return.
     pub identities: BTreeMap<String, Option<String>>,
+    /// The camera each route had last, to tell it from another one that has its number
+    /// ([`Engine::without_takers`], [`Engine::returning_cameras`]).
+    pub known: BTreeMap<String, DiscoveredDevice>,
     // Unlike `cameras`, which activation consumes, these keys live as long
     // as the attached legs and include the serial and physical group.
     pub capture_keys: BTreeMap<String, Option<String>>,
@@ -233,6 +241,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities: BTreeMap::new(),
+            known: BTreeMap::new(),
             capture_keys: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
             capture_causes,
@@ -337,7 +346,7 @@ impl Session {
         ))
     }
 
-    /// The composition primary rejoined: clear the latch and queue the
+    /// The composition primary, known as `route_id`, rejoined: clear the latch and queue the
     /// secondary for rebuild.
     ///
     /// The secondary is rebuilt even though it never failed. Its aggregator pad is
@@ -346,10 +355,10 @@ impl Session {
     /// task already stopped on that flow return, so without a rebuild the
     /// composition re-refuses the very next frame. It is degraded SILENTLY: this
     /// is part of the primary's recovery, not an independent capture failure.
-    fn resume_composition(&mut self, rejoined: &str, edits: &mut CameraEdits) {
+    fn resume_composition(&mut self, route_id: &str, edits: &mut CameraEdits) {
         let secondary = match self.composition.as_mut() {
             Some(composition)
-                if composition.is_down() && composition.primary_input_id == rejoined =>
+                if composition.is_down() && composition.primary_input_id == route_id =>
             {
                 composition.mark_up();
                 composition.secondary_input_id.clone()
@@ -389,8 +398,8 @@ impl Engine {
             });
         }
         let rejoin = match probe {
-            CaptureProbe::Rebind(job) => Some(job),
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) => None,
+            CaptureProbe::Rebind(job, _) => Some(job),
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => None,
         };
         let prepare = rejoin
             .map(|job| job.next::<op::Prepare>("rejoin-prepare"))
@@ -417,13 +426,16 @@ impl Engine {
         };
         drop(prepare);
         let owner = match probe {
-            CaptureProbe::Start(owner) | CaptureProbe::PickedStart(owner) => owner,
-            CaptureProbe::Rebind(_) => Some(self.kept_capture.as_ref()),
+            CaptureProbe::Start(owner)
+            | CaptureProbe::PickedStart(owner)
+            | CaptureProbe::Resize(owner) => owner,
+            CaptureProbe::Rebind(..) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
             owner.admit()?;
         }
-        if self.inner.lock().operator_stop_matched() {
+        let picked = || matches!(probe, CaptureProbe::Rebind(_, inputs) if inputs.picked());
+        if self.inner.lock().operator_stop_matched() || picked() {
             return Err(EngineError::StartCancelled);
         }
         let probing = rejoin
@@ -437,7 +449,7 @@ impl Engine {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = match probe {
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) => {
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => {
                 let cancelled = || {
                     let inner = self.inner.lock();
                     inner.operator_stop_matched()
@@ -449,33 +461,65 @@ impl Engine {
                             attempt.cancelled.load(std::sync::atomic::Ordering::Acquire)
                         })
                 };
-                let deadline = owner.map_or_else(
-                    || Instant::now() + START_PROBE_TIMEOUT,
-                    |owner| owner.deadline(START_PROBE_TIMEOUT),
-                );
-                let check = || super::capture::probe_start_leg(&spec, owner, &cancelled, deadline);
-                let first = check()?;
-                // A newly attached USB camera can fail negotiation on its first open.
+                let limit = || {
+                    owner.map_or_else(
+                        || Instant::now() + START_PROBE_TIMEOUT,
+                        |owner| owner.deadline(START_PROBE_TIMEOUT),
+                    )
+                };
+                let check = |deadline, give_up| {
+                    super::capture::probe_start_leg(&spec, owner, &cancelled, deadline, give_up)
+                };
+                let deadline = limit();
+                let first = check(deadline, None)?;
+                let timed_out = Instant::now() >= deadline;
                 // Reuse its exact route only after the first close was confirmed.
-                if first == LegReadiness::Unavailable(CaptureCause::NegotiationFailed)
-                    && matches!(probe, CaptureProbe::PickedStart(_))
-                    && spec
-                        .elements
-                        .iter()
-                        .any(|e| e.factory == cerastream_core::sources::UVC_SOURCE_FACTORY)
-                    && Instant::now() < deadline
-                {
+                let again = match (probe, first) {
+                    // A newly attached USB camera can fail negotiation on its first open.
+                    (
+                        CaptureProbe::PickedStart(_),
+                        LegReadiness::Unavailable(CaptureCause::NegotiationFailed),
+                    ) if !timed_out
+                        && spec
+                            .elements
+                            .iter()
+                            .any(|e| e.factory == cerastream_core::sources::UVC_SOURCE_FACTORY) =>
+                    {
+                        Some((deadline, None))
+                    }
+                    // Now and then a USB camera opens and never sends a picture.
+                    (
+                        CaptureProbe::Resize(_),
+                        LegReadiness::Unavailable(CaptureCause::NoSignal),
+                    ) if timed_out => {
+                        let give_up = self.stopped_or_unplugged(device);
+                        (!give_up()).then(|| (limit(), Some(give_up)))
+                    }
+                    _ => None,
+                };
+                if let Some((deadline, give_up)) = again {
                     if let Some(cause) = refused()? {
                         return Ok(ProbedCaptureLeg::Unavailable(cause));
                     }
-                    check()?
+                    let second = check(deadline, give_up)?;
+                    if cancelled() {
+                        return Err(EngineError::StartCancelled);
+                    }
+                    second
                 } else {
                     first
                 }
             }
-            CaptureProbe::Rebind(_) => probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, owner)?,
+            CaptureProbe::Rebind(_, inputs) => {
+                let inputs = inputs.clone();
+                let give_up = Box::new(move || inputs.picked());
+                probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, owner, Some(give_up))?
+            }
         };
         drop(probing);
+        if picked() {
+            return Err(EngineError::StartCancelled);
+        }
         match readiness {
             LegReadiness::Unavailable(cause) => Ok(ProbedCaptureLeg::Unavailable(cause)),
             LegReadiness::Playable => {
@@ -498,6 +542,19 @@ impl Engine {
                 Ok(ProbedCaptureLeg::Playable(leg))
             }
         }
+    }
+
+    /// Whether a second try of `device` is pointless by now: a Stop waits for the stream, or
+    /// the camera's USB unit left its port.
+    fn stopped_or_unplugged(&self, device: &DiscoveredDevice) -> super::capture::GiveUp {
+        let stream = self.inner.lock().held_record().cloned();
+        let camera = device.clone();
+        Box::new(move || {
+            stream
+                .as_ref()
+                .is_some_and(|stream| stream.cause().is_some())
+                || attachment_moved(&camera)
+        })
     }
 
     /// Probe and splice the discoverable capture legs, applying the degrade policy
@@ -526,6 +583,10 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
+        let (launching, resizing) = {
+            let inner = self.inner.lock();
+            (inner.launching(), inner.resizing())
+        };
         for device in devices {
             capture_targets.insert(device.id.clone(), target.clone());
             let (overrides, source_mode) = build.per_device(device);
@@ -533,20 +594,23 @@ impl Engine {
                 overrides: &overrides,
                 ..*build
             };
+            let id = Some(device.id.as_str());
+            let probe = if device.usb_attachment.is_none() {
+                CaptureProbe::Start(owner)
+            } else if requested == id && launching {
+                CaptureProbe::PickedStart(owner)
+            } else if picked == id && resizing {
+                CaptureProbe::Resize(owner)
+            } else {
+                CaptureProbe::Start(owner)
+            };
             let probed = self.realize_capture_leg_probed(
                 pipeline,
                 &target,
                 &device_build,
                 device,
                 legs.len(),
-                if requested == Some(device.id.as_str())
-                    && device.usb_attachment.is_some()
-                    && self.inner.lock().launching()
-                {
-                    CaptureProbe::PickedStart(owner)
-                } else {
-                    CaptureProbe::Start(owner)
-                },
+                probe,
             );
             if matches!(probed, Err(EngineError::StartCancelled)) {
                 return Err(EngineError::StartCancelled);
@@ -649,6 +713,7 @@ impl Engine {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
+        let registry = self.returning_cameras(registry);
         self.retry_removals(&registry);
 
         let read = {
@@ -665,15 +730,16 @@ impl Engine {
         let (mut notices, work) = self.plan_rebind_tick(registry, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {
+            // Before the check that the stream still wants the job: a pick that comes after
+            // that check finds the slot taken and waits.
+            let Some(_input) = job.inputs.try_open() else {
+                continue;
+            };
             // Custody of the job on its exact graph: refused once a matched Stop
             // cuts into camera work, and that graph's teardown waits for it.
-            let (_release_owner, custody, inputs) = {
+            let (_release_owner, custody) = {
                 let inner = self.inner.lock();
-                let Some(session) = inner
-                    .session
-                    .as_ref()
-                    .filter(|session| session.session_id == job.session_id)
-                else {
+                let Some(session) = inner.session.as_ref().filter(|_| job.wanted(&inner)) else {
                     continue;
                 };
                 let Ok(custody) =
@@ -681,14 +747,7 @@ impl Engine {
                 else {
                     continue;
                 };
-                (
-                    self.kept_capture.hold_job(),
-                    custody,
-                    session.native.inputs.clone(),
-                )
-            };
-            let Some(_input) = inputs.try_open() else {
-                continue;
+                (self.kept_capture.hold_job(), custody)
             };
             notices.extend(self.run_rebind_job(&job, &custody));
         }
@@ -790,8 +849,14 @@ impl Engine {
                 session.plan_failover(edits);
             }
 
+            self.set_aside_taken(&mut inner, &present);
+            let Some(session) = inner.session.as_mut() else {
+                return (notices, work);
+            };
+            // A camera that has a leg is no lost one's return, though a twin's identity fits.
             let present_identity: Vec<(String, Option<String>)> = present
                 .iter()
+                .filter(|d| session.legs.iter().all(|leg| leg.id != d.id))
                 .map(|d| (d.id.clone(), stable_identity(d)))
                 .collect();
             for device in &present {
@@ -825,9 +890,6 @@ impl Engine {
                 let Some(device) = present.iter().find(|d| d.id == rj.present_id) else {
                     continue;
                 };
-                if session.legs.iter().any(|leg| leg.id == device.id) {
-                    continue;
-                }
                 let route_id = rj
                     .cleared_degraded_id
                     .as_deref()
@@ -867,6 +929,7 @@ impl Engine {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
                     pipeline: session.pipeline.clone(),
+                    inputs: session.native.inputs.for_rejoin(),
                     target,
                     build,
                     source_mode,
@@ -970,6 +1033,10 @@ impl Session {
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
+        // Another one with its serial does not replace the pick while that is live.
+        if device.id != intent.id && self.legs.iter().any(|leg| leg.id == intent.id) {
+            return false;
+        }
         if !self
             .rebind
             .as_ref()
@@ -998,12 +1065,21 @@ impl Session {
             .flatten()
     }
 
-    /// The cameras this stream lost, each with the identity its return is matched by.
-    /// A composition hands over none: its own suspend and resume bring them back.
-    pub(super) fn lost_cameras(&self) -> Vec<(String, Option<String>)> {
-        if self.composition.is_some() {
-            return Vec::new();
+    /// The lost camera `from` waits under the ID `to` from now on.
+    fn rename_waiting(&mut self, from: &str, to: &str) {
+        for id in self.degraded_inputs.iter_mut().filter(|id| *id == from) {
+            to.clone_into(id);
         }
+        if let Some(target) = self.capture_targets.remove(from) {
+            self.capture_targets.insert(to.to_owned(), target);
+        }
+        if let Some(ctx) = self.rebind.as_mut() {
+            ctx.rename_route(from, to);
+        }
+    }
+
+    /// The cameras this stream lost, each with the identity its return is matched by.
+    pub(super) fn lost_cameras(&self) -> Vec<(String, Option<String>)> {
         let lost = self.degraded_inputs.iter();
         lost.map(|id| (id.clone(), self.remembered_identity(id)))
             .collect()
