@@ -501,9 +501,11 @@ operator's card; `preferred_first()` stable-sorts it to the head of the list
   (`AlsaPcmSpec::classify` reduces all three to one `card_id`), so CeraUI's resolved
   selector value and the registry's own
   `hw:CARD=<id>` form always agree.
-- **A preferred card that is missing meters nothing** (amended 2026-12-25; until then
-  it was inert and the meter went to the next card). The meter reads
-  `unavailable{reason: "no_device"}` until the card is back. CeraUI compares the level's
+- **A preferred card that is missing meters nothing** (owner decision, amended
+  2026-12-25). This replaces the earlier rule, under which the missing card was inert
+  and the meter went to the next card. The meter reads
+  `unavailable{reason: "no_device"}` until the card is back, and CeraUI shows
+  "No audio device". The old rule misled the operator: CeraUI compares the level's
   card with the picked one, but only while it still lists the picked card. After an
   unplug it showed another microphone's level as the picked one's. On PipeWire the
   preference matches under every name the program resolves: card, node name or serial.
