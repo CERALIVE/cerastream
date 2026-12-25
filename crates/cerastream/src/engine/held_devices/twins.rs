@@ -9,7 +9,7 @@
 
 use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevice};
 
-use super::{another_camera, at_port, attachment_moved, name_apart, renumbered, taken};
+use super::{another_camera, attachment_moved, name_apart, renumbered, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
 use crate::engine::devices::capture_video_devices;
@@ -142,10 +142,7 @@ impl Engine {
         // The record of the camera passthrough lost is among `cameras`, also while that is gone. So is
         // that of one replugged before its loss was noticed, beside the row it has now: at its port,
         // or at one where the stream knows no camera. Without such a row only the open can tell.
-        let is_known = |row: &DiscoveredDevice| {
-            let mut known = places.places().filter_map(Place::last_seen);
-            known.any(|own| at_port(row, own))
-        };
+        let is_known = |row: &DiscoveredDevice| places.places().any(|own| own.can_be(row));
         let is_elsewhere = |camera: &DiscoveredDevice| {
             let is_it = |row: &DiscoveredDevice| {
                 renumbered(row, camera) || is_twin(row, camera) && !is_known(row)
@@ -268,11 +265,11 @@ impl Engine {
             return;
         };
         let Some(camera) = camera else {
-            let back = record.back_elsewhere(present);
+            let sightings = record.sightings(present);
             let mut inner = self.inner.lock();
             let session = inner.session.as_mut();
             if let Some(session) = session.filter(|session| session.session_id == session_id) {
-                session.cameras.follow(back);
+                session.cameras.follow(sightings);
             }
             return;
         };

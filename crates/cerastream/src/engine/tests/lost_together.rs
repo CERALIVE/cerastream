@@ -1175,6 +1175,52 @@ async fn a_backup_whose_number_another_camera_has_keeps_its_place() {
     }
 }
 
+/// The picked camera has two backups with its serial, and both are unplugged. One is back at a new
+/// port, and nothing tells which one it is. The other one is back at the port of either of them after
+/// the picked camera was unplugged too. No picked camera was ever there, so it is the backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_at_the_port_of_one_of_two_backups_is_a_backup() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_at_the_port_of_one_of_two_backups_is_a_backup",
+    ) {
+        return;
+    }
+    for port in ["6-1", "7-1"] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let c = c_like(&a);
+        plug("6-1", "6", "4", SERIAL, false);
+        let e = same_serial("/dev/video6", "6-1");
+        let engine = Arc::new(engine_with(&fixture, vec![a, c, e]));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        params.input_id = Some(A.into());
+        let started = engine.start(params).await;
+        started.expect("the Start streams A");
+        discovery_lists(&engine, vec![]);
+        unplug_c();
+        unplug("6-1");
+        stops_sending(&engine, C);
+        stops_sending(&engine, "/dev/video6");
+        settle(&engine);
+        plug("9-1", "9", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video5", "9-1")]);
+        settle(&engine);
+        assert_eq!(waiting(&engine).0.len(), 1, "{port}");
+
+        unplug_a();
+        stops_sending(&engine, A);
+        plug(port, &port[..1], "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(C, port)]);
+        settle(&engine);
+        assert_eq!(open_cameras(&engine).len(), 2, "{port}");
+        back_at_home(&engine, "/dev/video8");
+        assert_eq!(on_air(&engine).1, "5-1", "{port}");
+        assert_eq!(open_cameras(&engine).len(), 3, "{port}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// A hub drops the passed through camera and its backup, and the first one is back at its port before
 /// the engine has noticed. That is not the same as the backup being unplugged beside it. So the
 /// backup is itself when it is back alone later, and the picked camera is on air once it is back too.

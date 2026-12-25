@@ -1082,11 +1082,14 @@ A place never goes away in a change. Every camera of the stream that the new gra
 is waited for (`Engine::split_lost`), also if the change runs before the engine has noticed that it
 is gone. If another camera has its number by then, it waits under its identity instead
 (`StreamCameras::set_aside`). Only the picked camera can lose its place there, to the camera that
-got its number. The place also knows the USB port
-where discovery lists its camera now, before that is open again (`Engine::see`, in every recovery
-pass and before every change). So a backup that is back at another port is not taken for the picked
-camera if that one is unplugged a moment later. While both are away, nothing can tell, and nothing
-is noted.
+got its number.
+
+The place also knows the USB port where discovery lists its camera now, before that is open again
+(`Engine::see`, in every recovery pass and before every change). So a backup that is back at another
+port is not taken for the picked camera if that one is unplugged a moment later. While both are
+away, nothing can tell. The first one back counts as the picked one, and stays that until it is
+open, unless another one is back at the picked one's own port. Of two backups that are away, either
+can be at the port of the other, so a camera there is a backup.
 
 A passthrough stream has only its own camera open. Every other camera the stream had keeps its
 place, whatever its model. The cameras with the same identity that were plugged in beside it have

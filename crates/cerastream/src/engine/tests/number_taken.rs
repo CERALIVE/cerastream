@@ -984,6 +984,42 @@ async fn a_twin_listed_at_another_port_is_itself_when_the_other_one_leaves() {
     }
 }
 
+/// Two cameras with one serial are unplugged. The picked one is back first, at a new port, and counts
+/// as itself. A setting changes, and before it is open again the other one is back at another new
+/// port, under a lower number. The first one is still the picked one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_one_back_stays_the_pick_until_it_is_open() {
+    if !in_own_process(
+        module_path!(),
+        "the_first_one_back_stays_the_pick_until_it_is_open",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let engine = with_a_twin(&fixture, A).await;
+        let running = engine.inner.lock().current_params.clone().unwrap();
+        engine.force_known_good(running);
+        unplug_a();
+        unplug_c();
+        for id in [A, C] {
+            stops_sending(&engine, id);
+        }
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, T, "{change:?}: the backup");
+        plug("3-1", "3", "8", SERIAL, false);
+        let first = same_serial("/dev/video6", "3-1");
+        discovery_lists(&engine, vec![first.clone()]);
+        rebuild(&engine, change).await;
+        plug("9-1", "9", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video5", "9-1"), first]);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "3-1", "{change:?}");
+        assert_eq!(open_cameras(&engine).len(), 3, "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The pick is unplugged. Its twin drops out too and is back under another number, and a setting
 /// changes before the engine has noticed, or the operator picks that number. The twin has one place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
