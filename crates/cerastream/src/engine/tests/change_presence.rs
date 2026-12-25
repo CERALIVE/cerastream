@@ -5,7 +5,7 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy)]
-enum Change {
+pub(super) enum Change {
     Apply,
     Automatic,
 }
@@ -63,6 +63,14 @@ async fn listed_through(
             bus.on_connect = Some(Box::new(move || connecting("connecting")));
         }
     });
+    rebuild(&engine, change).await;
+    let mut seen = std::mem::take(&mut *seen.lock());
+    seen.push(("after", listed(&engine)));
+    (engine, seen)
+}
+
+/// Replaces the live graph by `change`, up to the end of that change.
+pub(super) async fn rebuild(engine: &Arc<Engine>, change: Change) {
     match change {
         Change::Apply => {
             let apply = serde_json::json!({"resolution": "1920x1080"});
@@ -70,23 +78,25 @@ async fn listed_through(
             apply.await.expect("the Apply runs");
         }
         Change::Automatic => {
-            let (ended, end) = tokio::sync::oneshot::channel();
-            let (resume, held) = std::sync::mpsc::channel();
-            *engine.recovery_clear_barrier.lock() = Some((ended, held));
             {
                 let mut inner = engine.inner.lock();
                 let params = inner.current_params.clone().unwrap();
                 Engine::request_internal_transition(&mut inner, TransitionKind::Adapt, params);
             }
-            assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
-            let ended = tokio::time::timeout(Duration::from_secs(30), end).await;
-            ended.expect("the rebuild ends").unwrap();
-            resume.send(()).unwrap();
+            run_queued(engine).await;
         }
     }
-    let mut seen = std::mem::take(&mut *seen.lock());
-    seen.push(("after", listed(&engine)));
-    (engine, seen)
+}
+
+/// Runs the rebuild that is queued, to its end.
+pub(super) async fn run_queued(engine: &Arc<Engine>) {
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    *engine.recovery_clear_barrier.lock() = Some((ended, held));
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    let ended = tokio::time::timeout(Duration::from_secs(30), end).await;
+    ended.expect("the rebuild ends").unwrap();
+    resume.send(()).unwrap();
 }
 
 /// A comes back to discovery under another number before the new graph opens it.

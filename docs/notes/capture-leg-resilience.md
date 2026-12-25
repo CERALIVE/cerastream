@@ -214,6 +214,11 @@ the camera whose loss suspended passthrough takes). If a change newly picks one
 of them, it is refused as unavailable and the change rolls back.
 A composition hands over its lost cameras too, to the stream that stands in for it
 ("Composition: down latch, then suspend, then resume" below).
+No rebuild and no recovery pass opens another camera because it has the number of one the
+stream uses or lost, while that one is still plugged in (`Engine::without_takers`). Whatever
+camera has the number of an unplugged one takes over, and so does one the operator picks by a
+lost camera's number. A camera the stream lost itself is always opened, as itself, whatever
+number it returns on (`Engine::returning_cameras`).
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
 capture leg's readiness (`engine/capture_resilience.rs`):
@@ -1267,8 +1272,9 @@ three-second return requests `Restore` with the whole original request.
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live
-libuvc leg that hides its own node. A different camera at the same node ID is
-not detected and behaves as on main. A manual switch supersedes the request.
+libuvc leg that hides its own node. A different camera at the same node ID never
+stands in for one that is still plugged in; once that is unplugged, it is not
+told apart. A manual switch supersedes the request.
 Dropping a stale request does not retire the graph, spend a restore attempt, or
 clear the rejoin roster.
 `reload-config` changes the policy immediately, including while idle.
@@ -1332,7 +1338,8 @@ Before a queued restore retires the live graph, the engine drops the request
 if rejoin state or committed discovery already shows that the queued camera
 ID is absent, or if you selected another input. Discovery is checked only when
 it can be read without waiting. With Adapt enabled, a later stable rejoin can
-queue a fresh restore. A different camera at the same node ID is not detected.
+queue a fresh restore. A different camera at the same node ID is not detected
+once the queued camera is unplugged.
 A failure after teardown admission can still leave the stream on black standby.
 Manual switches never trigger adaptation. Capture recovery is host-tested
 against a 29-scenario failure matrix, not on boards. An earlier design kept the

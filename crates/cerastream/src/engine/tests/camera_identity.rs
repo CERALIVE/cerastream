@@ -27,10 +27,14 @@ use crate::engine::STANDBY_LEG_ID;
 
 #[path = "change_presence.rs"]
 mod change_presence;
+#[path = "lost_together.rs"]
+mod lost_together;
 #[path = "mjpeg_activation.rs"]
 mod mjpeg_activation;
 #[path = "number_reuse.rs"]
 mod number_reuse;
+#[path = "number_taken.rs"]
+pub(super) mod number_taken;
 #[path = "preview_handoff.rs"]
 mod preview_handoff;
 #[path = "rejoin_presence.rs"]
@@ -219,6 +223,14 @@ pub(super) fn plug(
     ] {
         std::fs::write(device.join(name), format!("{value}\n")).unwrap();
     }
+    // Udev's record of the unit has its serial too, without a lock on the unit.
+    let number = |value: &str| value.parse::<u32>().unwrap();
+    let minor = (number(busnum) - 1) * 128 + number(devnum) - 1;
+    std::fs::write(device.join("dev"), format!("189:{minor}\n")).unwrap();
+    let udev = root.join("run/udev/data");
+    std::fs::create_dir_all(&udev).unwrap();
+    let record = format!("E:ID_SERIAL_SHORT={serial}\n");
+    std::fs::write(udev.join(format!("c189:{minor}")), record).unwrap();
     let index = root.join("sys/bus/usb/devices").join(port);
     let _ = std::fs::remove_file(&index);
     std::os::unix::fs::symlink(&device, index).unwrap();
@@ -258,6 +270,8 @@ pub(super) fn discovered(id: &str, port: &str, interface: &Path) -> DiscoveredDe
     camera.platform_hints.product_id = Some("0023".into());
     // udev's ID_SERIAL: each record's own identity, kept across re-discovery.
     camera.serial = Some(format!("UVC_Camera_{}", id.trim_start_matches("/dev/")));
+    let serial = std::fs::read_to_string(interface.parent().unwrap().join("serial"));
+    camera.portable_serial = serial.ok().map(|serial| serial.trim().to_string());
     camera.usb_attachment = UsbAttachment::for_node(&root, &camera);
     assert!(camera.usb_attachment.is_some(), "discovery verified {id}");
     camera
@@ -376,10 +390,15 @@ pub(super) fn replace_a_by_twin() {
 /// Camera C at 7-1, a model that sends H.265 only.
 fn h265_camera() -> DiscoveredDevice {
     let interface = plug("7-1", "7", "3", "Z9Y8X7W6V5", false);
+    h265_only(discovered(C, "7-1", &interface))
+}
+
+/// `camera` with the one H.265 mode the stand-ins send.
+fn h265_only(camera: DiscoveredDevice) -> DiscoveredDevice {
     let entries = vec![CapsEntry::new("video/x-h265")
         .dims(640, 480)
         .framerate("30/1")];
-    discovered(C, "7-1", &interface)
+    camera
         .with_caps(CapsSummary::from_entries(&entries))
         .with_caps_entries(entries)
 }
@@ -1895,7 +1914,7 @@ async fn standing_by(fixture: &Fixture) -> Engine {
 
 /// The recovery pass that tries a lost camera again. A pass skips a camera whose old leg
 /// still has a frame on its way out, and how many do is up to the machine.
-fn recovery_pass(engine: &Engine) {
+pub(super) fn recovery_pass(engine: &Engine) {
     let retiring = || {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().expect("a live session");

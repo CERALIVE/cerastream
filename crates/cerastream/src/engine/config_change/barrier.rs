@@ -33,13 +33,16 @@ impl Engine {
     ///
     /// Returns the held destination's stable USB identity, including when its
     /// node has vanished from the registry. Wire omission/null is not ownership.
-    pub(super) fn pending_mode_barrier(&self, merged: &StartParams) -> Option<UsbIdentity> {
+    pub(in crate::engine) fn pending_mode_barrier(
+        &self,
+        merged: &StartParams,
+    ) -> Option<UsbIdentity> {
         #[cfg(test)]
         if let Some(io) = self.test_change_io.lock().as_ref() {
             let v4l2 = merged.pipeline == "usb_mjpeg";
             return io.barrier.clone().filter(|_| v4l2);
         }
-        let mut devices = self.present_devices();
+        let mut devices = self.stream_devices(&[]);
         devices.retain(|device| device.kind == DeviceKind::Video);
         devices.sort_by(|left, right| left.id.cmp(&right.id));
         let input = self.picture_input(merged, &devices).ok()?;

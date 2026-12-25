@@ -333,8 +333,8 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     *engine.device_registry.lock().unwrap() = registry(vec![second("b-cam")]);
     let (mut replaced, mut params) = {
         let mut inner = engine.inner.lock();
+        inner.rebuild = Rebuild::replacing(&inner);
         let session = inner.session.take().unwrap();
-        inner.rebuild = Rebuild::replacing(&session);
         inner.rebuild.restoring = true;
         inner.change_in_flight = true;
         (session, inner.current_params.clone().unwrap())

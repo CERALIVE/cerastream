@@ -361,7 +361,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             session.remember_running_cameras(&mut request.projection);
         }
         let held = session.held_devices();
-        let mut rebuild = super::held_devices::Rebuild::replacing(session);
+        let mut rebuild = super::held_devices::Rebuild::replacing(&inner);
         if request.kind == TransitionKind::Suspend {
             rebuild.layout_primary = inner.intent.suspended_primary.clone();
         }

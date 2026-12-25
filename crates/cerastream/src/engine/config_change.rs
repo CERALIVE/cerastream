@@ -253,6 +253,7 @@ impl Engine {
             }
             let _ = claim.attempt.set(attempt.clone());
             inner.claim_in_flight();
+            inner.rebuild.picked = super::change_policy::picked_cameras(&base, &delta);
             #[cfg(test)]
             terminal::change_panic(self, "claimed");
             if let Some(stream) = stream {
@@ -275,7 +276,7 @@ impl Engine {
         #[cfg(test)]
         terminal::reach_claimed(self).await;
         self.await_picture_release().await?;
-        let mut cameras = self.present_devices();
+        let mut cameras = self.stream_devices(&[]);
         cameras.retain(|device| device.kind == DeviceKind::Video);
         if let Some(read) = &picture {
             cameras = read.cameras(cameras);
@@ -298,8 +299,7 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
-            let replaced = inner.session.as_ref();
-            inner.rebuild = replaced.map(Rebuild::replacing).unwrap_or_default();
+            inner.rebuild = Rebuild::replacing(&inner);
             inner.rebuild_cameras = cameras;
             let route = recovery::select(
                 &inner,

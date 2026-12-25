@@ -171,6 +171,9 @@ pub(crate) struct CaptureRebindCtx {
     /// Reboot-stable identity per capture leg id, so a degraded id's remembered
     /// identity resolves a renumbered return.
     pub identities: BTreeMap<String, Option<String>>,
+    /// The camera each route had last, to tell it from another one that has its number
+    /// ([`Engine::without_takers`], [`Engine::returning_cameras`]).
+    pub known: BTreeMap<String, DiscoveredDevice>,
     // Unlike `cameras`, which activation consumes, these keys live as long
     // as the attached legs and include the serial and physical group.
     pub capture_keys: BTreeMap<String, Option<String>>,
@@ -238,6 +241,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities: BTreeMap::new(),
+            known: BTreeMap::new(),
             capture_keys: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
             capture_causes,
@@ -709,6 +713,7 @@ impl Engine {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
+        let registry = self.returning_cameras(registry);
         self.retry_removals(&registry);
 
         let read = {
@@ -1026,6 +1031,10 @@ impl Session {
         };
         let sid = stable_identity(device);
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
+            return false;
+        }
+        // Another one with its serial does not replace the pick while that is live.
+        if device.id != intent.id && self.legs.iter().any(|leg| leg.id == intent.id) {
             return false;
         }
         if !self

@@ -84,6 +84,8 @@ On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.
 If you keep the backup and change frame rate, the camera keeps its working
 capture resolution, regardless of the output shape.
+A camera on air stays on air through a settings change, even if another
+camera plugged in since has its device number.
 Apply can open a newly listed camera. Clear the selection to let the engine
 choose automatically. A quick switch requires an already open camera.
 While camera loss leaves the program black, Apply asks you to try again and

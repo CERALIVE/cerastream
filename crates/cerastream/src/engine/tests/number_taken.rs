@@ -1,0 +1,427 @@
+//! Another camera has the number of the one on air: its node is gone while the engine has
+//! it open, so the kernel gave that number to the next camera plugged in. Whatever graph
+//! replaces the live one still opens the camera that was on air, and nothing puts the other
+//! one in its place while it is plugged in.
+
+use super::change_presence::{discovery_lists, rebuild, run_queued, Change};
+use super::*;
+
+pub(in crate::engine::tests) const T: &str = "8-1";
+/// A's node once the engine has closed A: its own number is taken.
+pub(super) const A_NOW: &str = "/dev/video4";
+
+/// The other camera, at 8-1 under A's number, with the formats discovery has read so far.
+pub(in crate::engine::tests) fn taker(formats: &[&str]) -> DiscoveredDevice {
+    let entry = |format: &&str| CapsEntry::new(format).dims(1920, 1080).framerate("30/1");
+    let entries: Vec<CapsEntry> = formats.iter().map(entry).collect();
+    let mut camera = discovered(A, T, &plug(T, "8", "6", "K1L2M3N4O5", false));
+    camera.serial = Some("UVC_Camera_taker".into());
+    camera
+        .with_caps(CapsSummary::from_entries(&entries))
+        .with_caps_entries(entries)
+}
+
+/// A as discovery lists it once the engine has closed it.
+fn a_renumbered() -> DiscoveredDevice {
+    DiscoveredDevice {
+        serial: Some("UVC_Camera_video2".into()),
+        ..discovered(A_NOW, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"))
+    }
+}
+
+/// A stream of A, passed through or encoded, with C as its backup if `spare`.
+pub(super) async fn streaming(
+    fixture: &Fixture,
+    passthrough: Option<&str>,
+    spare: bool,
+) -> Arc<Engine> {
+    let mut cameras = vec![bench(fixture.root())];
+    if spare {
+        cameras.push(h265_camera());
+    }
+    let engine = Arc::new(engine_with(fixture, cameras));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
+    params.input_id = Some(A.into());
+    let started = engine.start(params.clone()).await;
+    started.expect("the Start streams A");
+    engine.force_known_good(params);
+    engine
+}
+
+/// The same with the backup, asking A for `orientation`.
+pub(super) async fn oriented(
+    fixture: &Fixture,
+    orientation: Option<cerastream_ipc::messages::SourceOrientation>,
+) -> Arc<Engine> {
+    let cameras = vec![bench(fixture.root()), h265_camera()];
+    let engine = Arc::new(engine_with(fixture, cameras));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    params.source_orientation = orientation;
+    let started = engine.start(params).await;
+    started.expect("the Start streams A");
+    let running = engine.inner.lock().current_params.clone().unwrap();
+    engine.force_known_good(running);
+    engine
+}
+
+/// The cameras the live stream has open, each with its number and USB port.
+pub(super) fn open_cameras(engine: &Engine) -> Vec<(String, Option<String>)> {
+    let inner = engine.inner.lock();
+    let cameras = inner.session.as_ref().unwrap().held_devices().into_iter();
+    cameras
+        .map(|camera| (camera.id, camera.physical_group_id))
+        .collect()
+}
+
+/// The number and USB port of the camera on air.
+pub(super) fn on_air(engine: &Engine) -> (String, String) {
+    let active = active_input(engine).unwrap();
+    let mut open = open_cameras(engine).into_iter();
+    let (id, port) = open.find(|(id, _)| *id == active).expect("a USB camera");
+    (id, port.unwrap().trim_start_matches("usb:").to_string())
+}
+
+pub(super) fn stops_sending(engine: &Engine, id: &str) {
+    let source = {
+        let inner = engine.inner.lock();
+        let legs = &inner.session.as_ref().unwrap().legs;
+        let leg = legs.iter().find(|leg| leg.id == id).expect("a live leg");
+        leg.elements[0].clone()
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "read failed");
+}
+
+/// A stops sending while plugged in, and the backup goes on air.
+fn lose_a(engine: &Engine) {
+    stops_sending(engine, A);
+    assert_eq!(active_input(engine).as_deref(), Some(C));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_reopens_the_live_camera_when_another_has_its_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_rebuild_reopens_the_live_camera_when_another_has_its_number",
+    ) {
+        return;
+    }
+    let read: [&[&str]; 3] = [&["video/x-h264", "video/x-h265"], &["image/jpeg"], &[]];
+    for passthrough in [None, Some("on")] {
+        for change in [Change::Apply, Change::Automatic] {
+            for formats in read {
+                let case = format!("passthrough {passthrough:?}, {change:?}, {formats:?}");
+                let fixture = Fixture::new();
+                let engine = streaming(&fixture, passthrough, false).await;
+                let other = taker(formats);
+                discovery_lists(&engine, vec![other.clone()]);
+                on_close(opened_ports().len() - 1, {
+                    let engine = Arc::clone(&engine);
+                    move || discovery_lists(&engine, vec![other, a_renumbered()])
+                });
+                let opens = opened_ports().len();
+                rebuild(&engine, change).await;
+                let reopened = &opened_ports()[opens..];
+                assert!(!reopened.is_empty(), "{case}");
+                assert!(reopened.iter().all(|port| *port == Some("5-1")), "{case}");
+                assert_eq!(active_input(&engine).as_deref(), Some(A), "{case}");
+                let a = (A.to_string(), Some("usb:5-1".to_string()));
+                assert_eq!(open_cameras(&engine), [a], "{case}");
+                assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+                engine.stop(None).await.expect("the stream stops");
+            }
+        }
+    }
+}
+
+/// Naming A's number in the change is naming the camera on air, and undoing a change the
+/// camera cannot take puts that one back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_and_its_rollback_open_only_the_live_camera() {
+    use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+
+    if !in_own_process(
+        module_path!(),
+        "an_apply_and_its_rollback_open_only_the_live_camera",
+    ) {
+        return;
+    }
+    for (apply, phase, opens) in [
+        (
+            serde_json::json!({"input_id": A, "framerate": 30}),
+            Applied,
+            4,
+        ),
+        (serde_json::json!({"resolution": "1280x720"}), Reverted, 5),
+    ] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, false).await;
+        discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
+        let change = engine.change_config(serde_json::from_value(apply.clone()).unwrap());
+        let result = change.await.expect("the Apply runs");
+        let live = active_input(&engine);
+        assert_eq!(
+            (result.phase, live.as_deref(), opened_ports()),
+            (phase, Some(A), vec![Some("5-1"); opens]),
+            "{apply}: {result:?}"
+        );
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The rebuild cannot open A, which is still plugged in. The stream stands by for A, which
+/// returns under the number it has now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_the_rebuild_cannot_open_is_waited_for_not_replaced() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_the_rebuild_cannot_open_is_waited_for_not_replaced",
+    ) {
+        return;
+    }
+    // It fails to open, or has re-enumerated and discovery must verify it again.
+    for (gone, back) in [
+        (a_leaves_the_bus as fn(), true),
+        (renumber_a as fn(), false),
+    ] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, false).await;
+        let other = taker(&["video/x-h264", "video/x-h265"]);
+        discovery_lists(&engine, vec![other.clone()]);
+        on_close(1, gone);
+        rebuild(&engine, Change::Automatic).await;
+        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+        let _clock = rebind_clock(&engine);
+        let opens = opened_ports().len();
+        recovery_pass(&engine);
+        assert_eq!(opened_ports()[opens..], [], "the other camera is not A");
+        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+
+        if back {
+            plug("5-1", "5", "4", SERIAL, false);
+        }
+        discovery_lists(&engine, vec![other, a_renumbered()]);
+        recovery_pass(&engine);
+        assert_eq!(opened_ports()[opens..], [Some("5-1"); 2]);
+        assert_eq!(active_input(&engine).as_deref(), Some(A_NOW));
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A stopped sending and the backup is on air. No change and no pass puts the camera that
+/// has A's number in A's place while A is plugged in. Once A is unplugged it is A's
+/// replacement, as any camera under a lost one's number is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_pick_is_replaced_only_once_it_is_unplugged() {
+    if !in_own_process(
+        module_path!(),
+        "a_lost_pick_is_replaced_only_once_it_is_unplugged",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, true).await;
+        lose_a(&engine);
+        discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
+        recovery_pass(&engine);
+        rebuild(&engine, change).await;
+        let _clock = rebind_clock(&engine);
+        recovery_pass(&engine);
+        assert!(!opened_ports().contains(&Some(T)), "{change:?}");
+        assert_eq!(active_input(&engine).as_deref(), Some(C), "{change:?}");
+        assert_eq!(waiting(&engine).0, [A], "{change:?}");
+
+        unplug_a();
+        recovery_pass(&engine);
+        assert_eq!(opened_ports().last(), Some(&Some(T)), "{change:?}");
+        assert!(waiting(&engine).0.is_empty(), "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// `list-devices` shows the other camera under the lost one's number. Picking it is no
+/// accident: the operator gets the camera the list names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_can_pick_the_camera_that_has_a_lost_ones_number() {
+    if !in_own_process(
+        module_path!(),
+        "the_operator_can_pick_the_camera_that_has_a_lost_ones_number",
+    ) {
+        return;
+    }
+    // With an orientation the change also chooses the mode before it stops the stream.
+    let landscape = cerastream_ipc::messages::SourceOrientation::Landscape;
+    for orientation in [None, Some(landscape)] {
+        let fixture = Fixture::new();
+        let engine = oriented(&fixture, orientation).await;
+        lose_a(&engine);
+        discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
+        let pick = serde_json::json!({"input_id": A});
+        let change = engine.change_config(serde_json::from_value(pick).unwrap());
+        let result = change.await.expect("the Apply runs");
+        let case = format!("{orientation:?}: {result:?}");
+        assert_eq!(on_air(&engine), (A.into(), T.into()), "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A was replugged and streams again, under a new number or on another port. A camera that
+/// has its old number, or its own while A is open, is no more the operator's pick than any
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_keeps_the_replugged_camera_when_another_has_its_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_rebuild_keeps_the_replugged_camera_when_another_has_its_number",
+    ) {
+        return;
+    }
+    for (id, port) in [(A_NOW, "5-1"), (A, "6-1")] {
+        for spare in [false, true] {
+            for change in [Change::Apply, Change::Automatic] {
+                let case = format!("{id} on {port}, with a backup: {spare}, {change:?}");
+                let fixture = Fixture::new();
+                let engine = streaming(&fixture, None, spare).await;
+                let clock = rebind_clock(&engine);
+                unplug_a();
+                stops_sending(&engine, A);
+                let interface = plug(port, &port[..1], "9", SERIAL, false);
+                let back = DiscoveredDevice {
+                    serial: Some("UVC_Camera_video2".into()),
+                    ..discovered(id, port, &interface)
+                };
+                discovery_lists(&engine, vec![back]);
+                recovery_pass(&engine);
+                *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
+                recovery_pass(&engine);
+                let live = (id.to_string(), port.to_string());
+                assert_eq!(on_air(&engine), live, "{case}");
+
+                discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
+                rebuild(&engine, change).await;
+                assert_eq!(on_air(&engine), live, "{case}");
+                engine.stop(None).await.expect("the stream stops");
+            }
+        }
+    }
+}
+
+/// The change has closed A, and discovery lists it under a new number, as its own is taken.
+/// Both cameras are plugged in, and `list-devices` names both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_lists_the_camera_that_got_a_new_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_lists_the_camera_that_got_a_new_number",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, false).await;
+        let other = taker(&["video/x-h264"]);
+        discovery_lists(&engine, vec![other.clone()]);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        on_close(opened_ports().len() - 1, {
+            let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
+            move || {
+                discovery_lists(&engine, vec![other, a_renumbered()]);
+                let rows = engine.list_devices_result().devices;
+                seen.lock().extend(rows.into_iter().map(|row| row.input_id));
+            }
+        });
+        rebuild(&engine, change).await;
+        assert_eq!(*seen.lock(), [A, A_NOW], "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The passthrough camera is replugged and gets a new number, and another camera gets the old
+/// one, under which passthrough resumes its own camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resumes_its_camera_when_another_has_its_old_number() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_resumes_its_camera_when_another_has_its_old_number",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, Some("on"), false).await;
+    unplug_a();
+    let source = {
+        let inner = engine.inner.lock();
+        let elements = inner.session.as_ref().unwrap().pipeline.children();
+        let mut sources = elements.into_iter();
+        sources.find(|element| element.name().starts_with("passthrough:"))
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.expect("the camera").upcast_ref()), "unplugged");
+    run_queued(&engine).await;
+    assert_eq!(waiting(&engine).0, [A]);
+
+    plug("5-1", "5", "9", SERIAL, false);
+    discovery_lists(&engine, vec![a_renumbered()]);
+    recovery_pass(&engine);
+    assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()));
+    engine.passthrough_suspend_tick();
+    discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
+    let dwell = Duration::from_millis(REPROMOTE_DWELL_MS);
+    engine.passthrough_suspend_tick_at(Instant::now() + dwell);
+    run_queued(&engine).await;
+    assert_eq!(open_cameras(&engine), [(A.into(), Some("usb:5-1".into()))]);
+    let resumed = engine.inner.lock().session.as_ref().unwrap().mode;
+    assert_eq!(resumed, crate::engine::SessionMode::Passthrough);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// Matching the stream's shape to the camera measures and reopens the camera on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_the_picture_keeps_the_live_camera() {
+    if !in_own_process(module_path!(), "matching_the_picture_keeps_the_live_camera") {
+        return;
+    }
+    let landscape = cerastream_ipc::messages::SourceOrientation::Landscape;
+    let formats: [&[&str]; 2] = [&["video/x-h264", "video/x-h265"], &["image/jpeg"]];
+    for orientation in [None, Some(landscape)] {
+        for formats in formats {
+            let fixture = Fixture::new();
+            let engine = oriented(&fixture, orientation).await;
+            discovery_lists(&engine, vec![taker(formats)]);
+            let apply = serde_json::json!({"picture_shape": "match-feed"});
+            let change = engine.change_config(serde_json::from_value(apply).unwrap());
+            let result = change.await;
+            let case = format!("{orientation:?}, {formats:?}: {result:?}");
+            let applied = cerastream_ipc::messages::ConfigChangePhase::Applied;
+            assert_eq!(result.expect(&case).phase, applied, "{case}");
+            assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+            assert!(!opened_ports().contains(&Some(T)), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// Switching the camera to MJPEG waits until the kernel has the node back, which it can only
+/// tell for the right camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_switch_waits_for_the_live_camera() {
+    if !in_own_process(module_path!(), "a_format_switch_waits_for_the_live_camera") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, false).await;
+    let other = DiscoveredDevice {
+        hardware_serial: Some("K1L2M3N4O5".into()),
+        ..taker(&["video/x-h264", "image/jpeg"])
+    };
+    discovery_lists(&engine, vec![other]);
+    let mut to_mjpeg = engine.inner.lock().current_params.clone().unwrap();
+    to_mjpeg.pipeline = "usb_mjpeg".into();
+    to_mjpeg.input_mode = serde_json::from_value(serde_json::json!("mjpeg")).unwrap();
+    let awaited = engine.pending_mode_barrier(&to_mjpeg);
+    assert_eq!(awaited.expect("A releases its node").serial, None);
+    engine.stop(None).await.expect("the stream stops");
+}

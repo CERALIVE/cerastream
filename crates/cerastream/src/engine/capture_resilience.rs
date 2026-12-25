@@ -386,6 +386,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active,
             identities: ordered.into_iter().collect(),
+            known: devices.iter().map(|d| (d.id.clone(), d.clone())).collect(),
             capture_keys: devices
                 .iter()
                 .map(|d| (d.id.clone(), super::capture::orientation::identity(d)))
@@ -437,6 +438,10 @@ impl CaptureRebindCtx {
             .iter()
             .map(|(device, _)| (device.id.clone(), stable_identity(device)))
             .collect();
+        let known = routes
+            .iter()
+            .map(|(device, _)| (device.id.clone(), device.clone()))
+            .collect();
         let previous_present = routes
             .iter()
             .map(|(device, _)| stable_identity(device).unwrap_or_else(|| device.id.clone()))
@@ -458,11 +463,19 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities,
+            known,
             capture_keys,
             degraded_selected: None,
             capture_causes,
             cameras: Vec::new(),
         }
+    }
+
+    /// Records `device` as the camera of the route that has its ID.
+    pub(super) fn remember(&mut self, device: &DiscoveredDevice) {
+        self.identities
+            .insert(device.id.clone(), stable_identity(device));
+        self.known.insert(device.id.clone(), device.clone());
     }
 
     /// The route `from` is known as `to` from now on.
@@ -477,6 +490,11 @@ impl CaptureRebindCtx {
         rename(&mut self.lanes, from, to);
         rename(&mut self.capture_keys, from, to);
         rename(&mut self.capture_causes, from, to);
+        // Its record gives up the number too, which another camera has.
+        if let Some(mut camera) = self.known.remove(from) {
+            to.clone_into(&mut camera.id);
+            self.known.insert(to.to_owned(), camera);
+        }
         // Every route's build names the camera the operator picked.
         for build in self.builds.values_mut() {
             if build.selected.as_deref() == Some(from) {
@@ -496,13 +514,13 @@ impl CaptureRebindCtx {
     ) {
         self.builds.remove(old_id);
         self.identities.remove(old_id);
+        self.known.remove(old_id);
         self.lanes.remove(old_id);
         self.lanes.entry(device.id.clone()).or_default().reset();
         self.committed_at.remove(old_id);
         self.capture_causes.remove(old_id);
         self.builds.insert(device.id.clone(), build);
-        self.identities
-            .insert(device.id.clone(), stable_identity(device));
+        self.remember(device);
         // It is still the source the operator picked.
         if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == old_id) {
             intent.id.clone_from(&device.id);
