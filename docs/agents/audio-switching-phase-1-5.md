@@ -272,7 +272,9 @@ it runs. A packet that starts at the very end of a step is let go by its capture
 switch in the same moment the mixer would go on. Without the extra time it is about
 0.1 ms late and loses its first samples, for the whole stream. Measured with the
 real engine over a private PipeWire: 1024-sample packets lost 1 to 7 samples about
-three times a second. The extra time delays the program sound, not its timestamps.
+three times a second. The 10 ms are only the longest extra wait: the mixer goes on as
+soon as every input has delivered. The program sound is later, by up to 10 ms, only
+while a microphone is late or has failed. Its timestamps do not change.
 Mixers set `discont-wait` to zero: a source timestamp discontinuity is handled
 when it arrives, rather than hidden until a later delay segment resynchronizes
 the input. Live pad-offset changes add `new_delay - previous_delay` to the
