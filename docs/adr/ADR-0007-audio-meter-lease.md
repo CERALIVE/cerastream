@@ -512,7 +512,8 @@ operator's card; `preferred_first()` stable-sorts it to the head of the list
   An address the registry cannot list, such as `bluealsa:`, is opened, and that open
   decides. A PipeWire stream that is refused, or that ends while its target is still
   listed, is tried again every 2 s. Nothing else is metered in between. A card that is
-  listed but silent still yields, as above.
+  listed but silent still yields, as above, until it leaves the list. That holds for a
+  listed PipeWire node with a colon in its name too, such as a Bluetooth microphone.
 - **The state machine is untouched.** No state, input, or action added; §4's table,
   §6's generation fence and §5's invariants are unchanged. This is one more layer of
   selection policy above the lease, exactly as §10 was.
