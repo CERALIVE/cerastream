@@ -169,6 +169,9 @@ pub(crate) struct IntentState {
     /// The camera whose loss suspended passthrough, as last seen. Discovery lists it
     /// neither while it is unplugged nor just after the stand-in stream closes it.
     pub(super) suspended_camera: Option<Box<DiscoveredDevice>>,
+    /// [`super::Session::passthrough_twins`] of the last passthrough stream. They outlive a stream
+    /// that could not stand in for it, whose safe harbor knows no camera.
+    pub(super) passthrough_twins: Vec<DiscoveredDevice>,
     /// The first camera of a suspended layout, with the identity its return is matched by.
     /// It outlives a failed resume, whose safe harbor knows no camera.
     pub(super) suspended_primary: Option<(String, Option<String>)>,
@@ -196,6 +199,7 @@ impl IntentState {
         self.suspended_camera = None;
         self.suspended_primary = None;
         self.own_ids = OwnIds::default();
+        self.passthrough_twins.clear();
         self.projection_diverged = false;
         self.unconfirmed = false;
     }

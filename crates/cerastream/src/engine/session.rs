@@ -668,6 +668,7 @@ impl Engine {
             bitrate_property: "bitrate",
             legs: Vec::new(),
             passthrough_camera: Some(Box::new(camera.clone())),
+            passthrough_twins: self.twins_of(camera),
             capture_targets: std::collections::BTreeMap::new(),
             transport,
             transport_cfg,

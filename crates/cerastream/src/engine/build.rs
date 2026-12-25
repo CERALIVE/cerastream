@@ -781,6 +781,7 @@ impl Engine {
             bitrate_property,
             legs,
             passthrough_camera: None,
+            passthrough_twins: Vec::new(),
             capture_targets,
             transport,
             transport_cfg: self.transport_config(params),

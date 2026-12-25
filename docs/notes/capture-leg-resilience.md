@@ -1045,9 +1045,19 @@ other camera on a number nobody lost takes no place.
 If the stream uses both twins, the USB port each was on tells which one a row is, before its
 number or serial (`held_devices::twins::at_its_port`). One that comes back gets the lowest free
 number, and that can be the other one's. Matched by the number, the picked camera filled its
-twin's place and stayed off air although it worked. A passthrough stream has only its own
-camera open, so when that is lost, the port also tells it from a backup with the same identity
-(`Engine::split_lost`). Two cameras of one model that report no serial have one identity too.
+twin's place and stayed off air although it worked. Two cameras of one model that report no
+serial have one identity too.
+
+A row on a port that neither had can be either of them, if it is unplugged
+(`held_devices::twins::place_twins`). It is the one the operator picked, if that is one of
+those, because that is the one wanted on air. A twin that is still plugged in keeps its place. A
+row of a camera whose dead leg is still open waits until the engine has noticed the loss, or it
+would fill the place of the twin until then.
+
+A passthrough stream has only its own camera open. When that is lost, a camera with the same
+identity is its backup if the lost one is still plugged in, or if it was there before the loss
+(`Session::passthrough_twins`, noted at the Start and in every recovery pass). Any other one
+is the lost camera, back on another port, and is left to the rejoin (`Engine::split_lost`).
 
 Two cameras of one layout never take each other's place either. A layout names its cameras
 by number, so every live or stored one follows a camera that `set_aside_taken` renames.

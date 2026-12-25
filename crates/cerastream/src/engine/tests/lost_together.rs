@@ -294,23 +294,48 @@ async fn passthrough_does_not_take_its_backup_for_the_lost_camera() {
     ) {
         return;
     }
-    for unplugged in [false, true] {
+    // The backup is there at the Start, or is plugged in during the stream. The first stream that
+    // stands in can fail, and the next one is built from black.
+    for (unplugged, later, retried) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let fixture = Fixture::new();
         let a = bench(fixture.root());
         let c = c_like(&a);
-        let engine = Arc::new(engine_with(&fixture, vec![a.clone(), c.clone()]));
+        let mut cameras = vec![a.clone()];
+        cameras.extend((!later).then(|| c.clone()));
+        let engine = Arc::new(engine_with(&fixture, cameras));
         let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
         params.input_id = Some(A.into());
         let started = engine.start(params.clone()).await;
         started.expect("the Start passes A through");
         engine.force_known_good(params);
         discovery_lists(&engine, vec![c]);
+        if later {
+            recovery_pass(&engine);
+        }
         if unplugged {
             unplug_a();
         } else {
             a_leaves_the_bus();
         }
+        if retried {
+            let weak = Arc::downgrade(&engine);
+            engine.set_test_session_factory(Arc::new(move || {
+                *weak.upgrade().unwrap().test_session_factory.lock() = None;
+                Err(EngineError::Internal("does not stand in".into()))
+            }));
+        }
         passthrough_fails(&engine).await;
+        if retried {
+            assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+            engine.passthrough_suspend_tick_at(Instant::now());
+            run_queued(&engine).await;
+        }
         let backup = (C.to_string(), "7-1".to_string());
         assert_eq!(on_air(&engine), backup, "unplugged: {unplugged}");
         assert_eq!(waiting(&engine).0, [A], "unplugged: {unplugged}");
@@ -589,5 +614,116 @@ async fn a_change_keeps_the_twin_on_air_and_waits_for_the_lost_one() {
             assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
             engine.stop(None).await.expect("the stream stops");
         }
+    }
+}
+
+/// A is passed through and hangs, with no backup. A camera with its identity is plugged in only
+/// then. The next change opens that as a backup, and A is still waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_plugged_in_beside_a_hung_passthrough_camera_is_a_backup() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_plugged_in_beside_a_hung_passthrough_camera_is_a_backup",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, Some("on"), false).await;
+    let a = engine.device_registry_guard().get(A).unwrap().clone();
+    discovery_lists(&engine, vec![]);
+    a_leaves_the_bus();
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    let twin = c_like(&DiscoveredDevice {
+        serial: Some("UVC_Camera_video2".into()),
+        ..a
+    });
+    discovery_lists(&engine, vec![twin]);
+    rebuild(&engine, Change::Automatic).await;
+    settle(&engine);
+    assert_eq!(on_air(&engine), (C.into(), "7-1".into()));
+    assert_eq!(waiting(&engine).0, [A]);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// A is passed through, unplugged and plugged in at another port. The stream is built just then:
+/// the one that stands in, or a change of it. A still goes back on air, and passes through again,
+/// also beside a backup with its identity, and where that backup was plugged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_resumes_a_camera_that_is_back_on_another_port",
+    ) {
+        return;
+    }
+    let (apply, automatic) = (Some(Change::Apply), Some(Change::Automatic));
+    let other = Some("Z9Y8X7W6V5");
+    // An Apply that the backup can play ends the suspension, and a rate adaptation has its own.
+    for (backup, port, change, resumes) in [
+        (None, "6-1", None, true),
+        (None, "6-1", automatic, false),
+        (other, "6-1", None, true),
+        (other, "6-1", apply, true),
+        (other, "6-1", automatic, false),
+        (Some(SERIAL), "6-1", None, true),
+        (Some(SERIAL), "6-1", apply, false),
+        (Some(SERIAL), "6-1", automatic, false),
+        (Some(SERIAL), "7-1", None, true),
+    ] {
+        let case = format!("backup {backup:?}, A back at {port}, {change:?}");
+        let fixture = Fixture::new();
+        let engine = if backup == Some(SERIAL) {
+            let a = bench(fixture.root());
+            let c = c_like(&a);
+            let engine = Arc::new(engine_with(&fixture, vec![a, c]));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+            params.input_id = Some(A.into());
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start passes A through");
+            engine.force_known_good(params);
+            engine
+        } else {
+            streaming(&fixture, Some("on"), backup.is_some()).await
+        };
+        let mut beside = Vec::new();
+        beside.extend(engine.device_registry_guard().get(C).cloned());
+        unplug_a();
+        if port == "7-1" {
+            unplug_c();
+            beside.clear();
+        }
+        if change.is_some() {
+            discovery_lists(&engine, beside.clone());
+            passthrough_fails(&engine).await;
+            settle(&engine);
+        }
+        let back = DiscoveredDevice {
+            serial: Some("UVC_Camera_video2".into()),
+            ..discovered(A_NOW, port, &plug(port, &port[..1], "9", SERIAL, false))
+        };
+        match change {
+            None => {
+                beside.insert(0, back);
+                discovery_lists(&engine, beside);
+                passthrough_fails(&engine).await;
+            }
+            Some(change) => {
+                discovery_lists(&engine, vec![back]);
+                rebuild(&engine, change).await;
+            }
+        }
+        settle(&engine);
+        assert_eq!(on_air(&engine), (A_NOW.into(), port.into()), "{case}");
+        assert!(!waiting(&engine).0.contains(&A.to_string()), "{case}");
+        engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+        let queued = engine.inner.lock().intent.pending.is_some();
+        assert_eq!(queued, resumes, "{case}: passthrough resumes");
+        if resumes {
+            run_queued(&engine).await;
+            let resumed = engine.inner.lock().session.as_ref().unwrap().mode;
+            assert_eq!(resumed, crate::engine::SessionMode::Passthrough, "{case}");
+        }
+        engine.stop(None).await.expect("the stream stops");
     }
 }

@@ -54,7 +54,7 @@ pub(super) use apart::{beside, keep_name};
 use apart::{name_apart, name_of};
 pub(super) use closed::{beside_closed, listed_as, Closed, SharedClosed};
 pub(super) use twins::StillHere;
-use twins::{at_its_port, without_replugged, Twins};
+use twins::{at_its_port, beside_passthrough, without_replugged, Twins};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
 /// releases the v4l2 node for the leg's whole lifetime.
@@ -185,6 +185,10 @@ impl Rebuild {
         let Some(session) = &inner.session else {
             return Self::default();
         };
+        if session.passthrough_camera.is_some() {
+            let twins = &session.passthrough_twins;
+            inner.intent.passthrough_twins.clone_from(twins);
+        }
         let mut held = session.held_devices();
         held.extend(session.reopening_devices());
         Self {
@@ -349,7 +353,13 @@ impl Inner {
     /// [`without_replugged`].
     fn under_own_ids(&self, rows: Vec<DiscoveredDevice>) -> (Vec<DiscoveredDevice>, Twins) {
         let live = self.session.as_ref().is_some_and(|s| s.rebind.is_some());
-        self.own_ids().apply(rows, live, &self.known_cameras(&[]))
+        let known = self.known_cameras(&[]);
+        let (rows, mut twins) = self.own_ids().apply(rows, live, &known);
+        // One that the stream waits for has no dead leg, and the row can be its return.
+        let lost = self.session.as_ref().map(Session::lost_cameras);
+        let lost = lost.unwrap_or_else(|| self.rebuild.lost.clone());
+        twins.retain(|(_, camera)| lost.iter().all(|(id, _)| *id != camera.id));
+        (rows, twins)
     }
 }
 
@@ -730,12 +740,13 @@ impl Engine {
         picked: Option<&str>,
         cameras: &[DiscoveredDevice],
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
-        let (suspended, carried, primary, was_open) = {
+        let (suspended, twins, carried, primary, was_open) = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_ref();
             let camera = camera.filter(|_| origin == StartOrigin::Internal);
             (
                 camera.cloned(),
+                inner.intent.passthrough_twins.clone(),
                 inner.rebuild.lost.clone(),
                 inner.rebuild.layout_primary.clone(),
                 inner.intent.own_ids.open.clone(),
@@ -752,11 +763,11 @@ impl Engine {
         let layout = primary.is_some();
         let waiting: Vec<_> = primary.iter().chain(&carried).cloned().collect();
         let returned = |camera: &DiscoveredDevice, id: &String, identity: &Option<String>| {
-            // Passthrough has no other camera open. Only the USB port tells its own from a twin.
+            // Passthrough has no other camera open, so its twins are not among those.
             let own = suspended.as_ref().filter(|own| own.id == *id);
             let twin = was_open.contains_key(&camera.id)
                 || waiting.contains(&(camera.id.clone(), identity.clone()))
-                || own.is_some_and(|own| !renumbered(camera, own));
+                || own.is_some_and(|own| beside_passthrough(camera, own, &twins));
             identity.is_some() && stable_identity(camera) == *identity && !twin
         };
         // A camera listed again under its ID, or picked, is opened as itself instead.

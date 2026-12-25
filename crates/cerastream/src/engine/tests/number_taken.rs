@@ -594,3 +594,233 @@ async fn a_format_switch_waits_for_the_live_camera() {
     assert_eq!(awaited.expect("A releases its node").serial, None);
     engine.stop(None).await.expect("the stream stops");
 }
+
+/// What became of the pick's twin before the pick is lost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Twin {
+    Unplugged,
+    Hangs,
+    Live,
+    /// Both had come back on each other's numbers before.
+    LiveUnderAnother,
+    /// Also plugged in at another port, and both have their own numbers again.
+    Moved,
+}
+
+/// The pick, its twin on the lower number, and another model as backup.
+async fn with_a_twin(fixture: &Fixture, pick: &str) -> Arc<Engine> {
+    let twin = bench(fixture.root());
+    plug("7-1", "7", "3", SERIAL, false);
+    let backup = discovered(A_NOW, T, &plug(T, "8", "6", "K1L2M3N4O5", false));
+    let cameras = vec![twin, same_serial(C, "7-1"), backup];
+    let engine = Arc::new(engine_with(fixture, cameras));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(pick.into());
+    let started = engine.start(params).await;
+    started.expect("the Start streams the pick");
+    discovery_lists(&engine, vec![]);
+    engine
+}
+
+/// The pick is unplugged, and a camera with its serial is plugged in at a port that neither it
+/// nor its twin had. The pick is what the operator wants on air, so that is what it replaces,
+/// whatever number it gets. A twin that is still plugged in keeps its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_goes_back_on_air_from_another_port() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_goes_back_on_air_from_another_port",
+    ) {
+        return;
+    }
+    for (twin, back_as, backup_as) in [
+        (Twin::Unplugged, A, None),
+        (Twin::Unplugged, "/dev/video6", None),
+        (Twin::Unplugged, A, Some(C)),
+        (Twin::Hangs, A, None),
+        (Twin::Live, A, None),
+        (Twin::LiveUnderAnother, A, None),
+        (Twin::Moved, C, None),
+    ] {
+        let case = format!("{twin:?}, back as {back_as}, the backup as {backup_as:?}");
+        let fixture = Fixture::new();
+        let engine = with_a_twin(&fixture, C).await;
+        match twin {
+            Twin::Unplugged | Twin::Moved => unplug_a(),
+            Twin::Hangs => a_leaves_the_bus(),
+            Twin::Live => {}
+            Twin::LiveUnderAnother => {
+                stops_sending(&engine, A);
+                stops_sending(&engine, C);
+                let traded = vec![same_serial(C, "5-1"), same_serial(A, "7-1")];
+                discovery_lists(&engine, traded);
+                settle(&engine);
+                discovery_lists(&engine, vec![]);
+                assert_eq!(on_air(&engine), (C.into(), "7-1".into()), "{case}");
+            }
+        }
+        let twin_is_lost = !matches!(twin, Twin::Live | Twin::LiveUnderAnother);
+        if twin_is_lost {
+            stops_sending(&engine, A);
+            settle(&engine);
+        }
+        unplug_c();
+        stops_sending(&engine, C);
+        settle(&engine);
+        if twin_is_lost {
+            assert_eq!(on_air(&engine).1, T, "{case}: the backup");
+        }
+
+        plug("6-1", "6", "9", SERIAL, false);
+        let mut rows = vec![same_serial(back_as, "6-1")];
+        if twin == Twin::Moved {
+            plug("9-1", "9", "2", SERIAL, false);
+            rows.insert(0, same_serial(A, "9-1"));
+        }
+        if let Some(number) = backup_as {
+            stops_sending(&engine, A_NOW);
+            let interface = root().join("sys/devices/usb8/8-1/8-1:1.0");
+            rows.push(DiscoveredDevice {
+                serial: Some("UVC_Camera_video4".into()),
+                ..discovered(number, T, &interface)
+            });
+        }
+        discovery_lists(&engine, rows);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, "6-1", "{case}: the pick is back");
+        let twin_waits = twin_is_lost && twin != Twin::Moved;
+        assert_eq!(waiting(&engine).0.len(), usize::from(twin_waits), "{case}");
+        let mut ports: Vec<_> = open_cameras(&engine).into_iter().map(|c| c.1).collect();
+        ports.sort();
+        let mut open = vec!["usb:6-1", "usb:8-1"];
+        match twin {
+            Twin::Live | Twin::LiveUnderAnother => open.insert(0, "usb:5-1"),
+            Twin::Moved => open.push("usb:9-1"),
+            Twin::Unplugged | Twin::Hangs => {}
+        }
+        let open: Vec<_> = open.iter().map(|port| Some(port.to_string())).collect();
+        assert_eq!(ports, open, "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The pick hangs but is plugged in, and its unplugged twin is back at another port, with the
+/// number of the pick or a new one. It gets its own place back, not that of the pick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_from_another_port_does_not_replace_a_hung_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_twin_from_another_port_does_not_replace_a_hung_pick",
+    ) {
+        return;
+    }
+    for back_as in [C, "/dev/video6"] {
+        let fixture = Fixture::new();
+        let engine = with_a_twin(&fixture, C).await;
+        unplug_a();
+        stops_sending(&engine, A);
+        a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+        stops_sending(&engine, C);
+        settle(&engine);
+        plug("6-1", "6", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(back_as, "6-1")]);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, T, "{back_as}: the backup stays on air");
+        assert_eq!(waiting(&engine).0, [C], "{back_as}: the pick is waited for");
+        assert_eq!(open_cameras(&engine).len(), 2, "{back_as}: the twin too");
+
+        plug("7-1", "7", "3", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+        settle(&engine);
+        assert_eq!(on_air(&engine), (C.into(), "7-1".into()), "{back_as}");
+        assert!(waiting(&engine).0.is_empty(), "{back_as}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The pick is back at another port with its twin's number, and has lost its own to the backup,
+/// or to a camera that is not in the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_goes_back_on_air_when_another_camera_has_its_number() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_goes_back_on_air_when_another_camera_has_its_number",
+    ) {
+        return;
+    }
+    for by_the_backup in [true, false] {
+        let fixture = Fixture::new();
+        let engine = with_a_twin(&fixture, A).await;
+        unplug_a();
+        unplug_c();
+        for id in [C, A] {
+            stops_sending(&engine, id);
+        }
+        let (port, serial) = if by_the_backup {
+            stops_sending(&engine, A_NOW);
+            (T, "UVC_Camera_video4")
+        } else {
+            plug("9-1", "9", "2", "N3W0N3W0N3", false);
+            ("9-1", "UVC_Camera_new")
+        };
+        settle(&engine);
+        plug("6-1", "6", "9", SERIAL, false);
+        let other = DiscoveredDevice {
+            serial: Some(serial.into()),
+            ..same_serial(A, port)
+        };
+        discovery_lists(&engine, vec![other, same_serial(C, "6-1")]);
+        settle(&engine);
+        let case = format!("by the backup: {by_the_backup}");
+        assert_eq!(on_air(&engine).1, "6-1", "{case}: the pick is back");
+        let mut ports: Vec<_> = open_cameras(&engine).into_iter().map(|c| c.1).collect();
+        ports.sort();
+        let open = ["usb:6-1", "usb:8-1"].map(|port| Some(port.to_string()));
+        assert_eq!(ports, open, "{case}");
+        assert_eq!(waiting(&engine).0.len(), 1, "{case}: the twin");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The pick is listed again before the engine has noticed that it, or its unplugged twin, was
+/// gone. It goes back on air all the same, once the engine has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_goes_back_on_air_before_its_loss_was_noticed() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_goes_back_on_air_before_its_loss_was_noticed",
+    ) {
+        return;
+    }
+    // On its own port under the twin's number, with either loss noticed first.
+    for lost in [[A, C], [C, A]] {
+        let fixture = Fixture::new();
+        let engine = with_a_twin(&fixture, C).await;
+        unplug_a();
+        renumber_c();
+        discovery_lists(&engine, vec![same_serial(A, "7-1")]);
+        settle(&engine);
+        for id in lost {
+            stops_sending(&engine, id);
+            settle(&engine);
+        }
+        assert_eq!(on_air(&engine).1, "7-1", "{lost:?}: the pick is back");
+        assert_eq!(waiting(&engine).0, [A], "{lost:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+    // On another port, while the engine waits for the twin.
+    let fixture = Fixture::new();
+    let engine = with_a_twin(&fixture, A).await;
+    unplug_c();
+    stops_sending(&engine, C);
+    settle(&engine);
+    unplug_a();
+    plug("6-1", "6", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(C, "6-1")]);
+    settle(&engine);
+    stops_sending(&engine, A);
+    settle(&engine);
+    assert_eq!(on_air(&engine), (A.into(), "6-1".into()));
+    assert_eq!(waiting(&engine).0, [C]);
+    engine.stop(None).await.expect("the stream stops");
+}

@@ -390,6 +390,8 @@ pub(crate) struct Session {
     /// The camera a passthrough session holds open through libuvc: it has no
     /// [`Leg`] to record it on. `None` in every other mode. See [`held_devices`].
     passthrough_camera: Option<Box<DiscoveredDevice>>,
+    /// The cameras with its identity that were there while it was plugged in.
+    passthrough_twins: Vec<DiscoveredDevice>,
     capture_targets: BTreeMap<String, capture::CaptureLegTarget>,
     transport: Arc<dyn Transport>,
     /// The connect parameters the appsink negotiated, kept so an in-process
@@ -564,6 +566,7 @@ impl Session {
             bitrate_property: "sleep-time",
             legs: Vec::new(),
             passthrough_camera: None,
+            passthrough_twins: Vec::new(),
             capture_targets: BTreeMap::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),

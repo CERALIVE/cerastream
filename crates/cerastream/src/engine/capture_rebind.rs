@@ -713,6 +713,7 @@ impl Engine {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
+        self.note_twins(&registry);
         let (registry, still_here) = self.returning_cameras(registry);
         self.retry_removals(&registry);
 
