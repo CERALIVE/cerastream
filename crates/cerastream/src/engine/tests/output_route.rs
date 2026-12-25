@@ -221,6 +221,8 @@ fn route_reason_for_a_passthrough_suspend_projection_is_distinct_from_operator_o
         assert!(super::passthrough_suspend::request_passthrough_suspend(
             &mut inner, "a"
         ));
+        // As the transition does that takes the request.
+        inner.rebuild.stands_in = true;
         inner
             .intent
             .take_pending()

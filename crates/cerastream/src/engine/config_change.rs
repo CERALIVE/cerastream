@@ -299,7 +299,8 @@ impl Engine {
                 }
                 delta.input_id = inner.intent.intended.as_ref().map(|p| p.input_id.clone());
             }
-            inner.rebuild = Rebuild::replacing(&mut inner);
+            let rebuild = Rebuild::replacing(&inner);
+            inner.rebuild = rebuild;
             inner.rebuild_cameras = cameras;
             let route = recovery::select(
                 &inner,
@@ -307,6 +308,7 @@ impl Engine {
                 &inner.rebuild_cameras,
                 self.known_good.lock().confirmed_target().as_ref(),
             )?;
+            inner.rebuild.stands_in = route.as_ref().is_some_and(recovery::Route::stands_in);
             inner.intent.route_reserved = route.is_some() || picture.is_some();
             route
         };
@@ -693,6 +695,7 @@ impl Engine {
                         route.settle(inner, Some((intended, &projection)));
                     } else {
                         inner.intent.set_intended(intended, &projection);
+                        inner.settle_deviation(None, 0);
                     }
 
                     inner.report_suspension();
@@ -809,6 +812,7 @@ impl Engine {
             let mut inner = self.inner.lock();
             inner.rebuild.restoring = true;
             inner.rebuild.backing_up = backing_up;
+            inner.rebuild.stands_in = backing_up;
         }
         let restored = self
             .start_and_gate(
@@ -886,19 +890,12 @@ impl Engine {
                         if let Some(route) = route {
                             route.settle(inner, None);
                         }
+                        let adapted = inner.intent.suspension;
                         if inner.rebuild.stood_in {
-                            inner.intent.suspension = super::intent::suspension_after_success(
-                                TransitionKind::Suspend,
-                                self.now_ms(),
-                                inner.intent.intended.as_ref(),
-                            );
-                        } else if inner
-                            .intent
-                            .suspension
-                            .is_some_and(|suspension| suspension.kind != TransitionKind::Adapt)
-                        {
+                            inner.settle_deviation(Some(TransitionKind::Suspend), self.now_ms());
+                        } else if !adapted.is_some_and(|own| own.kind == TransitionKind::Adapt) {
                             // Its camera was back, so the whole stream is.
-                            inner.intent.end_suspension();
+                            inner.settle_deviation(None, 0);
                         }
                         inner.report_suspension();
                         inner.settle_claimed();

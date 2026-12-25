@@ -122,18 +122,15 @@ impl Engine {
         let previewed = self.preview_leg.closed();
         let (picks, closed, known, lost) = {
             let inner = self.inner.lock();
-            let known: Vec<_> = match &inner.session {
-                Some(session) => session.known_cameras().cloned().collect(),
-                None => inner.rebuild.known.clone(),
-            };
+            let known = inner.cameras().routed();
             let picks = inner.start_picks.iter().filter(|pick| pick.listed);
             let picks: Vec<_> = picks.map(|pick| pick.row.clone()).collect();
             let closed = inner.closed.lock().recent_with(&previewed);
-            (picks, closed, known, inner.rebuild.lost.clone())
+            (picks, closed, known, inner.cameras().lost())
         };
         let of_the_stream = |camera: &DiscoveredDevice| {
             let own = |known: &DiscoveredDevice| known.id == camera.id || renumbered(known, camera);
-            lost.iter().any(|(id, _)| *id == camera.id) || known.iter().any(own)
+            lost.contains(&camera.id) || known.iter().any(own)
         };
         beside_closed(rows, &picks, &closed, of_the_stream)
     }

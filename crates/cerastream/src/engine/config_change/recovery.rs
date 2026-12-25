@@ -87,10 +87,10 @@ pub(super) fn select(
     }
     let failover = session.automatic_failover.as_ref().filter(|event| {
         event.input_id == session.active
-            && ctx
-                .operator_active
-                .as_ref()
-                .is_some_and(|origin| origin.id != session.active)
+            && session
+                .cameras
+                .home_id()
+                .is_some_and(|origin| origin != session.active)
     });
     let recovering = adapted || failover.is_some();
     let retain = recovering && same_family && delta.input_id.is_none();
@@ -170,7 +170,7 @@ pub(super) fn select(
         recovering,
         previous,
         same_family,
-        previous_origin: ctx.operator_active.clone(),
+        previous_origin: session.cameras.home(),
         preset_owner: if unconfirmed {
             // Only omitted capture settings inherit the proven owner. The
             // trial's active backup may now be the explicit destination,
@@ -185,9 +185,10 @@ pub(super) fn select(
         } else {
             session.preset_owner()
         },
-        rejoined: inner
-            .rate_adapt_origin
-            .as_ref()
+        rejoined: session
+            .cameras
+            .pick_intent()
+            .filter(|_| adapted)
             .and_then(|origin| Some((origin.clone(), *ctx.committed_at.get(&origin.id)?))),
         failover: failover.cloned(),
         retain: if unconfirmed {
@@ -199,6 +200,11 @@ pub(super) fn select(
 }
 
 impl Route {
+    /// The next graph keeps the backup on air, and the operator's pick stays.
+    pub(super) fn stands_in(&self) -> bool {
+        self.retain
+    }
+
     pub(super) fn is_recovering(&self) -> bool {
         self.recovering
     }
@@ -289,10 +295,7 @@ impl Route {
         if let Some((intended, projection)) = applied {
             if !self.retain {
                 inner.intent.set_intended(intended, projection);
-                inner.rate_adapt_restore_pending = false;
-                inner.rate_adapt_projection = None;
-                inner.rate_adapt_origin = None;
-                inner.rate_adapt_dwell = None;
+                inner.settle_deviation(None, 0);
                 return;
             }
             inner.intent.projection_diverged = true;
@@ -333,18 +336,17 @@ impl Route {
                     .legs
                     .iter()
                     .any(|leg| leg.is_capture && leg.id == origin.id)
-                    && ctx.identities.get(&origin.id) == Some(&origin.stable_id)
+                    && session.cameras.identity(&origin.id) == origin.stable_id
                 {
                     ctx.committed_at.insert(origin.id.clone(), *since);
                 }
             }
             if let Some(failover) = &self.failover {
                 session.automatic_failover = Some(failover.clone());
-                if let Some(ctx) = &mut session.rebind {
-                    ctx.operator_active.clone_from(&self.previous_origin);
-                }
-                if let Some(origin) = &self.previous_origin {
-                    rate_adapt::preserve_route(origin, session);
+                let origin = self.previous_origin.as_ref().map(|own| own.id.as_str());
+                session.cameras.set_home(origin);
+                if let Some(origin) = origin {
+                    rate_adapt::count_as_back(session, origin);
                 }
             }
         }

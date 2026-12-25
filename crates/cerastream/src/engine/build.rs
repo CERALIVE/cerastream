@@ -63,6 +63,7 @@ use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
 use super::session_switch::failover_leg;
+use super::stream_cameras::StreamCameras;
 use super::{Engine, Leg, Session, SessionMode, SwitchMetrics, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 type SingleProgramAudio = (Option<Arc<Mutex<ProgramAudioBranch>>>, Option<String>);
@@ -560,7 +561,7 @@ impl Engine {
             composition,
             legs,
             capture_targets,
-            degraded,
+            cameras,
             rebind,
             initial,
             switch_engine,
@@ -580,7 +581,7 @@ impl Engine {
                 Some(inputs.session),
                 inputs.legs,
                 inputs.capture_targets,
-                inputs.degraded_inputs,
+                inputs.cameras,
                 Some(inputs.rebind),
                 inputs.active,
                 inputs.switch_engine,
@@ -591,7 +592,7 @@ impl Engine {
             let camera_origin = self.camera_origin(origin, params.input_id.as_deref());
             let mut legs = Vec::new();
             let mut capture_targets = BTreeMap::new();
-            let mut degraded: Vec<String> = Vec::new();
+            let mut record = StreamCameras::default();
             let mut rebind: Option<CaptureRebindCtx> = None;
             if let Some((source_kind, net_kind)) = network_leg(intent) {
                 let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
@@ -666,7 +667,7 @@ impl Engine {
                 if params.orientation_owner.is_some() && !self.inner.lock().rebuild.restoring {
                     check_selected_capture(selected, origin, &spliced.causes)?;
                 }
-                degraded = spliced
+                let mut degraded: Vec<String> = spliced
                     .causes
                     .iter()
                     .map(|entry| entry.device.clone())
@@ -675,7 +676,7 @@ impl Engine {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
                     degraded.push(id.clone());
                 }
-                rebind = Some(CaptureRebindCtx::for_start(
+                let (context, built) = CaptureRebindCtx::for_start(
                     out_caps.clone(),
                     intent,
                     selected.map(str::to_string),
@@ -688,7 +689,9 @@ impl Engine {
                     self.on_air_request(params.input_id.as_deref()).as_deref(),
                     &degraded,
                     spliced,
-                ));
+                );
+                rebind = Some(context);
+                record = built;
             }
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             add_synthetic_legs(
@@ -707,7 +710,7 @@ impl Engine {
                 self.on_air_request(params.input_id.as_deref()).as_deref(),
                 &switch,
                 &legs,
-                &degraded,
+                &record.lost(),
                 rebind.as_mut(),
             )?;
             if let Some(ctx) = &rebind {
@@ -718,7 +721,7 @@ impl Engine {
                 None,
                 legs,
                 capture_targets,
-                degraded,
+                record,
                 rebind,
                 initial,
                 switch_engine,
@@ -781,7 +784,6 @@ impl Engine {
             bitrate_property,
             legs,
             passthrough_camera: None,
-            passthrough_twins: Vec::new(),
             capture_targets,
             transport,
             transport_cfg: self.transport_config(params),
@@ -825,7 +827,7 @@ impl Engine {
             gop_probe_outcome,
             transcode_reason,
             gop_probe_ms,
-            degraded_inputs: degraded,
+            cameras,
             rebind,
             srt,
             standby_since: None,

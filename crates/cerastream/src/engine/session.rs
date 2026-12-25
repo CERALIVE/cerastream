@@ -411,7 +411,7 @@ impl Engine {
                 preflight_encoder()?;
                 let route_reason = if origin == StartOrigin::Internal
                     && params.video_passthrough == Some(VideoPassthrough::Off)
-                    && self.inner.lock().intent.suspended_input_id.is_some()
+                    && self.inner.lock().stands_in_for_one_camera()
                 {
                     "passthrough-suspended"
                 } else {
@@ -668,7 +668,6 @@ impl Engine {
             bitrate_property: "bitrate",
             legs: Vec::new(),
             passthrough_camera: Some(Box::new(camera.clone())),
-            passthrough_twins: self.twins_of(camera),
             capture_targets: std::collections::BTreeMap::new(),
             transport,
             transport_cfg,
@@ -712,7 +711,10 @@ impl Engine {
             gop_probe_outcome: "eligible",
             transcode_reason: None,
             gop_probe_ms: Some(gop_probe_ms),
-            degraded_inputs: Vec::new(),
+            cameras: super::stream_cameras::StreamCameras::of_passthrough(
+                camera,
+                self.twins_of(camera),
+            ),
             rebind: None,
             srt: None,
             standby_since: None,

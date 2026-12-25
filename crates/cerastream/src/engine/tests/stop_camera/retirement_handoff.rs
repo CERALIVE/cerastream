@@ -77,7 +77,7 @@ async fn retirement_not_live_apply_closes_the_next_old_camera_child() {
     {
         let mut inner = cameras.engine.inner.lock();
         let session = inner.session.as_mut().unwrap();
-        session.degraded_inputs.clear();
+        session.cameras.set_lost(&[]);
         session.legs.push(Leg {
             id: cameras.secondary.id.clone(),
             sink_pad: cameras.compositor.request_pad_simple("sink_1").unwrap(),

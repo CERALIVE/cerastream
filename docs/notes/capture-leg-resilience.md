@@ -64,7 +64,7 @@ participate in ranked switching-backup adaptation.
 
 With opt-in `adapt`, the successful automatic active-pad actuator records the
 backup id and instant. The tick requires that record AND an active id different
-from `rebind.operator_active`; an operator `switch-input` updates the latter but
+from the camera the stream goes back to; an operator `switch-input` updates the latter but
 does not create an automatic-actuation record. A changed actuation instant or
 source-mode class resets the continuous five-second dwell. Only a real capture
 leg with `Retimed`, `Rescaled` or `RetimedRescaled` class qualifies; the selected
@@ -1042,8 +1042,15 @@ one is unplugged. Any other camera on a number nobody lost takes no place.
 
 Two cameras of one model can report one serial, or none, and discovery then gives them one
 identity. A returned camera gets the lowest free number, which can be the other one's. So only
-the USB port tells them apart. `held_devices::twins::Places::fill` is the one rule. The recovery
-pass, every rebuild and `list-devices` ask it. It matches all listed rows at once, in this order:
+the USB port tells them apart.
+
+The engine has one record of the stream's cameras, from Start to Stop (`stream_cameras.rs`): each
+one's place, the operator's pick, and the camera the running graph goes back to. Every kind of
+stream uses it, passthrough and black standby too. A change hands it to the next graph
+(`Rebuild::cameras`, `Inner::join_cameras`), so no other code carries cameras over.
+
+`StreamCameras::fill` is the one rule for a camera that returns. The recovery pass, every rebuild
+and `list-devices` ask it. It matches all listed rows at once, in this order:
 
 1. A row on the port that a camera of the stream was on, with its identity, is that camera. Its
    number does not matter, nor its USB address, which a hub reset changes.
@@ -1051,7 +1058,7 @@ pass, every rebuild and `list-devices` ask it. It matches all listed rows at onc
    second in which discovery misses one the engine has just closed.
 3. A row on any other port gets the place of a camera with its identity that is unplugged: the
    operator's pick first, then the others. A stream that adapted to a backup asks for that one
-   itself, but the pick stays the operator's (`Inner::picks`). Of several rows, the one with the
+   itself, but the pick stays the operator's. Of several rows, the one with the
    old number of that place gets it. A layout has two picks, so there a row with the old number
    of one of them gets that one's place, before the main camera goes first.
 
@@ -1068,16 +1075,16 @@ A stored pick means the camera that has a place under that ID, not whichever has
 Only a change that names a camera picks by number. A backup that is on air for passthrough is
 never kept as the camera to pass through, so a refused change cannot put it in the pick's place.
 When the operator's own stream is back, nothing is suspended or adapted any more, whatever
-brought it back.
+brought it back. `Inner::settle_deviation` is the only code that starts or ends either.
 
 A passthrough stream has only its own camera open. The cameras with the same identity that were
-plugged in beside it have a place too (`Session::passthrough_twins`, noted at the Start and in
-every recovery pass). The stream that stands in opens them as backups, or waits for them. One
+plugged in beside it have a place too (`Engine::see_beside`, at the Start and in every recovery
+pass). The stream that stands in opens them as backups, or waits for them. One
 that is plugged in later is a backup if the lost camera is still plugged in. One that got the
 number of the passed through camera has a name of its own, as in `list-devices`. While the other
-stream stands in, a camera can return under another number or at another port. What passthrough
-keeps of its cameras follows before the next rebuild (`Inner::follow_stand_in`). Otherwise the
-new stream has two places for such a camera, and waits for one that does not exist.
+stream stands in, a camera can return under another number or at another port. It keeps its place
+in the record, so the next stream has one place for it too, and waits for no camera that does not
+exist.
 
 The port cannot decide everything. If two such cameras are both unplugged and one comes back on
 a port that neither had, it goes on air as the pick, also if it was the backup. If one is
@@ -1096,11 +1103,11 @@ A camera's ID is the number the stream knows it by, not always the one it has no
 camera open through libuvc has no node, so the kernel gives its number to the next one
 plugged in, and that can be the stream's other camera. An MJPEG or raw camera then keeps
 that node while it streams, so the first camera gets another number when it returns,
-often the old one of the other. `held_devices::OwnIds` keeps them apart:
+often the old one of the other. `StreamCameras::apply` keeps them apart:
 
 | Camera in discovery's list | Its ID |
 | --- | --- |
-| Live, on the path it was opened by (`CaptureRebindCtx::known`) | The one it has |
+| Live, on the path it was opened by | The one it has |
 | Lost, back on a number that is the ID of another open camera, or that another returned one keeps as its ID | The one it had |
 | Lost, back on any other number | That number; the stream follows it, as above |
 | Not of this stream, on a number that is the ID of an open camera, or of one closed a moment ago | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
@@ -1108,9 +1115,8 @@ often the old one of the other. `held_devices::OwnIds` keeps them apart:
 
 Recovery, `list-devices` and every rebuild name discovery's rows this way, and a camera is
 opened by its path or its USB address, never by its ID. A rebuild has no legs to ask, and
-the safe harbor has no camera: `IntentState::own_ids` carries the record there, so a
-camera that is plugged in is not missed, and the picture not black, because it runs under
-another number. `without_takers` compares numbers, so it runs on the rows named this way:
+the safe harbor has no camera, but the record is there too, so a camera that is plugged in
+is not missed, and the picture not black, because it runs under another number. `without_takers` compares numbers, so it runs on the rows named this way:
 in the other order it takes a camera that traded numbers for a stranger.
 
 A mode switch closes every camera, and they can come back with traded numbers. The records
@@ -1205,8 +1211,8 @@ with `since_ms` and `resume_attempts`.
 The stand-in stream starts with the composition's lost cameras degraded, so either one
 rejoins when it returns. It never opens the primary itself, not even one discovery
 already lists again: only a rejoin records when the primary came back and moves the
-stored layout to the ID it came back under. `IntentState.suspended_primary` keeps the
-primary's identity across a failed resume, because the safe harbor knows no camera.
+stored layout to the ID it came back under. The camera record keeps the primary across a
+failed resume, also while the safe harbor has no camera.
 
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
@@ -1239,8 +1245,8 @@ An active, healthy passthrough session reports `normal` with its input id (a
 matrix finding; it reported no capture block before).
 
 The camera is resumed under the ID that was picked, also if it is back under another
-number. Once another camera of the stream returns on the picked number, every stored
-name moves to the number the first one has now (`Engine::follow_suspended`).
+number. Once another camera of the stream returns on the picked number, the first one is
+resumed under the number it has now (`StreamCameras::forget_picked_name`).
 Otherwise passthrough would resume the other one.
 
 ### Adapt and Restore
@@ -1351,13 +1357,13 @@ existing `videorate`/scaling path and nothing rebuilds; the receiver keeps seein
 the session's mode with duplicated frames. `adapt` is opt-in and is `rate_adapt.rs`'s
 producer (§11): an AUTOMATICALLY selected backup (the successful automatic
 pad-actuation site records `(id, Instant)`; an operator `switch-input` writes
-`rebind.operator_active` and never that record) of `Retimed`/`Rescaled`/
+the camera the stream goes back to and never that record) of `Retimed`/`Rescaled`/
 `RetimedRescaled` class, whose real mode does not exceed the operator's ceilings,
 held for `ADAPT_DWELL_MS` (5000 ms) of continuous dwell, requests `Adapt` at its
 real mode. A changed actuation instant or class restarts the dwell. Operator
 intent is unchanged and status reports `suspension.kind = rate_adapted`. The
-adapted session retains the missing intended camera's stable identity and rejoin
-route (`preserve_intended_route`) so its return can be seen; a stable
+adapted session waits for the missing intended camera, which has kept its place in
+the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits

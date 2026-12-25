@@ -11,7 +11,6 @@ use cerastream_ipc::events::{Event, FailoverRatePolicy, SuspensionKind, Transiti
 use cerastream_ipc::messages::{StartParams, StreamState};
 
 use super::capture::source_mode::{SourceMode, SourceModeClass};
-use super::capture::CaptureLegTarget;
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
 use super::session::resolve_overrides;
 use super::{Engine, Inner, Session, SessionMode};
@@ -37,7 +36,7 @@ pub(super) struct AdaptDwell {
 }
 
 pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str) -> bool {
-    if session.degraded_inputs.iter().any(|lost| lost == id) {
+    if session.cameras.is_lost(id) {
         return true;
     }
     // ALSA discovery can hold this mutex across a native probe. Contention
@@ -120,10 +119,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         return None;
                     }
                     let intended = inner.intent.intended.as_ref()?;
-                    let id = intended
-                        .input_id
-                        .as_ref()
-                        .or(inner.intent.suspended_input_id.as_ref())?;
+                    let id = &session.cameras.pick()?.id().to_owned();
                     let committed = session.rebind.as_ref()?.committed_at.get(id)?;
                     if now.saturating_duration_since(*committed)
                         >= Duration::from_millis(RESUME_STABLE_DWELL_MS)
@@ -151,20 +147,16 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
         None => {
             inner.rate_adapt_restore_pending = false;
             inner.rate_adapt_projection = None;
-            inner.rate_adapt_origin = None;
             let Some(failover) = session.automatic_failover.as_ref() else {
                 inner.rate_adapt_dwell = None;
                 return None;
             };
-            let Some(ctx) = session.rebind.as_ref() else {
-                inner.rate_adapt_dwell = None;
-                return None;
-            };
-            if failover.input_id != session.active
-                || ctx
-                    .operator_active
-                    .as_ref()
-                    .is_none_or(|intent| intent.id == session.active)
+            if session.rebind.is_none()
+                || failover.input_id != session.active
+                || session
+                    .cameras
+                    .home_id()
+                    .is_none_or(|own| own == session.active)
             {
                 inner.rate_adapt_dwell = None;
                 return None;
@@ -213,9 +205,6 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                 };
             }
             if now.saturating_duration_since(dwell.since) >= Duration::from_millis(ADAPT_DWELL_MS) {
-                inner.intent.suspended_input_id =
-                    ctx.operator_active.as_ref().map(|intent| intent.id.clone());
-                inner.rate_adapt_origin = ctx.operator_active.clone();
                 inner.rate_adapt_projection = Some(projection.clone());
                 Engine::request_internal_transition(inner, TransitionKind::Adapt, projection);
             }
@@ -224,55 +213,17 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
     }
 }
 
-/// A physical unplug removes the intended device from the registry. An adapted
-/// rebuild must carry its old identity into the new session's rejoin roster or
-/// the returning camera will never be probed, so Restore can never fire.
-pub(super) fn preserve_intended_route(inner: &Inner, session: &mut Session) {
-    let (Some(projection), Some(origin)) = (
-        inner.rate_adapt_projection.as_ref(),
-        inner.rate_adapt_origin.as_ref(),
-    ) else {
-        return;
-    };
-    if projection.input_id.as_deref() != Some(&session.active) || origin.id == session.active {
-        return;
+/// A rebuild can have opened the lost camera `id` again itself, before the next tick.
+pub(super) fn count_as_back(session: &mut Session, id: &str) {
+    let live = session
+        .legs
+        .iter()
+        .any(|leg| leg.is_capture && leg.id == id);
+    if let Some(ctx) = session.rebind.as_mut().filter(|_| live) {
+        ctx.committed_at
+            .entry(id.to_owned())
+            .or_insert_with(Instant::now);
     }
-    preserve_route(origin, session);
-}
-
-pub(super) fn preserve_route(
-    origin: &super::capture_resilience::ActiveIntent,
-    session: &mut Session,
-) {
-    let Some(ctx) = session.rebind.as_mut() else {
-        return;
-    };
-    if ctx.builds.contains_key(&origin.id) {
-        // A rebuild may itself have reopened the primary before the next tick.
-        if session
-            .legs
-            .iter()
-            .any(|leg| leg.is_capture && leg.id == origin.id)
-        {
-            ctx.committed_at
-                .entry(origin.id.clone())
-                .or_insert_with(Instant::now);
-        }
-        return;
-    }
-    let Some(build) = ctx.builds.get(&session.active).cloned() else {
-        return;
-    };
-    let Some(switch) = session.switch.as_ref() else {
-        return;
-    };
-    ctx.builds.insert(origin.id.clone(), build);
-    ctx.identities
-        .insert(origin.id.clone(), origin.stable_id.clone());
-    session
-        .capture_targets
-        .insert(origin.id.clone(), CaptureLegTarget::Switch(switch.clone()));
-    session.degraded_inputs.push(origin.id.clone());
 }
 
 fn backup_projection(

@@ -77,9 +77,10 @@ async fn a_pick_gets_the_inset_from_a_rejoin_that_has_it() {
             returned = DiscoveredDevice::video("secondary", "/dev/video991");
             returned.serial = Some("serial-S".into());
             let mut inner = cameras.engine.inner.lock();
-            let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
-            ctx.identities
-                .insert(lost.clone(), stable_identity(&returned));
+            let session = inner.session.as_mut().unwrap();
+            session
+                .cameras
+                .set_identity(&lost, stable_identity(&returned));
             drop(inner);
             for (at, spec) in REJOIN_SPEC.lock().iter_mut() {
                 if at == &cameras.pipeline {
@@ -163,7 +164,7 @@ async fn a_rejoin_planned_before_a_pick_is_not_begun_after_it() {
     {
         let mut inner = cameras.engine.inner.lock();
         let session = inner.session.as_mut().unwrap();
-        session.degraded_inputs = vec![first.clone(), second.clone()];
+        session.cameras.set_lost(&[first.clone(), second.clone()]);
         let builds = &mut session.rebind.as_mut().unwrap().builds;
         let build = builds[&second].with_selected(first.clone());
         builds.insert(first.clone(), build);

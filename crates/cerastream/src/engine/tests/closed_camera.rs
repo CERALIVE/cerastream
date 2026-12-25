@@ -161,8 +161,8 @@ async fn a_start_right_after_a_stop_has_every_camera_again() {
         assert_eq!(sorted(&engine), [A, C], "{case}");
         let path = {
             let inner = engine.inner.lock();
-            let context = inner.session.as_ref().unwrap().rebind.as_ref();
-            context.unwrap().known[A].path.clone()
+            let cameras = &inner.session.as_ref().unwrap().cameras;
+            cameras.place(A).unwrap().camera().unwrap().path.clone()
         };
         assert_eq!(path.as_deref(), Some(node), "{case}: the node it has now");
         engine.stop(None).await.expect("the stream stops");

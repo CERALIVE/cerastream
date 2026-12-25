@@ -186,8 +186,8 @@ See `AGENTS.md §PREVIEW LATE JOINERS + THE IDLE PREVIEW'S OWN DEVICE`.
 pre-flight probe now degrades through the same machinery a hotplug vanish uses,
 instead of publishing a raw GStreamer error the operator can do nothing about. The
 failing leg is attributed from the bus message's source object (every capture-leg
-element is named `capleg:<leg-id>:<n>`), torn out of the graph, and recorded in
-`Session::degraded_inputs` — which is what hands it to the existing rejoin loop.
+element is named `capleg:<leg-id>:<n>`), torn out of the graph, and recorded
+as lost (`degraded_inputs` in the status) — which is what hands it to the existing rejoin loop.
 Without that record the leg was unrecoverable: the onboard HDMI-RX never leaves the
 device registry, so the hotplug teardown that used to be the list's only writer could
 never fire for it, and every `switch-input` to the crashed leg answered `device not

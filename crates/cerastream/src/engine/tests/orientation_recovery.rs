@@ -139,7 +139,7 @@ async fn orientation_rollback_with_a_silent_pick_stays_on_the_backup() {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         assert_eq!(session.active, "rear");
-        assert_eq!(session.degraded_inputs, ["front"]);
+        assert_eq!(session.cameras.lost(), ["front"]);
         let pick = inner.intent.intended.as_ref().unwrap().input_id.as_deref();
         assert_eq!(pick, Some("front"));
     }

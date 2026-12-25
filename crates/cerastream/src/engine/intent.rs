@@ -25,12 +25,11 @@
 //! record of why the RUNNING session currently differs from that.
 
 use cerastream_core::graph::{config_mapping, Resolution};
-use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 use std::sync::Arc;
 
-use super::{held_devices::OwnIds, mic_routes::BoundAudio, Inner};
+use super::{mic_routes::BoundAudio, Inner};
 
 impl Inner {
     /// A gated backup (or the black picture covering its restore) owns the
@@ -51,6 +50,40 @@ impl Inner {
                 .intent
                 .suspension
                 .map(|s| s.on_wire(self.intent.resume_attempts));
+        }
+    }
+
+    /// The graph that runs is accepted: it stands in for the stream the operator asked for, by
+    /// `kind`, or it is that stream. Nothing else says when a stream is suspended or adapted, and
+    /// when that is over.
+    pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
+        let before = self.intent.suspension;
+        let intended = self.intent.intended.as_ref();
+        let next = kind.and_then(|kind| suspension_after_success(kind, since_ms, intended));
+        // Black standby covers for whatever the stream stood in for.
+        let harbor = |own: &Suspension| own.kind == TransitionKind::SafeHarbor;
+        self.intent.suspension = next.map(|own| Suspension {
+            suspension_kind: before
+                .filter(|_| harbor(&own))
+                .map_or(own.suspension_kind, |before| before.suspension_kind),
+            ..own
+        });
+        let layout = intended.and_then(|own| {
+            let inset = &own.composition.as_ref()?.secondary_input_id;
+            Some([own.input_id.as_deref()?, inset])
+        });
+        if let Some(session) = self.session.as_mut() {
+            if let Some(picks) = layout {
+                session.cameras.set_picks(&picks);
+            }
+            if self.intent.suspension.is_none() {
+                session.cameras.forget_picked_name();
+            }
+        }
+        if self.intent.suspension.is_none() {
+            self.rate_adapt_restore_pending = false;
+            self.rate_adapt_projection = None;
+            self.rate_adapt_dwell = None;
         }
     }
 
@@ -163,21 +196,6 @@ pub(crate) struct IntentState {
     /// `start`. Reset by every operator transaction; internal-transition callers
     /// (todo 11+) own incrementing it.
     pub(crate) resume_attempts: u32,
-    /// The actual device selected when `intended.input_id` was absent. An
-    /// internal rebuild must not silently choose a different auto candidate.
-    pub(crate) suspended_input_id: Option<String>,
-    /// The camera whose loss suspended passthrough, as last seen. Discovery lists it
-    /// neither while it is unplugged nor just after the stand-in stream closes it.
-    pub(super) suspended_camera: Option<Box<DiscoveredDevice>>,
-    /// [`super::Session::passthrough_twins`] of the last passthrough stream. They outlive a stream
-    /// that could not stand in for it, whose safe harbor knows no camera.
-    pub(super) passthrough_twins: Vec<DiscoveredDevice>,
-    /// The first camera of a suspended layout, with the identity its return is matched by.
-    /// It outlives a failed resume, whose safe harbor knows no camera.
-    pub(super) suspended_primary: Option<(String, Option<String>)>,
-    /// Which camera each ID meant in the last stream that was replaced. A rebuild names its
-    /// cameras by it, and so does the safe harbor, which has none.
-    pub(super) own_ids: OwnIds,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
@@ -195,11 +213,6 @@ impl IntentState {
         self.pending = None;
         self.suspension = None;
         self.resume_attempts = 0;
-        self.suspended_input_id = None;
-        self.suspended_camera = None;
-        self.suspended_primary = None;
-        self.own_ids = OwnIds::default();
-        self.passthrough_twins.clear();
         self.projection_diverged = false;
         self.unconfirmed = false;
     }
@@ -210,15 +223,7 @@ impl IntentState {
     /// means nothing is running right now to deviate from it.
     pub(crate) fn clear_transaction(&mut self) {
         self.pending = None;
-        self.end_suspension();
-    }
-
-    /// The stream the operator asked for is back, or another one has taken its place.
-    pub(super) fn end_suspension(&mut self) {
         self.suspension = None;
-        self.suspended_input_id = None;
-        self.suspended_camera = None;
-        self.suspended_primary = None;
     }
 
     /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any

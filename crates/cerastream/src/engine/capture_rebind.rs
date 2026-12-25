@@ -31,8 +31,8 @@ use super::capture_resilience::recovery_lanes::{
 };
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice,
-    plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, ActiveIntent,
-    CaptureLegOutcome, CaptureStartPlan, LegReadiness, OwnedCaptureLegBuild, StartOrigin,
+    plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, CaptureLegOutcome,
+    CaptureStartPlan, LegReadiness, OwnedCaptureLegBuild, StartOrigin,
 };
 use super::composition::{op, JobCustody};
 use super::devices::capture_video_devices;
@@ -42,6 +42,7 @@ use super::held_devices::{
 };
 use super::mic_routes::CaptureRelease;
 use super::output_size::measure::{InputSlot, SLICE};
+use super::stream_cameras::StreamCameras;
 use super::{Engine, Leg, Session, SessionMode, STANDBY_LEG_ID};
 
 /// The session shape [`plan_capture_loss`] needs to disposition a loss, derived
@@ -165,15 +166,6 @@ pub(crate) struct CaptureRebindCtx {
     pub committed_at: BTreeMap<String, Instant>,
     #[cfg(test)]
     pub test_clock: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
-    /// The operator's intended active source (Todo 36), distinct from the CURRENT
-    /// active leg (a fallback after a degrade): the re-promotion target.
-    pub operator_active: Option<ActiveIntent>,
-    /// Reboot-stable identity per capture leg id, so a degraded id's remembered
-    /// identity resolves a renumbered return.
-    pub identities: BTreeMap<String, Option<String>>,
-    /// The camera each route had last, to tell it from another one that has its number
-    /// ([`Engine::without_takers`], [`Engine::returning_cameras`]).
-    pub known: BTreeMap<String, DiscoveredDevice>,
     // Unlike `cameras`, which activation consumes, these keys live as long
     // as the attached legs and include the serial and physical group.
     pub capture_keys: BTreeMap<String, Option<String>>,
@@ -197,25 +189,27 @@ impl CaptureRebindCtx {
         Instant::now()
     }
 
-    fn record_self_release(&mut self, id: &str) {
-        let key = self
-            .identities
-            .get(id)
-            .and_then(Clone::clone)
-            .unwrap_or_else(|| id.to_string());
+    fn record_self_release(&mut self, id: &str, cameras: &StreamCameras) {
+        let key = cameras.identity(id).unwrap_or_else(|| id.to_string());
         self.last_self_release.insert(key, self.now());
     }
 
-    fn observe_present(&mut self, registry: &[DiscoveredDevice], now: Instant) {
+    fn observe_present(
+        &mut self,
+        registry: &[DiscoveredDevice],
+        cameras: &StreamCameras,
+        now: Instant,
+    ) {
         let present: BTreeSet<String> = registry
             .iter()
             .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
             .collect();
         for added in present.difference(&self.previous_present) {
             if should_reset_on_added(now, self.last_self_release.get(added).copied()) {
-                for (id, identity) in &self.identities {
-                    if identity.as_deref().unwrap_or(id) == added {
-                        self.lanes.entry(id.clone()).or_default().reset();
+                for place in cameras.places() {
+                    let id = place.id();
+                    if place.identity().map_or(id, String::as_str) == added {
+                        self.lanes.entry(id.to_owned()).or_default().reset();
                     }
                 }
             }
@@ -239,9 +233,6 @@ impl CaptureRebindCtx {
             reopening: BTreeMap::new(),
             committed_at: BTreeMap::new(),
             test_clock: None,
-            operator_active: None,
-            identities: BTreeMap::new(),
-            known: BTreeMap::new(),
             capture_keys: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
             capture_causes,
@@ -252,7 +243,7 @@ impl CaptureRebindCtx {
 
 impl Session {
     /// Drop one live capture leg out of the program and record it degraded — the
-    /// SINGLE path a LIVE loss takes into [`Self::degraded_inputs`], shared by the
+    /// SINGLE path a LIVE loss takes into [`Self::cameras`], shared by the
     /// hotplug-vanish teardown below and the post-splice bus-error degrade
     /// (`engine::capture_bus_error`). Recording the id is what hands the leg to
     /// `plan_rejoins`, so a leg that skips this is unrecoverable for the session.
@@ -261,9 +252,7 @@ impl Session {
     /// order; live losses keep the order they happen in.
     pub(in crate::engine) fn plan_degrade(&mut self, id: &str, edits: &mut CameraEdits) {
         edits.remove(self, id, true);
-        if !self.degraded_inputs.iter().any(|d| d == id) {
-            self.degraded_inputs.push(id.to_string());
-        }
+        self.cameras.lose(id);
     }
 
     #[cfg(test)]
@@ -275,7 +264,7 @@ impl Session {
 
     /// The `LossDisposition::EnterStandby` handler (Todo 7): the last real
     /// capture input is lost, by any trigger. `id` degrades exactly like any
-    /// other lost leg — it lands in `degraded_inputs` and stays REJOINABLE, the
+    /// other lost leg — the stream waits for it and it stays REJOINABLE, the
     /// existing rejoin machinery is what brings it back — but the program keeps
     /// producing by falling over to the passive [`STANDBY_LEG_ID`] leg instead of
     /// going dark, and the bitrate floor clamps down so the SRT stream survives
@@ -319,7 +308,7 @@ impl Session {
     /// PRIMARY leg failed — as ONE event against the input that actually broke.
     ///
     /// Degrading the primary is what makes recovery possible at all:
-    /// [`Self::degraded_inputs`] is the only input to `plan_rejoins`, and an
+    /// the lost ones in [`Self::cameras`] are the only input to `plan_rejoins`, and an
     /// onboard HDMI-RX never leaves the device registry (losing cable signal is
     /// not a device-vanish event), so nothing else in this tick could ever see it
     /// as torn down. Surfacing the error instead left it in exactly the untracked
@@ -713,7 +702,7 @@ impl Engine {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
-        self.note_twins(&registry);
+        self.see_beside(&registry);
         let (registry, returns) = self.returning_cameras(registry);
         self.retry_removals(&registry);
 
@@ -793,7 +782,7 @@ impl Engine {
             notices.extend(session.lose_silent_camera(Instant::now(), edits));
 
             if let Some(ctx) = session.rebind.as_mut() {
-                ctx.observe_present(&registry, now);
+                ctx.observe_present(&registry, &session.cameras, now);
             }
 
             // A libuvc-driven leg detaches the kernel driver, so its device is
@@ -825,7 +814,7 @@ impl Engine {
                     Some(id),
                     &shape,
                     &live,
-                    &session.degraded_inputs,
+                    &session.cameras.lost(),
                 );
                 if disposition == LossDisposition::EnterStandby {
                     notices.push(session.plan_standby(id, None, edits));
@@ -872,15 +861,15 @@ impl Engine {
             {
                 ctx.reserve_returning_owner(
                     &present,
-                    &mut session.degraded_inputs,
+                    &mut session.cameras,
                     &mut session.capture_targets,
                     switch,
                 );
             }
             let rejoins = dedupe_rejoins(plan_rejoins(
-                &session.degraded_inputs,
+                &session.cameras.lost(),
                 &present_identity,
-                |id| session.remembered_identity(id),
+                |id| session.cameras.identity(id),
                 |id, row| returns.is_another(id, row),
                 |id| {
                     session
@@ -1013,12 +1002,7 @@ impl Session {
     /// non-capture target clears it), so a later return of the previous device does
     /// NOT clobber the operator's choice.
     pub(crate) fn note_operator_switch(&mut self, input_id: &str) {
-        if let Some(ctx) = self.rebind.as_mut() {
-            ctx.operator_active = ctx.identities.get(input_id).map(|stable_id| ActiveIntent {
-                id: input_id.to_string(),
-                stable_id: stable_id.clone(),
-            });
-        }
+        self.cameras.pick_live(input_id);
     }
 
     /// Re-promote a rejoined `device` to active when it is the operator's intended
@@ -1029,7 +1013,7 @@ impl Session {
         now: Instant,
         edits: &mut CameraEdits,
     ) -> bool {
-        let Some(intent) = self.rebind.as_ref().and_then(|c| c.operator_active.clone()) else {
+        let Some(intent) = self.cameras.home() else {
             return false;
         };
         let sid = stable_identity(device);
@@ -1038,10 +1022,9 @@ impl Session {
         }
         // Another one with its serial does not replace the pick while that is live or waited
         // for. The commit of a rejoin ends the wait, also for a camera that replaces it.
-        let mut waiting = self.degraded_inputs.iter();
         let mut legs = self.legs.iter();
         if device.id != intent.id
-            && (legs.any(|leg| leg.id == intent.id) || waiting.any(|id| *id == intent.id))
+            && (legs.any(|leg| leg.id == intent.id) || self.cameras.is_lost(&intent.id))
         {
             return false;
         }
@@ -1056,40 +1039,18 @@ impl Session {
         if !self.set_active_leg(&device.id, edits) {
             return false;
         }
-        if let Some(ctx) = self.rebind.as_mut() {
-            ctx.operator_active = Some(ActiveIntent {
-                id: device.id.clone(),
-                stable_id: sid,
-            });
-        }
+        self.cameras.go_home_to(&device.id);
         true
-    }
-
-    /// A degraded leg id's remembered reboot-stable identity (for renumber matching).
-    fn remembered_identity(&self, id: &str) -> Option<String> {
-        self.rebind
-            .as_ref()
-            .and_then(|c| c.identities.get(id).cloned())
-            .flatten()
     }
 
     /// The lost camera `from` waits under the ID `to` from now on.
     pub(super) fn rename_waiting(&mut self, from: &str, to: &str) {
-        for id in self.degraded_inputs.iter_mut().filter(|id| *id == from) {
-            to.clone_into(id);
-        }
+        self.cameras.rename(from, to);
         if let Some(target) = self.capture_targets.remove(from) {
             self.capture_targets.insert(to.to_owned(), target);
         }
         if let Some(ctx) = self.rebind.as_mut() {
             ctx.rename_route(from, to);
         }
-    }
-
-    /// The cameras this stream lost, each with the identity its return is matched by.
-    pub(super) fn lost_cameras(&self) -> Vec<(String, Option<String>)> {
-        let lost = self.degraded_inputs.iter();
-        lost.map(|id| (id.clone(), self.remembered_identity(id)))
-            .collect()
     }
 }

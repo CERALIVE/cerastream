@@ -30,10 +30,11 @@ impl Session {
 impl KnownGoodTarget {
     pub(super) fn witness(&mut self, session: &Session) {
         // Passthrough has one camera. A backup that is on air for it is no camera to go back to.
-        let routes = session.rebind.as_ref();
-        let pick = routes.and_then(|ctx| ctx.operator_active.as_ref());
         if self.params.video_passthrough == Some(VideoPassthrough::On)
-            && pick.is_some_and(|pick| pick.id != session.active)
+            && session
+                .cameras
+                .home_id()
+                .is_some_and(|own| own != session.active)
         {
             return;
         }

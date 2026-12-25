@@ -23,6 +23,7 @@ use crate::engine::capture_resilience::{plan_rejoins, ActiveIntent, Rejoin, Star
 use crate::engine::mic_routes::tests::Fixture;
 use crate::engine::platform_plan::PlatformPlan;
 use crate::engine::preview_publish::build_idle_preview_pipeline;
+use crate::engine::stream_cameras::StreamCameras;
 use crate::engine::STANDBY_LEG_ID;
 
 #[path = "camera_walk.rs"]
@@ -855,11 +856,13 @@ fn active_input(engine: &Engine) -> Option<String> {
 fn waiting(engine: &Engine) -> (Vec<String>, Vec<Option<CaptureCause>>) {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
-    let causes = session.degraded_inputs.iter().map(|id| {
+    let lost = session.cameras.lost();
+    let causes = lost.iter().map(|id| {
         let ctx = session.rebind.as_ref();
         ctx.and_then(|ctx| ctx.capture_causes.get(id).copied())
     });
-    (session.degraded_inputs.clone(), causes.collect())
+    let causes = causes.collect();
+    (lost, causes)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1444,7 +1447,7 @@ async fn the_activation_check_fails_an_operator_start_and_stands_an_internal_reb
         };
         let standby = (
             session.active.clone(),
-            session.degraded_inputs.clone(),
+            session.cameras.lost(),
             session.standby_since.is_some(),
             session.active_encode().input_codec,
         );
@@ -1516,7 +1519,7 @@ fn left(engine: &Engine, events: &mut Events) -> Left {
         on_air,
         legs: session.legs.iter().map(|leg| leg.id.clone()).collect(),
         waiting,
-        intent: (ctx.operator_active.clone(), ctx.degraded_selected.clone()),
+        intent: (session.cameras.home(), ctx.degraded_selected.clone()),
         codec,
         standby: session.standby_since.is_some(),
         bounds: (session.bounds.get(), session.standby_saved_bounds),
@@ -1562,7 +1565,12 @@ async fn launch_refusing(
     let mut events = events_of(&engine);
     if lost {
         let camera = discovered(L, "8-1", &plug("8-1", "8", "2", "L0S7C4M3R4", false));
-        engine.inner.lock().intent.suspended_camera = Some(Box::new(camera.clone()));
+        let mut inner = engine.inner.lock();
+        let rebuild = &mut inner.rebuild;
+        rebuild.cameras = StreamCameras::of_passthrough(&camera, Vec::new());
+        rebuild.cameras.set_picks(&[L]);
+        rebuild.suspends_passthrough = true;
+        drop(inner);
         cameras.push(camera);
     }
     let moves = [renumber_a as fn(), renumber_c].into_iter().zip(refused);
@@ -1967,8 +1975,7 @@ pub(super) fn recovery_pass(engine: &Engine) {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().expect("a live session");
         let removals = &session.picture.removals;
-        let mut lost = session.degraded_inputs.iter();
-        lost.any(|id| removals.holds(id))
+        session.cameras.lost().iter().any(|id| removals.holds(id))
     };
     engine.capture_rebind_tick();
     while retiring() {
@@ -2494,7 +2501,7 @@ async fn two_lost_cameras_that_swapped_numbers_both_come_back() {
         let ctx = session.rebind.as_ref().unwrap();
         for (id, camera) in [(C, &a), (A, &c)] {
             let own = cerastream_core::sources::stable_identity(camera);
-            assert_eq!(ctx.identities[id], own, "{id}");
+            assert_eq!(session.cameras.identity(id), own, "{id}");
             let selected = ctx.builds[id].leg_build().selected == Some(id);
             assert_eq!(selected, id == C, "the operator picked A, not {id}");
         }
@@ -2594,8 +2601,7 @@ async fn a_stream_that_stands_in_for_a_layout_shows_the_camera_that_opens() {
         assert_eq!(live_cameras(&engine), [on_air], "{case}");
         let identity = {
             let inner = engine.inner.lock();
-            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
-            ctx.identities[on_air].clone()
+            inner.session.as_ref().unwrap().cameras.identity(on_air)
         };
         let own = cerastream_core::sources::stable_identity(camera);
         assert_eq!(identity, own, "{case}");

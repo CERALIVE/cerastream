@@ -82,13 +82,14 @@ impl Engine {
         );
         {
             let mut inner = self.inner.lock();
-            if let Some(ctx) = inner
+            if let Some(session) = inner
                 .session
                 .as_mut()
                 .filter(|session| session.session_id == job.session_id)
-                .and_then(|session| session.rebind.as_mut())
             {
-                ctx.record_self_release(&job.route_id);
+                if let Some(ctx) = session.rebind.as_mut() {
+                    ctx.record_self_release(&job.route_id, &session.cameras);
+                }
             }
         }
         let leg = match outcome? {
@@ -232,10 +233,14 @@ impl Engine {
         self.move_layout(inner, &job.route_id, &job.device.id);
         // Suspended passthrough resumes its camera under the ID that was picked, unless another
         // camera of the stream has that number and this one was set aside.
-        let suspended = inner.intent.suspended_camera.as_ref();
-        let resumes = suspended.is_some_and(|camera| camera.id == job.route_id);
         let waited_under = job.route_id.trim_end_matches('\'');
-        if !resumes || stable_identity(&job.device).as_deref() == Some(waited_under) {
+        let set_aside = stable_identity(&job.device).as_deref() == Some(waited_under);
+        let suspended = inner.suspended_pick().is_some() && !set_aside;
+        let record = inner.session.as_mut().map(|session| &mut session.cameras);
+        let resumes = record
+            .filter(|_| suspended && job.route_id != job.device.id)
+            .is_some_and(|record| record.resumes_as(&job.device.id, &job.route_id));
+        if !resumes {
             self.move_picks(inner, &job.route_id, &job.device.id);
         }
         let follow = |params: &mut cerastream_ipc::messages::StartParams| {
@@ -296,16 +301,8 @@ impl Engine {
             follow_params(params);
         }
         let queued = inner.intent.pending.as_mut();
-        let suspended = inner.intent.suspended_camera.as_mut();
-        [
-            inner.intent.suspended_input_id.as_mut(),
-            suspended.map(|camera| &mut camera.id),
-            queued.and_then(|request| request.restore_input_id.as_mut()),
-            inner.rate_adapt_origin.as_mut().map(|pick| &mut pick.id),
-        ]
-        .into_iter()
-        .flatten()
-        .for_each(follow);
+        let restored = queued.and_then(|request| request.restore_input_id.as_mut());
+        restored.into_iter().for_each(follow);
     }
 
     /// A layout names its cameras by IDs that change with their numbers: moves the one that
@@ -345,11 +342,6 @@ impl Engine {
         {
             follow(params);
         }
-        if let Some((id, _)) = &mut inner.intent.suspended_primary {
-            if id == from {
-                to.clone_into(id);
-            }
-        }
         self.known_good.lock().update_camera_bindings(follow);
     }
 
@@ -358,12 +350,21 @@ impl Engine {
     /// the layouts that name it follow. So each comes back as itself and in its own place,
     /// whether the other one does or not.
     pub(super) fn set_aside_taken(&self, inner: &mut crate::engine::Inner, returns: &mut Returns) {
-        self.follow_suspended(inner, returns);
+        // Suspended passthrough means its camera by the ID that was picked, also once that is back
+        // under another number. That ends when another camera has the picked one.
+        let names = inner.cameras().resumed_name();
+        let names = names.filter(|(picked, own)| returns.is_taken(picked, own));
+        if let Some((picked, own)) = names.map(|(to, from)| (to.to_owned(), from.to_owned())) {
+            if let Some(session) = inner.session.as_mut() {
+                session.cameras.forget_picked_name();
+            }
+            self.move_picks(inner, &picked, &own);
+        }
         let Some(session) = &inner.session else {
             return;
         };
-        let mut taken = session.lost_cameras();
-        let waiting = session.degraded_inputs.clone();
+        let mut taken = session.cameras.lost_cameras();
+        let waiting = session.cameras.lost();
         taken.retain(|(id, _)| {
             let own = returns.place_of(id).filter(|own| own != id);
             own.is_some_and(|own| waiting.iter().any(|id| id == own))
@@ -379,31 +380,13 @@ impl Engine {
             };
             // Twins have one identity, and each keeps its own place in the line.
             let mut aside = identity.clone();
-            while session.degraded_inputs.contains(&aside) {
+            while session.cameras.is_lost(&aside) {
                 aside.push('\'');
             }
             session.rename_waiting(id, &aside);
             returns.rename(id, &aside);
             self.move_layout(inner, id, &aside);
             self.move_picks(inner, id, &aside);
-        }
-    }
-
-    /// Suspended passthrough means its camera by the ID that was picked, also once that is back
-    /// under another number. That ends when another camera has the picked one.
-    fn follow_suspended(&self, inner: &mut crate::engine::Inner, returns: &Returns) {
-        let routes = inner
-            .session
-            .as_ref()
-            .and_then(|session| session.rebind.as_ref());
-        let own = routes.and_then(|ctx| ctx.operator_active.as_ref());
-        let suspended = inner.intent.suspended_camera.as_ref();
-        let Some((own, camera)) = own.zip(suspended) else {
-            return;
-        };
-        if own.id != camera.id && returns.is_taken(&camera.id, &own.id) {
-            let (from, to) = (camera.id.clone(), own.id.clone());
-            self.move_picks(inner, &from, &to);
         }
     }
 }
@@ -415,7 +398,7 @@ impl CaptureRebindCtx {
     pub(super) fn reserve_returning_owner(
         &mut self,
         present: &[DiscoveredDevice],
-        degraded: &mut Vec<String>,
+        cameras: &mut StreamCameras,
         targets: &mut BTreeMap<String, CaptureLegTarget>,
         switch: &gst::Element,
     ) {
@@ -430,10 +413,11 @@ impl CaptureRebindCtx {
             crate::engine::capture::orientation::owns(&owner.id, &owner.identity, camera)
         };
         // A camera that was set aside waits under its identity.
-        let waits = |id: &String| *id == owner.id || self.known.get(id).is_some_and(owned);
-        if degraded.iter().any(waits) {
+        let mut lost = cameras.places().filter(|place| place.is_lost());
+        if lost.any(|own| own.id() == owner.id || own.camera().is_some_and(owned)) {
             return;
         }
+        drop(lost);
         let mut matches = present.iter().filter(|d| owned(d));
         let Some(device) = matches.next() else { return };
         if matches.next().is_some() || targets.contains_key(&device.id) {
@@ -442,9 +426,8 @@ impl CaptureRebindCtx {
         let id = device.id.clone();
         let returning = template.with_selected(id.clone());
         self.builds.insert(id.clone(), returning);
-        self.remember(device);
-        targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
-        degraded.push(id);
+        cameras.expect(device);
+        targets.insert(id, CaptureLegTarget::Switch(switch.clone()));
     }
 }
 
@@ -513,8 +496,7 @@ pub(super) fn record_attached(
     session
         .capture_targets
         .insert(job.device.id.clone(), job.target.clone());
-    session.degraded_inputs.retain(|d| d != &job.device.id);
-    session.degraded_inputs.retain(|d| d != &job.route_id);
+    session.cameras.opened(&job.route_id, &job.device);
     if let Some(ctx) = session.rebind.as_mut() {
         ctx.capture_keys.remove(&job.route_id);
         ctx.capture_keys.insert(
@@ -526,7 +508,6 @@ pub(super) fn record_attached(
         if job.route_id == job.device.id {
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
-            ctx.remember(&job.device);
         } else {
             ctx.replace_route(&job.route_id, &job.device, job.build.clone());
             session.capture_targets.remove(&job.route_id);
@@ -599,7 +580,7 @@ impl RebindJob {
             && !inner.change_in_flight
             && inner.session.as_ref().is_some_and(|session| {
                 session.session_id == self.session_id
-                    && session.degraded_inputs.contains(&self.route_id)
+                    && session.cameras.is_lost(&self.route_id)
                     && session.capture_targets.get(&self.route_id) == Some(&self.target)
             })
     }

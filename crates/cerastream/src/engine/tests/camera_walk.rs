@@ -8,6 +8,7 @@
 use super::change_presence::{discovery_lists, run_queued};
 use super::number_taken::stops_sending;
 use super::*;
+use crate::engine::stream_cameras::Place;
 
 /// The sequences each test runs. A sequence depends on its number alone.
 const WALKS: u64 = 6;
@@ -286,7 +287,7 @@ impl Bench {
             let Some(session) = &inner.session else {
                 return;
             };
-            free.extend(session.degraded_inputs.iter().cloned());
+            free.extend(session.cameras.lost().iter().cloned());
             let twin_is_away =
                 |camera: &Camera| camera.is_twin() && camera.joined && !camera.plugged;
             let is_away = self.cameras.iter().any(twin_is_away);
@@ -487,31 +488,34 @@ impl Bench {
         }
     }
 
-    /// The places the stream has: the cameras that are open, and those it waits for. There is one
-    /// for each camera.
+    /// The stream's record has one place for each camera, and has those open that the graph has.
     fn has_one_place_each(&self) -> Result<(), String> {
         let open = self.open();
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().ok_or("the stream has ended")?;
-        let known = session.rebind.as_ref().map(|ctx| &ctx.known);
-        let place = |id: &String| {
-            known?
-                .get(id)
-                .map(|own| (own.physical_group_id.clone(), own.serial.clone()))
-        };
-        let lost = &session.degraded_inputs;
-        let mut records: Vec<_> = lost.iter().filter_map(place).collect();
-        records.extend(
-            session
-                .held_devices()
-                .into_iter()
-                .map(|own| (own.physical_group_id, own.serial)),
-        );
-        records.sort();
-        let twice = records.windows(2).any(|two| two[0] == two[1]);
+        let record = &session.cameras;
+        let lost = &record.lost();
+        let cameras = record.places().filter_map(Place::camera);
+        let mut cameras: Vec<_> = cameras
+            .map(|own| (&own.physical_group_id, &own.serial))
+            .collect();
+        cameras.sort();
+        let twice = cameras.windows(2).any(|two| two[0] == two[1]);
         if twice || open.len() + lost.len() > self.cameras.len() {
             return Err(format!(
-                "a camera has two places: open {open:?}, waits for {lost:?}"
+                "a camera has two places: open {open:?}, waits for {lost:?}, record {cameras:?}"
+            ));
+        }
+        let unit = |own: DiscoveredDevice| (own.id, own.usb_attachment);
+        let mut held: Vec<_> = session.held_devices().into_iter().map(unit).collect();
+        let recorded = record.places().filter(|place| place.is_open());
+        let recorded = recorded.map(|place| place.camera().cloned().unwrap());
+        let mut recorded: Vec<_> = recorded.map(unit).collect();
+        held.sort_by(|left, right| left.0.cmp(&right.0));
+        recorded.sort_by(|left, right| left.0.cmp(&right.0));
+        if held != recorded {
+            return Err(format!(
+                "the graph has {held:?} open, the record {recorded:?}"
             ));
         }
         Ok(())
@@ -548,7 +552,7 @@ impl Bench {
         let is_open = |at: usize| open.iter().any(|(_, own)| *own == Some(at));
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
-        let (lost, active) = (&session.degraded_inputs, &session.active);
+        let (lost, active) = (&session.cameras.lost(), &session.active);
         let state = format!("on air {active}, open {open:?}, waits for {lost:?}");
         let works = self.cameras_that(Camera::works);
         if session.passthrough_camera.is_none() {

@@ -189,7 +189,7 @@ The three producers:
   transport, sets `video_passthrough` off, and materializes the real input id if
   the operator chose Auto; that start's zero-playable path admits the standby leg
   (`StartOrigin::Internal`). Discovery does not list the lost camera, so that
-  session takes it from `IntentState::suspended_camera`: it starts out degraded,
+  session takes it from the camera record (`Inner::suspended_pick`): it starts out degraded,
   unopened, and the ordinary rejoin returns it, on another port or under another
   number too. Meanwhile the program is on the ranked backup camera, else on
   standby. The SAME input committed and stable for the dwell
@@ -230,11 +230,11 @@ native.
 `videorate`/scaling and nothing rebuilds. `adapt` is opt-in: an AUTOMATICALLY
 selected backup (the successful automatic pad-actuation site in
 `capture_rebind.rs` records `(id, Instant)`; an operator `switch-input` writes
-`rebind.operator_active` and never that record, so a manual switch is NEVER
+the camera the stream goes back to and never that record, so a manual switch is NEVER
 eligible) of a retimed/rescaled class, within the operator's ceilings, held for
 `ADAPT_DWELL_MS` (5000), requests `Adapt` at its real mode with
-`suspension.kind = rate_adapted`. `preserve_intended_route` carries the missing
-camera's stable identity into the adapted session's rebind roster so its return
+`suspension.kind = rate_adapted`. The adapted session waits for the missing camera,
+which has kept its place in the camera record (`StreamCameras`), so its return
 can be seen; a stable 3 s return requests `Restore` with the ENTIRE original
 request, three bounded attempts. `reload-config` changes the policy at once,
 including idle. Selecting `retime` withdraws a queued quality `Adapt`, including

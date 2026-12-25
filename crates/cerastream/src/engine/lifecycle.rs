@@ -63,7 +63,6 @@ fn record_operator_start(inner: &mut Inner, params: &StartParams) {
     inner.failover_rate_policy = params.failover_rate_policy.unwrap_or_default();
     inner.rate_adapt_dwell = None;
     inner.rate_adapt_projection = None;
-    inner.rate_adapt_origin = None;
     inner.rate_adapt_restore_pending = false;
 }
 
@@ -131,19 +130,17 @@ fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
 fn start_notices(session: &Session) -> Vec<Event> {
     let context = session.rebind.as_ref();
     let selected = context.and_then(|ctx| ctx.degraded_selected.as_deref());
-    session
-        .degraded_inputs
-        .iter()
-        .map(|id| {
-            let cause = context.and_then(|ctx| ctx.capture_causes.get(id).copied());
-            let why = start_degradation_reason(cause);
-            if selected == Some(id.as_str()) {
-                capture_degraded_selected_notice(id, why, cause)
-            } else {
-                capture_degraded_notice(id, why, cause)
-            }
-        })
-        .collect()
+    let lost = session.cameras.lost().into_iter();
+    lost.map(|id| {
+        let cause = context.and_then(|ctx| ctx.capture_causes.get(&id).copied());
+        let why = start_degradation_reason(cause);
+        if selected == Some(id.as_str()) {
+            capture_degraded_selected_notice(&id, why, cause)
+        } else {
+            capture_degraded_notice(&id, why, cause)
+        }
+    })
+    .collect()
 }
 
 /// One native step of `pipeline` off the async worker, run by the owner of its
@@ -706,10 +703,7 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
                 inner.intent.bound_audio.clone_from(&binding);
             }
-            if origin == StartOrigin::Internal || inner.intent.suspension.is_some() {
-                super::rate_adapt::preserve_intended_route(&inner, &mut session);
-            }
-            session.take_over(&inner);
+            inner.join_cameras(&mut session, &params);
             inner.counter += 1;
             if launch.owns_identity() {
                 inner.settled_encode_generation = inner.counter;

@@ -109,11 +109,11 @@ fn released(camera: &DiscoveredDevice, id: &str) -> DiscoveredDevice {
 pub(super) fn behind(engine: &Engine) -> Vec<(String, String)> {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().unwrap();
-    let known = &session.rebind.as_ref().unwrap().known;
+    let known = |id: &str| session.cameras.place(id).unwrap().camera().unwrap();
     let cameras = session.legs.iter().filter(|leg| leg.is_capture);
     let mut ports: Vec<_> = cameras
         .map(|leg| {
-            let on_node = || UsbAttachment::for_node(&root(), &known[&leg.id]).unwrap();
+            let on_node = || UsbAttachment::for_node(&root(), known(&leg.id)).unwrap();
             let held = leg.held_device.as_deref();
             let unit = held.map(|camera| camera.usb_attachment.clone().unwrap());
             (leg.id.clone(), unit.unwrap_or_else(on_node).port)

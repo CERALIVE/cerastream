@@ -467,7 +467,7 @@ fn a_rejoined_backup_recomputes_its_mode() {
             .map(Some)
     }));
     let session = built_session(&engine, "chosen");
-    assert!(session.degraded_inputs.iter().any(|id| id == "backup"));
+    assert!(session.cameras.is_lost("backup"));
     engine.inner.lock().session = Some(session);
     *engine.device_registry.lock().expect("registry") = registry(vec![
         camera("chosen", "image/jpeg", Resolution::P2160, "60000/1001"),
@@ -684,8 +684,8 @@ fn two_cameras_bus_error_in_order_end_in_standby_and_recover() {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         assert_eq!(session.active, "standby");
-        assert!(session.degraded_inputs.iter().any(|d| d == "cam1"));
-        assert!(session.degraded_inputs.iter().any(|d| d == "cam2"));
+        assert!(session.cameras.is_lost("cam1"));
+        assert!(session.cameras.is_lost("cam2"));
         assert!(!session.legs.iter().any(|l| l.is_capture));
     }
 
@@ -725,8 +725,8 @@ fn both_cameras_vanish_in_one_tick_enter_standby() {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         assert_eq!(session.active, "standby");
-        assert!(session.degraded_inputs.iter().any(|d| d == "cam1"));
-        assert!(session.degraded_inputs.iter().any(|d| d == "cam2"));
+        assert!(session.cameras.is_lost("cam1"));
+        assert!(session.cameras.is_lost("cam2"));
         assert!(!session.legs.iter().any(|l| l.is_capture));
     }
     let reasons = drain_error_reasons(&mut rx);
@@ -844,7 +844,7 @@ fn hdmi_source_change_on_the_last_leg_enters_standby() {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         assert_eq!(session.active, "standby");
-        assert!(session.degraded_inputs.iter().any(|d| d == "hdmi"));
+        assert!(session.cameras.is_lost("hdmi"));
     }
     let reasons = drain_error_reasons(&mut rx);
     assert!(
@@ -1270,7 +1270,7 @@ fn two_degraded_ids_sharing_one_camera_produce_one_rejoin() {
         let session = inner.session.as_mut().unwrap();
         session.degrade_capture_leg("chosen");
         session.repoint_active_to_first_leg();
-        session.degraded_inputs.push("alias".into());
+        session.cameras.lose("alias");
         let ctx = session.rebind.as_mut().unwrap();
         let build = ctx.builds.get("chosen").unwrap().clone();
         ctx.builds.insert("alias".into(), build);
@@ -1283,16 +1283,9 @@ fn two_degraded_ids_sharing_one_camera_produce_one_rejoin() {
     let stable = cerastream_core::sources::stable_identity(&returned);
     {
         let mut inner = engine.inner.lock();
-        let identities = &mut inner
-            .session
-            .as_mut()
-            .unwrap()
-            .rebind
-            .as_mut()
-            .unwrap()
-            .identities;
-        identities.insert("chosen".into(), stable.clone());
-        identities.insert("alias".into(), stable);
+        let cameras = &mut inner.session.as_mut().unwrap().cameras;
+        cameras.set_identity("chosen", stable.clone());
+        cameras.set_identity("alias", stable);
     }
     let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = Arc::clone(&probes);

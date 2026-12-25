@@ -74,8 +74,7 @@ impl Session {
     }
 
     fn intent(&self) -> Option<&str> {
-        let intent = self.rebind.as_ref()?.operator_active.as_ref()?;
-        Some(&intent.id)
+        self.cameras.home_id()
     }
 
     pub(super) fn warming_spare(&self, now: std::time::Instant) -> Option<String> {
@@ -314,10 +313,7 @@ impl super::Inner {
         session.note_operator_switch(&params.input_id);
         let metrics = Arc::clone(&session.metrics);
         self.intent.on_switch_input(&params.input_id);
-        self.rate_adapt_restore_pending = false;
-        self.rate_adapt_projection = None;
-        self.rate_adapt_origin = None;
-        self.rate_adapt_dwell = None;
+        self.settle_deviation(None, 0);
         Ok(metrics)
     }
 }
