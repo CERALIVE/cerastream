@@ -87,7 +87,7 @@ impl Engine {
         inner.rebuild.stood_in = true;
         if params.composition.is_some() {
             let primary = params.input_id.clone().map(|id| {
-                let identity = inner.rebuild.identities.get(&id).cloned().flatten();
+                let identity = inner.intent.own_ids.identities.get(&id).cloned().flatten();
                 (id, identity)
             });
             inner.rebuild.layout_primary.clone_from(&primary);

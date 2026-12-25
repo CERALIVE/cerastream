@@ -426,6 +426,99 @@ async fn an_apply_to_the_test_pattern_is_not_a_lost_camera() {
     );
 }
 
+/// The pick is open through libuvc, so the backup got its number when it was plugged in
+/// again, and it keeps that node while it streams. A change, and its rollback, keep the
+/// backup on air, and discovery's old row of the pick is not taken for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_keeps_a_backup_on_air_that_has_the_picks_number() {
+    fn plugged(serial: &str, node: &str, media: &str) -> DiscoveredDevice {
+        let entries = [(1280, 720), (1920, 1080)]
+            .map(|(width, height)| CapsEntry::new(media).dims(width, height).framerate("30/1"));
+        let mut camera = DiscoveredDevice::video(node, node)
+            .with_caps(CapsSummary::from_entries(&entries))
+            .with_caps_entries(entries.to_vec());
+        camera.serial = Some(serial.into());
+        camera.hardware_serial = Some(serial.into());
+        camera.platform_hints.vendor_id = Some("2ca3".into());
+        camera.platform_hints.product_id = Some("0023".into());
+        camera
+    }
+    let front = |node| plugged("FRONT", node, "video/x-h264");
+    let rear = |node| plugged("REAR", node, "image/jpeg");
+    for fails in [false, true] {
+        gst::init().unwrap();
+        let fixture = Fixture::new();
+        let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+        fixture.set_transport(&mut engine, Arc::new(StubTransport));
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        engine.set_test_leg_realizer(Arc::new({
+            let fail_next = Arc::clone(&fail_next);
+            move |pipeline, switch, id, index| {
+                if id == "rear" && fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(EngineError::Internal("candidate build failed".into()));
+                }
+                playable(pipeline, switch, id, index)
+            }
+        }));
+        let discovery_lists = |rows| *engine.device_registry_guard() = registry_with_devices(rows);
+        discovery_lists(vec![front("front"), rear("rear")]);
+        let start: StartParams = serde_json::from_value(serde_json::json!({
+            "pipeline": "auto", "input_id": "front", "codec": "h264", "resolution": "1920x1080",
+            "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+            "bitrate": {"min_bitrate": 500, "max_bitrate": 3000, "balancer": "fixed"},
+            "audio": {"mode": "none"}
+        }))
+        .unwrap();
+        engine
+            .start(start.clone())
+            .await
+            .expect("the stream starts");
+        engine.force_known_good(start);
+        discovery_lists(vec![]);
+        engine.capture_rebind_tick();
+        assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+        discovery_lists(vec![rear("front")]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while on_air(&engine) != air("front", "1920x1080", &["front", "rear"]) {
+            assert!(Instant::now() < deadline, "the backup stays away");
+            engine.capture_rebind_tick();
+        }
+        switch_to(&engine, "rear").await;
+
+        discovery_lists(vec![rear("front"), front("rear")]);
+        fail_next.store(fails, Ordering::SeqCst);
+        let result = apply_720p(&engine).await;
+        let (phase, size) = if fails {
+            (ConfigChangePhase::Reverted, "1920x1080")
+        } else {
+            (ConfigChangePhase::Applied, "1280x720")
+        };
+        assert_eq!(result.phase, phase, "{result:?}");
+        for rows in [vec![rear("front"), front("rear")], vec![rear("front")]] {
+            discovery_lists(rows);
+            engine.capture_rebind_tick();
+            assert_eq!(on_air(&engine), air("rear", size, &["front", "rear"]));
+        }
+        {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            assert!(session.degraded_inputs.is_empty());
+            let ctx = session.rebind.as_ref().unwrap();
+            assert_eq!(
+                ctx.identities["rear"].as_deref(),
+                Some("usb:2ca3:0023:REAR")
+            );
+            assert_eq!(ctx.known["rear"].path.as_deref(), Some("front"));
+        }
+        discovery_lists(vec![rear("front"), front("rear")]);
+        let mut on_rear = engine.inner.lock().current_params.clone().unwrap();
+        on_rear.input_id = Some("rear".into());
+        let identity = engine.capture_input_identity(&on_rear).unwrap();
+        assert_eq!(identity.serial.as_deref(), Some("REAR"));
+        engine.stop(None).await.unwrap();
+    }
+}
+
 /// A failed Apply's rollback meets the dark pick: the proven settings go on air on
 /// the backup, and the pick waits to rejoin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

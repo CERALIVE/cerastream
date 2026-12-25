@@ -1039,6 +1039,35 @@ by number, so every live or stored one follows a camera that `set_aside_taken` r
 stand-in stream has not started yet. Without this the two would trade places, or the stored
 layout would name one number for both.
 
+### Which ID a camera has
+
+A camera's ID is the number the stream knows it by, not always the one it has now. A
+camera open through libuvc has no node, so the kernel gives its number to the next one
+plugged in, and that can be the stream's other camera. An MJPEG or raw camera then keeps
+that node while it streams, so the first camera gets another number when it returns,
+often the old one of the other. `held_devices::OwnIds` keeps them apart:
+
+| Camera in discovery's list | Its ID |
+| --- | --- |
+| Live, on the path it was opened by (`CaptureRebindCtx::known`) | The one it has |
+| Lost, back on a number that is the ID of another open camera, or that another returned one keeps as its ID | The one it had |
+| Lost, back on any other number | That number; the stream follows it, as above |
+| Not of this stream, on a number that is the ID of a camera open on another one | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
+
+Recovery, `list-devices` and every rebuild name discovery's rows this way, and a camera is
+opened by its path or its USB address, never by its ID. A rebuild has no legs to ask, and
+the safe harbor has no camera: `IntentState::own_ids` carries the record there, so a
+camera that is plugged in is not missed, and the picture not black, because it runs under
+another number. `without_takers` compares numbers, so it runs on the rows named this way:
+in the other order it takes a camera that traded numbers for a stranger.
+
+A mode switch closes every camera, and they can come back with traded numbers. The records
+of the closed ones still have their old paths, so `Engine::follow_camera` compares IDs
+only: the picked camera follows its number unless that is the ID of any other one.
+
+Discovery's list is read before the engine lock is taken, never under it. Two cameras that
+report one serial cannot be told apart like this.
+
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
 another real camera is carrying the picture. A further degrade of that camera

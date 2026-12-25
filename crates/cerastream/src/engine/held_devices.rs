@@ -25,7 +25,7 @@
 //! before — so a genuine unplug of the same camera while it is idle still
 //! surfaces immediately.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use cerastream_core::graph::GraphSpec;
@@ -144,8 +144,6 @@ pub(crate) fn held_for(
 pub(super) struct Rebuild {
     /// The cameras the stream had lost, each with the identity its return is matched by.
     pub(super) lost: Vec<(String, Option<String>)>,
-    /// The identity of each camera the replaced stream had a route for, by ID.
-    pub(super) identities: BTreeMap<String, Option<String>>,
     /// The first camera of the suspended layout this stream stands in for. Only a rejoin
     /// opens it: that times its return and moves the layout to the number it returns under.
     pub(super) layout_primary: Option<(String, Option<String>)>,
@@ -172,7 +170,9 @@ pub(super) struct Rebuild {
 }
 
 impl Rebuild {
-    pub(super) fn replacing(inner: &Inner) -> Self {
+    /// For the stream that takes the place of the one `inner` has.
+    pub(super) fn replacing(inner: &mut Inner) -> Self {
+        inner.intent.own_ids = inner.own_ids();
         let Some(session) = &inner.session else {
             return Self::default();
         };
@@ -180,16 +180,81 @@ impl Rebuild {
         held.extend(session.reopening_devices());
         Self {
             lost: session.lost_cameras(),
-            identities: session
-                .rebind
-                .as_ref()
-                .map(|ctx| ctx.identities.clone())
-                .unwrap_or_default(),
             held,
             known: inner.known_cameras(&[]).into_iter().cloned().collect(),
             picked: inner.rebuild.picked.clone(),
             ..Self::default()
         }
+    }
+}
+
+/// Which camera each ID of a stream means. An ID is the number the camera had first, and
+/// the kernel gives any free number to the camera plugged in next, the number of one open
+/// through libuvc too: that one has no node. So a stream's camera can have the number that
+/// is the ID of another one, and only its identity and its path tell.
+#[derive(Debug, Clone, Default)]
+pub(super) struct OwnIds {
+    /// The identity of each camera the stream has a route for, by ID.
+    pub(super) identities: BTreeMap<String, Option<String>>,
+    /// The path each open camera was opened by, by ID.
+    open: BTreeMap<String, Option<String>>,
+}
+
+impl OwnIds {
+    /// Discovery's `rows` under these IDs. A camera on the path it was opened by keeps its
+    /// ID, and so does one that returns on a number that is the ID of another camera, open or
+    /// listed. It is opened by its path or its USB address, never by its ID.
+    ///
+    /// No other row gets the ID of a camera that is open on another path, or its unplug would
+    /// not show. A camera the stream does not know is listed by its identity instead. A row
+    /// of one it knows is left out: discovery's old one, or a camera replugged so quickly
+    /// that its dead leg is still `live`, which has to be lost first.
+    fn apply(&self, rows: Vec<DiscoveredDevice>, live: bool) -> Vec<DiscoveredDevice> {
+        let is = |id: &String, identity: &Option<String>| {
+            identity.is_some() && self.identities.get(id) == Some(identity)
+        };
+        let waits = |id: &String| !(live && self.open.contains_key(id));
+        let elsewhere = |row: &DiscoveredDevice| {
+            let path = self.open.get(&row.id).and_then(Option::as_ref);
+            path.is_some_and(|path| Some(path) != row.path.as_ref())
+        };
+        let identities: Vec<_> = rows.iter().map(stable_identity).collect();
+        let mut taken = BTreeSet::new();
+        let mut own: Vec<Option<String>> = Vec::new();
+        for (row, identity) in rows.iter().zip(&identities) {
+            let mut open = self.open.iter();
+            let on_its_path =
+                open.find(|(id, path)| path.is_some() && **path == row.path && is(id, identity));
+            let number = Some(&row.id).filter(|id| waits(id) && is(id, identity));
+            let id = on_its_path.map(|(id, _)| id).or(number);
+            own.push(id.filter(|id| taken.insert((*id).clone())).cloned());
+        }
+        // An ID given here can be the number of a row before it, which then needs its own.
+        let mut given = usize::MAX;
+        while given != taken.len() {
+            given = taken.len();
+            for ((row, identity), own) in rows.iter().zip(&identities).zip(&mut own) {
+                let anothers = self.open.contains_key(&row.id) || taken.contains(&row.id);
+                if own.is_none() && anothers && !is(&row.id, identity) {
+                    let mut ids = self.identities.keys();
+                    let id = ids.find(|id| waits(id) && is(id, identity) && !taken.contains(*id));
+                    *own = id.cloned();
+                    taken.extend(own.clone());
+                }
+            }
+        }
+        let known = |identity: &String| self.identities.values().flatten().any(|id| id == identity);
+        let named = rows.into_iter().zip(identities).zip(own);
+        named
+            .filter_map(|((mut row, identity), own)| {
+                if let Some(id) = own {
+                    row.id = id;
+                } else if taken.contains(&row.id) || elsewhere(&row) {
+                    row.id = identity.filter(|id| !known(id) && taken.insert(id.clone()))?;
+                }
+                Some(row)
+            })
+            .collect()
     }
 }
 
@@ -230,6 +295,23 @@ impl Inner {
     pub(super) fn resizing(&self) -> bool {
         self.change_in_flight && self.rebuild.resized && !self.rebuild.restoring
     }
+
+    /// Which camera each ID means. Between the two graphs of a change, and on the black
+    /// picture after a failed resume, that is what the last stream with cameras knew.
+    fn own_ids(&self) -> OwnIds {
+        let session = self.session.as_ref();
+        let suspended = session.map_or(self.change_in_flight, |_| self.intent.suspension.is_some());
+        session.and_then(Session::own_ids).unwrap_or_else(|| {
+            let last = suspended.then(|| self.intent.own_ids.clone());
+            last.unwrap_or_default()
+        })
+    }
+
+    /// Discovery's `rows`, each camera of the stream under the ID the stream knows it by.
+    fn under_own_ids(&self, rows: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+        let live = self.session.as_ref().is_some_and(|s| s.rebind.is_some());
+        self.own_ids().apply(rows, live)
+    }
 }
 
 impl Session {
@@ -263,6 +345,18 @@ impl Session {
             })
             .map(|opening| (*opening.camera).clone())
             .collect()
+    }
+
+    /// Which camera each ID means, unless this session has no camera routes.
+    fn own_ids(&self) -> Option<OwnIds> {
+        let ctx = self.rebind.as_ref()?;
+        let legs = self.legs.iter().filter(|leg| leg.is_capture);
+        let path = |id: &String| ctx.known.get(id).and_then(|camera| camera.path.clone());
+        let open = legs.map(|leg| (leg.id.clone(), path(&leg.id)));
+        Some(OwnIds {
+            identities: ctx.identities.clone(),
+            open: open.collect(),
+        })
     }
 
     /// The camera behind each number this stream uses, or has lost one under.
@@ -528,10 +622,12 @@ impl Engine {
         Ok(None)
     }
 
-    /// Whether discovery still commits `device`'s row, with the same identity.
+    /// Whether discovery still commits `device`'s row, with the same identity. The row is
+    /// found by its path: the ID can be the number of another camera ([`OwnIds`]).
     pub(super) fn still_committed(&self, device: &DiscoveredDevice) -> bool {
-        self.device_registry_guard()
-            .get(&device.id)
+        let registry = self.device_registry_guard();
+        let row = device.path.as_deref().and_then(|path| registry.get(path));
+        row.or_else(|| registry.get(&device.id))
             .is_some_and(|row| stable_identity(row) == stable_identity(device))
     }
 
@@ -640,7 +736,9 @@ impl Engine {
 
     /// Shared presence snapshot, before current-signal/capability projection.
     pub(super) fn present_devices(&self) -> Vec<DiscoveredDevice> {
-        self.with_open_devices(self.discovered_devices())
+        let present = self.discovered_devices();
+        let present = self.inner.lock().under_own_ids(present);
+        self.with_open_devices(present)
     }
 
     /// [`Self::present_devices`] for a change of the running stream, which picks the cameras
@@ -659,18 +757,19 @@ impl Engine {
     /// lost, while that one is still plugged in. The kernel gives an open camera's number to
     /// the next one plugged in, and a graph or a rejoin that asks for the number means the
     /// stream's camera. Once that is unplugged, whatever has its number takes its place.
+    /// Two cameras of the stream can have traded numbers, so each gets its own ID first.
     pub(super) fn without_takers(
         &self,
         present: Vec<DiscoveredDevice>,
         picked: &[String],
     ) -> Vec<DiscoveredDevice> {
-        let taken: Vec<DiscoveredDevice> = {
+        let (present, taken) = {
             let inner = self.inner.lock();
+            let present = inner.under_own_ids(present);
             let known = inner.known_cameras(picked).into_iter();
-            known
-                .filter(|camera| taken(&present, camera))
-                .cloned()
-                .collect()
+            let taken = known.filter(|camera| taken(&present, camera)).cloned();
+            let taken: Vec<_> = taken.collect();
+            (present, taken)
         };
         without_numbers_of(&taken, present)
     }
@@ -681,11 +780,12 @@ impl Engine {
         &self,
         present: Vec<DiscoveredDevice>,
     ) -> Vec<DiscoveredDevice> {
-        let taken: Vec<DiscoveredDevice> = {
+        let (present, taken) = {
             let inner = self.inner.lock();
             let Some(session) = &inner.session else {
                 return present;
             };
+            let present = inner.under_own_ids(present);
             let lost = session.lost_cameras();
             let own = |row: &DiscoveredDevice| {
                 let identity = stable_identity(row);
@@ -694,10 +794,9 @@ impl Engine {
             };
             let new: Vec<_> = present.iter().filter(|row| !own(row)).cloned().collect();
             let known = session.known_cameras();
-            known
-                .filter(|camera| taken(&new, camera))
-                .cloned()
-                .collect()
+            let taken = known.filter(|camera| taken(&new, camera)).cloned();
+            let taken: Vec<_> = taken.collect();
+            (present, taken)
         };
         without_numbers_of(&taken, present)
     }

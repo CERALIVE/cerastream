@@ -179,7 +179,8 @@ async fn a_camera_with_an_orientation_is_not_waited_for_once_it_is_back() {
 }
 
 /// A hangs, still plugged in. The backup is replugged and gets A's number, before that or
-/// after it. It is on air as itself, and A is waited for.
+/// after it. It is on air as itself, and A is waited for. If A was still live when the
+/// backup came back, the backup has kept its own ID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_backup_is_on_air_on_a_hung_picks_number() {
     if !in_own_process(
@@ -211,13 +212,51 @@ async fn the_backup_is_on_air_on_a_hung_picks_number() {
                 a_hangs();
                 settle(&engine);
             }
-            stays_on_air(&engine, (A, "7-1"), 1, change, &case).await;
+            let backup = if a_hangs_first { A } else { C };
+            stays_on_air(&engine, (backup, "7-1"), 1, change, &case).await;
 
             plugged_in(&engine, [Some((Some(A_NOW), "5-1")), None]);
             settle(&engine);
             stays_on_air(&engine, (A_NOW, "5-1"), 2, change, &case).await;
             engine.stop(None).await.expect("the stream stops");
         }
+    }
+}
+
+/// The backup got A's number while A is open, and keeps its node while it streams, as a camera
+/// on MJPEG does. A change opens both again, each as itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_opens_the_backup_again_that_has_the_picks_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_opens_the_backup_again_that_has_the_picks_number",
+    ) {
+        return;
+    }
+    let both = [(A, "usb:5-1"), (C, "usb:7-1")];
+    let both = both.map(|(id, port)| (id.to_string(), Some(port.to_string())));
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, true).await;
+        unplug_c();
+        stops_sending(&engine, C);
+        discovery_lists(&engine, vec![]);
+        settle(&engine);
+        plugged_in(&engine, [None, Some((Some(A), "7-1"))]);
+        settle(&engine);
+        assert_eq!(open_cameras(&engine), both, "{change:?}: C is back");
+        {
+            let mut inner = engine.inner.lock();
+            let legs = &mut inner.session.as_mut().unwrap().legs;
+            let c = legs.iter_mut().find(|leg| leg.id == C).unwrap();
+            c.held_device = None;
+        }
+        rebuild(&engine, change).await;
+        let mut open = open_cameras(&engine);
+        open.sort();
+        assert_eq!(open, both, "{change:?}");
+        assert_eq!(waiting(&engine), (vec![], vec![]), "{change:?}");
+        engine.stop(None).await.expect("the stream stops");
     }
 }
 
