@@ -126,6 +126,14 @@ This changes test resource admission, not production clocks or buffering.
 All input concurrency, gain/mute checks, spectral thresholds, live-delay bounds,
 observation deadlines and pipeline-identity assertions remain unchanged.
 
+An input's packets start at a fixed point of the mixer's 10 ms, set by the
+moment that input started. The mixer waits for a packet at most until the 10 ms
+it starts in are over. An input that happens to start just before their end has
+almost no time to spare and loses the first samples of its packets, up to every
+one of them. A busy host makes such a start more likely. The check that an input
+is gone does not take those gaps in another input for the input itself: it looks
+for 5 ms without the input's tone in each 10 ms.
+
 The delayed-camera rebind test uses one private clock for the program and
 its synthetic captures, including a camera opened mid-stream, on both audio
 backends. Between reads by any of these tasks, media time advances by at most
