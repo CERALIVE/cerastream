@@ -10,7 +10,7 @@
 
 use crate::config::AudioBackend;
 use crate::graph::spec::{ElementSpec, GraphSpec};
-use crate::sources::spec::{audio_capture_source, PINNED_STREAM_PROPERTIES};
+use crate::sources::spec::audio_capture_source;
 use crate::switching::DEFAULT_AUDIO_CAPS;
 
 /// The `level` element's post interval (100 ms ⇒ ≤10 Hz), matching the streaming
@@ -32,11 +32,11 @@ pub fn build_meter_sidecar_spec(device: &str) -> GraphSpec {
     build_meter_sidecar_spec_with_backend(AudioBackend::Alsa, device)
 }
 
-/// Build the sidecar of a pinned idle target through `backend`: its stream errors rather
-/// than move to another device. Only the capture source differs between backends; level
+/// Build the idle meter sidecar through `backend`, on a stream that errors rather than
+/// move to another device. Only the capture source differs between backends; level
 /// cadence and sink remain identical.
 #[must_use]
-pub fn build_pinned_meter_sidecar_spec(backend: AudioBackend, device: &str) -> GraphSpec {
+pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
     let mut g = GraphSpec::new();
     let source = audio_capture_source(backend, device).with_name(names::SRC);
     let source = match backend {
@@ -75,19 +75,6 @@ pub fn build_pinned_meter_sidecar_spec(backend: AudioBackend, device: &str) -> G
     g
 }
 
-/// Build the single preference's sidecar: the same graph, on a stream that is not pinned
-/// (ADR-0007 §14).
-#[must_use]
-pub fn build_meter_sidecar_spec_with_backend(backend: AudioBackend, device: &str) -> GraphSpec {
-    let mut graph = build_pinned_meter_sidecar_spec(backend, device);
-    for (key, value) in &mut graph.elements[0].props {
-        if key == "stream-properties" {
-            *value = value.replace(PINNED_STREAM_PROPERTIES, "");
-        }
-    }
-    graph
-}
-
 #[cfg(feature = "gst")]
 pub use live::MeterSidecarPipeline;
 
@@ -100,7 +87,7 @@ mod live {
 
     #[cfg(test)]
     use super::build_meter_sidecar_spec;
-    use super::{build_meter_sidecar_spec_with_backend, build_pinned_meter_sidecar_spec};
+    use super::build_meter_sidecar_spec_with_backend;
     use crate::config::AudioBackend;
     use crate::graph::spec::GraphSpec;
     use crate::graph::{GraphError, RealizedGraph};
@@ -183,7 +170,8 @@ mod live {
             Self::realize_with_backend(AudioBackend::Alsa, device)
         }
 
-        /// Realize the sidecar through `backend` WITHOUT starting it.
+        /// Realize the sidecar through `backend` WITHOUT starting it. Its stream never leaves
+        /// `device`.
         ///
         /// # Errors
         /// Propagates [`GraphError`] from realization.
@@ -195,15 +183,6 @@ mod live {
                 &build_meter_sidecar_spec_with_backend(backend, device),
                 device,
             )
-        }
-
-        /// Realize the sidecar of a pinned target WITHOUT starting it: its stream never
-        /// leaves `device`.
-        ///
-        /// # Errors
-        /// Propagates [`GraphError`] from realization.
-        pub fn realize_pinned(backend: AudioBackend, device: &str) -> Result<Self, GraphError> {
-            Self::realize_spec(&build_pinned_meter_sidecar_spec(backend, device), device)
         }
 
         fn realize_spec(spec: &GraphSpec, device: &str) -> Result<Self, GraphError> {
@@ -578,7 +557,8 @@ mod live {
                 skip!("pinned stream properties: gstreamer init failed");
                 return;
             }
-            let spec = build_pinned_meter_sidecar_spec(AudioBackend::Pipewire, "no-such-node");
+            let spec =
+                build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "no-such-node");
             let check = |fields: &gst::StructureRef| {
                 for key in ["node.dont-fallback", "node.dont-move"] {
                     assert_eq!(fields.get::<&str>(key).ok(), Some("true"), "{key}");
@@ -595,7 +575,7 @@ mod live {
                 return;
             }
             let sidecar =
-                MeterSidecarPipeline::realize_pinned(AudioBackend::Pipewire, "no-such-node")
+                MeterSidecarPipeline::realize_with_backend(AudioBackend::Pipewire, "no-such-node")
                     .expect("realizes without connecting");
             let source = sidecar
                 .pipeline()
@@ -1078,13 +1058,14 @@ mod tests {
     }
 
     /// WirePlumber re-targets a stream whose `target.object` is missing, and one
-    /// moved by metadata, unless the stream itself forbids both. A pinned meter that
-    /// allowed either would report another card's level under its own input id.
+    /// moved by metadata, unless the stream itself forbids both. A meter that
+    /// allowed either would report another card's level under its own name.
     #[test]
-    fn a_pinned_pipewire_meter_forbids_fallback_and_moves() {
+    fn a_pipewire_meter_forbids_fallback_and_moves() {
         use crate::config::AudioBackend;
 
-        let graph = build_pinned_meter_sidecar_spec(AudioBackend::Pipewire, "alsa_input.usb-mic");
+        let graph =
+            build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "alsa_input.usb-mic");
 
         assert_eq!(
             graph.elements[0].prop_value("target-object"),
@@ -1100,28 +1081,11 @@ mod tests {
     }
 
     #[test]
-    fn pinning_leaves_the_single_preference_and_alsa_captures_unchanged() {
-        use crate::config::AudioBackend;
-
-        let preference =
-            build_meter_sidecar_spec_with_backend(AudioBackend::Pipewire, "alsa_input.usb-mic");
+    fn an_alsa_capture_needs_no_pin() {
         assert_eq!(
-            preference.elements[0].props,
-            [
-                (
-                    "target-object".to_string(),
-                    "alsa_input.usb-mic".to_string()
-                ),
-                (
-                    "stream-properties".to_string(),
-                    "props,node.group=(string)pipewire.dummy".to_string()
-                ),
-            ]
-        );
-        let alsa = build_pinned_meter_sidecar_spec(AudioBackend::Alsa, "hw:CARD=usbaudio");
-        assert_eq!(
-            alsa.elements[0].props,
-            build_meter_sidecar_spec("hw:CARD=usbaudio").elements[0].props,
+            build_meter_sidecar_spec("hw:CARD=usbaudio").elements[0]
+                .prop_value("stream-properties"),
+            None,
             "an ALSA capture already names one exclusive device"
         );
     }

@@ -501,9 +501,18 @@ operator's card; `preferred_first()` stable-sorts it to the head of the list
   (`AlsaPcmSpec::classify` reduces all three to one `card_id`), so CeraUI's resolved
   selector value and the registry's own
   `hw:CARD=<id>` form always agree.
-- **A preference naming an absent card is inert** — it simply matches nothing, and
-  the engine's own ordering stands. Unplugging the selected card can never silence
-  the meter.
+- **A preferred card that is missing meters nothing** (owner decision, amended
+  2026-12-25). This replaces the earlier rule, under which the missing card was inert
+  and the meter went to the next card. The meter reads
+  `unavailable{reason: "no_device"}` until the card is back, and CeraUI shows
+  "No audio device". The old rule misled the operator: CeraUI compares the level's
+  card with the picked one, but only while it still lists the picked card. After an
+  unplug it showed another microphone's level as the picked one's. On PipeWire the
+  preference matches under every name the program resolves: card, node name or serial.
+  An address the registry cannot list, such as `bluealsa:`, is opened, and that open
+  decides. A PipeWire stream that is refused, or that ends while its target is still
+  listed, is tried again every 2 s. Nothing else is metered in between. A card that is
+  listed but silent still yields, as above.
 - **The state machine is untouched.** No state, input, or action added; §4's table,
   §6's generation fence and §5's invariants are unchanged. This is one more layer of
   selection policy above the lease, exactly as §10 was.
@@ -580,8 +589,8 @@ No retry controls correctness. No new IPC or schema change.
   `GType` instead, and a regression test asserts the two are never the same object.
 - **§10 and §11 are untouched.** Delivery confirmation, demotion, the
   `is_idle_stable()` gate, `SILENT_RETRY_WINDOW`, preference-as-reordering and the
-  inert-absent-preference rule all keep their exact semantics. This amendment only
-  ensures the list they operate on reflects reality.
+  inert-absent-preference rule (since replaced, §11) all keep their exact semantics.
+  This amendment only ensures the list they operate on reflects reality.
 - **Absent ALSA procfs is a no-op, not an empty set.** On a host without
   `/proc/asound` the reconcile is skipped entirely; inferring "no cards" there would
   evict every audio device.
@@ -716,7 +725,7 @@ running engine advertises `audio-idle-input-meters`.
   sound gets no idle target.
 - **The PipeWire stream is pinned too.** `target.object` alone is not a pin: when it is
   missing, WirePlumber falls through to the default source, and metadata may replace it.
-  A target's stream sets `node.dont-fallback`, which makes a missing target an error that
+  Every meter stream sets `node.dont-fallback`, which makes a missing target an error that
   destroys the stream, and `node.dont-move`, which makes the policy ignore metadata.
   `node.dont-reconnect` is set as well, but not by us: `pipewiresrc` 1.4.2 (the image's)
   always connects with `PW_STREAM_FLAG_DONT_RECONNECT`, on every stream, program and
@@ -724,12 +733,12 @@ running engine advertises `audio-idle-input-meters`.
   already handled is then never linked again and gets no error, so a target that is back
   before the policy looks leaves the stream silent: it reads `no_signal`, and its one
   fresh realization (§5.1) opens a new stream. The program's streams carry the same two
-  properties, so a missing microphone is never replaced on air. Only the single preference's
-  stream does not: while its input is missing it can still show the default input's level.
+  properties, so a missing microphone is never replaced on air.
   Source-proven from WirePlumber 0.5.8 and 0.5.19 and PipeWire 1.4.2;
   the properties are unit-tested, one test reading them back from a real `pipewiresrc`.
-  A missing, returned and pulled target was exercised with virtual sources on PipeWire 1.4.2
-  with WirePlumber 0.5.8 (x86-64) and on 1.6.12 with 0.5.21. Nothing here is board-observed.
+  A missing, returned and pulled target, for the program and for the single preference, was
+  exercised with virtual sources on PipeWire 1.4.2 with WirePlumber 0.5.8 (x86-64) and on
+  1.6.12 with 0.5.21. Nothing here is board-observed.
 - **A rebound id never replays its old device.** Every `set-meter-targets` and every
   backend change drops the hydration snapshot of the targets. A changed list also fences
   the `audio-level` events already queued to existing subscribers: levels are published,

@@ -360,7 +360,7 @@ impl SourceSpec {
 /// that property. With it, 0.5.8 `linking/prepare-link.lua` never links a handled stream
 /// again and reports nothing, so if the target is back before the policy looks, the
 /// stream stays silent until its owner opens a new one.
-pub(crate) const PINNED_STREAM_PROPERTIES: &str =
+const PINNED_STREAM_PROPERTIES: &str =
     ",node.dont-fallback=(string)true,node.dont-move=(string)true";
 
 /// Build the backend-specific capture source from an already-resolved target, which it
