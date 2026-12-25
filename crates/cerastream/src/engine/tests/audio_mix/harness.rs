@@ -92,8 +92,8 @@ fn make(factory: &str) -> gst::Element {
     gst::ElementFactory::make(factory).build().unwrap()
 }
 
-/// Give each card a multiple of 100 Hz. It then has whole cycles in a 10 ms packet, and a
-/// packet lost from one tone does not read as another.
+/// Give each card a multiple of 200 Hz. It then has whole cycles in 5 ms, and a packet lost
+/// from one tone does not read as another. See `absent`.
 pub fn tone(frequency: f64) -> gst::Element {
     let source = make("audiotestsrc");
     source.set_property("is-live", true);
@@ -660,17 +660,21 @@ fn slices(samples: &[f64], frequency: f64) -> Vec<f64> {
     slices.iter().map(|s| goertzel(s, frequency)).collect()
 }
 
-/// The tone is gone: from every slice, whatever leaks into one from a neighbour's dropout,
-/// and without a rest in most 10 ms blocks. A packet lost in part leaks into its own two.
+/// The tone is gone: from every slice, whatever leaks into one from a neighbour's dropouts,
+/// and for 5 ms on end from nine of ten 10 ms blocks. A tone on air leaves no such rest. A
+/// neighbour's late packets do: each costs it one piece at the end of a mixed packet, and
+/// either that piece or what is left of the packet lasts for 5 ms.
 pub fn absent(samples: &[f64], frequency: f64, what: &str) {
     let levels = slices(samples, frequency);
-    let blocks = samples.as_chunks::<480>().0;
-    let silent = |block: &&[f64; 480]| goertzel(*block, frequency) < -70.0;
-    let silent = blocks.iter().filter(silent).count();
+    let blocks = (samples.len() - 240) / 480;
+    let rests = |block: usize| {
+        (block * 480..(block + 1) * 480)
+            .any(|at| goertzel(&samples[at..at + 240], frequency) < -70.0)
+    };
+    let on_air = (0..blocks).filter(|block| !rests(*block)).count();
     assert!(
-        levels.iter().all(|db| *db < -30.0) && 2 * silent > blocks.len(),
-        "{what}: {frequency}Hz is on air: {levels:.1?}, silent in {silent} of {} blocks",
-        blocks.len()
+        levels.iter().all(|db| *db < -30.0) && 10 * on_air <= blocks,
+        "{what}: {frequency}Hz is on air: {levels:.1?}, without a rest in {on_air} of {blocks} blocks"
     );
 }
 
@@ -692,4 +696,31 @@ pub fn goertzel(samples: &[f64], frequency: f64) -> f64 {
     let power = (previous * previous + before * before - coefficient * previous * before).max(0.0);
     let amplitude = 2.0 * power.sqrt() / f64::from(u32::try_from(samples.len()).unwrap());
     20.0 * amplitude.max(1e-12).log10()
+}
+
+/// A second of the microphone, which loses `gap` of every 10 ms, with a faint camera at times.
+fn program(gap: std::ops::Range<usize>, camera: std::ops::Range<usize>) -> Vec<f64> {
+    let tone = |at: usize, frequency: f64| {
+        let seconds = f64::from(u32::try_from(at).unwrap()) / 48_000.0;
+        (std::f64::consts::TAU * frequency * seconds).sin()
+    };
+    let sample = |at: usize| {
+        let microphone = if gap.contains(&(at % 480)) { 0.0 } else { 0.25 };
+        let camera = if camera.contains(&at) { 0.001 } else { 0.0 };
+        microphone * tone(at, 1000.0) + camera * tone(at, 400.0)
+    };
+    (0..48_000).map(sample).collect()
+}
+
+#[test]
+fn a_neighbours_dropouts_are_not_the_tone() {
+    for lost in [7, 240, 474] {
+        absent(&program(480 - lost..480, 0..0), 400.0, "the silent camera");
+    }
+}
+
+#[test]
+#[should_panic(expected = "400Hz is on air")]
+fn a_faint_tone_is_found_among_a_neighbours_dropouts() {
+    absent(&program(473..480, 9_600..16_800), 400.0, "the camera");
 }
