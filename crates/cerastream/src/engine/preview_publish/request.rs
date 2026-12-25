@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::{
     capture::{self, orientation},
-    held_devices::{beside, beside_closed, keep_name, SharedClosed},
+    held_devices::{beside, beside_closed, keep_name, Closed, SharedClosed},
     output_size,
     preview_leg::CaptureGeometryStore,
 };
@@ -36,7 +36,7 @@ impl IdlePlanner {
         id: &str,
         frame: &PreviewCapture,
         held: Option<&DiscoveredDevice>,
-        closed: &[DiscoveredDevice],
+        closed: &Closed,
         previous: Option<&IdleKey>,
     ) -> Result<(IdleKey, DiscoveredDevice), PreviewSourceFailure> {
         let cameras = capture_video_devices(
@@ -46,7 +46,7 @@ impl IdlePlanner {
                 .map_err(|_| PreviewSourceFailure::PipelineFailed)?,
         );
         let held: Vec<_> = held.into_iter().cloned().collect();
-        let closed = [self.closed.lock().recent(), closed].concat();
+        let closed = self.closed.lock().recent_with(closed);
         let cameras = beside(cameras, &held, &[]);
         let mut cameras = beside_closed(cameras, &[], &closed, |_| false);
         keep_name(&mut cameras, id);
@@ -77,7 +77,7 @@ impl IdlePlanner {
         key: &IdleKey,
         device: &DiscoveredDevice,
         frame: &PreviewCapture,
-        closed: &[DiscoveredDevice],
+        closed: &Closed,
     ) -> IdleBuildOutcome {
         // Releasing the old pipeline can take seconds. A replacement or mode
         // withdrawal during that wait must invalidate the earlier decision.

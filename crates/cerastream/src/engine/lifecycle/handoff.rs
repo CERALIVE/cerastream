@@ -159,7 +159,7 @@ impl Engine {
             custody
         };
         // Its checks and its preview handoff close cameras that no stream has yet.
-        let closed = Closed::since(before, self.present_devices());
+        let closed = Closed::since(before, &self.present_devices());
         {
             let mut inner = self.inner.lock();
             inner.start_picks = picks;

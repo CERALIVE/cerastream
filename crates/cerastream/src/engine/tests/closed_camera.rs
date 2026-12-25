@@ -332,7 +332,51 @@ async fn a_camera_picked_in_the_preview_starts_by_its_listed_name() {
     assert_eq!(active_input(&engine), Some(name.clone()));
     let open = behind(&engine);
     assert!(open.contains(&(name, format!("usb:{T}"))), "{open:?}");
+    assert_eq!(open_ports(&engine), ["usb:5-1"], "the backup is open once");
+    assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// The preview of A ends, and A comes back under a new number, as another camera has its own.
+/// A Start in that moment has both cameras, and has each of them open once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_right_after_a_preview_opens_each_camera_once() {
+    if !in_own_process(
+        module_path!(),
+        "a_start_right_after_a_preview_opens_each_camera_once",
+    ) {
+        return;
+    }
+    for picks_the_other in [false, true] {
+        let fixture = Fixture::new();
+        let engine = Arc::new(engine_with(&fixture, vec![bench(fixture.root())]));
+        engine.set_preview_publisher(tokio::sync::broadcast::channel(16).0);
+        let preview = |id: &str| engine.preview_leg.activate(Some(id));
+        assert_eq!(preview(A), PreviewActivation::Active);
+        let other = taker(&["video/x-h264", "video/x-h265"]);
+        discovery_lists(&engine, vec![other.clone()]);
+        let mut params = request(None);
+        let mut rows = vec![back(A_NOW, "5-1")];
+        if picks_the_other {
+            let name = sorted(&engine).pop().unwrap();
+            assert_eq!(preview(&name), PreviewActivation::Active);
+            params.input_id = Some(name);
+        } else {
+            engine.preview_leg.deactivate();
+            rows.push(other);
+            params.input_id = Some(A_NOW.into());
+        }
+        discovery_lists(&engine, rows);
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start streams the picked camera");
+        assert_eq!(active_input(&engine), params.input_id, "{picks_the_other}");
+        let port = if picks_the_other { T } else { "5-1" };
+        assert_eq!(on_air(&engine).1, port, "{picks_the_other}");
+        let open = ["usb:5-1", "usb:8-1"];
+        assert_eq!(open_ports(&engine), open, "{picks_the_other}");
+        assert!(waiting(&engine).0.is_empty(), "{picks_the_other}");
+        engine.stop(None).await.expect("the stream stops");
+    }
 }
 
 /// The preview has C open, so discovery lists A alone.

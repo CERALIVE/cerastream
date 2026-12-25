@@ -114,6 +114,12 @@ idle preview reads the same record (`held_devices::beside_closed`), so it shows 
 that `list-devices` names. A name that another camera had only while its number was taken is
 still good for a Start and for the preview after that (`held_devices::keep_name`).
 
+**A camera is in the record once.** The stream and the preview each have a record, and between
+their two closes discovery can have had the camera back under another number. With both names
+in the list a Start opened it twice, and a USB camera can be opened once: the Start failed, or
+the stream waited for a camera it already had. The name in the later record counts
+(`Closed::recent_with`). The simulated camera of the engine tests refuses a second open too.
+
 **One USB device can have two camera inputs, each with a node.** Another node on a camera's
 port is not that camera under a new number if the record names it, or if the camera is open
 and was opened from another node.

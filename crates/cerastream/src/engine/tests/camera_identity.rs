@@ -71,6 +71,10 @@ struct Bus {
     units: Vec<Unit>,
     /// Each `libuvch264src` start: its selector and the port it opened.
     opens: Vec<(Option<String>, Option<&'static str>)>,
+    /// Each open (by index) that has not ended, and the unit it has: its port and address.
+    held: Vec<(usize, &'static str, &'static str)>,
+    /// The port of a unit with two camera inputs, each of which opens once.
+    two_inputs: Option<&'static str>,
     built: usize,
     on_open: Option<Hook>,
     fault: Option<replug_start::Fault>,
@@ -98,8 +102,9 @@ static BUS: parking_lot::Mutex<Option<Bus>> = parking_lot::Mutex::new(None);
 
 /// The port `selector` opens, as `libuvch264src` matches it: an ordinal, `vid:pid`
 /// and `serial:` take the first match in enumeration order, `bus:` only that
-/// address (gstlibuvcsrc `tests/test_device_select.c`).
-fn open(selector: Option<&str>) -> (usize, Option<&'static str>) {
+/// address (gstlibuvcsrc `tests/test_device_select.c`). The last answer is whether the unit
+/// can be had: libuvc claims the interface of an input, so that opens once.
+fn open(selector: Option<&str>) -> (usize, Option<&'static str>, bool) {
     let mut bus = BUS.lock();
     let bus = bus.as_mut().expect("a bus is set up");
     let opened = {
@@ -127,7 +132,30 @@ fn open(selector: Option<&str>) -> (usize, Option<&'static str>) {
         }
     };
     bus.opens.push((selector.map(str::to_owned), opened));
-    (bus.opens.len() - 1, opened)
+    let open = bus.opens.len() - 1;
+    let unit = bus.units.iter().find(|unit| Some(unit.port) == opened);
+    let Some((port, devnum)) = unit.map(|unit| (unit.port, unit.devnum)) else {
+        return (open, None, false);
+    };
+    let held = bus.held.iter();
+    let held = held.filter(|(_, own, address)| (*own, *address) == (port, devnum));
+    let free = held.count() <= usize::from(bus.two_inputs == Some(port));
+    if free {
+        bus.held.push((open, port, devnum));
+    }
+    (open, opened, free)
+}
+
+/// The unit at `port` has a second camera input, with a node of its own.
+pub(super) fn has_two_inputs(port: &'static str) {
+    BUS.lock().as_mut().unwrap().two_inputs = Some(port);
+}
+
+/// This open has ended, or came to nothing.
+fn release(open: usize) {
+    if let Some(bus) = BUS.lock().as_mut() {
+        bus.held.retain(|(held, ..)| *held != open);
+    }
 }
 
 fn take_at(slot: &mut Option<(usize, Hook)>, at: usize) -> Option<Hook> {
@@ -148,6 +176,7 @@ fn run_hook(take: impl FnOnce(&mut Bus) -> Option<Hook>) {
 }
 
 fn closed(open: usize) {
+    release(open);
     run_hook(|bus| take_at(&mut bus.on_close, open));
 }
 
@@ -510,7 +539,7 @@ mod camera {
             }
             if step == gst::StateChange::ReadyToPaused {
                 let index = self.index.lock().clone();
-                let (open, port) = super::open(index.as_deref());
+                let (open, port, free) = super::open(index.as_deref());
                 if port.is_none() {
                     gst::element_imp_error!(
                         self,
@@ -520,13 +549,19 @@ mod camera {
                     return Err(gst::StateChangeError);
                 }
                 super::run_hook(|bus| bus.on_open.take());
+                if !free {
+                    gst::element_imp_error!(self, gst::ResourceError::Busy, ["camera is open"]);
+                    return Err(gst::StateChangeError);
+                }
                 let fault = BUS.lock().as_ref().unwrap().fault;
                 if let Some(fault) = fault.filter(|_| port == Some("5-1")) {
                     if fault == replug_start::Fault::Busy {
+                        super::release(open);
                         gst::element_imp_error!(self, gst::ResourceError::Busy, ["camera busy"]);
                         return Err(gst::StateChangeError);
                     }
                     if open == 0 || fault == replug_start::Fault::Persistent {
+                        super::release(open);
                         gst::element_imp_error!(
                             self,
                             gst::StreamError::Format,

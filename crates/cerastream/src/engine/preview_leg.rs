@@ -307,7 +307,7 @@ impl SharedPreviewLeg {
         };
         let frame = state.frame.clone();
         let held = state.idle_held.clone();
-        let closed = state.closed.recent().to_vec();
+        let closed = state.closed.clone();
         let previous = state.idle_key.clone();
         let result = parking_lot::MutexGuard::unlocked(state, || {
             planner.resolve(&id, &frame, held.as_deref(), &closed, previous.as_ref())
@@ -333,7 +333,7 @@ impl SharedPreviewLeg {
             return state.release_failure();
         }
         let frame = state.frame.clone();
-        let closed = state.closed.recent().to_vec();
+        let closed = state.closed.clone();
         state.opening = (device.usb_attachment.is_some()
             && super::held_devices::releases_v4l2_node(&key.kind))
         .then(|| Box::new(device.clone()));
@@ -441,8 +441,8 @@ impl SharedPreviewLeg {
     }
 
     /// The device an idle preview has just closed.
-    pub(super) fn closed_device(&self) -> Vec<DiscoveredDevice> {
-        self.state.lock().closed.recent().to_vec()
+    pub(super) fn closed(&self) -> Closed {
+        self.state.lock().closed.clone()
     }
 
     /// The device the running idle preview holds open through libuvc, if any.

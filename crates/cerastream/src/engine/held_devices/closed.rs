@@ -4,6 +4,7 @@
 //! from `list-devices` for that long, and a Start in that time was refused or went without it.
 //! A running stream has records of its own for the cameras it knows.
 
+use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -26,19 +27,36 @@ pub(in crate::engine) struct Closed {
 /// takes the engine lock.
 pub(in crate::engine) type SharedClosed = Arc<parking_lot::Mutex<Closed>>;
 
+fn has_its_name(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
+    row.id == camera.id && !another_camera(row, camera)
+}
+
+/// `first`, and the cameras that only `then` has. Under two names a camera would be opened
+/// twice, so each has one, its first. The other input of a USB device has a name of its own
+/// beside it.
+fn named_once(
+    mut first: Vec<DiscoveredDevice>,
+    then: &[DiscoveredDevice],
+) -> Vec<DiscoveredDevice> {
+    let same = |row: &DiscoveredDevice, own: &DiscoveredDevice| {
+        let beside = || then.iter().any(|other| has_its_name(other, own));
+        has_its_name(row, own) || renumbered(row, own) && !beside()
+    };
+    let new = then
+        .iter()
+        .filter(|row| !first.iter().any(|own| same(row, own)));
+    let new: Vec<_> = new.cloned().collect();
+    first.extend(new);
+    first
+}
+
 impl Closed {
-    /// The cameras of `before`, and those that came since. Each has one name, its first.
+    /// The cameras of `before`, and those that came since.
     pub(in crate::engine) fn since(
         before: Vec<DiscoveredDevice>,
-        now: Vec<DiscoveredDevice>,
+        now: &[DiscoveredDevice],
     ) -> Self {
-        let mut cameras = before;
-        for row in now {
-            if listed_as(&row, &cameras.iter().collect::<Vec<_>>()).is_none() {
-                cameras.push(row);
-            }
-        }
-        Self::new(cameras)
+        Self::new(named_once(before, now))
     }
 
     pub(in crate::engine) fn new(cameras: Vec<DiscoveredDevice>) -> Self {
@@ -61,6 +79,15 @@ impl Closed {
         }
         &self.cameras
     }
+
+    /// The recent cameras of this record and of the `preview`'s. Discovery can have had one of
+    /// them back in between, under another number: it has the name of the later record.
+    pub(in crate::engine) fn recent_with(&self, preview: &Self) -> Vec<DiscoveredDevice> {
+        let mut records = [self, preview];
+        records.sort_by_key(|record| record.at.get().copied().map(Reverse));
+        let [later, earlier] = records;
+        named_once(later.recent().to_vec(), earlier.recent())
+    }
 }
 
 /// The row discovery has for `camera` by now, under whatever number.
@@ -68,9 +95,7 @@ pub(in crate::engine) fn listed_as<'a>(
     camera: &DiscoveredDevice,
     rows: &[&'a DiscoveredDevice],
 ) -> Option<&'a DiscoveredDevice> {
-    let own = |row: &&DiscoveredDevice| {
-        renumbered(row, camera) || row.id == camera.id && !another_camera(row, camera)
-    };
+    let own = |row: &&DiscoveredDevice| renumbered(row, camera) || has_its_name(row, camera);
     rows.iter().copied().find(own)
 }
 
@@ -94,7 +119,8 @@ impl Engine {
         &self,
         rows: Vec<DiscoveredDevice>,
     ) -> Vec<DiscoveredDevice> {
-        let (picks, mut closed, known, lost) = {
+        let previewed = self.preview_leg.closed();
+        let (picks, closed, known, lost) = {
             let inner = self.inner.lock();
             let known: Vec<_> = match &inner.session {
                 Some(session) => session.known_cameras().cloned().collect(),
@@ -102,10 +128,9 @@ impl Engine {
             };
             let picks = inner.start_picks.iter().filter(|pick| pick.listed);
             let picks: Vec<_> = picks.map(|pick| pick.row.clone()).collect();
-            let closed = inner.closed.lock().recent().to_vec();
+            let closed = inner.closed.lock().recent_with(&previewed);
             (picks, closed, known, inner.rebuild.lost.clone())
         };
-        closed.extend(self.preview_leg.closed_device());
         let of_the_stream = |camera: &DiscoveredDevice| {
             let own = |known: &DiscoveredDevice| known.id == camera.id || renumbered(known, camera);
             lost.iter().any(|(id, _)| *id == camera.id) || known.iter().any(own)
@@ -126,9 +151,6 @@ pub(in crate::engine) fn beside_closed(
     skip: impl Fn(&DiscoveredDevice) -> bool,
 ) -> Vec<DiscoveredDevice> {
     let root = sysfs_root();
-    let has_its_name = |row: &DiscoveredDevice, camera: &DiscoveredDevice| {
-        row.id == camera.id && !another_camera(row, camera)
-    };
     for (at, camera) in picks.iter().chain(closed).enumerate() {
         if skip(camera) || !attachment_stands(&root, camera) {
             continue;
@@ -169,5 +191,39 @@ mod tests {
         assert!(closed.recent().is_empty());
         closed.done();
         assert!(closed.recent().is_empty(), "closed once");
+    }
+
+    /// Discovery had the camera back, under another number, between two closes of it.
+    #[test]
+    fn a_camera_in_both_records_is_there_once() {
+        let record = |ids: &[&str], ago: Option<u64>| {
+            let input =
+                |id: &&str| DiscoveredDevice::video("camera", id).with_physical_group_id("usb:5-1");
+            let mut closed = Closed::new(ids.iter().map(input).collect());
+            if let Some(ago) = ago {
+                let at = Instant::now()
+                    .checked_sub(Duration::from_millis(ago))
+                    .unwrap();
+                closed.at = Arc::new(OnceLock::from(at));
+            }
+            closed
+        };
+        let names = |stream: &Closed, preview: &Closed| {
+            let cameras = stream.recent_with(preview).into_iter();
+            cameras.map(|camera| camera.id).collect::<Vec<_>>()
+        };
+        for (stream, preview, name) in [(20, 10, "/dev/video4"), (10, 20, "/dev/video2")] {
+            let stream = record(&["/dev/video2"], Some(stream));
+            let preview = record(&["/dev/video4"], Some(preview));
+            assert_eq!(names(&stream, &preview), [name], "the later name");
+        }
+        // The record of a Start that is still running is the later one.
+        let start = record(&["/dev/video4"], None);
+        let preview = record(&["/dev/video2"], Some(10));
+        assert_eq!(names(&start, &preview), ["/dev/video4"]);
+        // A USB device with two inputs, one of them previewed after the stream.
+        let stream = record(&["/dev/video2", "/dev/video4"], Some(20));
+        let both = ["/dev/video2", "/dev/video4"];
+        assert_eq!(names(&stream, &preview), both);
     }
 }
