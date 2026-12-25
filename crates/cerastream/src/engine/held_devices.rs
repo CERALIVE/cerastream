@@ -677,16 +677,18 @@ impl Engine {
     /// degraded, and the ordinary rejoin brings it back. One is the camera whose loss
     /// suspended passthrough, for a rebuild that stands in for that stream; the others
     /// are the cameras the replaced stream had lost, carried by every live rebuild
-    /// whatever camera it picks. A stream that stands in for a layout opens neither its
-    /// first camera nor one listed under a new number, unless it is `picked`: a camera
-    /// can share its identity with a twin.
+    /// whatever camera it picks. One that is back under a new number is not opened either,
+    /// unless it is `picked`: every stored name still means its old ID, and only the
+    /// rejoin moves those. A camera that was open can share its identity with a twin that
+    /// is lost, and is no return of that one. A stream that stands in for a layout never
+    /// opens its first camera.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
         picked: Option<&str>,
         cameras: &[DiscoveredDevice],
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
-        let (suspended, carried, primary) = {
+        let (suspended, carried, primary, was_open) = {
             let inner = self.inner.lock();
             let camera = inner.intent.suspended_camera.as_ref();
             let camera = camera.filter(|_| origin == StartOrigin::Internal);
@@ -694,6 +696,7 @@ impl Engine {
                 camera.map(|camera| camera.id.clone()),
                 inner.rebuild.lost.clone(),
                 inner.rebuild.layout_primary.clone(),
+                inner.intent.own_ids.open.clone(),
             )
         };
         let mut lost: Vec<(String, Option<String>)> = cameras
@@ -704,17 +707,19 @@ impl Engine {
             .map(|camera| (camera.id.clone(), stable_identity(camera)))
             .collect();
         let layout = primary.is_some();
-        let same = |camera: &DiscoveredDevice, identity: &Option<String>| {
-            identity.is_some() && stable_identity(camera) == *identity
+        let returned = |camera: &DiscoveredDevice, identity: &Option<String>| {
+            identity.is_some()
+                && stable_identity(camera) == *identity
+                && !was_open.contains_key(&camera.id)
         };
-        // A camera listed again, under any ID, is opened as itself instead.
+        // A camera listed again under its ID, or picked, is opened as itself instead.
         let waiting: Vec<_> = primary.iter().chain(&carried).cloned().collect();
         let listed = |(id, identity): &(String, Option<String>)| {
             cameras.iter().any(|camera| {
                 if &camera.id == id {
                     !layout || !taken_by_another(&stable_identity(camera), identity, &waiting)
                 } else {
-                    !layout && same(camera, identity)
+                    !layout && picked == Some(&camera.id) && returned(camera, identity)
                 }
             })
         };
@@ -727,7 +732,7 @@ impl Engine {
         let mut open = cameras.to_vec();
         open.retain(|camera| {
             lost.iter().all(|(id, identity)| {
-                let moved = layout && picked != Some(&camera.id) && same(camera, identity);
+                let moved = picked != Some(&camera.id) && returned(camera, identity);
                 *id != camera.id && !moved
             })
         });

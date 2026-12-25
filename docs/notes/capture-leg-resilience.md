@@ -212,6 +212,10 @@ opened: it waits in `degraded_inputs` under its remembered identity, with its
 switch target, and rejoins like any lost camera (`Engine::split_lost`, the path
 the camera whose loss suspended passthrough takes). If a change newly picks one
 of them, it is refused as unavailable and the change rolls back.
+One that discovery lists again under another number is not opened by the change either: every
+stored name still means its old ID, and only the rejoin moves those. The backup carries the
+stream, and the next recovery pass opens the camera and puts it back in its place. If a change
+picks the new number itself, it opens the camera at once.
 A composition hands over its lost cameras too, to the stream that stands in for it
 ("Composition: down latch, then suspend, then resume" below).
 No rebuild and no recovery pass opens another camera because it has the number of one the

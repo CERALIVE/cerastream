@@ -326,3 +326,166 @@ async fn passthrough_resumes_its_camera_when_the_backup_got_its_number() {
         engine.stop(None).await.expect("the stream stops");
     }
 }
+
+/// A hangs, still plugged in, and the backup is on air. Discovery lists A again under a new
+/// number, whether it answers yet or not. The operator asks for H.265, and the stream switches
+/// with the backup on air, on A's old number or on its own. A goes back on air once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_switch_does_not_need_the_pick_that_is_waited_for() {
+    use cerastream_ipc::messages::ConfigChangePhase::Applied;
+
+    if !in_own_process(
+        module_path!(),
+        "a_format_switch_does_not_need_the_pick_that_is_waited_for",
+    ) {
+        return;
+    }
+    for backup in [A, C] {
+        for answers in [false, true] {
+            let case = format!("the backup is {backup}, A answers: {answers}");
+            let fixture = Fixture::new();
+            let engine = streaming(&fixture, None, true).await;
+            a_leaves_the_bus();
+            stops_sending(&engine, A);
+            if backup == A {
+                unplug_c();
+                stops_sending(&engine, C);
+                discovery_lists(&engine, vec![]);
+                settle(&engine);
+                plugged_in(&engine, [None, Some((Some(A), "7-1"))]);
+            }
+            settle(&engine);
+            assert_eq!(on_air(&engine), (backup.into(), "7-1".into()), "{case}");
+
+            let a_is_back = [Some((Some(A_NOW), "5-1")), None];
+            plugged_in(&engine, a_is_back);
+            if !answers {
+                a_leaves_the_bus();
+                settle(&engine);
+            }
+            let switch = serde_json::json!({"pipeline": "libuvc_h265", "input_mode": "uvc_h265"});
+            let change = engine.change_config(serde_json::from_value(switch).unwrap());
+            let result = change.await.expect("the Apply runs");
+            assert_eq!(result.phase, Applied, "{case}: {result:?}");
+            assert_eq!(on_air(&engine), (backup.into(), "7-1".into()), "{case}");
+
+            plugged_in(&engine, a_is_back);
+            settle(&engine);
+            assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()), "{case}");
+            assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// Both cameras are lost, and the backup is back first. A is listed again under a new number
+/// just as the stream changes. It is the camera that was waited for, so none is any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_that_returns_as_the_stream_changes_is_not_waited_for() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_that_returns_as_the_stream_changes_is_not_waited_for",
+    ) {
+        return;
+    }
+    for (backup, back_as) in [(A, C), (C, A_NOW)] {
+        for change in [Change::Apply, Change::Automatic] {
+            let case = format!("the backup is {backup}, {change:?}");
+            let fixture = Fixture::new();
+            let engine = streaming(&fixture, None, true).await;
+            unplug_a();
+            unplug_c();
+            for id in [A, C] {
+                stops_sending(&engine, id);
+            }
+            discovery_lists(&engine, vec![]);
+            settle(&engine);
+            plugged_in(&engine, [None, Some((Some(backup), "7-1"))]);
+            settle(&engine);
+            assert_eq!(on_air(&engine), (backup.into(), "7-1".into()), "{case}");
+
+            plugged_in(&engine, [Some((Some(back_as), "5-1")), None]);
+            rebuild(&engine, change).await;
+            settle(&engine);
+            assert_eq!(on_air(&engine), (back_as.into(), "5-1".into()), "{case}");
+            assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// The same, and the change picks A's new number: A is the pick again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_can_pick_the_new_number_of_a_camera_that_is_waited_for() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_can_pick_the_new_number_of_a_camera_that_is_waited_for",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, true).await;
+    unplug_a();
+    stops_sending(&engine, A);
+    settle(&engine);
+    assert_eq!(on_air(&engine), (C.into(), "7-1".into()));
+    plugged_in(&engine, [Some((Some(A_NOW), "5-1")), None]);
+    let pick = serde_json::json!({"input_id": A_NOW});
+    let change = engine.change_config(serde_json::from_value(pick).unwrap());
+    let result = change.await.expect("the Apply runs");
+    let a = (A_NOW.to_string(), "5-1".to_string());
+    assert_eq!(on_air(&engine), a, "{result:?}");
+    assert_eq!(waiting(&engine), (vec![], vec![]), "{result:?}");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// A is lost, and the backup on air is its twin: both report one serial. The twin is no return
+/// of A, so a change opens it again, also if it keeps its node, and still waits for A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_keeps_the_twin_on_air_and_waits_for_the_lost_one() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_keeps_the_twin_on_air_and_waits_for_the_lost_one",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        for keeps_its_node in [false, true] {
+            let case = format!("{change:?}, the twin keeps its node: {keeps_its_node}");
+            let fixture = Fixture::new();
+            let a = bench(fixture.root());
+            let twin = DiscoveredDevice {
+                serial: a.serial.clone(),
+                ..discovered(C, "7-1", &plug("7-1", "7", "3", SERIAL, false))
+            };
+            let engine = Arc::new(engine_with(&fixture, vec![a, twin.clone()]));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+            params.input_id = Some(A.into());
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start streams A");
+            engine.force_known_good(params);
+            unplug_a();
+            stops_sending(&engine, A);
+            discovery_lists(&engine, vec![]);
+            settle(&engine);
+            if keeps_its_node {
+                let mut inner = engine.inner.lock();
+                let legs = &mut inner.session.as_mut().unwrap().legs;
+                let leg = legs.iter_mut().find(|leg| leg.id == C).unwrap();
+                leg.held_device = None;
+                drop(inner);
+                discovery_lists(&engine, vec![twin]);
+            }
+            rebuild(&engine, change).await;
+            settle(&engine);
+            assert_eq!(live_cameras(&engine), [C], "{case}");
+            assert_eq!(waiting(&engine).0, [A], "{case}");
+
+            plugged_in(&engine, [Some((Some(A_NOW), "5-1")), None]);
+            settle(&engine);
+            assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()), "{case}");
+            assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
