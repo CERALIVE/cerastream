@@ -108,7 +108,7 @@ pub async fn reached(step: tokio::sync::oneshot::Receiver<()>) {
 #[tokio::test]
 async fn audio_mix_rebind_refuses_when_old_audio_cannot_leave_the_encoder_input() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let before = live.h.engine.inner.lock().current_params.clone();
     let (encoder, stall) = stall_encoder(&live);
     let outcome = live.rebind("source", "hw:CARD=C").await;
@@ -124,7 +124,7 @@ async fn audio_mix_rebind_refuses_when_old_audio_cannot_leave_the_encoder_input(
     drop(live.h.mix.hold_turn().await);
     assert_eq!((live.h.captures("A"), live.h.captures("C")), (1, 0));
     let deadline = Instant::now() + Duration::from_secs(15);
-    while goertzel(&live.h.next_second(1, deadline), 440.0) <= -30.0 {
+    while goertzel(&live.h.next_second(1, deadline), 400.0) <= -30.0 {
         assert!(Instant::now() < deadline, "the kept camera never came back");
     }
     live.same_pipeline();
@@ -183,7 +183,7 @@ async fn audio_mix_refused_rebind_leaves_no_branch_on_the_shared_capture() {
         {"input_id": "source", "device": "hw:CARD=A", "tracks": [1]},
         {"input_id": "hw:CARD=B", "tracks": [2]}
     ]}));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let tee = live
         .h
         .pipeline
@@ -219,14 +219,14 @@ async fn audio_mix_rebind_waits_out_audio_queued_under_a_larger_delay() {
         {"input_id": "hw:CARD=B", "tracks": [2]}
     ]}));
     let one = live.h.encoder_input(1);
-    assert!(goertzel(&encoder_window(&one, 1_000_000_000, 1_500_000_000), 440.0) > -30.0);
+    assert!(goertzel(&encoder_window(&one, 1_000_000_000, 1_500_000_000), 400.0) > -30.0);
     live.update(json!([{"input_id": "source", "delay_ms": 0}]))
         .await;
     live.rebind("source", "silence").await.unwrap();
     let replied = live.h.running_ns();
     let after = encoder_window(&one, replied, replied + 1_000_000_000);
     for (index, window) in after.as_chunks::<480>().0.iter().enumerate() {
-        let db = goertzel(window, 440.0);
+        let db = goertzel(window, 400.0);
         assert!(
             db < -70.0,
             "old camera at the encoder {index}0ms after the reply: {db:.1}"
@@ -240,7 +240,7 @@ async fn audio_mix_rebind_never_feeds_a_shared_track_twice_while_arming() {
         {"input_id": "hw:CARD=A", "tracks": [1]},
         {"input_id": "hw:CARD=B", "tracks": [1]}
     ]}));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let pipeline = &live.h.pipeline;
     let volume = pipeline
         .by_name("a_in_vol_0")
@@ -385,7 +385,7 @@ async fn audio_mix_program_meter_names_no_card_while_the_old_audio_drains() {
         {"input_id": "hw:CARD=A", "tracks": [1], "delay_ms": 2000},
         {"input_id": "hw:CARD=C", "tracks": [2]}
     ]}));
-    assert!(goertzel(&live.h.window(1, 2200, 2700), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 2200, 2700), 400.0) > -30.0);
     let mut events = live.h.engine.bus.get().unwrap().subscribe();
     names_next(&live, &mut events, "card:A");
     let (draining, release) = live.h.mix.hold_at("draining");
@@ -406,7 +406,7 @@ async fn audio_mix_program_meter_names_no_card_while_the_old_audio_drains() {
 #[tokio::test]
 async fn audio_mix_a_queued_noop_rebind_is_refused_once_stop_retires_the_mix() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let turn = live.h.mix.hold_turn().await;
     let mut request = Box::pin(live.rebind("source", "hw:CARD=A"));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -432,7 +432,7 @@ async fn audio_mix_a_client_stop_leaves_a_queued_rebind_to_the_retirement() {
     use cerastream_ipc::events::StopCause;
 
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let legacy = crate::engine::start_attempt::LegacyStream::new().unwrap();
     let id = legacy.id.clone();
     live.h.engine.inner.lock().legacy_stream = Some(legacy);
@@ -490,7 +490,7 @@ async fn audio_mix_stop_during_the_drain_refuses_the_rebind() {
 #[tokio::test]
 async fn audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let (opening_tx, opening) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
@@ -534,7 +534,7 @@ async fn audio_mix_stop_while_a_capture_opens_waits_for_it_and_releases_it() {
 #[tokio::test]
 async fn audio_mix_stop_does_not_wait_out_an_open_that_takes_too_long() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut events = subscribe(&live);
     let (opening_tx, opening) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
@@ -563,7 +563,7 @@ async fn audio_mix_stop_does_not_wait_out_an_open_that_takes_too_long() {
 #[tokio::test]
 async fn audio_mix_released_capture_stays_stopped_through_a_pipeline_state_change() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut capture = vec![live.h.capture_switch(0)];
     let mut next = 0;
     while let Some(element) = capture.get(next).cloned() {
@@ -618,7 +618,7 @@ async fn audio_mix_released_capture_stays_stopped_through_a_pipeline_state_chang
 #[tokio::test]
 async fn audio_mix_stop_between_the_swap_and_the_reply_refuses_the_rebind() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut events = subscribe(&live);
     let (finished, release) = live.h.mix.hold_at("finished");
     let mut request = Box::pin(live.rebind("source", "hw:CARD=C"));
@@ -633,7 +633,7 @@ async fn audio_mix_stop_between_the_swap_and_the_reply_refuses_the_rebind() {
 #[tokio::test]
 async fn audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut events = subscribe(&live);
     let (closing_tx, closing) = mpsc::channel();
     let (stopped, stopped_rx) = mpsc::channel::<()>();
@@ -672,7 +672,7 @@ async fn audio_mix_stop_while_the_old_capture_closes_refuses_the_rebind() {
 #[tokio::test]
 async fn audio_mix_stop_completed_during_the_drain_refuses_the_rebind() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut events = subscribe(&live);
     let old_tee = live
         .h
@@ -711,7 +711,7 @@ async fn audio_mix_stop_completed_during_the_drain_refuses_the_rebind() {
 #[tokio::test]
 async fn audio_mix_rebind_is_refused_once_stop_has_begun() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut events = subscribe(&live);
     live.h.engine.inner.lock().state = cerastream_ipc::messages::StreamState::Stopping;
     for device in ["hw:CARD=A", "hw:CARD=C"] {

@@ -212,7 +212,8 @@ opened: it waits in `degraded_inputs` under its remembered identity, with its
 switch target, and rejoins like any lost camera (`Engine::split_lost`, the path
 the camera whose loss suspended passthrough takes). If a change newly picks one
 of them, it is refused as unavailable and the change rolls back.
-A composition hands over none: its own suspend and resume bring its cameras back.
+A composition hands over its lost cameras too, to the stream that stands in for it
+("Composition: down latch, then suspend, then resume" below).
 
 The degrade/fatal decision is a PURE function, `plan_capture_start`, over each
 capture leg's readiness (`engine/capture_resilience.rs`):
@@ -1004,17 +1005,32 @@ invalid pad. The row with its ID and its identity wins, then a row with its iden
 under a new ID, and the row that only has its ID replaces it when no row has its
 identity. A camera that has a leg is never a lost one's return, not even its twin.
 When one lost camera returns on the number of another lost one, that other one waits
-under its identity instead (`Session::set_aside_taken`), and `degraded_inputs` names it
+under its identity instead (`Engine::set_aside_taken`), and `degraded_inputs` names it
 by that until it returns. So both come back as themselves: also when only one of them
 opens, when their numbers are swapped, and when a new camera took the first one's number.
 Only making the number wait would leave two swapped cameras waiting for each other.
-Streams with a stored layout are left out, because a layout names its cameras by number.
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
-never be planned again. The same commit moves a layout's `secondary_input_id` to the
-new ID, in the live session and in every stored `StartParams`. Otherwise the next
-switch of the second camera has no rebind route, and a suspend after the loss of the
-primary asks for a camera that is gone.
+never be planned again. The same commit moves a layout's `secondary_input_id`, and its
+primary (`input_id`), to the new ID, in the live session and in every stored
+`StartParams`. Otherwise the next switch of the second camera has no rebind route, a
+suspend after the loss of the primary asks for a camera that is gone, and a primary
+that returned is opened while its layout stays down.
+
+Another camera that gets a lost one's number takes its place, unless the lost one is
+listed too. This is intended: the stream gets its picture back from whatever camera
+is plugged in. It holds for a layout too, before and after its stand-in stream starts, and
+with both cameras lost: when the first camera is unplugged and a third one gets its
+number, the layout comes back with the third one as its primary. The first camera is then
+no longer waited for. Back under another number, it stays off air until the operator picks
+it. A twin that reports the lost camera's serial is taken for that camera, even if it was
+plugged in all along. Any other camera on a number nobody lost takes no place.
+
+Two cameras of one layout never take each other's place either. A layout names its cameras
+by number, so every live or stored one follows a camera that `set_aside_taken` renames.
+`active_input` then names it by its identity too, if it is the primary of a layout whose
+stand-in stream has not started yet. Without this the two would trade places, or the stored
+layout would name one number for both.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
@@ -1096,10 +1112,16 @@ an internal `Suspend`: a switching transcode session on the secondary alone,
 full-frame. Capture status reports `suspension.kind = composition_primary_absent`
 with `since_ms` and `resume_attempts`.
 
+The stand-in stream starts with the composition's lost cameras degraded, so either one
+rejoins when it returns. It never opens the primary itself, not even one discovery
+already lists again: only a rejoin records when the primary came back and moves the
+stored layout to the ID it came back under. `IntentState.suspended_primary` keeps the
+primary's identity across a failed resume, because the safe harbor knows no camera.
+
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
-and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell), `Resume` requests
-the original composition. A resume that fails takes the safe harbor and is
+and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not
+lost, `Resume` requests the original composition. A resume that fails takes the safe harbor and is
 followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
 published and the session stays suspended on the secondary. A primary the operator
 never named (auto-resolved) can be suspended but not resumed; that is recorded as

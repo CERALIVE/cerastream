@@ -86,7 +86,7 @@ fn eos_program() -> (
         .as_mut()
         .unwrap()
         .program_sink = sink.clone().upcast();
-    assert!(goertzel(&live.h.window(1, 200, 400), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 400), 400.0) > -30.0);
     (live, sink, mux_eos, encoder_eos)
 }
 

@@ -31,11 +31,12 @@
 //! selection at composition start. `intended` is untouched by internal
 //! transitions, so it survives the session swap the Suspend/Resume
 //! transitions perform; once the projection has rebuilt into an ordinary
-//! switching session, the primary device is just one more discovered leg
-//! among the session's backups (`splice_capture_legs` already splices every
-//! present device), and its `CaptureRebindCtx.committed_at` entry is this
-//! module's only "has it proven itself" signal — the SAME clock the ordinary
-//! re-promotion dwell reads.
+//! switching session, the primary starts out as one of its lost cameras
+//! (`Engine::split_lost`), even when discovery lists it again already: only an
+//! ordinary rejoin opens it. That moves `intended` to the ID the camera returns
+//! under, and its `CaptureRebindCtx.committed_at` entry is this module's only
+//! "has it proven itself" signal — the SAME clock the ordinary re-promotion
+//! dwell reads.
 
 use std::time::{Duration, Instant};
 
@@ -195,14 +196,21 @@ fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
 }
 
 fn request_suspend_to_secondary(inner: &mut Inner) {
-    let Some(projection) = inner
-        .intent
-        .intended
-        .as_ref()
-        .and_then(suspend_to_secondary_projection)
-    else {
+    let Some(intended) = inner.intent.intended.as_ref() else {
         return;
     };
+    let Some(projection) = suspend_to_secondary_projection(intended) else {
+        return;
+    };
+    let ctx = inner.session.as_ref().and_then(|s| s.rebind.as_ref());
+    let primary = intended.input_id.as_ref().and_then(|id| {
+        let identity = ctx?.identities.get(id)?;
+        Some((id.clone(), identity.clone()))
+    });
+    // A retry after a failed resume leaves the safe harbor, which knows no camera.
+    if primary.is_some() {
+        inner.intent.suspended_primary = primary;
+    }
     Engine::request_internal_transition(inner, TransitionKind::Suspend, projection);
 }
 
@@ -234,10 +242,16 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .composition
         .as_ref()
         .and_then(super::composition::CompositionSession::down_since);
+    // Without its secondary the layout cannot be built, and an attempt would be wasted.
+    let secondary_lost = |params: &&StartParams| {
+        let secondary = params.composition.as_ref().map(|c| &c.secondary_input_id);
+        secondary.is_some_and(|id| session.degraded_inputs.contains(id))
+    };
     let primary_id = inner
         .intent
         .intended
         .as_ref()
+        .filter(|params| !secondary_lost(params))
         .and_then(|params| params.input_id.as_deref());
     let primary_committed_at = primary_id.and_then(|id| {
         session

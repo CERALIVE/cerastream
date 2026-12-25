@@ -16,13 +16,13 @@ use crate::config::AudioBackend;
 mod initial_enumeration;
 use self::initial_enumeration::InitialEnumeration;
 
-use super::alsa_hotplug::AlsaHotplug;
+use super::alsa_hotplug::{alsa_card_id_from_index, AlsaHotplug};
 use super::device::{CapsEntry, CapsSummary, DeviceKind, DiscoveredDevice};
 use super::event::EventSink;
 use super::physical_group;
 use super::props::{
     audio_card_ids, device_address, device_path, device_serial, is_pipewire_provider,
-    pipewire_node_identity, platform_hints, str_prop,
+    pipewire_node_identity, pipewire_node_identity_with, platform_hints, str_prop,
 };
 use super::pw_identity::PipeWireNodeIdentity;
 use super::registry::DeviceRegistry;
@@ -315,6 +315,14 @@ pub(super) fn to_discovered(
     device: &gst::Device,
     config: &MonitorConfig,
 ) -> Option<DiscoveredDevice> {
+    to_discovered_with(device, config, alsa_card_id_from_index)
+}
+
+fn to_discovered_with(
+    device: &gst::Device,
+    config: &MonitorConfig,
+    card_id_from_index: impl FnOnce(&str) -> Option<String>,
+) -> Option<DiscoveredDevice> {
     let kind = device_kind(device)?;
     let props = device.properties();
     if match kind {
@@ -324,7 +332,7 @@ pub(super) fn to_discovered(
         return None;
     }
 
-    let pipewire_node = pipewire_node_identity(props.as_ref());
+    let pipewire_node = pipewire_node_identity_with(props.as_ref(), card_id_from_index);
     let card_ids = audio_card_ids(props.as_ref(), pipewire_node.as_ref());
     if kind == DeviceKind::Audio && config.is_excluded_audio(&card_ids) {
         return None;
@@ -1014,7 +1022,8 @@ mod tests {
         );
     }
 
-    fn dual_provider_projection(backend: crate::config::AudioBackend) -> (usize, usize) {
+    /// `card_5` is the card id the kernel has under the number the PipeWire node names.
+    fn dual_provider_projection(backend: AudioBackend, card_5: Option<&str>) -> (usize, usize) {
         let config = MonitorConfig {
             video: false,
             audio_backend: backend,
@@ -1026,7 +1035,11 @@ mod tests {
         ];
         let discovered: Vec<_> = devices
             .iter()
-            .filter_map(|device| to_discovered(device, &config))
+            .filter_map(|device| {
+                to_discovered_with(device, &config, |index| {
+                    card_5.filter(|_| index == "5").map(str::to_string)
+                })
+            })
             .collect();
         let accepted = discovered.len();
         let sink = Arc::new(CollectingSink::default());
@@ -1041,15 +1054,22 @@ mod tests {
 
     #[test]
     fn one_physical_audio_device_projects_once_per_backend_with_dual_providers() {
-        let alsa = dual_provider_projection(crate::config::AudioBackend::Alsa);
-        let pipewire = dual_provider_projection(crate::config::AudioBackend::Pipewire);
+        // Without a kernel record the node's own card name still links the two.
+        for card_5 in [Some("DJIPocket3"), None] {
+            let alsa = dual_provider_projection(AudioBackend::Alsa, card_5);
+            let pipewire = dual_provider_projection(AudioBackend::Pipewire, card_5);
 
-        assert_eq!(alsa, (2, 1), "ALSA keeps all providers, then de-duplicates");
-        assert_eq!(
-            pipewire,
-            (1, 1),
-            "PipeWire accepts only its provider's node and projects it once"
-        );
+            assert_eq!(
+                alsa,
+                (2, 1),
+                "{card_5:?}: ALSA keeps all providers, then de-duplicates"
+            );
+            assert_eq!(
+                pipewire,
+                (1, 1),
+                "{card_5:?}: PipeWire accepts only its provider's node and projects it once"
+            );
+        }
     }
 
     #[test]

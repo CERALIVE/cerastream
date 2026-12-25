@@ -91,7 +91,7 @@ async fn audio_mix_rebind_source_follows_the_new_device_without_rebuilding() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     let before = live.h.window(1, 200, 1200);
     assert!(
-        goertzel(&before, 440.0) > -30.0,
+        goertzel(&before, 400.0) > -30.0,
         "Start captured the Source device"
     );
     assert!(goertzel(&before, 1000.0) > -30.0);
@@ -105,9 +105,9 @@ async fn audio_mix_rebind_source_follows_the_new_device_without_rebuilding() {
     let span = live.h.window(1, from, replied + 1000);
     always_audible(&span, 1000.0, "mic across the re-bind");
     let after = &span[usize::try_from(replied - from).unwrap() * 48..];
-    let (old, new) = (goertzel(after, 440.0), goertzel(after, 660.0));
-    eprintln!("audio_mix_rebind 440Hz={old:.1} 660Hz={new:.1}dBFS after the reply");
-    absent(after, 440.0, "previous camera");
+    let (old, new) = (goertzel(after, 400.0), goertzel(after, 600.0));
+    eprintln!("audio_mix_rebind 400Hz={old:.1} 600Hz={new:.1}dBFS after the reply");
+    absent(after, 400.0, "previous camera");
     assert!(new > -30.0, "new camera not on air: {new}");
     assert_eq!(live.bound("source").await, "hw:CARD=C");
     assert_eq!((live.h.captures("A"), live.h.captures("C")), (0, 1));
@@ -117,7 +117,7 @@ async fn audio_mix_rebind_source_follows_the_new_device_without_rebuilding() {
 #[tokio::test]
 async fn audio_mix_rebind_to_silence_leaves_the_mic_untouched() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let from = now_ms(&live.h);
     let reply = live.rebind("source", "silence").await.unwrap();
     let replied = now_ms(&live.h);
@@ -125,7 +125,7 @@ async fn audio_mix_rebind_to_silence_leaves_the_mic_untouched() {
     let span = live.h.window(1, from, replied + 1000);
     always_audible(&span, 1000.0, "mic across the re-bind to silence");
     let after = &span[usize::try_from(replied - from).unwrap() * 48..];
-    absent(after, 440.0, "the silenced camera");
+    absent(after, 400.0, "the silenced camera");
     assert_eq!(live.bound("source").await, "silence");
     assert_eq!(live.h.captures("A"), 0, "the released camera is closed");
     live.same_pipeline();
@@ -138,7 +138,7 @@ async fn audio_mix_rebind_of_a_silent_source_leg_brings_the_camera_in() {
         {"input_id": "hw:CARD=B", "tracks": [1]}
     ]}));
     let before = live.h.window(1, 200, 1200);
-    absent(&before, 440.0, "the camera before its re-bind");
+    absent(&before, 400.0, "the camera before its re-bind");
     assert!(goertzel(&before, 1000.0) > -30.0);
     assert_eq!(live.bound("silent-source").await, "silence");
     let from = now_ms(&live.h);
@@ -147,7 +147,7 @@ async fn audio_mix_rebind_of_a_silent_source_leg_brings_the_camera_in() {
     let span = live.h.window(1, from, replied + 1000);
     always_audible(&span, 1000.0, "mic across the silent-source re-bind");
     let after = &span[usize::try_from(replied - from).unwrap() * 48..];
-    let level = tone_db(after, 440.0);
+    let level = tone_db(after, 400.0);
     assert!(
         (level + 18.0).abs() < 2.0,
         "the leg keeps its gain: {level}"
@@ -190,7 +190,7 @@ async fn audio_mix_shared_capture_feeds_an_overlapping_track_once() {
     live.rebind("source", "hw:CARD=A").await.unwrap();
     let away = now_ms(&live.h);
     let apart = live.h.window(1, away, away + 1000);
-    assert!(goertzel(&apart, 440.0) > -30.0, "Source on its own camera");
+    assert!(goertzel(&apart, 400.0) > -30.0, "Source on its own camera");
     always_audible(&apart, 1000.0, "device leg keeps Track 1");
     live.rebind("source", "hw:CARD=B").await.unwrap();
     let back = now_ms(&live.h);
@@ -200,7 +200,7 @@ async fn audio_mix_shared_capture_feeds_an_overlapping_track_once() {
         (rejoined - single).abs() <= 1.0,
         "summed twice: {rejoined} vs {single}"
     );
-    absent(&again, 440.0, "the camera Source left");
+    absent(&again, 400.0, "the camera Source left");
     assert_eq!((live.h.captures("A"), live.h.captures("B")), (0, 1));
     always_audible(&live.h.window(2, from, back + 1000), 1000.0, "Track 2");
     live.same_pipeline();
@@ -213,14 +213,14 @@ async fn audio_mix_rebind_onto_another_legs_device_shares_its_capture() {
         {"input_id": "hw:CARD=A", "tracks": [1]},
         {"input_id": "hw:CARD=B", "tracks": [1]}
     ]}));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let from = now_ms(&live.h);
     live.rebind("hw:CARD=A", "hw:CARD=B").await.unwrap();
     let replied = now_ms(&live.h);
     let span = live.h.window(1, from, replied + 1000);
     always_audible(&span, 1000.0, "mic while another leg joins its capture");
     let after = &span[usize::try_from(replied - from).unwrap() * 48..];
-    absent(after, 440.0, "the device the leg left");
+    absent(after, 400.0, "the device the leg left");
     let level = tone_db(after, 1000.0);
     assert!(
         (level - single).abs() <= 1.0,
@@ -278,7 +278,7 @@ async fn audio_mix_rebind_reply_follows_the_last_old_sample_at_the_encoder() {
     let (one, two) = (live.h.encoder_input(1), live.h.encoder_input(2));
     let before = encoder_window(&one, 2_000_000_000, 2_500_000_000);
     assert!(
-        goertzel(&before, 440.0) > -30.0,
+        goertzel(&before, 400.0) > -30.0,
         "the delayed camera reaches the encoder"
     );
     let from = live.h.running_ns();
@@ -286,7 +286,7 @@ async fn audio_mix_rebind_reply_follows_the_last_old_sample_at_the_encoder() {
     let replied = live.h.running_ns();
     let after = encoder_window(&one, replied, replied + 1_000_000_000);
     for (index, window) in after.as_chunks::<480>().0.iter().enumerate() {
-        let db = goertzel(window, 440.0);
+        let db = goertzel(window, 400.0);
         assert!(
             db < -70.0,
             "previous camera at the encoder {index}0ms after the reply: {db:.1}"
@@ -383,7 +383,7 @@ async fn audio_mix_rebind_to_an_unknown_device_changes_nothing() {
     assert_eq!(live.bound("source").await, "hw:CARD=A");
     assert_eq!(live.h.captures("A"), 1);
     let now = now_ms(&live.h);
-    assert!(goertzel(&live.h.window(1, now, now + 1000), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, now, now + 1000), 400.0) > -30.0);
     live.same_pipeline();
 }
 
@@ -418,7 +418,7 @@ async fn audio_mix_rebind_refusals_are_typed() {
 #[tokio::test]
 async fn audio_mix_rebind_during_a_rebind_ends_on_the_last_request() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let (first, second) = tokio::join!(
         live.rebind("source", "hw:CARD=C"),
         live.rebind("source", "silence")
@@ -427,8 +427,8 @@ async fn audio_mix_rebind_during_a_rebind_ends_on_the_last_request() {
     assert_eq!(second.unwrap().bound_device.as_deref(), Some("silence"));
     let replied = now_ms(&live.h);
     let after = live.h.window(1, replied, replied + 1000);
-    absent(&after, 440.0, "the camera re-bound away from");
-    absent(&after, 660.0, "the camera re-bound away from again");
+    absent(&after, 400.0, "the camera re-bound away from");
+    absent(&after, 600.0, "the camera re-bound away from again");
     always_audible(&after, 1000.0, "mic after back-to-back re-binds");
     assert_eq!(live.bound("source").await, "silence");
     assert_eq!((live.h.captures("A"), live.h.captures("C")), (0, 0));
@@ -437,7 +437,7 @@ async fn audio_mix_rebind_during_a_rebind_ends_on_the_last_request() {
 #[tokio::test]
 async fn audio_mix_rebind_survives_a_dropped_request() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     {
         let mut request = std::pin::pin!(live.rebind("source", "hw:CARD=C"));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -459,7 +459,7 @@ async fn audio_mix_rebind_survives_a_dropped_request() {
 #[tokio::test]
 async fn audio_mix_stop_during_a_rebind_leaves_nothing_running() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let mut events = live.h.engine.bus.get().unwrap().subscribe();
     let (rebound, stopped) =
         tokio::join!(live.rebind("source", "hw:CARD=C"), live.h.engine.stop(None));
@@ -504,7 +504,7 @@ async fn audio_mix_stop_during_a_rebind_leaves_nothing_running() {
 #[tokio::test]
 async fn audio_mix_repeated_rebinds_release_every_capture_they_open() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
-    assert!(goertzel(&live.h.window(1, 200, 1200), 440.0) > -30.0);
+    assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);
     let count = |live: &Live| live.h.pipeline.iterate_recurse().into_iter().count();
     let elements = count(&live);
     for _ in 0..5 {
@@ -515,8 +515,8 @@ async fn audio_mix_repeated_rebinds_release_every_capture_they_open() {
     assert_eq!((live.h.captures("A"), live.h.captures("C")), (1, 0));
     let now = now_ms(&live.h);
     let after = live.h.window(1, now, now + 1000);
-    assert!(goertzel(&after, 440.0) > -30.0, "Source after ten re-binds");
-    absent(&after, 660.0, "the camera re-bound away from");
+    assert!(goertzel(&after, 400.0) > -30.0, "Source after ten re-binds");
+    absent(&after, 600.0, "the camera re-bound away from");
     live.same_pipeline();
 }
 
@@ -539,11 +539,11 @@ async fn audio_mix_rebind_is_kept_for_rebuilds_and_reconnects() {
     h.play();
     let samples = h.window(1, 200, 1200);
     assert!(
-        goertzel(&samples, 660.0) > -30.0,
+        goertzel(&samples, 600.0) > -30.0,
         "rebuild reopens the re-bound camera"
     );
     assert_eq!((h.captures("A"), h.captures("C")), (0, 1));
-    absent(&samples, 440.0, "the camera Start had");
+    absent(&samples, 400.0, "the camera Start had");
     drop(h);
     live.rebind("source", "silence").await.unwrap();
     let saved = live.h.engine.inner.lock().current_params.clone().unwrap();

@@ -271,7 +271,7 @@ pub(crate) struct Rejoin {
 /// number can pass to another camera, and a twin has the same identity. The camera's own row
 /// has both. Next comes its identity under a new number. Another camera that has its number
 /// replaces it only while no row has its identity. One that is lost too does not:
-/// [`Session::set_aside_taken`] runs first.
+/// `Engine::set_aside_taken` runs first.
 pub(crate) fn plan_rejoins(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
@@ -338,11 +338,15 @@ impl CaptureRebindCtx {
             .into_iter()
             .map(|entry| (entry.device, entry.cause))
             .collect();
+        // A camera known lost waits under its remembered identity, whatever has its number.
         let mut ordered: Vec<(String, Option<String>)> = devices
             .iter()
-            .map(|d| (d.id.clone(), stable_identity(d)))
+            .map(|d| {
+                let lost = lost.iter().find(|(id, _)| id == &d.id);
+                let identity = lost.map_or_else(|| stable_identity(d), |(_, known)| known.clone());
+                (d.id.clone(), identity)
+            })
             .collect();
-        // A camera known lost without a record here waits under its remembered identity.
         let unlisted = lost
             .iter()
             .filter(|(id, _)| devices.iter().all(|d| &d.id != id));
