@@ -168,7 +168,7 @@ differs.
 | §8 `audio-level` event shape, hydration, reasons, floor, and ≤10 Hz cadence | Signal-truth | Kept byte-identically; no IPC schema change. |
 | §9 lease/FSM table tests | Exclusivity-only | Stay green as the ALSA regression lock; they are not rewritten into a PipeWire machine. |
 | §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. |
-| §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
+| §11 operator preference orders candidates but never pins a dead one, and meters nothing while it is missing | Signal-truth | Kept unchanged on both arms. |
 | §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry, whose production sink projects committed transitions onto the IPC `device` topic. |
 | §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
 | §14 pinned idle targets, per-target states and no substitution | Signal-truth | Kept unchanged on both arms: a target opens only the endpoint it names through its own backend and reports only under its own `input_id`. |

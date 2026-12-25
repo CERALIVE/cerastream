@@ -53,10 +53,7 @@ pub use leg::{
 };
 pub use leg_control::{LegControl, NoopLeg, PreviewActivation, PreviewSourceFailure};
 pub use levels::{AudioLevel, LevelThrottle};
-pub use meter_sidecar::{
-    build_meter_sidecar_spec, build_meter_sidecar_spec_with_backend,
-    build_pinned_meter_sidecar_spec,
-};
+pub use meter_sidecar::{build_meter_sidecar_spec, build_meter_sidecar_spec_with_backend};
 pub use meter_streaming::ProgramWatchdog;
 pub use mpp_tap::{MPP_ENCODERS, MPP_TAP_FORMAT};
 pub use server::{preview_bind_port, PreviewEvent, PreviewServer};

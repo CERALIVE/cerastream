@@ -25,7 +25,7 @@ use cerastream_ipc::events::{
 use cerastream_ipc::messages::MeterTarget as WireTarget;
 
 use super::super::audio_backend::backend_from_wire;
-use super::super::meter_select::{MeterTarget, MeterTargetKind};
+use super::super::meter_select::MeterTarget;
 use super::demotion::{Live, SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
 use super::program_report::EMIT_INTERVAL;
 use super::quarantine::CaptureRoute;
@@ -269,12 +269,11 @@ fn resolve(
         (AudioBackend::Alsa, AlsaPcmSpec::Opaque(pcm)) => Ok(MeterTarget::opaque(pcm)),
         // A PipeWire engine's registry projects PipeWire nodes only, so an ALSA-only
         // card (HDMI-IN with no node) is opened directly and the open decides.
-        (AudioBackend::Alsa, AlsaPcmSpec::Card { device, card_id }) if !registry_lists_cards => {
+        (AudioBackend::Alsa, AlsaPcmSpec::Card { device, .. }) if !registry_lists_cards => {
             Ok(MeterTarget {
                 capture_target: device.clone(),
                 device,
                 identity: None,
-                kind: MeterTargetKind::Card { card_id },
             })
         }
         _ => Err(Idle::Absent),
@@ -423,7 +422,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             self.targets.captures[index].idle = Idle::Busy;
             return;
         }
-        match self.factory.open_pinned(backend, &target.capture_target) {
+        match self.factory.open(backend, &target.capture_target) {
             Ok(sidecar) => {
                 self.targets.captures[index].live = Some(Live {
                     host: AudioMeterHost::new(sidecar, target.identity.clone()),

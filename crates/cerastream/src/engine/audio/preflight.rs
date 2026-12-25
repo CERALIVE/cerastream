@@ -571,7 +571,7 @@ mod tests {
             if message.starts_with("audio-device-unavailable:")));
         for result in [
             MeterSidecarPipeline::realize(device),
-            MeterSidecarPipeline::realize_pinned(AudioBackend::Alsa, device),
+            MeterSidecarPipeline::realize_with_backend(AudioBackend::Alsa, device),
         ] {
             assert!(
                 matches!(result, Err(GraphError::Property { property, .. }) if property == "device")
