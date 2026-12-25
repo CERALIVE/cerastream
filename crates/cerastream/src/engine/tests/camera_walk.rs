@@ -63,6 +63,9 @@ struct Camera {
     joined: bool,
     /// It was unplugged while its twin was passed through.
     left: bool,
+    /// The port it had before it came back at another one, with its twin away too, until the stream
+    /// has it open again. A twin at that port looks as if it was this one.
+    came_from: Option<&'static str>,
     row: DiscoveredDevice,
 }
 
@@ -88,9 +91,8 @@ struct Bench {
     undecidable: bool,
     /// A camera that is new to the stream took the place of an unplugged one.
     taken_over: bool,
-    /// The stream the cameras have joined, and whether that is a passthrough one.
+    /// The stream the cameras have joined.
     stream: String,
-    passed_through: bool,
     now: Instant,
     address: u32,
     log: Vec<String>,
@@ -110,6 +112,7 @@ impl Bench {
             hangs: false,
             joined: false,
             left: false,
+            came_from: None,
             row: first.clone(),
         };
         let mut cameras = vec![camera('A', "5-1", 2), camera('C', "7-1", 3)];
@@ -122,7 +125,6 @@ impl Bench {
             undecidable: false,
             taken_over: false,
             stream: String::new(),
-            passed_through: false,
             now: Instant::now(),
             address: 20,
             log: Vec::new(),
@@ -179,24 +181,23 @@ impl Bench {
         let replaced = self.stream != stream;
         let open = self.open();
         let is_open = open.iter().any(|(_, own)| own.is_some());
-        // Passthrough has a place for its own camera and the twins beside it.
-        let twins_only = passed_through || self.passed_through;
-        for camera in &mut self.cameras {
-            let has_place = camera.joined && (!twins_only || camera.is_twin());
+        // Passthrough gives its own camera and the twins beside it a place. The others keep theirs.
+        let own = open.iter().find_map(|(_, own)| *own).unwrap_or(self.pick);
+        let own_is_twin = self.cameras[own].is_twin();
+        for (at, camera) in self.cameras.iter_mut().enumerate() {
             let is_there = camera.plugged && camera.listed;
-            if replaced {
-                camera.joined = is_there || has_place;
-            } else if passed_through && is_open && camera.is_twin() {
+            let is_beside = at == own || camera.is_twin() && own_is_twin;
+            if replaced && !passed_through || passed_through && is_open && is_beside {
                 camera.joined |= is_there;
             }
             if passed_through && is_open {
-                camera.left = !camera.plugged;
+                camera.left = is_beside && !camera.plugged;
             }
         }
         for at in open.into_iter().filter_map(|(_, own)| own) {
-            self.cameras[at].left = false;
+            (self.cameras[at].left, self.cameras[at].came_from) = (false, None);
         }
-        (self.stream, self.passed_through) = (stream, passed_through);
+        self.stream = stream;
     }
 
     fn row(&self, at: usize) -> DiscoveredDevice {
@@ -302,7 +303,7 @@ impl Bench {
     fn new_ones_take_over(&mut self) {
         let unplugged = self.open().into_iter().filter(|(_, own)| own.is_none());
         let mut free: Vec<_> = unplugged.map(|(id, _)| id).collect();
-        let (passed_through, twin_is_away) = {
+        let twin_is_away = {
             let inner = self.engine.inner.lock();
             let Some(session) = &inner.session else {
                 return;
@@ -310,13 +311,11 @@ impl Bench {
             free.extend(session.cameras.lost().iter().cloned());
             let twin_is_away =
                 |camera: &Camera| camera.is_twin() && camera.joined && !camera.plugged;
-            let is_away = self.cameras.iter().any(twin_is_away);
-            (session.passthrough_camera.is_some(), is_away)
+            self.cameras.iter().any(twin_is_away)
         };
         let is_new = |camera: &Camera| {
-            let had = camera.joined && (!passed_through || camera.is_twin());
             let takes_over = camera.is_twin() && twin_is_away || free.contains(&camera.row.id);
-            camera.plugged && !had && takes_over
+            camera.plugged && !camera.joined && takes_over
         };
         if self.cameras.iter().any(is_new) {
             self.taken_over = true;
@@ -332,6 +331,11 @@ impl Bench {
         let moved = |camera: &Camera| camera.plugged && camera.port != camera.seen;
         let twins = self.cameras_that(Camera::is_twin);
         if self.cameras[self.pick].is_twin() {
+            let twin_is_away = twins.iter().any(|at| !self.cameras[*at].plugged);
+            let pick = &mut self.cameras[self.pick];
+            if moved(pick) && twin_is_away {
+                pick.came_from = Some(pick.seen);
+            }
             let pick = &self.cameras[self.pick];
             let mut others = twins.iter().filter(|at| **at != self.pick);
             self.undecidable |= others.any(|at| {
@@ -343,6 +347,7 @@ impl Bench {
                 let alone = other.left && other.plugged && !pick.plugged;
                 (moved(other) || is_new) && pick_is_away
                     || moved(pick) && pick.port == other.seen
+                    || other.plugged && pick.came_from == Some(other.port)
                     || alone
             });
         }

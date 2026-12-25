@@ -120,9 +120,9 @@ impl StreamCameras {
         record
     }
 
-    /// This record while `camera` is passed through: it is open, and the cameras of the stream with
-    /// its identity have a place beside it. The `twins` are those discovery lists. It reads the USB
-    /// ports, so call it without the engine lock.
+    /// This record while `camera` is passed through. Only that one is open, and every other camera of
+    /// the stream keeps its place. The `twins`, which discovery lists beside it with its identity, get
+    /// one too. It reads the USB ports, so call it without the engine lock.
     pub(super) fn passing_through(
         &self,
         camera: &DiscoveredDevice,
@@ -131,10 +131,6 @@ impl StreamCameras {
         let root = sysfs_root();
         let identity = stable_identity(camera);
         let mut record = self.clone();
-        let is_twin = |own: &Place| identity.is_some() && own.identity == identity;
-        record
-            .places
-            .retain(|own| own.id == camera.id || is_twin(own));
         record.opened(&camera.id, camera);
         record.set_picks(&[&camera.id]);
         record.set_home(Some(&camera.id));
@@ -144,7 +140,8 @@ impl StreamCameras {
         for place in record.places.iter_mut().filter(|own| own.id != camera.id) {
             place.state = State::Idle;
             // Another camera can have its number by now, and so its ID.
-            place.left = !keys.contains(&Some(place.key))
+            place.left = place.identity == identity
+                && !keys.contains(&Some(place.key))
                 && !place
                     .last_seen()
                     .is_some_and(|own| still_plugged_in(&root, own));

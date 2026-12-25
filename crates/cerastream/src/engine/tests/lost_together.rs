@@ -1175,6 +1175,71 @@ async fn a_backup_whose_number_another_camera_has_keeps_its_place() {
     }
 }
 
+/// While the passed through camera is away, the operator picks a third one of another model, and that
+/// one is passed through. The backup is unplugged meanwhile. It is still a camera of the stream: it
+/// does not take the place of the picked one when it is back with the number of that one, and all
+/// three are open in the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_unplugged_while_another_model_is_passed_through_keeps_its_place() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_unplugged_while_another_model_is_passed_through_keeps_its_place",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    // This one is passed through in the smallest size only.
+    let third = |id: &str, devnum| {
+        let interface = plug("8-1", "8", devnum, "K1L2M3N4O5", false);
+        let entry = CapsEntry::new("video/x-h264")
+            .dims(852, 480)
+            .framerate("30/1");
+        let third = DiscoveredDevice {
+            serial: Some("UVC_Camera_other".into()),
+            ..discovered(id, "8-1", &interface)
+        };
+        third
+            .with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
+            .with_caps_entries(vec![entry])
+    };
+    discovery_lists(&engine, vec![same_serial(C, "7-1"), third(A_NOW, "6")]);
+    unplug_a();
+    passthrough_fails(&engine).await;
+    settle(&engine);
+    let pick = serde_json::json!({"input_id": A_NOW, "mode": "manual"});
+    let picked = engine.switch_input(serde_json::from_value(pick).unwrap());
+    picked.await.expect("the third one is picked");
+    let resize = |size: &str| {
+        let change = serde_json::json!({ "resolution": size });
+        engine.change_config(serde_json::from_value(change).unwrap())
+    };
+    resize("852x480").await.expect("the change runs");
+    assert_eq!(open_cameras(&engine).len(), 1, "it is passed through");
+    unplug_c();
+    discovery_lists(&engine, vec![]);
+    recovery_pass(&engine);
+    resize("1920x1080").await.expect("the change runs");
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "8-1");
+    assert_eq!(waiting(&engine).0.len(), 2);
+
+    unplug("8-1");
+    stops_sending(&engine, A_NOW);
+    plug("7-1", "7", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(A_NOW, "7-1")]);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "7-1");
+    assert_eq!(waiting(&engine).0.len(), 2);
+    plug("5-1", "5", "9", SERIAL, false);
+    let rows = vec![same_serial("/dev/video5", "5-1"), third("/dev/video8", "9")];
+    discovery_lists(&engine, rows);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "8-1");
+    assert_eq!(open_cameras(&engine).len(), 3);
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// The backup is unplugged while its twin is passed through, and that one is unplugged later. Both
 /// are back, the backup at its own port with the picked number, and each is itself. If the backup
 /// is back alone, it counts as the picked one, but the other one is opened too once it is back. A

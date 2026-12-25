@@ -1088,13 +1088,13 @@ pass and before every change). So a backup that is back at another port is not t
 camera if that one is unplugged a moment later. While both are away, nothing can tell, and nothing
 is noted.
 
-A passthrough stream has only its own camera open. The cameras with the same identity that were
-plugged in beside it have a place too (`Engine::see`, at the Start and in every recovery
-pass). One that is unplugged keeps its place. If the passed through camera is gone later too, a
-single camera at that port can be either, and counts as the picked one; if both are back, the port
-tells. The stream that stands in opens them as backups, or waits for them. One
-that is plugged in later is a backup if the lost camera is still plugged in. One that got the
-number of the passed through camera has a name of its own, as in `list-devices`. While the other
+A passthrough stream has only its own camera open. Every other camera the stream had keeps its
+place, whatever its model. The cameras with the same identity that were plugged in beside it have
+one too (`Engine::see`, at the Start and in every recovery pass), also once they are unplugged. If
+the passed through camera is gone later too, a single camera at that port can be either, and counts
+as the picked one; if both are back, the port tells. The stream that stands in opens them as
+backups, or waits for them. One that is plugged in later is a backup if the lost camera is still
+plugged in. One that got the number of the passed through camera has a name of its own, as in `list-devices`. While the other
 stream stands in, a camera can return under another number or at another port. It keeps its place
 in the record, so the next stream has one place for it too, and waits for no camera that does not
 exist.
