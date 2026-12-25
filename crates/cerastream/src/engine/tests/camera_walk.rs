@@ -176,19 +176,11 @@ impl Bench {
         };
         let named: Vec<_> = waits.into_iter().map(is_there).chain(open).collect();
         let suspended = !passed_through && self.passed_through;
-        let plugged = self.cameras_that(|camera| camera.plugged);
-        let numbers: Vec<_> = plugged
-            .into_iter()
-            .map(|at| (at, self.cameras[at].number))
-            .collect();
         for (at, camera) in self.cameras.iter_mut().enumerate() {
             // One with the number of another one that is still plugged in is left out.
             let left_out = named
                 .iter()
-                .any(|(id, own)| own.is_some_and(|own| own != at) && *id == camera.row.id)
-                || numbers
-                    .iter()
-                    .any(|(own, number)| *own != at && *number == camera.number);
+                .any(|(id, own)| own.is_some_and(|own| own != at) && *id == camera.row.id);
             let has_place = camera.joined && (!suspended || camera.is_twin());
             if replaced {
                 // Out of a passthrough stream its backup has no other ID to be known by.

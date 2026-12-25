@@ -1428,6 +1428,43 @@ async fn a_new_camera_on_the_picked_number_is_no_pick() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// A third camera is plugged in while A is passed through, and gets A's free number. A is replugged
+/// and gets another one, and a setting changes before the engine has noticed, so passthrough ends.
+/// The stream that stands in opens all three, and the third one is a backup like the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_camera_on_the_picked_number_is_a_backup_once_passthrough_ends() {
+    if !in_own_process(
+        module_path!(),
+        "a_third_camera_on_the_picked_number_is_a_backup_once_passthrough_ends",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    let third = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+    let third = DiscoveredDevice {
+        serial: Some("UVC_Camera_other".into()),
+        ..discovered(A, "8-1", &third)
+    };
+    discovery_lists(&engine, vec![same_serial(C, "7-1"), third.clone()]);
+    unplug_a();
+    plug("5-1", "5", "8", SERIAL, false);
+    let cameras = || {
+        let a = same_serial("/dev/video5", "5-1");
+        vec![same_serial(C, "7-1"), third.clone(), a]
+    };
+    discovery_lists(&engine, cameras());
+    rebuild(&engine, Change::Apply).await;
+    discovery_lists(&engine, cameras());
+    settle(&engine);
+    let ports: Vec<_> = open_cameras(&engine).into_iter().map(|own| own.1).collect();
+    assert_eq!(ports.len(), 3, "{ports:?}");
+    assert!(ports.contains(&Some("usb:8-1".into())), "{ports:?}");
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// A change to a size that no camera sends, which is undone.
 async fn refused_change(engine: &Arc<Engine>) {
     let refused = serde_json::json!({ "resolution": "1280x720" });

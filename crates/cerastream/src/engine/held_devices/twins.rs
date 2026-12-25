@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevice};
 
-use super::{another_camera, at_port, attachment_moved, name_apart, taken};
+use super::{another_camera, at_port, attachment_moved, name_apart, renumbered, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
 use crate::engine::{Engine, Inner};
@@ -266,7 +266,6 @@ impl Engine {
         picked: Option<&str>,
         cameras: &mut Vec<DiscoveredDevice>,
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
-        let rebuilds = self.inner.lock().change_in_flight;
         let (suspended, carried, primary, places, picked) = {
             let inner = self.inner.lock();
             let suspended = inner.intent.suspended_camera.as_deref();
@@ -292,12 +291,22 @@ impl Engine {
             (suspended.cloned(), carried, primary, places, picked)
         };
         // The record of the camera passthrough lost is among `cameras`, also while that is gone. So is
-        // that of one replugged before its loss was noticed, beside the row it has now. A Start opens
-        // the unit it was asked for, so there only the open can tell.
+        // that of one replugged before its loss was noticed, beside the row it has now: at its port,
+        // or at one where the stream knows no camera. Without such a row only the open can tell.
         let suspended = suspended.map(|camera| camera.id);
+        let is_known = |row: &DiscoveredDevice| {
+            let mut known = places.iter().filter_map(|own| own.camera.as_ref());
+            known.any(|own| at_port(row, own))
+        };
+        let is_elsewhere = |camera: &DiscoveredDevice| {
+            let is_it = |row: &DiscoveredDevice| {
+                renumbered(row, camera) || is_twin(row, camera) && !is_known(row)
+            };
+            cameras.iter().any(is_it)
+        };
         let is_gone = |camera: &DiscoveredDevice| {
             suspended.as_ref() == Some(&camera.id) && !self.still_committed(camera)
-                || rebuilds && attachment_moved(camera)
+                || attachment_moved(camera) && is_elsewhere(camera)
         };
         let (mut gone, rows): (Vec<_>, Vec<_>) =
             cameras.iter().cloned().partition(|camera| is_gone(camera));
