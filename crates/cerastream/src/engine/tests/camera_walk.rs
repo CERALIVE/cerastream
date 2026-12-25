@@ -1,0 +1,678 @@
+//! Random sequences of what can happen to the cameras of a stream: plugged in, unplugged, moved to
+//! another USB port, dropped by a hub or hung, with settings changes and the engine's own rebuilds
+//! in between. After each of them the stream must have one place for each camera, wait for none
+//! that is there, and have the operator's pick on air.
+//!
+//! `CERASTREAM_CAMERA_WALKS` runs that many sequences in each test instead of [`WALKS`].
+
+use super::change_presence::{discovery_lists, run_queued};
+use super::number_taken::stops_sending;
+use super::*;
+
+/// The sequences each test runs. A sequence depends on its number alone.
+const WALKS: u64 = 6;
+const PARTS: u64 = 8;
+const PORTS: [&str; 7] = ["5-1", "7-1", "8-1", "6-1", "9-1", "4-1", "3-1"];
+
+struct Random(u64);
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        let mut random = Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        // The first numbers of close seeds are close too.
+        for _ in 0..4 {
+            random.below(2);
+        }
+        random
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        for shift in [13, -7, 17] {
+            self.0 ^= if shift > 0 {
+                self.0 << shift
+            } else {
+                self.0 >> -shift
+            };
+        }
+        (self.0 >> 11) as usize % limit
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.below(all.len())]
+    }
+}
+
+struct Camera {
+    name: char,
+    home: &'static str,
+    port: &'static str,
+    /// The port it was on when discovery last listed it.
+    seen: &'static str,
+    number: usize,
+    plugged: bool,
+    hangs: bool,
+    /// The stream has a place for it: it was there when the stream was built, or it is a backup
+    /// of the one that is passed through.
+    joined: bool,
+    row: DiscoveredDevice,
+}
+
+impl Camera {
+    fn works(&self) -> bool {
+        self.plugged && !self.hangs
+    }
+
+    /// D is the only one with a serial of its own.
+    fn is_twin(&self) -> bool {
+        self.name != 'D'
+    }
+}
+
+/// The cameras as they are, whatever the engine makes of it.
+struct Bench {
+    engine: Arc<Engine>,
+    cameras: Vec<Camera>,
+    /// The operator's.
+    pick: usize,
+    /// The USB ports cannot tell any more which of the twins is the pick, or a camera that is new
+    /// to the stream took over from it.
+    undecidable: bool,
+    /// A camera that is new to the stream took the place of an unplugged one.
+    taken_over: bool,
+    /// The stream the cameras have joined, and whether that is a passthrough one.
+    stream: String,
+    passed_through: bool,
+    now: Instant,
+    address: u32,
+    log: Vec<String>,
+}
+
+impl Bench {
+    async fn start(fixture: &Fixture, random: &mut Random) -> Self {
+        let first = bench(fixture.root());
+        let camera = |name, home, number| Camera {
+            name,
+            home,
+            port: home,
+            seen: home,
+            number,
+            plugged: name == 'A',
+            hangs: false,
+            joined: false,
+            row: first.clone(),
+        };
+        let mut cameras = vec![camera('A', "5-1", 2), camera('C', "7-1", 3)];
+        cameras.extend(random.chance(60).then(|| camera('D', "8-1", 6)));
+        cameras.extend(random.chance(25).then(|| camera('E', "6-1", 4)));
+        let mut world = Self {
+            engine: Arc::new(engine_with(fixture, Vec::new())),
+            cameras,
+            pick: 0,
+            undecidable: false,
+            taken_over: false,
+            stream: String::new(),
+            passed_through: false,
+            now: Instant::now(),
+            address: 20,
+            log: Vec::new(),
+        };
+        world.cameras[0].row = world.row(0);
+        for at in 1..world.cameras.len() {
+            let (home, number) = (world.cameras[at].home, world.cameras[at].number);
+            world.plug_in(at, home, number);
+        }
+        world.list();
+        let passthrough = random.chance(50);
+        let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough.then_some("on"));
+        params.input_id = Some(A.into());
+        params.resolution = Some("1920x1080".into());
+        params.framerate = Some(30.0);
+        params.failover_rate_policy = random
+            .chance(70)
+            .then_some(cerastream_ipc::events::FailoverRatePolicy::Adapt);
+        let started = world.engine.start(params.clone()).await;
+        started.expect("the Start streams A");
+        world.engine.force_known_good(params);
+        let names: String = world.cameras.iter().map(|camera| camera.name).collect();
+        let mode = if passthrough {
+            "passthrough"
+        } else {
+            "encoded"
+        };
+        world.log.push(format!("{names} {mode}:"));
+        world.join();
+        world
+    }
+
+    /// Which cameras have a place in the stream, once that can have been replaced.
+    fn join(&mut self) {
+        let (stream, passed_through) = {
+            let inner = self.engine.inner.lock();
+            let has_cameras =
+                |own: &&Session| own.rebind.is_some() || own.passthrough_camera.is_some();
+            let Some(session) = inner.session.as_ref().filter(has_cameras) else {
+                return;
+            };
+            let passed_through = session.passthrough_camera.is_some();
+            (session.session_id.clone(), passed_through)
+        };
+        let replaced = self.stream != stream;
+        let open = self.open();
+        let is_open = open.iter().any(|(_, own)| own.is_some());
+        let suspended = !passed_through && self.passed_through;
+        for (at, camera) in self.cameras.iter_mut().enumerate() {
+            // One with the number of an open camera is left out.
+            let of_an_open_one = |(id, own): &(String, Option<usize>)| {
+                own.is_some_and(|own| own != at) && *id == camera.row.id
+            };
+            let left_out = open.iter().any(of_an_open_one);
+            let has_place = camera.joined && (!suspended || camera.is_twin());
+            if replaced {
+                // Out of a passthrough stream its backup has no other ID to be known by.
+                camera.joined = camera.plugged && !left_out
+                    || !passed_through && has_place && !(suspended && left_out);
+            } else if passed_through && is_open && camera.is_twin() {
+                camera.joined = camera.plugged;
+            }
+        }
+        (self.stream, self.passed_through) = (stream, passed_through);
+    }
+
+    fn row(&self, at: usize) -> DiscoveredDevice {
+        let camera = &self.cameras[at];
+        let port = camera.port;
+        let interface = root().join(format!("sys/devices/usb{}/{port}/{port}:1.0", &port[..1]));
+        let id = format!("/dev/video{}", camera.number);
+        let mut row = discovered(&id, port, &interface);
+        if camera.is_twin() {
+            row.serial = Some("UVC_Camera_twin".into());
+            return row;
+        }
+        row.serial = Some("UVC_Camera_other".into());
+        let entry = CapsEntry::new("video/x-h264")
+            .dims(852, 480)
+            .framerate("30/1");
+        row.with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
+            .with_caps_entries(vec![entry])
+    }
+
+    fn plug_in(&mut self, at: usize, port: &'static str, number: usize) {
+        self.address += 1;
+        let serial = if self.cameras[at].is_twin() {
+            SERIAL
+        } else {
+            "K1L2M3N4O5"
+        };
+        plug(
+            port,
+            &port[..1],
+            self.address.to_string().leak(),
+            serial,
+            false,
+        );
+        let camera = &mut self.cameras[at];
+        (camera.port, camera.number) = (port, number);
+        (camera.plugged, camera.hangs) = (true, false);
+        self.cameras[at].row = self.row(at);
+    }
+
+    fn unplug(&mut self, at: usize) {
+        let port = self.cameras[at].port;
+        std::fs::remove_file(root().join("sys/bus/usb/devices").join(port)).unwrap();
+        let device = format!("sys/devices/usb{}/{port}", &port[..1]);
+        std::fs::remove_dir_all(root().join(device)).unwrap();
+        self.leaves_the_bus(at);
+        let camera = &mut self.cameras[at];
+        (camera.plugged, camera.hangs) = (false, false);
+    }
+
+    fn leaves_the_bus(&mut self, at: usize) {
+        let port = self.cameras[at].port;
+        a_on_the_bus(|units| units.retain(|unit| unit.port != port));
+    }
+
+    fn cameras_that(&self, is: impl Fn(&Camera) -> bool) -> Vec<usize> {
+        let all = 0..self.cameras.len();
+        all.filter(|at| is(&self.cameras[*at])).collect()
+    }
+
+    /// The cameras the stream has open, by the ID it knows each by. One that was unplugged since
+    /// is none of them.
+    fn open(&self) -> Vec<(String, Option<usize>)> {
+        let inner = self.engine.inner.lock();
+        let Some(session) = &inner.session else {
+            return Vec::new();
+        };
+        let held = session.held_devices().into_iter();
+        held.map(|held| {
+            let is = |camera: &Camera| {
+                camera.plugged && camera.row.usb_attachment == held.usb_attachment
+            };
+            (held.id, self.cameras.iter().position(is))
+        })
+        .collect()
+    }
+
+    /// Discovery lists every camera that is plugged in and not open. The kernel gives no number
+    /// twice.
+    fn list(&mut self) {
+        self.join();
+        let open = self.open();
+        let mut used = Vec::new();
+        let mut rows = Vec::new();
+        let is_open = |at: usize| open.iter().any(|(_, own)| *own == Some(at));
+        for at in self.cameras_that(|camera| camera.plugged) {
+            if is_open(at) {
+                continue;
+            }
+            if used.contains(&self.cameras[at].number) {
+                self.cameras[at].number = (2..).find(|number| !used.contains(number)).unwrap();
+                self.cameras[at].row = self.row(at);
+            }
+            used.push(self.cameras[at].number);
+            rows.push(self.cameras[at].row.clone());
+        }
+        self.engine_sees();
+        discovery_lists(&self.engine, rows);
+    }
+
+    /// A camera that the stream never had gets the place of an unplugged one if it is a twin of it
+    /// or has its number. That one is a new camera then, once it is back.
+    fn new_ones_take_over(&mut self) {
+        let unplugged = self.open().into_iter().filter(|(_, own)| own.is_none());
+        let mut free: Vec<_> = unplugged.map(|(id, _)| id).collect();
+        let (passed_through, twin_is_away) = {
+            let inner = self.engine.inner.lock();
+            let Some(session) = &inner.session else {
+                return;
+            };
+            free.extend(session.degraded_inputs.iter().cloned());
+            let twin_is_away =
+                |camera: &Camera| camera.is_twin() && camera.joined && !camera.plugged;
+            let is_away = self.cameras.iter().any(twin_is_away);
+            (session.passthrough_camera.is_some(), is_away)
+        };
+        let is_new = |camera: &Camera| {
+            let had = camera.joined && (!passed_through || camera.is_twin());
+            let takes_over = camera.is_twin() && twin_is_away || free.contains(&camera.row.id);
+            camera.plugged && !had && takes_over
+        };
+        if self.cameras.iter().any(is_new) {
+            self.taken_over = true;
+            self.undecidable |= !self.cameras[self.pick].plugged;
+        }
+    }
+
+    /// Which twin is which, by the rule: the one at the port of a place, then the pick. A backup
+    /// that moved while the pick is away takes its place, and so does the pick that of a backup if
+    /// it is at the port of that one.
+    fn engine_sees(&mut self) {
+        self.new_ones_take_over();
+        let moved = |camera: &Camera| camera.plugged && camera.port != camera.seen;
+        let twins = self.cameras_that(Camera::is_twin);
+        if self.cameras[self.pick].is_twin() {
+            let pick = &self.cameras[self.pick];
+            let mut others = twins.iter().filter(|at| **at != self.pick);
+            self.undecidable |= others.any(|at| {
+                let other = &self.cameras[*at];
+                let pick_is_away = !pick.plugged || moved(pick);
+                moved(other) && pick_is_away || moved(pick) && pick.port == other.seen
+            });
+        }
+        for camera in self.cameras.iter_mut().filter(|camera| camera.plugged) {
+            camera.seen = camera.port;
+        }
+    }
+
+    /// The engine notices every open camera that sends no more.
+    async fn notice(&mut self) {
+        for (id, own) in self.open() {
+            if own.is_some_and(|at| self.cameras[at].works()) {
+                continue;
+            }
+            let passed_through = {
+                let inner = self.engine.inner.lock();
+                let session = inner.session.as_ref().unwrap();
+                session.passthrough_camera.is_some()
+            };
+            if passed_through {
+                self.list();
+                super::lost_together::passthrough_fails(&self.engine).await;
+                self.join();
+                return;
+            }
+            stops_sending(&self.engine, &id);
+        }
+    }
+
+    /// A recovery pass, and what the engine does by itself `seconds` later.
+    async fn pass(&mut self, seconds: u64) {
+        self.list();
+        {
+            let mut inner = self.engine.inner.lock();
+            let session = inner.session.as_mut().expect("a stream");
+            if let Some(ctx) = session.rebind.as_mut() {
+                let now = self.now;
+                ctx.test_clock = Some(Arc::new(move || now));
+            }
+        }
+        recovery_pass(&self.engine);
+        self.now += Duration::from_secs(seconds);
+        self.engine.passthrough_suspend_tick_at(self.now);
+        self.engine.rate_adapt_tick_at(self.now);
+        if self.engine.inner.lock().intent.pending.is_some() {
+            self.list();
+            self.log.push("rebuilt".into());
+            run_queued(&self.engine).await;
+            self.join();
+        }
+    }
+
+    async fn settle(&mut self) {
+        self.notice().await;
+        // The engine tries a camera that hung again after half a minute at the latest.
+        for seconds in [5, 5, 5, 40, 40, 40, 5, 5] {
+            self.pass(seconds).await;
+        }
+    }
+
+    async fn change(&mut self, random: &mut Random, change: &str) {
+        // Discovery can still have to see what happened last.
+        if random.chance(25) {
+            self.log.push("late".into());
+        } else {
+            self.list();
+        }
+        self.log.push(change.into());
+        let size = serde_json::json!({ "resolution": change });
+        let change = serde_json::from_value(size).unwrap();
+        // One that finds no camera is refused.
+        let _ = self.engine.change_config(change).await;
+        self.join();
+    }
+
+    async fn happens(&mut self, random: &mut Random) {
+        let plugged = self.cameras_that(|camera| camera.plugged);
+        let away = self.cameras_that(|camera| !camera.plugged);
+        let number = |random: &mut Random| 2 + random.below(6);
+        match random.below(100) {
+            0..=24 if !plugged.is_empty() => {
+                let at = random.one_of(&plugged);
+                self.unplug(at);
+                self.log.push(format!("-{}", self.cameras[at].name));
+                if random.chance(80) {
+                    self.notice().await;
+                } else {
+                    self.log.push("unnoticed".into());
+                }
+            }
+            25..=54 if !away.is_empty() => {
+                let at = random.one_of(&away);
+                let used = |port: &str| plugged.iter().any(|at| self.cameras[*at].port == port);
+                let free: Vec<_> = PORTS.into_iter().filter(|port| !used(port)).collect();
+                let home = self.cameras[at].home;
+                let port = if random.chance(60) && free.contains(&home) {
+                    home
+                } else {
+                    random.one_of(&free)
+                };
+                let number = number(random);
+                self.plug_in(at, port, number);
+                let name = self.cameras[at].name;
+                self.log.push(format!("+{name}@{port}#{number}"));
+            }
+            55..=64 => {
+                let on_the_hub = self.cameras_that(|camera| camera.plugged && camera.is_twin());
+                self.log.push("hub".into());
+                on_the_hub.iter().for_each(|at| self.unplug(*at));
+                if random.chance(80) {
+                    self.notice().await;
+                }
+                let mut back = on_the_hub;
+                if random.chance(50) {
+                    back.reverse();
+                }
+                if random.chance(50) {
+                    back.pop();
+                }
+                for at in back {
+                    let (port, number) = (self.cameras[at].port, number(random));
+                    self.plug_in(at, port, number);
+                    self.log
+                        .push(format!("+{}#{number}", self.cameras[at].name));
+                }
+            }
+            65..=68 => {
+                let works = self.cameras_that(Camera::works);
+                if works.is_empty() {
+                    return;
+                }
+                let at = random.one_of(&works);
+                self.leaves_the_bus(at);
+                self.cameras[at].hangs = true;
+                self.log.push(format!("{} hangs", self.cameras[at].name));
+                self.notice().await;
+            }
+            69..=72 => {
+                let open = self.open();
+                let works = |own: &Option<usize>| own.is_some_and(|at| self.cameras[at].works());
+                let open: Vec<_> = open.iter().filter(|(_, own)| works(own)).collect();
+                if open.is_empty() {
+                    return;
+                }
+                let (id, own) = random.one_of(&open);
+                let pick = serde_json::json!({"input_id": id, "mode": "manual"});
+                let picked = self
+                    .engine
+                    .switch_input(serde_json::from_value(pick).unwrap());
+                if picked.await.is_ok() {
+                    self.pick = own.unwrap();
+                    self.log
+                        .push(format!("pick {}", self.cameras[self.pick].name));
+                }
+            }
+            73..=82 => {
+                self.log.push("time".into());
+                self.settle().await;
+            }
+            83..=91 => self.change(random, "1920x1080").await,
+            92..=99 => self.change(random, "852x480").await,
+            _ => {}
+        }
+    }
+
+    /// The places the stream has: the cameras that are open, and those it waits for. There is one
+    /// for each camera.
+    fn has_one_place_each(&self) -> Result<(), String> {
+        let open = self.open();
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().ok_or("the stream has ended")?;
+        let known = session.rebind.as_ref().map(|ctx| &ctx.known);
+        let place = |id: &String| {
+            known?
+                .get(id)
+                .map(|own| (own.physical_group_id.clone(), own.serial.clone()))
+        };
+        let lost = &session.degraded_inputs;
+        let mut records: Vec<_> = lost.iter().filter_map(place).collect();
+        records.extend(
+            session
+                .held_devices()
+                .into_iter()
+                .map(|own| (own.physical_group_id, own.serial)),
+        );
+        records.sort();
+        let twice = records.windows(2).any(|two| two[0] == two[1]);
+        if twice || open.len() + lost.len() > self.cameras.len() {
+            return Err(format!(
+                "a camera has two places: open {open:?}, waits for {lost:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `list-devices` has every camera that is plugged in once, each under an ID of its own.
+    fn is_listed_once(&self) -> Result<(), String> {
+        let rows = self.engine.present_devices();
+        let mut ports: Vec<_> = rows
+            .iter()
+            .map(|row| row.physical_group_id.clone())
+            .collect();
+        let there = self.cameras.iter().filter(|camera| camera.plugged);
+        let mut there: Vec<_> = there
+            .map(|camera| camera.row.physical_group_id.clone())
+            .collect();
+        let mut ids: Vec<_> = rows.iter().map(|row| &row.id).collect();
+        ports.sort();
+        there.sort();
+        ids.sort();
+        ids.dedup();
+        if ports != there || ids.len() != rows.len() {
+            return Err(format!("the list has {ids:?} at {ports:?}, not {there:?}"));
+        }
+        Ok(())
+    }
+
+    /// Once the stream has settled.
+    fn is_right(&mut self) -> Result<(), String> {
+        self.list();
+        self.has_one_place_each()?;
+        self.is_listed_once()?;
+        let open = self.open();
+        let is_open = |at: usize| open.iter().any(|(_, own)| *own == Some(at));
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let (lost, active) = (&session.degraded_inputs, &session.active);
+        let state = format!("on air {active}, open {open:?}, waits for {lost:?}");
+        let works = self.cameras_that(Camera::works);
+        if session.passthrough_camera.is_none() {
+            if lost.len() > self.cameras.len() - works.len() {
+                return Err(format!("a camera that is there is listed as lost: {state}"));
+            }
+            let missing = |at: &&usize| self.cameras[**at].joined && !is_open(**at);
+            if let Some(at) = works.iter().find(missing).filter(|_| !self.taken_over) {
+                return Err(format!(
+                    "{} is there but not open: {state}",
+                    self.cameras[*at].name
+                ));
+            }
+        }
+        let on_air = open
+            .iter()
+            .find(|(id, _)| id == active)
+            .and_then(|(_, own)| *own);
+        if !self.undecidable && works.contains(&self.pick) && on_air != Some(self.pick) {
+            let pick = self.cameras[self.pick].name;
+            return Err(format!(
+                "{pick} is picked and there, but not on air: {state}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One sequence. The error tells what happened, and what is wrong after it.
+async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
+    let mut random = Random::new(number);
+    let fixture = Fixture::new();
+    let mut world = Bench::start(&fixture, &mut random).await;
+    let mut result = Ok(());
+    for _ in 0..4 + random.below(7) {
+        world.happens(&mut random).await;
+        // Fewer than three seconds between two events, so a camera has not settled yet.
+        for _ in 0..random.below(3) {
+            world.notice().await;
+            world.pass(1).await;
+        }
+        result = world.has_one_place_each();
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() {
+        world.settle().await;
+        result = world.is_right();
+    }
+    if result.is_ok() {
+        // Every camera is back, each at its own port if that is free.
+        world.log.push("| all back".into());
+        for at in world.cameras_that(|camera| camera.hangs) {
+            world.unplug(at);
+        }
+        for at in world.cameras_that(|camera| !camera.plugged) {
+            let used = |port: &str| {
+                world
+                    .cameras
+                    .iter()
+                    .any(|own| own.plugged && own.port == port)
+            };
+            let home = world.cameras[at].home;
+            let port = PORTS
+                .into_iter()
+                .chain([home])
+                .rev()
+                .find(|port| !used(port));
+            let number = 2 + random.below(6);
+            world.plug_in(at, port.unwrap(), number);
+            world.pass(1).await;
+        }
+        world.settle().await;
+        result = world.is_right();
+    }
+    let stopped = world.engine.stop(None).await;
+    stopped.expect("the stream stops");
+    if world.undecidable {
+        events.push("undecidable".into());
+    }
+    events.extend_from_slice(&world.log);
+    result.map_err(|wrong| format!("{number}: {}\n    {wrong}", world.log.join(" ")))
+}
+
+async fn walks(part: u64) {
+    let asked = std::env::var("CERASTREAM_CAMERA_WALKS").ok();
+    let count = asked.map_or(WALKS, |count| count.parse().expect("a number"));
+    let (mut wrong, mut events) = (Vec::new(), Vec::new());
+    for at in 0..count {
+        let result = walk(at * PARTS + part, &mut events).await;
+        wrong.extend(result.err().inspect(|wrong| println!("{wrong}")));
+    }
+    let how_many = |event: &str| events.iter().filter(|own| *own == event).count();
+    println!(
+        "{count} sequences: {} events, {} rebuilds, {} the ports cannot decide",
+        events.len(),
+        how_many("rebuilt"),
+        how_many("undecidable")
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} of {count} sequences go wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+macro_rules! walks {
+    ($($name:ident: $part:expr,)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            if in_own_process(module_path!(), stringify!($name)) {
+                walks($part).await;
+            }
+        }
+    )*};
+}
+
+walks! {
+    each_camera_keeps_one_place_1: 0,
+    each_camera_keeps_one_place_2: 1,
+    each_camera_keeps_one_place_3: 2,
+    each_camera_keeps_one_place_4: 3,
+    each_camera_keeps_one_place_5: 4,
+    each_camera_keeps_one_place_6: 5,
+    each_camera_keeps_one_place_7: 6,
+    each_camera_keeps_one_place_8: 7,
+}

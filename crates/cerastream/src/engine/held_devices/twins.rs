@@ -14,7 +14,7 @@ use cerastream_core::sources::{stable_identity, still_plugged_in, DiscoveredDevi
 use super::{another_camera, at_port, name_apart, taken};
 use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture_resilience::StartOrigin;
-use crate::engine::Engine;
+use crate::engine::{Engine, Inner};
 
 /// What the stream keeps of one of its cameras.
 #[derive(Clone)]
@@ -171,6 +171,34 @@ impl Returns {
 fn is_twin(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     let identity = stable_identity(camera);
     identity.is_some() && stable_identity(row) == identity && another_camera(row, camera)
+}
+
+impl Inner {
+    /// The stream that stands in for passthrough can have had a camera back under another number or
+    /// at another port. Before that stream is replaced, what passthrough keeps of its cameras
+    /// follows, or the next stream has two places for such a camera. The one that is resumed keeps
+    /// the ID that was picked. The answer is the ID the stream waits for it under, if that is
+    /// another one.
+    pub(super) fn follow_stand_in(&mut self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let ctx = session.rebind.as_ref()?;
+        let suspended = self.intent.suspended_camera.as_deref()?;
+        let identity = stable_identity(suspended);
+        let of_it = |id: &String| identity.is_some() && ctx.identities.get(id) == Some(&identity);
+        // The stream has it under the ID of its pick. Another camera can have the picked ID by now.
+        let picks = self.picks();
+        let own = picks.first().filter(|own| of_it(own));
+        let own = own.unwrap_or(&suspended.id).clone();
+        let beside = |camera: &&DiscoveredDevice| camera.id != own && of_it(&camera.id);
+        let twins = ctx.known.values().filter(beside).cloned().collect();
+        let waits = own != suspended.id && session.degraded_inputs.contains(&own);
+        let renamed = ctx.known.get(&own).filter(|_| waits).cloned();
+        let id = suspended.id.clone();
+        self.intent.passthrough_twins = twins;
+        let camera = DiscoveredDevice { id, ..renamed? };
+        self.intent.suspended_camera = Some(Box::new(camera));
+        Some(own)
+    }
 }
 
 impl Engine {
@@ -347,6 +375,8 @@ impl Engine {
         if twins.is_empty() && noted.is_empty() || !still_plugged_in(&root, &camera) {
             return;
         }
+        // The kernel can have given one the number of the open camera.
+        name_apart(&mut twins, std::slice::from_ref(&*camera), &noted);
         noted.retain(|twin| {
             still_plugged_in(&root, twin) && twins.iter().all(|row| !at_port(row, twin))
         });

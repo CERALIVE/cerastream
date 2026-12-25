@@ -25,6 +25,8 @@ use crate::engine::platform_plan::PlatformPlan;
 use crate::engine::preview_publish::build_idle_preview_pipeline;
 use crate::engine::STANDBY_LEG_ID;
 
+#[path = "camera_walk.rs"]
+mod camera_walk;
 #[path = "change_presence.rs"]
 mod change_presence;
 #[path = "closed_camera.rs"]

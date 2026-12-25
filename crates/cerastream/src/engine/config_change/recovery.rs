@@ -5,6 +5,7 @@ use crate::engine::{
     capture, capture_resilience::ActiveIntent, rate_adapt, SessionMode, STANDBY_LEG_ID,
 };
 use cerastream_ipc::events::{FailoverRatePolicy, TransitionKind};
+use cerastream_ipc::messages::VideoPassthrough;
 
 pub(super) struct Route {
     pub previous: StartParams,
@@ -232,6 +233,7 @@ impl Route {
             let mut next = intended.clone();
             if self.retain {
                 next.input_id.clone_from(&self.previous.input_id);
+                next.video_passthrough = Some(VideoPassthrough::Off);
                 if next.orientation_owner.is_some() && delta.input_mode.is_none() {
                     next.input_mode = None;
                 }
@@ -256,9 +258,11 @@ impl Route {
             return Ok(intended.clone());
         }
 
-        // A temporary backup still has a separate future primary.
+        // A temporary backup still has a separate future primary. Passthrough has one camera, so
+        // that one could not come back.
         let mut next = merge_delta(&self.previous, delta);
         next.input_id.clone_from(&self.previous.input_id);
+        next.video_passthrough = Some(VideoPassthrough::Off);
         if delta.picture_shape.is_some() || delta.resolution.is_some() {
             next.locked_size.clone_from(&intended.locked_size);
             // Adapt may already have lowered the running tier before this edit.

@@ -1061,7 +1061,11 @@ unplugged.
 A passthrough stream has only its own camera open. The cameras with the same identity that were
 plugged in beside it have a place too (`Session::passthrough_twins`, noted at the Start and in
 every recovery pass). The stream that stands in opens them as backups, or waits for them. One
-that is plugged in later is a backup if the lost camera is still plugged in.
+that is plugged in later is a backup if the lost camera is still plugged in. One that got the
+number of the passed through camera has a name of its own, as in `list-devices`. While the other
+stream stands in, a camera can return under another number or at another port. What passthrough
+keeps of its cameras follows before the next rebuild (`Inner::follow_stand_in`). Otherwise the
+new stream has two places for such a camera, and waits for one that does not exist.
 
 The port cannot decide everything. If two such cameras are both unplugged and one comes back on
 a port that neither had, it goes on air as the pick, also if it was the backup. If one is
@@ -1222,13 +1226,20 @@ Three failed resumes end in one notice with the transcode session left suspended
 An active, healthy passthrough session reports `normal` with its input id (a
 matrix finding; it reported no capture block before).
 
+The camera is resumed under the ID that was picked, also if it is back under another
+number. Once another camera of the stream returns on the picked number, every stored
+name moves to the number the first one has now (`Engine::follow_suspended`).
+Otherwise passthrough would resume the other one.
+
 ### Adapt and Restore
 
 `rate_adapt.rs` is the third producer and is opt-in (§12 for the policy). It
 requests `Adapt` at the backup's real mode and `Restore` with the ENTIRE original
 operator request; both ride the same transaction, and a failed restore takes the
 safe harbor, re-establishes the backup projection and retries at most three
-times.
+times. The backup is always encoded, also if the operator asked for passthrough. A
+passthrough session has one camera and no recovery routes, so the operator's could not
+come back. The same holds for an Apply while a backup is on air (`config_change/recovery.rs`).
 
 ### Honest Idle
 

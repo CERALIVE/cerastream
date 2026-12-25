@@ -358,6 +358,7 @@ impl Engine {
     /// the layouts that name it follow. So each comes back as itself and in its own place,
     /// whether the other one does or not.
     pub(super) fn set_aside_taken(&self, inner: &mut crate::engine::Inner, returns: &mut Returns) {
+        self.follow_suspended(inner, returns);
         let Some(session) = &inner.session else {
             return;
         };
@@ -385,6 +386,25 @@ impl Engine {
             returns.rename(id, &aside);
             self.move_layout(inner, id, &aside);
             self.move_picks(inner, id, &aside);
+        }
+    }
+
+    /// Suspended passthrough means its camera by the ID that was picked, also once that is back
+    /// under another number. That ends when another camera of the stream returns on the picked one.
+    fn follow_suspended(&self, inner: &mut crate::engine::Inner, returns: &Returns) {
+        let routes = inner
+            .session
+            .as_ref()
+            .and_then(|session| session.rebind.as_ref());
+        let own = routes.and_then(|ctx| ctx.operator_active.as_ref());
+        let suspended = inner.intent.suspended_camera.as_ref();
+        let Some((own, camera)) = own.zip(suspended) else {
+            return;
+        };
+        let taken = returns.place_of(&camera.id).is_some_and(|id| id != own.id);
+        if taken && own.stable_id == stable_identity(camera) {
+            let (from, to) = (camera.id.clone(), own.id.clone());
+            self.move_picks(inner, &from, &to);
         }
     }
 }

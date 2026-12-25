@@ -294,6 +294,8 @@ fn backup_projection(
         super::output_size::limit_to_backup(&mut projection, mode.resolution).ok()?;
     }
     projection.input_id = Some(backup_id.to_string());
+    // Passthrough has one camera, so the operator's could not come back.
+    projection.video_passthrough = Some(cerastream_ipc::messages::VideoPassthrough::Off);
     if projection.orientation_owner.is_some() {
         projection.input_mode = None;
     }

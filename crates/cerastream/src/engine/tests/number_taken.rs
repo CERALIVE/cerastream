@@ -283,7 +283,7 @@ async fn a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one() {
 }
 
 /// The model and serial of A at `port`, listed under `id`.
-fn same_serial(id: &str, port: &str) -> DiscoveredDevice {
+pub(super) fn same_serial(id: &str, port: &str) -> DiscoveredDevice {
     let interface = root().join(format!("sys/devices/usb{}/{port}/{port}:1.0", &port[..1]));
     DiscoveredDevice {
         serial: Some("UVC_Camera_video2".into()),
@@ -907,6 +907,78 @@ async fn a_twin_that_returns_during_a_change_keeps_its_own_place() {
     }
 }
 
+/// The pick should be passed through and is lost. The stream adapts to a smaller backup, or an
+/// Apply asks for the size of that. The backup is encoded, so the pick still has its place and goes
+/// back on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_is_not_passed_through_in_place_of_the_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_is_not_passed_through_in_place_of_the_pick",
+    ) {
+        return;
+    }
+    for adapts in [true, false] {
+        goes_back_from_a_smaller_backup(adapts).await;
+    }
+}
+
+async fn goes_back_from_a_smaller_backup(adapts: bool) {
+    let fixture = Fixture::new();
+    let first = bench(fixture.root());
+    let engine = Arc::new(engine_with(&fixture, vec![first, smaller_backup()]));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+    params.input_id = Some(A.into());
+    params.resolution = Some("1920x1080".into());
+    params.framerate = Some(30.0);
+    params.failover_rate_policy = Some(cerastream_ipc::events::FailoverRatePolicy::Adapt);
+    let started = engine.start(params.clone()).await;
+    started.expect("the Start passes the pick through");
+    engine.force_known_good(params);
+    let smaller = || {
+        let smaller = serde_json::json!({"resolution": "852x480"});
+        engine.change_config(serde_json::from_value(smaller).unwrap())
+    };
+    // The pick is encoded in another size, so the backup is open too.
+    smaller().await.expect("the Apply runs");
+    unplug_a();
+    stops_sending(&engine, A);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, T, "the backup");
+    let later = Instant::now() + Duration::from_secs(600);
+    if adapts {
+        rebuild(&engine, Change::Apply).await;
+        engine.rate_adapt_tick_at(later);
+        run_queued(&engine).await;
+    } else {
+        smaller().await.expect("the Apply runs");
+    }
+    assert_eq!(on_air(&engine).1, T, "still the backup");
+
+    plug("5-1", "5", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial("/dev/video5", "5-1")]);
+    settle(&engine);
+    if adapts {
+        engine.rate_adapt_tick_at(later + Duration::from_secs(600));
+        let restores = engine.inner.lock().intent.pending.is_some();
+        assert!(restores, "the pick is back");
+        run_queued(&engine).await;
+    }
+    assert_eq!(on_air(&engine).1, "5-1", "the pick is on air");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// A camera of its own at T that sends 852x480.
+fn smaller_backup() -> DiscoveredDevice {
+    let entry = CapsEntry::new("video/x-h264")
+        .dims(852, 480)
+        .framerate("30/1");
+    let interface = plug(T, "8", "6", "K1L2M3N4O5", false);
+    discovered(A_NOW, T, &interface)
+        .with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
+        .with_caps_entries(vec![entry])
+}
+
 /// The backup sends a smaller picture, and the stream adapts to it once the pick is lost. The
 /// pick is still the operator's: from another port it goes back on air, before its lost twin,
 /// also if it is back just as the stream adapts or changes.
@@ -933,13 +1005,7 @@ async fn the_pick_goes_back_on_air_from_another_port_after_an_adaptation() {
         let twin = if pick == A { C } else { A };
         let fixture = Fixture::new();
         let first = bench(fixture.root());
-        let entry = CapsEntry::new("video/x-h264")
-            .dims(852, 480)
-            .framerate("30/1");
-        let interface = plug(T, "8", "6", "K1L2M3N4O5", false);
-        let backup = discovered(A_NOW, T, &interface)
-            .with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
-            .with_caps_entries(vec![entry]);
+        let backup = smaller_backup();
         plug("7-1", "7", "3", SERIAL, false);
         let cameras = vec![first, same_serial(C, "7-1"), backup];
         let engine = Arc::new(engine_with(&fixture, cameras));

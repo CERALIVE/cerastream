@@ -182,7 +182,11 @@ pub(super) struct Rebuild {
 impl Rebuild {
     /// For the stream that takes the place of the one `inner` has.
     pub(super) fn replacing(inner: &mut Inner) -> Self {
+        let renamed = inner.follow_stand_in();
+        let is_renamed = |id: &String| renamed.as_ref() == Some(id);
         inner.intent.own_ids = inner.own_ids();
+        let identities = &mut inner.intent.own_ids.identities;
+        identities.retain(|id, _| !is_renamed(id));
         let Some(session) = &inner.session else {
             return Self::default();
         };
@@ -190,12 +194,16 @@ impl Rebuild {
             let twins = &session.passthrough_twins;
             inner.intent.passthrough_twins.clone_from(twins);
         }
+        let mut lost = session.lost_cameras();
+        lost.retain(|(id, _)| !is_renamed(id));
+        let mut known: Vec<_> = inner.known_cameras(&[]).into_iter().cloned().collect();
+        known.retain(|camera| !is_renamed(&camera.id));
         let mut held = session.held_devices();
         held.extend(session.reopening_devices());
         Self {
-            lost: session.lost_cameras(),
+            lost,
             held,
-            known: inner.known_cameras(&[]).into_iter().cloned().collect(),
+            known,
             picked: inner.rebuild.picked.clone(),
             ..Self::default()
         }
