@@ -225,3 +225,41 @@ async fn replacement_can_itself_renumber_before_the_original_returns() {
     check(&engine, "rear", (1920, 1080)).await;
     engine.stop(None).await.unwrap();
 }
+
+/// Both cameras are lost and return with their numbers swapped. The turned picture belongs to
+/// the camera and not to its number, and so does the input the next change starts from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turned_camera_keeps_its_settings_when_two_lost_cameras_swap_numbers() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, _) = start_with(&fixture, "side", (1920, 1080)).await;
+    *engine.device_registry_guard() = registry_with_devices(vec![]);
+    engine.capture_rebind_tick();
+    *engine.device_registry_guard() = registry_with_devices(vec![
+        device("front", "serial-B", &[(1920, 1080)]),
+        device("side", "serial-A", &BOTH),
+    ]);
+    let lost = || {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let cameras = session.legs.iter().filter(|leg| leg.is_capture);
+        (cameras.count(), session.degraded_inputs.clone())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lost().0 < 2 {
+            engine.capture_rebind_tick();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("a camera did not return: {:?}", lost()));
+    assert!(lost().1.is_empty(), "still waits for {:?}", lost().1);
+    wait_pad(&engine, "side", (1080, 1920, 30.)).await;
+    wait_pad(&engine, "front", (1920, 1080, 30.)).await;
+    check(&engine, "side", (1080, 1920)).await;
+    apply(&engine, json!({"picture_shape":"vertical"})).await;
+    check(&engine, "side", (1080, 1920)).await;
+    engine.stop(None).await.unwrap();
+}

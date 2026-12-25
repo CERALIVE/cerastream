@@ -2391,7 +2391,9 @@ passthrough source absent, or rate adapted), `transition?: {kind, since_ms}`
 (suspend/resume/adapt/restore/safe_harbor),
 `active_source?: {input_id, width, height, framerate, retimed, rescaled}`,
 `retime?: {in, out, drop, duplicate}` (monotonic `videorate` counters), and
-`failover_rate_policy` (`retime`/`adapt`). Absence means legacy/unknown, **not**
+`failover_rate_policy` (`retime`/`adapt`). A lost camera whose ID passed to another one
+is listed in `degraded_inputs` by its serial or USB port until it returns. Absence means
+legacy/unknown, **not**
 normal; a standby report has no active source. Since 0.33.0 a standby report for
 a network input carries `network_auto_resume`: `true` when the engine brings the
 picture back by itself, `false` when the ingest has ended until the next Start. Absent

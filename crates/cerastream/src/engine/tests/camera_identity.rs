@@ -43,7 +43,7 @@ mod silent_resize;
 mod unplug_during_change;
 
 /// The serial both units report: plausible, and unique until the twin arrives.
-const SERIAL: &str = "A1B2C3D4E5";
+pub(super) const SERIAL: &str = "A1B2C3D4E5";
 pub(super) const A: &str = "/dev/video2";
 const C: &str = "/dev/video3";
 
@@ -199,7 +199,7 @@ fn root() -> PathBuf {
 
 /// A unit of the one model these tests use at `port`, in sysfs and on the bus, listed
 /// `first` or last. Returns its interface directory, where a node's class link points.
-fn plug(
+pub(super) fn plug(
     port: &'static str,
     busnum: &'static str,
     devnum: &'static str,
@@ -240,7 +240,7 @@ fn plug(
 
 /// Discovery's record of the unit behind `interface`, node `id`, with the attachment
 /// it verified there.
-fn discovered(id: &str, port: &str, interface: &Path) -> DiscoveredDevice {
+pub(super) fn discovered(id: &str, port: &str, interface: &Path) -> DiscoveredDevice {
     let root = root();
     let node = root
         .join("sys/class/video4linux")
@@ -2225,6 +2225,402 @@ fn an_idle_preview_opens_its_own_camera_or_nothing() {
         expected.push((case, outcome));
     }
     assert_eq!(outcomes, expected);
+}
+
+/// A pass brings a lost camera back, and only that one: not the camera that has its number,
+/// nor its twin. It keeps its route, so it comes back from the next loss too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_lost_camera_comes_back_beside_another_that_fits() {
+    if !in_own_process(
+        module_path!(),
+        "only_the_lost_camera_comes_back_beside_another_that_fits",
+    ) {
+        return;
+    }
+    const RENUMBERED: &str = "/dev/video5";
+    let serial = || Some("UVC_Camera_video2".to_string());
+    for (case, back_as, other_as) in [
+        ("another camera has its number", RENUMBERED, A),
+        ("its twin is plugged in", A, RENUMBERED),
+    ] {
+        let fixture = Fixture::new();
+        let engine = standing_by(&fixture).await;
+        let twin = back_as == A;
+        let usb = if twin { SERIAL } else { "K1L2M3N4O5" };
+        let back = DiscoveredDevice {
+            serial: serial(),
+            ..discovered(back_as, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"))
+        };
+        let other = DiscoveredDevice {
+            serial: serial().filter(|_| twin),
+            ..discovered(other_as, "8-1", &plug("8-1", "8", "6", usb, true))
+        };
+        *engine.device_registry_guard() = registry_with_devices(vec![other, back]);
+        let _clock = rebind_clock(&engine);
+        for loss in 1..=2 {
+            let opens = opened_ports().len();
+            recovery_pass(&engine);
+            assert_eq!(
+                (
+                    &opened_ports()[opens..],
+                    active_input(&engine).as_deref(),
+                    waiting(&engine).0
+                ),
+                (&[Some("5-1"); 2][..], Some(back_as), vec![]),
+                "{case}, loss {loss}"
+            );
+            let source = {
+                let inner = engine.inner.lock();
+                let session = inner.session.as_ref().unwrap();
+                let leg = session.legs.iter().find(|leg| leg.id == back_as).unwrap();
+                leg.elements[0].clone()
+            };
+            CaptureErrorRouter::live(Arc::clone(&engine.inner))
+                .route(Some(source.upcast_ref()), "read failed");
+        }
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A stream whose operator picked A, with all its `cameras` lost at once.
+async fn all_lost(fixture: &Fixture, cameras: &[DiscoveredDevice]) -> Engine {
+    let engine = engine_with(fixture, cameras.to_vec());
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.expect("the Start streams A");
+    for camera in cameras {
+        lose(&engine, &camera.id);
+    }
+    assert_eq!(waiting(&engine).0.len(), cameras.len());
+    engine
+}
+
+/// A and the spare C, both lost at once.
+async fn both_lost(fixture: &Fixture) -> (Engine, [DiscoveredDevice; 2]) {
+    let a = bench(fixture.root());
+    let c = discovered(C, "7-1", &plug("7-1", "7", "3", "Z9Y8X7W6V5", false));
+    let cameras = [a, c];
+    (all_lost(fixture, &cameras).await, cameras)
+}
+
+fn lose(engine: &Engine, id: &str) {
+    let source = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let leg = session.legs.iter().find(|leg| leg.id == id).unwrap();
+        leg.elements[0].clone()
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "read failed");
+}
+
+fn live_cameras(engine: &Engine) -> Vec<String> {
+    let inner = engine.inner.lock();
+    let legs = &inner.session.as_ref().expect("a live session").legs;
+    let cameras = legs.iter().filter(|leg| leg.is_capture);
+    cameras.map(|leg| leg.id.clone()).collect()
+}
+
+/// The stream stands in for a layout of `first` and `second`, which it goes back to later.
+fn store_layout(engine: &Engine, first: &str, second: &str) {
+    let layout = serde_json::json!({"secondary_input_id": second, "layout": "pip-top-right"});
+    let mut inner = engine.inner.lock();
+    let intended = inner.intent.intended.as_mut();
+    let intended = intended.expect("the stream's request");
+    intended.input_id = Some(first.into());
+    intended.composition = Some(serde_json::from_value(layout).unwrap());
+}
+
+fn stored_second(engine: &Engine) -> String {
+    let intended = engine.inner.lock().intent.intended.clone().unwrap();
+    intended.composition.unwrap().secondary_input_id
+}
+
+/// `camera`, still on its port, as discovery lists it under the number of `id`.
+fn numbered(camera: &DiscoveredDevice, id: &str) -> DiscoveredDevice {
+    let port = camera.physical_group_id.as_deref().unwrap();
+    let port = port.trim_start_matches("usb:");
+    let usb = format!("sys/devices/usb{}/{port}/{port}:1.0", &port[..1]);
+    DiscoveredDevice {
+        serial: camera.serial.clone(),
+        ..discovered(id, port, &root().join(usb))
+    }
+}
+
+/// A returns on the number of C, which is lost too. It is A all the same, whether C opens
+/// under its new number or not, and whether a new camera got A's number or not. C keeps its
+/// place in the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_camera_on_the_number_of_another_lost_one_comes_back() {
+    if !in_own_process(
+        module_path!(),
+        "a_lost_camera_on_the_number_of_another_lost_one_comes_back",
+    ) {
+        return;
+    }
+    const RENUMBERED: &str = "/dev/video5";
+    for (case, c_opens, new_camera) in [
+        ("C does not open", false, false),
+        ("C does not open, a new camera has A's number", false, true),
+        ("C opens, a new camera has A's number", true, true),
+        ("C opens", true, false),
+    ] {
+        let fixture = Fixture::new();
+        let (engine, [a, c]) = both_lost(&fixture).await;
+        let mut listed = vec![numbered(&a, C), numbered(&c, RENUMBERED)];
+        if new_camera {
+            let port = plug("8-1", "8", "6", "K1L2M3N4O5", true);
+            listed.push(DiscoveredDevice {
+                serial: Some("UVC_Camera_new".into()),
+                ..discovered(A, "8-1", &port)
+            });
+        }
+        if !c_opens {
+            a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+        }
+        *engine.device_registry_guard() = registry_with_devices(listed);
+        let clock = rebind_clock(&engine);
+        let opens = opened_ports().len();
+        for _ in 0..12 {
+            recovery_pass(&engine);
+            *clock.lock() += Duration::from_secs(35);
+        }
+        assert_eq!(active_input(&engine).as_deref(), Some(C), "{case}");
+        let opened = opened_ports()[opens..].to_vec();
+        assert!(!opened.contains(&Some("8-1")), "{case}: {opened:?}");
+        assert_eq!(waiting(&engine).0.len(), usize::from(!c_opens), "{case}");
+        if !c_opens {
+            plug("7-1", "7", "3", "Z9Y8X7W6V5", false);
+            recovery_pass(&engine);
+            assert!(waiting(&engine).0.is_empty(), "{case}: C is ready now");
+        }
+        assert_eq!(live_cameras(&engine), [C, RENUMBERED], "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Two cameras return with their numbers swapped. Neither waits for the other, and each is
+/// still the camera it was: A stays on air, now and after the next loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_lost_cameras_that_swapped_numbers_both_come_back() {
+    if !in_own_process(
+        module_path!(),
+        "two_lost_cameras_that_swapped_numbers_both_come_back",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, [a, c]) = both_lost(&fixture).await;
+    let listed = vec![numbered(&c, A), numbered(&a, C)];
+    *engine.device_registry_guard() = registry_with_devices(listed);
+    let clock = rebind_clock(&engine);
+    for round in 1..=2 {
+        for pass in 1..=4 {
+            recovery_pass(&engine);
+            let on_air = active_input(&engine);
+            assert_eq!(on_air.as_deref(), Some(C), "round {round}, pass {pass}");
+            assert!(waiting(&engine).0.is_empty(), "round {round}, pass {pass}");
+            *clock.lock() += Duration::from_secs(5);
+        }
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let ctx = session.rebind.as_ref().unwrap();
+        for (id, camera) in [(C, &a), (A, &c)] {
+            let own = cerastream_core::sources::stable_identity(camera);
+            assert_eq!(ctx.identities[id], own, "{id}");
+            let selected = ctx.builds[id].leg_build().selected == Some(id);
+            assert_eq!(selected, id == C, "the operator picked A, not {id}");
+        }
+        drop(inner);
+        if round == 1 {
+            for id in [C, A] {
+                lose(&engine, id);
+            }
+        }
+    }
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The stream stands in for a layout whose second camera is C, stored by its number. A has
+/// that number now, and the layout goes on with C and not with A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_layout_keeps_its_second_camera_when_another_gets_its_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_stored_layout_keeps_its_second_camera_when_another_gets_its_number",
+    ) {
+        return;
+    }
+    const RENUMBERED: &str = "/dev/video5";
+    let fixture = Fixture::new();
+    let (engine, [a, c]) = both_lost(&fixture).await;
+    store_layout(&engine, A, C);
+    let listed = vec![numbered(&a, C), numbered(&c, RENUMBERED)];
+    *engine.device_registry_guard() = registry_with_devices(listed);
+    let _clock = rebind_clock(&engine);
+    for _ in 0..2 {
+        recovery_pass(&engine);
+    }
+    assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
+    assert_eq!(stored_second(&engine), RENUMBERED);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The first camera of a stored layout is gone, and the stream shows the second one, A,
+/// alone. A and the spare C are lost, and only one of them opens again. That one goes on air
+/// under whatever number it has, and the layout goes on naming A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_that_stands_in_for_a_layout_shows_the_camera_that_opens() {
+    if !in_own_process(
+        module_path!(),
+        "a_stream_that_stands_in_for_a_layout_shows_the_camera_that_opens",
+    ) {
+        return;
+    }
+    const GONE: &str = "/dev/video9";
+    const RENUMBERED: &str = "/dev/video5";
+    for (case, a_is, c_is, a_opens, new_camera) in [
+        (
+            "C has A's number, A does not open",
+            RENUMBERED,
+            A,
+            false,
+            false,
+        ),
+        (
+            "A has C's number, C does not open",
+            C,
+            RENUMBERED,
+            true,
+            false,
+        ),
+        (
+            "the same, a new camera has A's number",
+            C,
+            RENUMBERED,
+            true,
+            true,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (engine, [a, c]) = both_lost(&fixture).await;
+        store_layout(&engine, GONE, A);
+        let mut listed = vec![numbered(&a, a_is), numbered(&c, c_is)];
+        if new_camera {
+            let port = plug("8-1", "8", "6", "K1L2M3N4O5", true);
+            listed.push(DiscoveredDevice {
+                serial: Some("UVC_Camera_new".into()),
+                ..discovered(A, "8-1", &port)
+            });
+        }
+        let silent = if a_opens { "7-1" } else { "5-1" };
+        a_on_the_bus(|units| units.retain(|unit| unit.port != silent));
+        *engine.device_registry_guard() = registry_with_devices(listed);
+        let clock = rebind_clock(&engine);
+        let opens = opened_ports().len();
+        for _ in 0..12 {
+            recovery_pass(&engine);
+            *clock.lock() += Duration::from_secs(35);
+        }
+        let (on_air, camera) = if a_opens { (a_is, &a) } else { (c_is, &c) };
+        assert_eq!(active_input(&engine).as_deref(), Some(on_air), "{case}");
+        assert_eq!(live_cameras(&engine), [on_air], "{case}");
+        let identity = {
+            let inner = engine.inner.lock();
+            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+            ctx.identities[on_air].clone()
+        };
+        let own = cerastream_core::sources::stable_identity(camera);
+        assert_eq!(identity, own, "{case}");
+        let opened = opened_ports()[opens..].to_vec();
+        assert!(!opened.contains(&Some("8-1")), "{case}: {opened:?}");
+        let still_away = waiting(&engine).0;
+        assert_eq!(still_away.len(), 1, "{case}: {still_away:?}");
+        let second = if a_opens { a_is } else { &still_away[0] };
+        assert_eq!(stored_second(&engine), second, "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Twins have one identity, and here both lost their numbers to other cameras. They still
+/// are two cameras that wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_twins_whose_numbers_are_taken_both_come_back() {
+    if !in_own_process(
+        module_path!(),
+        "lost_twins_whose_numbers_are_taken_both_come_back",
+    ) {
+        return;
+    }
+    const D: &str = "/dev/video4";
+    const E: &str = "/dev/video5";
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let twin = DiscoveredDevice {
+        serial: a.serial.clone(),
+        ..discovered(C, "6-1", &plug("6-1", "6", "9", SERIAL, false))
+    };
+    let d = discovered(D, "7-1", &plug("7-1", "7", "3", "Z9Y8X7W6V5", false));
+    let e = discovered(E, "8-1", &plug("8-1", "8", "6", "K1L2M3N4O5", false));
+    let cameras = [a, twin, d, e];
+    let engine = all_lost(&fixture, &cameras).await;
+    let [a, twin, d, e] = &cameras;
+    let listed = [(d, A), (e, C), (a, D), (twin, E)];
+    let listed = listed.map(|(camera, id)| numbered(camera, id));
+    *engine.device_registry_guard() = registry_with_devices(listed.to_vec());
+    let _clock = rebind_clock(&engine);
+    for _ in 0..3 {
+        recovery_pass(&engine);
+    }
+    assert!(waiting(&engine).0.is_empty(), "{:?}", waiting(&engine).0);
+    let mut live = live_cameras(&engine);
+    live.sort();
+    assert_eq!(live, [A, C, D, E]);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The twin is on air as the backup when A returns under another number. It is listed first
+/// and has A's identity, but it is not the camera that came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_camera_comes_back_beside_its_twin_on_air() {
+    if !in_own_process(
+        module_path!(),
+        "a_lost_camera_comes_back_beside_its_twin_on_air",
+    ) {
+        return;
+    }
+    const TWIN: &str = "/dev/video1";
+    const RENUMBERED: &str = "/dev/video5";
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let twin = DiscoveredDevice {
+        serial: a.serial.clone(),
+        ..discovered(TWIN, "6-1", &plug("6-1", "6", "9", SERIAL, true))
+    };
+    let engine = engine_with(&fixture, vec![twin.clone(), a.clone()]);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine.start(params).await.expect("the Start streams A");
+    *engine.device_registry_guard() = registry_with_devices(vec![twin.clone()]);
+    let source = {
+        let inner = engine.inner.lock();
+        let pipeline = &inner.session.as_ref().unwrap().pipeline;
+        pipeline.by_name(&capture_leg_element_name(A, 0)).unwrap()
+    };
+    CaptureErrorRouter::live(Arc::clone(&engine.inner))
+        .route(Some(source.upcast_ref()), "read failed");
+    assert_eq!(active_input(&engine).as_deref(), Some(TWIN));
+    let returned = DiscoveredDevice {
+        id: RENUMBERED.into(),
+        path: Some(RENUMBERED.into()),
+        ..a
+    };
+    *engine.device_registry_guard() = registry_with_devices(vec![twin, returned]);
+    let opens = opened_ports().len();
+    recovery_pass(&engine);
+    assert_eq!(opened_ports()[opens..], [Some("5-1"); 2]);
+    assert!(waiting(&engine).0.is_empty());
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// A lost camera whose node is gone rejoins on the first row discovery lists with its

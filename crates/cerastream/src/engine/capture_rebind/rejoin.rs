@@ -237,9 +237,13 @@ impl Engine {
                 return;
             };
             if crate::engine::capture::orientation::owns(&owner.id, &owner.identity, &job.device) {
-                owner.id.clone_from(&job.device.id);
-                if job.route_id != job.device.id && params.input_id.as_ref() == Some(&job.route_id)
-                {
+                // A camera that was set aside returns by its identity, not by its old number.
+                let known = [
+                    std::mem::replace(&mut owner.id, job.device.id.clone()),
+                    job.route_id.clone(),
+                ];
+                let input = params.input_id.as_ref();
+                if job.route_id != job.device.id && input.is_some_and(|id| known.contains(id)) {
                     params.input_id = Some(job.device.id.clone());
                 }
             }
@@ -303,36 +307,37 @@ impl Engine {
         self.known_good.lock().update_camera_bindings(follow);
     }
 
-    /// A layout gives each camera its place. When one it lost returns on the number of
-    /// another one it lost, the number is no longer the other one's: that one waits under
-    /// its identity instead, so that neither takes the other's place.
+    /// When a camera this stream lost returns on the number of another one it lost, the
+    /// number is no longer the other one's: that one waits under its identity instead, and
+    /// the layouts that name it follow. So each comes back as itself and in its own place,
+    /// whether the other one does or not.
     pub(super) fn set_aside_taken(
         &self,
         inner: &mut crate::engine::Inner,
         present: &[DiscoveredDevice],
     ) {
-        let intended = inner.intent.intended.as_ref();
-        if intended.is_none_or(|params| params.composition.is_none()) {
-            return;
-        }
-        let Some(session) = inner.session.as_ref() else {
+        let Some(waiting) = inner.session.as_ref().map(Session::lost_cameras) else {
             return;
         };
-        let waiting: Vec<_> = session
-            .degraded_inputs
-            .iter()
-            .map(|id| (id.clone(), session.remembered_identity(id)))
-            .collect();
-        let taken = waiting.iter().filter_map(|(id, own)| {
-            let row = present.iter().find(|row| &row.id == id)?;
-            let taken = taken_by_another(&stable_identity(row), own, &waiting);
-            (taken && !session.picture.removals.holds(id)).then_some((id, own.as_ref()?))
-        });
-        for (id, identity) in taken.collect::<Vec<_>>() {
-            if let Some(session) = inner.session.as_mut() {
-                session.rename_waiting(id, identity);
+        for (id, own) in &waiting {
+            let taken = present
+                .iter()
+                .any(|row| row.id == *id && taken_by_another(&stable_identity(row), own, &waiting));
+            let Some(identity) = own.as_ref().filter(|_| taken) else {
+                continue;
+            };
+            let session = inner.session.as_mut();
+            let Some(session) = session.filter(|session| !session.picture.removals.holds(id))
+            else {
+                continue;
+            };
+            // Twins have one identity, and each keeps its own place in the line.
+            let mut aside = identity.clone();
+            while session.degraded_inputs.contains(&aside) {
+                aside.push('\'');
             }
-            self.move_layout(inner, id, identity);
+            session.rename_waiting(id, &aside);
+            self.move_layout(inner, id, &aside);
         }
     }
 }
@@ -355,7 +360,12 @@ impl CaptureRebindCtx {
         let Some(owner) = build.overrides.camera.as_ref() else {
             return;
         };
-        if degraded.contains(&owner.id) {
+        // A camera that was set aside waits under its identity.
+        let waits = |id: &String| {
+            let key = self.capture_keys.get(id);
+            *id == owner.id || (owner.identity.is_some() && key == Some(&owner.identity))
+        };
+        if degraded.iter().any(waits) {
             return;
         }
         let mut matches = present

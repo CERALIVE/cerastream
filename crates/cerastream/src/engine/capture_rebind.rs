@@ -844,8 +844,10 @@ impl Engine {
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
+            // A camera that has a leg is no lost one's return, though a twin's identity fits.
             let present_identity: Vec<(String, Option<String>)> = present
                 .iter()
+                .filter(|d| session.legs.iter().all(|leg| leg.id != d.id))
                 .map(|d| (d.id.clone(), stable_identity(d)))
                 .collect();
             for device in &present {
@@ -879,9 +881,6 @@ impl Engine {
                 let Some(device) = present.iter().find(|d| d.id == rj.present_id) else {
                     continue;
                 };
-                if session.legs.iter().any(|leg| leg.id == device.id) {
-                    continue;
-                }
                 let route_id = rj
                     .cleared_degraded_id
                     .as_deref()

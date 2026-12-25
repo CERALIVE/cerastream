@@ -999,6 +999,16 @@ self-release schedule.
 
 Rejoin routes that resolve to the same present device produce one job
 (`dedupe_rejoins`), so a renumbered device with two stale routes is probed once.
+Nor does one lost camera get two jobs (`plan_rejoins`). It has one place in the program:
+in a composition that is one compositor pad, and requesting it a second time returns an
+invalid pad. The row with its ID and its identity wins, then a row with its identity
+under a new ID, and the row that only has its ID replaces it when no row has its
+identity. A camera that has a leg is never a lost one's return, not even its twin.
+When one lost camera returns on the number of another lost one, that other one waits
+under its identity instead (`Engine::set_aside_taken`), and `degraded_inputs` names it
+by that until it returns. So both come back as themselves: also when only one of them
+opens, when their numbers are swapped, and when a new camera took the first one's number.
+Only making the number wait would leave two swapped cameras waiting for each other.
 An old renumbered route is retained in `degraded_inputs` through its probe and
 cleared only at a successful commit; clearing it first meant a failed probe could
 never be planned again. The same commit moves a layout's `secondary_input_id`, and its
@@ -1007,8 +1017,8 @@ primary (`input_id`), to the new ID, in the live session and in every stored
 suspend after the loss of the primary asks for a camera that is gone, and a primary
 that returned is opened while its layout stays down.
 
-A number is matched before an identity, so another camera that gets a lost one's number
-takes its place. This is intended: the stream gets its picture back from whatever camera
+Another camera that gets a lost one's number takes its place, unless the lost one is
+listed too. This is intended: the stream gets its picture back from whatever camera
 is plugged in. It holds for a layout too, before and after its stand-in stream starts, and
 with both cameras lost: when the first camera is unplugged and a third one gets its
 number, the layout comes back with the third one as its primary. The first camera is then
@@ -1016,12 +1026,11 @@ no longer waited for. Back under another number, it stays off air until the oper
 it. A twin that reports the lost camera's serial is taken for that camera, even if it was
 plugged in all along. Any other camera on a number nobody lost takes no place.
 
-Two cameras of one layout never take each other's place. When one lost camera returns on
-the number of another lost one, that other one waits under its identity instead
-(`Engine::set_aside_taken`). Until it returns, `degraded_inputs` names it by that, and so
-does `active_input` if it is the primary of a layout whose stand-in stream has not started
-yet. Without this the two would trade places, or the stored layout would name one number
-for both.
+Two cameras of one layout never take each other's place either. A layout names its cameras
+by number, so every live or stored one follows a camera that `set_aside_taken` renames.
+`active_input` then names it by its identity too, if it is the primary of a layout whose
+stand-in stream has not started yet. Without this the two would trade places, or the stored
+layout would name one number for both.
 
 The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 (3000 ms) of continuous stability since its commit, checked every tick, while
