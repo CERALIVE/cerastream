@@ -13,6 +13,8 @@ mod encode;
 mod graph;
 #[path = "real_pipewire/handover.rs"]
 mod handover;
+#[path = "real_pipewire/microphone.rs"]
+mod microphone;
 #[path = "real_pipewire/session.rs"]
 pub mod session;
 
@@ -74,7 +76,7 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
             source_group: false,
         },
         |session| {
-            let (capture, program, delivered_age) = engine_capture();
+            let (capture, program, delivered_age) = engine_capture("cerastream-test-source");
             capture.play();
             program.play();
             session.graph.wait_running();
@@ -213,7 +215,7 @@ fn capture() -> Pipeline {
     pipeline
 }
 
-fn engine_capture() -> (Pipeline, Pipeline, mpsc::Receiver<gst::ClockTime>) {
+fn engine_capture(target: &str) -> (Pipeline, Pipeline, mpsc::Receiver<gst::ClockTime>) {
     gst::init().expect("GStreamer");
     let program = Pipeline(gst::Pipeline::new());
     audio_bridge::fix_clock(&program.0);
@@ -248,7 +250,7 @@ fn engine_capture() -> (Pipeline, Pipeline, mpsc::Receiver<gst::ClockTime>) {
         .unwrap();
     apply_properties(
         &source,
-        &audio_capture_source(AudioBackend::Pipewire, "cerastream-test-source"),
+        &audio_capture_source(AudioBackend::Pipewire, target),
     )
     .unwrap();
     audio_bridge::attach_capture(&capture.0, &source, &input).unwrap();
