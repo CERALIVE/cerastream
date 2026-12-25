@@ -46,6 +46,11 @@ pub(super) mod rebind;
 pub(super) use fence::{Fence, Opening};
 use graph::{CaptureOpen, Leg, MixGraph};
 
+/// How much longer the mixer waits for a packet than its sources ask for. Without it, a
+/// packet that starts at the end of the mixer's 10 ms is let go by its capture's switch in
+/// the same moment the mixer goes on, and loses its first samples.
+const MIXER_GRACE_NS: u64 = 10_000_000;
+
 #[derive(Clone)]
 pub(super) struct ProgramAudioMix {
     pub input_ids: Vec<String>,
@@ -594,6 +599,9 @@ fn build_program_mix(
         // A live delay segment must not also release a hidden timestamp discontinuity.
         mixer
             .set_property_checked("discont-wait", 0u64)
+            .map_err(property_error)?;
+        mixer
+            .set_property_checked("latency", MIXER_GRACE_NS)
             .map_err(property_error)?;
         let caps = named("capsfilter", &format!("a_mix_caps_{track}"))?;
         set_caps(&caps)?;
