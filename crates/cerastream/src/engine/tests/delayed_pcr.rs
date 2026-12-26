@@ -1,20 +1,88 @@
 use super::*;
 use crate::engine::bitrate_bounds::MAX_BITRATE_CEILING_KBPS;
 use crate::engine::catchup::window_bytes;
-use parking_lot::Mutex;
+use cerastream_transport::PAYLOAD_FULL;
+use parking_lot::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// How long the camera waits for a picture to be taken. What takes longer is a fault, not a
+/// busy computer, and the camera then runs on.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+static RECEIVER: Mutex<Option<Arc<Receiver>>> = Mutex::new(None);
 
 #[derive(Default)]
 struct Receiver {
     bytes: Mutex<Vec<u8>>,
+    /// How many of them are the camera's, without what the stream wraps around them.
+    pictures: AtomicUsize,
+    arrived: Condvar,
+    /// The stream is connected, and the camera has not run out of [`PATIENCE`].
+    pacing: AtomicBool,
     sound: tokio::sync::Notify,
     first: tokio::sync::Notify,
 }
 
+impl Receiver {
+    /// The muxer keeps the last bytes until they fill a payload.
+    fn received(&self, size: usize) -> bool {
+        self.pictures.load(Ordering::Relaxed) + PAYLOAD_FULL >= size
+    }
+
+    fn await_pictures(&self, size: usize) {
+        let deadline = std::time::Instant::now() + PATIENCE;
+        let mut bytes = self.bytes.lock();
+        while self.pacing.load(Ordering::Relaxed) && !self.received(size) {
+            if self.arrived.wait_until(&mut bytes, deadline).timed_out() {
+                self.pacing.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Holds each picture of the stream until the receiver has the ones before it. At 100 Mb/s the
+/// ring holds 50 ms, one and a half pictures, and a busy computer can keep the sender from
+/// running for longer than that.
+pub(super) fn pace(camera: &gst::GhostPad) {
+    let Some(receiver) = RECEIVER.lock().clone() else {
+        return;
+    };
+    let sent = AtomicUsize::new(0);
+    camera
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let size = info.buffer().unwrap().size();
+            receiver.await_pictures(sent.fetch_add(size, Ordering::Relaxed));
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+}
+
+/// What this packet carries of a picture.
+fn picture(packet: &[u8; 188]) -> &[u8] {
+    if packet[2] != 65 || packet[3] & 16 == 0 {
+        return &[];
+    }
+    let mut offset = if packet[3] & 32 == 0 {
+        4
+    } else {
+        5 + usize::from(packet[4])
+    };
+    if packet[1] & 64 != 0 {
+        offset += 9 + usize::from(packet[offset + 8]);
+    }
+    &packet[offset..]
+}
+
 impl Transport for Receiver {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
+        self.pacing.store(true, Ordering::Relaxed);
         Ok(())
     }
-    fn stop(&self) {}
+    fn stop(&self) {
+        let _bytes = self.bytes.lock();
+        self.pacing.store(false, Ordering::Relaxed);
+        self.arrived.notify_all();
+    }
     fn stats(&self) -> Result<TransportStats, TransportError> {
         Ok(TransportStats::default())
     }
@@ -24,7 +92,11 @@ impl Transport for Receiver {
             self.first.notify_one();
         }
         received.extend_from_slice(bytes);
-        if bytes.as_chunks::<188>().0.iter().any(|p| p[2] == 66) {
+        let packets = bytes.as_chunks::<188>().0;
+        let pictures = packets.iter().map(|packet| picture(packet).len()).sum();
+        self.pictures.fetch_add(pictures, Ordering::Relaxed);
+        self.arrived.notify_all();
+        if packets.iter().any(|p| p[2] == 66) {
             self.sound.notify_one();
         }
         Ok(bytes.len())
@@ -78,6 +150,7 @@ async fn start(recording: Recording, ceiling: u32) {
     CAMERA.lock().as_mut().unwrap().recorded = Some(recording.clone());
     let receiver = Arc::new(Receiver::default());
     fixture.set_transport(&mut engine, receiver.clone());
+    *RECEIVER.lock() = Some(receiver.clone());
     let mut request = start_params(Some("rear"));
     request.bitrate.max_bitrate = ceiling;
     request.audio = Some(
@@ -124,6 +197,8 @@ async fn start(recording: Recording, ceiling: u32) {
         .stats();
     assert_eq!(stats.dropped_unsent, 0);
     assert_eq!(stats.skip_to_live, 0);
+    let paced = receiver.pacing.load(Ordering::Relaxed);
+    assert!(paced, "a picture waited a second for the sender");
     engine.stop(None).await.unwrap();
     let sent = receiver.bytes.lock();
     if ceiling == 2000 {
@@ -141,21 +216,10 @@ async fn start(recording: Recording, ceiling: u32) {
     }
     let mut frame = Vec::new();
     for packet in packets {
-        if packet[2] != 65 || packet[3] & 16 == 0 {
-            continue;
+        if packet[2] == 65 && packet[1] & 64 != 0 && !frame.is_empty() {
+            break;
         }
-        let mut offset = if packet[3] & 32 == 0 {
-            4
-        } else {
-            5 + usize::from(packet[4])
-        };
-        if packet[1] & 64 != 0 {
-            if !frame.is_empty() {
-                break;
-            }
-            offset += 9 + usize::from(packet[offset + 8]);
-        }
-        frame.extend_from_slice(&packet[offset..]);
+        frame.extend_from_slice(picture(packet));
     }
     let first = recording.1[0].map_readable().unwrap();
     let coded = first

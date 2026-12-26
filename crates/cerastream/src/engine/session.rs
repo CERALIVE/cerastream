@@ -114,6 +114,11 @@ impl ResolvedEncode {
             .map(Arc::as_ref)
             .or(self.safety.kept.as_deref())
     }
+
+    pub(super) fn network_reader(&self, asked: InputKind) -> Result<InputKind, EngineError> {
+        let cancel = self.safety.cancel.clone();
+        super::network::gateway::reader_for(asked, self.capture_release(), cancel)
+    }
 }
 
 /// Resolve the field-driven encode graph for a `start` request: reverse-map the

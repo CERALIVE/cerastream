@@ -1,10 +1,10 @@
 //! A one-picture input graph. No decoder, converter, clocked output or audio.
 use super::{frame, measure::CLOSE, Size};
 use crate::engine::{
-    capture::{hdmi_capture_route, hdmirx, HdmiCaptureRoute},
+    capture::{hdmi_capture_route, hdmirx, orientation::ExactMode, HdmiCaptureRoute},
     encode::{link, make, make_from_spec, property_error},
     mic_routes::CaptureRelease,
-    network,
+    network::{self, late_h265::LateH265},
     platform_plan::PlatformPlan,
     probe::run_video_probe,
 };
@@ -17,11 +17,32 @@ use std::time::{Duration, Instant};
 
 const MISSING: EngineError = EngineError::NoPictureToMatch;
 
+enum Seen {
+    Picture(Size),
+    /// The publisher came just now, and its video is only there over SRT.
+    LateH265,
+}
+
 pub(super) fn read(
     plan: PlatformPlan,
     input: super::measure::Input,
     owner: &CaptureRelease,
 ) -> Result<Size, EngineError> {
+    let mut kind = network::gateway::reader_for(input.kind, Some(owner), owner.cancel())?;
+    loop {
+        match read_from(plan, kind, input.exact, owner)? {
+            Seen::Picture(size) => return Ok(size),
+            Seen::LateH265 => kind = network::gateway::OVER_SRT,
+        }
+    }
+}
+
+fn read_from(
+    plan: PlatformPlan,
+    kind: InputKind,
+    exact: Option<ExactMode>,
+    owner: &CaptureRelease,
+) -> Result<Seen, EngineError> {
     owner.admit()?;
     let pipeline = gst::Pipeline::new();
     let caps = "video/x-raw;image/jpeg;video/x-h264,stream-format=byte-stream,alignment=au;video/x-h265,stream-format=byte-stream,alignment=au"
@@ -32,13 +53,12 @@ pub(super) fn read(
         .max_buffers(1)
         .build();
     pipeline.add(&sink).map_err(|_| MISSING)?;
-    let kind = input.kind;
     match kind {
         InputKind::SrtIngest { .. } | InputKind::RtmpLocalhost => {
             network_input(&pipeline, &kind, &sink)?;
         }
         _ => {
-            let specs = camera_specs(plan, kind, input.exact)?;
+            let specs = camera_specs(plan, kind, exact)?;
             let mut previous = None;
             for spec in specs {
                 let element = make_from_spec(&spec)?;
@@ -55,16 +75,19 @@ pub(super) fn read(
     let until = owner.deadline(Duration::from_secs(4) + CLOSE);
     let left = move || until.saturating_duration_since(Instant::now() + CLOSE);
     let cancel = owner.cancel();
+    let mut late = LateH265::of(&pipeline);
     run_video_probe(&pipeline, Some(owner), move |pipeline| {
         pipeline.set_state(gst::State::Playing).ok()?;
         while !left().is_zero() && cancel.as_ref().is_none_or(|c| c.check().is_ok()) {
             let wait = left().min(Duration::from_millis(20));
             if let Some(sample) = sink.try_pull_sample(gst::ClockTime::try_from(wait).ok()?) {
                 if let Some(size) = frame::aspect(sample.caps()?, sample.buffer()?) {
-                    return Some(size);
+                    return Some(Seen::Picture(size));
                 }
             } else if sink.is_eos() {
                 break;
+            } else if late.as_mut().is_some_and(LateH265::published) {
+                return Some(Seen::LateH265);
             }
         }
         None
@@ -75,7 +98,7 @@ pub(super) fn read(
 fn camera_specs(
     plan: PlatformPlan,
     kind: InputKind,
-    exact: Option<crate::engine::capture::orientation::ExactMode>,
+    exact: Option<ExactMode>,
 ) -> Result<Vec<ElementSpec>, EngineError> {
     if let (HdmiCaptureRoute::Hdmirx, InputKind::HdmiV4l2 { device }) =
         (hdmi_capture_route(plan, &kind), &kind)

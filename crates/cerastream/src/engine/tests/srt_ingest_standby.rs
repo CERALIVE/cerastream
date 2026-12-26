@@ -316,13 +316,18 @@ pub(super) fn params(pipeline: &str) -> StartParams {
 
 /// Runs `test` again in a process of its own, for what changes GStreamer's registry.
 fn in_own_process(test: &str) -> bool {
+    alone(&format!("engine::srt_ingest_standby_tests::{test}"))
+}
+
+/// The same for a test of any module, by its full name.
+pub(super) fn alone(test: &str) -> bool {
     const ALONE: &str = "CERASTREAM_TEST_ALONE";
     if std::env::var_os(ALONE).is_some() {
         return false;
     }
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--nocapture"])
-        .arg(format!("engine::srt_ingest_standby_tests::{test}"))
+        .arg(test)
         .env(ALONE, "1")
         .status()
         .unwrap();

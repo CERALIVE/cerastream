@@ -5,8 +5,8 @@ use cerastream_core::preview::AudioLevel;
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
-    BalancerAlgorithm, GetAudioMixResult, SetAudioMixParams, SetAudioMixResult, StreamState,
-    SwitchAudioResult,
+    BalancerAlgorithm, GetAudioMixResult, MeterTarget, SetAudioMixParams, SetAudioMixResult,
+    StreamState, SwitchAudioResult,
 };
 use gst::prelude::*;
 use gstreamer as gst;
@@ -35,6 +35,13 @@ impl Live {
         let bus = cerastream_ipc::EventBus::new();
         let events = bus.subscribe();
         h.engine.set_bus(bus);
+        // The cards are invented. Without this the idle meter would ask the host's PipeWire for
+        // them, and a refusal there can hold up the levels a test reads for over a second.
+        h.engine.audio_meter.lock().set_targets(&[MeterTarget {
+            input_id: "idle".into(),
+            device: "embedded".into(),
+            backend: None,
+        }]);
         let backend = if on_pipewire() {
             cerastream_core::config::AudioBackend::Pipewire
         } else {

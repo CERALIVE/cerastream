@@ -252,10 +252,11 @@ async fn audio_mix_live_applied_values_survive_reconnect_and_rebuild() {
 
 #[tokio::test]
 async fn audio_mix_live_events_keep_track_one_and_each_input_distinct() {
-    let mut live = Live::new(json!({"inputs": [
+    let audio = json!({"inputs": [
         {"input_id": "hw:CARD=A", "tracks": [1], "gain_db": -20.0},
         {"input_id": "hw:CARD=B", "tracks": [2]}
-    ]}));
+    ]});
+    let mut live = Live::on(Harness::first_leg_on_time(audio.clone()), audio);
     let event = live.event(|event| {
         matches!(event, Event::AudioLevel { inputs, .. }
         if inputs.len() == 2)

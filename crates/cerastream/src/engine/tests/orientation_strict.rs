@@ -20,6 +20,8 @@ pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
 static OWN: OnceLock<&[(u32, u32)]> = OnceLock::new();
+/// One more size of that camera, only at a frame rate that cannot be set.
+static ODD: OnceLock<(u32, u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn native(id: &str) -> String {
@@ -27,6 +29,11 @@ pub(super) fn native(id: &str) -> String {
         return sizes
             .iter()
             .map(|(w, h)| format!("image/jpeg,width={w},height={h},framerate=30/1"))
+            .chain(
+                ODD.get().map(|(w, h, fps)| {
+                    format!("image/jpeg,width={w},height={h},framerate={fps}/1")
+                }),
+            )
             .collect::<Vec<_>>()
             .join(";");
     }

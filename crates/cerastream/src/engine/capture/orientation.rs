@@ -6,7 +6,7 @@ use cerastream_core::graph::{
     Framerate, Overrides, Resolution,
 };
 use cerastream_core::sources::{
-    is_uvc_compressed, probe_deliverable_modes, stable_identity, DeliverableModes,
+    is_uvc_compressed, probe_deliverable_modes, stable_identity, CapsEntry, DeliverableModes,
     DiscoveredDevice, InputKind,
 };
 use cerastream_hal::HardwareKind;
@@ -290,7 +290,7 @@ pub(crate) fn configure(
         // An input with no usable kind is refused where it is opened.
         return Ok(own.and_then(|device| {
             let kind = camera_kind(platform, params, device, request).ok()??;
-            own_mode(device, &kind, request)
+            own_mode(platform, device, &kind, request)
         }));
     }
     let mut owner = match &params.orientation_owner {
@@ -368,25 +368,34 @@ pub(crate) fn target_mode(
 /// one with only 4:3 sizes. Asking it for the size that is set could only fail. `None` for any
 /// other camera, which is asked for exactly that size.
 pub(crate) fn own_mode(
+    platform: HardwareKind,
     device: &DiscoveredDevice,
     kind: &InputKind,
     request: &Overrides,
 ) -> Option<ExactMode> {
-    own_size(device, media(kind)?, request, probe_deliverable_modes)
+    let mode = own_size(device, media(kind)?, request, probe_deliverable_modes)?;
+    // Without bars the picture would be stretched, so the camera is refused instead.
+    output_size::available(platform).then_some(mode)
 }
 
 /// Whether `device` lists sizes in this format, but none that a stream can be set to.
 fn lacks_standard_sizes(device: &DiscoveredDevice, media: &str) -> bool {
     let camera = preview_publish::idle_camera(device, |_| DeliverableModes::Unknown);
-    let mut sizes = camera
+    let mut modes = camera
         .caps_entries
         .iter()
         .filter(|entry| entry.media_type == media)
-        .map(|entry| entry.width.zip(entry.height))
         .peekable();
-    // A size that is not spelled out can be a standard one.
-    sizes.peek().is_some()
-        && sizes.all(|size| size.is_some_and(|s| RESOLUTIONS.iter().all(|r| r.dims() != s)))
+    // The encoder dialog does not offer a size at a rate that cannot be set, such as 15 fps.
+    let settable = |rate: &String| rate_value(rate).is_some_and(|f| framerate_from_wire(f).is_ok());
+    let standard = |mode: &CapsEntry| match mode.width.zip(mode.height) {
+        Some(size) => {
+            RESOLUTIONS.iter().any(|r| r.dims() == size) && mode.framerates.iter().any(settable)
+        }
+        // A size that is not spelled out can be a standard one.
+        None => true,
+    };
+    modes.peek().is_some() && !modes.any(standard)
 }
 
 fn own_size(
@@ -397,6 +406,13 @@ fn own_size(
 ) -> Option<ExactMode> {
     let asked = request.resolution?;
     if !lacks_standard_sizes(device, media) {
+        return None;
+    }
+    // With no rate set, a camera that has the size that is set can send it at any rate.
+    let is_asked = |entry: &CapsEntry| {
+        entry.media_type == media && entry.width.zip(entry.height) == Some(asked.dims())
+    };
+    if request.framerate.is_none() && device.caps_entries.iter().any(is_asked) {
         return None;
     }
     // A camera that is too large at every size is opened at the nearest and scaled down.

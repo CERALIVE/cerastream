@@ -325,12 +325,16 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 <a id="camera-own-size"></a>
 The selected USB camera is opened at exactly `resolution`, and refused if it
 lacks that size. A camera with none of the five sizes in its capture format, such
-as one with only 4:3 sizes, is opened at a size of its own instead. Each of its
+as one with only 4:3 sizes, is opened at a size of its own instead. A size that it
+has only at rates that cannot be set, such as 15 fps, does not count as one of the
+five, unless it is `resolution` and no `framerate` is set. Each of its
 sizes counts as the largest preset its shorter side reaches: 1440x1080 and
 1600x1200 as 1080p, 1280x960 as 720p, anything below 480 lines as 480p. The engine
 takes the largest one that counts as `resolution` or less, else the nearest above.
 `framerate` must still match a rate the camera has. The picture is fitted into
 `resolution` without stretching it, or the output follows it with `match-feed`.
+That requires a converter with fit support, as `picture-shape` does. With an older
+one the camera is refused at a size it lacks.
 `active_encode.capture.active_source` reports the camera's own size, with
 `rescaled` false. A backup camera does not get this. Host-tested only.
 
@@ -1509,7 +1513,8 @@ value, distinct from `decoder` (the runtime GStreamer decode *element* name, e.g
   mapping, seeded at session build.
 - **Network leg** (RTMP / SRT): from the demuxed / pre-decode caps at pad-link time.
   RTMP `flvdemux` exposes the ENCODED video pad directly, so its caps are read at
-  `pad-added`. So does the SRT leg's `tsdemux`. Because the caps resolve only after the
+  `pad-added`. So does the SRT leg's `tsdemux`, which also reads H.265 published over RTMP.
+  Because the caps resolve only after the
   publisher connects — possibly after the initial streaming status — the engine holds
   `input_codec` as session-level state and publishes exactly ONE fresh streaming status the first
   time the caps resolve (event-driven self-repair, not a periodic tick). An SRT input
@@ -2413,7 +2418,9 @@ legacy/unknown, **not**
 normal; a standby report has no active source. Since 0.33.0 a standby report for
 a network input carries `network_auto_resume`: `true` when the engine brings the
 picture back by itself, `false` when the ingest has ended until the next Start. Absent
-means the standby is not about a network input, or an older engine. Capture causes reuse the existing
+means the standby is not about a network input, or an older engine. An `rtmp` stream whose
+publisher sends H.265 is read over SRT and reports, resumes and refuses a change like an
+`srt` one. Capture causes reuse the existing
 `CaptureCause` vocabulary without adding an error code or enum value.
 
 The three request surfaces gain optional `failover_rate_policy`: absent on `start`

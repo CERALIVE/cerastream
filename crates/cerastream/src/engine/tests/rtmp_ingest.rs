@@ -23,6 +23,9 @@ use crate::engine::srt_ingest_standby_tests::{params, NullTransport};
 use crate::engine::{Engine, LEG_B, STANDBY_LEG_ID};
 use serde_json::json;
 
+#[path = "rtmp_h265.rs"]
+pub(in crate::engine) mod h265;
+
 /// Upper bound for an event that must happen; never a delay.
 const BOUND: Duration = Duration::from_secs(30);
 const VIDEO: u8 = 9;
@@ -359,17 +362,19 @@ fn a_reader_given_up_while_the_gateway_stalls_leaves_nothing_open() {
     }
 }
 
-/// A Stop can come while the source is still connecting.
+/// A Stop can come while the source is still connecting, and whoever stopped it need not wait
+/// for that connection.
 #[test]
 fn a_connection_made_after_the_hang_up_ends_at_once() {
     gst::init().unwrap();
     let (listener, port) = gateway();
     let source = gst::ElementFactory::make("rtmp2src")
         .property("port", i32::from(port))
+        // Its own timeout would end the connection too, but only while the source runs.
+        .property("timeout", 0u32)
         .build()
         .unwrap();
-    let line = super::rtmp_line::Line::of(&source);
-    line.hang_up();
+    super::rtmp_line::Line::of(&source).hang_up();
     source.set_state(gst::State::Paused).unwrap();
     let (mut made, _) = listener.accept().unwrap();
     made.set_read_timeout(Some(BOUND)).unwrap();
