@@ -22,6 +22,25 @@ grep -Fq 'packaging/copyright=/usr/share/doc/cerastream/copyright' "${workflow}"
 grep -Fq "cp LICENSE NOTICE \"tarball/cerastream-\${VERSION}/\"" "${workflow}"
 grep -Fq "packaging/copyright > \"tarball/cerastream-\${VERSION}/copyright\"" "${workflow}"
 grep -q 'relay_protocol = "srtla"' "${config}"
-grep -Fq -- '--depends "gstreamer1.0-libuvcsrc"' "${workflow}"
+# With the camera plugin 2026.9.0, a start on a camera that answers nothing never
+# returns, so the package refuses it. A test package of the plugin's main, a beta and
+# the next release must still install.
+read -r relation floor < <(sed -nE \
+  's/^ *--depends "gstreamer1\.0-libuvcsrc \((.+)\)" \\$/\1/p' "${workflow}") || {
+  echo 'the engine package names no camera plugin version' >&2
+  exit 1
+}
+for refused in 2026.8.0 2026.9.0; do
+  if dpkg --compare-versions "${refused}" "${relation}" "${floor}"; then
+    echo "the engine package accepts the camera plugin ${refused}" >&2
+    exit 1
+  fi
+done
+for accepted in 2026.9.0+test14.85b27eef 2026.12.1-beta.1 2026.12.0; do
+  if ! dpkg --compare-versions "${accepted}" "${relation}" "${floor}"; then
+    echo "the engine package refuses the camera plugin ${accepted}" >&2
+    exit 1
+  fi
+done
 grep -Fq 'dpkg --ignore-depends=libsrt1.5-ceralive,gstreamer1.0-libuvcsrc -i' \
   "${root}/tests/ci/deb-install-smoke.sh"

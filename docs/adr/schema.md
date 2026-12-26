@@ -308,7 +308,10 @@ at a rate that can be set, each mode counts as the size its shorter side reaches
 With `source_orientation`, the camera it was sent for offers every size that one
 of its modes in that orientation fits into. That default sets the encode size
 only: the camera is opened as with no `resolution`, so it never turns
-passthrough off and never selects a camera mode. Safe harbor's black standby
+passthrough off and never selects a camera mode. The exception is
+`source_orientation` or a `match-feed` shape, where the default can change whether
+passthrough applies; with `source_orientation` it also picks the camera mode. Safe
+harbor's black standby
 keeps that size. The test pattern, and a network source its platform does not
 advertise, encode 640x480. An absent `framerate` encodes
 30 fps on every source; `sources[].default_framerate` does not change it.
