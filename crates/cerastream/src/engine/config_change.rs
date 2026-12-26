@@ -1044,20 +1044,6 @@ impl Engine {
             .await
     }
 
-    /// Run-loop tick: promote a pending candidate once the LIVE session has
-    /// satisfied the same outcome gate a config change uses.
-    ///
-    /// This is what gives a plain `start` a rollback target without making `start`
-    /// itself block on the gate — the alternative would add the gate window to every
-    /// start latency, for a value only `change-config` ever reads.
-    pub fn known_good_tick(&self) {
-        // Leave gate samples and candidate promotion on the same lifecycle turn.
-        let Some(_lifecycle) = self.lifecycle.try_lock_quiet() else {
-            return;
-        };
-        self.confirm_live_candidate();
-    }
-
     /// Test seam: hold a verdict for a change driven without `change-config`'s
     /// claim, admitted as the claim section admits one; a Stop that already cut
     /// into the identity decides it `stopped` before anything runs.
