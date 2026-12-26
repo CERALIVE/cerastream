@@ -44,6 +44,9 @@ pub(super) struct Place {
     /// It was unplugged while the one beside it was passed through. If that one is gone too, a
     /// single camera at this port can be either, and counts as the pick.
     left: bool,
+    /// It is the pick, but lacks the size or the rate that is set, so it is open like a backup. The
+    /// graph does not go back to it while another camera works.
+    stands_in: bool,
 }
 
 impl Place {
@@ -76,6 +79,11 @@ impl Place {
 
     pub(super) fn is_open(&self) -> bool {
         self.state == State::Open
+    }
+
+    /// Whether it is open in the mode that is set, and not only like a backup.
+    pub(super) fn is_back(&self) -> bool {
+        self.is_open() && !self.stands_in
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -182,6 +190,7 @@ impl StreamCameras {
                 seen: None,
                 maybe: Vec::new(),
                 left: false,
+                stands_in: false,
             });
         }
         record
@@ -227,12 +236,14 @@ impl StreamCameras {
         let home = home.map(|place| place.id.clone());
         for place in graph.places {
             let own = self.place(&place.id);
-            let (left, seen, maybe) = (place.left, place.seen, place.maybe);
+            let (left, stands_in) = (place.left, place.stands_in);
+            let (seen, maybe) = (place.seen, place.maybe);
             next.add(place.id, place.identity, place.camera, place.state);
             let Some(place) = next.places.last_mut() else {
                 continue;
             };
             place.left = left;
+            place.stands_in = stands_in;
             // One beside a passed through camera is still where discovery saw it.
             place.seen = seen;
             place.maybe = maybe;
@@ -290,6 +301,7 @@ impl StreamCameras {
             seen: None,
             maybe: Vec::new(),
             left: false,
+            stands_in: false,
         });
         self.next_key += 1;
     }
@@ -450,12 +462,25 @@ impl StreamCameras {
         self.take_port(camera);
         if let Some(place) = self.place_mut(&camera.id) {
             place.left = false;
+            place.stands_in = false;
             place.seen = None;
             place.maybe.clear();
             place.identity = stable_identity(camera);
             place.camera = Some(camera.clone());
             place.state = State::Open;
         }
+    }
+
+    /// The pick is open as `id`, but only like a backup.
+    pub(super) fn set_stands_in(&mut self, id: &str) {
+        if let Some(place) = self.place_mut(id) {
+            place.stands_in = true;
+        }
+    }
+
+    /// Whether `id` is the pick and open only like a backup, or was until it was lost.
+    pub(super) fn stands_in(&self, id: &str) -> bool {
+        self.place(id).is_some_and(|place| place.stands_in)
     }
 
     /// What discovery's `rows` tell about where the lost cameras are. It reads the USB ports, so call
@@ -548,6 +573,9 @@ impl StreamCameras {
     pub(super) fn pick_live(&mut self, id: &str) {
         self.home = self.key_of(id);
         self.picks = self.home.into_iter().collect();
+        if let Some(place) = self.place_mut(id) {
+            place.stands_in = false;
+        }
     }
 
     /// The graph goes back to `id` from now on, because its own camera has no place any more.

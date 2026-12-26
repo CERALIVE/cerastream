@@ -9,7 +9,7 @@ impl Engine {
     /// camera meanwhile ([`CaptureRebindCtx::reopening`]).
     pub(super) fn run_rebind_job(&self, job: &RebindJob, custody: &JobCustody) -> Vec<Event> {
         self.record_opening(job, Opener::Rejoin);
-        let leg = self.realize_rebind_job(job, custody);
+        let (job, leg) = self.realize_rebind_job(job, custody);
         let notices = self.commit_rebind_job(job, leg);
         let mut inner = self.inner.lock();
         let session = inner.session.as_mut();
@@ -33,15 +33,20 @@ impl Engine {
     }
 
     /// The UNLOCKED half: probe the returned device and, when it is playable,
-    /// realize its leg. This is the part that waits on GStreamer.
-    fn realize_rebind_job(
+    /// realize its leg. This is the part that waits on GStreamer. The answer is for
+    /// the job that ran last: a picked camera that refuses can still stand in.
+    fn realize_rebind_job<'job>(
         &self,
-        job: &RebindJob,
+        job: &'job RebindJob,
         custody: &JobCustody,
-    ) -> Option<RealizedCaptureLeg> {
-        match self.realize_rebind_job_result(job, custody).ok()? {
-            ProbedCaptureLeg::Playable(leg) => Some(leg),
-            ProbedCaptureLeg::Unavailable(cause) => {
+    ) -> (&'job RebindJob, Option<RealizedCaptureLeg>) {
+        match self.realize_rebind_job_result(job, custody) {
+            Err(_) => (job, None),
+            Ok(ProbedCaptureLeg::Playable(leg)) => (job, Some(leg)),
+            Ok(ProbedCaptureLeg::Unavailable(cause)) => {
+                if let Some(stand_in) = &job.stand_in {
+                    return self.realize_rebind_job(stand_in, custody);
+                }
                 let notice = {
                     let mut inner = self.inner.lock();
                     inner
@@ -63,7 +68,7 @@ impl Engine {
                 if let Some(notice) = notice {
                     self.publish(notice);
                 }
-                None
+                (job, None)
             }
         }
     }
@@ -336,8 +341,8 @@ impl Engine {
     }
 
     /// Whether the camera passthrough lost is back for the change that runs: the stream that stands in
-    /// has it open again, or the change picks it from discovery's rows. It is known by the number the
-    /// change picks it by from now on.
+    /// has it open again in the mode that is set, or the change picks it from discovery's rows. It is
+    /// known by the number the change picks it by from now on.
     pub(in crate::engine) fn pick_is_back(&self) -> bool {
         let video = capture_video_devices(&self.device_registry_guard());
         let (_, returns) = self.returning_cameras(video);
@@ -345,10 +350,10 @@ impl Engine {
         let Some(pick) = inner.suspended_pick() else {
             return false;
         };
-        let (own, is_open) = (pick.id().to_owned(), pick.is_open());
+        let (own, is_open, is_back) = (pick.id().to_owned(), pick.is_open(), pick.is_back());
         let is_own = |id: &&String| is_open && **id == own || returns.place_of(id) == Some(&own);
         let Some(id) = inner.rebuild.picked.iter().find(is_own).cloned() else {
-            return is_open;
+            return is_back;
         };
         self.end_picked_name(&mut inner, &id);
         if let Some(session) = inner.session.as_mut() {
@@ -471,6 +476,58 @@ impl Session {
         rejoins
     }
 
+    /// The rejoin of `device` on `route_id`, which has the settings `build`. The operator's pick is asked
+    /// for exactly what is set.
+    pub(super) fn rejoin_job(
+        &self,
+        route_id: &str,
+        device: &DiscoveredDevice,
+        build: &OwnedCaptureLegBuild,
+        index: usize,
+    ) -> Option<RebindJob> {
+        let target = self.capture_targets.get(route_id)?;
+        let inputs = self.native.inputs.for_rejoin();
+        let job = |own: &CaptureLegBuild| {
+            // plan_rejoins matched the route's current identity. A prior
+            // occupant's orientation must not veto this camera's move.
+            let (overrides, source_mode) = own.per_device(device);
+            let overrides = &overrides;
+            RebindJob {
+                session_id: self.session_id.clone(),
+                device: device.clone(),
+                pipeline: self.pipeline.clone(),
+                inputs: inputs.clone(),
+                target: target.clone(),
+                build: OwnedCaptureLegBuild::from_build(&CaptureLegBuild { overrides, ..*own }),
+                stand_in: None,
+                kept: None,
+                source_mode,
+                route_id: route_id.to_string(),
+                index,
+            }
+        };
+        let own = build.leg_build();
+        let is_pick = own.selected == Some(route_id) || self.cameras.stands_in(route_id);
+        let selected = is_pick.then_some(device.id.as_str()).or(own.selected);
+        let own = CaptureLegBuild { selected, ..own };
+        // It can lack what was set while it was away, or for the backup.
+        let as_backup = CaptureLegBuild {
+            selected: None,
+            ..own
+        };
+        let stand_in = (is_pick && own.lacks_the_mode(device)).then(|| {
+            let kept = Some(OwnedCaptureLegBuild::from_build(&as_backup));
+            Box::new(RebindJob {
+                kept,
+                ..job(&as_backup)
+            })
+        });
+        Some(RebindJob {
+            stand_in,
+            ..job(&own)
+        })
+    }
+
     /// The picture is black, and no lost camera can be tried now. Then each camera that is new to the
     /// stream gets a slot of its own in the ordinary rejoin scheduler: the first one that opens goes
     /// on air, and the lost ones keep their places. The answer is whether there is a new one.
@@ -568,7 +625,11 @@ pub(super) fn record_attached(
     session
         .capture_targets
         .insert(job.device.id.clone(), job.target.clone());
+    let stood_in = session.cameras.stands_in(&job.route_id);
     session.cameras.opened(&job.route_id, &job.device);
+    if job.kept.is_some() {
+        session.cameras.set_stands_in(&job.device.id);
+    }
     if let Some(ctx) = session.rebind.as_mut() {
         ctx.capture_keys.remove(&job.route_id);
         ctx.capture_keys.insert(
@@ -593,6 +654,10 @@ pub(super) fn record_attached(
                     job.route_id
                 );
             }
+        }
+        let own = job.kept.as_ref().or(stood_in.then_some(&job.build));
+        if let Some(own) = own {
+            ctx.builds.insert(job.device.id.clone(), own.clone());
         }
     }
     session.resume_composition(&job.route_id, edits);
@@ -635,6 +700,11 @@ pub(super) struct RebindJob {
     pub(super) pipeline: gst::Pipeline,
     pub(super) target: CaptureLegTarget,
     pub(super) build: OwnedCaptureLegBuild,
+    /// The picked camera lists no such mode. If it refuses, it still works, and opens like a backup.
+    pub(super) stand_in: Option<Box<RebindJob>>,
+    /// Only for a `stand_in`: the settings of the stream, which its route keeps. By its next return
+    /// the camera can have what is set.
+    pub(super) kept: Option<OwnedCaptureLegBuild>,
     pub(super) source_mode: Option<crate::engine::capture::source_mode::SourceMode>,
     pub(super) route_id: String,
     pub(super) index: usize,

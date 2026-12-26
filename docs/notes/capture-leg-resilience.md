@@ -1369,8 +1369,9 @@ rate in it (`spelled_out`).
 applies BOTH axes to every NON-selected capture leg at start and at rejoin
 (`capture_rebind.rs` recomputes the verdict from the freshly returned device and
 carries it through the unlocked probe into the generation-fenced commit). The
-SELECTED leg's overrides are never touched, so the honest refusal for a camera
-that cannot do what the operator asked survives; its `source_mode` reports the
+SELECTED leg's overrides are not touched, so the honest refusal for a camera
+that cannot do what the operator asked survives (in a live stream it can stand in, see
+below); its `source_mode` reports the
 session mode as `Native` only if its ladder can reach it, else `Unusable`.
 `Leg.source_mode` is `None` for synthetic, network and composition legs. RK3588
 HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
@@ -1381,6 +1382,24 @@ exactly that size, the change is undone (`refuse_a_size_no_camera_has`), whichev
 them is on air. A backup with 1080p and 640x480 would open at 640x480 for 480p, and the
 operator's camera would stay closed although it works. A camera with only 4:3 sizes
 lacks none: it opens whatever is set.
+
+If a backup does have the new size, it goes on air. The picked camera is asked for that size too.
+If it lists no such mode and refuses, it is opened beside the backup like a backup, in the best
+mode it has (`RebindJob::stand_in`). That goes for a rate it lacks too, and for one that returns at
+a port where it lists less than before. It is still the pick, but it only stands in
+(`StreamCameras::stands_in`):
+
+* The backup stays on air for as long as it works. Then the picked camera takes over at once,
+  and keeps the picture when the backup is back.
+* Suspended passthrough is not tried with it, because the camera would refuse. It goes on waiting,
+  also through a change that asks nothing else from the camera (`Engine::waits_through`).
+* A later change can rebuild the stream while no other camera opens. If it leaves the size and
+  the rate alone, the picked camera is opened as it was (`Engine::stood_in`), so the change is
+  applied and the picture stays.
+* Once it returns with what is set, the stream goes back to it as always. After an operator
+  switched to it, it does so in any mode.
+
+A Start still refuses a picked camera that lacks what is set.
 
 All of that needs a converter that adds bars (`output_size::available`). An older one would
 stretch a picture of another shape. There a backup is only opened at a preset size, also

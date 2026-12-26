@@ -5,6 +5,7 @@
 //! whatever sizes the backup has. And a size that camera does not have either is undone, or it
 //! would stay closed for the rest of the stream.
 
+use cerastream_core::graph::Overrides;
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::events::TransitionKind;
@@ -15,7 +16,7 @@ use super::capture_resilience::StartOrigin;
 use super::held_devices::camera_unavailable;
 use super::intent::Suspension;
 use super::rate_adapt::count_as_back;
-use super::session::resolve_session_encode;
+use super::session::{resolve_overrides, resolve_session_encode};
 use super::stream_cameras::Place;
 use super::{Engine, Inner, Leg};
 
@@ -57,7 +58,7 @@ impl Engine {
         if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
             return false;
         }
-        let (backup, camera) = {
+        let (backup, camera, stands_in) = {
             let inner = self.inner.lock();
             let cameras = inner.cameras();
             let on_air = inner.session.as_ref().map(|session| &session.active);
@@ -66,8 +67,19 @@ impl Engine {
             let Some((backup, camera)) = backup.zip(camera) else {
                 return false;
             };
-            (backup.clone(), camera.clone())
+            let stands_in = cameras.stands_in(&camera.id);
+            (backup.clone(), camera.clone(), stands_in)
         };
+        // It lacks what is set where it is plugged in now. At its next return it can have that again,
+        // so only a change of what is asked from it decides anew.
+        let asks_the_same = base.resolution == next.resolution
+            && base.framerate == next.framerate
+            && base.codec == next.codec
+            && base.input_mode == next.input_mode
+            && base.picture_shape == next.picture_shape;
+        if stands_in && asks_the_same {
+            return true;
+        }
         let (Ok(resolved), Ok(input_mode)) = (
             resolve_session_encode(self.platform, projection),
             requested_capture_mode(next.input_mode),
@@ -94,6 +106,21 @@ impl Engine {
             ..next.clone()
         };
         self.may_pass_through(&resumed, &resolved)
+    }
+
+    /// Whether the picked `camera` was open in another mode than the one that is set, and the graph being
+    /// built has the same settings. A change that leaves them alone must not cost the picture: if no
+    /// other camera opens, this one is opened like that again.
+    pub(super) fn stood_in(&self, build: &CaptureLegBuild, camera: &DiscoveredDevice) -> bool {
+        let inner = self.inner.lock();
+        let intended = inner.intent.intended.as_ref();
+        let before = intended.and_then(|own| resolve_overrides(own).ok());
+        let set = |own: &Overrides| (own.resolution, own.framerate);
+        let was_open = inner.rebuild.cameras.place(&camera.id);
+        build.selected == Some(camera.id.as_str())
+            && before.is_some_and(|before| set(&before) == set(build.overrides))
+            && was_open.is_some_and(Place::is_open)
+            && build.lacks_the_mode(camera)
     }
 
     /// Refuses a change to a size that neither the operator's camera nor an open backup has, so that

@@ -101,7 +101,9 @@ impl Engine {
 fn rejoined(session: &Session, input_id: &str) -> Option<Instant> {
     let ctx = session.rebind.as_ref()?;
     let id = session.cameras.home_id().unwrap_or(input_id);
-    ctx.committed_at.get(id).copied()
+    // One that lacks what is set would be refused, and the stream interrupted for nothing.
+    let since = ctx.committed_at.get(id).copied();
+    since.filter(|_| !session.cameras.stands_in(id))
 }
 
 fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {

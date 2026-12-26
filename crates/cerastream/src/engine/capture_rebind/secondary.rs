@@ -78,6 +78,8 @@ impl Engine {
                 pipeline: session.pipeline.clone(),
                 target,
                 build,
+                stand_in: None,
+                kept: None,
                 source_mode: None,
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
