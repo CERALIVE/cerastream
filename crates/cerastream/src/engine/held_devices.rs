@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use cerastream_core::graph::GraphSpec;
+use cerastream_core::graph::{GraphSpec, Overrides};
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -49,6 +49,7 @@ use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
 use super::kept_link::KeptLink;
 use super::mic_routes::CameraKeys;
+use super::session::resolve_overrides;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
 
@@ -160,6 +161,9 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
+    /// What the stream ran with then. If it adapted to a backup, that is the mode of the backup and not what the
+    /// operator set.
+    pub(super) ran_with: Option<Overrides>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -222,6 +226,10 @@ impl Rebuild {
         Self {
             cameras,
             on_air: Some(session.active.clone()),
+            ran_with: inner
+                .current_params
+                .as_ref()
+                .and_then(|own| resolve_overrides(own).ok()),
             held,
             adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),

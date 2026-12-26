@@ -189,26 +189,26 @@ impl Engine {
         self.may_pass_through(&resumed, &resolved)
     }
 
-    /// The picked one of the `cameras`, if it refused what is set and is opened in a mode of its own
+    /// The selected one of the `cameras`, if it refused what is set and is opened in a mode of its own
     /// instead: it is not in `legs`, and it is wanted as it is.
     pub(super) fn opens_in_its_own_mode<'a>(
         &self,
-        origin: StartOrigin,
         build: &CaptureLegBuild,
         cameras: &'a [DiscoveredDevice],
         legs: &[Leg],
     ) -> Option<&'a DiscoveredDevice> {
-        let is_picked = |own: &&DiscoveredDevice| build.selected == Some(own.id.as_str());
-        let camera = cameras.iter().find(is_picked)?;
+        let is_selected = |own: &&DiscoveredDevice| build.selected == Some(own.id.as_str());
+        let camera = cameras.iter().find(is_selected)?;
         let refused = legs.iter().all(|leg| leg.id != camera.id) && build.lacks_the_mode(camera);
-        let was_open =
-            || origin == StartOrigin::Internal && self.keeps_its_own_mode(build, camera, legs);
-        (refused && (was_open() || self.names_the_pick(camera, cameras))).then_some(camera)
+        let is_wanted =
+            || self.keeps_its_own_mode(build, camera, legs) || self.names_the_pick(camera, cameras);
+        (refused && is_wanted()).then_some(camera)
     }
 
     /// Whether `camera` was open in a mode of its own already. It is opened like that again if it was on
-    /// air, because a change that leaves the size alone must not cost its picture. One that was open beside
-    /// a backup is needed if no other camera is in `legs`.
+    /// air, because a change that leaves the size alone must not cost its picture. That can be a backup
+    /// too: a change of the source asks the camera on air. One that was open beside a backup is needed if
+    /// no other camera is in `legs`.
     fn keeps_its_own_mode(
         &self,
         build: &CaptureLegBuild,
@@ -216,12 +216,12 @@ impl Engine {
         legs: &[Leg],
     ) -> bool {
         let inner = self.inner.lock();
-        let Some(before) = inner.set_before() else {
+        let Some(before) = &inner.rebuild.ran_with else {
             return false;
         };
         let was = inner.rebuild.cameras.place(&camera.id);
         before.resolution == build.overrides.resolution
-            && build.with(&before).lacks_the_mode(camera)
+            && build.with(before).lacks_the_mode(camera)
             && was.is_some_and(Place::is_open)
             && (legs.is_empty() || inner.rebuild.on_air.as_ref() == Some(&camera.id))
     }

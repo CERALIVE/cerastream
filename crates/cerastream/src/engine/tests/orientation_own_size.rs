@@ -1419,6 +1419,32 @@ async fn a_rate_that_no_camera_has_is_undone_while_the_picked_one_is_away() {
     }
 }
 
+/// The same with an automatic source, which asks the backup on air for exactly what is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_with_an_automatic_source() {
+    if isolated() {
+        let delta = json!({"pipeline":"auto","framerate":25});
+        a_rate_is_undone(ONLY_1080P, (1280, 720), true, delta).await;
+    }
+}
+
+/// The same with the picked camera alone on air, in a stream that adapted to a smaller backup which is lost by now.
+/// The stream still goes back to the size that is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_with_an_automatic_source_once_a_backup_is_lost() {
+    if isolated() {
+        let fixture = Fixture::new();
+        let (engine, both) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+        unplugged(&engine, "rear", &both);
+        assert_eq!(active(&engine), "front");
+        let delta = json!({"pipeline":"auto","framerate":25});
+        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Reverted);
+        assert_eq!(active(&engine), "front");
+        goes_back(&engine).await;
+        engine.stop(None).await.unwrap();
+    }
+}
+
 /// Only the picked camera has the rate, and it is away. The change is applied, and the stream goes back to
 /// that camera.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1470,12 +1496,18 @@ async fn a_rate_within_the_range_of_a_backup_is_applied() {
 /// on air. The stream still runs at 25. The operator changes something else than the rate, so that is applied.
 async fn another_setting_is_applied_once_a_slower_backup_is_lost(id: &str) {
     REAR_RATE.set(25).unwrap();
-    REAR.set((1920, 1080)).unwrap();
+    let delta = json!({"picture_shape":"vertical"});
+    is_applied_once_a_backup_is_lost(id, (1920, 1080), delta).await;
+}
+
+/// The same with the change `delta`, and a backup with the size `rear` that the stream adapted to.
+async fn is_applied_once_a_backup_is_lost(id: &str, rear: (u32, u32), delta: serde_json::Value) {
+    REAR.set(rear).unwrap();
     let fixture = Fixture::new();
     let engine = rig(&fixture, ONLY_1080P);
     let row = |id: &&str| match *id {
         "front" => device("front", "serial-A", ONLY_1080P),
-        "rear" => device("rear", "serial-B", ONLY_1080P),
+        "rear" => device("rear", "serial-B", &[rear]),
         _ => device("spare", "serial-C", ONLY_1080P),
     };
     let there = |ids: &[&str]| {
@@ -1496,7 +1528,6 @@ async fn another_setting_is_applied_once_a_slower_backup_is_lost(id: &str) {
     assert_eq!(plugged_in_again(&engine, back).await, (1920, 1080));
     there(&[id]);
     assert_eq!(active(&engine), id);
-    let delta = json!({"picture_shape":"vertical"});
     assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
     assert_eq!(active(&engine), id);
     engine.stop(None).await.unwrap();
@@ -1513,6 +1544,64 @@ async fn another_setting_is_applied_on_the_picked_camera_once_a_slower_backup_is
 async fn another_setting_is_applied_on_a_third_camera_once_a_slower_backup_is_lost() {
     if isolated() {
         another_setting_is_applied_once_a_slower_backup_is_lost("spare").await;
+    }
+}
+
+/// The video source is set to automatic there. Every camera is asked for the mode of the stream anew then, and
+/// the one on air lacks it. It is opened as it was.
+async fn an_automatic_source_is_applied_once_a_backup_is_lost(id: &str, rear: (u32, u32)) {
+    is_applied_once_a_backup_is_lost(id, rear, json!({"pipeline":"auto"})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_source_is_applied_on_the_picked_camera_once_a_slower_backup_is_lost() {
+    if isolated() {
+        REAR_RATE.set(25).unwrap();
+        an_automatic_source_is_applied_once_a_backup_is_lost("front", (1920, 1080)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_source_is_applied_on_a_third_camera_once_a_slower_backup_is_lost() {
+    if isolated() {
+        REAR_RATE.set(25).unwrap();
+        an_automatic_source_is_applied_once_a_backup_is_lost("spare", (1920, 1080)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_source_is_applied_on_the_picked_camera_once_a_smaller_backup_is_lost() {
+    if isolated() {
+        an_automatic_source_is_applied_once_a_backup_is_lost("front", (1280, 720)).await;
+    }
+}
+
+/// The stream is set to 720p, and the backup on air has only 1080p. The change `delta` sets the video source to
+/// automatic, and the backup stays on air. Once the first camera is back, `then` is on air.
+async fn an_automatic_source_is_applied_on_a_backup(delta: serde_json::Value, then: &str) {
+    let fixture = Fixture::new();
+    let choice = json!({"resolution":"1280x720"});
+    let (engine, both) = lost_beside(&fixture, &[(1280, 720)], (1920, 1080), choice).await;
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    check_output(&engine, "rear", (1920, 1080), "1280x720").await;
+    assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
+    after_a_while(&engine);
+    assert_eq!(active(&engine), then);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_source_is_applied_on_a_backup_without_the_set_size() {
+    if isolated() {
+        an_automatic_source_is_applied_on_a_backup(json!({"pipeline":"auto"}), "front").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_source_is_applied_on_a_backup_without_the_set_size_that_is_named_with_it() {
+    if isolated() {
+        let delta = json!({"pipeline":"auto","input_id":"rear"});
+        an_automatic_source_is_applied_on_a_backup(delta, "rear").await;
     }
 }
 
