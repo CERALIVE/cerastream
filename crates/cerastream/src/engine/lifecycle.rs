@@ -148,14 +148,20 @@ fn start_notices(session: &Session) -> Vec<Event> {
 async fn graph_step(
     pipeline: gst::Pipeline,
     verified: Option<Arc<super::mic_routes::CaptureRelease>>,
+    until: Option<Instant>,
     step: impl FnOnce(&gst::Element) -> Result<(), EngineError> + Send + 'static,
 ) -> Result<Instant, EngineError> {
     tokio::task::spawn_blocking(move || {
         let Some(verified) = verified else {
+            if until.is_some_and(|end| Instant::now() >= end) {
+                return Err(EngineError::StartCancelled);
+            }
             step(pipeline.upcast_ref())?;
-            return Ok(Instant::now() + Duration::from_secs(5));
+            let due = Instant::now() + Duration::from_secs(5);
+            return Ok(until.map_or(due, |end| end.min(due)));
         };
         let due = verified.deadline(Duration::from_secs(5));
+        let due = until.map_or(due, |end| end.min(due));
         #[cfg(test)]
         verified.timing.note("begin graph step");
         verified
@@ -177,6 +183,7 @@ async fn open_node_cameras(
     graph: Arc<super::launch_watch::Watch>,
     pipeline: gst::Pipeline,
     verified: Option<Arc<super::mic_routes::CaptureRelease>>,
+    until: Option<Instant>,
 ) -> Result<(), EngineError> {
     if graph.nodes.lock().is_empty() {
         return Ok(());
@@ -185,7 +192,7 @@ async fn open_node_cameras(
         super::play_state::open_nodes(&graph);
         Ok(())
     };
-    graph_step(pipeline, verified, open).await.map(drop)
+    graph_step(pipeline, verified, until, open).await.map(drop)
 }
 
 impl Engine {
@@ -436,10 +443,12 @@ impl Engine {
         #[cfg(test)]
         self.runner.seams.before_admission().await;
         let cancel = Some(self.claim_graph_admission(launch.cut_in())?);
+        let until = self.inner.lock().rebuild.rollback_until;
         let cancelled = || {
-            initial
-                .as_ref()
-                .is_some_and(|owner| owner.cancelled.load(Ordering::Acquire))
+            until.is_some_and(|end| Instant::now() >= end)
+                || initial
+                    .as_ref()
+                    .is_some_and(|owner| owner.cancelled.load(Ordering::Acquire))
                 || cancel.as_ref().is_some_and(|token| token.check().is_err())
         };
         let algo = params.bitrate.balancer;
@@ -456,10 +465,8 @@ impl Engine {
         // Start the graph's budget before video preflight, not at its first
         // audio open. Candidate and rollback each reach this same boundary.
         let capture = binding.as_ref().map(|plan| {
-            plan.for_graph(
-                Instant::now() + self.change_deadlines.lock().build(),
-                cancel.clone(),
-            )
+            let due = Instant::now() + self.change_deadlines.lock().build();
+            plan.for_graph(until.map_or(due, |end| end.min(due)), cancel.clone())
         });
         let release = capture.as_ref().and_then(|plan| plan.capture_owner());
         let build = |params: &StartParams| {
@@ -538,6 +545,7 @@ impl Engine {
             Arc::clone(&session.picture.graph),
             session.pipeline.clone(),
             session.mic_release.clone(),
+            until,
         );
         let checked = opened.await.and_then(|()| {
             let on_air = self.on_air_request(params.input_id.as_deref());
@@ -572,6 +580,7 @@ impl Engine {
             let due = graph_step(
                 session.pipeline.clone(),
                 session.mic_release.clone(),
+                until,
                 move |pipeline| super::play_state::request(pipeline, selection, cancel.as_deref()),
             )
             .await?;
@@ -583,7 +592,10 @@ impl Engine {
         .await;
         let video_due = match request {
             Ok(due) => due,
-            Err(e) => return Err(self.fail_built(e, session, launch).await),
+            Err(error) => {
+                let error = self.playback_error(&session, error, cancelled());
+                return Err(self.fail_built(error, session, launch).await);
+            }
         };
         if cancelled() {
             self.retire_failed_start(session, launch);
@@ -753,7 +765,10 @@ impl Engine {
         session: &mut Session,
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Result<(), EngineError> {
-        let link = self.inner.lock().rebuild.link.clone();
+        let (link, until) = {
+            let inner = self.inner.lock();
+            (inner.rebuild.link.clone(), inner.rebuild.rollback_until)
+        };
         let kept = link.is_some_and(|link| blocking_launch_work(true, || link.hand_over(session)));
         session.pace_from_ceiling();
         if kept {
@@ -763,15 +778,29 @@ impl Engine {
         let tcfg = self.transport_config(params);
         let progress = self.lifecycle.progress();
         progress();
-        tokio::task::spawn_blocking(move || {
+        let interrupt = cancel.clone();
+        let mut dial = tokio::task::spawn_blocking(move || {
             cerastream_transport::progress::reporting(progress, || match cancel.as_deref() {
                 Some(cancel) => transport.start_cancellable(&tcfg, cancel),
                 None => transport.start(&tcfg),
             })
-        })
-        .await
-        .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
-        .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
+        });
+        // Interrupt the handshake, never abandon its native owner.
+        let result = match (until, interrupt) {
+            (Some(end), Some(token)) => {
+                match tokio::time::timeout_at(end.into(), &mut dial).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        token.cancel();
+                        dial.await
+                    }
+                }
+            }
+            _ => dial.await,
+        };
+        result
+            .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
+            .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
     }
     /// Start the per-session control threads. The BUS watch (error propagation +
     /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
