@@ -424,6 +424,7 @@ pub(crate) fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
     mut apply_bitrate: impl FnMut(u32) -> Result<(), EngineError>,
+    mut recover_picture: impl FnMut(Duration),
     mut runner: BalancerRunner,
     bounds: Arc<LiveBitrateBounds>,
     bus: Option<EventBus>,
@@ -444,6 +445,7 @@ pub(crate) fn bitrate_loop(
         }
         next += interval;
 
+        recover_picture(origin.elapsed());
         let Ok(ts) = transport.stats() else {
             continue;
         };

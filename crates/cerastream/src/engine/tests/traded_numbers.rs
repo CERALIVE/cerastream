@@ -20,13 +20,13 @@ fn held(id: &str) -> DiscoveredDevice {
 fn behind(matrix: &Matrix, nodes: &[DiscoveredDevice]) -> Vec<[String; 2]> {
     let inner = matrix.engine.inner.lock();
     let session = inner.session.as_ref().unwrap();
-    let known = &session.rebind.as_ref().unwrap().known;
+    let known = |id: &str| session.cameras.place(id).unwrap().camera().unwrap();
     let mut cameras: Vec<_> = session
         .legs
         .iter()
         .filter(|leg| leg.is_capture)
         .map(|leg| {
-            let path = &known[&leg.id].path;
+            let path = &known(&leg.id).path;
             let on_node = || nodes.iter().find(|node| node.path == *path);
             let camera = leg.held_device.as_deref().or_else(on_node);
             let camera = camera.unwrap_or_else(|| panic!("{} has no camera on {path:?}", leg.id));
@@ -301,10 +301,11 @@ fn a_rebuilt_layout_knows_the_node_behind_each_id() {
     };
     let routes = [on("a-cam", held("b-cam")), on("b-cam", second("a-cam"))];
     let routes = routes.map(|camera| (camera, build.clone())).to_vec();
-    let ctx = CaptureRebindCtx::for_routes(routes, Default::default());
+    let (_, cameras) = CaptureRebindCtx::for_routes(routes, Default::default(), &[]);
     let nodes = [("a-cam", "b-cam"), ("b-cam", "a-cam")];
     for (id, node) in nodes {
-        assert_eq!(ctx.known[id].path.as_deref(), Some(node));
+        let camera = cameras.place(id).unwrap().camera().unwrap();
+        assert_eq!(camera.path.as_deref(), Some(node));
     }
 }
 

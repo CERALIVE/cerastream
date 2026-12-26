@@ -5,9 +5,12 @@ use crate::engine::{
     capture, capture_resilience::ActiveIntent, rate_adapt, SessionMode, STANDBY_LEG_ID,
 };
 use cerastream_ipc::events::{FailoverRatePolicy, TransitionKind};
+use cerastream_ipc::messages::VideoPassthrough;
 
 pub(super) struct Route {
-    pub previous: StartParams,
+    previous: StartParams,
+    /// The camera of `previous` once a refused change is undone.
+    goes_back_to: Option<String>,
     same_family: bool,
     previous_origin: Option<ActiveIntent>,
     preset_owner: Option<String>,
@@ -86,10 +89,10 @@ pub(super) fn select(
     }
     let failover = session.automatic_failover.as_ref().filter(|event| {
         event.input_id == session.active
-            && ctx
-                .operator_active
-                .as_ref()
-                .is_some_and(|origin| origin.id != session.active)
+            && session
+                .cameras
+                .home_id()
+                .is_some_and(|origin| origin != session.active)
     });
     let recovering = adapted || failover.is_some();
     let retain = recovering && same_family && delta.input_id.is_none();
@@ -148,6 +151,7 @@ pub(super) fn select(
         (None, None)
     };
     let mut previous = running.clone();
+    let mut goes_back_to = previous.input_id.clone();
     // switch-input changes the pad without rebuilding current_params.
     if session
         .legs
@@ -155,8 +159,10 @@ pub(super) fn select(
         .any(|leg| leg.is_capture && leg.id == session.active)
     {
         previous.input_id = Some(session.active.clone());
+        goes_back_to = Some(session.goes_back_to(&previous).to_owned());
     }
     Ok(Some(Route {
+        goes_back_to,
         unconfirmed,
         limit,
         implicit,
@@ -169,7 +175,7 @@ pub(super) fn select(
         recovering,
         previous,
         same_family,
-        previous_origin: ctx.operator_active.clone(),
+        previous_origin: session.cameras.home(),
         preset_owner: if unconfirmed {
             // Only omitted capture settings inherit the proven owner. The
             // trial's active backup may now be the explicit destination,
@@ -184,9 +190,10 @@ pub(super) fn select(
         } else {
             session.preset_owner()
         },
-        rejoined: inner
-            .rate_adapt_origin
-            .as_ref()
+        rejoined: session
+            .cameras
+            .pick_intent()
+            .filter(|_| adapted)
             .and_then(|origin| Some((origin.clone(), *ctx.committed_at.get(&origin.id)?))),
         failover: failover.cloned(),
         retain: if unconfirmed {
@@ -198,6 +205,19 @@ pub(super) fn select(
 }
 
 impl Route {
+    /// The next graph keeps the backup on air, and the operator's pick stays.
+    pub(super) fn stands_in(&self) -> bool {
+        self.retain
+    }
+
+    /// The settings that run again if the change is refused.
+    pub(super) fn goes_back_to(&self) -> StartParams {
+        StartParams {
+            input_id: self.goes_back_to.clone(),
+            ..self.previous.clone()
+        }
+    }
+
     pub(super) fn is_recovering(&self) -> bool {
         self.recovering
     }
@@ -232,6 +252,7 @@ impl Route {
             let mut next = intended.clone();
             if self.retain {
                 next.input_id.clone_from(&self.previous.input_id);
+                next.video_passthrough = Some(VideoPassthrough::Off);
                 if next.orientation_owner.is_some() && delta.input_mode.is_none() {
                     next.input_mode = None;
                 }
@@ -256,9 +277,11 @@ impl Route {
             return Ok(intended.clone());
         }
 
-        // A temporary backup still has a separate future primary.
+        // A temporary backup still has a separate future primary. Passthrough has one camera, so
+        // that one could not come back.
         let mut next = merge_delta(&self.previous, delta);
         next.input_id.clone_from(&self.previous.input_id);
+        next.video_passthrough = Some(VideoPassthrough::Off);
         if delta.picture_shape.is_some() || delta.resolution.is_some() {
             next.locked_size.clone_from(&intended.locked_size);
             // Adapt may already have lowered the running tier before this edit.
@@ -285,10 +308,7 @@ impl Route {
         if let Some((intended, projection)) = applied {
             if !self.retain {
                 inner.intent.set_intended(intended, projection);
-                inner.rate_adapt_restore_pending = false;
-                inner.rate_adapt_projection = None;
-                inner.rate_adapt_origin = None;
-                inner.rate_adapt_dwell = None;
+                inner.settle_deviation(None, 0);
                 return;
             }
             inner.intent.projection_diverged = true;
@@ -329,18 +349,17 @@ impl Route {
                     .legs
                     .iter()
                     .any(|leg| leg.is_capture && leg.id == origin.id)
-                    && ctx.identities.get(&origin.id) == Some(&origin.stable_id)
+                    && session.cameras.identity(&origin.id) == origin.stable_id
                 {
                     ctx.committed_at.insert(origin.id.clone(), *since);
                 }
             }
             if let Some(failover) = &self.failover {
                 session.automatic_failover = Some(failover.clone());
-                if let Some(ctx) = &mut session.rebind {
-                    ctx.operator_active.clone_from(&self.previous_origin);
-                }
-                if let Some(origin) = &self.previous_origin {
-                    rate_adapt::preserve_route(origin, session);
+                let origin = self.previous_origin.as_ref().map(|own| own.id.as_str());
+                session.cameras.set_home(origin);
+                if let Some(origin) = origin {
+                    rate_adapt::count_as_back(session, origin);
                 }
             }
         }

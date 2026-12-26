@@ -17,7 +17,6 @@ use gstreamer as gst;
 
 use super::capture_rebind::bus_error::{attribute_bus_error, CaptureErrorRouter};
 use super::capture_rebind::CaptureRebindCtx;
-use super::capture_resilience::ActiveIntent;
 use super::intent::suspension_after_success;
 use super::intent::Suspension;
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
@@ -74,6 +73,8 @@ fn suspended(committed: Option<Instant>) -> Session {
     gst::init().expect("GStreamer");
     let mut session = Session::fake(Arc::new(TestTransport));
     session.rebind = Some(CaptureRebindCtx::fake_degraded_selected("camera:one"));
+    session.cameras.set_identity("camera:one", None);
+    session.cameras.pick_live("camera:one");
     if let Some(committed) = committed {
         session
             .rebind
@@ -447,7 +448,13 @@ async fn wait_for_build(engine: &Engine, builds: &AtomicUsize, count: usize) {
 fn a_lost_camera_is_known_to_the_rebuilds_of_its_own_stream_only() {
     let engine = engine_with(suspended(None), VideoPassthrough::On);
     let lost = DiscoveredDevice::video("camera", "camera:one");
-    engine.inner.lock().intent.suspended_camera = Some(Box::new(lost));
+    {
+        let mut inner = engine.inner.lock();
+        let cameras = &mut inner.session.as_mut().unwrap().cameras;
+        cameras.expect(&lost);
+        cameras.set_picks(&["camera:one"]);
+        inner.rebuild.suspends_passthrough = true;
+    }
     for (rebuilding, expected) in [(true, vec!["camera:one"]), (false, vec![])] {
         engine.inner.lock().change_in_flight = rebuilding;
         let cameras = engine.start_cameras(None);
@@ -469,15 +476,13 @@ fn another_unit_of_the_model_rejoining_does_not_resume_passthrough() {
             suspension_kind: SuspensionKind::PassthroughSourceAbsent,
             since_ms: 1,
         });
-        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        let session = inner.session.as_mut().unwrap();
         let identity = Some("usb:2ca3:0023:123456789ABCDEF".to_string());
-        ctx.operator_active = Some(ActiveIntent {
-            id: "camera:one".into(),
-            stable_id: identity.clone(),
-        });
         for id in ["camera:one", "camera:two"] {
-            ctx.identities.insert(id.into(), identity.clone());
+            session.cameras.set_identity(id, identity.clone());
         }
+        session.cameras.pick_live("camera:one");
+        let ctx = session.rebind.as_mut().unwrap();
         ctx.committed_at.insert("camera:two".into(), now);
     }
     engine.passthrough_suspend_tick_at(now + Duration::from_millis(RESUME_STABLE_DWELL_MS));

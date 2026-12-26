@@ -25,6 +25,7 @@ use cerastream_core::sources::DiscoveredDevice;
 
 pub(crate) use self::capture_geometry::{describe_geometry, CaptureGeometryStore};
 use super::devices::capture_video_devices;
+use super::held_devices::Closed;
 use super::preview_publish::{IdleKey, IdlePlanner};
 use super::Engine;
 use cerastream_core::preview::leg_control::PreviewCapture;
@@ -113,6 +114,8 @@ struct SharedPreviewLegState {
     idle_held: Option<Box<DiscoveredDevice>>,
     /// Inventory only: libuvc can detach the node before PLAYING returns.
     opening: Option<Box<DiscoveredDevice>>,
+    /// The device the last idle pipeline held, until discovery can have it back.
+    closed: Closed,
     /// The last applied capture-device id (CeraUI's `start.input_id`). Drives which
     /// device idle preview opens; survives session transitions so a re-arm after a
     /// stream reuses it. `None` ⇒ no source applied yet.
@@ -139,7 +142,9 @@ impl SharedPreviewLegState {
     /// so a held-device record can never outlive the pipeline holding the device.
     fn take_idle(&mut self) -> Option<IdlePreviewPipeline> {
         self.idle_source = None;
-        self.idle_held = None;
+        if let Some(device) = self.idle_held.take() {
+            self.closed = Closed::new(vec![*device]);
+        }
         self.idle.take()
     }
 }
@@ -302,9 +307,10 @@ impl SharedPreviewLeg {
         };
         let frame = state.frame.clone();
         let held = state.idle_held.clone();
+        let closed = state.closed.clone();
         let previous = state.idle_key.clone();
         let result = parking_lot::MutexGuard::unlocked(state, || {
-            planner.resolve(&id, &frame, held.as_deref(), previous.as_ref())
+            planner.resolve(&id, &frame, held.as_deref(), &closed, previous.as_ref())
         });
         let (key, device) = match result {
             Ok(planned) => planned,
@@ -327,12 +333,17 @@ impl SharedPreviewLeg {
             return state.release_failure();
         }
         let frame = state.frame.clone();
+        let closed = state.closed.clone();
         state.opening = (device.usb_attachment.is_some()
             && super::held_devices::releases_v4l2_node(&key.kind))
         .then(|| Box::new(device.clone()));
-        let outcome =
-            parking_lot::MutexGuard::unlocked(state, || planner.open(&key, &device, &frame));
-        state.opening = None;
+        let outcome = parking_lot::MutexGuard::unlocked(state, || {
+            planner.open(&key, &device, &frame, &closed)
+        });
+        let opened = state.opening.take();
+        if let Some(device) = opened.filter(|_| !matches!(outcome, IdleBuildOutcome::Built(..))) {
+            state.closed = Closed::new(vec![*device]);
+        }
         state.idle_key = Some(key);
         Self::install_idle(state, id, outcome)
     }
@@ -367,6 +378,7 @@ impl SharedPreviewLeg {
                 None
             }
             IdleBuildOutcome::Failed(failure) => {
+                state.closed.done();
                 state.last_failure = Some(failure);
                 Some(failure)
             }
@@ -426,6 +438,11 @@ impl SharedPreviewLeg {
                 .clone()
         };
         (!super::held_devices::attachment_moved(&device)).then_some(device)
+    }
+
+    /// The device an idle preview has just closed.
+    pub(super) fn closed(&self) -> Closed {
+        self.state.lock().closed.clone()
     }
 
     /// The device the running idle preview holds open through libuvc, if any.

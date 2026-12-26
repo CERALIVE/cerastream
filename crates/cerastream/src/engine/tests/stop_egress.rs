@@ -7,6 +7,7 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::engine::buffering::drain_step;
+use crate::engine::egress::Resume;
 use crate::engine::start_attempt::LegacyStream;
 
 const BOUND: Duration = Duration::from_secs(5);
@@ -117,7 +118,7 @@ fn a_send_returning_after_quarantine_does_not_announce_resume() {
         ..h.worker()
     };
     let payload = ts_chunk(1);
-    let mut resume_pending = true;
+    let mut resume_pending = Some(Resume::Replacement);
     assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
     worker.on_ring_sent(&mut resume_pending);
     assert!(matches!(
@@ -138,7 +139,7 @@ fn a_send_returning_after_quarantine_does_not_announce_resume() {
         true
     }));
     h.down.store(true, Ordering::Release);
-    resume_pending = true;
+    resume_pending = Some(Resume::Replacement);
     assert_eq!(worker.send_ring_chunk(&payload), EgressOutcome::Sent);
     h.drain_events();
     worker.on_ring_sent(&mut resume_pending);

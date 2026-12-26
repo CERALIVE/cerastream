@@ -166,6 +166,7 @@ async fn a_picks_other_node_stays_a_spare() {
     }
     let fixture = Fixture::new();
     let a = bench(fixture.root());
+    has_two_inputs("5-1");
     let other = discovered(C, "5-1", &root().join("sys/devices/usb5/5-1/5-1:1.0"));
     let engine = engine_with(&fixture, vec![a.clone(), other]);
     engine

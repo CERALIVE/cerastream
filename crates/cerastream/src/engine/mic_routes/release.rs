@@ -52,6 +52,8 @@ impl Drop for CaptureJob {
 struct Retained {
     element: gst::Element,
     cameras: Vec<String>,
+    /// What its camera reports, if it is known. Another camera can get the ID meanwhile.
+    identity: Option<String>,
     // A retiring camera is not reopened in place; a new retention starts unset.
     last_closed: Option<bool>,
     check: Option<NullCheck>,
@@ -60,9 +62,18 @@ struct Retained {
 /// One native NULL check of a retained element, run on its own thread.
 type NullCheck = Arc<(Mutex<Option<bool>>, Condvar)>;
 
+/// What a camera is known by: its IDs, and the identity it reports.
+pub(in crate::engine) struct CameraKeys {
+    pub(in crate::engine) ids: Vec<String>,
+    pub(in crate::engine) identity: Option<String>,
+}
+
 impl Retained {
-    fn opened_any(&self, ids: &[String]) -> bool {
-        self.cameras.iter().any(|camera| ids.contains(camera))
+    fn opened(&self, camera: &CameraKeys) -> bool {
+        match (&self.identity, &camera.identity) {
+            (Some(own), Some(asked)) => own == asked,
+            _ => self.cameras.iter().any(|id| camera.ids.contains(id)),
+        }
     }
 }
 
@@ -230,6 +241,7 @@ impl CaptureRelease {
             elements.push(Retained {
                 element: element.clone(),
                 cameras,
+                identity: None,
                 last_closed: None,
                 check: None,
             });
@@ -459,31 +471,40 @@ impl CaptureRelease {
         }
     }
 
-    /// Whether an element this owner has not confirmed closed was opened on one
-    /// of `ids`. Every unconfirmed close stays retained until it reaches NULL.
-    pub(in crate::engine) fn holds(&self, ids: &[String]) -> bool {
+    /// `element`, if it is a camera whose close is not confirmed, is the one with `identity`.
+    pub(in crate::engine) fn identify(&self, element: &gst::Element, identity: &Option<String>) {
+        let mut elements = self.elements.lock();
+        let camera = |held: &&mut Retained| held.element == *element && !held.cameras.is_empty();
+        if let Some(held) = elements.iter_mut().find(camera) {
+            held.identity.clone_from(identity);
+        }
+    }
+
+    /// Whether an element this owner has not confirmed closed was opened on
+    /// `camera`. Every unconfirmed close stays retained until it reaches NULL.
+    pub(in crate::engine) fn holds(&self, camera: &CameraKeys) -> bool {
         let opened: Vec<gst::Element> = self
             .elements
             .lock()
             .iter()
-            .filter(|held| held.opened_any(ids))
+            .filter(|held| held.opened(camera))
             .map(|held| held.element.clone())
             .collect();
         opened.iter().any(|element| !at_null(element))
     }
 
-    /// Whether an element opened on one of `ids` is not verified at NULL. The
+    /// Whether an element opened on `camera` is not verified at NULL. The
     /// caller never reads native state: one check per element runs on its own
     /// thread and a parked one is never repeated. With no `wait` this answers
     /// from the last finished check; otherwise only a fresh one releases.
-    pub(in crate::engine) fn retains(&self, ids: &[String], wait: Duration) -> bool {
+    pub(in crate::engine) fn retains(&self, camera: &CameraKeys, wait: Duration) -> bool {
         let mut checks = Vec::new();
         let mut start = Vec::new();
         for held in self
             .elements
             .lock()
             .iter_mut()
-            .filter(|held| held.opened_any(ids))
+            .filter(|held| held.opened(camera))
         {
             if let Some(check) = &held.check {
                 let verdict = *check.0.lock();

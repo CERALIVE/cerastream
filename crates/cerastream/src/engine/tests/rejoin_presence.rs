@@ -3,6 +3,7 @@
 //! as long as the USB unit discovery verified stands at its port, and no longer.
 
 use super::change_presence::{discovery_lists, listed};
+use super::number_taken::{streaming, taker};
 use super::*;
 use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
 
@@ -268,7 +269,8 @@ async fn a_camera_unplugged_around_a_rejoin_is_not_listed() {
 }
 
 /// A settings change while a backup is on air can replace the stream right after a failed
-/// rejoin of A, before discovery lists A again. No graph held A, and it never left.
+/// rejoin of A, before discovery lists A again. No graph held A, and it never left. If another
+/// camera has its number by then, the list names that one all the time, as A is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_right_after_a_failed_rejoin_keeps_the_camera_listed() {
     if !in_own_process(
@@ -277,29 +279,31 @@ async fn a_change_right_after_a_failed_rejoin_keeps_the_camera_listed() {
     ) {
         return;
     }
-    let fixture = Fixture::new();
-    let a = bench(fixture.root());
-    let engine = Arc::new(engine_with(&fixture, vec![a, h265_camera()]));
-    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
-    params.input_id = Some(A.into());
-    let started = engine.start(params.clone()).await;
-    started.expect("the Start streams A");
-    engine.force_known_good(params);
-    route_loss(&engine, A, "read failed");
-    assert_eq!(active_input(&engine).as_deref(), Some(C));
-    silent_rejoin(&engine, || ());
-    let seen = Listed::default();
-    BUS.lock().as_mut().unwrap().on_connect = Some(Box::new({
-        let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
-        move || {
-            let cameras = listed(&engine);
-            seen.lock().push(("connecting", cameras));
+    for taken in [false, true] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, true).await;
+        route_loss(&engine, A, "read failed");
+        assert_eq!(active_input(&engine).as_deref(), Some(C));
+        silent_rejoin(&engine, || ());
+        let mut expected = [C, A].map(str::to_string).to_vec();
+        if taken {
+            discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
+            expected.reverse();
         }
-    }));
-    let apply = serde_json::json!({"resolution": "1920x1080"});
-    let apply = engine.change_config(serde_json::from_value(apply).unwrap());
-    let result = apply.await;
-    let expected = [C, A].map(str::to_string).to_vec();
-    assert_eq!(*seen.lock(), [("connecting", expected)], "{result:?}");
-    engine.stop(None).await.expect("the stream stops");
+        assert_eq!(listed(&engine), expected, "taken: {taken}, before");
+        let seen = Listed::default();
+        BUS.lock().as_mut().unwrap().on_connect = Some(Box::new({
+            let (engine, seen) = (Arc::clone(&engine), Arc::clone(&seen));
+            move || {
+                let cameras = listed(&engine);
+                seen.lock().push(("connecting", cameras));
+            }
+        }));
+        let apply = serde_json::json!({"resolution": "1920x1080"});
+        let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+        let result = apply.await;
+        let expected = [("connecting", expected)];
+        assert_eq!(*seen.lock(), expected, "taken: {taken}, {result:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
 }

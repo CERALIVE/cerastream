@@ -182,14 +182,7 @@ async fn silent_preferred_spare_cannot_hide_the_third_picture() {
     let film = record.last();
     let sent = film.bytes.lock().len();
     record.until(|| film.bytes.lock().len() > sent).await;
-    let degraded = engine
-        .inner
-        .lock()
-        .session
-        .as_ref()
-        .unwrap()
-        .degraded_inputs
-        .clone();
+    let degraded = engine.inner.lock().session.as_ref().unwrap().cameras.lost();
     engine.stop(None).await.unwrap();
     assert_eq!(result.phase, ConfigChangePhase::RollbackFailed);
     assert_eq!(choice, "third");

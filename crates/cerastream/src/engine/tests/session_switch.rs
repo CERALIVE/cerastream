@@ -1,5 +1,6 @@
 use super::*;
 use cerastream_ipc::{handle_method, Dispatch, HandshakeConfig};
+use gstreamer::prelude::*;
 use serde_json::{json, Value};
 
 fn engine() -> Engine {

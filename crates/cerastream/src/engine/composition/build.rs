@@ -134,7 +134,7 @@ impl Engine {
         let mut capture_targets = BTreeMap::new();
         capture_targets.insert(selection.primary.id.clone(), primary_target);
         capture_targets.insert(selection.secondary.id.clone(), secondary_target);
-        let rebind = CaptureRebindCtx::for_routes(
+        let (rebind, cameras) = CaptureRebindCtx::for_routes(
             vec![
                 (
                     selection.primary.clone(),
@@ -146,6 +146,7 @@ impl Engine {
                 ),
             ],
             capture_causes,
+            &degraded_inputs,
         );
         let mut switch_engine = SwitchEngine::new(SwitchPolicy::default());
         for leg in &legs {
@@ -171,7 +172,7 @@ impl Engine {
             session: CompositionSession::new(compositor, active.clone(), config.clone()),
             legs,
             capture_targets,
-            degraded_inputs,
+            cameras,
             rebind,
             active,
             input_codec,

@@ -409,7 +409,7 @@ impl Engine {
                 preflight_encoder()?;
                 let route_reason = if origin == StartOrigin::Internal
                     && params.video_passthrough == Some(VideoPassthrough::Off)
-                    && self.inner.lock().intent.suspended_input_id.is_some()
+                    && self.inner.lock().stands_in_for_one_camera()
                 {
                     "passthrough-suspended"
                 } else {
@@ -710,7 +710,7 @@ impl Engine {
             gop_probe_outcome: "eligible",
             transcode_reason: None,
             gop_probe_ms: Some(gop_probe_ms),
-            degraded_inputs: Vec::new(),
+            cameras: self.passing_through(camera),
             rebind: None,
             srt: None,
             standby_since: None,

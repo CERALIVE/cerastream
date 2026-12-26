@@ -650,7 +650,7 @@ fn after_the_dwell() -> Instant {
 
 fn waiting_for(engine: &Engine) -> Vec<String> {
     let inner = engine.inner.lock();
-    inner.session.as_ref().unwrap().degraded_inputs.clone()
+    inner.session.as_ref().unwrap().cameras.lost()
 }
 
 /// Every other camera loss is followed by a rejoin. The stream that stands in for
@@ -688,12 +688,18 @@ async fn a_replugged_camera_returns_to_the_stream_and_passes_through_again() {
         }
         // An Apply can rebuild the stand-in before the dwell is over.
         engine.passthrough_suspend_tick();
-        let record = engine.inner.lock().intent.suspended_camera.clone().unwrap();
-        assert_eq!(
-            (record.id.as_str(), record.physical_group_id.as_deref()),
-            ("rear", Some(port)),
-            "{case}"
-        );
+        {
+            let inner = engine.inner.lock();
+            let camera = inner.suspended_pick().unwrap().camera().unwrap();
+            assert_eq!(
+                (
+                    inner.cameras().picked_name(),
+                    camera.physical_group_id.as_deref()
+                ),
+                (Some("rear"), Some(port)),
+                "{case}"
+            );
+        }
 
         engine.passthrough_suspend_tick_at(after_the_dwell());
         transition(&engine).await;

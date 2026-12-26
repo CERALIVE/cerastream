@@ -231,8 +231,8 @@
   (`held_devices::merge_held`) at every presence decision. Equally: never widen
   that to a blanket "UVC devices are never lost" — the record is bound to the leg
   precisely so a real unplug still reports (see "LIBUVC-HELD DEVICES").
-- **Never drop a capture leg without recording it in `Session::degraded_inputs`** —
-  that list is the ONLY input to `plan_rejoins`, so a leg torn out without it is
+- **Never drop a capture leg without recording its loss (`StreamCameras::lose`)** —
+  the lost cameras are the ONLY input to `plan_rejoins`, so a leg torn out without it is
   unrecoverable for the whole session and answers `device not found` on every switch.
   Go through `Session::degrade_capture_leg`, never a bare `teardown_capture_leg`.
 - **Never bypass `bus_error::named_capture_leg_spec`** when resolving a capture-leg

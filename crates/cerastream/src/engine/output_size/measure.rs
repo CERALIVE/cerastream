@@ -333,7 +333,11 @@ impl Engine {
             .filter(|input| releases_v4l2_node(&input.kind))
             .and_then(|input| input.camera)
         {
-            let pick = Pick { row, listed: true };
+            let pick = Pick {
+                row,
+                listed: true,
+                closed: false,
+            };
             self.inner.lock().start_picks.push(pick);
         }
     }

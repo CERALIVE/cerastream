@@ -75,7 +75,7 @@ use tokio::time::Instant;
 
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
-use super::intent::{copy_live_controls, standby_only_projection, suspension_after_success};
+use super::intent::{copy_live_controls, standby_only_projection};
 use super::launch_watch::Outcome;
 use super::{Engine, Inner, Session};
 
@@ -336,6 +336,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     if cancel.load(Ordering::SeqCst) || engine.lifecycle_jobs.check_open().is_err() {
         return;
     }
+    engine.see_now();
     // A stop() may have won the lifecycle race while we waited for it.
     let on_air = {
         let mut inner = engine.inner.lock();
@@ -361,10 +362,15 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             session.remember_running_cameras(&mut request.projection);
         }
         let held = session.held_devices();
-        let mut rebuild = super::held_devices::Rebuild::replacing(&mut inner);
-        if request.kind == TransitionKind::Suspend {
-            rebuild.layout_primary = inner.intent.suspended_primary.clone();
-        }
+        let mut rebuild = super::held_devices::Rebuild::replacing(&inner);
+        rebuild.picked.clear();
+        let suspends = request.kind == TransitionKind::Suspend;
+        let intended = inner.intent.intended.as_ref();
+        let layout = intended.is_some_and(|own| own.composition.is_some());
+        rebuild.stands_in = suspends || request.kind == TransitionKind::Adapt;
+        rebuild.suspends_passthrough = suspends && !layout;
+        let primary = rebuild.cameras.pick().map(|own| own.id().to_owned());
+        rebuild.layout_primary = primary.filter(|_| suspends && layout);
         // Admit teardown under the same lock as reload. Once admitted, the
         // transaction must finish normally rather than discard its replacement.
         let adaptation = inner
@@ -444,13 +450,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 inner.report_suspension();
                 return;
             }
-            if request.kind == TransitionKind::Resume {
-                inner.intent.suspended_input_id = None;
-                inner.intent.suspended_camera = None;
-                inner.intent.suspended_primary = None;
-            }
-            inner.intent.suspension =
-                suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
+            inner.settle_deviation(Some(request.kind), since_ms);
             inner.report_suspension();
             inner.intent.projection_diverged = inner
                 .current_params
@@ -512,6 +512,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
     };
     let harbor_params = standby_only_projection(&intended, source_default);
+    engine.inner.lock().rebuild.stands_in = true;
     let harbor_ok = attempt_and_gate(
         &engine,
         harbor_params,
@@ -524,18 +525,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 inner.report_suspension();
                 return;
             }
-            let previous_cause = inner.intent.suspension.map(|s| s.suspension_kind);
-            inner.intent.suspension = suspension_after_success(
-                TransitionKind::SafeHarbor,
-                since_ms,
-                inner.intent.intended.as_ref(),
-            )
-            .map(|mut suspension| {
-                if let Some(kind) = previous_cause {
-                    suspension.suspension_kind = kind;
-                }
-                suspension
-            });
+            inner.settle_deviation(Some(TransitionKind::SafeHarbor), since_ms);
             inner.report_suspension();
             inner.intent.projection_diverged = inner
                 .current_params

@@ -135,7 +135,7 @@ async fn wait_pad(engine: &Engine, id: &str, expected: (u32, u32, f64)) {
         panic!(
             "{id} did not rejoin: opens={} degraded={:?} committed={:?} causes={:?} legs={:?}",
             OPENS.load(Ordering::SeqCst),
-            session.degraded_inputs,
+            session.cameras.lost(),
             ctx.committed_at,
             ctx.capture_causes,
             session
@@ -247,7 +247,7 @@ async fn a_turned_camera_keeps_its_settings_when_two_lost_cameras_swap_numbers()
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         let cameras = session.legs.iter().filter(|leg| leg.is_capture);
-        (cameras.count(), session.degraded_inputs.clone())
+        (cameras.count(), session.cameras.lost())
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         while lost().0 < 2 {

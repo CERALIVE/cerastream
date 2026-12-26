@@ -79,14 +79,7 @@ async fn slow_front(rollback: bool, fault: Fault) {
     }));
     let reply = outcomes::edit(&engine).await;
     let active = current(&engine).0;
-    let degraded = engine
-        .inner
-        .lock()
-        .session
-        .as_ref()
-        .unwrap()
-        .degraded_inputs
-        .clone();
+    let degraded = engine.inner.lock().session.as_ref().unwrap().cameras.lost();
     let proven = engine.known_good_confirmed().unwrap().input_id;
     let film = record.films.lock()[1 + usize::from(rollback)].clone();
     record.until(|| !film.bytes.lock().is_empty()).await;
@@ -173,13 +166,7 @@ async fn at_start_commit(fault: Fault, chosen: bool) {
     assert!(result.is_ok(), "{fault:?} on unused camera: {result:?}");
     record.confirm(&engine).await;
     assert_eq!(
-        engine
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .unwrap()
-            .degraded_inputs,
+        engine.inner.lock().session.as_ref().unwrap().cameras.lost(),
         ["rear"]
     );
     assert_eq!(

@@ -220,6 +220,7 @@ impl Removal {
             element.set_locked_state(true);
             if let Some(owner) = kept {
                 owner.close(element);
+                owner.identify(element, &self.identity);
             } else if element.set_state(gst::State::Null).is_err()
                 || !matches!(
                     element.state(gst::ClockTime::ZERO),
@@ -248,7 +249,7 @@ impl Engine {
         loop {
             self.capture_rebind_tick();
             let present = capture_video_devices(&self.device_registry_guard());
-            let present = self.returning_cameras(present);
+            let (present, _) = self.returning_cameras(present);
             let returning = |r: &Arc<Removal>| {
                 present.iter().any(|d| {
                     d.id == r.leg.id || r.identity.is_some() && stable_identity(d) == r.identity

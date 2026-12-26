@@ -452,8 +452,8 @@ fn source_change_before_bus_error_does_not_surface_raw_only_source_failure() {
         .session
         .as_ref()
         .unwrap()
-        .degraded_inputs
-        .contains(&"hdmi".into()));
+        .cameras
+        .is_lost("hdmi"));
     teardown_live_session(&engine);
 }
 
@@ -531,7 +531,7 @@ fn source_change_emits_typed_notice_and_rejoins_through_existing_tick() {
             .legs
             .iter()
             .any(|leg| leg.id == "hdmi" && leg.is_capture));
-        assert!(session.degraded_inputs.is_empty());
+        assert!(session.cameras.lost().is_empty());
     }
     teardown_live_session(&engine);
 }

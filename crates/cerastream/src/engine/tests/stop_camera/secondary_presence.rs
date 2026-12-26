@@ -310,15 +310,16 @@ async fn a_first_camera_on_a_hung_second_ones_number_returns_to_its_place() {
     let second = {
         let mut inner = engine.inner.lock();
         inner.intent.intended = inner.current_params.clone();
-        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
-        ctx.identities.insert(first.clone(), stable_identity(&back));
+        let session = inner.session.as_mut().unwrap();
+        session.cameras.set_identity(first, stable_identity(&back));
+        let ctx = session.rebind.as_mut().unwrap();
         // The bench builds only the second camera anew.
         let build = ctx.builds[A].with_selected(first.clone());
         ctx.builds.insert(first.clone(), build);
         ctx.previous_present.extend(stable_identity(&back));
         let due = *clock.lock() + Duration::from_secs(1);
         ctx.lanes.entry(first.clone()).or_default().next_due = Some(due);
-        ctx.identities[A].clone().unwrap()
+        session.cameras.identity(A).unwrap()
     };
     let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
     for id in [A, first] {

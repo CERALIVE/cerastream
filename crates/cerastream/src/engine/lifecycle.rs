@@ -63,7 +63,6 @@ fn record_operator_start(inner: &mut Inner, params: &StartParams) {
     inner.failover_rate_policy = params.failover_rate_policy.unwrap_or_default();
     inner.rate_adapt_dwell = None;
     inner.rate_adapt_projection = None;
-    inner.rate_adapt_origin = None;
     inner.rate_adapt_restore_pending = false;
 }
 
@@ -131,19 +130,17 @@ fn start_degradation_reason(cause: Option<CaptureCause>) -> &'static str {
 fn start_notices(session: &Session) -> Vec<Event> {
     let context = session.rebind.as_ref();
     let selected = context.and_then(|ctx| ctx.degraded_selected.as_deref());
-    session
-        .degraded_inputs
-        .iter()
-        .map(|id| {
-            let cause = context.and_then(|ctx| ctx.capture_causes.get(id).copied());
-            let why = start_degradation_reason(cause);
-            if selected == Some(id.as_str()) {
-                capture_degraded_selected_notice(id, why, cause)
-            } else {
-                capture_degraded_notice(id, why, cause)
-            }
-        })
-        .collect()
+    let lost = session.cameras.lost().into_iter();
+    lost.map(|id| {
+        let cause = context.and_then(|ctx| ctx.capture_causes.get(&id).copied());
+        let why = start_degradation_reason(cause);
+        if selected == Some(id.as_str()) {
+            capture_degraded_selected_notice(&id, why, cause)
+        } else {
+            capture_degraded_notice(&id, why, cause)
+        }
+    })
+    .collect()
 }
 
 /// One native step of `pipeline` off the async worker, run by the owner of its
@@ -706,10 +703,7 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
                 inner.intent.bound_audio.clone_from(&binding);
             }
-            if origin == StartOrigin::Internal || inner.intent.suspension.is_some() {
-                super::rate_adapt::preserve_intended_route(&inner, &mut session);
-            }
-            session.take_over(&inner);
+            inner.join_cameras(&mut session, &params);
             inner.counter += 1;
             if launch.owns_identity() {
                 inner.settled_encode_generation = inner.counter;
@@ -804,10 +798,14 @@ impl Engine {
             let bus = self.bus.get().cloned();
             let origin = self.origin;
             let stop = Arc::clone(&session.bitrate_stop);
+            let egress = session.egress.clone();
+            let fps = session.encode_framerate;
             session.bitrate_thread = Some(thread::spawn(move || {
+                let mut recover = recovery_keyframes(&encoder, fps, &egress);
                 bitrate_loop(
                     transport,
-                    move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
+                    |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
+                    &mut recover,
                     runner,
                     bounds,
                     bus,
@@ -853,16 +851,79 @@ impl Engine {
         // `srt_send` was measured blocking ~2.0 s and that cannot sit on the
         // thread that pets `WatchdogSec`.
         let worker = EgressWorker {
+            recovery_enabled: self.recovery_enabled(session),
             transport: Arc::clone(&session.transport),
             spool: session.spool.clone(),
             liveness: Arc::clone(&session.liveness),
             reconnect_request: Arc::clone(&session.reconnect_request),
             handles: session.egress.clone(),
-            latency_ms: u32::try_from(session.transport_cfg.latency_ms).unwrap_or_default(),
+            latency_ms: u32::try_from(session.transport_cfg.resolve_latency().applied)
+                .unwrap_or_default(),
             payload_size: session.transport_cfg.effective_payload_size(),
             ctx: self.egress_ctx(),
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
+    }
+
+    pub(super) fn recovery_enabled(&self, session: &Session) -> bool {
+        use cerastream_core::{config::RelayProtocol, graph::SourceKind};
+
+        session.encoder.is_some()
+            && session.spool.is_none()
+            && matches!(
+                self.cfg.lock().srt.relay_protocol,
+                RelayProtocol::Srt | RelayProtocol::Srtla
+            )
+            && !matches!(
+                super::hardware::source_kind_from_pipeline(&session.active_profile),
+                Ok(SourceKind::RtmpLocalhost)
+            )
+    }
+}
+
+pub(super) fn recovery_keyframes<'a>(
+    encoder: &'a gst::Element,
+    fps: f64,
+    egress: &'a super::egress::EgressHandles,
+) -> impl FnMut(Duration) + 'a {
+    let interval = ["key-int-max", "gop", "gop-size", "iframeinterval"]
+        .into_iter()
+        .find_map(|name| {
+            encoder.find_property(name)?;
+            let value = encoder.property_value(name);
+            value
+                .get::<u32>()
+                .map(f64::from)
+                .ok()
+                .or_else(|| value.get::<i32>().map(f64::from).ok())
+        })
+        .filter(|frames| *frames > 0.0)
+        .and_then(|frames| Duration::try_from_secs_f64(frames / fps).ok())
+        .unwrap_or(Duration::from_secs(2));
+    let mut next = Duration::ZERO;
+    move |now| {
+        if !egress.recovery_keyframe.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let checkpoint = egress.before_keyframe_claim.lock().take();
+            if let Some(checkpoint) = checkpoint {
+                checkpoint();
+            }
+        }
+        if egress.recovery_keyframe.swap(false, Ordering::Acquire)
+            && now >= next
+            && !egress.stop.load(Ordering::Acquire)
+            && !egress.sends_closed.load(Ordering::Acquire)
+            && !egress.down.load(Ordering::Acquire)
+            && egress.reconnect_cancel.check().is_ok()
+        {
+            next = now.saturating_add(interval);
+            if !matches!(super::encode::request_keyframe(encoder), Ok(true)) {
+                cerastream_core::jlog!(Warning, "program encoder refused recovery keyframe");
+            }
+        }
     }
 }
 

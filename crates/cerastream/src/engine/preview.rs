@@ -96,6 +96,7 @@ impl Engine {
             platform: plan,
             publisher: publisher.clone(),
             geometry,
+            closed: Arc::clone(&self.inner.lock().closed),
         });
         let _ = self.preview_publisher.set(publisher);
     }

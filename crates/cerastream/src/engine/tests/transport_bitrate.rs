@@ -248,6 +248,7 @@ fn run_loop(
             }
             Ok(())
         },
+        |_| {},
         runner,
         bounds,
         None,
@@ -400,6 +401,7 @@ fn check_published_ceiling(standby: bool) {
         bitrate_loop(
             transport,
             |_| Ok(()),
+            |_| {},
             runner,
             bounds,
             Some(bus),

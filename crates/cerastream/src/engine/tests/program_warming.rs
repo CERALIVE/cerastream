@@ -15,7 +15,7 @@ fn air(engine: &Engine) -> Option<Air> {
     let session = inner.session.as_ref()?;
     Some(Air {
         active: session.active.clone(),
-        down: session.degraded_inputs.clone(),
+        down: session.cameras.lost(),
         since: session.capture_status().unwrap().standby_since_ms,
         ceiling: session.bounds.get().max_kbps,
         rate: inner.current_params.as_ref()?.framerate,

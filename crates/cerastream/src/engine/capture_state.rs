@@ -34,10 +34,10 @@ impl Session {
         }
         let state = if self.active == STANDBY_LEG_ID {
             CaptureState::Standby
-        } else if self.degraded_inputs.is_empty() {
-            CaptureState::Normal
-        } else {
+        } else if self.cameras.has_lost() {
             CaptureState::Degraded
+        } else {
+            CaptureState::Normal
         };
         let live_inputs = self
             .legs
@@ -45,15 +45,14 @@ impl Session {
             .filter(|leg| leg.is_capture && leg.id != STANDBY_LEG_ID)
             .map(|leg| leg.id.clone())
             .collect();
-        let degraded_inputs = self
-            .degraded_inputs
-            .iter()
-            .map(|id| DegradedInput {
-                input_id: id.clone(),
+        let lost = self.cameras.lost().into_iter();
+        let degraded_inputs = lost
+            .map(|input_id| DegradedInput {
                 cause: self
                     .rebind
                     .as_ref()
-                    .and_then(|ctx| ctx.capture_causes.get(id).copied()),
+                    .and_then(|ctx| ctx.capture_causes.get(&input_id).copied()),
+                input_id,
             })
             .collect();
         let standby_since_ms = self.standby_since.and_then(|since| {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::change_policy::KnownGoodTarget;
+use cerastream_ipc::messages::VideoPassthrough;
 use gstreamer::prelude::ElementExt;
 
 impl Session {
@@ -11,6 +12,14 @@ impl Session {
             .leg_build()
             .selected
             .map(str::to_owned)
+    }
+
+    /// The camera a stream with `params` goes back to after a refused change: the one on air.
+    /// Passthrough has one camera, so a backup that is on air for it is none to go back to.
+    pub(super) fn goes_back_to(&self, params: &StartParams) -> &str {
+        let passes = params.video_passthrough == Some(VideoPassthrough::On);
+        let home = self.cameras.home_id().filter(|_| passes);
+        home.unwrap_or(&self.active)
     }
 
     fn eligible(&self) -> bool {
@@ -26,6 +35,9 @@ impl Session {
 
 impl KnownGoodTarget {
     pub(super) fn witness(&mut self, session: &Session) {
+        if session.goes_back_to(&self.params) != session.active {
+            return;
+        }
         if session.rebind.is_some()
             && session.switch.is_some()
             && session.active != crate::engine::STANDBY_LEG_ID
