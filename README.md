@@ -30,6 +30,8 @@ time, but Start must confirm the close before opening the camera again.
 If a USB camera sends no picture within two seconds of a live resolution
 change, the engine opens it once more, for up to two more seconds, before the
 previous settings return. Stop, or unplugging the camera, ends that wait at once.
+If you switch from picture-in-picture to side by side and the next settings
+change fails, the engine restores side by side.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
@@ -93,6 +95,8 @@ On both normal widescreen and locked camera streams, Apply follows the live
 camera during recovery. A deliberate camera pick replaces the automatic return.
 If you keep the backup and change frame rate, the camera keeps its working
 capture resolution, regardless of the output shape.
+If only the picked camera can handle a new size and format together,
+Apply returns to it as soon as it is open beside the adapted backup.
 A camera on air stays on air through a settings change, even if another
 camera plugged in since has its device number.
 Apply can open a newly listed camera. Clear the selection to let the engine

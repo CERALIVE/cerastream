@@ -199,7 +199,7 @@ struct Install {
 impl Install {
     /// Plain assignments after `reserve_install`: the caller proved, in this
     /// hold, that the live composition is there.
-    fn apply(self, inner: &mut Inner) {
+    fn apply(self, engine: &Engine, inner: &mut Inner) {
         let Self {
             next,
             mut params,
@@ -212,6 +212,13 @@ impl Install {
                 composition.commit(next);
                 let element = composition.element.clone();
                 let config = composition.config();
+                // Start may still be awaiting proof. Update the layout in place
+                // without promoting the candidate or replacing other settings.
+                engine.known_good.lock().update_camera_bindings(|saved| {
+                    if let Some(layout) = &mut saved.composition {
+                        layout.clone_from(config);
+                    }
+                });
                 let targets = [
                     (
                         composition.secondary_input_id.clone(),
