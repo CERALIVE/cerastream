@@ -187,11 +187,13 @@ pub(super) struct Rebuild {
     pub(super) rerated: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
-    /// Both rollback graphs, their handoff and picture proof share one start budget.
+    /// All rollback graphs, their handoffs and picture proof share one start budget.
     pub(super) rollback_until: Option<Instant>,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
     /// what the live loss of that camera falls back to.
     pub(super) stood_in: bool,
+    /// The main camera of a layout, if that restore runs it alone. Its loss allows one more stand-in.
+    pub(super) main_alone: Option<String>,
     /// That restore keeps the backup on air while camera recovery is pending.
     pub(super) backing_up: bool,
     /// During Apply on a fallback, the primary still owns the capture preset.
@@ -494,8 +496,12 @@ impl Session {
     /// A failed open can precede USB removal. A layout has two sources
     /// that can end the graph, so preserve which one failed.
     pub(super) fn rollback_camera_error(&self) -> Option<EngineError> {
-        let state = self.picture.graph.state.lock();
-        let selected = state.selected.is_some_and(|id| state.lost().contains(&id));
+        let graph = &self.picture.graph;
+        // A V4L2 camera opens, and can fail, before the switch selects it.
+        let on_air = self.leg_pad(&self.active).and_then(|pad| graph.token(pad));
+        let state = graph.state.lock();
+        let selected = state.selected.or(on_air);
+        let selected = selected.is_some_and(|id| state.lost().contains(&id));
         let failed = if selected {
             &self.active
         } else {

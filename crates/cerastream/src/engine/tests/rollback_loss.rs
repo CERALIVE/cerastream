@@ -56,6 +56,143 @@ async fn encoded_rollback_loses_its_camera_at_open() {
     engine.stop(None).await.unwrap();
 }
 
+/// A V4L2 camera opens before the switch selects it, so it can also fail before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_loses_a_camera_that_opens_before_it_is_selected() {
+    if !in_own_process(
+        module_path!(),
+        "rollback_loses_a_camera_that_opens_before_it_is_selected",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = stream(&fixture, None).await;
+    BUS.lock().as_mut().unwrap().opens_in_ready = true;
+    at_open(&engine, unplug_a);
+    undo(&engine).await;
+    engine.stop(None).await.unwrap();
+}
+
+/// A refused change is undone to a layout whose second camera C is gone, so its main camera A is opened alone,
+/// and drops at that moment. The stream goes on without both of them, black or with a third camera. C goes on
+/// air when it is back, and the layout is asked for once A is back too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_loses_both_cameras_of_a_layout_in_turn() {
+    if !in_own_process(
+        module_path!(),
+        "rollback_loses_both_cameras_of_a_layout_in_turn",
+    ) {
+        return;
+    }
+    for (opens_in_ready, third) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("opens in READY: {opens_in_ready}, third camera: {third}");
+        let fixture = Fixture::new();
+        let engine = layout_without_its_second_camera(&fixture, third).await;
+        BUS.lock().as_mut().unwrap().opens_in_ready = opens_in_ready;
+        at_open(&engine, unplug_a);
+        back_to_the_layout(&engine).await;
+        assert!(BUS.lock().as_ref().unwrap().on_ready.is_none(), "{case}");
+        if third {
+            assert_eq!(on_air(&engine).1, "8-1", "{case}");
+        } else {
+            let active = active_input(&engine);
+            assert_eq!(active.as_deref(), Some(STANDBY_LEG_ID), "{case}");
+        }
+
+        plug("7-1", "7", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+        lost_together::settle(&engine);
+        assert_eq!(on_air(&engine).1, "7-1", "{case}");
+        plug("5-1", "5", "8", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(A, "5-1")]);
+        lost_together::settle(&engine);
+        asks_for_layout(&engine);
+        engine.stop(None).await.unwrap();
+    }
+}
+
+/// Both cameras of a layout are gone by the time a refused change is undone, but nobody noticed that its main
+/// camera A is. A third camera goes on air, and C as soon as it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_without_either_camera_of_a_layout_waits_for_the_second() {
+    if !in_own_process(
+        module_path!(),
+        "rollback_without_either_camera_of_a_layout_waits_for_the_second",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = layout_without_its_second_camera(&fixture, true).await;
+    unplug_a();
+    back_to_the_layout(&engine).await;
+    assert_eq!(on_air(&engine).1, "8-1");
+    plug("7-1", "7", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+    lost_together::settle(&engine);
+    assert_eq!(on_air(&engine).1, "7-1");
+    engine.stop(None).await.unwrap();
+}
+
+/// The proven settings are a layout of A and C. C is unplugged, and A is on air alone, with or without a
+/// `third` camera as its backup.
+async fn layout_without_its_second_camera(fixture: &Fixture, third: bool) -> Arc<Engine> {
+    use crate::engine::composition::READY_TRIAL_SPEC;
+    use cerastream_core::graph::spec::ElementSpec;
+
+    let engine = stream(fixture, None).await;
+    // This host has no compositor. The layout is only validated: without C it is never built.
+    READY_TRIAL_SPEC
+        .lock()
+        .push((Arc::as_ptr(&engine) as usize, ElementSpec::new("identity")));
+    store_layout(&engine, A, C);
+    let layout = engine.inner.lock().intent.intended.clone().unwrap();
+    engine.force_known_good(layout);
+    unplug_c();
+    number_taken::stops_sending(&engine, C);
+    let mut listed = Vec::new();
+    if third {
+        // Not a twin of C, or it would be taken for C, plugged in elsewhere.
+        let interface = plug("8-1", "8", "4", "THIRD", false);
+        listed.push(discovered("/dev/video7", "8-1", &interface));
+    }
+    discovery_lists(&engine, listed);
+    lost_together::settle(&engine);
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine
+}
+
+/// A change that no camera can do is undone, and the stream goes on.
+async fn back_to_the_layout(engine: &Engine) {
+    let change = serde_json::json!({ "composition": null, "resolution": "3840x2160" });
+    let reply = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        (reply.phase, reply.state),
+        (ConfigChangePhase::Reverted, StreamState::Streaming),
+        "{reply:?}"
+    );
+}
+
+/// Both cameras of the layout have been back long enough, and the stream asks for it again.
+fn asks_for_layout(engine: &Engine) {
+    {
+        let mut inner = engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        for back in ctx.committed_at.values_mut() {
+            *back = back.checked_sub(Duration::from_secs(60)).unwrap();
+        }
+    }
+    engine.composition_suspend_tick();
+    let inner = engine.inner.lock();
+    let request = inner.intent.pending.as_ref().expect("the layout resumes");
+    assert_eq!(request.kind, TransitionKind::Resume);
+    let layout = &request.projection;
+    assert_eq!(layout.input_id.as_deref(), Some(A));
+    assert_eq!(layout.composition.as_ref().unwrap().secondary_input_id, C);
+}
+
 /// A layout waits for its main camera A, and C is on air alone. C drops as a refused change is undone, so the
 /// rollback starts twice. The layout is still waited for, and asked for once both cameras are back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -102,22 +239,7 @@ async fn rollback_loses_the_camera_that_stands_in_for_a_layout() {
     plug("7-1", "7", "9", SERIAL, false);
     discovery_lists(&engine, vec![same_serial(A, "5-1"), same_serial(C, "7-1")]);
     lost_together::settle(&engine);
-    {
-        let mut inner = engine.inner.lock();
-        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
-        for back in ctx.committed_at.values_mut() {
-            *back = back.checked_sub(Duration::from_secs(60)).unwrap();
-        }
-    }
-    engine.composition_suspend_tick();
-    {
-        let inner = engine.inner.lock();
-        let request = inner.intent.pending.as_ref().expect("the layout resumes");
-        assert_eq!(request.kind, TransitionKind::Resume);
-        let layout = &request.projection;
-        assert_eq!(layout.input_id.as_deref(), Some(A));
-        assert_eq!(layout.composition.as_ref().unwrap().secondary_input_id, C);
-    }
+    asks_for_layout(&engine);
     engine.stop(None).await.unwrap();
 }
 

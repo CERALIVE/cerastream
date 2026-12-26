@@ -458,6 +458,94 @@ fn a_secondary_error_during_rollback_allows_one_handoff_to_the_primary() {
         .is_none());
 }
 
+/// The second camera is gone, and then the main one that was opened alone. The layout gets one more stream, which
+/// waits for both. That is the last one.
+#[test]
+fn a_primary_error_after_the_handoff_allows_a_last_one_to_the_secondary() {
+    use crate::engine::held_devices::camera_unavailable;
+    use cerastream_ipc::error::CaptureCause;
+
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let params = engine.known_good_confirmed().unwrap();
+    engine.inner.lock().rebuild.restoring = true;
+    let after_loss_of = |id| {
+        let error = camera_unavailable(id, CaptureCause::NoSignal, "stopped sending video");
+        let next = engine.stand_in_for_rollback(&params, Some(&error))?;
+        assert!(next.composition.is_none());
+        next.input_id
+    };
+    assert_eq!(after_loss_of("b-cam").as_deref(), Some("a-cam"));
+    assert_eq!(after_loss_of("a-cam").as_deref(), Some("b-cam"));
+    let first = engine.inner.lock().rebuild.layout_primary.clone();
+    assert_eq!(first.as_deref(), Some("a-cam"));
+    for id in ["a-cam", "b-cam"] {
+        assert_eq!(after_loss_of(id), None);
+    }
+}
+
+/// The second camera drops as the undo opens the layout, and the main one as it is then opened alone. The undo
+/// goes on with a third stream, where the second camera is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_goes_on_after_the_cameras_of_its_layout_fail_in_turn() {
+    use crate::engine::start_attempt::LegacyStream;
+    use cerastream_ipc::messages::ConfigChangePhase::Reverted;
+
+    let matrix = layout();
+    let running = {
+        let mut inner = matrix.engine.inner.lock();
+        // The matrix never ran a Start, and an Apply is refused without the stream of one.
+        inner.legacy_stream = Some(LegacyStream::new().unwrap());
+        inner.current_params.clone().unwrap()
+    };
+    let owner = Arc::downgrade(&matrix.engine);
+    let left = Mutex::new(vec![
+        ("b-cam", None),
+        ("a-cam", Some("a-cam")),
+        ("a-cam", Some("b-cam")),
+        ("", None),
+    ]);
+    matrix.engine.set_test_session_factory(Arc::new(move || {
+        let (on_air, lost) = left.lock().unwrap().pop().expect("four graphs at most");
+        if on_air.is_empty() {
+            return Err(EngineError::Internal("refused".into()));
+        }
+        let engine = owner.upgrade().unwrap();
+        let alone = StartParams {
+            input_id: Some(on_air.into()),
+            composition: None,
+            ..running.clone()
+        };
+        let mut session =
+            engine.build_session_with_origin(&alone, AudioBackend::Alsa, StartOrigin::Internal)?;
+        session.transport = Arc::new(MatrixTransport {
+            links_up: true,
+            stop_delay: Duration::ZERO,
+        });
+        if lost == Some("b-cam") {
+            session.composition = Some(CompositionSession::new(
+                session.switch.clone().unwrap(),
+                "a-cam".into(),
+                running.composition.clone().unwrap(),
+            ));
+        }
+        if let Some(lost) = lost {
+            let mut state = session.picture.graph.state.lock();
+            state.failed_camera = Some(lost.into());
+            state.ended = true;
+        }
+        Ok(session)
+    }));
+    let change = serde_json::from_value(serde_json::json!({"framerate":25})).unwrap();
+    let result = matrix.engine.change_config(change).await.unwrap();
+    assert_eq!(result.phase, Reverted, "{result:?}");
+    matrix.assert_capture(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    let inner = matrix.engine.inner.lock();
+    let running = inner.current_params.as_ref().unwrap();
+    assert_eq!(running.input_id.as_deref(), Some("b-cam"));
+    assert!(running.composition.is_none());
+}
+
 #[test]
 fn a_layout_rollback_never_treats_a_reported_primary_loss_as_inset_only() {
     use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry};
