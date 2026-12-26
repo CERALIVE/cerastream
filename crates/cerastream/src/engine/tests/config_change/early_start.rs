@@ -45,6 +45,21 @@ async fn failed_layout_disable_before_first_tick_restores_the_layout() {
     assert_disable_reverts(engine, counts, start).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_layout_loss_before_suspension_does_not_retire_the_only_graph() {
+    let (engine, counts, _) = start_layout().await;
+    // The main camera stopped after one picture, before the suspension tick.
+    engine.inner.lock().session.as_mut().unwrap().picture =
+        crate::engine::launch_watch::Picture::fixture_with_frames(Arc::new(AtomicU64::new(1)));
+    let disable = serde_json::from_value(json!({"composition": null})).unwrap();
+    let error = engine.change_config(disable).await.unwrap_err();
+    assert!(matches!(error, EngineError::ParamsInvalid(reason) if reason == REASON_NO_KNOWN_GOOD));
+    assert_eq!(counts.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+    assert!(engine.known_good_confirmed().is_none());
+    engine.stop(None).await.unwrap();
+}
+
 async fn assert_disable_reverts(engine: Engine, counts: Arc<Counts>, expected: StartParams) {
     let disable = serde_json::from_value(json!({"composition": null})).unwrap();
     let result = engine.change_config(disable).await.unwrap();

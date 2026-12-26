@@ -40,6 +40,9 @@ ends that attempt, which can take up to two more seconds.
 If the main camera drops out of a picture-in-picture layout, the second
 camera takes over. Changing the encoder or frame rate, or undoing a failed
 change, still lets the layout return when the main camera is ready.
+If you move the inset while you wait, it returns in the new position.
+Even if the main camera drops just after Start, a failed settings change
+can restore the second camera alone or the layout once it returns.
 If you change settings just after Start, the engine checks the video on
 air before replacing a camera, layout, test picture or network input.
 Once the video passes that check, the engine can

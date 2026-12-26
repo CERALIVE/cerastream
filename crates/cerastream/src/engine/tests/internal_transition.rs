@@ -518,6 +518,45 @@ async fn layout_rollback_restores_both_cameras_after_a_change_during_suspension(
     engine.stop(None).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_layout_loss_keeps_the_proven_stand_in_for_rollback() {
+    early_layout_loss(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_layout_loss_keeps_the_resumed_layout_for_rollback() {
+    early_layout_loss(true).await;
+}
+
+async fn early_layout_loss(resume: bool) {
+    let mut layout = params();
+    layout.input_id = Some("primary".into());
+    layout.composition = serde_json::from_value(serde_json::json!({
+        "secondary_input_id": "secondary", "layout": "pip-top-right"
+    }))
+    .unwrap();
+    let (engine, _, _) = streaming_with(vec![Plan::healthy()], layout.clone()).await;
+    assert!(engine.known_good_confirmed().is_none());
+    let alone = super::composition_suspend::suspend_to_secondary_projection(&layout).unwrap();
+    request(&engine, TransitionKind::Suspend, alone.clone());
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    wait_for_recovery_job(&engine).await;
+    if resume {
+        request(&engine, TransitionKind::Resume, layout.clone());
+        assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+        wait_for_recovery_job(&engine).await;
+    }
+    let (factory, _) = planned_factory(vec![Plan::failed(), Plan::healthy()]);
+    engine.set_test_session_factory(factory);
+    let disable = serde_json::from_value(serde_json::json!({"composition":null})).unwrap();
+    let result = engine.change_config(disable).await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(result.state, StreamState::Streaming);
+    let expected = if resume { layout } else { alone };
+    assert_eq!(engine.inner.lock().current_params, Some(expected));
+    engine.stop(None).await.unwrap();
+}
+
 /// A rollback that finds the primary of its picture-in-picture unplugged keeps the
 /// secondary on air, as the live loss of that primary does.
 #[tokio::test(flavor = "multi_thread")]

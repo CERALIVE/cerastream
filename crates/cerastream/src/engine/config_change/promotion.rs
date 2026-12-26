@@ -56,6 +56,35 @@ impl KnownGoodTarget {
 }
 
 impl Engine {
+    /// Suspension can retire Start before its first proof. Give the replacement
+    /// the same chance to prove itself, also if it starts on black and a camera
+    /// joins later. Never displace a proven target with a temporary graph.
+    pub(in crate::engine) fn propose_layout_recovery(&self, inner: &Inner) {
+        let Some(params) = inner.current_params.as_ref() else {
+            return;
+        };
+        if params.composition.is_none() && !inner.restores_layout_stand_in(params) {
+            return;
+        }
+        let mut good = self.known_good.lock();
+        if good.confirmed_target().is_none() {
+            good.propose_target(KnownGoodTarget {
+                mode_owner: inner.session.as_ref().and_then(Session::preset_owner),
+                params: params.clone(),
+                input_identity: None,
+                bound_audio: inner.intent.bound_audio.clone(),
+            });
+        }
+    }
+
+    pub(super) fn require_layout_rollback(&self) -> Result<(), EngineError> {
+        self.confirm_live_candidate();
+        if self.known_good.lock().confirmed_target().is_none() {
+            return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
+        }
+        Ok(())
+    }
+
     /// A change during the wait for a layout is saved with the camera that stood in, or with none. Once
     /// the layout runs again, a refused change must find its main camera also under another number.
     pub(in crate::engine) fn identify_saved_layout(&self) {
@@ -118,7 +147,7 @@ impl Engine {
         }
     }
 
-    pub(super) fn confirm_live_candidate(&self) {
+    pub(in crate::engine) fn confirm_live_candidate(&self) {
         let (owner, active, order, bus, mut selected) = {
             let inner = self.inner.lock();
             let Some(s) = inner.session.as_ref() else {

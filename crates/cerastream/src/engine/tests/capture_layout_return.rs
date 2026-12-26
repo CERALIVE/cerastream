@@ -368,6 +368,74 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
 #[path = "traded_numbers.rs"]
 mod traded_numbers;
 
+/// The camera was already missing from discovery when Apply took its snapshot.
+/// Use the actual layout selection error, before either leg can be probed.
+fn rollback_with_only(survivor: DiscoveredDevice, missing: DiscoveredDevice) {
+    use crate::engine::composition::validate_request_with;
+    use crate::engine::platform_plan::PlatformPlan;
+
+    let mut matrix = layout();
+    let engine = &matrix.engine;
+    *engine.device_registry.lock().unwrap() = registry(vec![survivor.clone()]);
+    let (mut replaced, mut params) = {
+        let mut inner = engine.inner.lock();
+        inner.rebuild = Rebuild::replacing(&inner);
+        inner.rebuild.restoring = true;
+        inner.change_in_flight = true;
+        (
+            inner.session.take().unwrap(),
+            inner.current_params.clone().unwrap(),
+        )
+    };
+    replaced.pipeline.set_state(gst::State::Null).unwrap();
+    replaced.teardown();
+    let mut session = engine
+        .build_or_replace(&mut params, |params| {
+            if let Some(layout) = &params.composition {
+                validate_request_with(
+                    PlatformPlan::new(HardwareKind::Rk3588),
+                    params.input_id.as_deref(),
+                    layout,
+                    &engine.build_cameras(),
+                    true,
+                )?;
+                panic!("both cameras would be required");
+            }
+            engine.build_session_with_origin(params, AudioBackend::Alsa, StartOrigin::Internal)
+        })
+        .expect("the working camera can carry the program");
+    assert_eq!(session.active, survivor.id);
+    session.transport = Arc::new(MatrixTransport {
+        links_up: true,
+        stop_delay: Duration::ZERO,
+    });
+    let selected = session.arm_picture(false).unwrap();
+    crate::engine::play_state::request(session.pipeline.upcast_ref(), selected, None).unwrap();
+    {
+        let mut inner = engine.inner.lock();
+        inner.join_cameras(&mut session, &params);
+        inner.session = Some(session);
+        inner.current_params = Some(params);
+        inner.settle_deviation(Some(TransitionKind::Suspend), 0);
+        inner.rebuild = Rebuild::default();
+        inner.change_in_flight = false;
+    }
+    matrix.checkpoint(CaptureState::Degraded, &survivor.id, &[&missing.id]);
+    assert!(settled(&matrix).is_none());
+    matrix.registry(vec![survivor, missing]);
+    assert_resumes(&matrix, "a-cam", "b-cam");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_the_inset_when_discovery_lost_the_main_camera() {
+    rollback_with_only(second("b-cam"), first("a-cam"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_the_main_camera_when_discovery_lost_the_inset() {
+    rollback_with_only(first("a-cam"), second("b-cam"));
+}
+
 /// Both cameras of a layout report one serial and are on a hub, which is plugged in at another
 /// port. They are listed one after the other, each under its own number. The main camera is
 /// still the main one, and the inset is still the inset.

@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
@@ -65,20 +65,44 @@ impl Engine {
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
         let mut inner = self.inner.lock();
-        let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
-        if !lost || !inner.rebuild.restoring {
+        // Layout selection can fail before either camera opens. A missing inset
+        // must not put the working main camera on the list of lost inputs.
+        if !inner.rebuild.restoring {
             return None;
         }
-        let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)
-            .or_else(|| {
+        let layout = params.composition.as_ref();
+        let missing_inset = match failed? {
+            EngineError::DeviceNotFound(id)
+                if layout.is_some() && params.input_id.as_ref() == Some(id) =>
+            {
+                false
+            }
+            EngineError::CaptureUnavailable { capture_causes, .. } => {
+                capture_causes.iter().any(|entry| {
+                    entry.cause == CaptureCause::SecondaryUnavailable
+                        && layout.is_some_and(|c| c.secondary_input_id == entry.device)
+                })
+            }
+            _ => return None,
+        };
+        let stand_in = if missing_inset {
+            StartParams {
+                composition: None,
+                ..params.clone()
+            }
+        } else {
+            super::composition_suspend::suspend_to_secondary_projection(params).or_else(|| {
                 (params.video_passthrough == Some(VideoPassthrough::On))
                     .then(|| without_passthrough(params))
-            })?;
+            })?
+        };
         inner.rebuild.stood_in = true;
         inner.rebuild.stands_in = true;
         inner.rebuild.suspends_passthrough = params.composition.is_none();
         let primary = params.input_id.as_ref();
-        inner.rebuild.layout_primary = primary.filter(|_| params.composition.is_some()).cloned();
+        inner.rebuild.layout_primary = primary
+            .filter(|_| params.composition.is_some() && !missing_inset)
+            .cloned();
         Some(stand_in)
     }
 

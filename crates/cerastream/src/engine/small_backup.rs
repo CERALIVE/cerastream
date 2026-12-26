@@ -138,8 +138,12 @@ impl Engine {
         next: &StartParams,
         projection: &StartParams,
     ) -> bool {
+        // Moving the inset does not pick another camera. Resume reads the new layout from intent.
+        fn second(params: &StartParams) -> Option<&str> {
+            Some(&params.composition.as_ref()?.secondary_input_id)
+        }
         let moved = base.input_id != next.input_id
-            || base.composition != next.composition
+            || second(base) != second(next)
             || base.video_passthrough != next.video_passthrough;
         if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
             return false;

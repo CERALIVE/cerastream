@@ -520,7 +520,16 @@ pub(super) fn secondary_capture_unavailable(device: &str, cause: CaptureCause) -
 }
 
 pub(super) fn validate_geometry_support(config: &CompositionConfig) -> Result<(), EngineError> {
-    geometry::validate(config)
+    geometry::validate(config)?;
+    if config
+        .alpha
+        .is_some_and(|alpha| !alpha.is_finite() || !(0.0..=1.0).contains(&alpha))
+    {
+        return Err(EngineError::ParamsInvalid(
+            "composition alpha must be finite and between 0 and 1".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_request_with(
@@ -540,14 +549,6 @@ pub(crate) fn validate_request_with(
     }
     if config.secondary_input_id.trim().is_empty() {
         return Err(secondary_unavailable(&config.secondary_input_id));
-    }
-    if config
-        .alpha
-        .is_some_and(|alpha| !alpha.is_finite() || !(0.0..=1.0).contains(&alpha))
-    {
-        return Err(EngineError::ParamsInvalid(
-            "composition alpha must be finite and between 0 and 1".to_string(),
-        ));
     }
     let secondary = devices
         .iter()

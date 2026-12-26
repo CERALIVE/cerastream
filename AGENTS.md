@@ -23,7 +23,9 @@ quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 interruptible and separate from automatic recovery.
 Preserve [layout recovery](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
-across encoder changes, frame rate changes and rollbacks.
+across edits to the same camera pair, encoder changes, frame rate changes
+and rollbacks. If the layout drops before Start is confirmed, require
+picture proof from the replacement before using it for rollback.
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
 Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)

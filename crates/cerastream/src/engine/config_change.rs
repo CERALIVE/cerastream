@@ -323,6 +323,10 @@ impl Engine {
             rebuild.rerated = merged.framerate != base.framerate;
         }
         self.apply_size(&delta, &mut merged, picture)?;
+        // The stand-in has no compositor to validate the layout that will resume.
+        if let Some(Some(layout)) = delta.composition.as_ref().filter(|_| suspension.is_some()) {
+            super::composition::validate_geometry_support(layout)?;
+        }
         let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
             None => super::intent::project(
@@ -406,6 +410,8 @@ impl Engine {
         self.lifecycle_jobs.check_open()?;
         if route.is_some() {
             self.require_camera_rollback(deadlines).await?;
+        } else if base.composition.is_some() && !live_composition {
+            self.require_layout_rollback()?;
         }
         // A `stop` may have won the lifecycle race while we waited for it: its
         // verdict refuses `applying`, which otherwise goes out in this section.

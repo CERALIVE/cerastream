@@ -1243,6 +1243,17 @@ stream also keeps the layout waiting. If the operator changes the resolution
 to one the second camera has, that change is for the second camera and ends
 the wait. See `Engine::waits_through` in `small_backup.rs`.
 
+Moving or resizing the inset, changing its opacity or choosing another
+layout for the same two cameras keeps the wait. The engine checks the
+layout even though the temporary graph has no compositor. Resume uses
+the latest accepted layout. Removing the layout or switching cameras
+cancels that return.
+
+If rollback cannot find one camera in discovery, it uses the other one.
+A missing main camera takes the same path as a failed main camera probe.
+When only the inset is missing, the main camera stays eligible to open
+and carries the picture until the inset returns.
+
 If the main camera comes back first, a rollback records its return even
 while it streams alone. That lets the layout resume once the second camera
 returns. After a successful resume, the engine puts both camera choices and
