@@ -326,6 +326,15 @@ impl Engine {
         // The stand-in has no compositor to validate the layout that will resume.
         if let Some(Some(layout)) = delta.composition.as_ref().filter(|_| suspension.is_some()) {
             super::composition::validate_geometry_support(layout)?;
+            let inset = &layout.secondary_input_id;
+            let old = base.composition.as_ref().map(|c| &c.secondary_input_id);
+            if old != Some(inset) {
+                super::composition::secondary_camera(
+                    merged.input_id.as_deref(),
+                    inset,
+                    &self.build_cameras(),
+                )?;
+            }
         }
         let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,

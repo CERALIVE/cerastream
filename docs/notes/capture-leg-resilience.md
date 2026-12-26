@@ -1245,7 +1245,9 @@ the wait. See `Engine::waits_through` in `small_backup.rs`.
 
 Moving or resizing the inset, changing its opacity or choosing another
 inset camera keeps the wait for the main camera. The engine checks the
-layout even though the temporary graph has no compositor. Resume uses
+layout even though the temporary graph has no compositor. A newly
+chosen inset must be listed and distinct from the main camera. An
+unchanged inset can still be away during a layout edit. Resume uses
 the latest accepted layout. Removing the layout or switching the main camera
 cancels that return.
 

@@ -139,6 +139,13 @@ async fn an_invalid_inset_does_not_replace_the_waiting_layout() {
     let (engine, both) = lost_beside(&fixture, &[(1280, 720)], (1280, 720), choice).await;
     suspend_a_layout(&engine).await;
     let before = engine.inner.lock().counter;
+    let unknown = json!({"secondary_input_id":"unknown","layout":"pip-top-left"});
+    let pick = serde_json::from_value(json!({"composition":unknown})).unwrap();
+    assert!(matches!(
+        engine.change_config(pick).await,
+        Err(cerastream_ipc::error::EngineError::CaptureUnavailable { .. })
+    ));
+    assert_eq!(engine.inner.lock().counter, before);
     for inset in [
         json!({"secondary_input_id":"rear","layout":"custom"}),
         json!({"secondary_input_id":"rear","layout":"pip-top-left","alpha":1.5}),
