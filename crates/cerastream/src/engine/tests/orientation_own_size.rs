@@ -1011,6 +1011,60 @@ fn asked_after_a_while(engine: &Engine) -> Option<TransitionKind> {
     inner.intent.pending.as_ref().map(|own| own.kind)
 }
 
+/// Both cameras have the set size. That alone must not turn the secondary into a permanent pick.
+async fn layout_after_change(delta: serde_json::Value, phase: ConfigChangePhase) {
+    let fixture = Fixture::new();
+    let choice = json!({"resolution":"1280x720","failover_rate_policy":"retime"});
+    let (engine, mut both) = lost_beside(&fixture, &[(1280, 720)], (1280, 720), choice).await;
+    suspend_a_layout(&engine).await;
+    assert_eq!(change(&engine, delta).await, phase);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    assert_eq!(asked_after_a_while(&engine), None);
+
+    both[0].id = "front-2".into();
+    assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
+    assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
+    assert_eq!(active(&engine), "rear");
+    {
+        let inner = engine.inner.lock();
+        let layout = &inner.intent.pending.as_ref().unwrap().projection;
+        assert_eq!(layout.input_id.as_deref(), Some("front-2"));
+        assert_eq!(
+            layout.composition.as_ref().unwrap().secondary_input_id,
+            "rear"
+        );
+        assert_eq!(layout.resolution.as_deref(), Some("1280x720"));
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_returns_after_an_encoder_change() {
+    if isolated() {
+        layout_after_change(json!({"pipeline":"auto"}), ConfigChangePhase::Applied).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_returns_after_a_rate_change() {
+    if isolated() {
+        ODD.set((1280, 720, 25)).unwrap();
+        REAR_RATE.set(25).unwrap();
+        layout_after_change(json!({"framerate":25}), ConfigChangePhase::Applied).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_returns_after_an_undone_size_change() {
+    if isolated() {
+        layout_after_change(
+            json!({"resolution":"3840x2160"}),
+            ConfigChangePhase::Reverted,
+        )
+        .await;
+    }
+}
+
 /// The main camera of a layout is back as `id`, on a port where it lacks the set size. The layout would
 /// be refused with it, and the stream interrupted for each try. So it waits until that camera has the
 /// size again.

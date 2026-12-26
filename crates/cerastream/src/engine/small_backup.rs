@@ -8,7 +8,7 @@
 use cerastream_core::graph::Overrides;
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{CaptureCause, EngineError};
-use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::events::{SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
 use super::capture::{requested_capture_mode, CaptureLegBuild};
@@ -21,6 +21,14 @@ use super::stream_cameras::Place;
 use super::{Engine, Inner, Leg, Session};
 
 impl Inner {
+    /// A change during suspension can have proved the stand-in, not the layout.
+    pub(super) fn restores_layout_stand_in(&self, proven: &StartParams) -> bool {
+        let waiting = self.intent.suspension;
+        proven.composition.is_none()
+            && waiting
+                .is_some_and(|s| s.suspension_kind == SuspensionKind::CompositionPrimaryAbsent)
+    }
+
     /// Records an applied change as what the operator asked for. That ends a suspension, unless
     /// the new graph still stands in for the lost camera ([`Engine::waits_through`]).
     pub(super) fn settle_change(&mut self, intended: StartParams, running: &StartParams) {
@@ -99,6 +107,10 @@ impl Engine {
             || base.video_passthrough != next.video_passthrough;
         if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
             return false;
+        }
+        // Only a new size can make the layout's secondary the permanent choice.
+        if next.composition.is_some() && base.resolution == next.resolution {
+            return true;
         }
         let (backup, camera, stands_in) = {
             let inner = self.inner.lock();

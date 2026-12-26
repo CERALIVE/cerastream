@@ -776,9 +776,10 @@ impl Engine {
                 )
                 .await;
         };
-        let backing_up = route.is_some_and(|r| r.is_recovering());
-        let (retired, same_binding) = {
+        let (retired, same_binding, layout_stand_in) = {
             let mut inner = self.inner.lock();
+            let layout_stand_in = inner.restores_layout_stand_in(&good.params);
+            let backing_up = layout_stand_in || route.is_some_and(|r| r.is_recovering());
             inner.rebuild.mode_owner = good
                 .mode_owner
                 .clone()
@@ -811,15 +812,12 @@ impl Engine {
                     copy_bindings(intended, &mut good.params);
                 }
             }
-            (inner.intent.intended.clone(), same)
-        };
-        // The proven settings come back as the stream they were: their camera is never refused.
-        {
-            let mut inner = self.inner.lock();
+            // The proven settings come back as the stream they were: their camera is never refused.
             inner.rebuild.restoring = true;
             inner.rebuild.backing_up = backing_up;
             inner.rebuild.stands_in = backing_up;
-        }
+            (inner.intent.intended.clone(), same, layout_stand_in)
+        };
         let restored = self
             .start_and_gate(
                 attempt_id,
@@ -871,7 +869,7 @@ impl Engine {
                             let proven_camera = intended.input_id == proven_pick
                                 || followed
                                     .is_some_and(|id| good.params.input_id.as_ref() == Some(id));
-                            if !backing_up
+                            if !inner.rebuild.backing_up
                                 && intended.input_id.is_some()
                                 && as_retired
                                 && proven_camera
@@ -899,7 +897,8 @@ impl Engine {
                         let adapted = inner.intent.suspension;
                         if inner.rebuild.stood_in {
                             inner.settle_deviation(Some(TransitionKind::Suspend), self.now_ms());
-                        } else if !adapted.is_some_and(|own| own.kind == TransitionKind::Adapt)
+                        } else if !layout_stand_in
+                            && !adapted.is_some_and(|own| own.kind == TransitionKind::Adapt)
                             && inner.suspended_pick().is_none_or(|own| own.is_back())
                         {
                             // Its camera was back, so the whole stream is.
