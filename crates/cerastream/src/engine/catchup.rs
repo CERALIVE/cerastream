@@ -447,8 +447,7 @@ impl CatchUpRing {
         // A rewind starts at the window's edge, so its first chunks are about to
         // age out. Repeated media is no backlog: pass over what is too old, or it
         // takes the media that was never sent down with it.
-        while inner.camera_paced
-            && inner.sent_seq < inner.replay_end_seq
+        while inner.sent_seq < inner.replay_end_seq
             && inner.backlog_is_stale(now_ms, self.window_ms)
         {
             inner.sent_seq += 1;
