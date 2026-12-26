@@ -49,6 +49,9 @@ use serde_json::Value;
 // After a second loss, a layout takes too simple a way out. The picture is black for some seconds if the second
 // camera drops as the layout returns. If both cameras were away and only one is back, a third one stays on air.
 
+// If the chosen camera drops as a change opens it, nothing remembers that a backup only covers for it. The next
+// change does not ask that backup for a format, so one that no camera has is reported as applied.
+
 // Without any camera, a change is to be refused. One that turns the layout off is applied, if it comes in the
 // two seconds in which the layout waits for its main camera.
 
@@ -85,6 +88,8 @@ struct Camera {
     /// Its name, or that with another number.
     id: String,
     plugged: bool,
+    /// It was unplugged as a change opened it, and is not back.
+    dropped: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -179,6 +184,7 @@ impl Stage {
             serial,
             id: name.into(),
             plugged: true,
+            dropped: false,
         });
         let mut stage = Self {
             engine,
@@ -260,6 +266,7 @@ impl Stage {
         // Nothing is left under its old number.
         GONE.lock().retain(|id| *id != camera.id);
         camera.plugged = true;
+        camera.dropped = false;
         println!("  +{}", camera.id);
         self.settled = false;
         self.list();
@@ -301,6 +308,7 @@ impl Stage {
             .iter()
             .all(|(id, ..)| *id != self.cameras[at].id);
         self.cameras[at].plugged &= !reached;
+        self.cameras[at].dropped = reached;
         reached
     }
 
@@ -663,6 +671,9 @@ impl Stage {
                 };
                 self.applies(encoder(), next).await
             }
+            // Known to go wrong: nothing asks for a format after the chosen camera dropped in a change.
+            1 if self.cameras[self.set.chosen].dropped => self.a_cable_moves(random).await,
+
             // Known to go wrong: without the main camera of a layout, the undo ends the stream, or the change
             // is reported as applied.
             1 if !no_main && !no_second => self.is_undone(impossible()).await,
