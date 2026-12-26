@@ -96,6 +96,18 @@ pub(crate) fn owns(id: &str, key: &Option<String>, device: &DiscoveredDevice) ->
         && (id == device.id || device.serial.is_some() || device.hardware_serial.is_some())
 }
 
+/// The orientation `device` is opened in. It belongs to the camera it was chosen for, so
+/// another one selected since has none.
+pub(crate) fn in_force(
+    params: &StartParams,
+    device: &DiscoveredDevice,
+) -> Option<SourceOrientation> {
+    let owner = params.orientation_owner.as_ref()?;
+    params
+        .source_orientation
+        .filter(|_| owns(&owner.id, &owner.identity, device))
+}
+
 pub(crate) fn remember(
     params: &mut StartParams,
     device: &DiscoveredDevice,
@@ -154,7 +166,7 @@ pub(crate) fn preference(
             .map(cerastream_core::graph::config_mapping::framerate_from_wire)
             .transpose()
             .map_err(|_| Unavailable)?,
-        default_size: capture_default_resolution(platform, None, device, family),
+        default_size: capture_default_resolution(platform, None, device, family, direction),
     })
 }
 
@@ -333,7 +345,7 @@ pub(crate) fn target_mode(
     let Some(media) = media(kind) else {
         return Ok(None);
     };
-    let default = capture_default_resolution(platform, None, Some(device), family(kind));
+    let default = capture_default_resolution(platform, None, Some(device), family(kind), None);
     rank(
         device,
         media,
