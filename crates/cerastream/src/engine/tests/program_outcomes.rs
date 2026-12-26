@@ -84,6 +84,50 @@ async fn a_push_in_the_selector_is_not_granted_by_a_new_choice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_apply_keeps_proof_that_arrives_after_the_promotion_check() {
+    let f = Fixture::new();
+    let (engine, record) = setup_cameras(&f, &["rear"], false);
+    *record.scene.lock() = Scene::One;
+    engine.start(params("none")).await.unwrap();
+    // One image spans enough transport groups, but cannot prove the camera.
+    record
+        .until(|| {
+            let inner = engine.inner.lock();
+            inner.session.as_ref().unwrap().gate_sample().satisfied()
+        })
+        .await;
+    let before = current(&engine);
+    let (entered, at_check) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *engine.rollback_proof_barrier.lock() = Some((entered, wait));
+    record.reject.store(true, Ordering::SeqCst);
+    let worker = engine.clone();
+    let change = tokio::spawn(async move { edit(&worker).await });
+    timeout(Duration::from_secs(4), at_check)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(engine.known_good_confirmed().is_none());
+    assert_eq!(record.last().program.lock().len(), 1);
+    *record.scene.lock() = Scene::Open;
+    record
+        .until(|| {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let state = session.picture.graph.state.lock();
+            session.picture.proved(&state)
+        })
+        .await;
+    resume.send(()).unwrap();
+    let reply = change.await.unwrap();
+    assert!(!record.reject.load(Ordering::SeqCst));
+    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
+    assert_eq!(reply.state, StreamState::Streaming);
+    assert_eq!(current(&engine), before);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rollback_eos_can_use_a_fresh_peer_but_not_the_failed_proof() {
     let f = Fixture::new();
     let (engine, record) = setup_cameras(&f, &["front", "rear"], false);

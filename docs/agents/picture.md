@@ -43,6 +43,12 @@ Malformed transport or uncertain accounting cannot prove a settings change.
 This is local program evidence, not proof of remote reception, camera health
 for every tile, or a change to `frames_emitted`.
 
+Before the first supervision tick, the second picture can arrive between
+the check that saves a known-good configuration and Apply's live check.
+If the live check passes and there is no saved target, keep the proven
+camera and its settings for this Apply before retiring the graph. An
+unconfirmed trial still needs a previously proven target.
+
 Only a real camera can start a capture stream. A working replacement can
 fail over to an advancing spare, or to black with the missing routes retained.
 An expired silent trial cannot turn that rescue into an acceptance. Keep the

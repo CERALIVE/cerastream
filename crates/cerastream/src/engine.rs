@@ -826,6 +826,8 @@ pub struct Engine {
     #[cfg(test)]
     start_commit_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
+    rollback_proof_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
     stop_match_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     /// Test seam: hold a terminal path once its audio restore settled.
     #[cfg(test)]
@@ -959,6 +961,8 @@ impl Engine {
             start_meter_barrier: Mutex::new(None),
             #[cfg(test)]
             start_commit_barrier: Mutex::new(None),
+            #[cfg(test)]
+            rollback_proof_barrier: Mutex::new(None),
             #[cfg(test)]
             stop_match_barrier: Mutex::new(None),
             #[cfg(test)]
