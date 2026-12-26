@@ -2,6 +2,7 @@
 //! commit back under `inner` against the session that asked.
 
 use super::*;
+use crate::engine::capture_resilience::Rejoin;
 
 impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
@@ -423,6 +424,56 @@ impl CaptureRebindCtx {
         self.builds.insert(id.clone(), returning);
         cameras.expect(device);
         targets.insert(id, CaptureLegTarget::Switch(switch.clone()));
+    }
+}
+
+impl Session {
+    /// The lost cameras that are back and can be tried by now.
+    pub(super) fn due_rejoins(
+        &self,
+        present: &[(String, Option<String>)],
+        returns: &Returns,
+        now: Instant,
+    ) -> Vec<Rejoin> {
+        let lane = |id: &str| self.rebind.as_ref()?.lanes.get(id);
+        dedupe_rejoins(plan_rejoins(
+            &self.cameras.lost(),
+            present,
+            |id| self.cameras.identity(id),
+            |id, row| returns.is_another(id, row),
+            |id| lane(id).is_none_or(|lane| lane.probe_due(now)),
+        ))
+    }
+
+    /// The picture is black, and no lost camera can be tried now. Then each camera that is new to the
+    /// stream gets a slot of its own in the ordinary rejoin scheduler: the first one that opens goes
+    /// on air, and the lost ones keep their places. The answer is whether there is a new one.
+    pub(super) fn reserve_stand_ins(
+        &mut self,
+        present: &[DiscoveredDevice],
+        returns: &Returns,
+    ) -> bool {
+        if self.active != STANDBY_LEG_ID || !self.live_capture_ids().is_empty() {
+            return false;
+        }
+        let (Some(ctx), Some(switch), None) = (&mut self.rebind, &self.switch, &self.composition)
+        else {
+            return false;
+        };
+        let Some(build) = ctx.builds.values().next().cloned() else {
+            return false;
+        };
+        let is_new = |row: &&DiscoveredDevice| {
+            returns.place_of(&row.id).is_none() && self.cameras.place(&row.id).is_none()
+        };
+        let new: Vec<_> = present.iter().filter(is_new).collect();
+        for camera in &new {
+            ctx.builds.insert(camera.id.clone(), build.clone());
+            self.cameras.expect(camera);
+            let target = CaptureLegTarget::Switch(switch.clone());
+            self.capture_targets.insert(camera.id.clone(), target);
+        }
+        !new.is_empty()
     }
 }
 

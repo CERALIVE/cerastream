@@ -1062,9 +1062,14 @@ and `list-devices` ask it. It matches all listed rows at once, in this order:
    old number of that place gets it. A layout has two picks, so there a row with the old number
    of one of them gets that one's place, before the main camera goes first.
 
-A row that fills no place is another camera. If a camera with its identity is waited for and
-still plugged in, a settings change leaves the row closed, and it takes over once that one is
-unplugged.
+A row that fills no place is another camera. A rebuild opens it as a backup, also if a camera with
+its identity is waited for and still plugged in. Without a rebuild it stays closed, and takes over
+once that one is unplugged. A new stream has no places yet, so there every row is a camera of its own.
+
+The picture is never black beside a camera that works. If nothing is on air and no lost camera can be
+tried, each row that fills no place gets a slot of its own in the running graph
+(`Session::reserve_stand_ins`), and the first one that opens goes on air. The lost ones keep their
+places, so the pick goes back on air when it returns.
 
 A camera can be replugged so quickly that a rebuild learns of its loss first. The rebuild then has
 its old record and the row it has now, and treats it like any lost camera: it waits for it, and

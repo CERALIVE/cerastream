@@ -866,18 +866,10 @@ impl Engine {
                     switch,
                 );
             }
-            let rejoins = dedupe_rejoins(plan_rejoins(
-                &session.cameras.lost(),
-                &present_identity,
-                |id| session.cameras.identity(id),
-                |id, row| returns.is_another(id, row),
-                |id| {
-                    session
-                        .rebind
-                        .as_ref()
-                        .is_none_or(|ctx| ctx.lanes.get(id).is_none_or(|lane| lane.probe_due(now)))
-                },
-            ));
+            let mut rejoins = session.due_rejoins(&present_identity, &returns, now);
+            if rejoins.is_empty() && session.reserve_stand_ins(&present, &returns) {
+                rejoins = session.due_rejoins(&present_identity, &returns, now);
+            }
             for rj in &rejoins {
                 let Some(device) = present.iter().find(|d| d.id == rj.present_id) else {
                     continue;

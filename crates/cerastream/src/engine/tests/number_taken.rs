@@ -285,13 +285,53 @@ async fn a_twin_replaces_a_lost_camera_only_once_it_is_unplugged() {
     }
 }
 
-/// A and C hang, and a twin of C gets A's number. It replaces neither of them. Once A is
-/// unplugged it replaces A, not C.
+/// A hangs, still plugged in, and the picture is black. A camera that is plugged in now goes on air,
+/// whether it has A's serial or A's number. A keeps its place, and goes back on air once it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one() {
+async fn a_new_camera_covers_for_a_hung_pick() {
+    if !in_own_process(module_path!(), "a_new_camera_covers_for_a_hung_pick") {
+        return;
+    }
+    let other = || taker(&["video/x-h264", "video/x-h265"]);
+    for (new, port) in [(twin as fn() -> _, "6-1"), (other, T)] {
+        for passthrough in [None, Some("on")] {
+            let case = format!("{port}, {passthrough:?}");
+            let fixture = Fixture::new();
+            let engine = streaming(&fixture, passthrough, false).await;
+            discovery_lists(&engine, vec![]);
+            a_leaves_the_bus();
+            if passthrough.is_some() {
+                super::lost_together::passthrough_fails(&engine).await;
+            } else {
+                stops_sending(&engine, A);
+            }
+            settle(&engine);
+            let active = active_input(&engine);
+            assert_eq!(active.as_deref(), Some(STANDBY_LEG_ID), "{case}");
+
+            discovery_lists(&engine, vec![new()]);
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, port, "{case}");
+            assert_eq!(waiting(&engine).0, [A], "{case}");
+
+            plug("5-1", "5", "10", SERIAL, false);
+            discovery_lists(&engine, vec![a_renumbered()]);
+            settle(&engine);
+            assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()), "{case}");
+            assert_eq!(open_cameras(&engine).len(), 2, "{case}");
+            assert!(waiting(&engine).0.is_empty(), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
+/// A and C hang, and a twin of C gets A's number. It covers for both and replaces neither of them,
+/// also once A is unplugged. A goes back on air when it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_twin_covers_for_two_hung_cameras_and_replaces_neither() {
     if !in_own_process(
         module_path!(),
-        "a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one",
+        "a_twin_covers_for_two_hung_cameras_and_replaces_neither",
     ) {
         return;
     }
@@ -305,11 +345,17 @@ async fn a_twin_of_a_plugged_in_camera_replaces_the_unplugged_one() {
     };
     discovery_lists(&engine, vec![twin]);
     settle(&engine);
-    assert!(!opened_ports().contains(&Some(T)), "both are plugged in");
+    assert_eq!(on_air(&engine).1, T);
+    assert_eq!(waiting(&engine).0.len(), 2);
     unplug_a();
     settle(&engine);
-    assert_eq!(on_air(&engine), (A.into(), T.into()));
-    assert_eq!(waiting(&engine).0, [C]);
+    assert_eq!(on_air(&engine).1, T);
+    assert_eq!(waiting(&engine).0.len(), 2);
+    plug("5-1", "5", "10", SERIAL, false);
+    discovery_lists(&engine, vec![a_renumbered()]);
+    settle(&engine);
+    assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()));
+    assert_eq!(waiting(&engine).0.len(), 1);
     engine.stop(None).await.expect("the stream stops");
 }
 
