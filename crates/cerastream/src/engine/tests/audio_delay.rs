@@ -16,7 +16,7 @@ use gstreamer as gst;
 use super::{set_audio_delay_signed, Engine, Session, AUDIO_DELAY_ELEMENT};
 
 #[path = "audio_delay/harness.rs"]
-mod harness;
+pub(in crate::engine) mod harness;
 use harness::*;
 
 #[test]

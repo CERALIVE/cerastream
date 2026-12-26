@@ -2,6 +2,7 @@
 //! the receiver has not played yet.
 
 use super::*;
+use crate::engine::audio_delay_tests::harness::PipelineStop;
 use crate::engine::authority::CutIn;
 use crate::engine::SessionMode;
 use cerastream_core::config::RelayProtocol;
@@ -20,9 +21,11 @@ struct Got {
     callers: Vec<&'static str>,
 }
 
-/// An SRT listener on loopback, with every byte and every connection it got.
+/// An SRT listener on loopback, with every byte and every connection it got. `srtsrc` can
+/// hang if it is stopped just as it starts to listen. So it does not listen again once the
+/// caller has left, and stopping it has a time limit.
 struct Receiver {
-    pipeline: gst::Pipeline,
+    _pipeline: PipelineStop,
     port: u16,
     got: Arc<(Mutex<Got>, Condvar)>,
 }
@@ -35,7 +38,7 @@ impl Receiver {
         drop(free);
         let pipeline = gst::parse::launch(&format!(
             "srtsrc name=srt uri=srt://127.0.0.1:{port}?mode=listener latency=200 \
-             wait-for-connection=false keep-listening=true ! appsink name=out sync=false"
+             wait-for-connection=false ! appsink name=out sync=false"
         ))
         .unwrap()
         .downcast::<gst::Pipeline>()
@@ -69,7 +72,7 @@ impl Receiver {
             );
         pipeline.set_state(gst::State::Playing).unwrap();
         Self {
-            pipeline,
+            _pipeline: PipelineStop(pipeline),
             port,
             got,
         }
@@ -83,12 +86,6 @@ impl Receiver {
             .1
             .wait_while_until(&mut got, |got| !enough(got), late)
             .timed_out()
-    }
-}
-
-impl Drop for Receiver {
-    fn drop(&mut self) {
-        self.pipeline.set_state(gst::State::Null).unwrap();
     }
 }
 
