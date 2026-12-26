@@ -313,6 +313,11 @@ impl Engine {
         cfg
     }
 
+    /// The configured relay protocol. Read through here, the settings lock is never held on.
+    pub(super) fn relay_protocol(&self) -> RelayProtocol {
+        self.cfg.lock().srt.relay_protocol
+    }
+
     /// Resolve and instantiate the transport for the configured relay protocol,
     /// WITHOUT connecting: the blocking `start`/connect is offloaded to a
     /// `spawn_blocking` thread by [`EngineControl::start`] (C4), since on a flaky
@@ -330,8 +335,7 @@ impl Engine {
         // so the engine resolves the transport through the one make_transport seam
         // rather than naming a concrete one. `rist` resolves only when built
         // --features rist; otherwise it surfaces a typed NotImplemented here.
-        let protocol = self.cfg.lock().srt.relay_protocol;
-        let proto = map_protocol(protocol);
+        let proto = map_protocol(self.relay_protocol());
         let transport = make_transport(proto)
             .map_err(|e| EngineError::Internal(format!("{proto} transport unavailable: {e}")))?;
         Ok(Arc::from(transport))

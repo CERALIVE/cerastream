@@ -155,6 +155,31 @@ retains custody and fences Start. An unwind still running at its native deadline
 publishes the quarantine and moves the graph into the slot, whose release waits
 for that unwind before it goes on.
 
+## The connection during a live change
+
+A live change replaces the graph, not the connection. Before, every rebuild closed the
+connection and dialled again. The receiver drops what it has not played yet when its sender
+closes, so viewers lost one SRT latency of picture. A receiver that still held the old
+connection could also refuse the new one, and the change was rolled back.
+
+Now the retiring graph sends its tail and leaves the connection open (`engine/kept_link.rs`).
+The next graph goes on with it, also when a refused change is rolled back.
+
+| Case | Connection |
+| --- | --- |
+| Another size, rate, layout or camera, or camera recovery | Stays open. |
+| Another address, port, stream ID, latency, protocol or video codec | Closes first. Then the new graph connects. |
+| To or from an RTMP or SRT input | Closes too: such an input brings its own sound, so the sound in the stream changes. |
+| Already down when the graph retires | The new graph connects. |
+| Stop during the change, or a change that ends the stream | Closes in the slot that proves the release, before Stop answers. |
+
+The change in flight owns the open connection while no graph has it. If nothing takes it
+over, it closes with the change. libsrt counts losses per connection, so each graph's bitrate
+controller starts from the count it finds.
+
+An ordinary Stop is unchanged. It still closes at once, and the receiver still drops what it
+has not played.
+
 ## Retiring during reconnect
 
 Previously, a committed stream could reach `stop_retiring` because its egress

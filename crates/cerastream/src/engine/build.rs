@@ -797,6 +797,7 @@ impl Engine {
             capture_targets,
             transport,
             transport_cfg: self.transport_config(params),
+            relay_protocol: self.relay_protocol(),
             reconnect: ReconnectEpisode::default(),
             reconnect_watchdog: Default::default(),
             reconnect_request,

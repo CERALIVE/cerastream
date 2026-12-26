@@ -17,6 +17,10 @@ landed on, and each now has a BOUNDED drain in front of it
 | 2 | `ring.close()` made the egress worker leave `next_unsent` at once, abandoning the queue | wait for the ring backlog to reach 0 | `DRAIN_RING_MS` = 150 |
 | 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 | `DRAIN_SEND_BUFFER_MS` = 300 |
 
+A live change that goes on with the same connection skips stage 3: nothing is closed, so
+nothing is discarded. See
+[the connection during a live change](../notes/session-retirement.md#the-connection-during-a-live-change).
+
 The requirement is a BOUNDARY, not byte-for-byte delivery: an AU-aligned
 truncation decodes clean. Seven things are worth knowing before touching any of it.
 

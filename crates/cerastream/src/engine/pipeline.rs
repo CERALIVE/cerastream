@@ -438,6 +438,8 @@ pub(crate) fn bitrate_loop(
     // reload used to update the session and never reach the running balancer,
     // because the floor was copied in once at spawn time (see `bitrate_bounds`).
     let mut live = None;
+    // libsrt counts per connection, and a live change goes on with the old one.
+    let mut lost_before = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -453,7 +455,9 @@ pub(crate) fn bitrate_loop(
             rtt_ms: ts.rtt_ms,
             snd_buf: ts.send_buf_pkts.unwrap_or(0).max(0) as u64,
             send_rate_mbps: ts.send_rate_mbps,
-            loss: ts.pkt_send_loss,
+            loss: ts
+                .pkt_send_loss
+                .map(|total| total - *lost_before.get_or_insert(total)),
             // ACK-only totals are unavailable: peer_feedback_packets includes NAKs.
             // This reserved LinkStats field is not consumed by the parity controller.
             ack_total: 0,

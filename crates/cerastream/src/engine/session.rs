@@ -669,6 +669,7 @@ impl Engine {
             capture_targets: std::collections::BTreeMap::new(),
             transport,
             transport_cfg,
+            relay_protocol: self.relay_protocol(),
             reconnect: ReconnectEpisode::default(),
             reconnect_watchdog: Default::default(),
             reconnect_request,

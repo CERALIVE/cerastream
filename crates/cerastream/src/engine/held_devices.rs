@@ -47,6 +47,7 @@ use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
+use super::kept_link::KeptLink;
 use super::mic_routes::CameraKeys;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
@@ -182,6 +183,9 @@ pub(super) struct Rebuild {
     pub(super) backing_up: bool,
     /// During Apply on a fallback, the primary still owns the capture preset.
     pub(super) mode_owner: Option<String>,
+    /// The stream's connection, between the graph that had it and the next one. `None` if
+    /// every graph of this change connects anew.
+    pub(super) link: Option<KeptLink>,
 }
 
 impl Rebuild {

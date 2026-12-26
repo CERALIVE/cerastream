@@ -413,6 +413,7 @@ impl Engine {
             {
                 return Err(EngineError::NotStreaming);
             }
+            inner.rebuild.link = self.kept_link(inner.session.as_ref(), &projection);
             inner.intent.route_reserved = true;
             self.publish(Event::config_change(
                 &attempt_id,

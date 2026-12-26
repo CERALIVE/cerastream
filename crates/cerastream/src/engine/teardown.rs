@@ -433,7 +433,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn teardown(&mut self) {
         self.cancel_reconnect();
-        let _ = self.unwind(None, false, || ());
+        let _ = self.unwind(None, false, false, || ());
     }
 
     /// Tear the session down in the ADR-0005 order: stop the bitrate loop, bring
@@ -444,7 +444,8 @@ impl Session {
     /// stream ends on an access-unit boundary (see the module header).
     ///
     /// `stream_ends` is false when a change goes on with the same stream: its viewers
-    /// still get the pictures that wait in front of the switch.
+    /// still get the pictures that wait in front of the switch. With `keep_link` the caller
+    /// decides about the connection, which stays open and still sends what it was given.
     ///
     /// `overdue` reports native EOS work past its limit; this call then returns
     /// only once that work has, with the rest of the same unwind done.
@@ -452,15 +453,17 @@ impl Session {
         &mut self,
         kept: &super::mic_routes::CaptureRelease,
         stream_ends: bool,
+        keep_link: bool,
         overdue: impl FnOnce(),
     ) -> bool {
-        self.unwind(Some(kept), stream_ends, overdue)
+        self.unwind(Some(kept), stream_ends, keep_link, overdue)
     }
 
     fn unwind(
         &mut self,
         kept: Option<&super::mic_routes::CaptureRelease>,
         stream_ends: bool,
+        keep_link: bool,
         overdue: impl FnOnce(),
     ) -> bool {
         let retain_egress = kept.is_some();
@@ -623,10 +626,14 @@ impl Session {
             }
         }
         let sndbuf_started = Instant::now();
-        let sndbuf = drain_send_buffer(
-            self.transport.as_ref(),
-            Duration::from_millis(DRAIN_SEND_BUFFER_MS),
-        );
+        let sndbuf = if keep_link {
+            DrainOutcome::Skipped("connection kept")
+        } else {
+            drain_send_buffer(
+                self.transport.as_ref(),
+                Duration::from_millis(DRAIN_SEND_BUFFER_MS),
+            )
+        };
         let sndbuf_ms = sndbuf_started.elapsed().as_millis();
         cerastream_core::jlog!(
             Info,
@@ -635,7 +642,9 @@ impl Session {
             ring.label(),
             sndbuf.label()
         );
-        self.transport.stop();
+        if !keep_link {
+            self.transport.stop();
+        }
         if let Some(h) = self.bus_thread.take() {
             released &= h.join().is_ok();
         }
