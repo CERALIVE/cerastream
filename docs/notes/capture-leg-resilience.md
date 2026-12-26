@@ -1243,6 +1243,13 @@ stream also keeps the layout waiting. If the operator changes the resolution
 to one the second camera has, that change is for the second camera and ends
 the wait. See `Engine::waits_through` in `small_backup.rs`.
 
+If the main camera comes back first, a rollback records its return even
+while it streams alone. That lets the layout resume once the second camera
+returns. After a successful resume, the engine puts both camera choices and
+the layout back into the saved settings if they held only the stand-in.
+The next rollback then restores the layout with the settings applied during
+the wait.
+
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
 and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not

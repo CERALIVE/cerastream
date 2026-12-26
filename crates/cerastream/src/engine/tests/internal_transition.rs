@@ -477,6 +477,43 @@ async fn a_failed_internal_start_lands_in_the_standby_safe_harbor() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layout_rollback_restores_both_cameras_after_a_change_during_suspension() {
+    let mut layout = params();
+    layout.input_id = Some("primary".into());
+    layout.composition = serde_json::from_value(serde_json::json!({
+        "secondary_input_id": "secondary", "layout": "pip-top-right"
+    }))
+    .unwrap();
+    let (engine, _, _) = streaming_with(vec![Plan::healthy()], layout.clone()).await;
+    engine.force_known_good(layout.clone());
+    let alone = super::composition_suspend::suspend_to_secondary_projection(&layout).unwrap();
+    request(&engine, TransitionKind::Suspend, alone);
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    wait_for_recovery_job(&engine).await;
+
+    let rate = serde_json::from_value(serde_json::json!({"framerate":25})).unwrap();
+    let applied = engine.change_config(rate).await.unwrap();
+    assert_eq!(applied.phase, ConfigChangePhase::Applied);
+    let whole = engine.inner.lock().intent.intended.clone().unwrap();
+    request(&engine, TransitionKind::Resume, whole);
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    wait_for_recovery_job(&engine).await;
+    let resumed = engine.inner.lock().current_params.clone().unwrap();
+    assert_eq!(resumed.composition, layout.composition);
+
+    let (factory, _) = planned_factory(vec![Plan::failed(), Plan::healthy()]);
+    engine.set_test_session_factory(factory);
+    let disable = serde_json::from_value(serde_json::json!({"composition":null})).unwrap();
+    let reverted = engine.change_config(disable).await.unwrap();
+    assert_eq!(reverted.phase, ConfigChangePhase::Reverted);
+    let restored = engine.inner.lock().current_params.clone().unwrap();
+    assert_eq!(restored.composition, layout.composition);
+    assert_eq!(restored.input_id, layout.input_id);
+    assert_eq!(restored.framerate, Some(25.0));
+    engine.stop(None).await.unwrap();
+}
+
 /// A rollback that finds the primary of its picture-in-picture unplugged keeps the
 /// secondary on air, as the live loss of that primary does.
 #[tokio::test(flavor = "multi_thread")]

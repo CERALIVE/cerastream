@@ -1279,6 +1279,40 @@ async fn a_layout_returns_after_an_undone_size_change() {
     }
 }
 
+/// Both cameras drop out. The main one comes back first and streams alone through two changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layout_rollback_waits_for_the_secondary_when_the_main_camera_is_on_air() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let choice = json!({"resolution":"1280x720","failover_rate_policy":"retime"});
+    let (engine, mut both) = lost_beside(&fixture, &[(1280, 720)], (1280, 720), choice).await;
+    suspend_a_layout(&engine).await;
+    let layout = engine.inner.lock().intent.intended.clone().unwrap();
+    engine.force_known_good(layout);
+    unplugged(&engine, "rear", &both[1..]);
+    assert_eq!(
+        plugged_in_again(&engine, both[..1].to_vec()).await,
+        (1280, 720)
+    );
+    check_output(&engine, "front", (1280, 720), "1280x720").await;
+
+    let applied = change(&engine, json!({"pipeline":"auto"})).await;
+    assert_eq!(applied, ConfigChangePhase::Applied);
+    check_output(&engine, "front", (1280, 720), "1280x720").await;
+    let undone = change(&engine, json!({"resolution":"3840x2160"})).await;
+    assert_eq!(undone, ConfigChangePhase::Reverted);
+    check_output(&engine, "front", (1280, 720), "1280x720").await;
+    assert_eq!(asked_after_a_while(&engine), None);
+
+    both.swap(0, 1);
+    assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
+    assert_eq!(active(&engine), "front");
+    assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
+    engine.stop(None).await.unwrap();
+}
+
 /// The main camera of a layout is back as `id`, on a port where it lacks the set size. The layout would
 /// be refused with it, and the stream interrupted for each try. So it waits until that camera has the
 /// size again.
