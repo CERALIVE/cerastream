@@ -88,7 +88,10 @@ impl Engine {
             .main_alone
             .as_ref()
             .is_some_and(|main| capture_causes.iter().any(|entry| entry.device == *main));
-        if !inner.rebuild.restoring || inner.rebuild.stood_in && !main_lost {
+        // Only layouts have a fixed sequence of stand-ins. Passthrough
+        // keeps the same transcode projection if its backup also drops.
+        let layout_stood_in = params.composition.is_some() && inner.rebuild.stood_in;
+        if !inner.rebuild.restoring || layout_stood_in && !main_lost {
             return None;
         }
         let stand_in = if params.composition.is_some() {
