@@ -113,6 +113,13 @@ async fn takeover(engine: &Arc<Engine>, choice: serde_json::Value, rear: Discove
 }
 
 async fn restore(engine: &Arc<Engine>, front: DiscoveredDevice, rear: DiscoveredDevice) {
+    rejoin(engine, front, rear).await;
+    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(30));
+    run_pending(engine).await;
+    check_output(engine, "front", FULL, "1920x1080").await;
+}
+
+async fn rejoin(engine: &Arc<Engine>, front: DiscoveredDevice, rear: DiscoveredDevice) {
     *engine.device_registry_guard() = registry_with_devices(vec![rear, front]);
     engine.settled_rebind_tick();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -122,7 +129,121 @@ async fn restore(engine: &Arc<Engine>, front: DiscoveredDevice, rear: Discovered
     })
     .await
     .expect("the picked camera reopened");
-    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(30));
-    run_pending(engine).await;
-    check_output(engine, "front", FULL, "1920x1080").await;
+}
+
+fn pair(fixture: &Fixture, front: &DiscoveredDevice) -> (Arc<Engine>, DiscoveredDevice) {
+    let engine = rig(fixture, BOTH);
+    REAR.set(HD).unwrap();
+    let rear = device("rear", "serial-B", &[HD]);
+    *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+    (engine, rear)
+}
+
+async fn applied(engine: &Engine, delta: serde_json::Value) {
+    let result = engine
+        .change_config(serde_json::from_value(delta).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_keeps_the_returned_camera_switched_to_before_automatic_restore() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = device("front", "serial-A", &[FULL]);
+    let (engine, rear) = pair(&fixture, &front);
+    takeover(&engine, json!({"pipeline":"usb_mjpeg"}), rear.clone()).await;
+    rejoin(&engine, front, rear).await;
+    switch(&engine, "front").await;
+    check_output(&engine, "front", FULL, "1280x720").await;
+    for delta in [json!({"framerate":30}), json!({"resolution":"1280x720"})] {
+        applied(&engine, delta).await;
+        check_output(&engine, "front", FULL, "1280x720").await;
+        assert_eq!(pad(&engine, "front").unwrap().0, JPEG);
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_the_pipeline_after_adaptation_keeps_the_backup_and_return() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = device("front", "serial-A", &[FULL]);
+    let (engine, rear) = pair(&fixture, &front);
+    takeover(&engine, json!({"pipeline":"usb_mjpeg"}), rear.clone()).await;
+    applied(&engine, json!({"pipeline":"usb_mjpeg","framerate":30})).await;
+    check_output(&engine, "rear", HD, "1280x720").await;
+    restore(&engine, front.clone(), rear.clone()).await;
+    engine.stop(None).await.unwrap();
+
+    *engine.device_registry_guard() = registry_with_devices(vec![front, rear.clone()]);
+    takeover(&engine, json!({"pipeline":"usb_mjpeg"}), rear).await;
+    applied(&engine, json!({"pipeline":"usb_mjpeg","input_id":"rear"})).await;
+    check_output(&engine, "rear", HD, "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_the_pipeline_while_queued_keeps_the_backup_in_mjpeg() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = dual_format(BOTH);
+    let (engine, rear) = pair(&fixture, &front);
+    let choice = json!({"pipeline":"libuvch264"});
+    queue_adaptation(&engine, choice.clone(), rear.clone()).await;
+    applied(&engine, choice).await;
+    run_pending(&engine).await;
+    check_output(&engine, "rear", HD, "1280x720").await;
+    assert_eq!(pad(&engine, "rear").unwrap().0, JPEG);
+    restore(&engine, front, rear).await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_after_switch_uses_the_mjpeg_backup_not_the_original_h264_mode() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = dual_format(BOTH);
+    let (engine, rear) = pair(&fixture, &front);
+    let choice = json!({"pipeline":"libuvch264","input_mode":"uvc_h264"});
+    takeover(&engine, choice, rear.clone()).await;
+    rejoin(&engine, front, rear).await;
+    switch(&engine, "rear").await;
+    for delta in [json!({"framerate":30}), json!({"resolution":"1280x720"})] {
+        applied(&engine, delta).await;
+        check_output(&engine, "rear", HD, "1280x720").await;
+        assert_eq!(pad(&engine, "rear").unwrap().0, JPEG);
+    }
+    switch(&engine, "front").await;
+    applied(&engine, json!({"framerate":30})).await;
+    check_output(&engine, "front", FULL, "1280x720").await;
+    assert_eq!(pad(&engine, "front").unwrap().0, AVC);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_h264_after_adaptation_does_not_force_it_on_the_mjpeg_backup() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = dual_format(BOTH);
+    let (engine, rear) = pair(&fixture, &front);
+    let choice = json!({"pipeline":"libuvch264","input_mode":"uvc_h264"});
+    takeover(&engine, choice, rear.clone()).await;
+    applied(&engine, json!({"pipeline":"libuvch264","framerate":30})).await;
+    check_output(&engine, "rear", HD, "1280x720").await;
+    assert_eq!(pad(&engine, "rear").unwrap().0, JPEG);
+    restore(&engine, front, rear).await;
+    assert_eq!(pad(&engine, "front").unwrap().0, AVC);
+    engine.stop(None).await.unwrap();
 }

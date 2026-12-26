@@ -12,6 +12,7 @@ pub(super) struct Route {
     /// The camera of `previous` once a refused change is undone.
     goes_back_to: Option<String>,
     same_family: bool,
+    keeps_pipeline: bool,
     previous_origin: Option<ActiveIntent>,
     preset_owner: Option<String>,
     rejoined: Option<(ActiveIntent, std::time::Instant)>,
@@ -69,10 +70,15 @@ pub(super) fn select(
     } else {
         running
     };
+    // Adaptation runs the backup on auto. Repeating the operator's pipeline
+    // is not a request to open that backup in the picked camera's format.
+    let saved = inner.intent.intended.as_ref().unwrap_or(accepted);
+    let repeats_pipeline = delta.pipeline.as_ref() == Some(&saved.pipeline);
     let same_family = match delta.pipeline.as_deref() {
         None => true,
         Some(pipeline) => {
             pipeline == accepted.pipeline
+                || repeats_pipeline
                 || matches!(
                     capture::capture_intent_from_pipeline(pipeline)?,
                     capture::CaptureIntent::Auto
@@ -185,6 +191,9 @@ pub(super) fn select(
         recovering,
         previous,
         same_family,
+        // An explicit pipeline for a new pick or an unconfirmed trial is binding.
+        keeps_pipeline: delta.pipeline.is_none()
+            || repeats_pipeline && delta.input_id.is_none() && !unconfirmed,
         previous_origin: session.cameras.home(),
         preset_owner: if unconfirmed {
             // Only omitted capture settings inherit the proven owner. The
@@ -289,12 +298,24 @@ impl Route {
                     intended.locked_size.clone_from(&self.previous.locked_size);
                 }
             }
-            return Ok(intended.clone());
+            // Switch changes the active pad, not the preset that opened it.
+            // Rebuild that pad as it ran without saving auto over the user's choice.
+            let mut next = intended.clone();
+            if next.input_id == self.previous.input_id && self.keeps_pipeline {
+                next.pipeline.clone_from(&self.previous.pipeline);
+                if delta.input_mode.is_none() {
+                    next.input_mode = self.previous.input_mode;
+                }
+            }
+            return Ok(next);
         }
 
         // A temporary backup still has a separate future primary. Passthrough has one camera, so
         // that one could not come back.
         let mut next = merge_delta(&self.previous, delta);
+        if self.keeps_pipeline {
+            next.pipeline.clone_from(&self.previous.pipeline);
+        }
         next.input_id.clone_from(&self.previous.input_id);
         next.video_passthrough = Some(VideoPassthrough::Off);
         if delta.picture_shape.is_some() || delta.resolution.is_some() {
@@ -317,7 +338,7 @@ impl Route {
             let mut backup = limited(next, queued)?;
             // Before adaptation the running preset still belongs to the picked camera.
             // Only an explicit edit changes the backup's own format.
-            if delta.pipeline.is_none() {
+            if self.keeps_pipeline {
                 backup.pipeline.clone_from(&queued.pipeline);
             }
             if delta.input_mode.is_none() {

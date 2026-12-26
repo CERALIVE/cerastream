@@ -1460,8 +1460,10 @@ the camera the stream goes back to and never that record) of `Retimed`/`Rescaled
 held for `ADAPT_DWELL_MS` (5000 ms) of continuous dwell, requests `Adapt` at its
 real mode. The backup still chooses its format automatically, just as it did
 before the rebuild. The picked camera's pipeline and input mode belong to
-the return, not to the backup. If Apply runs while adaptation is queued,
-only explicit format edits change the queued format.
+the return, not to the backup. Repeating the selected pipeline in Apply
+does not change the backup's format, whether adaptation is queued or live.
+Switch ends the automatic return. The next Apply keeps the camera on air
+in its working mode unless the operator changes it.
 A changed actuation instant or class restarts the dwell. Operator intent
 is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
