@@ -22,10 +22,14 @@ operator Stop interrupts camera work, including secondary preparation. A
 quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 interruptible and separate from automatic recovery.
+Preserve [layout recovery](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
+across encoder changes, frame rate changes and rollbacks.
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
 Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 for rollback without bypassing Start's picture check.
+If rollback loses only the second camera, keep the main camera on air.
+If both are missing, preserve the second camera's return from backup.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
@@ -59,6 +63,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).
 - Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory, Start wait and camera handoff](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
 - [Backup camera modes](docs/notes/source-mode-ceiling.md): keep rates tied to their size and distinguish ranges from lists.
+- Use the listed fraction for MJPEG capture and measurement. Keep plugin presets for H.264 and H.265.
 - Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [readiness retry, failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
 - Video: [which camera opened](docs/agents/picture.md), [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).
@@ -81,6 +86,8 @@ qualification limits and specialist contracts. Start here by subsystem:
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
 - Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and keep them in `StreamCameras`.
+- When adapting, resolve the backup's own format. Keep the picked camera's settings for its return.
+- After Switch, Apply must keep the working camera preset unless the operator changes it.
 - Device IDs are persisted wire contracts; add aliases rather than rename. Resolve UVC selectors at every open.
 - For a live return from an adapted backup, check the requested format as well as size and rate (`engine/small_backup.rs`).
 - Set `alsasrc` devices through `graph::properties::set_alsa_device`. Keep [PCM references](docs/SOURCES.md) separate from PipeWire names. Preserve [spool privacy](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md).

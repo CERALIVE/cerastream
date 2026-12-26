@@ -56,6 +56,17 @@ impl KnownGoodTarget {
 }
 
 impl Engine {
+    /// A change during the wait for a layout is saved with the camera that stood in, or with none. Once
+    /// the layout runs again, a refused change must find its main camera also under another number.
+    pub(in crate::engine) fn identify_saved_layout(&self) {
+        let saved = self.known_good.lock().confirmed_target();
+        let layout = saved.filter(|own| own.params.composition.is_some());
+        let identity = layout.and_then(|own| self.capture_input_identity(&own.params));
+        if identity.is_some() {
+            self.known_good.lock().identify_confirmed(identity);
+        }
+    }
+
     /// Let Start return without waiting for the rollback proof. Apply checks
     /// the same candidate itself if it owns the lifecycle before this tick.
     pub fn known_good_tick(&self) {

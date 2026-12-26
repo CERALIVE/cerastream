@@ -346,7 +346,8 @@ pub(in crate::engine) fn relink_refused(sink: &gst::Pad) -> bool {
         .is_some()
 }
 
-/// Test seam: this engine's READY trials use `spec` instead of the compositor.
+/// Test seam: this engine's READY trials use `spec` instead of the compositor, as on a platform
+/// that has one.
 #[cfg(test)]
 pub(crate) static READY_TRIAL_SPEC: Mutex<Vec<(usize, ElementSpec)>> = Mutex::new(Vec::new());
 
@@ -461,8 +462,8 @@ impl ReadyGate {
 }
 
 impl Engine {
-    /// The READY trial's element: the compositor, or a test's stand-in.
-    fn ready_trial_spec(&self) -> ElementSpec {
+    /// The READY trial's platform and element: the compositor on this one, or a test's stand-in.
+    fn ready_trial(&self) -> (PlatformPlan, ElementSpec) {
         #[cfg(test)]
         {
             let key = std::ptr::from_ref(self) as usize;
@@ -472,10 +473,13 @@ impl Engine {
                 .find(|(engine, _)| *engine == key)
                 .map(|(_, spec)| spec.clone());
             if let Some(spec) = spec {
-                return spec;
+                return (
+                    PlatformPlan::new(cerastream_hal::HardwareKind::Rk3588),
+                    spec,
+                );
             }
         }
-        ElementSpec::new(COMPOSITOR_FACTORY)
+        (self.plan, ElementSpec::new(COMPOSITOR_FACTORY))
     }
 
     /// The composition a stream-bound build or Apply asks for. Its READY trial
@@ -489,9 +493,10 @@ impl Engine {
         let Some(config) = config else {
             return Ok(None);
         };
-        let ready = available_admitted_with(self.plan, &self.ready_trial_spec(), admit)?;
+        let (plan, trial) = self.ready_trial();
+        let ready = available_admitted_with(plan, &trial, admit)?;
         let devices = self.build_cameras();
-        validate_request_with(self.plan, primary_input_id, config, &devices, ready).map(Some)
+        validate_request_with(plan, primary_input_id, config, &devices, ready).map(Some)
     }
 }
 

@@ -453,6 +453,18 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 return;
             }
             inner.settle_deviation(Some(request.kind), since_ms);
+            if request.kind == TransitionKind::Resume {
+                let running = inner.current_params.as_ref();
+                if let Some(whole) = running.filter(|own| own.composition.is_some()) {
+                    // A change during the wait saved the stand-in alone. The layout runs again.
+                    engine.known_good.lock().update_camera_bindings(|saved| {
+                        if saved.composition.is_none() {
+                            saved.composition.clone_from(&whole.composition);
+                            saved.input_id.clone_from(&whole.input_id);
+                        }
+                    });
+                }
+            }
             inner.report_suspension();
             inner.intent.projection_diverged = inner
                 .current_params
@@ -474,6 +486,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
 
     if primary_ok {
+        if request.kind == TransitionKind::Resume {
+            engine.identify_saved_layout();
+        }
         return;
     }
 

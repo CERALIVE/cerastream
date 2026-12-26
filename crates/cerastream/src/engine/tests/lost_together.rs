@@ -1039,6 +1039,54 @@ async fn passthrough_resumes_after_a_change_the_backup_is_too_small_for() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Passthrough waits for A, and the backup on air lacks the size that is set. The operator picks that backup, alone
+/// or with an automatic source. It works, so the change is applied, and the backup stays on air. Nothing waits for A
+/// from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_can_name_a_smaller_backup_while_passthrough_waits() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_can_name_a_smaller_backup_while_passthrough_waits",
+    ) {
+        return;
+    }
+    for delta in [
+        serde_json::json!({"input_id": C}),
+        serde_json::json!({"input_id": C, "pipeline": "auto"}),
+    ] {
+        let fixture = Fixture::new();
+        let engine = Arc::new(beside_a(&fixture, &[(852, 480)]));
+        let c = engine.device_registry_guard().get(C).unwrap().clone();
+        let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+        params.input_id = Some(A.into());
+        params.resolution = Some("1920x1080".into());
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start passes A through");
+        engine.force_known_good(params);
+        a_leaves_the_bus();
+        discovery_lists(&engine, vec![c]);
+        passthrough_fails(&engine).await;
+        settle(&engine);
+        assert_eq!(on_air(&engine).0, C, "{delta}");
+        assert!(engine.inner.lock().intent.suspension.is_some(), "{delta}");
+
+        let change = engine.change_config(serde_json::from_value(delta.clone()).unwrap());
+        let answer = change.await.expect("the change runs");
+        let applied = cerastream_ipc::messages::ConfigChangePhase::Applied;
+        assert_eq!(answer.phase, applied, "{delta}: {answer:?}");
+        assert_eq!(on_air(&engine).0, C, "{delta}");
+        assert!(engine.inner.lock().intent.suspension.is_none(), "{delta}");
+
+        plugged_in(&engine, [Some((Some(A_NOW), "5-1")), None]);
+        discovery_lists(&engine, vec![same_serial(A_NOW, "5-1")]);
+        settle(&engine);
+        engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+        assert!(engine.inner.lock().intent.pending.is_none(), "{delta}");
+        assert_eq!(on_air(&engine).0, C, "{delta}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// Both sizes of A, unless it is plugged into a slower port. The stream is set to the smaller one.
 const SIZES_OF_A: &[(u32, u32)] = &[(1920, 1080), (852, 480)];
 

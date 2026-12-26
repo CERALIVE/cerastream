@@ -673,7 +673,7 @@ impl Engine {
                 ),
             }
             if tries.is_empty() && !as_backup {
-                if let Some(own) = self.opens_in_its_own_mode(origin, build, devices, legs) {
+                if let Some(own) = self.opens_in_its_own_mode(build, devices, legs) {
                     outcomes.retain(|outcome| outcome.id != own.id);
                     tries.push_back((own, true));
                 }

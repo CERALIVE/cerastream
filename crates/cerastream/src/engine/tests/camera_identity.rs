@@ -84,6 +84,8 @@ struct Bus {
     on_open: Option<Hook>,
     last_open: glib::WeakRef<FirstMatchCamera>,
     fault: Option<replug_start::Fault>,
+    /// Cameras open on the way to READY, as those of V4L2 do, so one that is gone fails there.
+    opens_in_ready: bool,
     /// The only sizes of the camera on A's port, which refuses every other one.
     sizes_of_a: Option<&'static [(u32, u32)]>,
     /// Runs once, when the camera of this open (by index) closes.
@@ -108,16 +110,13 @@ struct Bus {
 
 static BUS: parking_lot::Mutex<Option<Bus>> = parking_lot::Mutex::new(None);
 
-/// The port `selector` opens, as `libuvch264src` matches it: an ordinal, `vid:pid`
-/// and `serial:` take the first match in enumeration order, `bus:` only that
-/// address (gstlibuvcsrc `tests/test_device_select.c`). The last answer is whether the unit
-/// can be had: libuvc claims the interface of an input, so that opens once.
-fn open(selector: Option<&str>) -> (usize, Option<&'static str>, bool) {
-    let mut bus = BUS.lock();
-    let bus = bus.as_mut().expect("a bus is set up");
-    let opened = {
+impl Bus {
+    /// The port `selector` names, as `libuvch264src` matches it: an ordinal, `vid:pid`
+    /// and `serial:` take the first match in enumeration order, `bus:` only that
+    /// address (gstlibuvcsrc `tests/test_device_select.c`).
+    fn port(&self, selector: Option<&str>) -> Option<&'static str> {
         let first = |matches: &dyn Fn(&Unit) -> bool| {
-            bus.units
+            self.units
                 .iter()
                 .find(|unit| matches(unit))
                 .map(|unit| unit.port)
@@ -127,7 +126,7 @@ fn open(selector: Option<&str>) -> (usize, Option<&'static str>, bool) {
             Some(ordinal) if ordinal.bytes().all(|b| b.is_ascii_digit()) => ordinal
                 .parse::<usize>()
                 .ok()
-                .and_then(|n| bus.units.get(n))
+                .and_then(|n| self.units.get(n))
                 .map(|unit| unit.port),
             Some(selector) => match selector.split_once(':') {
                 Some(("serial", serial)) => first(&|unit| unit.serial == serial),
@@ -138,7 +137,15 @@ fn open(selector: Option<&str>) -> (usize, Option<&'static str>, bool) {
                 None => None,
             },
         }
-    };
+    }
+}
+
+/// The port `selector` opens. The last answer is whether the unit can be had: libuvc claims
+/// the interface of an input, so that opens once.
+fn open(selector: Option<&str>) -> (usize, Option<&'static str>, bool) {
+    let mut bus = BUS.lock();
+    let bus = bus.as_mut().expect("a bus is set up");
+    let opened = bus.port(selector);
     bus.opens.push((selector.map(str::to_owned), opened));
     let open = bus.opens.len() - 1;
     let unit = bus.units.iter().find(|unit| Some(unit.port) == opened);
@@ -552,6 +559,19 @@ mod camera {
                     bus.ready += 1;
                     take_at(&mut bus.on_ready, bus.ready - 1)
                 });
+                let index = self.index.lock().clone();
+                let gone = BUS
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|bus| bus.opens_in_ready && bus.port(index.as_deref()).is_none());
+                if gone {
+                    gst::element_imp_error!(
+                        self,
+                        gst::ResourceError::NotFound,
+                        ["Cannot open {index:?}"]
+                    );
+                    return Err(gst::StateChangeError);
+                }
             }
             if step == gst::StateChange::ReadyToPaused {
                 let index = self.index.lock().clone();

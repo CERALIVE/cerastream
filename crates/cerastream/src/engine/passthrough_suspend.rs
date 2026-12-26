@@ -3,10 +3,11 @@
 
 use std::time::{Duration, Instant};
 
-use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
+use super::held_devices::{attachment_moved, camera_unavailable};
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const RESUME_STABLE_DWELL_MS: u64 =
@@ -59,29 +60,87 @@ impl Engine {
     /// What a rollback runs once `failed` says the camera `params` need is gone: the stream
     /// the live loss of that camera falls back to, from which the same ticks resume `params`.
     /// Only passthrough and picture-in-picture need one. Any other stream stands by itself.
+    /// A layout without its second camera runs its main one alone. If that is lost as well, the
+    /// layout gets a last one: the stream the loss of its main camera falls back to.
     pub(super) fn stand_in_for_rollback(
         &self,
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
+        let Some(EngineError::CaptureUnavailable { capture_causes, .. }) = failed else {
+            return None;
+        };
+        // Validation checks the inset first, so its absence says nothing about the primary.
+        let missing_inset = params.composition.as_ref().is_some_and(|layout| {
+            capture_causes
+                .iter()
+                .any(|entry| entry.device == layout.secondary_input_id)
+        });
+        // One that the replaced stream had open counts as there, so check its port too.
+        let available = missing_inset.then(|| {
+            let mut rows = self.build_cameras();
+            rows.retain(|row| !attachment_moved(row));
+            rows
+        });
         let mut inner = self.inner.lock();
-        let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
-        // A later handoff projects from the original settings again, even
-        // when the first stand-in was chosen inside build_or_replace.
-        if !lost || !inner.rebuild.restoring {
+        let main_lost = inner
+            .rebuild
+            .main_alone
+            .as_ref()
+            .is_some_and(|main| capture_causes.iter().any(|entry| entry.device == *main));
+        // Only layouts have a fixed sequence of stand-ins. Passthrough
+        // keeps the same transcode projection if its backup also drops.
+        let layout_stood_in = params.composition.is_some() && inner.rebuild.stood_in;
+        if !inner.rebuild.restoring || layout_stood_in && !main_lost {
             return None;
         }
-        let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)
-            .or_else(|| {
-                (params.video_passthrough == Some(VideoPassthrough::On))
-                    .then(|| without_passthrough(params))
-            })?;
+        let stand_in = if params.composition.is_some() {
+            let primary = params
+                .input_id
+                .as_deref()
+                .or_else(|| inner.rebuild.cameras.pick().map(|own| own.id()));
+            // An open can fail before discovery removes the camera.
+            let present = available.as_ref().and_then(|rows| {
+                rows.iter().find(|row| {
+                    Some(row.id.as_str()) == primary
+                        && !capture_causes.iter().any(|entry| entry.device == row.id)
+                })
+            });
+            if let Some(camera) = present {
+                // Keep a switching graph so the inset can rejoin.
+                let mut alone = without_passthrough(params);
+                alone.composition = None;
+                alone.input_id = Some(camera.id.clone());
+                inner.rebuild.main_alone = Some(camera.id.clone());
+                alone
+            } else {
+                inner.rebuild.main_alone = None;
+                inner.rebuild.layout_primary.clone_from(&params.input_id);
+                super::composition_suspend::suspend_to_secondary_projection(params)?
+            }
+        } else {
+            (params.video_passthrough == Some(VideoPassthrough::On))
+                .then(|| without_passthrough(params))?
+        };
         inner.rebuild.stood_in = true;
         inner.rebuild.stands_in = true;
         inner.rebuild.suspends_passthrough = params.composition.is_none();
-        let primary = params.input_id.as_ref();
-        inner.rebuild.layout_primary = primary.filter(|_| params.composition.is_some()).cloned();
         Some(stand_in)
+    }
+
+    /// Refuses the start of a layout's main camera alone if that gives no picture, although it can still be
+    /// plugged in and listed. Another camera would cover for it, and the stream would only wait for the main
+    /// one. The next stand-in goes back to the second camera too.
+    pub(super) fn refuse_lost_main(&self, session: &Session) -> Result<(), EngineError> {
+        let main = self.inner.lock().rebuild.main_alone.clone();
+        main.filter(|id| session.cameras.is_lost(id))
+            .map_or(Ok(()), |id| {
+                Err(camera_unavailable(
+                    &id,
+                    CaptureCause::NoSignal,
+                    "gives no picture",
+                ))
+            })
     }
 
     pub(crate) fn passthrough_suspend_tick(&self) {

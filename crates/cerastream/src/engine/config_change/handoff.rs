@@ -66,7 +66,8 @@ impl Engine {
         };
         let mut next = params.clone();
         loop {
-            let (reason, loss) = match self.start_locked(next, origin, binding.clone()).await {
+            let started = self.start_locked(next, origin, binding.clone()).await;
+            let (reason, loss) = match started {
                 Ok(_) => match self
                     .program_outcome(Some(attempt), deadlines, needs_camera, &mut finish)
                     .await
@@ -93,13 +94,17 @@ impl Engine {
             };
             let until = {
                 let inner = self.inner.lock();
-                inner
-                    .rebuild
-                    .rollback_until
-                    .filter(|_| inner.stop_ledger.change.is_open(attempt))
+                let open = inner.stop_ledger.change.is_open(attempt);
+                inner.rebuild.rollback_until.filter(|_| open)
             };
             let Some(until) = until else {
                 return Err(reason);
+            };
+            next = match self.stand_in_for_rollback(&params, Some(&error)) {
+                Some(stand_in) => stand_in,
+                // A layout must choose its surviving camera, not replay both.
+                None if params.composition.is_some() => return Err(reason),
+                None => params.clone(),
             };
             self.teardown_for_change(deadlines)
                 .await
@@ -107,9 +112,6 @@ impl Engine {
             if std::time::Instant::now() >= until {
                 return Err(reason);
             }
-            next = self
-                .stand_in_for_rollback(&params, Some(&error))
-                .unwrap_or_else(|| params.clone());
         }
     }
 }

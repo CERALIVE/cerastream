@@ -10,6 +10,11 @@ const AVC: &str = "video/x-h264";
 static AVC_MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 /// The next H.264 open fails, as on a camera that refuses the mode.
 static REFUSE: AtomicBool = AtomicBool::new(false);
+/// A size the H.264 source links at, but which the camera lacks and refuses once it is opened.
+static AVC_LACKS: OnceLock<(u32, u32)> = OnceLock::new();
+
+#[path = "backup_format.rs"]
+mod backup_format;
 
 mod uvc {
     use super::*;
@@ -89,13 +94,28 @@ mod uvc {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
-            if step == gst::StateChange::ReadyToPaused && REFUSE.swap(false, Ordering::SeqCst) {
+            if step == gst::StateChange::ReadyToPaused
+                && (REFUSE.swap(false, Ordering::SeqCst) || self.lacks_the_size())
+            {
                 return Err(gst::StateChangeError);
             }
             self.parent_change_state(step)
         }
     }
     impl BinImpl for Camera {}
+    impl Camera {
+        fn lacks_the_size(&self) -> bool {
+            let peer = self.obj().static_pad("src").and_then(|pad| pad.peer());
+            let asked = peer.map(|pad| pad.query_caps(None));
+            AVC_LACKS.get().zip(asked).is_some_and(|((w, h), caps)| {
+                let is = |name, size| {
+                    let own = caps.structure(0).and_then(|own| own.get::<i32>(name).ok());
+                    own.is_some_and(|own| own.unsigned_abs() == size)
+                };
+                is("width", *w) && is("height", *h)
+            })
+        }
+    }
 }
 glib::wrapper! {
     pub struct Uvc(ObjectSubclass<uvc::Camera>) @extends gst::Bin,gst::Element,gst::Object;
@@ -135,7 +155,9 @@ pub(super) fn rig(fixture: &Fixture, avc: [(u32, u32); 2]) -> Arc<Engine> {
             1,
         )
     };
-    AVC_MODES.set(avc.map(encode).to_vec()).unwrap();
+    let lacks = AVC_LACKS.get().copied();
+    let modes = avc.into_iter().chain(lacks).map(encode).collect();
+    AVC_MODES.set(modes).unwrap();
     let mut engine = fixture.routed_engine(AudioBackend::Alsa);
     fixture.set_transport(&mut engine, Arc::new(StubTransport));
     *engine.device_registry_guard() = registry_with(dual_format(avc));

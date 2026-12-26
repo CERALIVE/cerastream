@@ -322,15 +322,10 @@ fn a_layout_of_other_cameras_is_left_alone() {
     assert_eq!(kept.params, other);
 }
 
-/// A settings change fails because the first camera is gone, and its rollback stands in with
-/// the second one. A rebuild opens again what the engine had open through libuvc, but this
-/// camera has its kernel driver: only the layout knows of it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
-    let matrix = layout();
+fn retire_layout(matrix: &Matrix, present: Vec<DiscoveredDevice>) -> StartParams {
     let engine = &matrix.engine;
-    *engine.device_registry.lock().unwrap() = registry(vec![second("b-cam")]);
-    let (mut replaced, mut params) = {
+    *engine.device_registry.lock().unwrap() = registry(present);
+    let (mut replaced, params) = {
         let mut inner = engine.inner.lock();
         let rebuild = Rebuild::replacing(&inner);
         inner.rebuild = rebuild;
@@ -341,6 +336,17 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     };
     let _ = replaced.pipeline.set_state(gst::State::Null);
     replaced.teardown();
+    params
+}
+
+/// A settings change fails because the first camera is gone, and its rollback stands in with
+/// the second one. A rebuild opens again what the engine had open through libuvc, but this
+/// camera has its kernel driver: only the layout knows of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let mut params = retire_layout(&matrix, vec![second("b-cam")]);
     let built = engine.build_or_replace(&mut params, |params| {
         if params.composition.is_some() {
             return Err(EngineError::CaptureUnavailable {
@@ -363,6 +369,287 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     assert_eq!(legs(&matrix), ["a-renumbered", "b-cam"], "not opened again");
     let moved = ["a-renumbered".to_string(), "b-cam".to_string()];
     assert_eq!(named(&matrix), [moved]);
+}
+
+fn rebuild_without_secondary(matrix: &Matrix, present: Vec<DiscoveredDevice>, expected: &str) {
+    use crate::engine::{composition::validate_request_with, platform_plan::PlatformPlan};
+
+    let engine = &matrix.engine;
+    let mut params = retire_layout(matrix, present);
+    let mut session = engine
+        .build_or_replace(&mut params, |params| {
+            if let Some(layout) = &params.composition {
+                // The host has no hardware compositor. Run its camera validation.
+                validate_request_with(
+                    PlatformPlan::new(HardwareKind::Rk3588),
+                    params.input_id.as_deref(),
+                    layout,
+                    &engine.build_cameras(),
+                    true,
+                )?;
+                panic!("the second camera is unplugged");
+            }
+            engine.build_session_with_origin(params, AudioBackend::Alsa, StartOrigin::Internal)
+        })
+        .expect("the available camera can stream alone");
+    assert_eq!(session.active, expected, "before any recovery tick");
+    session.pipeline.set_state(gst::State::Playing).unwrap();
+    {
+        let mut inner = engine.inner.lock();
+        inner.join_cameras(&mut session, &params);
+        inner.session = Some(session);
+        inner.current_params = Some(params);
+        inner.settle_deviation(Some(TransitionKind::Suspend), 0);
+        inner.rebuild = Rebuild::default();
+        inner.change_in_flight = false;
+    }
+}
+
+fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
+    let mut matrix = layout();
+    present.push(first("a-cam"));
+    rebuild_without_secondary(&matrix, present.clone(), "a-cam");
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    assert!(settled(&matrix).is_none(), "the inset is still missing");
+    present.push(second("b-renumbered"));
+    matrix.registry(present);
+    assert_resumes(&matrix, "a-cam", "b-renumbered");
+}
+
+#[test]
+fn rollback_without_secondary_keeps_the_primary_instead_of_black() {
+    rollback_without_secondary(vec![]);
+}
+
+#[test]
+fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
+    rollback_without_secondary(vec![camera("0-third", "image/jpeg")]);
+}
+
+#[test]
+fn a_secondary_error_during_rollback_allows_one_handoff_to_the_primary() {
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let (params, source) = {
+        let mut inner = engine.inner.lock();
+        inner.rebuild = Rebuild::replacing(&inner);
+        inner.rebuild.restoring = true;
+        let session = inner.session.as_ref().unwrap();
+        let inset = session.legs.iter().find(|leg| leg.id == "b-cam").unwrap();
+        (
+            inner.current_params.clone().unwrap(),
+            inset.elements[0].clone(),
+        )
+    };
+    gst::element_error!(source, gst::ResourceError::OpenRead, ("inset unplugged"));
+    let error = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .rollback_camera_error()
+        .expect("the second camera ended the layout");
+    let replacement = engine.stand_in_for_rollback(&params, Some(&error)).unwrap();
+    assert_eq!(replacement.input_id.as_deref(), Some("a-cam"));
+    assert!(replacement.composition.is_none());
+    assert!(engine
+        .stand_in_for_rollback(&params, Some(&error))
+        .is_none());
+}
+
+/// The second camera is gone, and then the main one that was opened alone. The layout gets one more stream, which
+/// waits for both. That is the last one.
+#[test]
+fn a_primary_error_after_the_handoff_allows_a_last_one_to_the_secondary() {
+    use crate::engine::held_devices::camera_unavailable;
+    use cerastream_ipc::error::CaptureCause;
+
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let params = engine.known_good_confirmed().unwrap();
+    engine.inner.lock().rebuild.restoring = true;
+    let after_loss_of = |id| {
+        let error = camera_unavailable(id, CaptureCause::NoSignal, "stopped sending video");
+        let next = engine.stand_in_for_rollback(&params, Some(&error))?;
+        assert!(next.composition.is_none());
+        next.input_id
+    };
+    assert_eq!(after_loss_of("b-cam").as_deref(), Some("a-cam"));
+    assert_eq!(after_loss_of("a-cam").as_deref(), Some("b-cam"));
+    let first = engine.inner.lock().rebuild.layout_primary.clone();
+    assert_eq!(first.as_deref(), Some("a-cam"));
+    for id in ["a-cam", "b-cam"] {
+        assert_eq!(after_loss_of(id), None);
+    }
+}
+
+/// The second camera drops as the undo opens the layout, and the main one as it is then opened alone. The undo
+/// goes on with a third stream, where the second camera is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_goes_on_after_the_cameras_of_its_layout_fail_in_turn() {
+    use crate::engine::composition::READY_TRIAL_SPEC;
+    use crate::engine::start_attempt::LegacyStream;
+    use cerastream_core::graph::spec::ElementSpec;
+    use cerastream_ipc::messages::ConfigChangePhase::Reverted;
+
+    let matrix = layout();
+    let running = {
+        let mut inner = matrix.engine.inner.lock();
+        // The matrix never ran a Start, and an Apply is refused without the stream of one.
+        inner.legacy_stream = Some(LegacyStream::new().unwrap());
+        inner.current_params.clone().unwrap()
+    };
+    // This host has no compositor, and a change that keeps the layout is refused without one.
+    let own = Arc::as_ptr(&matrix.engine) as usize;
+    READY_TRIAL_SPEC
+        .lock()
+        .push((own, ElementSpec::new("identity")));
+    let owner = Arc::downgrade(&matrix.engine);
+    let left = Mutex::new(vec![
+        ("b-cam", None),
+        ("a-cam", Some("a-cam")),
+        ("a-cam", Some("b-cam")),
+        ("", None),
+    ]);
+    matrix.engine.set_test_session_factory(Arc::new(move || {
+        let (on_air, lost) = left.lock().unwrap().pop().expect("four graphs at most");
+        if on_air.is_empty() {
+            return Err(EngineError::Internal("refused".into()));
+        }
+        let engine = owner.upgrade().unwrap();
+        let alone = StartParams {
+            input_id: Some(on_air.into()),
+            composition: None,
+            ..running.clone()
+        };
+        let mut session =
+            engine.build_session_with_origin(&alone, AudioBackend::Alsa, StartOrigin::Internal)?;
+        session.transport = Arc::new(MatrixTransport {
+            links_up: true,
+            stop_delay: Duration::ZERO,
+        });
+        if lost == Some("b-cam") {
+            session.composition = Some(CompositionSession::new(
+                session.switch.clone().unwrap(),
+                "a-cam".into(),
+                running.composition.clone().unwrap(),
+            ));
+        }
+        if let Some(lost) = lost {
+            let mut state = session.picture.graph.state.lock();
+            state.failed_camera = Some(lost.into());
+            state.ended = true;
+        }
+        Ok(session)
+    }));
+    let change = serde_json::from_value(serde_json::json!({"framerate":25})).unwrap();
+    let result = matrix.engine.change_config(change).await;
+    READY_TRIAL_SPEC.lock().retain(|(engine, _)| *engine != own);
+    let result = result.unwrap();
+    assert_eq!(result.phase, Reverted, "{result:?}");
+    matrix.assert_capture(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    let inner = matrix.engine.inner.lock();
+    let running = inner.current_params.as_ref().unwrap();
+    assert_eq!(running.input_id.as_deref(), Some("b-cam"));
+    assert!(running.composition.is_none());
+}
+
+#[test]
+fn a_layout_rollback_never_treats_a_reported_primary_loss_as_inset_only() {
+    use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry};
+
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let params = engine.known_good_confirmed().unwrap();
+    engine.inner.lock().rebuild.restoring = true;
+    // The opens failed before discovery removed either camera.
+    let error = EngineError::CaptureUnavailable {
+        message: "both cameras unplugged".into(),
+        capture_causes: ["b-cam", "a-cam"]
+            .map(|id| CaptureCauseEntry {
+                device: id.into(),
+                cause: CaptureCause::NoSignal,
+            })
+            .into(),
+    };
+    let replacement = engine.stand_in_for_rollback(&params, Some(&error)).unwrap();
+    assert_eq!(replacement.input_id.as_deref(), Some("b-cam"));
+}
+
+#[test]
+fn rollback_without_either_layout_camera_returns_to_the_secondary() {
+    let mut matrix = layout();
+    let third = camera("0-third", "image/jpeg");
+    rebuild_without_secondary(&matrix, vec![third.clone()], "0-third");
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam", "b-cam"]);
+
+    let (start, clock) = matrix.clock();
+    matrix.registry(vec![third, second("b-cam")]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam"]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+}
+
+#[test]
+fn rollback_without_secondary_keeps_the_automatically_selected_primary() {
+    let mut matrix = layout();
+    {
+        let mut inner = matrix.engine.inner.lock();
+        let mut automatic = inner.current_params.clone().unwrap();
+        automatic.input_id = None;
+        inner.current_params = Some(automatic.clone());
+        inner.intent.intended = Some(automatic.clone());
+        drop(inner);
+        matrix.engine.force_known_good(automatic);
+    }
+    let present = vec![camera("0-third", "image/jpeg"), first("a-cam")];
+    rebuild_without_secondary(&matrix, present, "a-cam");
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+}
+
+/// Rollback left the main camera alone on air. One change is applied there and the next one undone, and the
+/// layout still returns with its second camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rolled_back_layout_returns_after_changes_on_the_main_camera_alone() {
+    use crate::engine::start_attempt::LegacyStream;
+    use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+
+    let matrix = layout();
+    rebuild_without_secondary(&matrix, vec![first("a-cam")], "a-cam");
+    let running = {
+        let mut inner = matrix.engine.inner.lock();
+        // The matrix never ran a Start, and an Apply is refused without the stream of one.
+        inner.legacy_stream = Some(LegacyStream::new().unwrap());
+        inner.current_params.clone().unwrap()
+    };
+    let encoder = StartParams {
+        pipeline: "v4l_mjpeg".into(),
+        ..running
+    };
+    let refused = || EngineError::Internal("refused".into());
+    for (delta, builds, phase) in [
+        (
+            serde_json::json!({"pipeline":"v4l_mjpeg"}),
+            vec![Ok(encoder.clone())],
+            Applied,
+        ),
+        (
+            serde_json::json!({"framerate":25}),
+            vec![Err(refused()), Ok(encoder)],
+            Reverted,
+        ),
+    ] {
+        matrix.internal_factory(Arc::new(Mutex::new(builds)));
+        let change = serde_json::from_value(delta).unwrap();
+        let result = matrix.engine.change_config(change).await.unwrap();
+        assert_eq!(result.phase, phase, "{result:?}");
+        matrix.assert_capture(CaptureState::Degraded, "a-cam", &["b-cam"]);
+        assert!(settled(&matrix).is_none(), "the inset is still missing");
+    }
+    matrix.registry(vec![first("a-cam"), second("b-renumbered")]);
+    assert_resumes(&matrix, "a-cam", "b-renumbered");
 }
 
 #[path = "traded_numbers.rs"]
