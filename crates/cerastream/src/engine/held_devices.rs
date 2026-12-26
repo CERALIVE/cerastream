@@ -395,6 +395,10 @@ impl Inner {
         let graph = std::mem::take(&mut session.cameras);
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
         session.mark_stand_in(self.resizing(), self.rebuild.adapted);
+        let waits = self.rebuild.stands_in && !self.rebuild.adapted;
+        if waits && !self.stands_in_for_one_camera() {
+            session.ask_as_the_layout();
+        }
         // A stream that adapted to a backup can have opened the pick again.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
         if let Some(id) = pick.filter(|id| session.cameras.home_id() != Some(id)) {

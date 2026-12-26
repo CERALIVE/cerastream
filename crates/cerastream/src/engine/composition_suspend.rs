@@ -243,7 +243,9 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .intended
         .as_ref()
         .filter(|params| !secondary_lost(params))
-        .and_then(|params| params.input_id.as_deref());
+        .and_then(|params| params.input_id.as_deref())
+        // One that lacks what is set would be refused, and the stream interrupted for nothing.
+        .filter(|id| !session.cameras.stands_in(id));
     let primary_committed_at = primary_id.and_then(|id| {
         session
             .rebind
