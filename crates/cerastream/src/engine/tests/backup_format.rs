@@ -172,6 +172,114 @@ async fn resizing_after_switch_does_not_restore_the_oriented_cameras_h264_format
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_impossible_rate_is_undone_on_the_switched_adapted_backup() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = device("front", "serial-A", &[FULL]);
+    let (engine, rear) = pair(&fixture, &front);
+    takeover(&engine, json!({"pipeline":"usb_mjpeg"}), rear.clone()).await;
+    rejoin(&engine, front, rear).await;
+    switch(&engine, "rear").await;
+    for delta in [
+        json!({"framerate":25}),
+        json!({"pipeline":"usb_mjpeg","framerate":25}),
+        json!({"resolution":"1280x720","framerate":25}),
+    ] {
+        let result = engine
+            .change_config(serde_json::from_value(delta).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+        check_output(&engine, "rear", HD, "1280x720").await;
+    }
+    applied(&engine, json!({"framerate":30})).await;
+    check_output(&engine, "rear", HD, "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_only_the_other_camera_has_is_undone_after_switch_to_the_backup() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    OWN.set(&[FULL]).unwrap();
+    ODD.set((1920, 1080, 25)).unwrap();
+    let front = device("front", "serial-A", &[FULL]);
+    let (engine, rear) = pair(&fixture, &front);
+    for adapted in [true, false] {
+        *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+        let choice = json!({"pipeline":"usb_mjpeg","picture_shape":null});
+        let output = if adapted {
+            takeover(&engine, choice, rear.clone()).await;
+            rejoin(&engine, front.clone(), rear.clone()).await;
+            "1280x720"
+        } else {
+            launch_as(&engine, choice).await;
+            "1920x1080"
+        };
+        switch(&engine, "rear").await;
+        check_output(&engine, "rear", HD, output).await;
+        for delta in [
+            json!({"framerate":25}),
+            json!({"framerate":25,"input_id":"rear"}),
+        ] {
+            let result = engine
+                .change_config(serde_json::from_value(delta.clone()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                result.phase,
+                ConfigChangePhase::Reverted,
+                "adapted={adapted} {delta}: {result:?}"
+            );
+            check_output(&engine, "rear", HD, output).await;
+        }
+        engine.stop(None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_restores_mjpeg_after_switching_to_a_returned_dual_format_camera() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut front = dual_format(BOTH);
+    // The recorded source has no physical USB node to wait for.
+    front.platform_hints = Default::default();
+    let (engine, rear) = pair(&fixture, &front);
+    for (choice, first) in [
+        (
+            json!({"pipeline":"usb_mjpeg","input_mode":"mjpeg"}),
+            json!({"framerate":30}),
+        ),
+        (
+            json!({"pipeline":"auto","input_mode":"mjpeg"}),
+            json!({"resolution":"1280x720"}),
+        ),
+        (
+            json!({"pipeline":"usb_mjpeg"}),
+            json!({"pipeline":"usb_mjpeg"}),
+        ),
+    ] {
+        *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+        takeover(&engine, choice, rear.clone()).await;
+        rejoin(&engine, front.clone(), rear.clone()).await;
+        switch(&engine, "front").await;
+        check_output(&engine, "front", FULL, "1280x720").await;
+        for delta in [first, json!({"resolution":"1280x720"})] {
+            applied(&engine, delta).await;
+            check_output(&engine, "front", FULL, "1280x720").await;
+            assert_eq!(pad(&engine, "front").unwrap().0, JPEG);
+        }
+        engine.stop(None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_keeps_the_returned_camera_switched_to_before_automatic_restore() {
     if !isolated() {
         return;

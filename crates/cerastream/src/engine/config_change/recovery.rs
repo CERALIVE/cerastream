@@ -13,6 +13,7 @@ pub(super) struct Route {
     goes_back_to: Option<String>,
     same_family: bool,
     keeps_pipeline: bool,
+    restore_format: bool,
     previous_origin: Option<ActiveIntent>,
     preset_owner: Option<String>,
     rejoined: Option<(ActiveIntent, std::time::Instant)>,
@@ -178,6 +179,12 @@ pub(super) fn select(
         goes_back_to = Some(session.goes_back_to(&previous).to_owned());
     }
     Ok(Some(Route {
+        restore_format: delta.input_mode.is_none()
+            && inner.rebuild.switched_preset.is_some()
+            && saved.input_id.as_ref() == Some(&session.active)
+            && running.pipeline == "auto"
+            && running.input_mode.is_none()
+            && needs_format_change(session, saved) == Some(true),
         goes_back_to,
         unconfirmed,
         limit,
@@ -222,6 +229,28 @@ pub(super) fn select(
         },
         back_to: back_to.map(|own| own.id().to_owned()),
     }))
+}
+
+// A returned camera can be open in its default format beside the adapted
+// backup. Do not let that temporary choice replace a format it offers.
+fn needs_format_change(session: &crate::engine::Session, saved: &StartParams) -> Option<bool> {
+    let camera = session.cameras.pick()?.camera()?;
+    let ctx = session.rebind.as_ref()?;
+    let current = ctx.codecs.get(&session.active)?;
+    let build = ctx.builds.get(&session.active)?.leg_build();
+    let kind = capture::resolve_input_kind_in_mode(
+        capture::capture_intent_from_pipeline(&saved.pipeline).ok()?,
+        camera,
+        build.overrides,
+        build.video,
+        capture::requested_capture_mode(saved.input_mode).ok()?,
+    )
+    .ok()?;
+    let media = capture::orientation::media(&kind)?;
+    Some(
+        capture::capture_input_codec_token(&kind)? != *current
+            && camera.caps_summary.media_types.iter().any(|m| m == media),
+    )
 }
 
 impl Route {
@@ -301,7 +330,10 @@ impl Route {
             // Switch changes the active pad, not the preset that opened it.
             // Rebuild that pad as it ran without saving auto over the user's choice.
             let mut next = intended.clone();
-            if next.input_id == self.previous.input_id && self.keeps_pipeline {
+            if next.input_id == self.previous.input_id
+                && self.keeps_pipeline
+                && !self.restore_format
+            {
                 next.pipeline.clone_from(&self.previous.pipeline);
                 // Switch drops the format of the camera it left; do not bring that one back.
                 if delta.input_mode.is_none() && next.input_mode.is_some() {

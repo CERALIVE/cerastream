@@ -875,12 +875,12 @@ impl CaptureLegBuild<'_> {
         asked.is_some_and(|(media, size)| lacks_mode(device, media, size, rate, bars))
     }
 
-    /// The mode override that applies to `device`: the operator's pick when this
-    /// IS the selected device, else none.
+    /// A sibling never inherits the selection. A retry of the selected camera
+    /// at its own size drops the exact preset, not its capture family.
     pub(crate) fn mode_for(&self, device: &DiscoveredDevice) -> Option<CaptureFamily> {
         match self.selected {
-            Some(id) if id == device.id => self.input_mode,
-            _ => None,
+            Some(id) if id != device.id => None,
+            _ => self.input_mode,
         }
     }
 }

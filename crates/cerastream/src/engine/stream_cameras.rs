@@ -84,6 +84,10 @@ impl Place {
         self.state == State::Open
     }
 
+    pub(super) fn switched_to(&self) -> bool {
+        self.switched_to
+    }
+
     /// Whether it is open in the mode that is set, and not only like a backup.
     pub(super) fn is_back(&self) -> bool {
         self.is_open() && !self.stands_in

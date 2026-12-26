@@ -96,6 +96,14 @@ backup stays at 1280x720 capture when changing to 25 fps, even when the output
 is locked at 720x1280 or 960x720. While automatic recovery is still pending,
 the primary keeps its separate intended preset.
 
+Once the operator switches to the backup, it is the chosen camera. If it
+refuses a new frame rate and would lose the picture, undo the edit even
+when another camera offers that rate. This differs from automatic recovery:
+the other camera is no longer the one the stream should return to.
+When the operator switches back to a camera that offers both MJPEG and
+H.264, Apply must honor its saved format rather than the temporary backup's
+automatic choice. The output can stay at the smaller size.
+
 On a stream with a picture lock, a slower backup never enlarges the output.
 An edit that keeps the backup applies to its running camera and to the future
 primary separately. The backup stays rejoinable and the primary remains the
@@ -1390,8 +1398,10 @@ never refused for it.
 A frame rate that no camera has is undone too. Otherwise a backup that lacks it as well would take the
 place of the operator's camera, and keep it. A backup counts as having the rate if it is opened at it,
 at whatever size (`CaptureLegBuild::needs_another_rate`), also if its driver gives a range and the rate is
-within that. The change is not undone if the operator's camera lacked what was set before as well: it stands
-in then, and another rate costs it nothing. Only a change of the rate itself counts (`Rebuild::rerated`). A
+within that. A camera already scaled to a size it lacks can keep its own rate and
+stay on air with retiming. After Switch this exception does not apply when
+only another camera offers the new rate or the chosen camera would go off air.
+Only a change of the rate itself counts (`Rebuild::rerated`). A
 stream that adapted to a backup can run at another rate than the one that is set, and changing any other
 setting there is no reason to look at it.
 

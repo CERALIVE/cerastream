@@ -216,12 +216,16 @@ impl Engine {
         legs: &[Leg],
     ) -> bool {
         let inner = self.inner.lock();
-        let Some(before) = inner.set_before() else {
+        let saved = inner.set_before();
+        let before = inner.rebuild.switched_preset.as_ref().filter(|_| {
+            !inner.rebuild.rerated && inner.rebuild.on_air.as_ref() == Some(&camera.id)
+        });
+        let Some(before) = before.or(saved.as_ref()) else {
             return false;
         };
         let was = inner.rebuild.cameras.place(&camera.id);
         before.resolution == build.overrides.resolution
-            && build.with(&before).lacks_the_mode(camera)
+            && build.with(before).lacks_the_mode(camera)
             && was.is_some_and(Place::is_open)
             && (legs.is_empty() || inner.rebuild.on_air.as_ref() == Some(&camera.id))
     }
@@ -271,6 +275,32 @@ impl Engine {
             own.filter(|_| build.selected != Some(leg.id.as_str()) || stands_in == Some(&leg.id))
         };
         let open = legs.iter().filter(|leg| leg.is_capture);
+        // After Switch, another camera cannot satisfy a rate edit. A retry
+        // at the camera's own rate is not proof that it sent the new one.
+        if let Some(id) = params.input_id.as_ref().filter(|id| {
+            rebuild.rerated
+                && rebuild.switched_preset.is_some()
+                && rebuild.on_air.as_ref() == Some(id)
+        }) {
+            let chosen = open.clone().find(|leg| leg.id == *id);
+            let other_has_rate = || {
+                open.clone().any(|leg| {
+                    leg.id != *id && known(&leg.id).is_some_and(|d| !build.needs_another_rate(d))
+                })
+            };
+            let refused = chosen.is_none() && known(id).is_some_and(|d| build.lacks_the_mode(d));
+            if refused
+                || chosen.and_then(backup).is_some_and(|d| {
+                    build.needs_another_rate(d) && (other_has_rate() || !build.lacks_the_size(d))
+                })
+            {
+                return Err(camera_unavailable(
+                    id,
+                    CaptureCause::NegotiationFailed,
+                    "does not have the frame rate that is set",
+                ));
+            }
+        }
         // `None` if one of them is not known, or was asked for exactly what is set.
         let backups: Option<Vec<_>> = open.map(backup).collect();
         let Some(backups) = backups else {

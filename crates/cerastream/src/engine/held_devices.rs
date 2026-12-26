@@ -160,6 +160,8 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
+    /// Switch keeps the running preset, which can differ from the pre-adaptation intent.
+    pub(super) switched_preset: Option<cerastream_core::graph::Overrides>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -213,7 +215,13 @@ impl Rebuild {
         cameras.restore_picked_name();
         let mut held = session.held_devices();
         held.extend(session.reopening_devices());
+        let switched_preset = cameras
+            .pick()
+            .filter(|pick| pick.switched_to() && pick.id() == session.active)
+            .and(inner.current_params.as_ref())
+            .and_then(|params| super::session::resolve_overrides(params).ok());
         Self {
+            switched_preset,
             cameras,
             on_air: Some(session.active.clone()),
             held,
