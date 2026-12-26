@@ -20,6 +20,8 @@ pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only frame rate of the camera `rear`, instead of the 30 of every other one.
 static REAR_RATE: OnceLock<u32> = OnceLock::new();
+/// The lowest and the highest rate of that camera, if its driver gives a range. It can send every one between.
+static REAR_RANGE: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
 static OWN: OnceLock<&[(u32, u32)]> = OnceLock::new();
 /// A size that it lacks for now, because its port is too slow.
@@ -31,6 +33,15 @@ static LOST: AtomicBool = AtomicBool::new(false);
 fn rate_of(id: &str) -> u32 {
     let own = REAR_RATE.get().filter(|_| id == "rear");
     own.copied().unwrap_or(30)
+}
+
+/// The rates that the driver of the camera lists.
+fn rates_of(id: &str) -> String {
+    let range = REAR_RANGE.get().filter(|_| id == "rear");
+    range.map_or_else(
+        || format!("{}/1", rate_of(id)),
+        |(min, max)| format!("[{min}/1,{max}/1]"),
+    )
 }
 
 pub(super) fn native(id: &str) -> String {
@@ -61,10 +72,7 @@ pub(super) fn native(id: &str) -> String {
         } else {
             *REAR.get().unwrap()
         };
-        format!(
-            "image/jpeg,width={w},height={h},framerate={}/1",
-            rate_of(id)
-        )
+        format!("image/jpeg,width={w},height={h},framerate={}", rates_of(id))
     } else {
         "image/jpeg,width=1080,height=1920,framerate=30/1;image/jpeg,width=1920,height=1080,framerate=30/1".into()
     }
@@ -82,6 +90,9 @@ fn device(id: &str, serial: &str, sizes: &[(u32, u32)]) -> DiscoveredDevice {
             }))
             .collect(),
     );
+    if REAR_RANGE.get().is_some() && id == "rear" {
+        camera = camera.with_probed_caps(&native(id).parse::<gst::Caps>().unwrap());
+    }
     camera.serial = Some(serial.into());
     camera
 }

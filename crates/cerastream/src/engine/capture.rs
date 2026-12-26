@@ -11,7 +11,8 @@ use gstreamer_app as gst_app;
 
 use cerastream_core::graph::properties::apply_properties;
 use cerastream_core::graph::{
-    self, Framerate, GraphError, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
+    self, config_mapping, Framerate, GraphError, GraphSpec, LegNormalization, Overrides,
+    SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{
     CapsEntry, DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT,
@@ -748,6 +749,11 @@ pub(crate) struct CaptureLegBuild<'a> {
 }
 
 impl CaptureLegBuild<'_> {
+    /// The same with other settings.
+    pub(crate) fn with<'a>(&'a self, overrides: &'a Overrides) -> CaptureLegBuild<'a> {
+        CaptureLegBuild { overrides, ..*self }
+    }
+
     pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
         let mut overrides = self.overrides.clone();
         if self
@@ -828,6 +834,18 @@ impl CaptureLegBuild<'_> {
     /// only 4:3 sizes always does.
     pub(crate) fn needs_another_size(&self, device: &DiscoveredDevice) -> bool {
         self.misses(device, None, false)
+    }
+
+    /// Whether `device` as a backup is opened at another rate than the one that is set.
+    pub(crate) fn needs_another_rate(&self, device: &DiscoveredDevice) -> bool {
+        let Some((media, set)) = self.asked_media(device).zip(self.overrides.framerate) else {
+            return false;
+        };
+        if let Some(own) = best_own_mode(device, media, self.overrides, self.adds_bars()) {
+            return config_mapping::framerate_from_wire(own.fps()).ok() != Some(set);
+        }
+        let mode = resolve_source_mode(device, media, self.overrides);
+        mode.class != SourceModeClass::Unusable && mode.framerate != set
     }
 
     /// Whether the operator's camera `device` would be refused at the size that is set.
