@@ -7,17 +7,20 @@ supported frame rate no faster than the session. The verdict distinguishes Nativ
 Retimed, Rescaled, RetimedRescaled, and Unusable. Unusable retains both session
 values rather than concealing a source-negotiation refusal.
 
-Rate selection first reads entries at the selected resolution. Backup and
-secondary rates use the same preset tolerance as the configuration (less than
+For a backup camera, both the initial choice and the fallback check use the
+presets inside each reported range. If no preset fits, the camera can open
+at an exact endpoint. In a 720p30 stream, a 720p camera offering 5 to 20 fps
+opens at 20 fps. A camera offering only 852x480 at 5 to 60 fps opens at
+852x480 at 30 fps. A list of 5 and 60 fps does not include 30 fps.
+
+Rate selection first reads entries at the selected resolution. Listed
+rates use the same preset tolerance as the configuration (less than
 0.01 fps), so rounded fractions match 29.97 or 59.94 without admitting 30 or
-60 above those ceilings. If no scalar
-entry spells it, it judges the selected media type's whole rate ladder, as the
-existing BRIO composition rate ceiling did. The device advertises a width list
-`{4096,3840}` at height 2160; discovery stores that structure with `width=None`,
-`height=2160`, and the rate list intact. At a 3840×2160 session ceiling the
-unknown scalar width is **not** evidence that only 1080p is possible: keep the
-session resolution at the matching known height and select 30 fps from the
-device-wide ladder. A camera with only exact 1920×1080 entries instead resolves
+60 above those ceilings. The BRIO advertises widths `{4096,3840}` at height
+2160. When discovery retains the list, each width gets that entry's rates.
+If only the height remains, the resolver keeps the session width at that
+height and uses the selected media type's rates. Either way, the BRIO can
+open at 3840×2160 at 30 fps. A camera with only exact 1920×1080 entries instead resolves
 to 1920×1080 when the session asks for 3840×2160. Media types never mix, so a
 dual-format camera's H.264 rates cannot select an MJPEG source mode.
 
