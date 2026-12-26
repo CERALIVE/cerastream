@@ -32,6 +32,10 @@ fn rate_of(id: &str) -> u32 {
 }
 
 pub(super) fn native(id: &str) -> String {
+    if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
+        matrix::FAIL_NEXT.lock().take();
+        return "image/jpeg,width=320,height=240,framerate=30/1".into();
+    }
     if let Some(sizes) = OWN.get().filter(|_| id != "rear" || REAR.get().is_none()) {
         return sizes
             .iter()
@@ -43,10 +47,6 @@ pub(super) fn native(id: &str) -> String {
             )
             .collect::<Vec<_>>()
             .join(";");
-    }
-    if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
-        matrix::FAIL_NEXT.lock().take();
-        return "image/jpeg,width=320,height=240,framerate=30/1".into();
     }
     if id == "rear" && matrix::DUAL.load(Ordering::SeqCst) {
         return "image/jpeg,width=1280,height=720,framerate=30/1;image/jpeg,width=1080,height=1920,framerate=30/1".into();

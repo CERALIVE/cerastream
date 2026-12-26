@@ -40,6 +40,34 @@ impl Inner {
 }
 
 impl Session {
+    /// Whether the camera of `place` lacks the size or the rate that `params` set, so that it would be
+    /// refused as the picked one. `None` if nothing tells.
+    pub(super) fn lacks_what_sets(&self, place: &Place, params: &StartParams) -> Option<bool> {
+        let camera = place.camera()?;
+        let build = self.rebind.as_ref()?.builds.get(place.id())?;
+        let build = CaptureLegBuild {
+            selected: Some(&camera.id),
+            overrides: &resolve_overrides(params).ok()?,
+            input_mode: requested_capture_mode(params.input_mode).ok()?,
+            ..build.leg_build()
+        };
+        Some(build.lacks_the_mode(camera))
+    }
+
+    /// The pick, if a change to `next` is for that one: it is open beside the camera on air, and only that
+    /// one, which the change would ask for `kept`, lacks what is set.
+    pub(super) fn only_the_pick_has(
+        &self,
+        next: &StartParams,
+        kept: &StartParams,
+    ) -> Option<&Place> {
+        let pick = self.cameras.pick();
+        let pick = pick.filter(|own| own.is_open() && own.id() != self.active)?;
+        let on_air = self.cameras.place(&self.active)?;
+        let lacks = self.lacks_what_sets(on_air, kept)? && !self.lacks_what_sets(pick, next)?;
+        lacks.then_some(pick)
+    }
+
     /// The graph runs from now on, and its pick can lack what is set, as after a change that only a backup
     /// can play. Then the pick only stands in, also if it is away: once it is back, the settings can name
     /// it by an old number, but its place tells. One that opened in exactly what is set has it, whatever
