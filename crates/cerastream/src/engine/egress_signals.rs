@@ -31,16 +31,6 @@ pub(crate) const RECONNECT_POLL_MS: u64 = 20;
 /// lines and a heartbeat (ADR-0009 §5).
 const LINK_DOWN_LOG_REPEAT_MS: u64 = 5_000;
 
-/// The peer answered with a loss report that names less than half of what is in
-/// flight. At a low bitrate one lost packet alone silences the peer for more than
-/// a second, although everything after it got through.
-pub(super) fn few_lost(before: Option<i64>, now: Option<i64>, in_flight_pkts: i32) -> bool {
-    before.zip(now).is_some_and(|(before, now)| {
-        let lost = now.saturating_sub(before);
-        lost > 0 && lost.saturating_mul(2) < i64::from(in_flight_pkts)
-    })
-}
-
 /// The `SRTO_SNDDATA`-depth + stale-RTT detector (ADR-0009 §3.5). Edge-triggered:
 /// it reports the transition into the alarm, once, and re-arms when the signal
 /// clears or a reconnect lands.
