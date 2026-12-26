@@ -1389,8 +1389,9 @@ A transaction has two start budgets (the replacement and the single
 rollback) and **three** separate teardown budgets: the live session, the failed
 replacement, and the failed rollback session. If a camera fails during rollback,
 the first graph, its release and one replacement graph share the **same**
-25 000 ms rollback deadline, including picture confirmation. A layout that loses its
-second camera and then its main one gets a second replacement within that same deadline.
+25 000 ms rollback deadline, including picture confirmation. If a layout has lost
+its second camera and its main one is lost too, or gives no picture, it gets a second
+replacement within that same deadline.
 The handoff never adds a teardown or start budget. The third separate unwind applies when the rollback cannot
 stay live. A session that reached PLAYING is still committed, and dropping
 it without the ordered unwind would leave its control threads running and its

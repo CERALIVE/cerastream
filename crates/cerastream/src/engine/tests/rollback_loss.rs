@@ -1,7 +1,8 @@
 //! A refused size never connects. The next connect belongs to rollback.
 use super::change_presence::{discovery_lists, run_queued};
-use super::number_taken::{on_air, same_serial};
+use super::number_taken::{on_air, open_cameras, same_serial};
 use super::*;
+use crate::engine::SessionMode;
 use cerastream_ipc::messages::ConfigChangePhase;
 
 async fn stream(fixture: &Fixture, passthrough: Option<&str>) -> Arc<Engine> {
@@ -111,8 +112,7 @@ async fn rollback_loses_both_cameras_of_a_layout_in_turn() {
     }
 }
 
-/// Both cameras of a layout are gone by the time a refused change is undone, but nobody noticed that its main
-/// camera A is. A third camera goes on air, and C as soon as it is back.
+/// The main camera A of the layout is unplugged too, but nobody noticed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rollback_without_either_camera_of_a_layout_waits_for_the_second() {
     if !in_own_process(
@@ -121,15 +121,43 @@ async fn rollback_without_either_camera_of_a_layout_waits_for_the_second() {
     ) {
         return;
     }
+    the_second_camera_takes_over(unplug_a, false).await;
+}
+
+/// The main camera A of the layout hangs. It gives no picture, but it is still on its port and listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_with_a_hung_main_camera_waits_for_the_second() {
+    if !in_own_process(
+        module_path!(),
+        "rollback_with_a_hung_main_camera_waits_for_the_second",
+    ) {
+        return;
+    }
+    the_second_camera_takes_over(a_leaves_the_bus, true).await;
+}
+
+/// The second camera C of a layout is away, and the main one is gone after `loss`. A refused change is undone,
+/// and a third camera is on air. C goes on air once it is back, also if discovery still lists the main one.
+async fn the_second_camera_takes_over(loss: fn(), main_is_listed: bool) {
     let fixture = Fixture::new();
     let engine = layout_without_its_second_camera(&fixture, true).await;
-    unplug_a();
+    loss();
     back_to_the_layout(&engine).await;
-    assert_eq!(on_air(&engine).1, "8-1");
+    assert_eq!(on_air(&engine).1, "8-1", "the third camera covers for both");
     plug("7-1", "7", "9", SERIAL, false);
-    discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+    let mut rows = vec![same_serial(C, "7-1")];
+    if main_is_listed {
+        rows.push(same_serial(A, "5-1"));
+    }
+    discovery_lists(&engine, rows);
     lost_together::settle(&engine);
-    assert_eq!(on_air(&engine).1, "7-1");
+    let open = open_cameras(&engine);
+    let second = (C.to_string(), Some("usb:7-1".to_string()));
+    assert!(
+        open.contains(&second),
+        "the second camera is back: {open:?}"
+    );
+    assert_eq!(on_air(&engine).1, "7-1", "the third camera stays on air");
     engine.stop(None).await.unwrap();
 }
 
@@ -163,6 +191,9 @@ async fn layout_without_its_second_camera(fixture: &Fixture, third: bool) -> Arc
 
 /// A change that no camera can do is undone, and the stream goes on.
 async fn back_to_the_layout(engine: &Engine) {
+    // This host cannot run the layout, so A is on air alone. An undo only goes back to the layout if that
+    // is what the stream runs. Otherwise it goes back to the camera on air.
+    engine.inner.lock().session.as_mut().unwrap().mode = SessionMode::Composition;
     let change = serde_json::json!({ "composition": null, "resolution": "3840x2160" });
     let reply = engine
         .change_config(serde_json::from_value(change).unwrap())
