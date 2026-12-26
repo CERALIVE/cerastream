@@ -48,8 +48,8 @@ mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
 use source_mode::{
-    at_any_rate, best_own_mode, falls_short, lacks_size, resolve_source_mode, SourceMode,
-    SourceModeClass,
+    at_any_rate, best_own_mode, falls_short, lacks_size, none_within, resolve_source_mode,
+    SourceMode, SourceModeClass,
 };
 
 #[cfg(test)]
@@ -835,8 +835,20 @@ impl CaptureLegBuild<'_> {
         self.misses(device, lacks_size)
     }
 
-    /// Asks `misses` of a camera that is opened at the size that is set. A raw input is not asked
-    /// for a size, nor is a camera that has a mode of its own.
+    /// Whether `device` would be refused as a backup, because it has no mode as small and as slow
+    /// as the one that is set.
+    pub(crate) fn has_none_within(&self, device: &DiscoveredDevice) -> bool {
+        self.asked_media(device)
+            .is_some_and(|media| none_within(device, media, self.overrides))
+    }
+
+    /// The format in which `device` is opened at the mode that is set. A raw input is not asked for
+    /// a mode, nor is a camera that has one of its own.
+    fn asked_media(&self, device: &DiscoveredDevice) -> Option<&'static str> {
+        let kind = super::held_devices::leg_input_kind(self, device).ok()?;
+        orientation::media(&kind).filter(|_| orientation::bound(self.overrides, device).is_none())
+    }
+
     fn misses(
         &self,
         device: &DiscoveredDevice,
@@ -845,10 +857,8 @@ impl CaptureLegBuild<'_> {
         let Some(size) = self.overrides.resolution else {
             return false;
         };
-        let kind = super::held_devices::leg_input_kind(self, device).ok();
-        let media = kind.as_ref().and_then(orientation::media);
-        media.is_some_and(|media| misses(device, media, size))
-            && orientation::bound(self.overrides, device).is_none()
+        self.asked_media(device)
+            .is_some_and(|media| misses(device, media, size))
     }
 
     /// The mode override that applies to `device`: the operator's pick when this

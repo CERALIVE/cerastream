@@ -272,6 +272,35 @@ async fn failed_primary_build_keeps_backup_pixels_through_harbor() {
     backup.engine.stop(None).await.unwrap();
 }
 
+/// The front camera has a single mode, and it is larger or faster than the backup's. It is asked for
+/// that one when it returns, not for the backup's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_a_single_mode_is_reopened_in_it() {
+    use crate::engine::capture::source_mode::{SourceMode, SourceModeClass};
+    use cerastream_core::graph::{Framerate, Resolution};
+
+    let mut planned = Vec::new();
+    for faster in [false, true] {
+        let fixture = Fixture::new();
+        let backup = Backup::start(&fixture, true, faster).await;
+        backup.rejoin();
+        {
+            let inner = backup.engine.inner.lock();
+            let legs = &inner.session.as_ref().unwrap().legs;
+            let front = legs.iter().find(|leg| leg.id == "front").unwrap();
+            planned.push(front.source_mode.unwrap());
+        }
+        backup.run_restore().await;
+        backup.engine.stop(None).await.unwrap();
+    }
+    let own = |framerate| SourceMode {
+        resolution: Resolution::P1080,
+        framerate,
+        class: SourceModeClass::Native,
+    };
+    assert_eq!(planned, [own(Framerate::F30), own(Framerate::F60)]);
+}
+
 fn refuse_primary_build(backup: &Backup) {
     let fail = AtomicBool::new(true);
     backup

@@ -1350,7 +1350,8 @@ session values so the existing refusal stays visible. If only a resolution is se
 backup is limited to it all the same and keeps its own rate. A USB camera with none of
 the preset sizes opens at [one of its own](../adr/schema.md#camera-own-size), like a
 picked one (`orientation::own_mode`). So the picked camera also opens beside the backup
-that a stream adapted to, where it counts as a backup, and the stream goes back to it. One
+that a stream adapted to, where it counts as a backup, and the stream goes back to it (for
+one that has no mode there, see [`failover_rate_policy`](#failover_rate_policy)). One
 whose preset sizes are all too large, or that has no preset rate, opens at the best other
 mode it lists within the session's (`best_own_mode`). In both cases the class stays
 `Unusable`, and status reports the real size.
@@ -1414,6 +1415,12 @@ intent is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
 the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
+On its return that camera is opened like any backup, within the size and rate of the
+adapted stream. If it lists no mode that small and that slow, as one with only 1080p beside
+a 720p backup, it is opened in the mode the operator set (`Awaited::reopened`), and its
+picture is scaled down or retimed until the stream goes back to it. That is only for the
+camera the stream waits for. Another backup without such a mode stays closed, and a stream
+that never adapted opens its cameras as before.
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live

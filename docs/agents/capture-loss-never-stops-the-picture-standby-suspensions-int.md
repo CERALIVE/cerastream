@@ -240,7 +240,8 @@ eligible) of a retimed/rescaled class, within the operator's ceilings, held for
 `ADAPT_DWELL_MS` (5000), requests `Adapt` at its real mode with
 `suspension.kind = rate_adapted`. The adapted session waits for the missing camera,
 which has kept its place in the camera record (`StreamCameras`), so its return
-can be seen; a stable 3 s return requests `Restore` with the ENTIRE original
+can be seen. If it has no mode as small and as slow as the backup's, it is opened in the
+one the operator set (`Awaited::reopened`). A stable 3 s return requests `Restore` with the ENTIRE original
 request, three bounded attempts. `reload-config` changes the policy at once,
 including idle. Selecting `retime` withdraws a queued quality `Adapt`, including
 one waiting for teardown admission. An `Adapt` already admitted to teardown runs

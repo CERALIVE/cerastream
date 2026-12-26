@@ -183,6 +183,27 @@ pub(crate) fn falls_short(device: &DiscoveredDevice, media_type: &str, size: Res
     })
 }
 
+/// Whether `device` has no mode to open at as a backup of `session`: each is too large or too fast.
+/// One with only 4:3 sizes opens at a larger one too, so only its rates count.
+pub(crate) fn none_within(
+    device: &DiscoveredDevice,
+    media_type: &str,
+    session: &Overrides,
+) -> bool {
+    let opens = |session: &Overrides| {
+        resolve_source_mode(device, media_type, session).class != SourceModeClass::Unusable
+            || best_own_mode(device, media_type, session).is_some()
+    };
+    if opens(session) {
+        return false;
+    }
+    let any_size = Overrides {
+        resolution: Some(Resolution::P2160),
+        ..session.clone()
+    };
+    !(lacks_standard_sizes(device, media_type) && opens(&any_size))
+}
+
 fn lists_only(
     device: &DiscoveredDevice,
     media_type: &str,
@@ -249,6 +270,26 @@ mod tests {
         let preset = vec![mode((640, 480), "30/1"), mode((1280, 720), "30/1")];
         assert_eq!(own(preset, Resolution::P1080, None), None);
         assert_eq!(own(vec![], Resolution::P1080, None), None);
+    }
+
+    /// What a camera opens at beside a 720p backup with 30 fps. Only one that has nothing there is
+    /// opened in the mode the operator set.
+    #[test]
+    fn a_camera_has_none_within_the_session_if_all_its_modes_are_too_large_or_too_fast() {
+        let mode = |(w, h), rate| CapsEntry::new("image/jpeg").dims(w, h).framerate(rate);
+        let (hd, full) = ((1280, 720), (1920, 1080));
+        let none = |entries| {
+            let session = session(Resolution::P720, Framerate::F30);
+            none_within(&camera(entries), "image/jpeg", &session)
+        };
+        assert!(none(vec![mode(full, "30/1")]), "too large");
+        assert!(none(vec![mode(hd, "60/1")]), "too fast");
+        assert!(none(vec![mode(full, "30/1"), mode(hd, "60/1")]), "both");
+        assert!(!none(vec![mode(full, "30/1"), mode(hd, "30/1")]));
+        assert!(!none(vec![mode(full, "30/1"), mode((640, 480), "15/1")]));
+        // One with only 4:3 sizes opens at a larger one too, but not at a faster one.
+        assert!(!none(vec![mode((1440, 1080), "30/1")]));
+        assert!(none(vec![mode((1440, 1080), "60/1")]), "4:3, too fast");
     }
 
     fn brio() -> DiscoveredDevice {
