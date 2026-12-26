@@ -178,6 +178,9 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change asks for another resolution.
     pub(super) resized: bool,
+    /// The change asks for another frame rate than the operator had set. A stream that adapted to a backup can
+    /// run at yet another one.
+    pub(super) rerated: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
