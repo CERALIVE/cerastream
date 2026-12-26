@@ -124,6 +124,35 @@ pub(crate) fn resolve_source_mode(
     }
 }
 
+/// Presets compare within a tolerance, but the source filter needs an exact fraction.
+pub(super) fn listed_mode(
+    device: &DiscoveredDevice,
+    media: &str,
+    request: &Overrides,
+) -> Option<ExactMode> {
+    let size = request.resolution?.dims();
+    let preset = request.framerate?;
+    let expanded = (!device.caps_details.is_empty()).then(|| expanded_entries(device, false));
+    let entries = expanded.as_ref().unwrap_or(&device.caps_entries);
+    let rates = entries
+        .iter()
+        .filter(|e| e.media_type == media && e.width.zip(e.height) == Some(size))
+        .flat_map(|e| &e.framerates);
+    let mut listed = None;
+    for text in rates {
+        if text == preset.fraction() {
+            return None; // The ordinary preset filter already matches.
+        }
+        if let Some(rate) = fraction(text) {
+            let mode = ExactMode { size, rate };
+            if framerate_from_wire(mode.fps()).ok() == Some(preset) {
+                listed.get_or_insert(mode);
+            }
+        }
+    }
+    listed
+}
+
 /// `session` for a backup that can use any rate it has, unless one is set.
 pub(crate) fn at_any_rate(session: &Overrides) -> Overrides {
     Overrides {

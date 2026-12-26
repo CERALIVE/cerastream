@@ -69,6 +69,8 @@ but never enlarge it. Very wide or tall pictures can have black bars in the
 When a [backup camera](docs/notes/source-mode-ceiling.md) reports a range of
 frame rates, the engine can use a rate inside it. If the camera lists rates
 separately, the engine chooses from that list.
+For example, a camera that lists 29.97 fps as `30000/1001` gets that
+exact fraction without changing the stream rate.
 
 [Camera orientation](docs/adr/schema.md#source-orientation) [EXISTS; host tests only].
 With `source-orientation`, request landscape or portrait capture on a USB

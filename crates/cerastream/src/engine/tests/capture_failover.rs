@@ -245,6 +245,35 @@ fn backup_input(width: u32, height: u32, rates: &str) -> String {
 }
 
 #[test]
+fn backup_input_keeps_the_exact_mjpeg_fraction() {
+    let input = backup_input(1280, 720, "30000/1001");
+    let offered = "image/jpeg,width=1280,height=720,framerate=30000/1001";
+    let asked: gstreamer::Caps = input.parse().unwrap();
+    let camera: gstreamer::Caps = offered.parse().unwrap();
+    assert!(asked.can_intersect(&camera), "{input} vs {offered}");
+    assert_eq!(input, offered);
+}
+
+#[test]
+fn selected_input_uses_the_listed_fraction_only_at_the_requested_size() {
+    gstreamer::init().unwrap();
+    let caps = "image/jpeg,width=1920,height=1080,framerate=7013/234;\
+                image/jpeg,width={1280,1024},height=720,framerate=30000/1001";
+    let device =
+        DiscoveredDevice::video("chosen", "chosen").with_probed_caps(&caps.parse().unwrap());
+    let request = Overrides {
+        resolution: Some(Resolution::P720),
+        framerate: Some(Framerate::F2997),
+        ..Overrides::default()
+    };
+    let leg = capture_leg_spec(&leg_build("chosen", &request), &device).unwrap();
+    assert_eq!(
+        leg.elements.iter().find_map(|e| e.prop_value("caps")),
+        Some("image/jpeg,width=1280,height=720,framerate=30000/1001")
+    );
+}
+
+#[test]
 fn backup_input_uses_the_range_limit_below_all_presets() {
     assert_eq!(
         backup_input(1280, 720, "[5/1,20/1]"),
