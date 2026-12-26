@@ -491,18 +491,26 @@ impl Session {
             .collect()
     }
 
-    /// A failed open can precede USB removal. Only the selected open or the
-    /// camera that ended a direct graph is evidence against the active input.
+    /// A failed open can precede USB removal. A layout has two sources
+    /// that can end the graph, so preserve which one failed.
     pub(super) fn rollback_camera_error(&self) -> Option<EngineError> {
         let state = self.picture.graph.state.lock();
         let selected = state.selected.is_some_and(|id| state.lost().contains(&id));
-        (selected || state.failed_camera.as_ref() == Some(&self.active)).then(|| {
-            camera_unavailable(
-                &self.active,
-                CaptureCause::NoSignal,
-                "stopped sending video",
-            )
-        })
+        let failed = if selected {
+            &self.active
+        } else {
+            let inset = self.composition.as_ref().map(|c| &c.secondary_input_id);
+            let camera = state.failed_camera.as_ref()?;
+            if camera != &self.active && Some(camera) != inset {
+                return None;
+            }
+            camera
+        };
+        Some(camera_unavailable(
+            failed,
+            CaptureCause::NoSignal,
+            "stopped sending video",
+        ))
     }
 
     pub(super) fn moved_passthrough(&self) -> Option<EngineError> {

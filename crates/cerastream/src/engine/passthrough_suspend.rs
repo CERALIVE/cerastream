@@ -64,21 +64,49 @@ impl Engine {
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
+        let Some(EngineError::CaptureUnavailable { capture_causes, .. }) = failed else {
+            return None;
+        };
+        // Validation checks the inset first, so its absence says nothing about the primary.
+        let missing_inset = params.composition.as_ref().is_some_and(|layout| {
+            capture_causes
+                .iter()
+                .any(|entry| entry.device == layout.secondary_input_id)
+        });
+        let available = missing_inset.then(|| self.build_cameras());
         let mut inner = self.inner.lock();
-        let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
-        if !lost || !inner.rebuild.restoring || inner.rebuild.stood_in {
+        if !inner.rebuild.restoring || inner.rebuild.stood_in {
             return None;
         }
-        let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)
-            .or_else(|| {
-                (params.video_passthrough == Some(VideoPassthrough::On))
-                    .then(|| without_passthrough(params))
-            })?;
+        let stand_in = if params.composition.is_some() {
+            let primary = params
+                .input_id
+                .as_deref()
+                .or_else(|| inner.rebuild.cameras.pick().map(|own| own.id()));
+            // An open can fail before discovery removes the camera.
+            let present = available.as_ref().and_then(|rows| {
+                rows.iter().find(|row| {
+                    Some(row.id.as_str()) == primary
+                        && !capture_causes.iter().any(|entry| entry.device == row.id)
+                })
+            });
+            if let Some(camera) = present {
+                // Keep a switching graph so the inset can rejoin.
+                let mut alone = without_passthrough(params);
+                alone.composition = None;
+                alone.input_id = Some(camera.id.clone());
+                alone
+            } else {
+                inner.rebuild.layout_primary.clone_from(&params.input_id);
+                super::composition_suspend::suspend_to_secondary_projection(params)?
+            }
+        } else {
+            (params.video_passthrough == Some(VideoPassthrough::On))
+                .then(|| without_passthrough(params))?
+        };
         inner.rebuild.stood_in = true;
         inner.rebuild.stands_in = true;
         inner.rebuild.suspends_passthrough = params.composition.is_none();
-        let primary = params.input_id.as_ref();
-        inner.rebuild.layout_primary = primary.filter(|_| params.composition.is_some()).cloned();
         Some(stand_in)
     }
 

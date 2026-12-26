@@ -56,6 +56,19 @@ confirmed rollback settings. A later failed change restores that layout,
 including the second camera, opacity and custom rectangle. A live edit
 does not prove Start. A refused edit leaves the saved layout alone.
 
+Layout validation checks the second camera first. If it is missing at
+rollback, check the main camera against the rebuild list. For an automatic
+selection, use the camera recorded in the layout, not the first listed
+backup. Open a present main camera immediately in a switching session.
+Its stability timer starts when it opens. If both cameras are absent,
+keep the second as the return target so it can replace a backup after
+the normal three-second wait. Resume still requires both cameras.
+
+An error from the second camera can also end the layout while it opens
+or before rollback is confirmed. Keep the failing camera's ID for the
+single handoff within the original deadline. If both cameras report a
+failure, a stale discovery entry does not make the main camera available.
+
 A pick goes before a rejoin. Both need `sink_1`, and requesting a compositor pad
 a second time returns an invalid object. So `prepare_composition_secondary` takes
 the session's `InputSlot` alone (`InputSlot::pick`), where a rejoin only shares it.
