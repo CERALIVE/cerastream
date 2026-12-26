@@ -111,6 +111,14 @@ impl SrtRole {
     }
 }
 
+/// Stands in for "no floor" until libsrt has measured the media that follows: no limit in
+/// practice, as on a new connection. Far above any target the engine admits.
+const UNLIMITED_KBPS: u32 = 1_000_000;
+
+/// How long that takes at most. libsrt measures its input for 1 s at a time, and the
+/// measurement under way still counts the media before. The rest is slack.
+const INPUT_MEASURED_AFTER: Duration = Duration::from_millis(2_500);
+
 #[derive(Default)]
 struct PacingFloor {
     applied: AtomicU32,
@@ -330,6 +338,8 @@ pub struct SrtTransport {
     /// A reconnect uses the latest target, not the Start's. `0` leaves libsrt's
     /// default untouched, as ceracoder did.
     input_floor_kbps: AtomicU32,
+    /// The first send at [`UNLIMITED_KBPS`].
+    unlimited_since: Mutex<Option<Instant>>,
     reaper: Reaper,
 }
 
@@ -349,6 +359,7 @@ impl SrtTransport {
             role,
             state: RwLock::new(None),
             input_floor_kbps: AtomicU32::new(0),
+            unlimited_since: Mutex::new(None),
             reaper: Reaper::new()?,
         })
     }
@@ -379,6 +390,22 @@ impl SrtTransport {
         self.role
     }
 
+    /// The floor for the next send. Ends the time without a limit once libsrt can pace by
+    /// its own measurement.
+    fn floor_for_send(&self) -> u32 {
+        let floor = self.input_floor_kbps.load(Ordering::Relaxed);
+        if floor != UNLIMITED_KBPS {
+            return floor;
+        }
+        let mut since = self.unlimited_since.lock();
+        if since.get_or_insert_with(Instant::now).elapsed() < INPUT_MEASURED_AFTER {
+            return floor;
+        }
+        // `set_input_rate_floor` takes this lock too, so no newer target is lost.
+        self.input_floor_kbps.store(0, Ordering::Relaxed);
+        0
+    }
+
     /// `true` while a live SRT socket is held.
     #[must_use]
     pub fn is_connected(&self) -> bool {
@@ -395,6 +422,13 @@ impl SrtTransport {
         cancel: Option<&ReconnectCancel>,
     ) -> Result<(), TransportError> {
         let handle = Arc::new(build()?);
+        // A new connection has no old measurement, so it starts without a limit anyway.
+        let _ = self.input_floor_kbps.compare_exchange(
+            UNLIMITED_KBPS,
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
         // Best effort before publication. Sends retry a refused target.
         handle.apply_input_rate_floor(self.input_floor_kbps.load(Ordering::Relaxed));
         let old = match cancel {
@@ -478,7 +512,7 @@ impl Transport for SrtTransport {
                 None => return Err(TransportError::NotConnected),
             }
         };
-        handle.apply_input_rate_floor(self.input_floor_kbps.load(Ordering::Relaxed));
+        handle.apply_input_rate_floor(self.floor_for_send());
         handle.send(payload)
     }
 
@@ -497,7 +531,10 @@ impl Transport for SrtTransport {
     }
 
     fn set_input_rate_floor(&self, kbps: u32) {
-        self.input_floor_kbps.store(kbps, Ordering::Relaxed);
+        let mut since = self.unlimited_since.lock();
+        *since = None;
+        let floor = if kbps == 0 { UNLIMITED_KBPS } else { kbps };
+        self.input_floor_kbps.store(floor, Ordering::Relaxed);
     }
 
     fn stop(&self) {

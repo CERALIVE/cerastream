@@ -177,6 +177,11 @@ The change in flight owns the open connection while no graph has it. If nothing 
 over, it closes with the change. libsrt counts losses per connection, so each graph's bitrate
 controller starts from the count it finds.
 
+libsrt also goes on with the send rate it measured last. An encoded graph sets its own lowest
+rate. A passthrough graph cannot, so the transport sends without a limit until libsrt has
+measured the camera. Otherwise a camera that returns after the black picture queued up for
+over a second.
+
 An ordinary Stop is unchanged. It still closes at once, and the receiver still drops what it
 has not played.
 
