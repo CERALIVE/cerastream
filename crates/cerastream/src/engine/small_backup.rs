@@ -66,6 +66,19 @@ impl Session {
             self.cameras.set_stands_in(&id);
         }
     }
+
+    /// The stream stands in for a layout, which opens its main camera in exactly what is set. So that one
+    /// is asked for the same once it is back. If it refuses it only stands in, and the layout is not
+    /// tried with it.
+    pub(super) fn ask_as_the_layout(&mut self) {
+        let Some(id) = self.cameras.pick().map(|own| own.id().to_owned()) else {
+            return;
+        };
+        let build = self.rebind.as_mut().and_then(|ctx| ctx.builds.get_mut(&id));
+        if let Some(build) = build {
+            build.select(id);
+        }
+    }
 }
 
 impl Engine {

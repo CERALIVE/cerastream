@@ -510,6 +510,11 @@ impl OwnedCaptureLegBuild {
         }
     }
 
+    /// The camera `id` is asked for exactly what is set.
+    pub(super) fn select(&mut self, id: String) {
+        self.selected = Some(id);
+    }
+
     pub(crate) fn with_selected(&self, selected: String) -> Self {
         let mut build = self.clone();
         build.selected = Some(selected);

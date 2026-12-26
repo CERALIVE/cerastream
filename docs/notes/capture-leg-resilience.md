@@ -1400,6 +1400,9 @@ a port where it lists less than before. It is still the pick, but it only stands
   stream that adapted to a backup is left out: what it runs with is the backup's mode.
 * Suspended passthrough is not tried with it, because the camera would refuse. It goes on waiting,
   also through a change that asks nothing else from the camera (`Engine::waits_through`).
+* The same goes for a suspended layout, which opens its main camera in exactly what is set. The
+  stream on the second camera asks the main one for that at its return
+  (`Session::ask_as_the_layout`).
 * A later change can rebuild the stream while the picked camera is on air, or while no other camera
   opens. If it leaves the size alone, the picked camera is opened as it was
   (`Engine::opens_as_before`), so the change is applied and the picture stays.
