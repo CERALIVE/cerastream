@@ -34,6 +34,10 @@ fn rate_of(id: &str) -> u32 {
 }
 
 pub(super) fn native(id: &str) -> String {
+    if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
+        matrix::FAIL_NEXT.lock().take();
+        return "image/jpeg,width=320,height=240,framerate=30/1".into();
+    }
     if let Some(sizes) = OWN.get().filter(|_| id != "rear" || REAR.get().is_none()) {
         let too_fast = *TOO_FAST.lock();
         return sizes
@@ -47,10 +51,6 @@ pub(super) fn native(id: &str) -> String {
             )
             .collect::<Vec<_>>()
             .join(";");
-    }
-    if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
-        matrix::FAIL_NEXT.lock().take();
-        return "image/jpeg,width=320,height=240,framerate=30/1".into();
     }
     if id == "rear" && matrix::DUAL.load(Ordering::SeqCst) {
         return "image/jpeg,width=1280,height=720,framerate=30/1;image/jpeg,width=1080,height=1920,framerate=30/1".into();
@@ -114,7 +114,8 @@ fn recordings() {
 }
 
 fn record_sizes(sizes: &[(u32, u32)]) {
-    let rates = std::collections::BTreeSet::from([30, rate_of("rear")]);
+    // A rate that the camera lacks links as well. It refuses once it is opened.
+    let rates = std::collections::BTreeSet::from([25, 30, rate_of("rear")]);
     let modes = rates.iter().flat_map(|rate| {
         sizes.iter().map(move |(w, h)| {
             record(

@@ -494,3 +494,6 @@ async fn an_edit_the_backup_cannot_play_reverts_and_keeps_recovery() {
 
 #[path = "camera_selection.rs"]
 mod camera_selection;
+
+#[path = "early_rollback.rs"]
+mod early_rollback;

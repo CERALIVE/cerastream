@@ -38,8 +38,9 @@ ends that attempt, which can take up to two more seconds.
 If the main camera drops out of a picture-in-picture layout, the second
 camera takes over. Changing the encoder or frame rate, or undoing a failed
 change, still lets the layout return when the main camera is ready.
-If you change settings just after Start, the engine checks the camera on
-air before replacing it. Once the video passes that check, the engine can
+If you change settings just after Start, the engine checks the video on
+air before replacing a camera, layout, test picture or network input.
+Once the video passes that check, the engine can
 restore the previous settings if the new connection fails.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. That includes

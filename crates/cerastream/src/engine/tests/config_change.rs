@@ -34,6 +34,8 @@ use super::{Engine, Session, SessionFactory, CHANGE_CONFIG_WORST_CASE_BOUND_MS, 
 
 #[path = "config_change/capture_defaults.rs"]
 mod capture_defaults;
+#[path = "config_change/early_start.rs"]
+mod early_start;
 #[path = "config_change/kept_link.rs"]
 mod kept_link;
 #[path = "config_change/live_settings.rs"]
@@ -804,8 +806,10 @@ async fn failing_change_with_no_known_good_never_attempts_a_blind_rollback() {
         skip!("no_known_good_never_blind_rolls_back: gstreamer init failed");
         return;
     };
-    // Deliberately NO `known_good_tick()`: the first session was committed but
-    // never promoted, so there is no proven rollback target.
+    // Two sent groups can carry just one picture. Even Apply's own check
+    // must refuse that as proof of advancing video.
+    engine.inner.lock().session.as_mut().unwrap().picture =
+        super::launch_watch::Picture::fixture_with_frames(Arc::new(AtomicU64::new(1)));
     assert!(engine.known_good_confirmed().is_none());
 
     let result = engine

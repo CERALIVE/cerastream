@@ -1406,11 +1406,14 @@ a port where it lists less than before. It is still the pick, but it only stands
 * The same goes for a suspended layout, which opens its main camera in exactly what is set. The
   stream on the second camera asks the main one for that at its return
   (`Session::ask_as_the_layout`).
-* A later change can rebuild the stream while no other camera opens. If it leaves the size and
-  the rate alone, the picked camera is opened as it was (`Engine::stood_in`), so the change is
-  applied and the picture stays.
+* A later change can rebuild the stream while the picked camera is on air, or while no other camera
+  opens. If it leaves the size alone, the picked camera is opened as it was
+  (`Engine::opens_as_before`), so the change is applied and the picture stays.
 * Once it returns with what is set, the stream goes back to it as always. After an operator
   switched to it, it does so in any mode, until a change sets another size (`Place::switched_to`).
+
+The same goes for a camera that lacks what is set and that an operator switched to. It stays on air
+through every change that leaves the size alone, also beside a camera that has it.
 
 A Start still refuses a picked camera that lacks what is set.
 
@@ -1467,7 +1470,7 @@ On its return that camera is opened like any backup, within the size and rate of
 adapted stream, or at its nearest larger or faster mode if it has none there. Its picture is
 then scaled down or retimed until the stream goes back to it. If it does not have the size
 and rate that are set, as after a change while it was away, it stays open as a backup and no
-return is tried: each would fail and interrupt the stream (`can_go_back`).
+return is tried: each would fail and interrupt the stream (`Session::lacks_what_sets`).
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live
@@ -1476,6 +1479,12 @@ stands in for one that is still plugged in; once that is unplugged, it is not
 told apart. A manual switch supersedes the request.
 Dropping a stale request does not retire the graph, spend a restore attempt, or
 clear the rejoin roster.
+
+A change to an adapted stream is for the backup, which is asked for its own mode and what the change
+sets. If the backup lacks that and the picked camera is open and has it, the change is for that one
+(`Session::only_the_pick_has`). The stream then goes back to it at once, with all that the operator
+set. If it refuses, the backup covers for it as in any change.
+
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws a queued quality adaptation, including one already
 taken but still waiting for teardown admission. Once teardown is admitted,
