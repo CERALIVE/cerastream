@@ -32,11 +32,18 @@ change, the engine opens it once more, for up to two more seconds, before the
 previous settings return. Stop, or unplugging the camera, ends that wait at once.
 If you switch from picture-in-picture to side by side and the next settings
 change fails, the engine restores side by side.
+If only the second camera is unplugged when the engine restores a layout,
+the main camera stays on air while the engine waits for the second one.
+If both are unplugged and a backup is on air, the second camera can take
+over after three seconds of stable video when it returns first.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
 If the engine is just reopening a lost second camera, your choice goes first: it
 ends that attempt, which can take up to two more seconds.
+If the main camera drops out of a picture-in-picture layout, the second
+camera takes over. Changing the encoder or frame rate, or undoing a failed
+change, still lets the layout return when the main camera is ready.
 If you change settings just after Start, the engine checks the video on
 air before replacing a camera, layout, test picture or network input.
 Once the video passes that check, the engine can
@@ -72,6 +79,10 @@ pixel aspect ratio. If there is no picture, send video or choose a fixed shape.
 RTMP and SRT can send audio before the first picture. If a camera is still
 closing after a failed read, the stream keeps running. Retry Apply once
 the camera is free.
+When the stream adapts to a backup, the backup uses its own capture format.
+The picked camera keeps its format for when it returns.
+If you switch back to it before the automatic return, changing another
+setting keeps that camera on air.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it. Very wide or tall pictures can have black bars in the
 [preview](docs/PREVIEW.md) without changing the stream size.
