@@ -28,6 +28,13 @@ The alarm can come late, so its timestamp does not start the clock.
 Missing or decreasing counts and socket replacement reset this history.
 Shorter gaps or an unknown previous answer still resume normally.
 
+So does an answer that reports some packets lost, but fewer than half of
+the send buffer, as long as the silence plus the RTT is shorter than the
+latency. At a low bitrate one lost packet silences the peer for 1.5 to
+2 s. If its replacement still arrives in time, a keyframe would only take
+bitrate from the next one. If it comes too late, the picture is damaged
+and the keyframe is requested.
+
 A new alarm, failed or partial send, or reconnect invalidates an unclaimed
 request. A replacement socket earns its own request on the first complete
 RAM ring send without a silence threshold, since media was already lost.
@@ -138,7 +145,8 @@ With one path still working the peer went quiet for 398 to 433 ms.
 The original rule requested a picture in all three earlier runs even
 though none was damaged. The new rule suppressed all three.
 
-Loss alone can still trigger a request. Of 66 alarms on the changed
+These runs predate the rule for few lost packets. Loss alone could
+trigger a request. Of 66 alarms on the changed
 engine without a cut, seven had 1000 to 1400 ms of silence and triggered
 a request. The other 59 did not. Both versions showed some damaged
 pictures under sustained loss. Silence measures missing feedback, not
@@ -217,7 +225,8 @@ outside the cuts.
 - The bitrate comes back about 1 s later. With the still scene the median
   of six pairs was 1.07 s with H.264 and 1.03 s with H.265. Single pairs
   ranged from 2.0 s sooner to 5.1 s later.
-- Packet loss without a cut can trigger requests too. With 0.5% loss for
+- Packet loss without a cut can trigger requests too. This was measured
+  before the rule for few lost packets. With 0.5% loss for
   three minutes there were 4 requests with H.264 and none with H.265.
   The H.264 picture was damaged for about 49 s in total and the bitrate
   target averaged 1.0 Mbit/s. With H.265 it was about 1 s and 5.5 Mbit/s.

@@ -35,7 +35,8 @@ use crate::spool::DiskSpool;
 use super::buffering::drain_step;
 use super::catchup::CatchUpRing;
 use super::egress_signals::{
-    resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
+    few_lost, resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS,
+    STATS_POLL_MS,
 };
 use super::encode::streaming_status;
 use super::pipeline::{egress_chunk_guarded, EgressOutcome};
@@ -510,14 +511,20 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 }
                 if detector.observe_peer_feedback(stats.peer_feedback_packets) {
                     let answered_at = worker.ctx.now_ms();
-                    let previous = last_answer.replace(answered_at);
+                    let previous = last_answer.replace((answered_at, stats.pkt_send_loss));
                     if in_doubt {
                         in_doubt = false;
                         resume_pending = Some(Resume::Original);
                         worker.handles.down.store(false, Ordering::Release);
                         if worker.recovery_enabled
-                            && previous
-                                .is_some_and(|at| answered_at.saturating_sub(at) >= min_silence_ms)
+                            && previous.is_some_and(|(at, lost)| {
+                                let silence_ms = answered_at.saturating_sub(at);
+                                // A replacement sent now is this late when it arrives.
+                                let in_time =
+                                    silence_ms as f64 + stats.rtt_ms < f64::from(worker.latency_ms);
+                                silence_ms >= min_silence_ms
+                                    && !(in_time && few_lost(lost, stats.pkt_send_loss, depth))
+                            })
                         {
                             recovery_keyframe.store(true, Ordering::Release);
                         }

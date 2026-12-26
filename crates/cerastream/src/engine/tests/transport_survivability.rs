@@ -6,7 +6,7 @@
 //! (§9.2, §9.4), and the concurrency stress cases the design has to survive.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,6 +89,8 @@ struct LinkTransport {
     feedback_counter: AtomicU64,
     /// How far each stats read moves the peer's count; 0 is a silent peer.
     feedback_step: AtomicU64,
+    /// Packets the peer has reported lost so far.
+    reported_loss: AtomicI64,
     stats_reads: AtomicUsize,
     bitrate_ticks: AtomicUsize,
 }
@@ -111,6 +113,7 @@ impl LinkTransport {
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
             feedback_step: AtomicU64::new(1),
+            reported_loss: AtomicI64::new(0),
             stats_reads: AtomicUsize::new(0),
             bitrate_ticks: AtomicUsize::new(0),
         }
@@ -188,7 +191,7 @@ impl Transport for LinkTransport {
             rtt_ms: *self.rtt_ms.lock(),
             send_rate_mbps: 0.0,
             send_buf_pkts: Some(self.snd_buf_pkts.load(Ordering::Relaxed)),
-            pkt_send_loss: Some(0),
+            pkt_send_loss: Some(self.reported_loss.load(Ordering::Relaxed)),
             peer_feedback_packets: self.feedback_active.load(Ordering::Relaxed).then(|| {
                 self.feedback_counter.fetch_add(
                     self.feedback_step.load(Ordering::Relaxed),

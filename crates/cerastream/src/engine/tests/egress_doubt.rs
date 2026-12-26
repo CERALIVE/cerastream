@@ -75,7 +75,9 @@ async fn recovery_keyframe_only_when_the_peer_answers_a_live_transcoder() {
             let requests = count_requests(&encoder);
             session.pipeline.set_state(gst::State::Playing).unwrap();
             session.encoder = (!passthrough).then_some(encoder);
-            session.transport_cfg.latency_ms = 200;
+            // The receiver allows less than asked for, and only that decides.
+            session.transport_cfg.latency_ms = 60_000;
+            session.transport_cfg.latency_max_ms = Some(200);
             h.engine.spawn_threads(session, BalancerAlgorithm::Fixed);
             assert_eq!(session.bitrate_thread.is_none(), passthrough);
             requests
@@ -150,6 +152,16 @@ fn silent_peer() -> (Harness, Arc<AtomicU64>, thread::JoinHandle<()>) {
 }
 
 fn answered_after(silence_ms: u64) -> (Harness, Arc<AtomicU64>, thread::JoinHandle<()>) {
+    answered_with(silence_ms, 5.0, 0, 0)
+}
+
+/// The answer reports `lost` packets and leaves `in_flight` ones unconfirmed.
+fn answered_with(
+    silence_ms: u64,
+    rtt_ms: f64,
+    lost: i64,
+    in_flight: i32,
+) -> (Harness, Arc<AtomicU64>, thread::JoinHandle<()>) {
     gst::init().unwrap();
     let h = Harness::new(true, None, None);
     h.link.feedback_active.store(true, Ordering::Relaxed);
@@ -171,7 +183,9 @@ fn answered_after(silence_ms: u64) -> (Harness, Arc<AtomicU64>, thread::JoinHand
     h.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
     assert!(wait_until(WAIT, || h.down.load(Ordering::Acquire)));
     clock.store(3_000 + silence_ms, Ordering::Relaxed);
-    h.link.set_snd_buf_pkts(0);
+    h.link.set_snd_buf_pkts(in_flight);
+    h.link.reported_loss.store(lost, Ordering::Relaxed);
+    *h.link.rtt_ms.lock() = rtt_ms;
     h.link.feedback_step.store(1, Ordering::Relaxed);
     let handles = h.worker().handles;
     assert!(wait_until(WAIT, || !h.down.load(Ordering::Acquire)
@@ -197,6 +211,35 @@ fn recovery_keyframe_counts_silence_from_peer_progress_not_the_alarm() {
         ));
         assert!(!pending.load(Ordering::Acquire));
         assert_eq!(requested, expected, "silence {silence} ms");
+    }
+}
+
+/// Whether an answer after `silence_ms` that names `lost` of 264 packets asks, at
+/// 1501 ms latency.
+fn asked_after(silence_ms: u64, rtt_ms: f64, lost: i64) -> bool {
+    let (h, _, handle) = answered_with(silence_ms, rtt_ms, lost, SND_BUF_ALARM_PKTS + 64);
+    let pending = h.worker().handles.recovery_keyframe;
+    assert!(h.shutdown(handle));
+    pending.load(Ordering::Acquire)
+}
+
+#[test]
+fn recovery_keyframe_is_not_spent_on_few_losses_replaced_in_time() {
+    for (silence_ms, rtt_ms, lost) in [(1_400, 5.0, 1), (1_400, 5.0, 131), (1_440, 60.0, 1)] {
+        assert!(
+            !asked_after(silence_ms, rtt_ms, lost),
+            "{lost} lost, {silence_ms} ms silent, RTT {rtt_ms} ms"
+        );
+    }
+}
+
+#[test]
+fn recovery_keyframe_follows_losses_that_are_many_or_replaced_too_late() {
+    for (silence_ms, rtt_ms, lost) in [(1_501, 5.0, 1), (1_441, 60.0, 1), (1_400, 5.0, 132)] {
+        assert!(
+            asked_after(silence_ms, rtt_ms, lost),
+            "{lost} lost, {silence_ms} ms silent, RTT {rtt_ms} ms"
+        );
     }
 }
 
