@@ -22,6 +22,8 @@ pub(super) struct Route {
     pub(super) unconfirmed: bool,
     limit: Option<StartParams>,
     implicit: Option<String>,
+    /// The operator's own camera, if the change ends the adaptation to the backup.
+    back_to: Option<String>,
 }
 
 pub(super) fn select(
@@ -150,6 +152,14 @@ pub(super) fn select(
     } else {
         (None, None)
     };
+    // The backup is asked for its own mode and what changes in it, the pick for all that the operator
+    // set. If only the pick has that and works, the change is for that one.
+    let back_to = if adapted && pick.is_none() && !unconfirmed {
+        let next = merge_delta(&inner.intent.merge_base(running), delta);
+        session.only_the_pick_has(&next, &merge_delta(running, delta))
+    } else {
+        None
+    };
     let mut previous = running.clone();
     let mut goes_back_to = previous.input_id.clone();
     // switch-input changes the pad without rebuilding current_params.
@@ -199,8 +209,9 @@ pub(super) fn select(
         retain: if unconfirmed {
             retain
         } else {
-            recovering && same_family && pick.is_none()
+            recovering && same_family && pick.is_none() && back_to.is_none()
         },
+        back_to: back_to.map(|own| own.id().to_owned()),
     }))
 }
 
@@ -245,6 +256,12 @@ impl Route {
     ) -> Result<StartParams, EngineError> {
         if !self.same_family {
             return Ok(intended.clone());
+        }
+        if self.back_to.is_some() {
+            return Ok(StartParams {
+                input_id: self.back_to.clone(),
+                ..intended.clone()
+            });
         }
         if self.unconfirmed {
             // A retained graph proves only what is connected, not a default
