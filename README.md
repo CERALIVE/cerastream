@@ -66,6 +66,9 @@ the camera is free.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it. Very wide or tall pictures can have black bars in the
 [preview](docs/PREVIEW.md) without changing the stream size.
+When a [backup camera](docs/notes/source-mode-ceiling.md) reports a range of
+frame rates, the engine can use a rate inside it. If the camera lists rates
+separately, the engine chooses from that list.
 
 [Camera orientation](docs/adr/schema.md#source-orientation) [EXISTS; host tests only].
 With `source-orientation`, request landscape or portrait capture on a USB

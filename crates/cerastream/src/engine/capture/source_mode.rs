@@ -3,7 +3,7 @@ use cerastream_core::graph::{Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 
 use super::orientation::{fraction, lacks_standard_sizes, ExactMode};
-use crate::engine::preview_publish::spelled_out;
+use crate::engine::preview_publish::{expanded_entries, spelled_out};
 
 pub(crate) const FRAMERATES_DESCENDING: [Framerate; 6] = [
     Framerate::F60,
@@ -61,8 +61,10 @@ pub(crate) fn resolve_source_mode(
         return requested;
     };
     let (max_w, max_h) = requested_resolution.dims();
-    let entries: Vec<_> = device
-        .caps_entries
+    let expanded = (!device.caps_details.is_empty()).then(|| expanded_entries(device, false));
+    let entries: Vec<_> = expanded
+        .as_ref()
+        .unwrap_or(&device.caps_entries)
         .iter()
         .filter(|entry| entry.media_type == media_type)
         .collect();
@@ -85,27 +87,21 @@ pub(crate) fn resolve_source_mode(
         return requested;
     };
     let geometry = resolution.dims();
+    // Only an unspelled width needs the family-wide ladder. A known size with
+    // no preset in its range must not borrow another size's rate.
     let scoped: Vec<_> = entries
         .iter()
-        .filter(|entry| entry.width == Some(geometry.0) && entry.height == Some(geometry.1))
-        .flat_map(|entry| entry.framerates.iter())
+        .copied()
+        .filter(|entry| entry.width.zip(entry.height) == Some(geometry))
         .collect();
-    // The scalar cache cannot spell a width list; use the media family's
-    // device-wide rates only when the chosen geometry has no scoped ladder.
-    let advertised: Vec<_> = if scoped.is_empty() {
-        entries
-            .iter()
-            .flat_map(|entry| entry.framerates.iter())
-            .collect()
-    } else {
-        scoped
-    };
+    let advertised = if scoped.is_empty() { entries } else { scoped };
     let ceiling = rate_value(requested_rate.fraction());
     let framerate = FRAMERATES_DESCENDING.into_iter().find(|candidate| {
         let candidate_value = rate_value(candidate.fraction());
         candidate_value.is_some_and(|value| ceiling.is_some_and(|limit| value <= limit))
             && advertised
                 .iter()
+                .flat_map(|entry| &entry.framerates)
                 .filter_map(|rate| rate_value(rate))
                 .any(|fps| framerate_from_wire(fps).ok() == Some(*candidate))
     });
@@ -148,14 +144,14 @@ pub(crate) fn best_own_mode(
     bars: bool,
 ) -> Option<ExactMode> {
     let session = at_any_rate(session);
-    let device = &spelled_out(device);
     if resolve_source_mode(device, media_type, &session).class != SourceModeClass::Unusable {
         return None;
     }
     let (max_w, max_h) = session.resolution?.dims();
     let ceiling = rate_value(session.framerate?.fraction())?;
-    let entries = device.caps_entries.iter();
+    let entries = expanded_entries(device, true);
     let modes = entries
+        .iter()
         .filter(|entry| entry.media_type == media_type)
         .filter_map(|entry| Some((entry.width.zip(entry.height)?, &entry.framerates)))
         .filter(|(size, _)| bars || RESOLUTIONS_DESCENDING.iter().any(|r| r.dims() == *size))
