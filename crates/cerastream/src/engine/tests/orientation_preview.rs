@@ -48,8 +48,12 @@ mod camera {
         }
         fn set_property(&self, _: usize, value: &glib::Value, _: &glib::ParamSpec) {
             let id = value.get::<Option<String>>().unwrap();
-            if strict::MODES.get().is_some() {
-                *self.native.lock() = Some(strict::native(id.as_deref().unwrap()));
+            if let Some(modes) = strict::MODES.get() {
+                let id = id.as_deref().unwrap();
+                *self.native.lock() = Some(strict::native(id));
+                if let Some(marks) = strict::camera_pictures::of(id, modes) {
+                    super::super::recorded_camera::send(self.obj().upcast_ref(), marks);
+                }
             }
             *self.device.lock() = id;
         }

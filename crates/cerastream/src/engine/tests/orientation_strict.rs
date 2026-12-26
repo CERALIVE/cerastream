@@ -16,6 +16,9 @@ mod family;
 #[path = "orientation_own_size.rs"]
 mod own_size;
 
+#[path = "camera_pictures.rs"]
+pub(super) mod camera_pictures;
+
 pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only frame rate of the camera `rear`, instead of the 30 of every other one.
