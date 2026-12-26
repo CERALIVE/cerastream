@@ -29,7 +29,9 @@ use cerastream_transport::{Transport, TransportConfig, TransportError, Transport
 use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSession;
-use super::composition_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
+use super::composition_suspend::{
+    composition_suspend_tick_at, MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS,
+};
 use super::intent::Suspension;
 use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
 
@@ -155,10 +157,8 @@ fn a_primary_absent_past_the_grace_suspends_to_the_secondary() {
     );
 }
 
-#[test]
-fn a_primary_back_and_stable_resumes_composition() {
+fn suspended_engine_with_primary(committed: Instant) -> Engine {
     let (primary, secondary) = ("primary-cam", "secondary-cam");
-    let committed = ago(RESUME_STABLE_DWELL_MS + 500);
     let engine = engine_with(
         StreamState::Streaming,
         composition_params(primary, secondary),
@@ -169,6 +169,12 @@ fn a_primary_back_and_stable_resumes_composition() {
         suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
         since_ms: 1,
     });
+    engine
+}
+
+#[test]
+fn a_primary_back_and_stable_resumes_composition() {
+    let engine = suspended_engine_with_primary(ago(RESUME_STABLE_DWELL_MS + 500));
 
     engine.composition_suspend_tick();
 
@@ -186,27 +192,21 @@ fn a_primary_back_and_stable_resumes_composition() {
 
 #[test]
 fn a_primary_flapping_inside_the_dwell_does_not_resume() {
-    let (primary, secondary) = ("primary-cam", "secondary-cam");
-    // Committed just now — well short of the 3 s stable-dwell bar.
-    let committed = ago(500);
-    let engine = engine_with(
-        StreamState::Streaming,
-        composition_params(primary, secondary),
-        suspended_session(primary, Some(committed)),
-    );
-    engine.inner.lock().intent.suspension = Some(Suspension {
-        kind: TransitionKind::Suspend,
-        suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
-        since_ms: 1,
-    });
-
-    engine.composition_suspend_tick();
-
-    assert_eq!(
-        pending_kind(&engine),
-        None,
-        "an unstable primary must not queue a resume"
-    );
+    // Engine setup, including a cold plugin scan, is not camera uptime.
+    let committed = Instant::now();
+    let engine = suspended_engine_with_primary(committed);
+    for elapsed_ms in [500, 2_999] {
+        let now = committed + Duration::from_millis(elapsed_ms);
+        assert!(composition_suspend_tick_at(&mut engine.inner.lock(), now).is_none());
+        assert_eq!(
+            pending_kind(&engine),
+            None,
+            "an unstable primary must not queue a resume at {elapsed_ms} ms"
+        );
+    }
+    let stable = committed + Duration::from_secs(3);
+    assert!(composition_suspend_tick_at(&mut engine.inner.lock(), stable).is_none());
+    assert_eq!(pending_kind(&engine), Some(TransitionKind::Resume));
 }
 
 #[test]

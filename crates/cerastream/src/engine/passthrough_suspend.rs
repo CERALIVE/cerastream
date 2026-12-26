@@ -7,6 +7,7 @@ use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
+use super::held_devices::attachment_moved;
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const RESUME_STABLE_DWELL_MS: u64 =
@@ -59,6 +60,8 @@ impl Engine {
     /// What a rollback runs once `failed` says the camera `params` need is gone: the stream
     /// the live loss of that camera falls back to, from which the same ticks resume `params`.
     /// Only passthrough and picture-in-picture need one. Any other stream stands by itself.
+    /// A layout without its second camera runs its main one alone. If that is lost as well, the
+    /// layout gets a last one: the stream the loss of its main camera falls back to.
     pub(super) fn stand_in_for_rollback(
         &self,
         params: &StartParams,
@@ -80,9 +83,19 @@ impl Engine {
                 .iter()
                 .any(|entry| entry.device == layout.secondary_input_id)
         });
-        let available = missing_inset.then(|| self.build_cameras());
+        // One that the replaced stream had open counts as there, so check its port too.
+        let available = missing_inset.then(|| {
+            let mut rows = self.build_cameras();
+            rows.retain(|row| !attachment_moved(row));
+            rows
+        });
         let mut inner = self.inner.lock();
-        if !inner.rebuild.restoring || inner.rebuild.stood_in {
+        let main_lost = inner
+            .rebuild
+            .main_alone
+            .as_ref()
+            .is_some_and(|main| capture_causes.iter().any(|entry| entry.device == *main));
+        if !inner.rebuild.restoring || inner.rebuild.stood_in && !main_lost {
             return None;
         }
         let stand_in = if params.composition.is_some() {
@@ -102,8 +115,10 @@ impl Engine {
                 let mut alone = without_passthrough(params);
                 alone.composition = None;
                 alone.input_id = Some(camera.id.clone());
+                inner.rebuild.main_alone = Some(camera.id.clone());
                 alone
             } else {
+                inner.rebuild.main_alone = None;
                 inner.rebuild.layout_primary.clone_from(&params.input_id);
                 super::composition_suspend::suspend_to_secondary_projection(params)?
             }
