@@ -216,7 +216,7 @@ geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
 the honest refusal for a camera that cannot do what the operator asked survives.
 A resolution without a rate limits a backup too, and one with none of the preset sizes
 opens at its own, as a picked one does. One with only larger or faster modes opens at the
-nearest (`best_own_mode`): a working camera that can stand in is used. A size that neither the operator's camera nor an open backup
+nearest (`best_own_mode`): a working camera that can stand in is used. A size or a frame rate that neither the operator's camera nor an open backup
 has is undone. If the backup has it, the backup goes on air and stays there while it works; the
 operator's camera is open beside it like a backup (`StreamCameras::stands_in`) and takes over if
 the backup is lost.

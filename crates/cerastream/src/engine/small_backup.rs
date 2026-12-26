@@ -21,6 +21,11 @@ use super::stream_cameras::Place;
 use super::{Engine, Inner, Leg, Session};
 
 impl Inner {
+    /// What the operator had set before the change that runs.
+    fn set_before(&self) -> Option<Overrides> {
+        resolve_overrides(self.intent.intended.as_ref()?).ok()
+    }
+
     /// Records an applied change as what the operator asked for. That ends a suspension, unless
     /// the new graph still stands in for the lost camera ([`Engine::waits_through`]).
     pub(super) fn settle_change(&mut self, intended: StartParams, running: &StartParams) {
@@ -188,33 +193,26 @@ impl Engine {
         legs: &[Leg],
     ) -> bool {
         let inner = self.inner.lock();
-        let intended = inner.intent.intended.as_ref();
-        let Some(before) = intended.and_then(|own| resolve_overrides(own).ok()) else {
+        let Some(before) = inner.set_before() else {
             return false;
         };
         let was = inner.rebuild.cameras.place(&camera.id);
-        let lacks = |overrides: &Overrides| {
-            let build = CaptureLegBuild {
-                overrides,
-                ..*build
-            };
-            build.lacks_the_mode(camera)
-        };
         build.selected == Some(camera.id.as_str())
             && legs.iter().all(|leg| leg.id != camera.id)
             && before.resolution == build.overrides.resolution
-            && lacks(&before)
-            && lacks(build.overrides)
+            && build.with(&before).lacks_the_mode(camera)
+            && build.lacks_the_mode(camera)
             && was.is_some_and(Place::is_open)
             && (legs.is_empty() || inner.rebuild.on_air.as_ref() == Some(&camera.id))
     }
 
-    /// Refuses a change to a size that neither the operator's camera nor an open backup has, so that
-    /// it is undone. Applied, the stream would show a picture in a size that no camera sends. The
-    /// operator's camera is the one the change names, or else the stream's pick, also while a backup
-    /// is on air. The camera that was asked for exactly what is set has the size, whatever it lists.
-    /// Every other one was opened in a mode of its own.
-    pub(super) fn refuse_a_size_no_camera_has(
+    /// Refuses a change to a size or a frame rate that neither the operator's camera nor an open backup
+    /// has, so that it is undone. Applied, the stream would show a picture in a mode that no camera
+    /// sends, and the operator's camera would lose its place to a backup for nothing. That camera is the
+    /// one the change names, or else the stream's pick, also while a backup is on air. The camera that
+    /// was asked for exactly what is set has it, whatever it lists. Every other one was opened in a mode
+    /// of its own.
+    pub(super) fn refuse_what_no_camera_has(
         &self,
         origin: StartOrigin,
         params: &StartParams,
@@ -224,29 +222,51 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let inner = self.inner.lock();
         let rebuild = &inner.rebuild;
-        if !inner.resizing() || origin != StartOrigin::Operator {
+        if !inner.change_in_flight || rebuild.restoring || origin != StartOrigin::Operator {
             return Ok(());
         }
         let known = |id: &str| {
             let listed = cameras.iter().find(|camera| camera.id == id);
             listed.or_else(|| rebuild.cameras.place(id)?.camera())
         };
-        let has_another = |leg: &Leg| {
-            build.selected != Some(leg.id.as_str())
-                && known(&leg.id).is_some_and(|own| build.needs_another_size(own))
+        let backup = |leg: &Leg| {
+            let own = known(&leg.id);
+            own.filter(|_| build.selected != Some(leg.id.as_str()))
+        };
+        let open = legs.iter().filter(|leg| leg.is_capture);
+        // `None` if one of them is not known, or was asked for exactly what is set.
+        let backups: Option<Vec<_>> = open.map(backup).collect();
+        let Some(backups) = backups else {
+            return Ok(());
         };
         let named = params.input_id.as_ref();
         let named = named.filter(|id| rebuild.picked.contains(id));
         let wanted = rebuild.followed.as_ref().or(named).map(String::as_str);
         let wanted = wanted.or_else(|| rebuild.cameras.pick().map(Place::id));
-        let mut open = legs.iter().filter(|leg| leg.is_capture);
-        match wanted.filter(|id| known(id).is_some_and(|own| build.lacks_the_size(own))) {
-            Some(wanted) if open.all(has_another) => Err(camera_unavailable(
-                wanted,
-                CaptureCause::NegotiationFailed,
-                "does not have the resolution that is set",
-            )),
-            _ => Ok(()),
-        }
+        let Some((id, wanted)) = wanted.and_then(|id| Some((id, known(id)?))) else {
+            return Ok(());
+        };
+        // One that lacked what was set before too loses nothing by another rate.
+        let loses_the_rate = build.lacks_the_mode(wanted)
+            && inner.set_before().is_some_and(|before| {
+                before.framerate != build.overrides.framerate
+                    && !build.with(&before).lacks_the_mode(wanted)
+            });
+        let mut backups = backups.into_iter();
+        let what = if rebuild.resized
+            && build.lacks_the_size(wanted)
+            && backups.clone().all(|own| build.needs_another_size(own))
+        {
+            "resolution"
+        } else if loses_the_rate && backups.all(|own| build.needs_another_rate(own)) {
+            "frame rate"
+        } else {
+            return Ok(());
+        };
+        Err(camera_unavailable(
+            id,
+            CaptureCause::NegotiationFailed,
+            &format!("does not have the {what} that is set"),
+        ))
     }
 }
