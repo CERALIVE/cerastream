@@ -676,7 +676,8 @@ impl Engine {
                     &mut capture_targets,
                     resolved.capture_release(),
                 )?;
-                self.refuse_what_no_camera_has(origin, params, &build, &cameras, &legs)?;
+                let stands_in = spliced.stands_in.as_ref();
+                self.refuse_what_no_camera_has(origin, params, &build, &cameras, &legs, stands_in)?;
                 // A rollback restores the stream it replaced and is never refused
                 // (`Engine::camera_origin`); like any live rebuild it stands by.
                 if params.orientation_owner.is_some() && !self.inner.lock().rebuild.restoring {
