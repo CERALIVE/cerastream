@@ -77,6 +77,9 @@ struct Camera {
     /// The port it had before it came back at another one, with its twin away too, until the stream
     /// has it open again. A twin at that port looks as if it was this one.
     came_from: Option<&'static str>,
+    /// It was plugged into the port of a twin that was away, or that one into its own. The stream
+    /// takes one for the other from then on, also if the operator picks it only later.
+    mistaken: bool,
     row: DiscoveredDevice,
 }
 
@@ -133,6 +136,7 @@ impl Bench {
             joined: false,
             left: false,
             came_from: None,
+            mistaken: false,
             row: first.clone(),
         };
         let mut cameras = vec![camera('A', "5-1", 2), camera('C', "7-1", 3)];
@@ -377,6 +381,18 @@ impl Bench {
         self.new_ones_take_over();
         let moved = |camera: &Camera| camera.plugged && camera.port != camera.seen;
         let twins = self.cameras_that(Camera::is_twin);
+        for &at in &twins {
+            let port = self.cameras[at].port;
+            let is_its_port = |own: &usize| {
+                let own = &self.cameras[*own];
+                own.joined && own.name != self.cameras[at].name && own.seen == port
+            };
+            let own = twins.iter().copied().find(is_its_port);
+            if let Some(own) = own.filter(|_| moved(&self.cameras[at])) {
+                (self.cameras[at].mistaken, self.cameras[own].mistaken) = (true, true);
+            }
+        }
+        self.undecidable |= self.cameras[self.pick].mistaken;
         if self.cameras[self.pick].is_twin() {
             let twin_is_away = twins.iter().any(|at| !self.cameras[*at].plugged);
             let pick = &mut self.cameras[self.pick];
@@ -590,6 +606,7 @@ impl Bench {
                 camera.seen = camera.port;
             }
             (camera.joined, camera.left, camera.came_from) = (false, false, None);
+            camera.mistaken = false;
         }
         (self.pick, self.undecidable, self.taken_over) = (pick, false, false);
         self.now = self.now.max(Instant::now());
