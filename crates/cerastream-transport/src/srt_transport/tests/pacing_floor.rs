@@ -379,6 +379,31 @@ fn a_new_target_or_connection_ends_the_time_without_a_limit() {
     assert!(next.floors.lock().is_empty());
 }
 
+/// A camera that returns again gets the whole time again, not what the last return left.
+#[test]
+fn every_return_gets_its_own_time_without_a_limit() {
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    let kept = TestSock::new();
+    transport
+        .start_blocking(Arc::clone(&kept), || {})
+        .expect("the connect");
+    transport.set_input_rate_floor(0);
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+
+    // Move the clock instead of waiting for the first time to run out.
+    let before = Instant::now().checked_sub(INPUT_MEASURED_AFTER).unwrap();
+    let began = transport.unlimited_since.lock().replace(before);
+    assert!(began.is_some(), "the first send starts the time");
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    for kbps in [1_500, 0] {
+        transport.set_input_rate_floor(kbps);
+        assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    }
+
+    let unlimited = UNLIMITED_KBPS;
+    assert_eq!(*kept.floors.lock(), [unlimited, 0, 1_500, unlimited]);
+}
+
 /// Closing the socket under the slot stands in for a link that broke between two
 /// sends: the send reports it, as it would without a floor change, and the
 /// reconnect that replaces the socket applies the floor the broken one refused.
