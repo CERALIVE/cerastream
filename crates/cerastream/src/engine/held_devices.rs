@@ -428,9 +428,10 @@ impl Inner {
         if for_layout {
             session.ask_as_the_layout();
         }
-        // A stream that adapted to a backup can have opened the pick again.
+        // A stream that adapted to a backup can have opened the pick again, and so can one that stands
+        // in for a layout, which waits for that camera also while it is on air alone.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
-        if let Some(id) = pick.filter(|id| session.cameras.home_id() != Some(id)) {
+        if let Some(id) = pick.filter(|id| for_layout || session.cameras.home_id() != Some(id)) {
             super::rate_adapt::count_as_back(session, &id);
         }
     }

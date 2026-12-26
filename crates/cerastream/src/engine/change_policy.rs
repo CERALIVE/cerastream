@@ -295,6 +295,12 @@ impl KnownGood {
         }
     }
 
+    pub(super) fn identify_confirmed(&mut self, identity: Option<UsbIdentity>) {
+        if let Some(target) = self.confirmed.as_mut() {
+            target.input_identity = identity;
+        }
+    }
+
     /// The session is gone; nothing is pending proof any more.
     pub(crate) fn forget_candidate(&mut self) {
         self.candidate = None;

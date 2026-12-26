@@ -1237,6 +1237,22 @@ already lists again: only a rejoin records when the primary came back and moves 
 stored layout to the ID it came back under. The camera record keeps the primary across a
 failed resume, also while the safe harbor has no camera.
 
+Changing the encoder or frame rate does not pick the second camera permanently,
+even if it has the set resolution. Rolling back to a proven single-camera
+stream also keeps the layout waiting. If the operator changes the resolution
+to one the second camera has, that change is for the second camera and ends
+the wait. See `Engine::waits_through` in `small_backup.rs`.
+
+If the main camera comes back first, a rollback records its return even
+while it streams alone. That lets the layout resume once the second camera
+returns. After a successful resume, the engine puts both camera choices and
+the layout back into the saved settings if they held only the stand-in.
+It also saves the main camera's USB identity when available. If a later
+format change fails after the camera gets a new device number, rollback
+can follow the same camera to that number.
+The next rollback then restores the layout with the settings applied during
+the wait.
+
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
 and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not
@@ -1269,10 +1285,7 @@ A settings change while the backup is on air is applied, and the wait goes on, w
 sizes the backup has. Passthrough then resumes with the new settings. That holds only if
 the change leaves the camera, the layout and the passthrough choice alone, and if the lost
 camera lists the size and still passes the static gates; a resume that must fail would only
-interrupt the stream. A suspended layout goes on waiting only if the camera on air can play
-the size that is set by opening at another one. If it has that size, the change is for that
-camera and ends the wait. See `small_backup.rs`, called by `change_config` before it retires
-the graph and again when the change is applied.
+interrupt the stream.
 
 If the settings name no camera, the applied change goes back to the lost one as well
 (`on_air_request`).
