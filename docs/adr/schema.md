@@ -300,13 +300,17 @@ device offers it, else the nearest size it offers below, else above. The offer
 is the platform's ladder up to `platform.max_resolution` (only
 `sources[].default_resolution` for a source without
 `supports_resolution_override`), narrowed by the device's `list-devices` modes
-in the format it is captured in: one reported mode (an HDMI receiver's signal)
-caps the ladder, several modes are an exact menu, and a device with no known
-modes encodes 1080p. That default sets the encode size only: the camera is
-opened as with no `resolution`, so it never turns passthrough off and never
-selects a camera mode. Safe harbor's black standby keeps that size. The test
-pattern, and a network source its platform does not advertise, encode
-640x480. An absent `framerate` encodes
+in the format it is captured in. One raw mode (an HDMI receiver's signal)
+caps the ladder, several raw modes are a menu by their lines, and a device with
+no known modes encodes 1080p. A USB camera (H.264, H.265, MJPEG) offers a size
+only with exactly its pixels, so 1600x1200 is not 1080p. With none of the sizes
+at a rate that can be set, each mode counts as the size its shorter side reaches.
+With `source_orientation`, the camera it was sent for offers every size that one
+of its modes in that orientation fits into. That default sets the encode size
+only: the camera is opened as with no `resolution`, so it never turns
+passthrough off and never selects a camera mode. Safe harbor's black standby
+keeps that size. The test pattern, and a network source its platform does not
+advertise, encode 640x480. An absent `framerate` encodes
 30 fps on every source; `sources[].default_framerate` does not change it.
 `status.active_encode` reports the geometry actually encoded.
 `resolution` is the pixel form `"WxH"` (e.g. `"1920x1080"`), never a UI token
@@ -317,6 +321,18 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 (`resolution_from_wire` maps `"WxH"` onto a `Resolution` preset;
 `framerate_from_wire` maps the number onto a `Framerate` preset — 29.97 →
 `7013/234`, 59.94 → `60000/1001`).
+
+<a id="camera-own-size"></a>
+The selected USB camera is opened at exactly `resolution`, and refused if it
+lacks that size. A camera with none of the five sizes in its capture format, such
+as one with only 4:3 sizes, is opened at a size of its own instead. Each of its
+sizes counts as the largest preset its shorter side reaches: 1440x1080 and
+1600x1200 as 1080p, 1280x960 as 720p, anything below 480 lines as 480p. The engine
+takes the largest one that counts as `resolution` or less, else the nearest above.
+`framerate` must still match a rate the camera has. The picture is fitted into
+`resolution` without stretching it, or the output follows it with `match-feed`.
+`active_encode.capture.active_source` reports the camera's own size, with
+`rescaled` false. A backup camera does not get this. Host-tested only.
 
 <a id="source-orientation"></a>
 **Camera orientation (0.36.0, host-tested).** Wait for `source-orientation`

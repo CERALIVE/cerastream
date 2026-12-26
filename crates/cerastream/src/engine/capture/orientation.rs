@@ -1,7 +1,9 @@
 use super::{default_resolution::capture_default_resolution, source_mode::rate_value};
 use crate::engine::{devices, hardware, output_size, preview_publish, session, Engine};
 use cerastream_core::graph::{
-    config_mapping::RESOLUTIONS, spec::CameraPreference, Framerate, Overrides,
+    config_mapping::{framerate_from_wire, RESOLUTIONS},
+    spec::CameraPreference,
+    Framerate, Overrides, Resolution,
 };
 use cerastream_core::sources::{
     is_uvc_compressed, probe_deliverable_modes, stable_identity, DeliverableModes,
@@ -94,6 +96,18 @@ pub(crate) fn owns(id: &str, key: &Option<String>, device: &DiscoveredDevice) ->
         && (id == device.id || device.serial.is_some() || device.hardware_serial.is_some())
 }
 
+/// The orientation `device` is opened in. It belongs to the camera it was chosen for, so
+/// another one selected since has none.
+pub(crate) fn in_force(
+    params: &StartParams,
+    device: &DiscoveredDevice,
+) -> Option<SourceOrientation> {
+    let owner = params.orientation_owner.as_ref()?;
+    params
+        .source_orientation
+        .filter(|_| owns(&owner.id, &owner.identity, device))
+}
+
 pub(crate) fn remember(
     params: &mut StartParams,
     device: &DiscoveredDevice,
@@ -152,7 +166,7 @@ pub(crate) fn preference(
             .map(cerastream_core::graph::config_mapping::framerate_from_wire)
             .transpose()
             .map_err(|_| Unavailable)?,
-        default_size: capture_default_resolution(platform, None, device, family),
+        default_size: capture_default_resolution(platform, None, device, family, direction),
     })
 }
 
@@ -216,6 +230,27 @@ fn camera_family(
     Ok(family(&kind))
 }
 
+/// The kind these settings open `device` in; `None` for a network input or the test pattern.
+fn camera_kind(
+    platform: HardwareKind,
+    params: &StartParams,
+    device: &DiscoveredDevice,
+    request: &Overrides,
+) -> Result<Option<InputKind>, EngineError> {
+    let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
+    if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
+        return Ok(None);
+    }
+    super::resolve_input_kind_in_mode(
+        intent,
+        device,
+        request,
+        hardware::resolve_video_codec(params.codec, hardware::platform_profile(platform))?,
+        super::requested_capture_mode(params.input_mode)?,
+    )
+    .map(Some)
+}
+
 fn owner(
     platform: HardwareKind,
     params: &StartParams,
@@ -245,8 +280,18 @@ pub(crate) fn configure(
     device: Option<&DiscoveredDevice>,
     request: &mut Overrides,
 ) -> Result<Option<ExactMode>, EngineError> {
+    let active = device.filter(|d| params.input_id.as_ref().is_none_or(|id| *id == d.id));
     if params.orientation_owner.is_none() && params.source_orientation.is_none() {
-        return Ok(None);
+        // Resolving the kind of a UVC camera is journaled, so ask only for one that can need it.
+        let own = active.filter(|device| {
+            let mut formats = device.caps_summary.media_types.iter();
+            formats.any(|media| media != "video/x-raw" && lacks_standard_sizes(device, media))
+        });
+        // An input with no usable kind is refused where it is opened.
+        return Ok(own.and_then(|device| {
+            let kind = camera_kind(platform, params, device, request).ok()??;
+            own_mode(device, &kind, request)
+        }));
     }
     let mut owner = match &params.orientation_owner {
         Some(owner) => owner.clone(),
@@ -260,7 +305,6 @@ pub(crate) fn configure(
             owner
         }
     };
-    let active = device.filter(|d| params.input_id.as_ref().is_none_or(|id| *id == d.id));
     let original = active.filter(|d| owns(&owner.id, &owner.identity, d));
     if let Some(original) = original {
         owner.id.clone_from(&original.id);
@@ -281,17 +325,9 @@ pub(crate) fn configure(
     if let Some(Some(media)) = bound {
         return resolve(active, Some(media), request);
     }
-    let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
-    if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
+    let Some(kind) = camera_kind(platform, params, active, request)? else {
         return Ok(None);
-    }
-    let kind = super::resolve_input_kind_in_mode(
-        intent,
-        active,
-        request,
-        hardware::resolve_video_codec(params.codec, hardware::platform_profile(platform))?,
-        super::requested_capture_mode(params.input_mode)?,
-    )?;
+    };
     if bound.is_some() {
         return resolve(active, media(&kind), request);
     }
@@ -309,7 +345,7 @@ pub(crate) fn target_mode(
     let Some(media) = media(kind) else {
         return Ok(None);
     };
-    let default = capture_default_resolution(platform, None, Some(device), family(kind));
+    let default = capture_default_resolution(platform, None, Some(device), family(kind), None);
     rank(
         device,
         media,
@@ -326,6 +362,54 @@ pub(crate) fn target_mode(
             "offers no deliverable mode within the requested resolution and frame rate",
         )
     })
+}
+
+/// The mode the chosen camera opens in if it has none of the sizes a stream can be set to, as
+/// one with only 4:3 sizes. Asking it for the size that is set could only fail. `None` for any
+/// other camera, which is asked for exactly that size.
+pub(crate) fn own_mode(
+    device: &DiscoveredDevice,
+    kind: &InputKind,
+    request: &Overrides,
+) -> Option<ExactMode> {
+    own_size(device, media(kind)?, request, probe_deliverable_modes)
+}
+
+/// Whether `device` lists sizes in this format, but none that a stream can be set to.
+fn lacks_standard_sizes(device: &DiscoveredDevice, media: &str) -> bool {
+    let camera = preview_publish::idle_camera(device, |_| DeliverableModes::Unknown);
+    let mut sizes = camera
+        .caps_entries
+        .iter()
+        .filter(|entry| entry.media_type == media)
+        .map(|entry| entry.width.zip(entry.height))
+        .peekable();
+    // A size that is not spelled out can be a standard one.
+    sizes.peek().is_some()
+        && sizes.all(|size| size.is_some_and(|s| RESOLUTIONS.iter().all(|r| r.dims() != s)))
+}
+
+fn own_size(
+    device: &DiscoveredDevice,
+    media: &str,
+    request: &Overrides,
+    verdict: impl Fn(&DiscoveredDevice) -> DeliverableModes,
+) -> Option<ExactMode> {
+    let asked = request.resolution?;
+    if !lacks_standard_sizes(device, media) {
+        return None;
+    }
+    // A camera that is too large at every size is opened at the nearest and scaled down.
+    RESOLUTIONS
+        .into_iter()
+        .skip_while(|tier| *tier != asked)
+        .find_map(|tier| {
+            let request = Overrides {
+                resolution: Some(tier),
+                ..request.clone()
+            };
+            rank(device, media, Selection::OwnSize, asked, &request, &verdict).ok()
+        })
 }
 
 pub(crate) fn identity(device: &DiscoveredDevice) -> Option<String> {
@@ -420,6 +504,9 @@ enum Selection {
     Any,
     Orientation(bool),
     Established(ExactMode),
+    /// Sizes that are no tier themselves, at the rate that is set. Each serves the tier its
+    /// lines reach, as [`capture_default_resolution`] and CeraUI's encoder dialog count them.
+    OwnSize,
 }
 
 fn rank(
@@ -462,6 +549,7 @@ fn rank(
         |_| answer.clone(),
     );
     let max_rate = request.framerate.and_then(|r| rate_value(r.fraction()));
+    let own = matches!(selection, Selection::OwnSize);
     let mut best = None;
     for entry in modes {
         let (Some(w), Some(h)) = (entry.width, entry.height) else {
@@ -474,10 +562,19 @@ fn rank(
         {
             continue;
         }
-        let Some(tier) = RESOLUTIONS.into_iter().find(|r| {
-            let (x, y) = r.dims();
-            w.max(h) <= x && w.min(h) <= y
-        }) else {
+        let tier = if own {
+            let reached = |r: &Resolution| r.dims().1 <= w.min(h);
+            RESOLUTIONS
+                .into_iter()
+                .rfind(reached)
+                .or(Some(Resolution::P480))
+        } else {
+            RESOLUTIONS.into_iter().find(|r| {
+                let (x, y) = r.dims();
+                w.max(h) <= x && w.min(h) <= y
+            })
+        };
+        let Some(tier) = tier else {
             continue;
         };
         if request
@@ -492,7 +589,13 @@ fn rank(
             if matches!(selection,Selection::Established(opened) if opened!=mode) {
                 continue;
             }
-            if max_rate.is_some_and(|limit| mode.fps() > limit)
+            let wrong_rate = if own {
+                request.framerate.is_some()
+                    && framerate_from_wire(mode.fps()).ok() != request.framerate
+            } else {
+                max_rate.is_some_and(|limit| mode.fps() > limit)
+            };
+            if wrong_rate
                 || !camera.caps_entries.iter().any(|row| {
                     row.width.zip(row.height) == Some(mode.size)
                         && row
