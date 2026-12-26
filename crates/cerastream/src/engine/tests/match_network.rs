@@ -9,16 +9,36 @@ pub(in crate::engine) static PORT: AtomicU16 = AtomicU16::new(0);
 pub(in crate::engine) struct Publisher(gst::Pipeline);
 
 impl Publisher {
-    fn start(port: u16, media: &str) -> Self {
+    pub(in crate::engine) fn start(port: u16, media: &str) -> Self {
+        Self::launch(port, media, |_| {})
+    }
+
+    pub(in crate::engine) fn launch(
+        port: u16,
+        media: &str,
+        prepare: impl FnOnce(&gst::Element),
+    ) -> Self {
         let pipeline = gst::parse::launch(&format!(
-            "{media} ! mpegtsmux alignment=7 ! srtsink uri=srt://127.0.0.1:{port}?mode=listener wait-for-connection=false"
+            "{media} ! mpegtsmux name=mux alignment=7 ! srtsink name=listener uri=srt://127.0.0.1:{port}?mode=listener wait-for-connection=false"
         )).unwrap().downcast::<gst::Pipeline>().unwrap();
+        prepare(&pipeline.by_name("listener").unwrap());
         pipeline.set_state(gst::State::Playing).unwrap();
         assert_eq!(
             pipeline.state(gst::ClockTime::from_seconds(3)).1,
             gst::State::Playing
         );
         Self(pipeline)
+    }
+
+    /// Its listener refuses every reader until `published`, like the gateway without a publisher.
+    pub(in crate::engine) fn later(port: u16, media: &str, published: &Arc<AtomicBool>) -> Self {
+        let published = Arc::clone(published);
+        Self::launch(port, media, move |sink| {
+            sink.set_property("authentication", true);
+            sink.connect("caller-connecting", false, move |_| {
+                Some(published.load(Ordering::Acquire).to_value())
+            });
+        })
     }
 }
 

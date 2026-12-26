@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 #[cfg(test)]
 use cerastream_core::config::AudioBackend;
-use cerastream_core::graph::{RealizedGraph, SourceKind};
+use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
 use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewLeg, PreviewSourceFailure};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
@@ -262,7 +262,11 @@ fn initial_leg_for_origin(
 }
 
 pub(super) fn finish_standby_start(session: &mut Session) {
-    if session.srt.is_some() && session.active == SourceKind::SrtPort4000.as_str() {
+    if session
+        .srt
+        .as_ref()
+        .is_some_and(|srt| srt.id() == session.active)
+    {
         prime_srt_fallbacks(&session.legs, &session.active);
     }
     if session.active == STANDBY_LEG_ID {
@@ -593,7 +597,8 @@ impl Engine {
             let mut capture_targets = BTreeMap::new();
             let mut degraded: Vec<String> = Vec::new();
             let mut rebind: Option<CaptureRebindCtx> = None;
-            if let Some((source_kind, net_kind)) = network_leg(intent) {
+            if let Some((source_kind, asked)) = network_leg(intent) {
+                let net_kind = resolved.network_reader(asked)?;
                 let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
                     .then(|| resolve_network_audio_branch(params.audio.as_ref()));
                 let net_active = params
@@ -622,6 +627,7 @@ impl Engine {
                     &pipeline,
                     &switch,
                     &mux,
+                    source_kind,
                     &net_kind,
                     &caps,
                     legs.len(),
