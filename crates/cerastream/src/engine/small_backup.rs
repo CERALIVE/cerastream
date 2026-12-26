@@ -247,11 +247,10 @@ impl Engine {
             return Ok(());
         };
         // One that lacked what was set before too loses nothing by another rate.
-        let loses_the_rate = build.lacks_the_mode(wanted)
-            && inner.set_before().is_some_and(|before| {
-                before.framerate != build.overrides.framerate
-                    && !build.with(&before).lacks_the_mode(wanted)
-            });
+        let had_it = |before: Overrides| !build.with(&before).lacks_the_mode(wanted);
+        let loses_the_rate = rebuild.rerated
+            && build.lacks_the_mode(wanted)
+            && inner.set_before().is_some_and(had_it);
         let mut backups = backups.into_iter();
         let what = if rebuild.resized
             && build.lacks_the_size(wanted)

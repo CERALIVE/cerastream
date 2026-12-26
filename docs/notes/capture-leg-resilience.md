@@ -1389,8 +1389,11 @@ never refused for it.
 
 A frame rate that no camera has is undone too. Otherwise a backup that lacks it as well would take the
 place of the operator's camera, and keep it. A backup counts as having the rate if it is opened at it,
-at whatever size (`CaptureLegBuild::needs_another_rate`). The change is not undone if the operator's
-camera lacked what was set before as well: it stands in then, and another rate costs it nothing.
+at whatever size (`CaptureLegBuild::needs_another_rate`), also if its driver gives a range and the rate is
+within that. The change is not undone if the operator's camera lacked what was set before as well: it stands
+in then, and another rate costs it nothing. Only a change of the rate itself counts (`Rebuild::rerated`). A
+stream that adapted to a backup can run at another rate than the one that is set, and changing any other
+setting there is no reason to look at it.
 
 If a backup does have the new size, it goes on air. The picked camera is asked for that size too.
 If it lists no such mode and refuses, it is opened beside the backup like a backup, in the best
