@@ -137,10 +137,12 @@ pub(crate) fn at_any_rate(session: &Overrides) -> Overrides {
 
 /// The largest size within the session's that a camera with none of the presets has, at its
 /// fastest rate within the session's. `None` if it lists none, so its refusal stays visible.
+/// Without `bars` only a preset size counts: a picture of any other shape would be stretched.
 pub(crate) fn best_own_mode(
     device: &DiscoveredDevice,
     media_type: &str,
     session: &Overrides,
+    bars: bool,
 ) -> Option<ExactMode> {
     let session = at_any_rate(session);
     if resolve_source_mode(device, media_type, &session).class != SourceModeClass::Unusable {
@@ -153,6 +155,7 @@ pub(crate) fn best_own_mode(
         .filter(|entry| entry.media_type == media_type)
         .filter_map(|entry| Some((entry.width.zip(entry.height)?, &entry.framerates)))
         .filter(|((w, h), _)| *w <= max_w && *h <= max_h)
+        .filter(|(size, _)| bars || RESOLUTIONS_DESCENDING.iter().any(|r| r.dims() == *size))
         .flat_map(|(size, rates)| {
             let rates = rates.iter().filter_map(|rate| fraction(rate));
             rates.map(move |rate| ExactMode { size, rate })
@@ -164,12 +167,17 @@ pub(crate) fn best_own_mode(
 }
 
 /// Whether `device` lists modes, but none of `size`. A width given only as a range can be any. A
-/// camera with only 4:3 sizes lacks none: it opens at one of its own, whatever is set.
-pub(crate) fn lacks_size(device: &DiscoveredDevice, media_type: &str, size: Resolution) -> bool {
+/// camera with only 4:3 sizes lacks none with `bars`: it opens at one of its own, whatever is set.
+pub(crate) fn lacks_size(
+    device: &DiscoveredDevice,
+    media_type: &str,
+    size: Resolution,
+    bars: bool,
+) -> bool {
     let (width, height) = size.dims();
     lists_only(device, media_type, |entry| {
         entry.width.is_some_and(|w| w != width) || entry.height.is_some_and(|h| h != height)
-    }) && !lacks_standard_sizes(device, media_type)
+    }) && !(bars && lacks_standard_sizes(device, media_type))
 }
 
 /// Whether `device` lists modes, but none that reaches `size`. A camera with only 4:3 sizes reaches
@@ -184,15 +192,16 @@ pub(crate) fn falls_short(device: &DiscoveredDevice, media_type: &str, size: Res
 }
 
 /// Whether `device` has no mode to open at as a backup of `session`: each is too large or too fast.
-/// One with only 4:3 sizes opens at a larger one too, so only its rates count.
+/// One with only 4:3 sizes opens at a larger one too with `bars`, so only its rates count.
 pub(crate) fn none_within(
     device: &DiscoveredDevice,
     media_type: &str,
     session: &Overrides,
+    bars: bool,
 ) -> bool {
     let opens = |session: &Overrides| {
         resolve_source_mode(device, media_type, session).class != SourceModeClass::Unusable
-            || best_own_mode(device, media_type, session).is_some()
+            || best_own_mode(device, media_type, session, bars).is_some()
     };
     if opens(session) {
         return false;
@@ -201,7 +210,7 @@ pub(crate) fn none_within(
         resolution: Some(Resolution::P2160),
         ..session.clone()
     };
-    !(lacks_standard_sizes(device, media_type) && opens(&any_size))
+    !(bars && lacks_standard_sizes(device, media_type) && opens(&any_size))
 }
 
 fn lists_only(
@@ -242,7 +251,7 @@ mod tests {
                 framerate,
                 ..Overrides::default()
             };
-            best_own_mode(&camera(entries), "image/jpeg", &session)
+            best_own_mode(&camera(entries), "image/jpeg", &session, true)
         };
         let old = || {
             vec![
@@ -280,7 +289,7 @@ mod tests {
         let (hd, full) = ((1280, 720), (1920, 1080));
         let none = |entries| {
             let session = session(Resolution::P720, Framerate::F30);
-            none_within(&camera(entries), "image/jpeg", &session)
+            none_within(&camera(entries), "image/jpeg", &session, true)
         };
         assert!(none(vec![mode(full, "30/1")]), "too large");
         assert!(none(vec![mode(hd, "60/1")]), "too fast");
@@ -290,6 +299,36 @@ mod tests {
         // One with only 4:3 sizes opens at a larger one too, but not at a faster one.
         assert!(!none(vec![mode((1440, 1080), "30/1")]));
         assert!(none(vec![mode((1440, 1080), "60/1")]), "4:3, too fast");
+    }
+
+    /// An older converter adds no bars, so a camera is only opened at a size of the stream's shape.
+    #[test]
+    fn without_bars_a_camera_opens_only_at_a_preset_size() {
+        const JPEG: &str = "image/jpeg";
+        let camera = |modes: &[((u32, u32), &str)]| {
+            let mode =
+                |&((w, h), rate): &(_, &str)| CapsEntry::new(JPEG).dims(w, h).framerate(rate);
+            camera(modes.iter().map(mode).collect())
+        };
+        let session = session(Resolution::P720, Framerate::F30);
+        let four_by_three = camera(&[((1440, 1080), "30/1"), ((960, 720), "30/1")]);
+        let mixed = camera(&[((1920, 1080), "30/1"), ((640, 480), "30/1")]);
+        let slow = camera(&[((1280, 720), "15/1"), ((960, 720), "30/1")]);
+        for (camera, bars, own, none, lacks) in [
+            (&four_by_three, true, Some((960, 720)), false, false),
+            (&four_by_three, false, None, true, true),
+            (&mixed, true, Some((640, 480)), false, true),
+            (&mixed, false, None, true, true),
+            (&slow, true, Some((1280, 720)), false, false),
+            (&slow, false, Some((1280, 720)), false, false),
+        ] {
+            let case = format!("{:?}, bars {bars}", camera.caps_entries);
+            let mode = best_own_mode(camera, JPEG, &session, bars);
+            assert_eq!(mode.map(|mode| mode.size), own, "{case}");
+            assert_eq!(none_within(camera, JPEG, &session, bars), none, "{case}");
+            let lacks_it = lacks_size(camera, JPEG, Resolution::P720, bars);
+            assert_eq!(lacks_it, lacks, "{case}");
+        }
     }
 
     fn brio() -> DiscoveredDevice {

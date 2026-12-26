@@ -1370,6 +1370,10 @@ never play. If that camera does not list the size a change sets, and every open 
 is smaller than it, the change is undone (`refuse_a_size_no_camera_has`), whichever of
 them is on air. A camera with only 4:3 sizes lacks none: it opens whatever is set.
 
+All of that needs a converter that adds bars (`output_size::available`). An older one would
+stretch a picture of another shape. There a backup is only opened at a preset size, also
+at a rate that is not a preset, and a camera with only 4:3 sizes does lack the size.
+
 ### Ranked failover, synthetic excluded
 
 `Session::select_failover_leg` (`session_switch.rs`) replaces the old

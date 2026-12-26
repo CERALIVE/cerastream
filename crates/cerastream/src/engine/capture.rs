@@ -832,14 +832,22 @@ impl CaptureLegBuild<'_> {
 
     /// Whether `device` lists modes, but none of the size that is set.
     pub(crate) fn lacks_the_size(&self, device: &DiscoveredDevice) -> bool {
-        self.misses(device, lacks_size)
+        let bars = self.adds_bars();
+        self.misses(device, |device, media, size| {
+            lacks_size(device, media, size, bars)
+        })
     }
 
     /// Whether `device` would be refused as a backup, because it has no mode as small and as slow
     /// as the one that is set.
     pub(crate) fn has_none_within(&self, device: &DiscoveredDevice) -> bool {
         self.asked_media(device)
-            .is_some_and(|media| none_within(device, media, self.overrides))
+            .is_some_and(|media| none_within(device, media, self.overrides, self.adds_bars()))
+    }
+
+    /// Whether a picture of another shape gets bars. An older converter stretches it instead.
+    fn adds_bars(&self) -> bool {
+        super::output_size::available(self.plan.kind)
     }
 
     /// The format in which `device` is opened at the mode that is set. A raw input is not asked for
@@ -852,7 +860,7 @@ impl CaptureLegBuild<'_> {
     fn misses(
         &self,
         device: &DiscoveredDevice,
-        misses: fn(&DiscoveredDevice, &str, graph::Resolution) -> bool,
+        misses: impl Fn(&DiscoveredDevice, &str, graph::Resolution) -> bool,
     ) -> bool {
         let Some(size) = self.overrides.resolution else {
             return false;
@@ -889,7 +897,8 @@ pub(crate) fn capture_leg_spec(
     };
     // The camera the operator chose is asked for the session's mode, whether it has that or not.
     let media = orientation::media(&kind).filter(|_| !chosen);
-    let exact = exact.or_else(|| best_own_mode(device, media?, build.overrides));
+    let own = || best_own_mode(device, media?, build.overrides, build.adds_bars());
+    let exact = exact.or_else(own);
     if let Some(mode) = exact {
         return build_capture_leg_spec_with(
             build.plan,
