@@ -317,7 +317,11 @@ impl Engine {
         };
 
         let mut merged = merge_delta(&base, &delta);
-        self.inner.lock().rebuild.resized = merged.resolution != base.resolution;
+        {
+            let rebuild = &mut self.inner.lock().rebuild;
+            rebuild.resized = merged.resolution != base.resolution;
+            rebuild.rerated = merged.framerate != base.framerate;
+        }
         self.apply_size(&delta, &mut merged, picture)?;
         let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
@@ -977,6 +981,16 @@ impl Engine {
             });
             (selected, held)
         };
+        #[cfg(test)]
+        {
+            let barrier = self.identity_lookup_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("identity lookup observer");
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("resume lookup");
+            }
+        }
         let listed = || {
             let mut cameras = self.present_devices().into_iter();
             cameras.find(|camera| camera.id == selected)

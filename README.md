@@ -30,6 +30,8 @@ time, but Start must confirm the close before opening the camera again.
 If a USB camera sends no picture within two seconds of a live resolution
 change, the engine opens it once more, for up to two more seconds, before the
 previous settings return. Stop, or unplugging the camera, ends that wait at once.
+If you switch from picture-in-picture to side by side and the next settings
+change fails, the engine restores side by side.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
