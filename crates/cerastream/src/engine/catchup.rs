@@ -77,6 +77,7 @@ struct Retained {
 pub(crate) struct Pending {
     /// The chunk's sequence, quoted back to [`CatchUpRing::commit_sent`].
     pub(crate) seq: u64,
+    pub(crate) produced_ms: u64,
     /// Whether this chunk is the first after a discard/rewind and must carry the
     /// MPEG-TS `discontinuity_indicator`.
     pub(crate) discontinuous: bool,
@@ -121,6 +122,8 @@ struct RingInner {
     resume_floor_seq: u64,
     /// Everything before this has been sent once, so a rewind repeats it.
     replay_end_seq: u64,
+    /// Everything before this was held while there was no connection to send it on.
+    outage_end_seq: u64,
     /// Set by any discard or rewind; cleared when the chunk that carried the mark
     /// is committed — so one gap is marked exactly once however many chunks it
     /// swallowed.
@@ -179,6 +182,12 @@ impl RingInner {
         }
     }
 
+    fn has_fresh_media(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.chunks
+            .back()
+            .is_some_and(|newest| now_ms.saturating_sub(newest.produced_ms) <= window_ms)
+    }
+
     fn backlog_is_stale(&self, now_ms: u64, window_ms: u64) -> bool {
         self.chunks
             .get((self.sent_seq - self.head_seq) as usize)
@@ -219,6 +228,7 @@ impl CatchUpRing {
                 sent_seq: 0,
                 resume_floor_seq: 0,
                 replay_end_seq: 0,
+                outage_end_seq: 0,
                 discontinuity_pending: false,
                 closed: false,
                 dropped_unsent: 0,
@@ -367,6 +377,7 @@ impl CatchUpRing {
                 out.extend_from_slice(&chunk.bytes);
                 return Some(Pending {
                     seq: chunk.seq,
+                    produced_ms: chunk.produced_ms,
                     discontinuous: inner.discontinuity_pending || chunk.prefix_removed,
                 });
             }
@@ -416,6 +427,7 @@ impl CatchUpRing {
     /// what the window still holds; the first replayed chunk is marked.
     pub(crate) fn rewind(&self, chunks: usize) {
         let mut inner = self.inner.lock();
+        inner.outage_end_seq = inner.next_seq;
         let target = inner
             .sent_seq
             .saturating_sub(chunks as u64)
@@ -430,6 +442,25 @@ impl CatchUpRing {
         }
     }
 
+    /// The span of the last `chunks` that were sent, in media time.
+    pub(crate) fn sent_span_ms(&self, chunks: usize) -> u64 {
+        let inner = self.inner.lock();
+        let end = (inner.sent_seq - inner.head_seq) as usize;
+        let mut sent = inner.chunks.range(end.saturating_sub(chunks)..end);
+        let first = sent.next();
+        let last = sent.next_back().or(first);
+        first.zip(last).map_or(0, |(first, last)| {
+            last.produced_ms.saturating_sub(first.produced_ms)
+        })
+    }
+
+    /// Worker side: nothing can be sent until the connection is replaced, so what
+    /// piles up now is an outage and no congestion (§6.5).
+    pub(crate) fn mark_outage(&self) {
+        let mut inner = self.inner.lock();
+        inner.outage_end_seq = inner.next_seq;
+    }
+
     /// [`Self::skip_to_live`]'s test WITHOUT its discard, so the worker can hand
     /// an aged backlog to a deeper tier instead of losing it. Asking
     /// `skip_to_live` is not an option: asking it is what destroys the backlog.
@@ -439,17 +470,21 @@ impl CatchUpRing {
 
     /// Worker side, evaluated every iteration (§6.5): if the oldest UNSENT chunk
     /// is older than the window, abandon the whole backlog, mark the next live
-    /// chunk discontinuous, and resume live. ONE atomic operation on the deque —
+    /// chunk discontinuous, and resume live. Media held during an outage is no such
+    /// backlog while any of it is fresh. ONE atomic operation on the deque —
     /// there is no intermediate state in which it is half-cleared or the flag is
     /// set without the clear having happened.
     pub(crate) fn skip_to_live(&self, now_ms: u64) -> bool {
         let mut inner = self.inner.lock();
-        // A rewind starts at the window's edge, so its first chunks are about to
-        // age out. Repeated media is no backlog: pass over what is too old, or it
-        // takes the media that was never sent down with it.
-        while inner.sent_seq < inner.replay_end_seq
-            && inner.backlog_is_stale(now_ms, self.window_ms)
-        {
+        // Repeated media is no backlog and an outage is no congestion: pass over
+        // what is too old, or it takes what is still fresh down with it.
+        let end = if inner.has_fresh_media(now_ms, self.window_ms) {
+            inner.outage_end_seq
+        } else {
+            inner.replay_end_seq
+        };
+        while inner.sent_seq < end && inner.backlog_is_stale(now_ms, self.window_ms) {
+            inner.dropped_unsent += u64::from(inner.sent_seq >= inner.replay_end_seq);
             inner.sent_seq += 1;
             inner.discontinuity_pending = true;
         }

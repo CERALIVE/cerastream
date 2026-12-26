@@ -197,9 +197,11 @@ fn repeated_media_that_ages_out_leaves_the_unsent_media_behind_it() {
         ring.commit_sent(next.seq);
     }
 
-    // What was never sent still ages out as a whole.
+    // What was never sent goes the same way, until nothing is fresh.
     assert!(!ring.skip_to_live(3_000));
     assert_eq!(ring.stats().backlog_chunks, unsent);
-    assert!(ring.skip_to_live(3_001));
+    assert!(!ring.skip_to_live(3_001));
+    assert_eq!(ring.stats().dropped_unsent, chunks(20) as u64);
+    assert!(ring.skip_to_live(3_961));
     assert_eq!(ring.stats().dropped_unsent, unsent as u64);
 }

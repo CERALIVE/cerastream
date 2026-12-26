@@ -125,6 +125,63 @@ pub(crate) fn resume_rewind_chunks(
     usize::try_from(in_flight + margin_bytes / payload).unwrap_or(usize::MAX)
 }
 
+/// Media a replay sends at once. It starts at the edge of the window, so without a
+/// head start any stall of the worker would age out what is due next.
+const REPLAY_HEAD_START_MS: u64 = 250;
+/// A replay's speed in quarters of the speed the media was produced at.
+const REPLAY_SPEED: u64 = 5;
+/// Media that may queue up on the way beyond what the round trip takes.
+const REPLAY_QUEUE_MS: u64 = 150;
+/// What libsrt reports until it has measured the round trip.
+const SRT_INITIAL_RTT_MS: f64 = 100.0;
+
+/// Paces a replay until it reaches live (ADR-0009 §6.3). libsrt has no congestion
+/// control: handed more than the link carries, it drops media in the end. So a
+/// replay runs faster than live only while nothing queues up, and never slower.
+#[derive(Default)]
+pub(crate) struct ReplayPace {
+    /// Set once a connection was replaced. Before that nothing has to wait.
+    replaying: bool,
+    /// The media time that is due, in quarters of a millisecond, and as of when.
+    due: Option<(u64, u64)>,
+    rtt_ms: Option<f64>,
+    queued: bool,
+}
+
+impl ReplayPace {
+    pub(crate) fn start() -> Self {
+        Self {
+            replaying: true,
+            ..Self::default()
+        }
+    }
+
+    /// One stats sample: the round trip, and how much media is not acknowledged.
+    pub(crate) fn observe(&mut self, rtt_ms: f64, unacked_ms: u64) {
+        if (rtt_ms - SRT_INITIAL_RTT_MS).abs() > f64::EPSILON {
+            self.rtt_ms = Some(self.rtt_ms.map_or(rtt_ms, |least| least.min(rtt_ms)));
+        }
+        self.queued = self
+            .rtt_ms
+            .is_some_and(|rtt_ms| unacked_ms > rtt_ms as u64 * REPLAY_SPEED / 4 + REPLAY_QUEUE_MS);
+    }
+
+    /// How long a chunk still has to wait. `oldest_ms` is the edge of the window.
+    pub(crate) fn wait_ms(&mut self, produced_ms: u64, oldest_ms: u64, now_ms: u64) -> u64 {
+        if !self.replaying {
+            return 0;
+        }
+        let speed = if self.queued { 4 } else { REPLAY_SPEED };
+        let (due, at_ms) = self.due.get_or_insert((
+            (produced_ms.max(oldest_ms) + REPLAY_HEAD_START_MS) * 4,
+            now_ms,
+        ));
+        *due += now_ms.saturating_sub(*at_ms) * speed;
+        *at_ms = now_ms;
+        (produced_ms * 4).saturating_sub(*due).div_ceil(speed)
+    }
+}
+
 /// Edge-triggered, rate-limited link-state logging (ADR-0009 §5): one line when
 /// the link goes down, one when it comes back, and at most one heartbeat every
 /// [`LINK_DOWN_LOG_REPEAT_MS`] in between.

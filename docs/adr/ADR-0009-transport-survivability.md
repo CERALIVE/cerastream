@@ -676,9 +676,9 @@ engage step and no engaged/disengaged state to race.
 
 ### 6.3 Replay policy — event-driven, never tick-bound
 
-On a successful reconnect the worker drains from the resume point **as fast as the
-link accepts bytes**, in its own loop, with no `thread::sleep` and no supervision
-tick in the path. It then slides straight into live chunks — same deque, same code
+On a successful reconnect the worker drains from the resume point in its own loop, with
+no supervision tick in the path. Originally it did so as fast as the link accepts bytes;
+the pace below replaced that. It then slides straight into live chunks — same deque, same code
 path, no mode switch and no "switch to live" instant to get wrong.
 
 **The 13.48 Mbps accident must be impossible by construction**
@@ -687,6 +687,20 @@ implementation therefore must not contain a per-tick chunk budget for replay at 
 `DRAIN_BATCH_CHUNKS` does not survive into the new path; it is not retuned, it is
 removed from the replay loop. A reviewer checking this change should grep for any
 constant bounding chunks-per-iteration on the egress path and reject it.
+
+**The replay runs at 5/4 of its own speed while the link has room (2026-12-26).** "As
+fast as the link accepts bytes" was really as fast as libsrt's buffer accepts them.
+libsrt has no congestion control, and a new connection has no speed limit until it has
+measured its input, so a whole window handed over at once floods a link with little to
+spare: the repairs compete with live media, and what is not through within the SRT
+latency is dropped. After a replacement each chunk is now due at 5/4 of the speed it was
+produced at. If more than 150 ms of media beyond the round trip is unacknowledged, the
+replay keeps normal speed until that has cleared; it is never slower, so it cannot age
+out by waiting. The first 250 ms go out at once: a replay starts at the edge of the
+window, and without that head start any stall of the worker would age out what is due
+next. A full 2 s window is caught up after 7 s, later on a link with less to spare, and
+a chunk that has reached live is never held. The pace follows the media's own time: it is
+no bitrate and no budget per tick or per iteration. Stop flushes the tail unpaced.
 
 ### 6.4 Resume point and the duplicate policy
 
@@ -740,18 +754,22 @@ event-driven drain rate matters: with the tick-bound 13.47 Mbps ceiling at a 12 
 encode, headroom is 1.47 Mbps and catch-up takes 8.16 s per second of backlog — a
 window would essentially always age out and skip-to-live would fire on every outage,
 making retention pointless. At the event-driven rate the same backlog clears in
-0.36 s per second and the window does its job.
+0.36 s per second and the window does its job. A replay is paced since 2026-12-26 (§6.3):
+it takes 4 s or more per second, but cannot age out, because the pace is never below the
+speed of the media.
 
 Skip-to-live is a **single atomic operation on the deque** — clear + set the
 discontinuity flag under one lock acquisition. There is no intermediate state in
 which the deque is half-cleared or the flag is set without the clear having
 happened.
 
-**Repeated media (2026-12-26).** At the shipped 2 s latency a rewind (§6.4) starts at
-the edge of the window, so its first chunks age out within milliseconds and the rule
-above would discard the whole replay and everything produced during the outage.
-Repeated chunks that are too old are passed over instead and marked as one gap. The
-rule applies to what has never been sent.
+**Outages (2026-12-26).** The rule above is for congestion: a link that is up but too
+slow. It does not apply to media held while there was no connection, nor to the media a
+rewind (§6.4) repeats. There, only the chunks that are too old are passed over, and the
+gap is marked once. What is still fresh is sent when the connection is back. Otherwise
+an outage longer than the window would also cost the last window of media, and a rewind,
+which starts at the edge of the window, would lose the whole replay within milliseconds.
+If nothing held is fresh, the rule above applies and counts one skip.
 
 #### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
 
@@ -864,6 +882,10 @@ window. Only a real send failure starts reconnect and replacement rewind.
 Skip-to-live depends on backlog age, not cut length. For C3, accepted media
 still counts while `down`. Watchdog eligibility follows §7, not a timer
 started by the alarm. See the [workstation results](../notes/egress-reconnect-recovery.md#workstation-results).
+
+**C2 amendment (2026-12-26).** When the connection is replaced after an outage longer
+than the window, the last window of media is replayed instead of skipped (§6.5). The
+stream resumes up to one window behind live and catches up at the pace of §6.3.
 
 **Original link-drill contract.** C1 to C4 are the declared
 contract for the *implemented* stack, derived from §3. **C5–C7 are the measured
@@ -1399,7 +1421,7 @@ A checklist for the change that follows, and for its reviewer:
 | 2. One preallocated bounded deque, drop-oldest, sent + unsent in one FIFO | `engine/catchup.rs::CatchUpRing` |
 | 3. One exclusive worker; supervision loop does no egress work; bounded join | `engine/egress.rs::{egress_loop, join_bounded}`, `run.rs`, `engine/teardown.rs` |
 | 4. `SRTO_SNDDATA` + stale-RTT detection at 20 ms, ≈200 packets | `engine/egress_signals.rs::SendBufferDetector` |
-| 5. Event-driven replay, no per-tick chunk budget | `engine/buffering.rs::drain_step` (`DRAIN_BATCH_CHUNKS` deleted) |
+| 5. Event-driven replay, no per-tick chunk budget | `engine/buffering.rs::drain_step` (`DRAIN_BATCH_CHUNKS` deleted), paced by `engine/egress_signals.rs::ReplayPace` |
 | 6. Resume point + first replayed chunk marked | `engine/egress_signals.rs::resume_rewind_chunks`, `CatchUpRing::rewind` |
 | 7. Skip-to-live as one atomic deque operation | `CatchUpRing::skip_to_live` |
 | 8. Liveness only on a successful send | `engine/egress.rs` (`EgressOutcome::Sent` arm) |

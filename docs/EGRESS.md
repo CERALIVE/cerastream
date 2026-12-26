@@ -15,7 +15,12 @@ media sent at a higher ceiling until it leaves the replay window.
 
 A passthrough camera ignores the maximum bitrate. Its ring keeps the same 2 to 8
 seconds of whatever the camera sends, up to the 64 MiB cap, and allocates memory
-as media fills it. See [ADR-0009 section 6](adr/ADR-0009-transport-survivability.md#6-the-ram-catch-up-ring).
+as media fills it.
+
+When a lost connection is replaced, the ring sends what is still inside its window and
+drops only what is older. It sends at 1.25 times normal speed while the link has room,
+so a full 2 second window has caught up with live after 7 seconds or more. See
+[ADR-0009 section 6](adr/ADR-0009-transport-survivability.md#6-the-ram-catch-up-ring).
 
 ## Egress spool ring (Task 29)
 
