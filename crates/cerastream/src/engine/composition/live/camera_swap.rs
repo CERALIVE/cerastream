@@ -67,7 +67,7 @@ impl Engine {
                                 inner.session.as_mut().expect("validated graph"),
                                 &mut edits,
                             );
-                            install.apply(&mut inner);
+                            install.apply(self, &mut inner);
                             drop(inner);
                             #[cfg(test)]
                             super::layout_only::reach_layout_barrier(
