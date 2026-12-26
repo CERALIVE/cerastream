@@ -57,7 +57,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
+use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::{
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, StartParams, StreamState,
     REASON_TEARDOWN_TIMEOUT,
@@ -778,11 +778,7 @@ impl Engine {
         };
         let (retired, same_binding, layout_stand_in) = {
             let mut inner = self.inner.lock();
-            // A change during suspension can have proved the stand-in, not the layout.
-            let waiting = inner.intent.suspension;
-            let layout_stand_in = good.params.composition.is_none()
-                && waiting
-                    .is_some_and(|s| s.suspension_kind == SuspensionKind::CompositionPrimaryAbsent);
+            let layout_stand_in = inner.restores_layout_stand_in(&good.params);
             let backing_up = layout_stand_in || route.is_some_and(|r| r.is_recovering());
             inner.rebuild.mode_owner = good
                 .mode_owner
