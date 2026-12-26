@@ -303,7 +303,8 @@ impl Route {
             let mut next = intended.clone();
             if next.input_id == self.previous.input_id && self.keeps_pipeline {
                 next.pipeline.clone_from(&self.previous.pipeline);
-                if delta.input_mode.is_none() {
+                // Switch drops the format of the camera it left; do not bring that one back.
+                if delta.input_mode.is_none() && next.input_mode.is_some() {
                     next.input_mode = self.previous.input_mode;
                 }
             }

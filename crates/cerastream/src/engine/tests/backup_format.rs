@@ -148,6 +148,30 @@ async fn applied(engine: &Engine, delta: serde_json::Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resizing_after_switch_does_not_restore_the_oriented_cameras_h264_format() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, BOTH);
+    OWN.set(&[FULL, HD]).unwrap();
+    let rear = device("rear", "serial-B", &[FULL, HD]);
+    *engine.device_registry_guard() = registry_with_devices(vec![dual_format(BOTH), rear]);
+    let choice = json!({
+        "pipeline":"auto","input_mode":"uvc_h264","source_orientation":"landscape","picture_shape":null
+    });
+    launch_as(&engine, choice).await;
+    check_output(&engine, "front", FULL, "1920x1080").await;
+    assert_eq!(pad(&engine, "front").unwrap().0, AVC);
+    switch(&engine, "rear").await;
+    check_output(&engine, "rear", FULL, "1920x1080").await;
+    applied(&engine, json!({"resolution":"1280x720"})).await;
+    check_output(&engine, "rear", HD, "1280x720").await;
+    assert_eq!(pad(&engine, "rear").unwrap().0, JPEG);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_keeps_the_returned_camera_switched_to_before_automatic_restore() {
     if !isolated() {
         return;
