@@ -2468,7 +2468,10 @@ async fn a_lost_camera_on_the_number_of_another_lost_one_comes_back() {
             recovery_pass(&engine);
             assert!(waiting(&engine).0.is_empty(), "{case}: C is ready now");
         }
-        assert_eq!(live_cameras(&engine), [C, RENUMBERED], "{case}");
+        // Either can be open first.
+        let mut live = live_cameras(&engine);
+        live.sort();
+        assert_eq!(live, [C, RENUMBERED], "{case}");
         engine.stop(None).await.expect("the stream stops");
     }
 }

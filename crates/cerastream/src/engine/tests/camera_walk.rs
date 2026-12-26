@@ -1,18 +1,23 @@
 //! Random sequences of what can happen to the cameras of a stream: plugged in, unplugged, moved to
 //! another USB port, dropped by a hub or hung, with settings changes and the engine's own rebuilds
 //! in between. After each of them the stream must have one place for each camera, wait for none
-//! that is there, and have the operator's pick on air.
+//! that is there, and have the operator's pick on air. In half of them the operator also stops the
+//! stream and starts it again. Then `list-devices` must have each camera once in between, and the
+//! Start must put the listed camera it names on air.
 //!
-//! `CERASTREAM_CAMERA_WALKS` runs that many sequences in each test instead of [`WALKS`].
+//! `CERASTREAM_CAMERA_WALKS` runs that many sequences of each kind in each test instead of [`WALKS`].
 
 use super::change_presence::{discovery_lists, run_queued};
 use super::number_taken::stops_sending;
 use super::*;
+use crate::engine::held_devices::Closed;
 use crate::engine::stream_cameras::Place;
 use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
 /// The sequences each test runs. A sequence depends on its number alone.
 const WALKS: u64 = 6;
+/// The sequences from this number on also stop and start the stream.
+const WITH_RESTARTS: u64 = 1_000_000;
 const PARTS: u64 = 8;
 const PORTS: [&str; 7] = ["5-1", "7-1", "8-1", "6-1", "9-1", "4-1", "3-1"];
 
@@ -98,8 +103,10 @@ struct Bench {
     undecidable: bool,
     /// A camera that is new to the stream took the place of an unplugged one.
     taken_over: bool,
-    /// A change was undone, and the stream does not wait for passthrough any more.
-    gave_up: bool,
+    /// The operator also stops and starts the stream.
+    restarts: bool,
+    /// What an event itself has shown to be wrong.
+    wrong: Result<(), String>,
     /// The stream the cameras have joined.
     stream: String,
     now: Instant,
@@ -134,7 +141,8 @@ impl Bench {
             pick: 0,
             undecidable: false,
             taken_over: false,
-            gave_up: false,
+            restarts: false,
+            wrong: Ok(()),
             stream: String::new(),
             now: Instant::now(),
             address: 20,
@@ -146,23 +154,11 @@ impl Bench {
             world.plug_in(at, home, number);
         }
         world.list();
-        let passthrough = random.chance(50);
-        let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough.then_some("on"));
-        params.input_id = Some(A.into());
-        params.resolution = Some("1920x1080".into());
-        params.framerate = Some(30.0);
-        params.failover_rate_policy = random
-            .chance(70)
-            .then_some(cerastream_ipc::events::FailoverRatePolicy::Adapt);
+        let (params, mode) = request(random, A);
         let started = world.engine.start(params.clone()).await;
         started.expect("the Start streams A");
         world.engine.force_known_good(params);
         let names: String = world.cameras.iter().map(|camera| camera.name).collect();
-        let mode = if passthrough {
-            "passthrough"
-        } else {
-            "encoded"
-        };
         world.log.push(format!("{names} {mode}:"));
         world.join();
         world
@@ -287,10 +283,16 @@ impl Bench {
         .collect()
     }
 
-    /// Discovery lists every camera that has a node and is not open. The kernel gives no number
-    /// twice.
+    /// Discovery lists every camera that has a node and is not open.
     fn list(&mut self) {
         self.join();
+        let rows = self.rows();
+        self.engine_sees();
+        discovery_lists(&self.engine, rows);
+    }
+
+    /// The kernel gives no number twice.
+    fn rows(&mut self) -> Vec<DiscoveredDevice> {
         let open = self.open();
         let mut used = Vec::new();
         let mut rows = Vec::new();
@@ -306,8 +308,7 @@ impl Bench {
             used.push(self.cameras[at].number);
             rows.push(self.cameras[at].row.clone());
         }
-        self.engine_sees();
-        discovery_lists(&self.engine, rows);
+        rows
     }
 
     /// A camera that the stream never had gets the place of an unplugged one if it is a twin of it
@@ -477,7 +478,9 @@ impl Bench {
         let result = self.engine.change_config(change).await;
         let applied = |own: &ChangeConfigResult| own.phase == ConfigChangePhase::Applied;
         let undone = !result.as_ref().is_ok_and(applied);
-        self.gave_up |= undone && waited && !self.has_passthrough();
+        if undone && waited && !self.has_passthrough() {
+            self.wrong = Err("an undone change ended the wait for passthrough".into());
+        }
         self.join();
     }
 
@@ -489,7 +492,133 @@ impl Bench {
         waits || session.is_some_and(|own| own.passthrough_camera.is_some())
     }
 
+    /// The operator stops the stream and starts it with a listed camera: at once, after discovery has
+    /// the closed cameras back, or when the engine has forgotten that it closed them.
+    async fn restart(&mut self, random: &mut Random) {
+        let works = self.cameras_that(Camera::works);
+        if works.is_empty() {
+            return;
+        }
+        let pick = random.one_of(&works);
+        let when = random.one_of(&["at once", "soon", "later"]);
+        let name = self.cameras[pick].name;
+        self.log.push(format!("restart {name} {when}"));
+        self.list();
+        let open = self.open().into_iter().filter_map(|(_, own)| own);
+        let mut without: Vec<_> = open.collect();
+        let stopped = self.engine.stop(None).await;
+        stopped.expect("the stream stops");
+        if random.chance(50) {
+            without.reverse();
+        }
+        // The kernel gives each closed camera a number again, mostly the lowest free one.
+        while let Some(at) = without.pop() {
+            let others = self.cameras_that(Camera::has_node).into_iter();
+            let others = others.filter(|own| *own != at && !without.contains(own));
+            let used: Vec<_> = others.map(|own| self.cameras[own].number).collect();
+            let free: Vec<_> = (2..).filter(|own| !used.contains(own)).take(6).collect();
+            let number = if random.chance(50) {
+                free[0]
+            } else {
+                random.one_of(&free)
+            };
+            self.cameras[at].number = number;
+            self.cameras[at].row = self.row(at);
+            let name = self.cameras[at].name;
+            self.log.push(format!("{name}#{number}"));
+        }
+        if when != "at once" {
+            self.list();
+        }
+        if when == "later" {
+            *self.engine.inner.lock().closed.lock() = Closed::default();
+        }
+        self.wrong = self.is_listed_once();
+        if self.wrong.is_err() {
+            return;
+        }
+        let mut listed = self.engine.present_devices().into_iter();
+        let is_it = |row: &DiscoveredDevice| {
+            row.physical_group_id == self.cameras[pick].row.physical_group_id
+        };
+        let id = listed.find(is_it).expect("it is listed").id;
+        let (params, mode) = request(random, &id);
+        self.log.push(format!("as {id} {mode}"));
+        if let Err(refused) = self.starts(params).await {
+            self.wrong = Err(format!("the Start is refused: {refused}"));
+            return;
+        }
+        for camera in &mut self.cameras {
+            camera.listed = camera.has_node();
+            if camera.listed {
+                camera.seen = camera.port;
+            }
+            (camera.joined, camera.left, camera.came_from) = (false, false, None);
+        }
+        (self.pick, self.undecidable, self.taken_over) = (pick, false, false);
+        self.now = self.now.max(Instant::now());
+        self.join();
+        let active = super::number_taken::on_air(&self.engine).1;
+        if active != self.cameras[pick].port {
+            self.wrong = Err(format!("{active} is on air after the Start, not {name}"));
+        }
+    }
+
+    /// Discovery has the closed cameras back at the latest when the Start waits for one.
+    async fn starts(&mut self, params: StartParams) -> Result<(), EngineError> {
+        let (send, waits) = tokio::sync::oneshot::channel();
+        *self.engine.listing_wait.lock() = Some(send);
+        let rows = self.rows();
+        let start = self.engine.start(params.clone());
+        tokio::pin!(start);
+        tokio::select! {
+            started = &mut start => started,
+            Ok(_) = waits => {
+                discovery_lists(&self.engine, rows);
+                start.await
+            }
+        }?;
+        *self.engine.listing_wait.lock() = None;
+        self.engine.force_known_good(params);
+        Ok(())
+    }
+
+    /// An open camera drops out, and the engine fails to open it. Then it resets itself: it is back at
+    /// its port as another USB unit. The operator may restart the stream right after that.
+    async fn resets_itself(&mut self, random: &mut Random) {
+        let open = self.open().into_iter().filter_map(|(_, own)| own);
+        let open: Vec<_> = open.filter(|at| self.cameras[*at].works()).collect();
+        if open.is_empty() {
+            return;
+        }
+        let at = random.one_of(&open);
+        self.leaves_the_bus(at);
+        self.cameras[at].hangs = true;
+        self.notice().await;
+        for _ in 0..=random.below(2) {
+            self.pass(1).await;
+        }
+        let (port, number) = (self.cameras[at].port, 2 + random.below(6));
+        self.unplug(at);
+        self.plug_in(at, port, number);
+        let name = self.cameras[at].name;
+        self.log.push(format!("{name} resets itself #{number}"));
+        for _ in 0..random.below(3) {
+            self.pass(1).await;
+        }
+        if random.chance(60) {
+            self.restart(random).await;
+        }
+    }
+
     async fn happens(&mut self, random: &mut Random) {
+        if self.restarts {
+            match random.below(100) {
+                0..=14 => return self.restart(random).await,
+                15..=24 => return self.resets_itself(random).await,
+                _ => {}
+            }
+        }
         let plugged = self.cameras_that(|camera| camera.plugged);
         let away = self.cameras_that(|camera| !camera.plugged);
         let number = |random: &mut Random| 2 + random.below(6);
@@ -591,9 +720,7 @@ impl Bench {
 
     /// The stream's record has one place for each camera, and has those open that the graph has.
     fn has_one_place_each(&self) -> Result<(), String> {
-        if self.gave_up {
-            return Err("an undone change ended the wait for passthrough".into());
-        }
+        self.wrong.clone()?;
         let open = self.open();
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().ok_or("the stream has ended")?;
@@ -689,6 +816,24 @@ impl Bench {
     }
 }
 
+/// A request for the camera `id`, and what it does with it.
+fn request(random: &mut Random, id: &str) -> (StartParams, &'static str) {
+    let passthrough = random.chance(50);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough.then_some("on"));
+    params.input_id = Some(id.into());
+    params.resolution = Some("1920x1080".into());
+    params.framerate = Some(30.0);
+    params.failover_rate_policy = random
+        .chance(70)
+        .then_some(cerastream_ipc::events::FailoverRatePolicy::Adapt);
+    let mode = if passthrough {
+        "passthrough"
+    } else {
+        "encoded"
+    };
+    (params, mode)
+}
+
 /// One sequence. The error tells what happened, and what is wrong after it.
 async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
     // The last one printed is the one that panicked.
@@ -696,9 +841,14 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
     let mut random = Random::new(number);
     let fixture = Fixture::new();
     let mut world = Bench::start(&fixture, &mut random).await;
+    world.restarts = number >= WITH_RESTARTS;
     let mut result = Ok(());
     for _ in 0..4 + random.below(7) {
         world.happens(&mut random).await;
+        result = world.wrong.clone();
+        if result.is_err() {
+            break;
+        }
         // Fewer than three seconds between two events, so a camera has not settled yet.
         for _ in 0..random.below(3) {
             world.notice().await;
@@ -745,7 +895,9 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
         result = world.is_lost_in_an_undone_change(&mut random).await;
     }
     let stopped = world.engine.stop(None).await;
-    stopped.expect("the stream stops");
+    if result.is_ok() {
+        stopped.expect("the stream stops");
+    }
     if world.undecidable {
         events.push("undecidable".into());
     }
@@ -758,20 +910,28 @@ async fn walks(part: u64) {
     let count = asked.map_or(WALKS, |count| count.parse().expect("a number"));
     let (mut wrong, mut events) = (Vec::new(), Vec::new());
     for at in 0..count {
-        let result = walk(at * PARTS + part, &mut events).await;
-        wrong.extend(result.err().inspect(|wrong| println!("{wrong}")));
+        for first in [0, WITH_RESTARTS] {
+            let result = walk(first + at * PARTS + part, &mut events).await;
+            wrong.extend(result.err().inspect(|wrong| println!("{wrong}")));
+        }
     }
     let how_many = |event: &str| events.iter().filter(|own| *own == event).count();
     println!(
-        "{count} sequences: {} events, {} rebuilds, {} the ports cannot decide",
+        "{} sequences: {} events, {} restarts, {} rebuilds, {} the ports cannot decide",
+        2 * count,
         events.len(),
+        events
+            .iter()
+            .filter(|own| own.starts_with("restart"))
+            .count(),
         how_many("rebuilt"),
         how_many("undecidable")
     );
     assert!(
         wrong.is_empty(),
-        "{} of {count} sequences go wrong:\n{}",
+        "{} of {} sequences go wrong:\n{}",
         wrong.len(),
+        2 * count,
         wrong.join("\n")
     );
 }
