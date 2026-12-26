@@ -47,6 +47,46 @@ fn passthrough_reports_skips_without_encoder_health_and_replacement_resets() {
 }
 
 #[test]
+fn a_replaced_connection_gets_what_was_encoded_during_the_break() {
+    // Given a re-encoded stream that sent two pictures before the receiver went away.
+    gst::init().unwrap();
+    let h = Harness::new(true, None, None);
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut worker = h.worker();
+    worker.ctx.clock = Some(clock.clone());
+    let handle = thread::spawn(move || egress_loop(worker));
+    let encode = |seed, now_ms| {
+        clock.store(now_ms, Ordering::Relaxed);
+        h.ring.push(&ts_chunk(seed), now_ms);
+    };
+    let limit = Duration::from_secs(5);
+    let caught_up = || h.ring.stats().backlog_chunks == 0;
+    encode(1, 0);
+    encode(2, 0);
+    encode(3, 1_000);
+    assert!(wait_until(limit, caught_up));
+    h.link.set_up(false);
+    encode(4, 1_500);
+    let retry_at = || {
+        let inner = h.engine.inner.lock();
+        inner.session.as_ref()?.reconnect.next_attempt_at_ms()
+    };
+    assert!(wait_until(limit, || retry_at().is_some()));
+    // When it is back once the first picture has left the 2 s window.
+    h.link.set_up(true);
+    clock.store(retry_at().unwrap(), Ordering::Relaxed);
+    assert!(wait_until(limit, caught_up));
+    assert!(h.shutdown(handle));
+    // Then only the rest of that picture is passed over, and the gap is marked.
+    let sent: Vec<_> = h.link.sent().into_iter().skip(3).collect();
+    let marker = |chunk: &Vec<u8>| chunk.len() == TS_PACKET_LEN;
+    let media: Vec<_> = sent.iter().filter(|chunk| !marker(chunk)).collect();
+    assert_eq!(media, [&ts_chunk(1), &ts_chunk(3), &ts_chunk(4)]);
+    assert!(marker(&sent[0]) && marker(&sent[2]));
+    assert_eq!(h.ring.stats().skip_to_live, 0);
+}
+
+#[test]
 fn heartbeat_reports_skips_that_happened_before_subscription() {
     // Given a live session with a skip already committed before the client joins.
     gst::init().unwrap();

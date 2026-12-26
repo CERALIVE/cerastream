@@ -747,12 +747,11 @@ discontinuity flag under one lock acquisition. There is no intermediate state in
 which the deque is half-cleared or the flag is set without the clear having
 happened.
 
-**Repeated media in passthrough (2026-12-26).** At the shipped 2 s latency a rewind
-(§6.4) starts at the edge of the window, so its first chunks age out within
-milliseconds and the rule above would discard the whole replay and everything sent
-during the outage. For passthrough, repeated chunks that are too old are passed over
-and marked as one gap. The rule applies to what has never been sent. A re-encoded
-stream still follows the rule above for repeated media too.
+**Repeated media (2026-12-26).** At the shipped 2 s latency a rewind (§6.4) starts at
+the edge of the window, so its first chunks age out within milliseconds and the rule
+above would discard the whole replay and everything produced during the outage.
+Repeated chunks that are too old are passed over instead and marked as one gap. The
+rule applies to what has never been sent.
 
 #### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
 
