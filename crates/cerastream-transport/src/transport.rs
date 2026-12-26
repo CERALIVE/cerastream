@@ -317,6 +317,9 @@ pub trait Transport: Send + Sync {
     /// it returns at once from any thread, even while a `send` is blocked: the next
     /// `send` applies it to the live connection, and so does every later connect, a
     /// reconnect included. A transport without a send pacer ignores it.
+    ///
+    /// `0` takes the floor away for media at a rate of its own. What the transport measured
+    /// last was other media, so it sends without a limit until it has measured this.
     fn set_input_rate_floor(&self, _kbps: u32) {}
 
     /// Tear down the egress. Safe from any state.

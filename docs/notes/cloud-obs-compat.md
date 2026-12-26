@@ -279,7 +279,9 @@ cerastream also sets `SRTO_MININPUTBW`, which ceracoder left at 0, to the adapti
 controller's current bitrate target (in bytes per second): the ceiling at Start,
 then every target change (applied by the sending thread with its next packet), and
 again on each reconnect. It floors libsrt's input-rate estimate, so sender pacing
-never falls below the target. Passthrough sessions leave it at 0. Like
+never falls below the target. Passthrough sessions leave it at 0, except in the first
+2.5 s on a connection they take over: there it is 1 Gb/s, so that libsrt does not hold the
+camera to the rate of the picture before. Like
 `SRTO_OHEADBW` it is sender-side pacing only and never reaches the receiver.
 
 ### Analysis
