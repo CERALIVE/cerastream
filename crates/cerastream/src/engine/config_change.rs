@@ -484,13 +484,16 @@ impl Engine {
         result
     }
 
-    /// Keep the last gated camera for this Apply only. Internal transitions
+    /// Keep the last proven program for this Apply. Internal transitions
     /// deliberately never replace the operator's known-good snapshot.
     fn rollback_target(
         &self,
         route: Option<&recovery::Route>,
     ) -> Option<super::change_policy::KnownGoodTarget> {
         let Some(route) = route else {
+            // Without a camera route, this is the last chance to prove Start
+            // before teardown discards its candidate. The tick may not have run.
+            self.confirm_live_candidate();
             return self.known_good.lock().confirmed_target();
         };
         // A camera can prove itself after the promotion check in require_camera_rollback.
@@ -1039,20 +1042,6 @@ impl Engine {
         .map_err(|e| e.to_string())?;
         self.program_outcome(Some(attempt), deadlines, needs_camera, decide)
             .await
-    }
-
-    /// Run-loop tick: promote a pending candidate once the LIVE session has
-    /// satisfied the same outcome gate a config change uses.
-    ///
-    /// This is what gives a plain `start` a rollback target without making `start`
-    /// itself block on the gate — the alternative would add the gate window to every
-    /// start latency, for a value only `change-config` ever reads.
-    pub fn known_good_tick(&self) {
-        // Leave gate samples and candidate promotion on the same lifecycle turn.
-        let Some(_lifecycle) = self.lifecycle.try_lock_quiet() else {
-            return;
-        };
-        self.confirm_live_candidate();
     }
 
     /// Test seam: hold a verdict for a change driven without `change-config`'s

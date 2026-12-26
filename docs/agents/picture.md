@@ -43,7 +43,11 @@ Malformed transport or uncertain accounting cannot prove a settings change.
 This is local program evidence, not proof of remote reception, camera health
 for every tile, or a change to `frames_emitted`.
 
-Before the first supervision tick, the second picture can arrive between
+Before tearing down a layout, test picture or network stream, Apply checks
+the pending Start against the same proof as the supervision tick. It does
+not wait for missing video or restart an unproven program.
+
+For cameras, the second picture can arrive between
 the check that saves a known-good configuration and Apply's live check.
 If the live check passes and there is no saved target, keep the proven
 camera and its settings for this Apply before retiring the graph. An
