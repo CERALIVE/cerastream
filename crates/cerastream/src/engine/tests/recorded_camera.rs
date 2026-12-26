@@ -195,3 +195,15 @@ pub(super) fn replaying(recordings: Vec<Recording>, any_mode: bool) -> gst::Elem
         .store(any_mode, std::sync::atomic::Ordering::Relaxed);
     encoder.upcast()
 }
+
+/// The camera built on `bin` has only modes with these `sizes` from now on.
+pub(super) fn keep_sizes(bin: &gst::Bin, sizes: &[(u32, u32)]) {
+    let mut elements = bin.children().into_iter();
+    let encoder = elements.find_map(|own| own.downcast::<StandInEncoder>().ok());
+    let encoder = encoder.expect("the camera replays its recordings");
+    encoder.imp().recordings.lock().retain(|(caps, _)| {
+        let own = caps.structure(0).unwrap();
+        let length = |name| own.get::<i32>(name).unwrap().unsigned_abs();
+        sizes.contains(&(length("width"), length("height")))
+    });
+}

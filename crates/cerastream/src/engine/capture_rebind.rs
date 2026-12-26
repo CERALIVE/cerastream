@@ -5,7 +5,7 @@
 //! stream `list-devices` and the audio meter consume; there is no parallel
 //! hotplug mechanism. `docs/notes/capture-leg-resilience.md` records the policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -131,6 +131,8 @@ pub(super) enum ProbedCaptureLeg {
 pub(super) struct SplicedCapture {
     pub causes: Vec<CaptureCauseEntry>,
     pub codecs: BTreeMap<String, String>,
+    /// The picked camera, if it is open only like a backup ([`Engine::stood_in`]).
+    pub stands_in: Option<String>,
 }
 
 /// One resolution for the leg's codec and the device it holds. No selector
@@ -576,8 +578,14 @@ impl Engine {
             let inner = self.inner.lock();
             (inner.launching(), inner.resizing())
         };
-        for device in devices {
+        let mut stands_in = None;
+        let mut tries: VecDeque<_> = devices.iter().map(|device| (device, false)).collect();
+        while let Some((device, as_backup)) = tries.pop_front() {
             capture_targets.insert(device.id.clone(), target.clone());
+            let build = &CaptureLegBuild {
+                selected: build.selected.filter(|_| !as_backup),
+                ..*build
+            };
             let (overrides, source_mode) = build.per_device(device);
             let device_build = CaptureLegBuild {
                 overrides: &overrides,
@@ -628,6 +636,7 @@ impl Engine {
                         source_mode,
                     });
                     outcomes.push(CaptureLegOutcome::playable(device.id.clone()));
+                    stands_in = as_backup.then(|| device.id.clone());
                 }
                 Ok(ProbedCaptureLeg::Unavailable(cause)) => outcomes.push(match cause {
                     CaptureCause::NoSignal => CaptureLegOutcome::signal_less(device.id.clone()),
@@ -662,6 +671,14 @@ impl Engine {
                     device.id
                 ),
             }
+            if tries.is_empty() && legs.is_empty() && !as_backup && origin == StartOrigin::Internal
+            {
+                let mut cameras = devices.iter();
+                if let Some(own) = cameras.find(|own| self.stood_in(build, own)) {
+                    outcomes.retain(|outcome| outcome.id != own.id);
+                    tries.push_back((own, true));
+                }
+            }
         }
         if outcomes.is_empty() && origin == StartOrigin::Operator {
             return Err(EngineError::CaptureUnavailable {
@@ -677,7 +694,11 @@ impl Engine {
             CaptureStartPlan::Degraded { degraded } => degraded,
             CaptureStartPlan::Proceed => Vec::new(),
         };
-        Ok(SplicedCapture { causes, codecs })
+        Ok(SplicedCapture {
+            causes,
+            codecs,
+            stands_in,
+        })
     }
 
     #[cfg(test)]
@@ -890,36 +911,8 @@ impl Engine {
                 else {
                     continue;
                 };
-                let original = build.leg_build();
-                let selected = (original.selected == Some(route_id))
-                    .then_some(device.id.as_str())
-                    .or(original.selected);
-                let source_build = CaptureLegBuild {
-                    selected,
-                    ..original
-                };
-                // plan_rejoins matched the route's current identity. A prior
-                // occupant's orientation must not veto this camera's move.
-                let (overrides, source_mode) = source_build.per_device(device);
-                let adjusted_build = CaptureLegBuild {
-                    overrides: &overrides,
-                    ..source_build
-                };
-                let build = OwnedCaptureLegBuild::from_build(&adjusted_build);
-                let Some(target) = session.capture_targets.get(route_id).cloned() else {
-                    continue;
-                };
-                work.push(RebindJob {
-                    session_id: session.session_id.clone(),
-                    device: device.clone(),
-                    pipeline: session.pipeline.clone(),
-                    inputs: session.native.inputs.for_rejoin(),
-                    target,
-                    build,
-                    source_mode,
-                    route_id: route_id.to_string(),
-                    index: session.legs.len() + work.len(),
-                });
+                let index = session.legs.len() + work.len();
+                work.extend(session.rejoin_job(route_id, device, &build, index));
             }
         }
         (notices, work)
@@ -1010,6 +1003,12 @@ impl Session {
         };
         let sid = stable_identity(device);
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
+            return false;
+        }
+        // A picked camera that works keeps the picture, also in a stream that adapted to a backup. And
+        // a backup keeps it from a picked one that lacks what is set.
+        let stays = self.cameras.stands_in(&device.id) && self.active != STANDBY_LEG_ID;
+        if stays || self.cameras.is_pick(&self.active) {
             return false;
         }
         // Another one with its serial does not replace the pick while that is live or waited

@@ -1039,6 +1039,138 @@ async fn passthrough_resumes_after_a_change_the_backup_is_too_small_for() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Both sizes of A, unless it is plugged into a slower port. The stream is set to the smaller one.
+const SIZES_OF_A: &[(u32, u32)] = &[(1920, 1080), (852, 480)];
+
+fn with_sizes(mut camera: DiscoveredDevice, sizes: &[(u32, u32)]) -> DiscoveredDevice {
+    let modes = sizes.iter().flat_map(|&(w, h)| {
+        let mode = move |media| CapsEntry::new(media).dims(w, h).framerate("30/1");
+        ["video/x-h264", "video/x-h265"].map(mode)
+    });
+    camera.caps_entries = modes.collect();
+    camera
+}
+
+/// A is plugged in where it has only `sizes`, and refuses every other one.
+fn a_is_back_with(engine: &Engine, sizes: &'static [(u32, u32)]) {
+    BUS.lock().as_mut().unwrap().sizes_of_a = Some(sizes);
+    plugged_in(engine, [Some((Some(A_NOW), "5-1")), None]);
+    discovery_lists(engine, vec![with_sizes(same_serial(A_NOW, "5-1"), sizes)]);
+}
+
+/// The number of A while it is open.
+fn number_of_a(engine: &Engine) -> String {
+    let mut open = open_cameras(engine).into_iter();
+    let is_a = |own: &(String, Option<String>)| own.1.as_deref() == Some("usb:5-1");
+    open.find(is_a).expect("A is open").0
+}
+
+/// The stream is set to 480p, which A and its backup C have. A is unplugged, and is back at a port where
+/// it has only 1080p. It is open there like a backup, and C stays on air.
+async fn a_lacks_the_set_size(fixture: &Fixture, passthrough: Option<&str>) -> Arc<Engine> {
+    let engine = Arc::new(beside_a(fixture, &[(852, 480)]));
+    let own = |id| engine.device_registry_guard().get(id).unwrap().clone();
+    let (a, c) = (with_sizes(own(A), SIZES_OF_A), own(C));
+    *engine.device_registry_guard() = registry_with_devices(vec![a, c.clone()]);
+    let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
+    params.input_id = Some(A.into());
+    params.resolution = Some("852x480".into());
+    let started = engine.start(params.clone()).await;
+    started.expect("the Start streams A");
+    engine.force_known_good(params);
+    a_leaves_the_bus();
+    discovery_lists(&engine, vec![c]);
+    if passthrough.is_some() {
+        passthrough_fails(&engine).await;
+    } else {
+        stops_sending(&engine, A);
+    }
+    settle(&engine);
+    a_is_back_with(&engine, &[(1920, 1080)]);
+    settle(&engine);
+    assert_eq!(on_air(&engine).0, C);
+    assert_eq!(open_cameras(&engine).len(), 2);
+    engine
+}
+
+/// Once A is back at a port where it has the size, the stream goes back to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_back_to_a_picked_camera_that_has_the_set_size_again() {
+    if !in_own_process(
+        module_path!(),
+        "a_stream_goes_back_to_a_picked_camera_that_has_the_set_size_again",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = a_lacks_the_set_size(&fixture, None).await;
+    stops_sending(&engine, &number_of_a(&engine));
+    a_is_back_with(&engine, SIZES_OF_A);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "5-1");
+    assert_eq!(open_cameras(&engine).len(), 2);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// Passthrough waits for A. It is not tried while A lacks the size that is set: A would refuse, and the
+/// stream be interrupted for nothing. The wait goes on through a change of another setting, and through
+/// one that is undone while A is alone on air. Once A has the size again, passthrough returns by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_waits_for_a_camera_that_lacks_the_set_size() {
+    use crate::engine::SessionMode::{Passthrough, Transcode};
+    use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+
+    if !in_own_process(
+        module_path!(),
+        "passthrough_waits_for_a_camera_that_lacks_the_set_size",
+    ) {
+        return;
+    }
+    for change in ["none", "applied", "undone"] {
+        let fixture = Fixture::new();
+        let engine = a_lacks_the_set_size(&fixture, Some("on")).await;
+        let waits = |port: &str| {
+            settle(&engine);
+            engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+            assert_eq!(on_air(&engine).1, port, "{change}");
+            let inner = engine.inner.lock();
+            assert!(inner.intent.pending.is_none(), "{change}");
+            assert!(inner.intent.suspension.is_some(), "{change}");
+            assert_eq!(inner.session.as_ref().unwrap().mode, Transcode, "{change}");
+        };
+        waits("7-1");
+        let (delta, phase, port) = match change {
+            "applied" => (serde_json::json!({"pipeline": "auto"}), Applied, "7-1"),
+            _ => (
+                serde_json::json!({"resolution": "3840x2160"}),
+                Reverted,
+                "5-1",
+            ),
+        };
+        if change == "undone" {
+            unplug_c();
+            discovery_lists(&engine, vec![]);
+            stops_sending(&engine, C);
+            waits("5-1");
+        }
+        if change != "none" {
+            let apply = engine.change_config(serde_json::from_value(delta).unwrap());
+            let result = apply.await.expect("the change runs");
+            assert_eq!(result.phase, phase, "{result:?}");
+            waits(port);
+        }
+
+        stops_sending(&engine, &number_of_a(&engine));
+        a_is_back_with(&engine, SIZES_OF_A);
+        settle(&engine);
+        engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+        run_queued(&engine).await;
+        let mode = engine.inner.lock().session.as_ref().unwrap().mode;
+        assert_eq!(mode, Passthrough, "{change}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The first camera of a layout is lost, and the second one, alone on air, is smaller than the
 /// resolution a change sets. The change is applied, and the layout still comes back with the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

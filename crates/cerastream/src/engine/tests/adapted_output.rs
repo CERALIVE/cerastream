@@ -118,6 +118,16 @@ impl Backup {
             .unwrap()
             .since
     }
+    /// The mode that the front camera is asked for once it is plugged in again.
+    fn asked_again(&self) -> String {
+        self.rejoin();
+        let inner = self.engine.inner.lock();
+        let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+        let build = ctx.builds["front"].leg_build();
+        let leg = crate::engine::capture::capture_leg_spec(&build, &self.front).unwrap();
+        let caps = leg.elements.iter().find_map(|e| e.prop_value("caps"));
+        caps.unwrap().to_owned()
+    }
     fn check(&self, id: &str, size: &str, fps: u32) {
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().expect("program still live");
@@ -286,20 +296,27 @@ async fn a_camera_with_a_single_mode_is_reopened_in_it() {
     for faster in [false, true] {
         let fixture = Fixture::new();
         let backup = Backup::start(&fixture, true, faster).await;
-        backup.rejoin();
-        {
-            let inner = backup.engine.inner.lock();
-            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
-            let build = ctx.builds["front"].leg_build();
-            let leg = crate::engine::capture::capture_leg_spec(&build, &backup.front).unwrap();
-            let caps = leg.elements.iter().find_map(|e| e.prop_value("caps"));
-            asked.push(caps.unwrap().to_owned());
-        }
+        asked.push(backup.asked_again());
         backup.run_restore().await;
         backup.engine.stop(None).await.unwrap();
     }
     let own = |fps| format!("image/jpeg,width=1920,height=1080,framerate={fps}/1");
     assert_eq!(asked, [own(30), own(60)]);
+}
+
+/// The same after another setting changed on the backup, whose mode the stream still runs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_a_single_mode_is_reopened_in_it_after_a_change() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, false).await;
+    let delta = serde_json::from_value(json!({"pipeline":"auto"})).unwrap();
+    let result = backup.engine.change_config(delta).await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+    backup.check("rear", "720x1280", 30);
+    let asked = backup.asked_again();
+    assert_eq!(asked, "image/jpeg,width=1920,height=1080,framerate=30/1");
+    backup.run_restore().await;
+    backup.engine.stop(None).await.unwrap();
 }
 
 /// The driver of the front camera gives a range of rates. The set one is within it, so the stream

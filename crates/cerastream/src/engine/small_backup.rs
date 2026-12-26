@@ -5,6 +5,7 @@
 //! whatever sizes the backup has. And a size that camera does not have either is undone, or it
 //! would stay closed for the rest of the stream.
 
+use cerastream_core::graph::Overrides;
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::events::TransitionKind;
@@ -15,9 +16,9 @@ use super::capture_resilience::StartOrigin;
 use super::held_devices::camera_unavailable;
 use super::intent::Suspension;
 use super::rate_adapt::count_as_back;
-use super::session::resolve_session_encode;
+use super::session::{resolve_overrides, resolve_session_encode};
 use super::stream_cameras::Place;
-use super::{Engine, Inner, Leg};
+use super::{Engine, Inner, Leg, Session};
 
 impl Inner {
     /// Records an applied change as what the operator asked for. That ends a suspension, unless
@@ -34,6 +35,48 @@ impl Inner {
             if let Some(id) = pick {
                 count_as_back(session, &id);
             }
+        }
+    }
+}
+
+impl Session {
+    /// The graph runs from now on, and its pick can lack what is set, as after a change that only a backup
+    /// can play. Then the pick only stands in, also if it is away: once it is back, the settings can name
+    /// it by an old number, but its place tells. One that opened in exactly what is set has it, whatever
+    /// it lists. What the operator switched to counts until the size changes.
+    ///
+    /// A stream that `adapted` to a backup runs in that one's mode, which tells nothing about a pick that
+    /// is away.
+    pub(super) fn mark_stand_in(&mut self, resized: bool, adapted: bool) {
+        if resized {
+            self.cameras.forget_switch();
+        }
+        let pick = self.cameras.pick();
+        let Some(pick) = pick.filter(|own| own.is_open() || !adapted) else {
+            return;
+        };
+        let id = pick.id().to_owned();
+        let build = self.rebind.as_ref().and_then(|ctx| ctx.builds.get(&id));
+        let lacks = pick.camera().zip(build).is_some_and(|(camera, own)| {
+            let own = own.leg_build();
+            let has_it = pick.is_open() && own.selected == Some(id.as_str());
+            !has_it && own.lacks_the_mode(camera)
+        });
+        if lacks {
+            self.cameras.set_stands_in(&id);
+        }
+    }
+
+    /// The stream stands in for a layout, which opens its main camera in exactly what is set. So that one
+    /// is asked for the same once it is back. If it refuses it only stands in, and the layout is not
+    /// tried with it.
+    pub(super) fn ask_as_the_layout(&mut self) {
+        let Some(id) = self.cameras.pick().map(|own| own.id().to_owned()) else {
+            return;
+        };
+        let build = self.rebind.as_mut().and_then(|ctx| ctx.builds.get_mut(&id));
+        if let Some(build) = build {
+            build.select(id);
         }
     }
 }
@@ -57,7 +100,7 @@ impl Engine {
         if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
             return false;
         }
-        let (backup, camera) = {
+        let (backup, camera, stands_in) = {
             let inner = self.inner.lock();
             let cameras = inner.cameras();
             let on_air = inner.session.as_ref().map(|session| &session.active);
@@ -66,8 +109,19 @@ impl Engine {
             let Some((backup, camera)) = backup.zip(camera) else {
                 return false;
             };
-            (backup.clone(), camera.clone())
+            let stands_in = cameras.stands_in(&camera.id);
+            (backup.clone(), camera.clone(), stands_in)
         };
+        // It lacks what is set where it is plugged in now. At its next return it can have that again,
+        // so only a change of what is asked from it decides anew.
+        let asks_the_same = base.resolution == next.resolution
+            && base.framerate == next.framerate
+            && base.codec == next.codec
+            && base.input_mode == next.input_mode
+            && base.picture_shape == next.picture_shape;
+        if stands_in && asks_the_same {
+            return true;
+        }
         let (Ok(resolved), Ok(input_mode)) = (
             resolve_session_encode(self.platform, projection),
             requested_capture_mode(next.input_mode),
@@ -96,11 +150,26 @@ impl Engine {
         self.may_pass_through(&resumed, &resolved)
     }
 
+    /// Whether the picked `camera` was open in another mode than the one that is set, and the graph being
+    /// built has the same settings. A change that leaves them alone must not cost the picture: if no
+    /// other camera opens, this one is opened like that again.
+    pub(super) fn stood_in(&self, build: &CaptureLegBuild, camera: &DiscoveredDevice) -> bool {
+        let inner = self.inner.lock();
+        let intended = inner.intent.intended.as_ref();
+        let before = intended.and_then(|own| resolve_overrides(own).ok());
+        let set = |own: &Overrides| (own.resolution, own.framerate);
+        let was_open = inner.rebuild.cameras.place(&camera.id);
+        build.selected == Some(camera.id.as_str())
+            && before.is_some_and(|before| set(&before) == set(build.overrides))
+            && was_open.is_some_and(Place::is_open)
+            && build.lacks_the_mode(camera)
+    }
+
     /// Refuses a change to a size that neither the operator's camera nor an open backup has, so that
-    /// it is undone. Applied, a backup at another size would keep that camera's place, and the
-    /// camera would stay closed, also if it works. The operator's camera is the one the change
-    /// names, or else the stream's pick, also while a backup is on air. A camera that opened has the
-    /// size, whatever it lists.
+    /// it is undone. Applied, the stream would show a picture in a size that no camera sends. The
+    /// operator's camera is the one the change names, or else the stream's pick, also while a backup
+    /// is on air. The camera that was asked for exactly what is set has the size, whatever it lists.
+    /// Every other one was opened in a mode of its own.
     pub(super) fn refuse_a_size_no_camera_has(
         &self,
         origin: StartOrigin,
@@ -111,29 +180,28 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let inner = self.inner.lock();
         let rebuild = &inner.rebuild;
-        let change = inner.change_in_flight && !rebuild.restoring;
-        if !change || origin != StartOrigin::Operator {
+        if !inner.resizing() || origin != StartOrigin::Operator {
             return Ok(());
         }
         let known = |id: &str| {
             let listed = cameras.iter().find(|camera| camera.id == id);
             listed.or_else(|| rebuild.cameras.place(id)?.camera())
         };
-        let has_another =
-            |leg: &Leg| known(&leg.id).is_some_and(|own| build.needs_another_size(own));
+        let has_another = |leg: &Leg| {
+            build.selected != Some(leg.id.as_str())
+                && known(&leg.id).is_some_and(|own| build.needs_another_size(own))
+        };
         let named = params.input_id.as_ref();
         let named = named.filter(|id| rebuild.picked.contains(id));
         let wanted = rebuild.followed.as_ref().or(named).map(String::as_str);
         let wanted = wanted.or_else(|| rebuild.cameras.pick().map(Place::id));
         let mut open = legs.iter().filter(|leg| leg.is_capture);
         match wanted.filter(|id| known(id).is_some_and(|own| build.lacks_the_size(own))) {
-            Some(wanted) if open.all(|leg| leg.id != *wanted && has_another(leg)) => {
-                Err(camera_unavailable(
-                    wanted,
-                    CaptureCause::NegotiationFailed,
-                    "does not have the resolution that is set",
-                ))
-            }
+            Some(wanted) if open.all(has_another) => Err(camera_unavailable(
+                wanted,
+                CaptureCause::NegotiationFailed,
+                "does not have the resolution that is set",
+            )),
             _ => Ok(()),
         }
     }

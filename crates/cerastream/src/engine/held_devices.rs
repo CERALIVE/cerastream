@@ -160,6 +160,8 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
+    /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
+    pub(super) adapted: bool,
     /// It stands in for passthrough, which lost its camera.
     pub(super) suspends_passthrough: bool,
     /// The first camera of the suspended layout this stream stands in for. Only a rejoin
@@ -201,6 +203,7 @@ impl Rebuild {
         Self {
             cameras,
             held,
+            adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
             ..Self::default()
         }
@@ -388,6 +391,11 @@ impl Inner {
         };
         let graph = std::mem::take(&mut session.cameras);
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
+        session.mark_stand_in(self.resizing(), self.rebuild.adapted);
+        let waits = self.rebuild.stands_in && !self.rebuild.adapted;
+        if waits && !self.stands_in_for_one_camera() {
+            session.ask_as_the_layout();
+        }
         // A stream that adapted to a backup can have opened the pick again.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
         if let Some(id) = pick.filter(|id| session.cameras.home_id() != Some(id)) {

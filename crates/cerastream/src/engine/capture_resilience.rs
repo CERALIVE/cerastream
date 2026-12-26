@@ -366,7 +366,7 @@ impl CaptureRebindCtx {
             video,
             input_mode,
         };
-        let context = Self {
+        let mut context = Self {
             codecs: spliced.codecs,
             builds: ordered
                 .into_iter()
@@ -393,6 +393,9 @@ impl CaptureRebindCtx {
             capture_causes,
             cameras,
         };
+        if let Some(own) = spliced.stands_in.and_then(|id| context.builds.get_mut(&id)) {
+            own.selected = None;
+        }
         (context, record)
     }
 
@@ -505,6 +508,11 @@ impl OwnedCaptureLegBuild {
             video: build.video,
             input_mode: build.input_mode,
         }
+    }
+
+    /// The camera `id` is asked for exactly what is set.
+    pub(super) fn select(&mut self, id: String) {
+        self.selected = Some(id);
     }
 
     pub(crate) fn with_selected(&self, selected: String) -> Self {
