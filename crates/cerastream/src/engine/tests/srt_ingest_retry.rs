@@ -7,6 +7,7 @@ use std::net::UdpSocket;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use cerastream_core::graph::SourceKind;
 use cerastream_core::sources::InputKind;
 use cerastream_hal::HardwareKind;
 use gstreamer::{self as gst, glib, prelude::*};
@@ -152,6 +153,7 @@ fn production_leg(kind: &InputKind) -> Stopped {
         &pipeline.graph,
         &switch,
         &mux,
+        SourceKind::SrtPort4000,
         kind,
         &"video/x-raw,format=I420,width=320,height=180,framerate=30/1"
             .parse()

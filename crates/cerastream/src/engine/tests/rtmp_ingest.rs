@@ -23,6 +23,9 @@ use crate::engine::srt_ingest_standby_tests::{params, NullTransport};
 use crate::engine::{Engine, LEG_B, STANDBY_LEG_ID};
 use serde_json::json;
 
+#[path = "rtmp_h265.rs"]
+pub(in crate::engine) mod h265;
+
 /// Upper bound for an event that must happen; never a delay.
 const BOUND: Duration = Duration::from_secs(30);
 const VIDEO: u8 = 9;

@@ -9,9 +9,9 @@ pub(in crate::engine) static PORT: AtomicU16 = AtomicU16::new(0);
 pub(in crate::engine) struct Publisher(gst::Pipeline);
 
 impl Publisher {
-    fn start(port: u16, media: &str) -> Self {
+    pub(in crate::engine) fn start(port: u16, media: &str) -> Self {
         let pipeline = gst::parse::launch(&format!(
-            "{media} ! mpegtsmux alignment=7 ! srtsink uri=srt://127.0.0.1:{port}?mode=listener wait-for-connection=false"
+            "{media} ! mpegtsmux name=mux alignment=7 ! srtsink uri=srt://127.0.0.1:{port}?mode=listener wait-for-connection=false"
         )).unwrap().downcast::<gst::Pipeline>().unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         assert_eq!(

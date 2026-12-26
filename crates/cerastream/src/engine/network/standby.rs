@@ -170,6 +170,10 @@ impl SrtLeg {
         })
     }
 
+    pub(in crate::engine) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(in crate::engine) fn takes_audio(&self) -> bool {
         self.input.audio
     }

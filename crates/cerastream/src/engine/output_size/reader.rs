@@ -32,7 +32,7 @@ pub(super) fn read(
         .max_buffers(1)
         .build();
     pipeline.add(&sink).map_err(|_| MISSING)?;
-    let kind = input.kind;
+    let kind = network::gateway::reader_for(input.kind, Some(owner), owner.cancel())?;
     match kind {
         InputKind::SrtIngest { .. } | InputKind::RtmpLocalhost => {
             network_input(&pipeline, &kind, &sink)?;

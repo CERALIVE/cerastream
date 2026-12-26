@@ -9,7 +9,8 @@ As of B2, the two LAN ingest legs the engine re-ingests from the on-device Media
 gateway are asymmetric:
 
 - **RTMP** — `InputKind::RtmpLocalhost` reads with `rtmp2src ! flvdemux`, dialing
-  `rtmp://127.0.0.1/publish/live` (the MediaMTX RTMP publish path).
+  `rtmp://127.0.0.1/publish/live` (the MediaMTX RTMP publish path). H.265 published over
+  RTMP is [read over SRT](#h265-published-over-rtmp-exists-host-verified-not-yet-run-on-a-board).
 - **SRT** — `InputKind::SrtIngest` is now an `srtsrc` CALLER pulling the pinned URI
   `srt://127.0.0.1:4001?streamid=read:publish/live` (mode=caller) into `tsdemux` and one
   decoder per track, in one replaceable bin (`engine/network/srt_unit.rs`).
@@ -49,6 +50,35 @@ gateway are asymmetric:
   leaves later still ends its input.
 - A reader gets its first picture from the next keyframe, within the same 5 s. A
   publisher that sends one every 2 s is always in time.
+
+### H.265 published over RTMP [EXISTS; host-verified, not yet run on a board]
+
+MediaMTX sends H.265 over RTMP only to a reader that lists `hvc1` in the `fourCcList` of its
+`connect` (Enhanced RTMP). Otherwise it leaves the video out and logs `skipping track 1
+(H265)`. GStreamer cannot read it that way (CERALIVE/CeraUI#810):
+
+- `rtmp2src` never sends the list, in GStreamer 1.26.2 to 1.28.10 and on its main branch.
+  `extra-connect-args` adds arguments after the `connect` object, where MediaMTX does not
+  look, and refuses objects.
+- `flvdemux` reads H.265 from 1.28 on. The one of 1.26.2, which the device has, says
+  `unsupported video codec tag 0`.
+
+Over SRT the gateway serves the same program whole. So before a graph for `rtmp` is built, and
+before its picture is measured, `engine/network/gateway.rs` asks the gateway:
+
+1. **Over RTMP.** `onMetaData` comes first and has `videocodecid` 0 if there is no video for
+   this reader. H.265 without sound leaves nothing to send, so the reader is closed at once.
+   The same happens while nobody publishes. Any other answer, a refused connection, and no
+   answer within 1 s all keep the RTMP reader.
+2. **Over SRT, only then.** The program has to list H.265 within 3 s. Without sound it starts
+   with the next keyframe.
+
+If both hold, the leg is the SRT one described below, under the id `rtmp_localhost` and the
+pipeline `rtmp`. H.264 costs one more short connection to the gateway, 15 to 100 ms on a
+workstation, and is then read exactly as before.
+
+A publisher that comes after the question, but within the 5 s of Start, is still read over
+RTMP. For H.265 that Start fails as it always did, and the next one succeeds.
 
 ### When an SRT publisher leaves [EXISTS; host-verified, not yet run on a board]
 
@@ -113,7 +143,8 @@ its decoded frames alone (`engine/network/standby.rs`, `network_ingest_tick`):
   Neither startup guard is reinstalled on a rebuild.
 
 `status.active_encode.capture.network_auto_resume` tells CeraUI which advice is right:
-`true` here, `false` for RTMP, whose ended ingest stays ended until the next Start. An RTMP
+`true` here, also for an `rtmp` stream that is read over SRT, and `false` for RTMP, whose
+ended ingest stays ended until the next Start. An RTMP
 input that only froze is `true` as well while
 [black covers it](synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only):
 it returns once it plays again. If its publisher leaves meanwhile, the answer is `false`

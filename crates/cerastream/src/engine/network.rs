@@ -10,7 +10,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::{self, AudioCodec, ElementSpec};
+use cerastream_core::graph::{self, AudioCodec, ElementSpec, SourceKind};
 use cerastream_core::sources::{srt_ingest_uri, InputKind};
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 use cerastream_hal::platform::{Provider, Slot};
@@ -25,6 +25,7 @@ use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
+pub(in crate::engine) mod gateway;
 pub(in crate::engine) mod paced_reader;
 #[cfg(test)]
 #[path = "tests/rtmp_ingest.rs"]
@@ -150,11 +151,20 @@ pub(super) fn reader_head(kind: &InputKind) -> Result<(gst::Element, gst::Elemen
             "network ingest called with a non-network kind".to_string(),
         ));
     }
+    let reader = rtmp_reader::RtmpReader::wrap(&rtmp_source()?)?;
+    Ok((reader.upcast(), make("flvdemux")?))
+}
+
+fn rtmp_source() -> Result<gst::Element, EngineError> {
     let src = make("rtmp2src")?;
     src.set_property_from_str_checked("location", "rtmp://127.0.0.1/publish/live")
         .map_err(property_error)?;
-    let reader = rtmp_reader::RtmpReader::wrap(&src)?;
-    Ok((reader.upcast(), make("flvdemux")?))
+    #[cfg(test)]
+    match rtmp_ingest_tests::h265::PORT.load(std::sync::atomic::Ordering::Acquire) {
+        0 => {}
+        test_port => src.set_property("port", i32::from(test_port)),
+    }
+    Ok(src)
 }
 
 /// This graph is given up: its RTMP reader must not dial again while it is taken down.
@@ -434,13 +444,14 @@ impl RtmpOrigin {
 /// install a demuxer `pad-added` handler routing the dynamic video pad into that
 /// branch and — in embedded-audio mode — the dynamic audio pad into a lazily-built
 /// encode chain terminating in an `mpegtsmux` request pad. Returns the switch sink
-/// pad (the leg's id pad). The handler weak-holds the pipeline so the closure never
+/// pad (the pad of leg `id`). The handler weak-holds the pipeline so the closure never
 /// forms a parent-child reference cycle with it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_network_leg(
     pipeline: &gst::Pipeline,
     switch: &gst::Element,
     mux: &gst::Element,
+    id: SourceKind,
     kind: &InputKind,
     caps: &gst::Caps,
     index: usize,
@@ -460,7 +471,7 @@ pub(crate) fn splice_network_leg(
             #[cfg(test)]
             refuse_start: Arc::default(),
         };
-        let id = graph::SourceKind::SrtPort4000.as_str().to_string();
+        let id = id.as_str().to_string();
         let srt = standby::SrtLeg::splice(pipeline, switch, id, input, video, rate)?;
         return Ok((switch_pad, Some(srt)));
     }
