@@ -1252,7 +1252,10 @@ cancels that return.
 If rollback cannot find one camera in discovery, it uses the other one.
 A missing main camera takes the same path as a failed main camera probe.
 When only the inset is missing, the main camera stays eligible to open
-and carries the picture until the inset returns.
+and carries the picture until the inset returns. If that main camera
+drops later, `StreamCameras::lose` makes the inset the camera to go back
+to. A third camera covers until the inset has been stable for three
+seconds. A manual switch replaces the pair and cancels that return.
 
 If the main camera comes back first, a rollback records its return even
 while it streams alone. That lets the layout resume once the second camera

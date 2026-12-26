@@ -426,6 +426,13 @@ impl StreamCameras {
         let at = self.places.iter().position(|place| place.id == id);
         if let Some(at) = at {
             let place = self.places.remove(at);
+            // Rollback can leave the main camera alone. Losing it later should
+            // wait for the inset just like losing it during rollback.
+            if let [main, inset] = self.picks.as_slice() {
+                if place.key == *main && self.home == Some(*main) {
+                    self.home = Some(*inset);
+                }
+            }
             self.places.push(Place {
                 state: State::Lost,
                 ..place

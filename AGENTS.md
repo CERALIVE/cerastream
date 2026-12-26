@@ -26,6 +26,7 @@ Preserve [layout recovery](docs/notes/capture-leg-resilience.md#composition-down
 across edits to the same camera pair, encoder changes, frame rate changes
 and rollbacks. If the layout drops before Start is confirmed, require
 picture proof from the replacement before using it for rollback.
+After rollback, losing the main camera still gives the inset priority over a spare.
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
 Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)

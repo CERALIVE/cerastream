@@ -47,6 +47,8 @@ change, still lets the layout return when the main camera is ready.
 If you move the inset while you wait, it returns in the new position.
 Even if the main camera drops just after Start, a failed settings change
 can restore the second camera alone or the layout once it returns.
+If a third camera covers for both, the second camera can take over again
+once it has been back for three seconds.
 If you change settings just after Start, the engine checks the video on
 air before replacing a camera, layout, test picture or network input.
 Once the video passes that check, the engine can
