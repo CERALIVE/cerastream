@@ -137,3 +137,34 @@ async fn a_camera_with_only_four_by_three_sizes_in_h264_keeps_1080p_in_mjpeg() {
         engine.stop(None).await.unwrap();
     }
 }
+
+/// Starts a camera with `odd` only at a frame rate that cannot be set, and `size` at 30 fps.
+async fn starts_beside(odd: (u32, u32, u32), size: &'static [(u32, u32)], resolution: &str) {
+    ODD.set(odd).unwrap();
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, size);
+    let camera = device("front", "serial-A", size);
+    let mut modes = camera.caps_entries.clone();
+    let slow = CapsEntry::new("image/jpeg").dims(odd.0, odd.1);
+    modes.push(slow.framerate(&format!("{}/1", odd.2)));
+    *engine.device_registry_guard() = registry_with(camera.with_caps_entries(modes));
+    start_at(&engine, resolution, json!({})).await;
+    check_output(&engine, "front", size[0], resolution).await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The encoder dialog offers this camera 480p, because 15 fps cannot be set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_1080p_only_at_15_fps_starts_at_its_480_lines() {
+    if isolated() {
+        starts_beside((1920, 1080, 15), &[(640, 480)], "852x480").await;
+    }
+}
+
+/// The encoder dialog offers this camera 1080p, because 24 fps cannot be set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_720p_only_at_24_fps_starts_at_its_1200_lines() {
+    if isolated() {
+        starts_beside((1280, 720, 24), &[(1600, 1200)], "1920x1080").await;
+    }
+}

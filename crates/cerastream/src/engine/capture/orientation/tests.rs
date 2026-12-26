@@ -247,3 +247,29 @@ fn own_size_is_only_for_a_camera_without_any_standard_size() {
     assert_eq!(own(both.clone(), JPEG, &hd, unknown()), None);
     assert_eq!(own(both, AVC, &hd, unknown()), None);
 }
+
+#[test]
+fn own_size_skips_a_standard_size_without_a_rate_that_can_be_set() {
+    let own = |rows: &[(u32, u32, &str)], size, fps| {
+        let d = camera(rows.iter().map(|&(w, h, r)| entry(JPEG, w, h, r)).collect());
+        own_size(&d, JPEG, &axes(Some(size), fps), |_| {
+            DeliverableModes::Unknown
+        })
+    };
+    let slow = [(1920, 1080, "15/1"), (640, 480, "30/1")];
+    assert_eq!(own(&slow, P480, Some(F30)), Some(at((640, 480), 30)));
+    let film = [(1280, 720, "24/1"), (1600, 1200, "30/1")];
+    assert_eq!(own(&film, P1080, Some(F30)), Some(at((1600, 1200), 30)));
+
+    // With no rate set, the camera sends the size that is set at a rate of its own.
+    assert_eq!(own(&slow, P1080, None), None);
+    assert_eq!(own(&slow, P480, None), Some(at((640, 480), 30)));
+
+    // One rate that can be set is enough, whichever is asked for.
+    let normal = [
+        (1920, 1080, "15/1"),
+        (1920, 1080, "25/1"),
+        (640, 480, "30/1"),
+    ];
+    assert_eq!(own(&normal, P480, Some(F30)), None);
+}
