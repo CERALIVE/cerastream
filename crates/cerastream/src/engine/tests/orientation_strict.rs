@@ -29,6 +29,27 @@ static TOO_FAST: parking_lot::Mutex<Option<(u32, u32)>> = parking_lot::Mutex::ne
 /// One more mode of that camera, at a frame rate that cannot be set.
 static ODD: OnceLock<(u32, u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
+/// The cameras that are unplugged, whatever discovery lists. None of them can be opened.
+static GONE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// What happens as a camera is opened for the given time from now on.
+type AtOpen = (String, usize, Box<dyn FnOnce() + Send>);
+static AT_OPEN: parking_lot::Mutex<Vec<AtOpen>> = parking_lot::Mutex::new(Vec::new());
+
+/// The engine opens the camera `id`: first to check it, then for the program. Whether it is there.
+pub(super) fn opens(id: &str) -> bool {
+    let due = {
+        let mut waiting = AT_OPEN.lock();
+        let own = waiting.iter().position(|(own, ..)| own == id);
+        own.and_then(|at| {
+            waiting[at].1 -= 1;
+            (waiting[at].1 == 0).then(|| waiting.remove(at).2)
+        })
+    };
+    if let Some(happens) = due {
+        happens();
+    }
+    !GONE.lock().iter().any(|own| own == id)
+}
 
 fn rate_of(id: &str) -> u32 {
     let own = REAR_RATE.get().filter(|_| id == "rear");

@@ -346,6 +346,12 @@ pub(in crate::engine) fn relink_refused(sink: &gst::Pad) -> bool {
         .is_some()
 }
 
+/// Test seam: this process builds its layouts with GStreamer's own `compositor`, as a host has no
+/// `rgacompositor`. That one has the same pads, but no presets and no DMABuf.
+#[cfg(test)]
+pub(crate) static SOFTWARE_COMPOSITOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Test seam: this engine's READY trials use `spec` instead of the compositor, as on a platform
 /// that has one.
 #[cfg(test)]
@@ -383,8 +389,15 @@ pub(crate) fn composition_caps(
     let (width, height) = output.size;
     let framerate = output.framerate.fraction();
     let par = cerastream_core::graph::normalization::pixel_aspect(true);
+    let memory = "(memory:DMABuf)";
+    #[cfg(test)]
+    let (memory, format) = if SOFTWARE_COMPOSITOR.load(std::sync::atomic::Ordering::SeqCst) {
+        ("", COMPOSITOR_PIXEL_FORMAT)
+    } else {
+        (memory, format)
+    };
     format!(
-        "video/x-raw(memory:DMABuf),format={format}{par},width={width},height={height},framerate={framerate},interlace-mode=progressive"
+        "video/x-raw{memory},format={format}{par},width={width},height={height},framerate={framerate},interlace-mode=progressive"
     )
 }
 

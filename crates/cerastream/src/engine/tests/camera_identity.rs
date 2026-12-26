@@ -27,7 +27,7 @@ use crate::engine::stream_cameras::StreamCameras;
 use crate::engine::STANDBY_LEG_ID;
 
 #[path = "camera_walk.rs"]
-mod camera_walk;
+pub(super) mod camera_walk;
 #[path = "change_presence.rs"]
 mod change_presence;
 #[path = "closed_camera.rs"]
