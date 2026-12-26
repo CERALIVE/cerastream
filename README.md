@@ -35,6 +35,9 @@ old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
 If the engine is just reopening a lost second camera, your choice goes first: it
 ends that attempt, which can take up to two more seconds.
+If you change settings just after Start, the engine checks the camera on
+air before replacing it. Once the video passes that check, the engine can
+restore the previous settings if the new connection fails.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. That includes
 unplugging it in the middle of a settings change: if its own microphone was in

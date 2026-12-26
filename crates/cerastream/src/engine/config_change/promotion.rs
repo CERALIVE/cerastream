@@ -63,6 +63,14 @@ impl Engine {
         let due = Instant::now() + deadlines.gate();
         loop {
             self.confirm_live_candidate();
+            #[cfg(test)]
+            {
+                let barrier = self.rollback_proof_barrier.lock().take();
+                if let Some((entered, resume)) = barrier {
+                    entered.send(()).expect("rollback proof observer");
+                    resume.await.expect("resume rollback proof");
+                }
+            }
             if self.known_good.lock().confirmed_target().is_some() {
                 return Ok(());
             }
