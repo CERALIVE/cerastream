@@ -13,7 +13,9 @@ at an exact endpoint. In a 720p30 stream, a 720p camera offering 5 to 20 fps
 opens at 20 fps. A camera offering only 852x480 at 5 to 60 fps opens at
 852x480 at 30 fps. A list of 5 and 60 fps does not include 30 fps.
 
-The inset route keeps the stream settings. Start, a live swap and a rejoin
+The inset route keeps the resolved stream settings, including the default
+size when none was saved. The primary still gets the original request.
+Start, a live swap and a rejoin
 choose from the current camera's modes, not the previous camera's choice.
 If every mode is larger or faster, the nearest one can take more capture
 bandwidth. No listed mode means the probe still decides readiness.

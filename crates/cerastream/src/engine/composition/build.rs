@@ -55,7 +55,7 @@ impl Engine {
             out_caps: &secondary_caps,
             intent: CaptureIntent::Auto,
             selected: None,
-            overrides: &resolved.requested,
+            overrides: &resolved.overrides,
             plan: self.plan,
             video: resolved.video,
             input_mode: None,

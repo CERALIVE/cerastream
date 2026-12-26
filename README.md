@@ -58,7 +58,8 @@ or H.265 camera, and so does each attempt to bring a lost one back. Switching th
 second camera of a live layout opens one and closes the other. The device list
 keeps each camera meanwhile, unless it is unplugged or replaced by another.
 The second camera uses a size and rate it offers. For example, a camera
-limited to 20 fps can appear in a 30 fps stream.
+limited to 20 fps can appear in a 30 fps stream. If you leave the size
+unset, the engine uses the stream's default size to choose the second camera's mode.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical

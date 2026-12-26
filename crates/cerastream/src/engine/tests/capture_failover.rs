@@ -1213,6 +1213,66 @@ fn standby_never_counts_as_a_live_capture_leg() {
 }
 
 #[test]
+fn composition_secondary_uses_the_default_size_with_or_without_orientation() {
+    use super::session::resolve_session_encode_with_audio_backend;
+    use cerastream_core::config::AudioBackend;
+    use cerastream_ipc::messages::SourceOrientation;
+
+    let primary = camera("primary", "image/jpeg", Resolution::P1080, "60/1");
+    let secondary = camera("secondary", "image/jpeg", Resolution::P1080, "30/1");
+    let engine = fake_engine(vec![primary.clone(), secondary.clone()], None);
+    let config = CompositionConfig {
+        rect: None,
+        secondary_input_id: "secondary".into(),
+        layout: CompositionLayout::PipTopRight,
+        alpha: None,
+    };
+    let requests = [None, Some(SourceOrientation::Landscape)].map(|orientation| {
+        let mut params = request("primary");
+        params.composition = Some(config.clone());
+        params.resolution = None;
+        params.framerate = Some(60.);
+        params.source_orientation = orientation;
+        engine.prepare_orientation(&mut params).unwrap();
+        let resolved = resolve_session_encode_with_audio_backend(
+            HardwareKind::Generic,
+            &params,
+            AudioBackend::Alsa,
+            Some(&primary),
+        )
+        .unwrap();
+        assert_eq!(resolved.requested.resolution, None);
+        assert_eq!(resolved.overrides.resolution, Some(Resolution::P1080));
+        assert_eq!(resolved.requested.camera.is_some(), orientation.is_some());
+        let selection = CompositionSelection {
+            primary: primary.clone(),
+            secondary: secondary.clone(),
+        };
+        let pipeline = gstreamer::Pipeline::new();
+        let compositor = gstreamer::ElementFactory::make("fallbackswitch")
+            .build()
+            .unwrap();
+        pipeline.add(&compositor).unwrap();
+        let inputs = engine
+            .build_composition_inputs(&pipeline, compositor, &config, selection, &resolved, None)
+            .unwrap();
+        let route = inputs.rebind.snapshot_build("secondary").unwrap();
+        let build = route.leg_build().secondary_build(&secondary);
+        let graph = capture_leg_spec(&build.leg_build(), &secondary).unwrap();
+        graph
+            .elements
+            .iter()
+            .find_map(|e| e.prop_value("caps"))
+            .unwrap()
+            .to_owned()
+    });
+    assert_eq!(
+        requests,
+        ["image/jpeg,width=1920,height=1080,framerate=30/1"; 2]
+    );
+}
+
+#[test]
 fn composition_secondary_uses_a_mode_the_camera_offers() {
     gstreamer::init().unwrap();
     let primary = camera("primary", "image/jpeg", Resolution::P720, "30/1");
