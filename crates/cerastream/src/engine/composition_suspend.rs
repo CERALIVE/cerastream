@@ -171,9 +171,14 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+pub(super) fn composition_suspend_tick_at(inner: &mut Inner, now: Instant) -> Option<Event> {
+    composition_suspend_tick_locked(inner, now)
+}
+
 /// The lock-held half of the tick, split out so the decision logic is
 /// reachable directly against a fake `Inner` in tests without a full `Engine`.
-pub(super) fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
+fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
     let snapshot = build_snapshot(inner);
 
     if failed_resume_recovery(&snapshot) {

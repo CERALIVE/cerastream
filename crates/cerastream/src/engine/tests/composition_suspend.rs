@@ -30,7 +30,7 @@ use super::capture_rebind::CaptureRebindCtx;
 use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSession;
 use super::composition_suspend::{
-    composition_suspend_tick_locked, MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS,
+    composition_suspend_tick_at, MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS,
 };
 use super::intent::Suspension;
 use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
@@ -197,7 +197,7 @@ fn a_primary_flapping_inside_the_dwell_does_not_resume() {
     let engine = suspended_engine_with_primary(committed);
     for elapsed_ms in [500, 2_999] {
         let now = committed + Duration::from_millis(elapsed_ms);
-        assert!(composition_suspend_tick_locked(&mut engine.inner.lock(), now).is_none());
+        assert!(composition_suspend_tick_at(&mut engine.inner.lock(), now).is_none());
         assert_eq!(
             pending_kind(&engine),
             None,
@@ -205,7 +205,7 @@ fn a_primary_flapping_inside_the_dwell_does_not_resume() {
         );
     }
     let stable = committed + Duration::from_secs(3);
-    assert!(composition_suspend_tick_locked(&mut engine.inner.lock(), stable).is_none());
+    assert!(composition_suspend_tick_at(&mut engine.inner.lock(), stable).is_none());
     assert_eq!(pending_kind(&engine), Some(TransitionKind::Resume));
 }
 
