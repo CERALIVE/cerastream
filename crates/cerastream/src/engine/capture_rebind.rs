@@ -131,7 +131,7 @@ pub(super) enum ProbedCaptureLeg {
 pub(super) struct SplicedCapture {
     pub causes: Vec<CaptureCauseEntry>,
     pub codecs: BTreeMap<String, String>,
-    /// The picked camera, if it is open only like a backup ([`Engine::opens_as_before`]).
+    /// The picked camera, if it is open only like a backup ([`Engine::opens_in_its_own_mode`]).
     pub stands_in: Option<String>,
 }
 
@@ -671,9 +671,8 @@ impl Engine {
                     device.id
                 ),
             }
-            if tries.is_empty() && !as_backup && origin == StartOrigin::Internal {
-                let mut cameras = devices.iter();
-                if let Some(own) = cameras.find(|own| self.opens_as_before(build, own, legs)) {
+            if tries.is_empty() && !as_backup {
+                if let Some(own) = self.opens_in_its_own_mode(origin, build, devices, legs) {
                     outcomes.retain(|outcome| outcome.id != own.id);
                     tries.push_back((own, true));
                 }
