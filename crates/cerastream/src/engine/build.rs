@@ -167,6 +167,12 @@ fn realized_program_elements(
     Ok((encoder, sink))
 }
 
+fn realized_program_mux(pipeline: &gst::Pipeline) -> Result<gst::Element, EngineError> {
+    pipeline
+        .by_name("mux")
+        .ok_or_else(|| EngineError::Internal("realized graph has no program mux".to_string()))
+}
+
 /// The two test pictures play only while they are wanted ([`super::pattern`]). Black, the
 /// passive standby leg, always follows the pipeline: a program that lost its last camera has
 /// to show it at once. `session_switch.rs::switchable_leg` keeps it out of every operator
@@ -557,9 +563,7 @@ impl Engine {
         let (encoder, appsink) = realized_program_elements(&realized)?;
         let mut picture = super::launch_watch::Picture::bind(&pipeline, video)?;
         drop(realized);
-        let mux = pipeline.by_name("mux").ok_or_else(|| {
-            EngineError::Internal("realized graph has no program mux".to_string())
-        })?;
+        let mux = realized_program_mux(&pipeline)?;
 
         let mut srt = None;
         let out_caps = leg_output_caps(output, self.platform);
