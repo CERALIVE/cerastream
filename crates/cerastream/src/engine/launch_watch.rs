@@ -45,6 +45,8 @@ struct Input {
 pub(super) struct State {
     inputs: BTreeMap<Open, Input>,
     pub(super) ended: bool,
+    /// A source outside the selector (notably passthrough) ended this graph.
+    pub(super) failed_camera: Option<String>,
     pub(super) retired: bool,
     pub(super) missed: bool,
     pub(super) strict: bool,

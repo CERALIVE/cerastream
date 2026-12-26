@@ -453,10 +453,11 @@ impl Engine {
                         })
                 };
                 let limit = || {
-                    owner.map_or_else(
+                    let due = owner.map_or_else(
                         || Instant::now() + START_PROBE_TIMEOUT,
                         |owner| owner.deadline(START_PROBE_TIMEOUT),
-                    )
+                    );
+                    self.inner.lock().rebuild.limit(due)
                 };
                 let check = |deadline, give_up| {
                     super::capture::probe_start_leg(&spec, owner, &cancelled, deadline, give_up)

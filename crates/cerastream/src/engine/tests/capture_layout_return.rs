@@ -427,6 +427,60 @@ fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
 }
 
 #[test]
+fn a_secondary_error_during_rollback_allows_one_handoff_to_the_primary() {
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let (params, source) = {
+        let mut inner = engine.inner.lock();
+        inner.rebuild = Rebuild::replacing(&inner);
+        inner.rebuild.restoring = true;
+        let session = inner.session.as_ref().unwrap();
+        let inset = session.legs.iter().find(|leg| leg.id == "b-cam").unwrap();
+        (
+            inner.current_params.clone().unwrap(),
+            inset.elements[0].clone(),
+        )
+    };
+    gst::element_error!(source, gst::ResourceError::OpenRead, ("inset unplugged"));
+    let error = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .rollback_camera_error()
+        .expect("the second camera ended the layout");
+    let replacement = engine.stand_in_for_rollback(&params, Some(&error)).unwrap();
+    assert_eq!(replacement.input_id.as_deref(), Some("a-cam"));
+    assert!(replacement.composition.is_none());
+    assert!(engine
+        .stand_in_for_rollback(&params, Some(&error))
+        .is_none());
+}
+
+#[test]
+fn a_layout_rollback_never_treats_a_reported_primary_loss_as_inset_only() {
+    use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry};
+
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let params = engine.known_good_confirmed().unwrap();
+    engine.inner.lock().rebuild.restoring = true;
+    // The opens failed before discovery removed either camera.
+    let error = EngineError::CaptureUnavailable {
+        message: "both cameras unplugged".into(),
+        capture_causes: ["b-cam", "a-cam"]
+            .map(|id| CaptureCauseEntry {
+                device: id.into(),
+                cause: CaptureCause::NoSignal,
+            })
+            .into(),
+    };
+    let replacement = engine.stand_in_for_rollback(&params, Some(&error)).unwrap();
+    assert_eq!(replacement.input_id.as_deref(), Some("b-cam"));
+}
+
+#[test]
 fn rollback_without_either_layout_camera_returns_to_the_secondary() {
     let mut matrix = layout();
     let third = camera("0-third", "image/jpeg");

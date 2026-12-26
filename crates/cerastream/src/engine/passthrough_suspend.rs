@@ -59,7 +59,7 @@ impl Engine {
     /// What a rollback runs once `failed` says the camera `params` need is gone: the stream
     /// the live loss of that camera falls back to, from which the same ticks resume `params`.
     /// Only passthrough and picture-in-picture need one. Any other stream stands by itself.
-    fn stand_in_for_rollback(
+    pub(super) fn stand_in_for_rollback(
         &self,
         params: &StartParams,
         failed: Option<&EngineError>,
@@ -75,7 +75,7 @@ impl Engine {
         });
         let available = missing_inset.then(|| self.build_cameras());
         let mut inner = self.inner.lock();
-        if !inner.rebuild.restoring {
+        if !inner.rebuild.restoring || inner.rebuild.stood_in {
             return None;
         }
         let stand_in = if params.composition.is_some() {
@@ -83,9 +83,13 @@ impl Engine {
                 .input_id
                 .as_deref()
                 .or_else(|| inner.rebuild.cameras.pick().map(|own| own.id()));
-            let present = available
-                .as_ref()
-                .and_then(|rows| rows.iter().find(|row| Some(row.id.as_str()) == primary));
+            // An open can fail before discovery removes the camera.
+            let present = available.as_ref().and_then(|rows| {
+                rows.iter().find(|row| {
+                    Some(row.id.as_str()) == primary
+                        && !capture_causes.iter().any(|entry| entry.device == row.id)
+                })
+            });
             if let Some(camera) = present {
                 // Keep a switching graph so the inset can rejoin.
                 let mut alone = without_passthrough(params);

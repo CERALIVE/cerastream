@@ -64,6 +64,11 @@ Its stability timer starts when it opens. If both cameras are absent,
 keep the second as the return target so it can replace a backup after
 the normal three-second wait. Resume still requires both cameras.
 
+An error from the second camera can also end the layout while it opens
+or before rollback is confirmed. Keep the failing camera's ID for the
+single handoff within the original deadline. If both cameras report a
+failure, a stale discovery entry does not make the main camera available.
+
 A pick goes before a rejoin. Both need `sink_1`, and requesting a compositor pad
 a second time returns an invalid object. So `prepare_composition_secondary` takes
 the session's `InputSlot` alone (`InputSlot::pick`), where a rejoin only shares it.
