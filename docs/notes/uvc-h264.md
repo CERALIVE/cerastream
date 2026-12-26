@@ -26,12 +26,12 @@ states **VERDICT: NOT-VIABLE** and recommends:
 
 ## Package contract
 
-The engine has a hard `Depends: gstreamer1.0-libuvcsrc`, not Recommends. The
+The engine has a hard `Depends: gstreamer1.0-libuvcsrc (>> 2026.9.0)`, not Recommends. The
 standard image stages this first-party package independently of its REPOS list.
 It carries the single plugin binary and pinned libuvc; cerastream must not bundle
 a second copy. The producer provides/replaces the old Debian name so existing
-engine packages remain satisfiable. Release this new dependency only after the
-new-name package is published and served. See [packaging](../../packaging/README.md).
+engine packages remain satisfiable. Release the engine only after a plugin newer
+than 2026.9.0 is published and served. See [packaging](../../packaging/README.md).
 
 Aliases preserve existing golden fixtures. Changing the preferred engine factory
 requires separately updating and testing admission; registration alone does not

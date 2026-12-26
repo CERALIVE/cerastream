@@ -94,7 +94,7 @@ checks `cerastream --version` plus `gst-inspect-1.0` for `fallbackswitch`,
 source package is absent from Debian and irrelevant to these load-only checks, so it
 is the intentionally ignored first-party dependency.
 
-Then, in the order the fpm call declares them: `gstreamer1.0-libuvcsrc`,
+Then, in the order the fpm call declares them: `gstreamer1.0-libuvcsrc (>> 2026.9.0)`,
 `libsrt1.5-ceralive`, `libgstreamer1.0-0`,
 `libgstreamer-plugins-base1.0-0`, `gstreamer1.0-plugins-base`, `-good`, `-bad`
 (`rtmp2sink`, `mpegtsmux`, plus `webrtcbin`/`dtls`/`srtp` for the WebRTC preview
@@ -126,7 +126,12 @@ own pinned `libuvc` fork) resolved from apt.ceralive.tv at app-layer install; it
 deliberately **not** bundled into this `.deb` — bundling would duplicate the standalone
 plugin `.so` + `libuvc.so` and cause a dpkg file-conflict.
 
-Publish and serve the canonical package before releasing this dependency change.
+The plugin must be newer than 2026.9.0. With that release, a start on a camera that
+answers nothing never returns. `package-contract.sh` checks that the package refuses it
+and still accepts test packages built from the plugin's main (`2026.9.0+<label>`). A
+package versioned `0.0.0`, as the plugin's own pull request builds are, is refused too.
+
+Publish and serve a newer plugin before releasing an engine with this dependency.
 The producer provides/replaces the old package name for existing engine packages.
 Runtime factory aliases and persisted pipeline IDs are unchanged by this rename.
 

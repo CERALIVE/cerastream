@@ -400,7 +400,10 @@ jobs:
           # source element is named by its published Debian package name
           # `gstreamer1.0-libuvcsrc` (the GStreamer-plugin convention emitted by
           # gstlibuvcsrc's publish-release.yml — NOT the repo name, which no
-          # package provides) + the GStreamer runtime the live graph needs: -bad
+          # package provides), and only newer than 2026.9.0: with that plugin, a start
+          # on a camera that answers nothing never returns. `>>` still accepts test
+          # packages of the plugin's main (2026.9.0+<label>).
+          # Then the GStreamer runtime the live graph needs: -bad
           # (rtmp2sink, mpegtsmux), -ugly (x264enc generic path). NOT
           # gstreamer1.0-plugins-rs (absent in the target suite; the fallbackswitch .so is
           # bundled above). The engine dynamically links libsrt.so.1.5 (ADR-0001), so
@@ -416,7 +419,7 @@ jobs:
             --url "https://github.com/CERALIVE/cerastream" \
             --license "GPL-3.0-or-later" \
             --depends "libc6 (>= ${GLIBC_FLOOR})" \
-            --depends "gstreamer1.0-libuvcsrc" \
+            --depends "gstreamer1.0-libuvcsrc (>> 2026.9.0)" \
             --depends "libsrt1.5-ceralive" \
             --depends "libgstreamer1.0-0" \
             --depends "libgstreamer-plugins-base1.0-0" \
