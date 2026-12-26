@@ -105,6 +105,7 @@ mod camera {
             )
             .unwrap();
             match_feed::silence(&pad);
+            delayed_pcr::pace(&pad);
             bin.add_pad(&pad).unwrap();
         }
     }

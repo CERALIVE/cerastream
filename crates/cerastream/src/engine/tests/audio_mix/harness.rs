@@ -154,14 +154,50 @@ impl Harness {
     }
 
     pub fn delayed_camera(config: Value) -> Self {
-        gst::init().unwrap();
-        let clock = gst::glib::Object::new::<FixtureClock>();
-        let harness = Self::build(config, false, Some(clock.clone().upcast()));
+        let (harness, clock) = Self::on_fixture_clock(config);
         let volume = harness.pipeline.by_name("a_in_vol_1").unwrap();
         // The leg's switch fails over once it is 200 ms late.
         let late = gst::ClockTime::from_mseconds(100);
         clock.follow(&volume.static_pad("sink").unwrap(), late);
         harness
+    }
+
+    /// A mix whose clock waits for the sound of the first leg, so that a busy computer cannot
+    /// make it late. Neither the leg's switch nor the mixer of Track 1 then leaves any out.
+    pub fn first_leg_on_time(config: Value) -> Self {
+        let (harness, clock) = Self::on_fixture_clock(config);
+        let start = clock.time();
+        harness.pipeline.set_start_time(gst::ClockTime::NONE);
+        harness.pipeline.set_base_time(start);
+        // The switch holds each packet until 21 ms after its start, and only then takes the
+        // next one. It drops one that comes later than that after its own start.
+        let late = gst::ClockTime::from_mseconds(16);
+        clock.follow_from(start, &harness.first_switch_input(), late);
+        // The mixer goes on without a packet 41 ms after its start.
+        let late = gst::ClockTime::from_mseconds(30);
+        let queue = harness.pipeline.by_name("a_in_queue_0_1").unwrap();
+        clock.follow_from(start, &queue.static_pad("src").unwrap(), late);
+        harness
+    }
+
+    fn on_fixture_clock(config: Value) -> (Self, FixtureClock) {
+        gst::init().unwrap();
+        let clock = gst::glib::Object::new::<FixtureClock>();
+        let harness = Self::build(config, false, Some(clock.clone().upcast()));
+        (harness, clock)
+    }
+
+    /// Where the first device that was opened enters its switch.
+    fn first_switch_input(&self) -> gst::Pad {
+        let mut bin = self.sources.lock()[0].1.parent();
+        while let Some(at) = bin.and_downcast::<gst::Bin>() {
+            let mut switches = at.iterate_all_by_element_factory_name("fallbackswitch");
+            if let Ok(Some(switch)) = switches.next() {
+                return switch.static_pad("sink_0").unwrap();
+            }
+            bin = at.parent();
+        }
+        panic!("a capture without a switch");
     }
 
     /// A mix whose program comes from a network source.
