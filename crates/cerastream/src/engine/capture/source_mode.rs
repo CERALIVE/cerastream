@@ -3,6 +3,7 @@ use cerastream_core::graph::{Framerate, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 
 use super::orientation::{fraction, lacks_standard_sizes, ExactMode};
+use crate::engine::preview_publish::spelled_out;
 
 pub(crate) const FRAMERATES_DESCENDING: [Framerate; 6] = [
     Framerate::F60,
@@ -147,6 +148,7 @@ pub(crate) fn best_own_mode(
     bars: bool,
 ) -> Option<ExactMode> {
     let session = at_any_rate(session);
+    let device = &spelled_out(device);
     if resolve_source_mode(device, media_type, &session).class != SourceModeClass::Unusable {
         return None;
     }
@@ -193,6 +195,7 @@ pub(crate) fn lacks_mode(
     bars: bool,
 ) -> bool {
     let (width, height) = size.dims();
+    let device = &spelled_out(device);
     let any_size = bars && lacks_standard_sizes(device, media_type);
     let entries = device.caps_entries.iter();
     let mut modes = entries
@@ -319,6 +322,41 @@ mod tests {
             assert_eq!(mode.map(|mode| mode.size), own, "{case}");
             let lacks_it = lacks_mode(camera, JPEG, Resolution::P720, None, bars);
             assert_eq!(lacks_it, lacks, "{case}");
+        }
+    }
+
+    /// Some drivers give only the lowest and the highest rate. The camera can send any between them.
+    #[test]
+    fn a_range_of_rates_holds_every_rate_between_its_ends() {
+        const JPEG: &str = "image/jpeg";
+        gstreamer::init().unwrap();
+        let ranged = |(w, h), rates: &str| {
+            let caps = format!("{JPEG},width={w},height={h},framerate=[{rates}]");
+            let caps: gstreamer::Caps = caps.parse().unwrap();
+            DiscoveredDevice::video("camera", "Camera").with_probed_caps(&caps)
+        };
+        let (hd, full) = ((1280, 720), (1920, 1080));
+        let f30 = Some(Framerate::F30);
+        for (size, rates, own, lacks_the_rate) in [
+            (hd, "5/1,60/1", None, false),
+            (hd, "0/1,2147483647/1", None, false),
+            (hd, "50/1,60/1", Some((50, 1)), true),
+            (full, "5/1,60/1", Some((30, 1)), false),
+            (full, "0/1,2147483647/1", Some((30, 1)), false),
+        ] {
+            let case = format!("{size:?} at {rates}");
+            let camera = ranged(size, rates);
+            let session = session(Resolution::P720, Framerate::F30);
+            let mode = best_own_mode(&camera, JPEG, &session, true);
+            let own = own.map(|rate| ExactMode { size, rate });
+            assert_eq!(mode, own, "{case}");
+            let set = if size == hd {
+                Resolution::P720
+            } else {
+                Resolution::P1080
+            };
+            let lacks = lacks_mode(&camera, JPEG, set, f30, true);
+            assert_eq!(lacks, lacks_the_rate, "{case}");
         }
     }
 

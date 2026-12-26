@@ -302,6 +302,31 @@ async fn a_camera_with_a_single_mode_is_reopened_in_it() {
     assert_eq!(asked, [own(30), own(60)]);
 }
 
+/// The driver of the front camera gives a range of rates. The set one is within it, so the stream
+/// goes back to the camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_back_to_a_camera_with_a_range_of_rates() {
+    fn ranged(id: &str, w: u32, h: u32, fps: &str) -> DiscoveredDevice {
+        if id != "front" {
+            return device(id, w, h, fps);
+        }
+        let caps = format!("image/jpeg,width={w},height={h},framerate=[5/1,60/1]");
+        let caps: gst::Caps = caps.parse().unwrap();
+        DiscoveredDevice::video(id, id).with_probed_caps(&caps)
+    }
+    let fixture = Fixture::new();
+    let transport = Arc::new(StubTransport);
+    let backup = Backup::live(&fixture, true, false, true, transport, ranged).await;
+    let since = backup.lose_front();
+    let engine = &backup.engine;
+    engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    run_pending(engine).await;
+    backup.check("rear", "720x1280", 30);
+    backup.restore(false).await;
+    backup.check("front", "1080x1920", 30);
+    backup.engine.stop(None).await.unwrap();
+}
+
 fn refuse_primary_build(backup: &Backup) {
     let fail = AtomicBool::new(true);
     backup

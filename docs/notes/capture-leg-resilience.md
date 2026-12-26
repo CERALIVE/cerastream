@@ -1363,6 +1363,8 @@ camera that can stand in is used. In all these cases the class stays `Unusable`,
 reports the real size. So the picked camera also opens beside the smaller or slower backup
 that a stream adapted to, where it counts as a backup, and the stream goes back to it. With
 an older converter, which adds no bars, only a preset size is opened.
+Some drivers give only the lowest and the highest rate. Such a range counts as every preset
+rate in it (`spelled_out`).
 `CaptureLegBuild::per_device`
 applies BOTH axes to every NON-selected capture leg at start and at rejoin
 (`capture_rebind.rs` recomputes the verdict from the freshly returned device and
