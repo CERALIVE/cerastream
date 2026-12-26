@@ -40,9 +40,8 @@ impl Receiver {
     }
 }
 
-/// Holds each picture of the stream until the receiver has the ones before it. At 100 Mb/s the
-/// ring holds 50 ms, one and a half pictures, and a busy computer can keep the sender from
-/// running for longer than that.
+/// Holds each picture of the stream until the receiver has the ones before it. The ring keeps
+/// no more than its window for the sender, and a busy computer can keep that from running.
 pub(super) fn pace(camera: &gst::GhostPad) {
     let Some(receiver) = RECEIVER.lock().clone() else {
         return;

@@ -657,6 +657,11 @@ ABSOLUTE CAP = 64 MiB
 - **The 64 MiB cap is a safety net, not an operating limit.** It binds only above
   `64 MiB × 8 ÷ (8 s × 1.25) ≈ 53.7 Mbps`, far outside CeraLive's 4–12 Mbps range.
   At the worst in-range configuration (8 s, 12 Mbps) the formula yields 15 MB.
+- **Passthrough (2026-12-26): the window and the cap are the only bounds.** The
+  camera sets the rate and ignores `max_configured_bitrate`, so the formula does not
+  describe it: with 2 Mbps set, a 20 Mbps camera kept 250 ms instead of 2 s. The ring
+  still preallocates the formula's budget and allocates the rest as media fills it.
+  At 2 s that is about 5 MB for 20 Mbps and 25 MB for 100 Mbps.
 
 ### 6.2 What the window holds
 
@@ -697,6 +702,7 @@ To convert latency to chunks, take the highest of the current configured
 ceiling and the ceilings recorded for retained, replayable sent chunks.
 This preserves the margin across a live reduction until the older media
 leaves the replay window. Temporary standby clamps do not change the budget.
+For passthrough, use the rate of the retained, replayable sent chunks instead.
 
 The margin exists because a packet can leave the send buffer and still be dropped by
 the receiver's playout deadline; it cannot be distinguished from the sender side. At
@@ -740,6 +746,12 @@ Skip-to-live is a **single atomic operation on the deque** — clear + set the
 discontinuity flag under one lock acquisition. There is no intermediate state in
 which the deque is half-cleared or the flag is set without the clear having
 happened.
+
+**Repeated media (2026-12-26).** At the shipped 2 s latency a rewind (§6.4) starts at
+the edge of the window, so its first chunks age out within milliseconds and the rule
+above would discard the whole replay and everything produced during the outage.
+Repeated chunks that are too old are passed over instead and marked as one gap. The
+rule applies to what has never been sent.
 
 #### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
 
