@@ -87,6 +87,20 @@ async fn pending(
     (block, task)
 }
 
+#[test]
+fn teardown_closes_a_locked_pattern_left_ready_by_a_failed_open() {
+    let matrix = two_cameras("a-cam");
+    let elements = chain(&matrix.engine, "a");
+    // A failed PAUSED transition can roll even locked children back to READY.
+    for element in &elements {
+        element.set_state(gst::State::Ready).unwrap();
+    }
+    drop(matrix);
+    for element in elements {
+        assert_eq!(element.current_state(), gst::State::Null, "{element:?}");
+    }
+}
+
 #[tokio::test]
 async fn only_the_selected_pattern_runs_and_black_stays_hot() {
     let mut matrix = two_cameras("a-cam");

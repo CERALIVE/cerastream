@@ -72,8 +72,9 @@ standby accounting. Restore the saved bitrate bounds on a successful exit.
 A camera can fail after its probe, even after playback starts but before
 rollback is confirmed. A failure from the selected source counts even
 while the kernel still lists it. Release the failed graph before building
-its replacement. Keep the original pick. Both graphs, their handoff and
-the program check share one rollback deadline.
+its replacement. If the backup also fails at open, select again from the
+remaining cameras or use black standby. Keep the original pick. All graphs,
+their handoffs and the program check share one rollback deadline.
 
 Start processes pending losses before it commits. Losing an unused input
 does not revoke the chosen camera or start a shorter wait. Only a cut to

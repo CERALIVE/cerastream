@@ -61,7 +61,9 @@ time to start. If the camera on air fails during Apply or rollback, the
 stream can show black while an open backup warms up. The engine checks
 the backup's video and the send result within the original time limit.
 If the picked camera disconnects while the engine restores your settings,
-a backup or black standby carries the stream until that camera returns.
+the engine switches to a backup. If that camera also disconnects as it
+opens, the next working camera takes over. With none left, the stream
+stays on black standby until a camera returns.
 A settings change that restarts the stream closes and reopens a USB H.264
 or H.265 camera, and so does each attempt to bring a lost one back. Switching the
 second camera of a live layout opens one and closes the other. The device list
