@@ -1379,13 +1379,21 @@ HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
 
 A small backup that opens must not make a change stick that the operator's camera can
 never play. If that camera does not list the size a change sets, and no open backup has
-exactly that size, the change is undone (`refuse_a_size_no_camera_has`), whichever of
+exactly that size, the change is undone (`refuse_what_no_camera_has`), whichever of
 them is on air. A backup with 1080p and 640x480 would open at 640x480 for 480p, and the
 operator's camera would stay closed although it works. A camera with only 4:3 sizes
 lacks none: it opens whatever is set. An open camera counts as having the size only if it was
 asked for exactly that. The operator's own can be open in another mode, because it stands in or
 is back under a number that the settings do not name. A change that leaves the size alone is
 never refused for it.
+
+A frame rate that no camera has is undone too. Otherwise a backup that lacks it as well would take the
+place of the operator's camera, and keep it. A backup counts as having the rate if it is opened at it,
+at whatever size (`CaptureLegBuild::needs_another_rate`), also if its driver gives a range and the rate is
+within that. The change is not undone if the operator's camera lacked what was set before as well: it stands
+in then, and another rate costs it nothing. Only a change of the rate itself counts (`Rebuild::rerated`). A
+stream that adapted to a backup can run at another rate than the one that is set, and changing any other
+setting there is no reason to look at it.
 
 If a backup does have the new size, it goes on air. The picked camera is asked for that size too.
 If it lists no such mode and refuses, it is opened beside the backup like a backup, in the best
@@ -1465,8 +1473,8 @@ the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
 On its return that camera is opened like any backup, within the size and rate of the
 adapted stream, or at its nearest larger or faster mode if it has none there. Its picture is
-then scaled down or retimed until the stream goes back to it. If it does not have the size
-and rate that are set, as after a change while it was away, it stays open as a backup and no
+then scaled down or retimed until the stream goes back to it. If it does not have the format,
+size or rate that is set, as after a change while it was away, it stays open as a backup and no
 return is tried: each would fail and interrupt the stream (`Session::lacks_what_sets`).
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
@@ -1480,7 +1488,8 @@ clear the rejoin roster.
 A change to an adapted stream is for the backup, which is asked for its own mode and what the change
 sets. If the backup lacks that and the picked camera is open and has it, the change is for that one
 (`Session::only_the_pick_has`). The stream then goes back to it at once, with all that the operator
-set. If it refuses, the backup covers for it as in any change.
+set. For example, a change to 1080p and H.264 together goes to the picked camera if it can
+send that mode and the backup only has MJPEG. If it refuses, the backup covers for it as in any change.
 
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws a queued quality adaptation, including one already
