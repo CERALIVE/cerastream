@@ -1465,8 +1465,8 @@ the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
 On its return that camera is opened like any backup, within the size and rate of the
 adapted stream, or at its nearest larger or faster mode if it has none there. Its picture is
-then scaled down or retimed until the stream goes back to it. If it does not have the size
-and rate that are set, as after a change while it was away, it stays open as a backup and no
+then scaled down or retimed until the stream goes back to it. If it does not have the format,
+size or rate that is set, as after a change while it was away, it stays open as a backup and no
 return is tried: each would fail and interrupt the stream (`Session::lacks_what_sets`).
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
@@ -1480,7 +1480,8 @@ clear the rejoin roster.
 A change to an adapted stream is for the backup, which is asked for its own mode and what the change
 sets. If the backup lacks that and the picked camera is open and has it, the change is for that one
 (`Session::only_the_pick_has`). The stream then goes back to it at once, with all that the operator
-set. If it refuses, the backup covers for it as in any change.
+set. For example, a change to 1080p and H.264 together goes to the picked camera if it can
+send that mode and the backup only has MJPEG. If it refuses, the backup covers for it as in any change.
 
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws a queued quality adaptation, including one already
