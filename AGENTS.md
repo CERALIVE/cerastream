@@ -45,7 +45,8 @@ Read the [contracts](docs/agents/README.md) and [first map, picture, standby and
 before editing. While the switch is guarded, admit only frames stamped by the
 selected camera open. Previously admitted
 frames can finish but cannot prove a new choice. Never report an unconfirmed
-picture change as applied or reverted.
+picture change as applied or reverted. Keep a camera that passes Apply's
+live check available for rollback even before the first supervision tick.
 
 Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
 qualification limits and specialist contracts. Start here by subsystem:

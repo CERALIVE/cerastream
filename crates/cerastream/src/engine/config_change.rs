@@ -493,8 +493,8 @@ impl Engine {
         let Some(route) = route else {
             return self.known_good.lock().confirmed_target();
         };
-        // A camera may already be delivering before the first supervision tick.
-        // Apply owns lifecycle here, so sample it before retiring its graph.
+        // A camera can prove itself after the promotion check in require_camera_rollback.
+        // In that case there is no saved target to reuse. Keep the live route for this Apply.
         let confirmed = self.known_good.lock().confirmed_target();
         if route.unconfirmed {
             return confirmed;
@@ -504,7 +504,7 @@ impl Engine {
         if inner.adapted_backup().is_none()
             && confirmed
                 .as_ref()
-                .is_none_or(|good| good.params == previous)
+                .is_some_and(|good| good.params == previous)
         {
             return confirmed;
         }
