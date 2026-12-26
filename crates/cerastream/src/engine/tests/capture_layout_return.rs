@@ -427,6 +427,24 @@ fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
 }
 
 #[test]
+fn the_inset_returns_after_the_main_camera_drops_later_than_rollback() {
+    let mut matrix = layout();
+    let third = camera("0-third", "image/jpeg");
+    rebuild_without_secondary(&matrix, vec![third.clone(), first("a-cam")], "a-cam");
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+
+    matrix.registry(vec![third.clone()]);
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam", "b-cam"]);
+    let (start, clock) = matrix.clock();
+    matrix.registry(vec![third, second("b-renumbered")]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam"]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
+    matrix.checkpoint(CaptureState::Degraded, "b-renumbered", &["a-cam"]);
+    assert!(settled(&matrix).is_none());
+}
+
+#[test]
 fn a_secondary_error_during_rollback_allows_one_handoff_to_the_primary() {
     let matrix = layout();
     let engine = &matrix.engine;
