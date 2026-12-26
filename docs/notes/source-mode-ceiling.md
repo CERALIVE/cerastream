@@ -23,7 +23,8 @@ dual-format camera's H.264 rates cannot select an MJPEG source mode.
 
 Only the composition **secondary** applies both selected axes to its source
 `Overrides`. The primary and `composition_caps` output retain the session's
-exact resolution and rate. The result is calculated without GStreamer or I/O;
+exact resolution and rate. A selected camera with none of the preset sizes is
+[opened at its own](../adr/schema.md#camera-own-size). The result is calculated without GStreamer or I/O;
 actual source readiness still belongs to the capture probe. Host tests include
 all 30 resolution/rate request pairs across three ladders, exact and unusable
 controls, and a strict-inequality mutation. No additional board qualification

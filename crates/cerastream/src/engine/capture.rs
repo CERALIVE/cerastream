@@ -834,13 +834,15 @@ pub(crate) fn capture_leg_spec(
     device: &DiscoveredDevice,
 ) -> Result<GraphSpec, CaptureLegSpecError> {
     let kind = super::held_devices::leg_input_kind(build, device)?;
-    let exact = if build.overrides.camera.is_some()
-        && build.selected == Some(&device.id)
-        && orientation::bound(build.overrides, device).is_none()
-    {
+    let chosen = build.selected == Some(&device.id);
+    let exact = if orientation::bound(build.overrides, device).is_some() {
+        orientation::resolve(device, orientation::media(&kind), build.overrides)?
+    } else if !chosen {
+        None
+    } else if build.overrides.camera.is_some() {
         orientation::target_mode(build.plan.kind, device, &kind, build.overrides)?
     } else {
-        orientation::resolve(device, orientation::media(&kind), build.overrides)?
+        orientation::own_mode(device, &kind, build.overrides)
     };
     if let Some(mode) = exact {
         return build_capture_leg_spec_with(
