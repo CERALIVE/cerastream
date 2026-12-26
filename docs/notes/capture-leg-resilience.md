@@ -1283,7 +1283,8 @@ matrix finding; it reported no capture block before).
 The camera is resumed under the ID that was picked, also if it is back under another
 number. Once another camera of the stream returns on the picked number, the first one is
 resumed under the number it has now (`StreamCameras::forget_picked_name`).
-Otherwise passthrough would resume the other one.
+The same rule applies if a settings change is undone before the next recovery pass.
+The backup can carry the picture, but only the picked camera resumes passthrough.
 
 A settings change can come before that. If the camera is open again, or if the change picks
 it from discovery's list, the change runs the operator's own settings with passthrough, and not

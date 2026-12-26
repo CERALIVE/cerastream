@@ -132,6 +132,7 @@ impl LiveOrder {
 pub(super) struct LiveSnapshot {
     params: StartParams,
     order: LiveOrder,
+    camera_order: u64,
 }
 
 /// A capture-loss internal transition still queued for execution. Storing a new
@@ -272,6 +273,7 @@ impl IntentState {
         Some(LiveSnapshot {
             params: self.intended.clone()?,
             order: self.live_order,
+            camera_order: self.camera_order,
         })
     }
 
@@ -289,11 +291,14 @@ impl IntentState {
         if self.live_order.audio != before.order.audio {
             next.audio = live.audio.clone();
         }
-        if (&live.input_id, &live.composition)
-            != (&before.params.input_id, &before.params.composition)
+        if self.camera_order != before.camera_order || live.composition != before.params.composition
         {
             next.input_id = live.input_id.clone();
             next.composition = live.composition.clone();
+        } else if live.input_id != before.params.input_id && next.input_id == before.params.input_id
+        {
+            // A renumber follows the old camera, not a new pick in this Apply.
+            next.input_id.clone_from(&live.input_id);
         }
     }
 
