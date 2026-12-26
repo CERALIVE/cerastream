@@ -44,7 +44,7 @@ bounded-egress trade-off is unchanged. Host evidence and limits:
 [`session-retirement.md`](../notes/session-retirement.md).
 
 **Skip-to-live reporting:** `status.active_encode.skip_to_live` projects the
-EXISTING `RingStats` counter: successful age-based whole-backlog discards in this
+EXISTING `RingStats` counter: successful age-based discards in this
 session, not capacity drops or outages. It is present for software/passthrough too;
 absent is unknown, zero is not loss-free delivery. Reconnect preserves it; replacing
 the session resets it. No ring policy or journal event changed. Contract and tests:

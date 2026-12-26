@@ -46,6 +46,31 @@ fn passthrough_reports_skips_without_encoder_health_and_replacement_resets() {
     assert_eq!(replacement.active_encode().skip_to_live, Some(0));
 }
 
+#[test]
+fn each_outage_counts_as_one_skip() {
+    let ring = CatchUpRing::new(2_000, 4 * PAYLOAD_FULL as u64);
+    let mut chunk = Vec::new();
+    for (start_ms, outages) in [(0, 1), (10_000, 2)] {
+        // Given a second of media every second while there is no connection.
+        for second in 0..4_u8 {
+            ring.push(&ts_chunk(second), start_ms + u64::from(second) * 1_000);
+        }
+        ring.mark_outage();
+        // When one after the other ages out, then only the first is counted.
+        assert!(ring.skip_to_live(start_ms + 2_001));
+        assert!(!ring.skip_to_live(start_ms + 3_001));
+        let stats = ring.stats();
+        assert_eq!(
+            (stats.dropped_unsent, stats.skip_to_live),
+            (2 * outages, outages)
+        );
+        // And the next outage counts again once media was sent.
+        while let Some(next) = ring.next_unsent(&mut chunk, Duration::ZERO) {
+            ring.commit_sent(next.seq);
+        }
+    }
+}
+
 /// The production worker on a virtual clock.
 struct Outage {
     h: Harness,
@@ -160,7 +185,7 @@ fn an_outage_longer_than_the_window_costs_only_what_is_too_old() {
         );
         assert_eq!(sent[1..], [3, 4].map(ts_chunk));
         let stats = o.h.ring.stats();
-        assert_eq!((stats.dropped_unsent, stats.skip_to_live), (1, 0));
+        assert_eq!((stats.dropped_unsent, stats.skip_to_live), (1, 1));
         assert!(o.h.shutdown(o.worker));
     }
 }

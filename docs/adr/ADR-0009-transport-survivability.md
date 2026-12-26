@@ -769,7 +769,8 @@ rewind (§6.4) repeats. There, only the chunks that are too old are passed over,
 gap is marked once. What is still fresh is sent when the connection is back. Otherwise
 an outage longer than the window would also cost the last window of media, and a rewind,
 which starts at the edge of the window, would lose the whole replay within milliseconds.
-If nothing held is fresh, the rule above applies and counts one skip.
+The first unsent chunk that ages out counts as one skip for the whole outage. If nothing
+held is fresh, the rule above applies.
 
 #### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
 

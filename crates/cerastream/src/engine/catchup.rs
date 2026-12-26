@@ -124,6 +124,8 @@ struct RingInner {
     replay_end_seq: u64,
     /// Everything before this was held while there was no connection to send it on.
     outage_end_seq: u64,
+    /// Media of the current outage aged out and is counted as a skip.
+    outage_counted: bool,
     /// Set by any discard or rewind; cleared when the chunk that carried the mark
     /// is committed — so one gap is marked exactly once however many chunks it
     /// swallowed.
@@ -229,6 +231,7 @@ impl CatchUpRing {
                 resume_floor_seq: 0,
                 replay_end_seq: 0,
                 outage_end_seq: 0,
+                outage_counted: false,
                 discontinuity_pending: false,
                 closed: false,
                 dropped_unsent: 0,
@@ -393,6 +396,7 @@ impl CatchUpRing {
         let mut inner = self.inner.lock();
         if inner.sent_seq == seq {
             inner.sent_seq += 1;
+            inner.outage_counted = false;
             inner.discontinuity_pending = false;
         }
     }
@@ -483,10 +487,17 @@ impl CatchUpRing {
         } else {
             inner.replay_end_seq
         };
+        let dropped = inner.dropped_unsent;
         while inner.sent_seq < end && inner.backlog_is_stale(now_ms, self.window_ms) {
             inner.dropped_unsent += u64::from(inner.sent_seq >= inner.replay_end_seq);
             inner.sent_seq += 1;
             inner.discontinuity_pending = true;
+        }
+        // An outage is one skip, however long media keeps ageing out of it.
+        if inner.dropped_unsent > dropped && !inner.outage_counted {
+            inner.outage_counted = true;
+            inner.skip_to_live += 1;
+            return true;
         }
         if !inner.backlog_is_stale(now_ms, self.window_ms) {
             return false;
