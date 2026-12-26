@@ -488,7 +488,9 @@ fn a_primary_error_after_the_handoff_allows_a_last_one_to_the_secondary() {
 /// goes on with a third stream, where the second camera is back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollback_goes_on_after_the_cameras_of_its_layout_fail_in_turn() {
+    use crate::engine::composition::READY_TRIAL_SPEC;
     use crate::engine::start_attempt::LegacyStream;
+    use cerastream_core::graph::spec::ElementSpec;
     use cerastream_ipc::messages::ConfigChangePhase::Reverted;
 
     let matrix = layout();
@@ -498,6 +500,11 @@ async fn a_rollback_goes_on_after_the_cameras_of_its_layout_fail_in_turn() {
         inner.legacy_stream = Some(LegacyStream::new().unwrap());
         inner.current_params.clone().unwrap()
     };
+    // This host has no compositor, and a change that keeps the layout is refused without one.
+    let own = Arc::as_ptr(&matrix.engine) as usize;
+    READY_TRIAL_SPEC
+        .lock()
+        .push((own, ElementSpec::new("identity")));
     let owner = Arc::downgrade(&matrix.engine);
     let left = Mutex::new(vec![
         ("b-cam", None),
@@ -537,7 +544,9 @@ async fn a_rollback_goes_on_after_the_cameras_of_its_layout_fail_in_turn() {
         Ok(session)
     }));
     let change = serde_json::from_value(serde_json::json!({"framerate":25})).unwrap();
-    let result = matrix.engine.change_config(change).await.unwrap();
+    let result = matrix.engine.change_config(change).await;
+    READY_TRIAL_SPEC.lock().retain(|(engine, _)| *engine != own);
+    let result = result.unwrap();
     assert_eq!(result.phase, Reverted, "{result:?}");
     matrix.assert_capture(CaptureState::Degraded, "b-cam", &["a-cam"]);
     let inner = matrix.engine.inner.lock();
