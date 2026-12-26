@@ -656,6 +656,15 @@ async fn a_picked_camera_without_the_set_rate_covers_for_the_backup() {
     }
 }
 
+/// The backup has the rate only at a smaller size, but it does have it, so the change is not undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_camera_without_the_set_rate_covers_for_a_smaller_backup() {
+    if isolated() {
+        REAR_RATE.set(25).unwrap();
+        covers_for_the_backup((1280, 720), json!({"framerate":25}), false).await;
+    }
+}
+
 /// The same in a stream that adapted to the backup before the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_picked_camera_covers_for_the_backup_that_a_stream_adapted_to() {
@@ -1384,4 +1393,169 @@ async fn a_layout_waits_for_the_set_size_through_changes() {
     let asked = asked_after_a_while(&engine);
     assert_eq!(asked, Some(TransitionKind::Resume));
     engine.stop(None).await.unwrap();
+}
+
+/// No camera has the frame rate 25 that the operator sets. The change is undone, and the picture stays on
+/// the camera that is on air. That is the backup while the picked one `is_away`.
+async fn a_rate_is_undone(
+    front: &'static [(u32, u32)],
+    rear: (u32, u32),
+    is_away: bool,
+    delta: serde_json::Value,
+) {
+    let fixture = Fixture::new();
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, both) = if is_away {
+        lost_beside(&fixture, front, rear, choice).await
+    } else {
+        streams_beside(&fixture, front, rear, choice).await
+    };
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Reverted);
+    let (on_air, size) = if is_away {
+        ("rear", rear)
+    } else {
+        ("front", front[0])
+    };
+    check_output(&engine, on_air, size, "1920x1080").await;
+    if is_away {
+        plugged_in_again(&engine, both).await;
+        after_a_while(&engine);
+        check_output(&engine, "front", front[0], "1920x1080").await;
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone() {
+    if isolated() {
+        a_rate_is_undone(ONLY_1080P, (1920, 1080), false, json!({"framerate":25})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_beside_a_smaller_backup() {
+    if isolated() {
+        a_rate_is_undone(ONLY_1080P, (1280, 720), false, json!({"framerate":25})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_on_a_camera_with_only_four_by_three_sizes() {
+    if isolated() {
+        a_rate_is_undone(FOUR_BY_THREE, (1280, 720), false, json!({"framerate":25})).await;
+    }
+}
+
+/// The backup has the size that is set with it, but not the rate either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_with_a_size() {
+    if isolated() {
+        let delta = json!({"resolution":"1280x720","framerate":25});
+        a_rate_is_undone(ONLY_1080P, (1280, 720), false, delta).await;
+    }
+}
+
+/// The picked camera is away. Applied, the rate would keep it off the air once it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_while_the_picked_one_is_away() {
+    if isolated() {
+        a_rate_is_undone(ONLY_1080P, (1920, 1080), true, json!({"framerate":25})).await;
+    }
+}
+
+/// Only the picked camera has the rate, and it is away. The change is applied, and the stream goes back to
+/// that camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_only_a_lost_picked_camera_has_is_applied() {
+    if !isolated() {
+        return;
+    }
+    ODD.set((1920, 1080, 25)).unwrap();
+    let fixture = Fixture::new();
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, both) = lost_beside(&fixture, ONLY_1080P, (1920, 1080), choice).await;
+    let applied = ConfigChangePhase::Applied;
+    assert_eq!(change(&engine, json!({"framerate":25})).await, applied);
+    check_output(&engine, "rear", (1920, 1080), "1920x1080").await;
+    plugged_in_again(&engine, both).await;
+    after_a_while(&engine);
+    assert_eq!(active(&engine), "front");
+    engine.stop(None).await.unwrap();
+}
+
+/// Only the size changes. The backup has it, but not the rate, which the operator did not touch. It works, so
+/// it goes on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_that_a_backup_with_another_rate_has_is_applied() {
+    if isolated() {
+        REAR_RATE.set(60).unwrap();
+        covers_for_the_backup((1280, 720), json!({"resolution":"1280x720"}), false).await;
+    }
+}
+
+/// The backup gives its rates as a range from 30 to 60. It can send 50, so it goes on air at that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_within_the_range_of_a_backup_is_applied() {
+    if !isolated() {
+        return;
+    }
+    REAR_RANGE.set((30, 60)).unwrap();
+    REAR_RATE.set(50).unwrap();
+    let fixture = Fixture::new();
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, _) = streams_beside(&fixture, ONLY_1080P, (1920, 1080), choice).await;
+    let delta = json!({"framerate":50});
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    check_output(&engine, "rear", (1920, 1080), "1920x1080").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The stream adapted to a backup with 25 fps, which then drops out as well, and the camera `id` with 30 goes
+/// on air. The stream still runs at 25. The operator changes something else than the rate, so that is applied.
+async fn another_setting_is_applied_once_a_slower_backup_is_lost(id: &str) {
+    REAR_RATE.set(25).unwrap();
+    REAR.set((1920, 1080)).unwrap();
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, ONLY_1080P);
+    let row = |id: &&str| match *id {
+        "front" => device("front", "serial-A", ONLY_1080P),
+        "rear" => device("rear", "serial-B", ONLY_1080P),
+        _ => device("spare", "serial-C", ONLY_1080P),
+    };
+    let there = |ids: &[&str]| {
+        let rows = ids.iter().map(row).collect();
+        *engine.device_registry_guard() = registry_with_devices(rows);
+        engine.capture_rebind_tick();
+    };
+    there(&["front", "rear", "spare"]);
+    start_at(&engine, "1920x1080", json!({})).await;
+    there(&["front", "rear"]);
+    there(&["rear"]);
+    assert_eq!(active(&engine), "rear");
+    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(6));
+    super::super::super::live_apply_camera_return::run_pending(&engine).await;
+    assert!(is_adapted(&engine));
+
+    let back = ["rear", id].iter().rev().map(row).collect();
+    assert_eq!(plugged_in_again(&engine, back).await, (1920, 1080));
+    there(&[id]);
+    assert_eq!(active(&engine), id);
+    let delta = json!({"picture_shape":"vertical"});
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    assert_eq!(active(&engine), id);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_setting_is_applied_on_the_picked_camera_once_a_slower_backup_is_lost() {
+    if isolated() {
+        another_setting_is_applied_once_a_slower_backup_is_lost("front").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_setting_is_applied_on_a_third_camera_once_a_slower_backup_is_lost() {
+    if isolated() {
+        another_setting_is_applied_once_a_slower_backup_is_lost("spare").await;
+    }
 }
