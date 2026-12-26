@@ -59,7 +59,10 @@ struct Recorder {
     scene: Mutex<Scene>,
     disconnected: AtomicBool,
     resumed: AtomicUsize,
+    /// Refuse the next connection. The engine only makes one if the open one is down, so it is
+    /// down from then on until a connection succeeds.
     reject: AtomicBool,
+    down: AtomicBool,
     full_size: AtomicBool,
     sent: Notify,
     waiting: Notify,
@@ -69,20 +72,30 @@ struct Recorder {
 
 impl Transport for Recorder {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
-        if self.reject.swap(false, Ordering::SeqCst) {
+        let refused = self.reject.swap(false, Ordering::SeqCst);
+        self.down.store(refused, Ordering::SeqCst);
+        if refused {
             return Err(TransportError::Connect(-1));
         }
         if self.disconnected.swap(false, Ordering::SeqCst) {
             self.resumed
                 .store(self.last().bytes.lock().len(), Ordering::Release);
         }
-        if self.full_size.load(Ordering::SeqCst) {
-            let film = self.last();
+        Ok(())
+    }
+
+    /// Every new graph sets its pace before it plays, also on the connection it goes on with.
+    fn set_input_rate_floor(&self, _: u32) {
+        let film = self.last();
+        let playing = film
+            .pipeline
+            .upgrade()
+            .is_none_or(|pipeline| pipeline.current_state() == gst::State::Playing);
+        if self.full_size.load(Ordering::SeqCst) && !playing {
             for filter in film.filters.lock().iter() {
                 fit_to_program(&filter.upgrade().unwrap());
             }
         }
-        Ok(())
     }
 
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
@@ -101,6 +114,9 @@ impl Transport for Recorder {
     }
 
     fn stats(&self) -> Result<TransportStats, TransportError> {
+        if self.reject.load(Ordering::SeqCst) || self.down.load(Ordering::SeqCst) {
+            return Err(TransportError::NotConnected);
+        }
         Ok(TransportStats::default())
     }
     fn stop(&self) {}

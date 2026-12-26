@@ -369,6 +369,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let layout = intended.is_some_and(|own| own.composition.is_some());
         rebuild.stands_in = suspends || request.kind == TransitionKind::Adapt;
         rebuild.suspends_passthrough = suspends && !layout;
+        rebuild.link = engine.kept_link(Some(session), &request.projection);
         let primary = rebuild.cameras.pick().map(|own| own.id().to_owned());
         rebuild.layout_primary = primary.filter(|_| suspends && layout);
         // Admit teardown under the same lock as reload. Once admitted, the
