@@ -484,13 +484,16 @@ impl Engine {
         result
     }
 
-    /// Keep the last gated camera for this Apply only. Internal transitions
+    /// Keep the last proven program for this Apply. Internal transitions
     /// deliberately never replace the operator's known-good snapshot.
     fn rollback_target(
         &self,
         route: Option<&recovery::Route>,
     ) -> Option<super::change_policy::KnownGoodTarget> {
         let Some(route) = route else {
+            // Without a camera route, this is the last chance to prove Start
+            // before teardown discards its candidate. The tick may not have run.
+            self.confirm_live_candidate();
             return self.known_good.lock().confirmed_target();
         };
         // A camera can prove itself after the promotion check in require_camera_rollback.
