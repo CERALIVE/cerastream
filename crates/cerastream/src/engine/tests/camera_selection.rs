@@ -206,6 +206,33 @@ async fn camera_apply_before_first_tick_rechecks_live_proof() {
     assert_eq!(after, Some(before));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_apply_after_early_loss_and_return_restores_front_camera() {
+    let fixture = Fixture::new();
+    let transport = Arc::new(RejectOnce::default());
+    let pair = unconfirmed_camera_start(&fixture, None, None, transport.clone()).await;
+    let engine = &pair.engine;
+    let since = pair.lose_front();
+    engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    run_pending(engine).await;
+    assert_eq!(on_air(engine).unwrap().0, "rear");
+    pair.rejoin();
+    pair.run_restore().await;
+    let before = on_air(engine).unwrap();
+    assert_eq!(before.0, "front");
+    assert_eq!(before.1, "1920x1080");
+    engine.known_good_tick();
+    assert!(engine.known_good_confirmed().is_none());
+
+    transport.0.store(true, Ordering::SeqCst);
+    let result = apply(engine, json!({"framerate":25})).await;
+    assert!(!transport.0.load(Ordering::SeqCst));
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(result.state, StreamState::Streaming);
+    assert_eq!(on_air(engine), Some(before));
+    engine.stop(None).await.unwrap();
+}
+
 async fn competing_pick(adapt: bool) {
     for vertical in [false, true] {
         let fixture = Fixture::new();
