@@ -1286,6 +1286,12 @@ number. Once another camera of the stream returns on the picked number, the firs
 resumed under the number it has now (`StreamCameras::forget_picked_name`).
 Otherwise passthrough would resume the other one.
 
+A settings change can come before that. If the camera is open again, or if the change picks
+it from discovery's list, the change runs the operator's own settings with passthrough, and not
+those of the stream that stands in. If the change names the camera by the number it has now,
+every stored name moves to that number (`Engine::pick_is_back`). A change while the camera is
+away ends the suspension as before, and the backup is encoded.
+
 ### Adapt and Restore
 
 `rate_adapt.rs` is the third producer and is opt-in (§12 for the policy). It

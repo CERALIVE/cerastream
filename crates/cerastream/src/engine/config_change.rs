@@ -277,6 +277,8 @@ impl Engine {
         terminal::reach_claimed(self).await;
         self.await_picture_release().await?;
         self.see_now();
+        // The stream only stands in for passthrough while the camera of that is away.
+        let suspension = suspension.filter(|_| !self.pick_is_back());
         let mut cameras = self.stream_devices(&[]);
         cameras.retain(|device| device.kind == DeviceKind::Video);
         if let Some(read) = &picture {

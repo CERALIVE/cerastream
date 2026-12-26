@@ -322,20 +322,51 @@ impl Engine {
         self.known_good.lock().update_camera_bindings(follow);
     }
 
+    /// Suspended passthrough means its camera by the ID that was picked, also once that is back
+    /// under another number. From now on it is known as `id` instead, by every stored name.
+    fn end_picked_name(&self, inner: &mut crate::engine::Inner, id: &str) {
+        let Some(session) = inner.session.as_mut() else {
+            return;
+        };
+        let Some(picked) = session.cameras.picked_name().map(str::to_owned) else {
+            return;
+        };
+        session.cameras.forget_picked_name();
+        self.move_picks(inner, &picked, id);
+    }
+
+    /// Whether the camera passthrough lost is back for the change that runs: the stream that stands in
+    /// has it open again, or the change picks it from discovery's rows. It is known by the number the
+    /// change picks it by from now on.
+    pub(in crate::engine) fn pick_is_back(&self) -> bool {
+        let video = capture_video_devices(&self.device_registry_guard());
+        let (_, returns) = self.returning_cameras(video);
+        let mut inner = self.inner.lock();
+        let Some(pick) = inner.suspended_pick() else {
+            return false;
+        };
+        let (own, is_open) = (pick.id().to_owned(), pick.is_open());
+        let is_own = |id: &&String| is_open && **id == own || returns.place_of(id) == Some(&own);
+        let Some(id) = inner.rebuild.picked.iter().find(is_own).cloned() else {
+            return is_open;
+        };
+        self.end_picked_name(&mut inner, &id);
+        if let Some(session) = inner.session.as_mut() {
+            session.rename_waiting(&own, &id);
+        }
+        true
+    }
+
     /// When a camera this stream lost returns on the number of another one it lost, the
     /// number is no longer the other one's: that one waits under its identity instead, and
     /// the layouts that name it follow. So each comes back as itself and in its own place,
     /// whether the other one does or not.
     pub(super) fn set_aside_taken(&self, inner: &mut crate::engine::Inner, returns: &mut Returns) {
-        // Suspended passthrough means its camera by the ID that was picked, also once that is back
-        // under another number. That ends when another camera has the picked one.
+        // Another camera has the picked one now.
         let names = inner.cameras().resumed_name();
-        let names = names.filter(|(picked, own)| returns.is_taken(picked, own));
-        if let Some((picked, own)) = names.map(|(to, from)| (to.to_owned(), from.to_owned())) {
-            if let Some(session) = inner.session.as_mut() {
-                session.cameras.forget_picked_name();
-            }
-            self.move_picks(inner, &picked, &own);
+        let taken = names.filter(|(picked, own)| returns.is_taken(picked, own));
+        if let Some(own) = taken.map(|(_, own)| own.to_owned()) {
+            self.end_picked_name(inner, &own);
         }
         let Some(session) = &inner.session else {
             return;
