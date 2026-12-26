@@ -208,31 +208,34 @@ pub(crate) fn best_own_mode(
         let size = nearest(f64::from(area(mode)), enough);
         (size, nearest(mode.fps(), mode.fps() >= ceiling))
     };
-    let mut mode = best.or_else(|| {
+    best.or_else(|| {
         beyond.into_iter().min_by(|a, b| {
             let (a, b) = (distance(a), distance(b));
             a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
         })
-    })?;
-    if cerastream_core::sources::is_uvc_compressed(media_type) {
-        mode.rate = plugin_rate(mode.rate);
-    }
-    Some(mode)
+    })
 }
 
 /// Recover the nearest 100 ns camera interval from V4L2's shortened fraction.
-/// The plugin accepts a broadcast name within one tick, not a nearby decimal.
-fn plugin_rate((num, den): (u32, u32)) -> (u32, u32) {
-    const SECOND: u64 = 10_000_000;
-    let interval = (SECOND * u64::from(den) + u64::from(num) / 2) / u64::from(num);
-    for name in [24_000, 30_000, 60_000] {
-        let ticks = SECOND * 1001;
-        let rate = u64::from(name);
-        if (ticks / rate..=ticks.div_ceil(rate)).contains(&interval) {
+/// Only named rates tolerate one tick of rounding. Others need the exact interval.
+pub(super) fn plugin_rate((num, den): (u32, u32)) -> (u32, u32) {
+    const SECOND: u32 = 10_000_000;
+    let ticks = u64::from(SECOND) * u64::from(den);
+    let rounded = (ticks + u64::from(num) / 2) / u64::from(num);
+    let Ok(interval @ 1..=SECOND) = u32::try_from(rounded) else {
+        return (num, den);
+    };
+    let whole = (SECOND + interval / 2) / interval;
+    if whole <= 1000 && (interval * whole).abs_diff(SECOND) <= whole {
+        return (whole, 1);
+    }
+    for name in [24_000, 30_000, 60_000, 120_000] {
+        let error = (u64::from(interval) * u64::from(name)).abs_diff(u64::from(SECOND) * 1001);
+        if error <= u64::from(name) {
             return (name, 1001);
         }
     }
-    (num, den)
+    (SECOND, interval)
 }
 
 /// Whether `device` lists modes, but none of `size`, or none of it at `rate` if that is given. A width

@@ -62,12 +62,10 @@ qualification limits and specialist contracts. Start here by subsystem:
 - Build and release: [prerequisites](docs/agents/build.md), [target-suite packaging](docs/agents/the-release-deb-is-built-in-the-target-suite.md), [CI caches](docs/agents/ci-cache-contract.md), [soaks](docs/agents/soak-gating-pr-fast-vs-release-full.md).
 - Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).
 - Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory, Start wait and camera handoff](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
-- [Backup camera modes](docs/notes/source-mode-ceiling.md): keep rates tied to their size and distinguish ranges from lists.
-- Use the listed fraction for MJPEG capture and measurement. Keep plugin presets for H.264 and H.265.
+- [Camera modes](docs/notes/source-mode-ceiling.md): rates per size; lists differ from ranges. Reopen insets against resolved stream size.
+- MJPEG capture and measurement use listed rates. H.26x uses plugin names or exact intervals.
 - Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [readiness retry, failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
-- Choose the inset camera's [mode](docs/notes/source-mode-ceiling.md) at each open using the resolved stream size, including its default.
-- Use plugin broadcast fractions for H.264 and H.265 fallback modes. Keep MJPEG fractions as listed.
 - Video: [which camera opened](docs/agents/picture.md), [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).
 - Preview: [plugin visibility](docs/systemd-interplay.md), [admission and errors](docs/PREVIEW.md), [camera presence during and after open](docs/PREVIEW.md#camera-presence-during-open), [idle geometry](docs/agents/idle-preview-geometry-2026-07-31.md).
 - Audio: [mixing and controls](docs/agents/audio-switching-phase-1-5.md), [PipeWire](docs/adr/ADR-0010-pipewire-capture.md), [ALSA drift](docs/notes/alsa-drift.md).

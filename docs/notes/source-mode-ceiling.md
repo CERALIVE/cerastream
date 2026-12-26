@@ -20,11 +20,13 @@ choose from the current camera's modes, not the previous camera's choice.
 If every mode is larger or faster, the nearest one can take more capture
 bandwidth. No listed mode means the probe still decides readiness.
 
-After choosing a fallback, `best_own_mode` converts shortened V4L2 rates
-for the H.264 and H.265 plugin only. It recovers the nearest camera interval
-in 100 ns ticks. An interval within one tick of `24000/1001`, `30000/1001`
-or `60000/1001` gets that broadcast fraction. Other rates and MJPEG requests
-keep their original fractions. This does not change how modes are ranked.
+`capture_leg_spec` converts an exact H.264 or H.265 mode only when building
+the camera request. It recovers the nearest interval in 100 ns ticks from
+the V4L2 fraction. The plugin accepts whole rates and `24000/1001`,
+`30000/1001`, `60000/1001` or `120000/1001` within one tick. Other rates
+need the interval itself: `15/2` becomes `10000000/1333333`. A shortened
+fraction cannot distinguish intervals that round to the same value.
+Ranking, saved modes and MJPEG fractions stay unchanged.
 
 Rate selection first reads entries at the selected resolution. Listed
 rates use the same preset tolerance as the configuration (less than
@@ -42,7 +44,7 @@ For MJPEG capture and Match the feed measurement, `listed_mode` uses the
 matching fraction at that size if the preset fraction is absent. A camera
 can require `2997/100` or `30000/1001` even though the program uses `7013/234`.
 H.264 and H.265 keep the plugin's preset fractions, not V4L2's shortened ones.
-An explicit orientation or exact fallback mode already carries its own rate.
+An explicit MJPEG orientation or fallback already carries its own rate.
 
 Only the composition **secondary** applies both selected axes to its source
 `Overrides`. The primary and `composition_caps` output retain the session's
