@@ -4,14 +4,19 @@
 type** against a session's resolution and frame rate. It chooses the largest
 advertised resolution no wider or taller than the session and then the highest
 supported frame rate no faster than the session. The verdict distinguishes Native,
-Retimed, Rescaled, RetimedRescaled, and Unusable. Unusable retains both session
-values rather than concealing a source-negotiation refusal.
+Retimed, Rescaled, RetimedRescaled, and Unusable. Unusable means no preset
+fits. A backup or layout inset can still use an exact camera mode.
 
-For a backup camera, both the initial choice and the fallback check use the
+For a backup or inset camera, both the initial choice and the fallback check use the
 presets inside each reported range. If no preset fits, the camera can open
 at an exact endpoint. In a 720p30 stream, a 720p camera offering 5 to 20 fps
 opens at 20 fps. A camera offering only 852x480 at 5 to 60 fps opens at
 852x480 at 30 fps. A list of 5 and 60 fps does not include 30 fps.
+
+The inset route keeps the stream settings. Start, a live swap and a rejoin
+choose from the current camera's modes, not the previous camera's choice.
+If every mode is larger or faster, the nearest one can take more capture
+bandwidth. No listed mode means the probe still decides readiness.
 
 Rate selection first reads entries at the selected resolution. Listed
 rates use the same preset tolerance as the configuration (less than

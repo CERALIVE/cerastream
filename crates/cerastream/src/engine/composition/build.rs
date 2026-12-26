@@ -5,7 +5,7 @@ use gstreamer as gst;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::{Overrides, VideoCodec};
-use cerastream_core::sources::{DiscoveredDevice, InputKind};
+use cerastream_core::sources::DiscoveredDevice;
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::CompositionConfig;
@@ -16,9 +16,10 @@ use super::{
     SECONDARY_PIXEL_FORMAT,
 };
 use crate::engine::capture::resolve::active_capture_kind;
-use crate::engine::capture::source_mode::{resolve_source_mode, SourceModeClass};
+use crate::engine::capture::source_mode::{at_any_rate, resolve_source_mode};
 use crate::engine::capture::{
-    capture_input_codec_token, resolve_input_kind, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
+    capture_input_codec_token, orientation, resolve_input_kind, CaptureIntent, CaptureLegBuild,
+    CaptureLegTarget,
 };
 use crate::engine::capture_rebind::{CaptureProbe, CaptureRebindCtx, ProbedCaptureLeg};
 use crate::engine::capture_resilience::OwnedCaptureLegBuild;
@@ -48,17 +49,19 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
-        let secondary_overrides =
-            secondary_source_overrides(&selection.secondary, &resolved.requested, resolved.video);
-        let secondary_build = CaptureLegBuild {
+        // The route pins the camera's identity, not its mode. Keep the stream
+        // ceilings for future opens, not the current camera's size and rate.
+        let route = CaptureLegBuild {
             out_caps: &secondary_caps,
             intent: CaptureIntent::Auto,
-            selected: Some(&selection.secondary.id),
-            overrides: &secondary_overrides,
+            selected: None,
+            overrides: &resolved.requested,
             plan: self.plan,
             video: resolved.video,
             input_mode: None,
         };
+        let secondary = route.secondary_build(&selection.secondary);
+        let secondary_build = secondary.leg_build();
         let frame = resolved.output.size;
         let primary_target = CaptureLegTarget::Compositor {
             element: compositor.clone(),
@@ -142,7 +145,7 @@ impl Engine {
                 ),
                 (
                     selection.secondary.clone(),
-                    OwnedCaptureLegBuild::from_build(&secondary_build),
+                    OwnedCaptureLegBuild::from_build(&route),
                 ),
             ],
             capture_causes,
@@ -182,37 +185,36 @@ impl Engine {
     }
 }
 
+impl CaptureLegBuild<'_> {
+    pub(in crate::engine) fn secondary_build(
+        &self,
+        device: &DiscoveredDevice,
+    ) -> OwnedCaptureLegBuild {
+        let overrides = secondary_source_overrides(device, self.overrides, self.video);
+        OwnedCaptureLegBuild::from_build(&CaptureLegBuild {
+            overrides: &overrides,
+            ..*self
+        })
+    }
+}
+
 fn secondary_source_overrides(
     device: &DiscoveredDevice,
     requested: &Overrides,
     video: VideoCodec,
 ) -> Overrides {
-    let media_type = resolve_input_kind(CaptureIntent::Auto, device, requested, video)
+    // Only USB cameras need a source filter. HDMI reads its signal at probe time.
+    let media = resolve_input_kind(CaptureIntent::Auto, device, requested, video)
         .ok()
-        .and_then(|kind| match kind {
-            InputKind::UvcH265 { .. } => Some(VideoCodec::H265.info().media_type),
-            InputKind::UvcH264 { .. } => Some(VideoCodec::H264.info().media_type),
-            InputKind::Mjpeg { .. } => Some("image/jpeg"),
-            InputKind::HdmiV4l2 { .. } | InputKind::Camlink { .. } => Some("video/x-raw"),
-            InputKind::RtmpLocalhost
-            | InputKind::SrtIngest { .. }
-            | InputKind::TestPattern { .. }
-            | InputKind::Audio { .. } => None,
-        });
-    let Some(media_type) = media_type else {
+        .and_then(|kind| orientation::media(&kind));
+    let Some(media) = media else {
         return requested.clone();
     };
-    let mode = resolve_source_mode(device, media_type, requested);
-    match mode.class {
-        SourceModeClass::Unusable => requested.clone(),
-        SourceModeClass::Native
-        | SourceModeClass::Retimed
-        | SourceModeClass::Rescaled
-        | SourceModeClass::RetimedRescaled => Overrides {
-            resolution: requested.resolution.map(|_| mode.resolution),
-            framerate: requested.framerate.map(|_| mode.framerate),
-            ..requested.clone()
-        },
+    let mode = resolve_source_mode(device, media, &at_any_rate(requested));
+    Overrides {
+        resolution: requested.resolution.map(|_| mode.resolution),
+        framerate: requested.framerate.map(|_| mode.framerate),
+        ..requested.clone()
     }
 }
 

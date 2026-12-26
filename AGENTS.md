@@ -57,6 +57,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - [Backup camera modes](docs/notes/source-mode-ceiling.md): keep rates tied to their size and distinguish ranges from lists.
 - Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [readiness retry, failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
+- Keep the inset camera's identity fixed, but choose its [mode](docs/notes/source-mode-ceiling.md) at each open.
 - Video: [which camera opened](docs/agents/picture.md), [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).
 - Preview: [plugin visibility](docs/systemd-interplay.md), [admission and errors](docs/PREVIEW.md), [camera presence during and after open](docs/PREVIEW.md#camera-presence-during-open), [idle geometry](docs/agents/idle-preview-geometry-2026-07-31.md).
 - Audio: [mixing and controls](docs/agents/audio-switching-phase-1-5.md), [PipeWire](docs/adr/ADR-0010-pipewire-capture.md), [ALSA drift](docs/notes/alsa-drift.md).

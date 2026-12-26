@@ -55,6 +55,8 @@ A settings change that restarts the stream closes and reopens a USB H.264
 or H.265 camera, and so does each attempt to bring a lost one back. Switching the
 second camera of a live layout opens one and closes the other. The device list
 keeps each camera meanwhile, unless it is unplugged or replaced by another.
+The second camera uses a size and rate it offers. For example, a camera
+limited to 20 fps can appear in a 30 fps stream.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical
