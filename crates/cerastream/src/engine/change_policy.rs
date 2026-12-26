@@ -263,6 +263,7 @@ impl KnownGood {
     }
 
     /// Whether a candidate is still awaiting proof.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn has_candidate(&self) -> bool {
         self.candidate.is_some()

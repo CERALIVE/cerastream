@@ -108,7 +108,7 @@ impl Engine {
     }
 
     pub(super) fn confirm_live_candidate(&self) {
-        let (owner, active, order, bus, mut candidate) = {
+        let (owner, active, order, bus, mut selected) = {
             let inner = self.inner.lock();
             let Some(s) = inner.session.as_ref() else {
                 return;
@@ -124,7 +124,7 @@ impl Engine {
                 s.active.clone(),
                 inner.intent.camera_order,
                 s.pipeline.bus(),
-                candidate,
+                candidate.params,
             )
         };
         // The rebind tick is fenced during Apply. A destructive read without
@@ -139,15 +139,13 @@ impl Engine {
                 self.publish(notice);
             }
         }
-        let mut selected = candidate.params.clone();
         selected.input_id = Some(active.clone());
         let identity = self.capture_input_identity(&selected);
         let inner = self.inner.lock();
         let Some(s) = inner.session.as_ref() else {
             return;
         };
-        if !self.known_good.lock().has_candidate()
-            || inner.operator_stop_matched()
+        if inner.operator_stop_matched()
             || inner.intent.camera_order != order
             || s.active != active
             || !Arc::ptr_eq(&owner, &s.picture.graph)
@@ -155,6 +153,10 @@ impl Engine {
         {
             return;
         }
+        // A secondary swap can commit while the identity lookup runs unlocked.
+        let Some(mut candidate) = self.known_good.lock().candidate() else {
+            return;
+        };
         candidate.witness(s);
         candidate.input_identity = identity;
         if let Some(running) = inner.current_params.as_ref() {
