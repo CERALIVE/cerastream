@@ -2,8 +2,8 @@
 //!
 //! A backup is opened at a size it has, so the change is applied with the backup on air. That
 //! must not cost the operator the camera they picked. A suspended stream goes on waiting for it,
-//! because only that camera can send what was set. And a size that camera does not have either
-//! is undone, or it would stay closed for the rest of the stream.
+//! whatever sizes the backup has. And a size that camera does not have either is undone, or it
+//! would stay closed for the rest of the stream.
 
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{CaptureCause, EngineError};
@@ -13,6 +13,7 @@ use cerastream_ipc::messages::StartParams;
 use super::capture::{requested_capture_mode, CaptureLegBuild};
 use super::capture_resilience::StartOrigin;
 use super::held_devices::camera_unavailable;
+use super::intent::Suspension;
 use super::rate_adapt::count_as_back;
 use super::session::resolve_session_encode;
 use super::stream_cameras::Place;
@@ -38,12 +39,14 @@ impl Inner {
 }
 
 impl Engine {
-    /// Whether a suspended stream goes on waiting for its camera once the change from `base` to
-    /// `next`, which runs as `projection`, is applied. A change to a size that the backup on air has
-    /// is for that backup. Any other is for the camera that is lost, if that can send it and the
-    /// operator still wants it in its place.
+    /// Whether the stream goes on waiting for the camera it lost once the change from `base` to
+    /// `next`, which runs as `projection`, is applied. `suspension` is the one that this change runs
+    /// under, so none if that camera is back. It goes on if the camera can send what is set and the
+    /// operator still wants it in its place. In a layout, a change to a size that the camera on air
+    /// has is for that one.
     pub(super) fn waits_through(
         &self,
+        suspension: Option<Suspension>,
         base: &StartParams,
         next: &StartParams,
         projection: &StartParams,
@@ -51,12 +54,11 @@ impl Engine {
         let moved = base.input_id != next.input_id
             || base.composition != next.composition
             || base.video_passthrough != next.video_passthrough;
+        if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
+            return false;
+        }
         let (backup, camera) = {
             let inner = self.inner.lock();
-            let suspension = inner.intent.suspension;
-            if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
-                return false;
-            }
             let cameras = inner.cameras();
             let on_air = inner.session.as_ref().map(|session| &session.active);
             let backup = on_air.and_then(|id| cameras.place(id)?.camera());

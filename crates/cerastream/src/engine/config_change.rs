@@ -327,7 +327,7 @@ impl Engine {
                 self.source_default_resolution(&merged)?,
             ),
         };
-        let waits = route.is_none() && self.waits_through(&base, &merged, &projection);
+        let waits = route.is_none() && self.waits_through(suspension, &base, &merged, &projection);
         self.inner.lock().rebuild.stands_in |= waits;
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`

@@ -858,15 +858,137 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
     }
 }
 
-/// A is passed through and is lost, and the backup on air can only play the resolution a change
-/// sets at a smaller size. The change is applied, and the stream still waits for A: once A is back, it passes through
-/// again, with the new settings. So it does if discovery lists A again before that change. A size
-/// that A does not have either is undone, and A passes through again as before. The operator can
-/// also have left the pick to the engine.
+/// Where the lost camera is when a setting changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LostOne {
+    Away,
+    /// Discovery lists it, under its old number.
+    Listed,
+    /// Open again, but the backup is still on air.
+    Open,
+}
+
+/// A, which has 1080p and 480p, is passed through and is lost. While a backup with `sizes` is on air,
+/// a change sets `size`. What is wrong if the change does not end in `phase`, or if A does not pass
+/// through again once it is back: with the new size, or as before if the change is undone.
+async fn wrong_after_a_change(
+    sizes: &[(u32, u32)],
+    lost_one: LostOne,
+    size: &str,
+    phase: cerastream_ipc::messages::ConfigChangePhase,
+) -> Vec<String> {
+    use crate::engine::SessionMode::Passthrough;
+    use cerastream_ipc::messages::ConfigChangePhase::Applied;
+
+    let with_480p = |mut camera: DiscoveredDevice| {
+        let small = |media| CapsEntry::new(media).dims(852, 480).framerate("30/1");
+        let small = ["video/x-h264", "video/x-h265"].map(small);
+        camera.caps_entries.extend(small);
+        camera
+    };
+    let mut wrong = Vec::new();
+    // The operator can also have left the pick to the engine.
+    for (rate, pick) in [(None, Some(A)), (Some(30.0), Some(A)), (None, None)] {
+        let case = format!("{sizes:?}, {size}, rate {rate:?}, pick {pick:?}, A {lost_one:?}");
+        let fixture = Fixture::new();
+        let engine = Arc::new(beside_a(&fixture, sizes));
+        let own = |id| engine.device_registry_guard().get(id).unwrap().clone();
+        let (a, c) = (with_480p(own(A)), own(C));
+        *engine.device_registry_guard() = registry_with_devices(vec![a, c.clone()]);
+        let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+        params.input_id = pick.map(str::to_owned);
+        params.framerate = rate;
+        let started = engine.start(params.clone()).await;
+        started.expect("the Start passes A through");
+        engine.force_known_good(params);
+        a_leaves_the_bus();
+        discovery_lists(&engine, vec![c]);
+        passthrough_fails(&engine).await;
+        settle(&engine);
+        assert_eq!(on_air(&engine).0, C, "{case}");
+
+        let back = if lost_one == LostOne::Listed {
+            A
+        } else {
+            A_NOW
+        };
+        let a_is_back = || {
+            plugged_in(&engine, [Some((Some(back), "5-1")), None]);
+            discovery_lists(&engine, vec![with_480p(same_serial(back, "5-1"))]);
+        };
+        if lost_one != LostOne::Away {
+            a_is_back();
+        }
+        if lost_one == LostOne::Open {
+            recovery_pass(&engine);
+            assert_eq!(on_air(&engine).0, C, "{case}");
+            assert_eq!(open_cameras(&engine).len(), 2, "{case}");
+            discovery_lists(&engine, vec![]);
+        }
+        let apply = serde_json::json!({"resolution": size});
+        let apply = engine.change_config(serde_json::from_value(apply).unwrap());
+        let result = apply.await.expect("the Apply runs");
+        if result.phase != phase {
+            wrong.push(format!("{case}: {result:?}"));
+        }
+        if lost_one != LostOne::Open {
+            a_is_back();
+        }
+        // With A there, a change can pass it through again at once.
+        if engine.inner.lock().session.as_ref().unwrap().mode != Passthrough {
+            settle(&engine);
+            if on_air(&engine).0 != back {
+                wrong.push(format!("{case}: {:?} stays on air", on_air(&engine)));
+            }
+            engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+        }
+        if engine.inner.lock().intent.pending.is_some() {
+            run_queued(&engine).await;
+        }
+        let (mode, resumed, suspended) = {
+            let inner = engine.inner.lock();
+            let params = inner.current_params.as_ref().unwrap();
+            let mode = inner.session.as_ref().unwrap().mode;
+            let suspended = inner.intent.suspension.is_some();
+            (mode, params.resolution.clone(), suspended)
+        };
+        let expected = (phase == Applied).then_some(size);
+        if (mode, resumed.as_deref()) != (Passthrough, expected) {
+            wrong.push(format!("{case}: ends in {mode:?} at {resumed:?}"));
+        }
+        if suspended {
+            wrong.push(format!("{case}: still reported as suspended"));
+        }
+        engine.stop(None).await.expect("the stream stops");
+    }
+    wrong
+}
+
+/// A is open again, but not on air yet. A change that names no camera passes it through again, and it is
+/// no longer reported as lost. That the backup lacks the new size makes no difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_that_a_change_passes_through_again_is_not_reported_as_lost() {
+    use cerastream_ipc::messages::ConfigChangePhase::Applied;
+
+    if !in_own_process(
+        module_path!(),
+        "a_camera_that_a_change_passes_through_again_is_not_reported_as_lost",
+    ) {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for size in ["1920x1080", "852x480"] {
+        wrong.extend(wrong_after_a_change(&[(640, 480)], LostOne::Open, size, Applied).await);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The backup on air can only play the resolution a change sets at a smaller size. The change is
+/// applied, and passthrough comes back with it. A size that A does not have either is undone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passthrough_resumes_after_a_change_the_backup_is_too_small_for() {
-    use crate::engine::SessionMode::Passthrough;
     use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+    use LostOne::{Away, Listed};
 
     if !in_own_process(
         module_path!(),
@@ -878,70 +1000,17 @@ async fn passthrough_resumes_after_a_change_the_backup_is_too_small_for() {
     const VGA: &[(u32, u32)] = &[(640, 480)];
     const LARGE_AND_SMALL: &[(u32, u32)] = &[(2560, 1440), (640, 480)];
     let cases = [
-        (SMALL, false, "1920x1080", Applied),
-        (SMALL, true, "1920x1080", Applied),
-        (VGA, false, "1920x1080", Applied),
-        (VGA, true, "1920x1080", Applied),
-        (LARGE_AND_SMALL, false, "1920x1080", Applied),
-        (SMALL, false, "3840x2160", Reverted),
-        (SMALL, true, "3840x2160", Reverted),
+        (SMALL, Away, "1920x1080", Applied),
+        (SMALL, Listed, "1920x1080", Applied),
+        (VGA, Away, "1920x1080", Applied),
+        (VGA, Listed, "1920x1080", Applied),
+        (LARGE_AND_SMALL, Away, "1920x1080", Applied),
+        (SMALL, Away, "3840x2160", Reverted),
+        (SMALL, Listed, "3840x2160", Reverted),
     ];
     let mut wrong = Vec::new();
-    for (sizes, listed_before, size, phase) in cases {
-        for (rate, pick) in [(None, Some(A)), (Some(30.0), Some(A)), (None, None)] {
-            let case = format!(
-                "{sizes:?}, {size}, rate {rate:?}, pick {pick:?}, A listed: {listed_before}"
-            );
-            let fixture = Fixture::new();
-            let engine = Arc::new(beside_a(&fixture, sizes));
-            let c = engine.device_registry_guard().get(C).unwrap().clone();
-            let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
-            params.input_id = pick.map(str::to_owned);
-            params.framerate = rate;
-            let started = engine.start(params.clone()).await;
-            started.expect("the Start passes A through");
-            engine.force_known_good(params);
-            a_leaves_the_bus();
-            discovery_lists(&engine, vec![c]);
-            passthrough_fails(&engine).await;
-            settle(&engine);
-            assert_eq!(on_air(&engine).0, C, "{case}");
-
-            let back = if listed_before { A } else { A_NOW };
-            let a_is_back = || plugged_in(&engine, [Some((Some(back), "5-1")), None]);
-            if listed_before {
-                a_is_back();
-            }
-            let apply = serde_json::json!({"resolution": size});
-            let apply = engine.change_config(serde_json::from_value(apply).unwrap());
-            let result = apply.await.expect("the Apply runs");
-            if result.phase != phase {
-                wrong.push(format!("{case}: {result:?}"));
-            }
-            a_is_back();
-            // With A there, a change that is undone passes it through again at once.
-            if engine.inner.lock().session.as_ref().unwrap().mode != Passthrough {
-                settle(&engine);
-                if on_air(&engine).0 != back {
-                    wrong.push(format!("{case}: {:?} stays on air", on_air(&engine)));
-                }
-                engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
-            }
-            if engine.inner.lock().intent.pending.is_some() {
-                run_queued(&engine).await;
-            }
-            let (mode, resumed) = {
-                let inner = engine.inner.lock();
-                let params = inner.current_params.as_ref().unwrap();
-                let mode = inner.session.as_ref().unwrap().mode;
-                (mode, params.resolution.clone())
-            };
-            let expected = (phase == Applied).then_some(size);
-            if (mode, resumed.as_deref()) != (Passthrough, expected) {
-                wrong.push(format!("{case}: ends in {mode:?} at {resumed:?}"));
-            }
-            engine.stop(None).await.expect("the stream stops");
-        }
+    for (sizes, lost_one, size, phase) in cases {
+        wrong.extend(wrong_after_a_change(sizes, lost_one, size, phase).await);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
