@@ -394,7 +394,7 @@ async fn a_size_that_no_camera_has_is_undone() {
         (SMALL, "3840x2160", Some(30.0)),
         (SMALL, "1280x720", None),
         (LARGE_AND_SMALL, "1280x720", None),
-        (LARGE_AND_SMALL, "852x480", Some(30.0)),
+        (LARGE_AND_SMALL, "1280x720", Some(30.0)),
     ] {
         for (a_is_lost, adapted) in [(false, false), (true, false), (true, true)] {
             let case = format!(

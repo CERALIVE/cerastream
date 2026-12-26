@@ -1,6 +1,6 @@
 use cerastream_core::graph::config_mapping::framerate_from_wire;
 use cerastream_core::graph::{Framerate, Overrides, Resolution};
-use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
+use cerastream_core::sources::DiscoveredDevice;
 
 use super::orientation::{fraction, lacks_standard_sizes, ExactMode};
 
@@ -193,14 +193,15 @@ pub(crate) fn none_within(
     session: &Overrides,
     bars: bool,
 ) -> bool {
-    resolve_source_mode(device, media_type, session).class == SourceModeClass::Unusable
-        && best_own_mode(device, media_type, session, bars).is_none()
+    let session = at_any_rate(session);
+    resolve_source_mode(device, media_type, &session).class == SourceModeClass::Unusable
+        && best_own_mode(device, media_type, &session, bars).is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cerastream_core::sources::DeviceKind;
+    use cerastream_core::sources::{CapsEntry, DeviceKind};
 
     fn session(resolution: Resolution, framerate: Framerate) -> Overrides {
         Overrides {
@@ -269,6 +270,15 @@ mod tests {
         assert!(!none(vec![mode(full, "30/1"), mode((640, 480), "15/1")]));
         assert!(none(vec![mode((1440, 1080), "30/1")]), "4:3, too large");
         assert!(!none(vec![mode((960, 720), "30/1")]));
+        // Without a set rate any is slow enough.
+        let any_rate = Overrides {
+            resolution: Some(Resolution::P720),
+            ..Overrides::default()
+        };
+        let none = |modes| none_within(&camera(modes), "image/jpeg", &any_rate, true);
+        assert!(!none(vec![mode((852, 480), "30/1")]));
+        assert!(!none(vec![mode(hd, "60/1")]));
+        assert!(none(vec![mode(full, "30/1")]));
     }
 
     /// An older converter adds no bars, so a camera is only opened at a size of the stream's shape.

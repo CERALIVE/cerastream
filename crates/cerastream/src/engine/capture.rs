@@ -825,10 +825,11 @@ impl CaptureLegBuild<'_> {
         (overrides, mode)
     }
 
-    /// Whether `device` can play the size that is set only by opening at another one. A camera
-    /// with only 4:3 sizes always does.
+    /// Whether `device` plays the size that is set by opening at another one, as a camera with only
+    /// 4:3 sizes always does. One without a mode to open at instead is asked for the size that is
+    /// set. If it opens, it has that size, whatever it lists.
     pub(crate) fn needs_another_size(&self, device: &DiscoveredDevice) -> bool {
-        self.misses(device, false)
+        self.misses(device, false) && !self.has_none_within(device)
     }
 
     /// Whether the operator's camera `device` would be refused at the size that is set.

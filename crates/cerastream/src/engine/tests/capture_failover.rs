@@ -141,7 +141,7 @@ fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
         };
         let build = leg_build("chosen", &lower);
         let larger = camera("backup", media, Resolution::P1080, "30/1");
-        assert!(build.needs_another_size(&larger), "{media}");
+        assert!(!build.needs_another_size(&larger), "{media}");
         assert!(build.lacks_the_size(&larger), "{media}");
     }
 }
@@ -153,11 +153,12 @@ fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
     let mode = |w, h| CapsEntry::new("image/jpeg").dims(w, h).framerate("30/1");
     let own = [mode(1440, 1080), mode(960, 720)];
     let mixed = [mode(1440, 1080), mode(1280, 720)];
-    for (size, mixed_lacks) in [
-        (Resolution::P480, true),
-        (Resolution::P720, false),
-        (Resolution::P1080, true),
-        (Resolution::P1440, true),
+    for (size, mixed_lacks, mixed_moves) in [
+        // It has no smaller mode to open at, so it is asked for exactly this size.
+        (Resolution::P480, true, false),
+        (Resolution::P720, false, false),
+        (Resolution::P1080, true, true),
+        (Resolution::P1440, true, true),
     ] {
         let overrides = Overrides {
             resolution: Some(size),
@@ -174,7 +175,7 @@ fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
             assert!(build.needs_another_size(&camera(&own)), "{case}");
             let mixed = camera(&mixed);
             assert_eq!(build.lacks_the_size(&mixed), mixed_lacks, "{case}");
-            assert_eq!(build.needs_another_size(&mixed), mixed_lacks, "{case}");
+            assert_eq!(build.needs_another_size(&mixed), mixed_moves, "{case}");
         }
     }
 }
