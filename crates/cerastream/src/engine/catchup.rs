@@ -15,7 +15,8 @@
 //!     [`CatchUpRing::skip_to_live`] (§7.2).
 //!
 //! The control path preallocates the free list at session start and grows it
-//! when a live edit raises the ceiling (§6.1). Neither resets the cursors.
+//! when a live edit raises the ceiling (§6.1). Neither resets the cursors. A
+//! passthrough camera ignores that ceiling: see [`CatchUpRing::follow_camera`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,6 +100,8 @@ pub(crate) struct RingStats {
 struct RingInner {
     capacity_bytes: u64,
     max_bitrate_bps: u64,
+    /// Set for passthrough, see [`CatchUpRing::follow_camera`].
+    camera_paced: bool,
     chunks: VecDeque<Retained>,
     free: Vec<Vec<u8>>,
     free_cap: usize,
@@ -116,6 +119,8 @@ struct RingInner {
     /// the deeper tier already replayed, and announce a second discontinuity for
     /// one outage.
     resume_floor_seq: u64,
+    /// Everything before this has been sent once, so a rewind repeats it.
+    replay_end_seq: u64,
     /// Set by any discard or rewind; cleared when the chunk that carried the mark
     /// is committed — so one gap is marked exactly once however many chunks it
     /// swallowed.
@@ -173,6 +178,12 @@ impl RingInner {
             None => false,
         }
     }
+
+    fn backlog_is_stale(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.chunks
+            .get((self.sent_seq - self.head_seq) as usize)
+            .is_some_and(|oldest| now_ms.saturating_sub(oldest.produced_ms) > window_ms)
+    }
 }
 
 /// The bounded RAM catch-up ring (see the module note).
@@ -198,6 +209,7 @@ impl CatchUpRing {
             inner: Mutex::new(RingInner {
                 capacity_bytes,
                 max_bitrate_bps: 0,
+                camera_paced: false,
                 chunks: VecDeque::with_capacity(slots),
                 free,
                 free_cap: slots,
@@ -206,6 +218,7 @@ impl CatchUpRing {
                 next_seq: 0,
                 sent_seq: 0,
                 resume_floor_seq: 0,
+                replay_end_seq: 0,
                 discontinuity_pending: false,
                 closed: false,
                 dropped_unsent: 0,
@@ -225,6 +238,16 @@ impl CatchUpRing {
         );
         ring.inner.get_mut().max_bitrate_bps = max_bitrate_bps;
         ring
+    }
+
+    /// Passthrough: the camera sets the rate and ignores the configured ceiling.
+    /// Bound the ring by its window instead, whatever the camera sends in it, up
+    /// to the absolute cap. Buffers beyond the initial free list are allocated as
+    /// media fills them, so memory follows the camera.
+    pub(crate) fn follow_camera(&self) {
+        let mut inner = self.inner.lock();
+        inner.camera_paced = true;
+        inner.capacity_bytes = RING_ABSOLUTE_CAP_BYTES;
     }
 
     /// Live edits are serialized by the session lock. Keep the largest budget
@@ -256,17 +279,26 @@ impl CatchUpRing {
     }
 
     /// Only scan on socket replacement. A lower ceiling cannot shorten the
-    /// margin for media already handed to the old socket at a higher rate.
+    /// margin for media already handed to the old socket at a higher rate. A
+    /// camera has no ceiling to go by, only the rate it really sent.
     pub(crate) fn rewind_bitrate_bps(&self) -> u64 {
         let inner = self.inner.lock();
-        inner
+        let mut replayable = inner
             .chunks
             .iter()
             .take_while(|chunk| chunk.seq < inner.sent_seq)
             .filter(|chunk| chunk.seq >= inner.resume_floor_seq)
-            .fold(inner.max_bitrate_bps, |rate, chunk| {
-                rate.max(chunk.ceiling_bps)
-            })
+            .peekable();
+        if inner.camera_paced {
+            let start_ms = replayable.peek().map_or(0, |chunk| chunk.produced_ms);
+            let (bytes, end_ms) = replayable.fold((0, start_ms), |(bytes, _), chunk| {
+                (bytes + chunk.bytes.len() as u64, chunk.produced_ms)
+            });
+            return bytes * 8_000 / end_ms.saturating_sub(start_ms).max(1);
+        }
+        replayable.fold(inner.max_bitrate_bps, |rate, chunk| {
+            rate.max(chunk.ceiling_bps)
+        })
     }
 
     pub(crate) fn capacity_bytes(&self) -> u64 {
@@ -390,6 +422,7 @@ impl CatchUpRing {
             .max(inner.head_seq)
             .max(inner.resume_floor_seq);
         if target < inner.sent_seq {
+            inner.replay_end_seq = inner.replay_end_seq.max(inner.sent_seq);
             inner.sent_seq = target;
             inner.discontinuity_pending = true;
             drop(inner);
@@ -401,12 +434,7 @@ impl CatchUpRing {
     /// an aged backlog to a deeper tier instead of losing it. Asking
     /// `skip_to_live` is not an option: asking it is what destroys the backlog.
     pub(crate) fn backlog_aged(&self, now_ms: u64) -> bool {
-        let inner = self.inner.lock();
-        if inner.sent_seq >= inner.next_seq {
-            return false;
-        }
-        let index = (inner.sent_seq - inner.head_seq) as usize;
-        now_ms.saturating_sub(inner.chunks[index].produced_ms) > self.window_ms
+        self.inner.lock().backlog_is_stale(now_ms, self.window_ms)
     }
 
     /// Worker side, evaluated every iteration (§6.5): if the oldest UNSENT chunk
@@ -416,11 +444,17 @@ impl CatchUpRing {
     /// set without the clear having happened.
     pub(crate) fn skip_to_live(&self, now_ms: u64) -> bool {
         let mut inner = self.inner.lock();
-        if inner.sent_seq >= inner.next_seq {
-            return false;
+        // A rewind starts at the window's edge, so its first chunks are about to
+        // age out. Repeated media is no backlog: pass over what is too old, or it
+        // takes the media that was never sent down with it.
+        while inner.camera_paced
+            && inner.sent_seq < inner.replay_end_seq
+            && inner.backlog_is_stale(now_ms, self.window_ms)
+        {
+            inner.sent_seq += 1;
+            inner.discontinuity_pending = true;
         }
-        let index = (inner.sent_seq - inner.head_seq) as usize;
-        if now_ms.saturating_sub(inner.chunks[index].produced_ms) <= self.window_ms {
+        if !inner.backlog_is_stale(now_ms, self.window_ms) {
             return false;
         }
         let abandoned = inner.next_seq - inner.sent_seq;
