@@ -2,10 +2,13 @@
 //! another USB port, dropped by a hub or hung, with settings changes and the engine's own rebuilds
 //! in between. After each of them the stream must have one place for each camera, wait for none
 //! that is there, and have the operator's pick on air. In half of them the operator also stops the
-//! stream and starts it again. Then `list-devices` must have each camera once in between, and the
-//! Start must put the listed camera it names on air.
+//! stream and starts it again. In between, cameras are plugged in and out, the preview opens them,
+//! and discovery has them back one by one or knows nothing of it yet. No camera may be listed twice
+//! then, and the Start must put the listed camera it names on air, with the others as its backups.
 //!
 //! `CERASTREAM_CAMERA_WALKS` runs that many sequences of each kind in each test instead of [`WALKS`].
+
+use std::collections::BTreeSet;
 
 use super::change_presence::{discovery_lists, run_queued};
 use super::number_taken::stops_sending;
@@ -17,7 +20,7 @@ use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 /// The sequences each test runs. A sequence depends on its number alone.
 const WALKS: u64 = 6;
 /// The sequences from this number on also stop and start the stream.
-const WITH_RESTARTS: u64 = 1_000_000;
+const WITH_RESTARTS: u64 = 2_000_000;
 const PARTS: u64 = 8;
 const PORTS: [&str; 7] = ["5-1", "7-1", "8-1", "6-1", "9-1", "4-1", "3-1"];
 
@@ -61,13 +64,13 @@ struct Camera {
     seen: &'static str,
     number: usize,
     plugged: bool,
-    /// Discovery has listed it since it was plugged in.
+    /// It was there when discovery last looked.
     listed: bool,
     hangs: bool,
     /// It hangs, and discovery does not list it either.
     no_node: bool,
-    /// The stream has a place for it: it was there when the stream was built, or it is a backup
-    /// of the one that is passed through.
+    /// The stream has a place for it: it was there when the stream was built, it is a backup of the
+    /// one that is passed through, or it was opened as nothing else was left.
     joined: bool,
     /// It was unplugged while its twin was passed through.
     left: bool,
@@ -202,7 +205,8 @@ impl Bench {
             }
         }
         for at in open.into_iter().filter_map(|(_, own)| own) {
-            (self.cameras[at].left, self.cameras[at].came_from) = (false, None);
+            let camera = &mut self.cameras[at];
+            (camera.joined, camera.left, camera.came_from) = (true, false, None);
         }
         self.stream = stream;
     }
@@ -239,6 +243,11 @@ impl Bench {
             serial,
             false,
         );
+        // In the older sequences discovery gives another one of the two a new number.
+        let others = self.with_a_node().into_iter();
+        let used: Vec<_> = others.map(|own| self.cameras[own].number).collect();
+        let is_free = |own: &usize| !self.restarts || !used.contains(own);
+        let number = [number].into_iter().chain(2..).find(is_free).unwrap();
         let camera = &mut self.cameras[at];
         (camera.port, camera.number) = (port, number);
         (camera.plugged, camera.listed) = (true, false);
@@ -291,24 +300,47 @@ impl Bench {
         discovery_lists(&self.engine, rows);
     }
 
-    /// The kernel gives no number twice.
+    /// The camera that the preview has open.
+    fn previewed(&self) -> Option<usize> {
+        let held = self.engine.preview_leg.held_device()?;
+        let is_it =
+            |camera: &Camera| camera.plugged && camera.row.usb_attachment == held.usb_attachment;
+        self.cameras.iter().position(is_it)
+    }
+
+    /// The cameras that nobody has open. An open one has no node.
+    fn with_a_node(&self) -> Vec<usize> {
+        let mut open: Vec<_> = self.open().into_iter().map(|(_, own)| own).collect();
+        open.push(self.previewed());
+        let mut cameras = self.cameras_that(Camera::has_node);
+        cameras.retain(|at| !open.contains(&Some(*at)));
+        cameras
+    }
+
+    /// The kernel gives no number twice, and has no other nodes than these.
     fn rows(&mut self) -> Vec<DiscoveredDevice> {
-        let open = self.open();
+        let nodes = root().join("sys/class/video4linux");
+        std::fs::remove_dir_all(&nodes).unwrap();
+        std::fs::create_dir_all(&nodes).unwrap();
         let mut used = Vec::new();
         let mut rows = Vec::new();
-        let is_open = |at: usize| open.iter().any(|(_, own)| *own == Some(at));
-        for at in self.cameras_that(Camera::has_node) {
-            if is_open(at) {
-                continue;
-            }
+        for at in self.with_a_node() {
             if used.contains(&self.cameras[at].number) {
                 self.cameras[at].number = (2..).find(|number| !used.contains(number)).unwrap();
-                self.cameras[at].row = self.row(at);
             }
+            self.cameras[at].row = self.row(at);
             used.push(self.cameras[at].number);
             rows.push(self.cameras[at].row.clone());
         }
         rows
+    }
+
+    /// The ID `list-devices` has for the camera.
+    fn listed_as(&self, at: usize) -> Option<String> {
+        let unit = &self.cameras[at].row.usb_attachment;
+        let mut rows = self.engine.present_devices().into_iter();
+        rows.find(|row| row.usb_attachment == *unit)
+            .map(|row| row.id)
     }
 
     /// A camera that the stream never had gets the place of an unplugged one if it is a twin of it
@@ -322,8 +354,10 @@ impl Bench {
                 return;
             };
             free.extend(session.cameras.lost().iter().cloned());
+            // One that discovery sees at another port only now is no better known than the new one.
+            let is_away = |camera: &Camera| !camera.plugged || camera.port != camera.seen;
             let twin_is_away =
-                |camera: &Camera| camera.is_twin() && camera.joined && !camera.plugged;
+                |camera: &Camera| camera.is_twin() && camera.joined && is_away(camera);
             self.cameras.iter().any(twin_is_away)
         };
         let is_new = |camera: &Camera| {
@@ -365,8 +399,12 @@ impl Bench {
             });
         }
         let pick_is_there = self.cameras[self.pick].plugged;
-        for camera in self.cameras.iter_mut().filter(|camera| camera.has_node()) {
-            (camera.seen, camera.listed) = (camera.port, true);
+        for camera in &mut self.cameras {
+            camera.listed = camera.has_node();
+            if !camera.listed {
+                continue;
+            }
+            camera.seen = camera.port;
             // Listed beside the pick, it is known from now on.
             camera.left &= !pick_is_there;
         }
@@ -492,64 +530,62 @@ impl Bench {
         waits || session.is_some_and(|own| own.passthrough_camera.is_some())
     }
 
-    /// The operator stops the stream and starts it with a listed camera: at once, after discovery has
-    /// the closed cameras back, or when the engine has forgotten that it closed them.
+    /// The operator stops the stream and starts it with a listed camera. Discovery can still have to
+    /// see what happened before the Stop.
     async fn restart(&mut self, random: &mut Random) {
-        let works = self.cameras_that(Camera::works);
-        if works.is_empty() {
+        if self.cameras_that(Camera::works).is_empty() {
             return;
         }
-        let pick = random.one_of(&works);
-        let when = random.one_of(&["at once", "soon", "later"]);
-        let name = self.cameras[pick].name;
-        self.log.push(format!("restart {name} {when}"));
-        self.list();
-        let open = self.open().into_iter().filter_map(|(_, own)| own);
-        let mut without: Vec<_> = open.collect();
-        let stopped = self.engine.stop(None).await;
-        stopped.expect("the stream stops");
-        if random.chance(50) {
-            without.reverse();
-        }
-        // The kernel gives each closed camera a number again, mostly the lowest free one.
-        while let Some(at) = without.pop() {
-            let others = self.cameras_that(Camera::has_node).into_iter();
-            let others = others.filter(|own| *own != at && !without.contains(own));
-            let used: Vec<_> = others.map(|own| self.cameras[own].number).collect();
-            let free: Vec<_> = (2..).filter(|own| !used.contains(own)).take(6).collect();
-            let number = if random.chance(50) {
-                free[0]
-            } else {
-                random.one_of(&free)
-            };
-            self.cameras[at].number = number;
-            self.cameras[at].row = self.row(at);
-            let name = self.cameras[at].name;
-            self.log.push(format!("{name}#{number}"));
-        }
-        if when != "at once" {
+        if random.chance(30) {
+            self.log.push("late".into());
+        } else {
             self.list();
         }
-        if when == "later" {
-            *self.engine.inner.lock().closed.lock() = Closed::default();
+        self.log.push("restart".into());
+        let open = self.open().into_iter().filter_map(|(_, own)| own);
+        let open = open.collect();
+        let stopped = self.engine.stop(None).await;
+        stopped.expect("the stream stops");
+        self.close(random, open);
+        self.wrong = self.has_no_double();
+        for _ in 0..random.below(5) {
+            if self.wrong.is_ok() {
+                self.wrong = self.happens_in_between(random);
+            }
         }
-        self.wrong = self.is_listed_once();
+        if random.chance(20) {
+            self.log.push("forgotten".into());
+            *self.engine.inner.lock().closed.lock() = Closed::default();
+            self.list();
+        }
+        let is_there = |world: &Self, at: &usize| world.listed_as(*at).is_some();
+        let mut works = self.cameras_that(Camera::works);
+        if !works.iter().any(|at| is_there(self, at)) {
+            self.list();
+        }
+        works.retain(|at| is_there(self, at));
+        if works.is_empty() {
+            self.wrong = Err("no camera that works is listed".into());
+        }
         if self.wrong.is_err() {
             return;
         }
-        let mut listed = self.engine.present_devices().into_iter();
-        let is_it = |row: &DiscoveredDevice| {
-            row.physical_group_id == self.cameras[pick].row.physical_group_id
-        };
-        let id = listed.find(is_it).expect("it is listed").id;
+        let pick = random.one_of(&works);
+        let id = self.listed_as(pick).unwrap();
+        let mut known = self.cameras_that(|camera| camera.plugged);
+        known.retain(|at| is_there(self, at));
         let (params, mode) = request(random, &id);
-        self.log.push(format!("as {id} {mode}"));
-        if let Err(refused) = self.starts(params).await {
-            self.wrong = Err(format!("the Start is refused: {refused}"));
-            return;
+        let name = self.cameras[pick].name;
+        self.log.push(format!("start {name} as {id} {mode}"));
+        match self.starts(random, pick, params).await {
+            Ok(listed) => known.extend(listed),
+            Err(refused) => {
+                self.wrong = Err(format!("the Start is refused: {refused}"));
+                return;
+            }
         }
-        for camera in &mut self.cameras {
-            camera.listed = camera.has_node();
+        for (at, camera) in self.cameras.iter_mut().enumerate() {
+            camera.listed = known.contains(&at);
             if camera.listed {
                 camera.seen = camera.port;
             }
@@ -558,29 +594,157 @@ impl Bench {
         (self.pick, self.undecidable, self.taken_over) = (pick, false, false);
         self.now = self.now.max(Instant::now());
         self.join();
+        self.join_by_the_record();
         let active = super::number_taken::on_air(&self.engine).1;
         if active != self.cameras[pick].port {
             self.wrong = Err(format!("{active} is on air after the Start, not {name}"));
         }
     }
 
-    /// Discovery has the closed cameras back at the latest when the Start waits for one.
-    async fn starts(&mut self, params: StartParams) -> Result<(), EngineError> {
+    /// One that was unplugged just before a Start can have a place too, which waits for it.
+    fn join_by_the_record(&mut self) {
+        let inner = self.engine.inner.lock();
+        let record = &inner.session.as_ref().unwrap().cameras;
+        for camera in &mut self.cameras {
+            let is_it = |own: &DiscoveredDevice| own.usb_attachment == camera.row.usb_attachment;
+            camera.joined |= record.places().filter_map(Place::camera).any(is_it);
+        }
+    }
+
+    /// What can happen between a Stop and the next Start. Discovery does not know it yet, unless it
+    /// lists the cameras just then: all of them, or those that it has back so far.
+    fn happens_in_between(&mut self, random: &mut Random) -> Result<(), String> {
+        let previewed = self.previewed();
+        let mut plugged = self.cameras_that(|camera| camera.plugged);
+        plugged.retain(|at| Some(*at) != previewed);
+        let away = self.cameras_that(|camera| !camera.plugged);
+        match random.below(100) {
+            0..=19 => {
+                self.log.push("all listed".into());
+                self.list();
+                return self.is_listed_once();
+            }
+            20..=44 => {
+                let mut rows = self.rows();
+                rows.retain(|_| random.chance(50));
+                let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+                self.log.push(format!("listed {ids:?}"));
+                discovery_lists(&self.engine, rows);
+            }
+            45..=59 if !plugged.is_empty() => {
+                let at = random.one_of(&plugged);
+                self.unplug(at);
+                self.log.push(format!("-{}", self.cameras[at].name));
+                if self.cameras_that(Camera::works).is_empty() || random.chance(60) {
+                    self.comes_back(random, at);
+                }
+            }
+            60..=69 if !away.is_empty() => {
+                let at = random.one_of(&away);
+                self.comes_back(random, at);
+            }
+            70..=99 => {
+                let mut works = self.cameras_that(Camera::works);
+                works.retain(|at| Some(*at) != previewed && self.listed_as(*at).is_some());
+                if works.is_empty() || previewed.is_some() && random.chance(50) {
+                    self.log.push("no preview".into());
+                    self.engine.preview_leg.deactivate();
+                } else {
+                    let at = random.one_of(&works);
+                    let id = self.listed_as(at).unwrap();
+                    self.log.push(format!("preview {}", self.cameras[at].name));
+                    let answer = self.engine.preview_leg.activate(Some(&id));
+                    if self.previewed() != Some(at) {
+                        let shown = self.previewed().map(|own| self.cameras[own].name);
+                        return Err(format!("the preview of {id} has {shown:?}: {answer:?}"));
+                    }
+                }
+                self.close(random, previewed.into_iter().collect());
+            }
+            _ => {}
+        }
+        self.has_no_double()
+    }
+
+    /// It is plugged in, mostly at the port it had at first.
+    fn comes_back(&mut self, random: &mut Random, at: usize) {
+        let mut free = PORTS.to_vec();
+        free.retain(|port| {
+            let mut plugged = self.cameras.iter().filter(|camera| camera.plugged);
+            plugged.all(|own| own.port != *port)
+        });
+        let home = self.cameras[at].home;
+        let port = if random.chance(60) && free.contains(&home) {
+            home
+        } else {
+            random.one_of(&free)
+        };
+        let number = 2 + random.below(6);
+        self.plug_in(at, port, number);
+        let (name, number) = (self.cameras[at].name, self.cameras[at].number);
+        self.log.push(format!("+{name}@{port}#{number}"));
+    }
+
+    /// The engine has closed these cameras. The kernel gives each a number again, mostly the lowest
+    /// free one.
+    fn close(&mut self, random: &mut Random, mut closed: Vec<usize>) {
+        if random.chance(50) {
+            closed.reverse();
+        }
+        while let Some(at) = closed.pop() {
+            let mut others = self.with_a_node();
+            others.retain(|own| *own != at && !closed.contains(own));
+            let used: Vec<_> = others.iter().map(|own| self.cameras[*own].number).collect();
+            let free: Vec<_> = (2..).filter(|own| !used.contains(own)).take(6).collect();
+            let number = if random.chance(50) {
+                free[0]
+            } else {
+                random.one_of(&free)
+            };
+            self.cameras[at].number = number;
+            let name = self.cameras[at].name;
+            self.log.push(format!("{name}#{number}"));
+        }
+        self.rows();
+    }
+
+    /// Discovery has the closed cameras back while the Start waits for one, all of them or only some.
+    /// The answer is which ones it has listed then.
+    async fn starts(
+        &mut self,
+        random: &mut Random,
+        pick: usize,
+        params: StartParams,
+    ) -> Result<Vec<usize>, EngineError> {
         let (send, waits) = tokio::sync::oneshot::channel();
         *self.engine.listing_wait.lock() = Some(send);
-        let rows = self.rows();
-        let start = self.engine.start(params.clone());
+        let mut previewed = self.previewed();
+        let mut listed = Vec::new();
+        let engine = Arc::clone(&self.engine);
+        let start = engine.start(params.clone());
         tokio::pin!(start);
         tokio::select! {
             started = &mut start => started,
             Ok(_) = waits => {
-                discovery_lists(&self.engine, rows);
+                // The Start has ended the preview.
+                self.close(random, previewed.take().into_iter().collect());
+                listed = self.with_a_node();
+                if random.chance(50) {
+                    listed.retain(|at| *at == pick || random.chance(50));
+                }
+                let rows = listed.iter().map(|at| self.cameras[*at].row.clone());
+                discovery_lists(&self.engine, rows.collect());
                 start.await
             }
         }?;
         *self.engine.listing_wait.lock() = None;
         self.engine.force_known_good(params);
-        Ok(())
+        // Nobody watches the stream, so the preview is not back after it.
+        self.engine.preview_leg.deactivate();
+        let mut closed: Vec<_> = previewed.into_iter().collect();
+        closed.retain(|at| self.open().iter().all(|(_, own)| *own != Some(*at)));
+        self.close(random, closed);
+        Ok(listed)
     }
 
     /// An open camera drops out, and the engine fails to open it. Then it resets itself: it is back at
@@ -635,18 +799,7 @@ impl Bench {
             }
             25..=54 if !away.is_empty() => {
                 let at = random.one_of(&away);
-                let used = |port: &str| plugged.iter().any(|at| self.cameras[*at].port == port);
-                let free: Vec<_> = PORTS.into_iter().filter(|port| !used(port)).collect();
-                let home = self.cameras[at].home;
-                let port = if random.chance(60) && free.contains(&home) {
-                    home
-                } else {
-                    random.one_of(&free)
-                };
-                let number = number(random);
-                self.plug_in(at, port, number);
-                let name = self.cameras[at].name;
-                self.log.push(format!("+{name}@{port}#{number}"));
+                self.comes_back(random, at);
             }
             55..=64 => {
                 let on_the_hub = self.cameras_that(|camera| camera.plugged && camera.is_twin());
@@ -752,6 +905,18 @@ impl Bench {
         Ok(())
     }
 
+    /// `list-devices` has no camera and no ID twice, whatever discovery has by now.
+    fn has_no_double(&self) -> Result<(), String> {
+        let rows = self.engine.present_devices();
+        let ids: BTreeSet<_> = rows.iter().map(|row| &row.id).collect();
+        let ports: BTreeSet<_> = rows.iter().map(|row| &row.physical_group_id).collect();
+        if ids.len() < rows.len() || ports.len() < rows.len() {
+            let rows = rows.iter().map(|row| (&row.id, &row.physical_group_id));
+            return Err(format!("listed twice: {:?}", rows.collect::<Vec<_>>()));
+        }
+        Ok(())
+    }
+
     /// `list-devices` has every camera that is plugged in once, each under an ID of its own. One
     /// without a node can be missing.
     fn is_listed_once(&self) -> Result<(), String> {
@@ -806,6 +971,10 @@ impl Bench {
             .iter()
             .find(|(id, _)| id == active)
             .and_then(|(_, own)| *own);
+        // Whatever happened, one that works is used.
+        if on_air.is_none() && !works.is_empty() {
+            return Err(format!("the picture is black: {state}"));
+        }
         if !self.undecidable && works.contains(&self.pick) && on_air != Some(self.pick) {
             let pick = self.cameras[self.pick].name;
             return Err(format!(
@@ -842,6 +1011,10 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
     let fixture = Fixture::new();
     let mut world = Bench::start(&fixture, &mut random).await;
     world.restarts = number >= WITH_RESTARTS;
+    if world.restarts {
+        let preview = tokio::sync::broadcast::channel(16).0;
+        world.engine.set_preview_publisher(preview);
+    }
     let mut result = Ok(());
     for _ in 0..4 + random.below(7) {
         world.happens(&mut random).await;
