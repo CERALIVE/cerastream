@@ -15,24 +15,18 @@ Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENT
 <!-- workspace-hard-rules:end -->
 
 ## ROLE
-The sole CeraLive streaming engine: typed capture graphs, encode, bonded egress,
-control IPC, local preview and audio meter. Hardware receipts remain tuple-specific.
+Typed capture graphs, encode, bonded egress, IPC, preview and audio meter.
+Hardware evidence is tuple-specific.
 Any accepted targeted Stop interrupts Start, Apply and layout writes. Only an
 operator Stop interrupts camera work, including secondary preparation. A
 quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
-Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
-interruptible and separate from automatic recovery.
-Preserve [layout recovery](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
-across edits to the same camera pair, encoder changes, frame rate changes
-and rollbacks. If the layout drops before Start is confirmed, require
-picture proof from the replacement before using it for rollback.
-After rollback, losing the main camera still gives the inset priority over a spare.
-Persist applied live controls for Apply, rollback and camera recovery; never
-persist echoed requests or temporary standby clamps.
-Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
-for rollback without bypassing Start's picture check.
-If rollback loses only the second camera, keep the main camera on air.
-If both are missing, preserve the second camera's return from backup.
+Keep the [inset wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
+interruptible and separate from recovery.
+Preserve the [latest layout](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
+through inset, encoder and rate changes and rollback. Require picture proof
+before saving a replacement. Either layout camera beats a spare.
+Persist applied live controls for Apply, rollback and recovery, never
+echoed requests or standby clamps.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
@@ -59,8 +53,7 @@ live check available for rollback even before the first supervision tick.
 Treat camera loss through rollback confirmation as live loss. Keep the
 handoff inside the same rollback deadline.
 
-Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
-qualification limits and specialist contracts. Start here by subsystem:
+See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
 
 - Build and release: [prerequisites](docs/agents/build.md), [target-suite packaging](docs/agents/the-release-deb-is-built-in-the-target-suite.md), [CI caches](docs/agents/ci-cache-contract.md), [soaks](docs/agents/soak-gating-pr-fast-vs-release-full.md).
 - Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).

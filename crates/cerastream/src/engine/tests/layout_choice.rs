@@ -1,6 +1,35 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_inset_camera_is_used_when_the_main_camera_returns() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let choice = json!({"resolution":"1280x720","failover_rate_policy":"retime"});
+    let (engine, mut cameras) = lost_beside(&fixture, &[(1280, 720)], (1280, 720), choice).await;
+    suspend_a_layout(&engine).await;
+    cameras.push(device("side", "serial-C", &[(1280, 720)]));
+    *engine.device_registry_guard() = registry_with_devices(cameras[1..].to_vec());
+    let inset = json!({"secondary_input_id":"side","layout":"pip-bottom-left"});
+    let edit = json!({"composition":inset});
+    assert_eq!(change(&engine, edit).await, ConfigChangePhase::Applied);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    assert_eq!(asked_after_a_while(&engine), None);
+
+    cameras[0].id = "front-2".into();
+    assert_eq!(plugged_in_again(&engine, cameras).await, (1280, 720));
+    assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
+    let pending = engine.inner.lock().intent.pending.clone().unwrap();
+    assert_eq!(pending.projection.input_id.as_deref(), Some("front-2"));
+    assert_eq!(
+        pending.projection.composition,
+        Some(serde_json::from_value(inset).unwrap())
+    );
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moving_the_inset_does_not_cancel_the_return() {
     if !isolated() {
         return;

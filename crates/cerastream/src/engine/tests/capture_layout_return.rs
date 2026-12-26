@@ -444,6 +444,25 @@ fn the_inset_returns_after_the_main_camera_drops_later_than_rollback() {
     assert!(settled(&matrix).is_none());
 }
 
+/// The main camera is back first. The third one gives way to it, and the layout still waits for the inset.
+#[test]
+fn the_main_camera_returns_before_the_inset_after_a_later_loss() {
+    let mut matrix = layout();
+    let spare = camera("0-third", "image/jpeg");
+    rebuild_without_secondary(&matrix, vec![spare.clone(), first("a-cam")], "a-cam");
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    matrix.registry(vec![spare.clone()]);
+    let (start, clock) = matrix.clock();
+    matrix.registry(vec![spare.clone(), first("a-cam")]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["b-cam"]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    assert!(settled(&matrix).is_none(), "the inset is still away");
+    matrix.registry(vec![spare, first("a-cam"), second("b-cam")]);
+    assert_resumes(&matrix, "a-cam", "b-cam");
+}
+
 #[test]
 fn a_secondary_error_during_rollback_allows_one_handoff_to_the_primary() {
     let matrix = layout();

@@ -480,6 +480,17 @@ impl StreamCameras {
             place.camera = Some(camera.clone());
             place.state = State::Open;
         }
+        // Whichever camera of a layout is back first carries the picture, not a third one.
+        let back = self.key_of(&camera.id);
+        let waits = self
+            .home
+            .and_then(|key| self.by_key(key))
+            .is_some_and(Place::is_lost);
+        if let ([main, inset], Some(key), true) = (self.picks.as_slice(), back, waits) {
+            if key == *main || key == *inset {
+                self.home = Some(key);
+            }
+        }
     }
 
     /// The pick is open as `id`, but only like a backup. One that the operator switched to is wanted as
