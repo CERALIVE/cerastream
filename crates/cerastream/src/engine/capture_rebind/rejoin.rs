@@ -353,6 +353,11 @@ impl Engine {
         let (own, is_open, is_back) = (pick.id().to_owned(), pick.is_open(), pick.is_back());
         let is_own = |id: &&String| is_open && **id == own || returns.place_of(id) == Some(&own);
         let Some(id) = inner.rebuild.picked.iter().find(is_own).cloned() else {
+            // Apply can beat the next rejoin pass. Do not let rollback restore
+            // passthrough under a number that now belongs to a backup.
+            if !is_open {
+                self.release_taken_name(&mut inner, &returns);
+            }
             return is_back;
         };
         self.end_picked_name(&mut inner, &id);
@@ -362,17 +367,20 @@ impl Engine {
         true
     }
 
-    /// When a camera this stream lost returns on the number of another one it lost, the
-    /// number is no longer the other one's: that one waits under its identity instead, and
-    /// the layouts that name it follow. So each comes back as itself and in its own place,
-    /// whether the other one does or not.
-    pub(super) fn set_aside_taken(&self, inner: &mut crate::engine::Inner, returns: &mut Returns) {
-        // Another camera has the picked one now.
+    fn release_taken_name(&self, inner: &mut crate::engine::Inner, returns: &Returns) {
         let names = inner.cameras().resumed_name();
         let taken = names.filter(|(picked, own)| returns.is_taken(picked, own));
         if let Some(own) = taken.map(|(_, own)| own.to_owned()) {
             self.end_picked_name(inner, &own);
         }
+    }
+
+    /// When a camera this stream lost returns on the number of another one it lost, the
+    /// number is no longer the other one's: that one waits under its identity instead, and
+    /// the layouts that name it follow. So each comes back as itself and in its own place,
+    /// whether the other one does or not.
+    pub(super) fn set_aside_taken(&self, inner: &mut crate::engine::Inner, returns: &mut Returns) {
+        self.release_taken_name(inner, returns);
         let Some(session) = &inner.session else {
             return;
         };

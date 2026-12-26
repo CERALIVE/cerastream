@@ -2218,18 +2218,10 @@ async fn refused_changes_do_not_pass_the_backup_through() {
     engine.stop(None).await.expect("the stream stops");
 }
 
-/// Both cameras drop out of the stream that stands in for passthrough. The backup is back on the
-/// number that was picked, just as a setting changes. It is still the backup.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_backup_on_the_picked_number_during_a_change_is_no_pick() {
-    if !in_own_process(
-        module_path!(),
-        "a_backup_on_the_picked_number_during_a_change_is_no_pick",
-    ) {
-        return;
-    }
-    let fixture = Fixture::new();
-    let engine = passing_through_with_a_twin(&fixture).await;
+/// Both twins drop out while a third camera keeps streaming. Only the backup comes
+/// back, on the number originally picked, just before a settings change.
+async fn backup_on_the_picked_number(fixture: &Fixture) -> Arc<Engine> {
+    let engine = passing_through_with_a_twin(fixture).await;
     let third = plug("8-1", "8", "6", "K1L2M3N4O5", false);
     let mut third = DiscoveredDevice {
         serial: Some("UVC_Camera_other".into()),
@@ -2251,6 +2243,77 @@ async fn a_backup_on_the_picked_number_during_a_change_is_no_pick() {
     stops_sending(&engine, C);
     plug("7-1", "7", "9", SERIAL, false);
     discovery_lists(&engine, vec![same_serial(A, "7-1")]);
+    engine
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_does_not_pass_through_the_twin_on_the_picked_number() {
+    if !in_own_process(
+        module_path!(),
+        "rollback_does_not_pass_through_the_twin_on_the_picked_number",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = backup_on_the_picked_number(&fixture).await;
+    let change = serde_json::json!({ "resolution": "3840x2160" });
+    let result = engine.change_config(serde_json::from_value(change).unwrap());
+    let result = result.await.expect("the change is undone");
+    assert_eq!(
+        result.phase,
+        cerastream_ipc::messages::ConfigChangePhase::Reverted
+    );
+    assert!(!is_passed_through(&engine), "the twin is not the pick");
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "8-1");
+    assert_eq!(open_cameras(&engine).len(), 2);
+    assert_eq!(waiting(&engine).0.len(), 1);
+    unplug("8-1");
+    stops_sending(&engine, "/dev/video6");
+    assert_eq!(on_air(&engine).1, "7-1");
+    assert!(!is_passed_through(&engine));
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+    run_queued(&engine).await;
+    assert!(is_passed_through(&engine));
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_pick_wins_when_the_twin_takes_the_old_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_new_pick_wins_when_the_twin_takes_the_old_number",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = backup_on_the_picked_number(&fixture).await;
+    let pick = serde_json::json!({ "input_id": "/dev/video6" });
+    let result = engine.change_config(serde_json::from_value(pick).unwrap());
+    let result = result.await.expect("the pick runs");
+    assert_eq!(
+        result.phase,
+        cerastream_ipc::messages::ConfigChangePhase::Applied
+    );
+    settle(&engine);
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "8-1");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_on_the_picked_number_during_a_change_is_no_pick() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_on_the_picked_number_during_a_change_is_no_pick",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = backup_on_the_picked_number(&fixture).await;
     let smaller = serde_json::json!({ "resolution": "852x480" });
     let smaller = engine.change_config(serde_json::from_value(smaller).unwrap());
     smaller.await.expect("the Apply runs");
