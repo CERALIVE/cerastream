@@ -67,8 +67,15 @@ impl Engine {
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
-        let Some(EngineError::CaptureUnavailable { capture_causes, .. }) = failed else {
-            return None;
+        let capture_causes = match failed? {
+            EngineError::CaptureUnavailable { capture_causes, .. } => capture_causes.as_slice(),
+            // The selected main camera can be absent before either probe runs.
+            EngineError::DeviceNotFound(id)
+                if params.composition.is_some() && params.input_id.as_ref() == Some(id) =>
+            {
+                &[]
+            }
+            _ => return None,
         };
         // Validation checks the inset first, so its absence says nothing about the primary.
         let missing_inset = params.composition.as_ref().is_some_and(|layout| {

@@ -426,6 +426,13 @@ impl StreamCameras {
         let at = self.places.iter().position(|place| place.id == id);
         if let Some(at) = at {
             let place = self.places.remove(at);
+            // Rollback can leave the main camera alone. Losing it later should
+            // wait for the inset just like losing it during rollback.
+            if let [main, inset] = self.picks.as_slice() {
+                if place.key == *main && self.home == Some(*main) {
+                    self.home = Some(*inset);
+                }
+            }
             self.places.push(Place {
                 state: State::Lost,
                 ..place
@@ -472,6 +479,17 @@ impl StreamCameras {
             place.identity = stable_identity(camera);
             place.camera = Some(camera.clone());
             place.state = State::Open;
+        }
+        // Whichever camera of a layout is back first carries the picture, not a third one.
+        let back = self.key_of(&camera.id);
+        let waits = self
+            .home
+            .and_then(|key| self.by_key(key))
+            .is_some_and(Place::is_lost);
+        if let ([main, inset], Some(key), true) = (self.picks.as_slice(), back, waits) {
+            if key == *main || key == *inset {
+                self.home = Some(key);
+            }
         }
     }
 

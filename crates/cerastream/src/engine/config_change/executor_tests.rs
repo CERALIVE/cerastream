@@ -418,7 +418,8 @@ async fn resumed_layout_rolls_back_at_the_main_cameras_fresh_node() {
         registry
     };
     let both = [front, rear];
-    for change_in_wait in [false, true] {
+    for (confirmed, change_in_wait) in [(true, false), (true, true), (false, false), (false, true)]
+    {
         let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
         *engine.device_registry_guard() = listed(&both);
         engine.set_test_session_factory(healthy_session_factory());
@@ -430,7 +431,11 @@ async fn resumed_layout_rolls_back_at_the_main_cameras_fresh_node() {
         }))
         .unwrap();
         engine.start(layout.clone()).await.unwrap();
-        engine.force_known_good(layout.clone());
+        if confirmed {
+            engine.force_known_good(layout.clone());
+        } else {
+            assert!(engine.known_good_confirmed().is_none());
+        }
         let go = |kind, params| {
             Engine::request_internal_transition(&mut engine.inner.lock(), kind, params);
             assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
@@ -483,7 +488,7 @@ async fn resumed_layout_rolls_back_at_the_main_cameras_fresh_node() {
         assert_eq!(
             result.phase,
             ConfigChangePhase::Reverted,
-            "change during wait: {change_in_wait}, {result:?}"
+            "confirmed: {confirmed}, change during wait: {change_in_wait}, {result:?}"
         );
         assert_eq!(result.state, StreamState::Streaming);
         let restored = engine.inner.lock().current_params.clone().unwrap();
