@@ -48,9 +48,9 @@ the pending Start against the same proof as the supervision tick. It does
 not wait for missing video or restart an unproven program.
 
 If a layout loses its main camera before that check, the stand-in or
-resumed layout can supply the first proof. A settings change that needs
-to tear down the layout or its stand-in is refused before teardown if
-neither has proved a picture yet. A live layout edit needs no teardown.
+resumed layout can supply the first proof. While that proof is pending,
+the engine refuses a settings change that would tear down the layout or
+its stand-in. A live layout edit needs no teardown.
 
 For cameras, the second picture can arrive between
 the check that saves a known-good configuration and Apply's live check.

@@ -79,7 +79,8 @@ impl Engine {
 
     pub(super) fn require_layout_rollback(&self) -> Result<(), EngineError> {
         self.confirm_live_candidate();
-        if self.known_good.lock().confirmed_target().is_none() {
+        // Only a pending Start or its replacement needs this proof before teardown.
+        if self.known_good.lock().has_candidate() {
             return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
         }
         Ok(())
