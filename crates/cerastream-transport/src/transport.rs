@@ -47,7 +47,7 @@ pub struct TransportStats {
     pub send_rate_mbps: f64,
     /// `SRTO_SNDDATA` — the primary send-buffer-depth signal.
     pub send_buf_pkts: Option<i32>,
-    /// SRT `pktSndLossTotal` (delta, `srt_bstats(clear=1)`).
+    /// SRT `pktSndLossTotal`, counted since the socket connected.
     pub pkt_send_loss: Option<i64>,
     /// Cumulative received SRT ACK + NAK packets; peer activity, not delivery proof.
     pub peer_feedback_packets: Option<u64>,

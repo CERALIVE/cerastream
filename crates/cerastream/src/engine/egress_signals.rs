@@ -47,6 +47,12 @@ pub(crate) struct SendBufferDetector {
 }
 
 impl SendBufferDetector {
+    pub(super) fn continuous_feedback(&self, feedback: Option<u64>) -> bool {
+        self.last_peer_feedback
+            .zip(feedback)
+            .is_some_and(|(previous, current)| current >= previous)
+    }
+
     /// `true` when the peer answered since the last read.
     pub(crate) fn observe_peer_feedback(&mut self, feedback: Option<u64>) -> bool {
         let answered = self

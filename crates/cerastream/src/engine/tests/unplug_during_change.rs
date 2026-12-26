@@ -7,6 +7,7 @@ use cerastream_core::sources::PipeWireNodeIdentity;
 use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
 use crate::engine::audio::ProgramAudioBranch;
+use crate::engine::egress::EgressHandles;
 use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 
 /// The microphone inside camera A, by the ID a saved setup names it with.
@@ -282,6 +283,64 @@ async fn a_camera_unplugged_with_its_microphone_during_a_change_keeps_the_stream
             engine.stop(None).await.expect("the stream stops");
         }
     }
+}
+
+/// The stream's egress, and every keyframe its encoder is asked for from now on.
+fn keyframes(engine: &Engine) -> (EgressHandles, std::sync::mpsc::Receiver<()>) {
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().expect("a live session");
+    let (asked, requests) = std::sync::mpsc::channel();
+    let encoder = session.encoder.as_ref().expect("a transcode");
+    let src = encoder.static_pad("src").unwrap();
+    src.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+        let event = info.event().expect("an event probe");
+        if gstreamer_video::UpstreamForceKeyUnitEvent::parse(event).is_ok() {
+            let _ = asked.send(());
+        }
+        gst::PadProbeReturn::Ok
+    });
+    (session.egress.clone(), requests)
+}
+
+/// The network came back just before the change: the keyframe asked for then goes with the
+/// old stream. The one that stands by in black answers its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_keyframe_never_crosses_a_change_into_the_stand_by() {
+    if !in_own_process(
+        module_path!(),
+        "a_recovery_keyframe_never_crosses_a_change_into_the_stand_by",
+    ) {
+        return;
+    }
+    const WAIT: Duration = Duration::from_secs(10);
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, track()).await;
+    let (old, old_requests) = keyframes(&engine);
+    let (step, steps) = std::sync::mpsc::channel();
+    let cancel = Arc::clone(&old.reconnect_cancel);
+    *old.before_keyframe_claim.lock() = Some(Box::new(move || {
+        step.send("claiming").unwrap();
+        if cancel.wait(WAIT).is_err() {
+            step.send("retired").unwrap();
+        }
+    }));
+    old.recovery_keyframe.store(true, Ordering::Release);
+    assert_eq!(steps.recv_timeout(WAIT), Ok("claiming"));
+
+    unplug_during_change(&engine, Unplugged::OldGraphClosed);
+    let result = resize(&engine).await;
+    stands_by_without_a(&engine, &result, "keyframe");
+    assert_eq!(steps.recv_timeout(WAIT), Ok("retired"));
+    assert!(old_requests.try_recv().is_err(), "the old encoder is asked");
+
+    let (new, requests) = keyframes(&engine);
+    assert!(!new.recovery_keyframe.load(Ordering::Acquire));
+    new.recovery_keyframe.store(true, Ordering::Release);
+    assert_eq!(requests.recv_timeout(WAIT), Ok(()));
+    plug_back_in(&engine);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    engine.stop(None).await.expect("the stream stops");
+    assert!(requests.try_recv().is_err(), "asked twice");
 }
 
 /// A mix names each microphone, and one that discovery does not list is refused before
