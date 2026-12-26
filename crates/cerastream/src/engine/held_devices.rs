@@ -158,6 +158,8 @@ pub(super) struct Rebuild {
     /// The stream's cameras as they were before the change. Every graph the change tries is
     /// built from these, so one that fails leaves nothing behind.
     pub(super) cameras: StreamCameras,
+    /// The camera that was on air then.
+    pub(super) on_air: Option<String>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -202,6 +204,7 @@ impl Rebuild {
         held.extend(session.reopening_devices());
         Self {
             cameras,
+            on_air: Some(session.active.clone()),
             held,
             adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
