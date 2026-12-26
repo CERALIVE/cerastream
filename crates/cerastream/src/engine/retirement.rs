@@ -722,6 +722,7 @@ impl Engine {
         session.cancel_reconnect();
         let kept = Arc::clone(&self.kept_capture);
         let stream_ends = audio != ReleaseAudio::KeepBackend;
+        let closed = inner.closing(&session);
         self.install_release(inner, audio, move |overdue| {
             let report = move || {
                 let _slot = overdue.send(());
@@ -742,6 +743,7 @@ impl Engine {
                 }
             }
             drop(session);
+            closed.done();
             crate::memory_policy::after_session_drop();
             Ok(())
         });

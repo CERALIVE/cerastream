@@ -708,7 +708,7 @@ fn rejoin_details(engine: &Engine) -> String {
     format!(
         "pending={} degraded={:?} causes={:?} lanes={:?} legs={:?}",
         s.picture.removals.holds("rear"),
-        s.degraded_inputs,
+        s.cameras.lost(),
         ctx.capture_causes,
         ctx.lanes,
         s.legs.iter().map(|l| &l.id).collect::<Vec<_>>()
@@ -792,13 +792,7 @@ async fn retry_trial(backup: bool, shape: bool) {
     record.until(|| trial.bytes.lock().len() > sent).await;
     assert_eq!(current(&engine).0, if backup { "front" } else { "standby" });
     assert_eq!(
-        engine
-            .inner
-            .lock()
-            .session
-            .as_ref()
-            .unwrap()
-            .degraded_inputs,
+        engine.inner.lock().session.as_ref().unwrap().cameras.lost(),
         ["rear"]
     );
     let live = if backup { "front" } else { "rear" };

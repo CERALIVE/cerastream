@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::{
     capture::{self, orientation},
+    held_devices::{beside, beside_closed, keep_name, Closed, SharedClosed},
     output_size,
     preview_leg::CaptureGeometryStore,
 };
@@ -24,14 +25,18 @@ pub(crate) struct IdlePlanner {
     pub platform: PlatformPlan,
     pub publisher: broadcast::Sender<PreviewEvent>,
     pub geometry: Arc<CaptureGeometryStore>,
+    /// The cameras the last stream had open.
+    pub closed: SharedClosed,
 }
 
 impl IdlePlanner {
+    /// `id` as `list-devices` has it: the preview has `held` open, and has just `closed` others.
     pub(crate) fn resolve(
         &self,
         id: &str,
         frame: &PreviewCapture,
         held: Option<&DiscoveredDevice>,
+        closed: &Closed,
         previous: Option<&IdleKey>,
     ) -> Result<(IdleKey, DiscoveredDevice), PreviewSourceFailure> {
         let cameras = capture_video_devices(
@@ -40,8 +45,12 @@ impl IdlePlanner {
                 .lock()
                 .map_err(|_| PreviewSourceFailure::PipelineFailed)?,
         );
-        let device = select_idle_device(&cameras, id)
-            .or_else(|_| held.filter(|d| d.id == id).ok_or(SourceUnavailable))?;
+        let held: Vec<_> = held.into_iter().cloned().collect();
+        let closed = self.closed.lock().recent_with(closed);
+        let cameras = beside(cameras, &held, &[]);
+        let mut cameras = beside_closed(cameras, &[], &closed, |_| false);
+        keep_name(&mut cameras, id);
+        let device = select_idle_device(&cameras, id)?;
         if crate::engine::held_devices::attachment_moved(device) {
             return Err(SourceUnavailable);
         }
@@ -68,11 +77,12 @@ impl IdlePlanner {
         key: &IdleKey,
         device: &DiscoveredDevice,
         frame: &PreviewCapture,
+        closed: &Closed,
     ) -> IdleBuildOutcome {
         // Releasing the old pipeline can take seconds. A replacement or mode
         // withdrawal during that wait must invalidate the earlier decision.
         let held = releases_v4l2_node(&key.kind).then_some(device);
-        let device = match self.resolve(&key.id, frame, held, Some(key)) {
+        let device = match self.resolve(&key.id, frame, held, closed, Some(key)) {
             Ok((current, device)) if &current == key => device,
             Ok(_) => return IdleBuildOutcome::Failed(SourceUnavailable),
             Err(reason) => return IdleBuildOutcome::Failed(reason),

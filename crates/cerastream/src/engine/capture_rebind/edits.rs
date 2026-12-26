@@ -148,7 +148,7 @@ impl CameraEdits {
         }
         let _ = session.switch_engine.source_lost(id);
         if let Some(ctx) = session.rebind.as_mut() {
-            ctx.record_self_release(id);
+            ctx.record_self_release(id, &session.cameras);
             ctx.committed_at.remove(id);
         }
     }
@@ -171,7 +171,7 @@ impl CameraEdits {
         session.picture.graph.forget(&session.legs[pos].sink_pad);
         if unlink && session.switch.is_some() && session.picture.graph.armed() {
             let removals = session.picture.removals.clone();
-            removals.keep(session.legs.remove(pos), session.remembered_identity(id));
+            removals.keep(session.legs.remove(pos), session.cameras.identity(id));
             if !session.picture.graph.state.lock().provisional {
                 self.0.push(Edit::Release {
                     _admitted: admitted,

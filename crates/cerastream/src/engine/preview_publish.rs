@@ -23,6 +23,7 @@ use cerastream_core::preview::{
     Fmp4Segmenter, Fmp4Unit, IdleMseMuxer, IdlePreviewPipeline, IdlePreviewSpec, PlayOutcome,
     PreviewEvent, PreviewLeg, PreviewSourceFailure,
 };
+use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     probe_deliverable_modes, DeliverableModes, DeviceRegistry, DiscoveredDevice, InputKind,
     SourceSpec,
@@ -30,7 +31,7 @@ use cerastream_core::sources::{
 #[cfg(test)]
 use cerastream_hal::HardwareKind;
 
-use super::capture::CaptureIntent;
+use super::capture::{resolve::sysfs_root, CaptureIntent};
 use super::devices::capture_video_devices;
 use super::held_devices::{moved_route, releases_v4l2_node};
 use super::platform_plan::PlatformPlan;
@@ -326,7 +327,11 @@ fn open_idle(
     spec: cerastream_core::graph::GraphSpec,
     held_kind: InputKind,
 ) -> IdleBuildOutcome {
-    if moved_route(&spec, device).is_some() {
+    // A node is whichever camera has its number now, also while this one is still plugged in.
+    let anothers_node = !releases_v4l2_node(&held_kind)
+        && device.usb_attachment.is_some()
+        && UsbAttachment::for_node(&sysfs_root(), device) != device.usb_attachment;
+    if moved_route(&spec, device).is_some() || anothers_node {
         return IdleBuildOutcome::Failed(PreviewSourceFailure::SourceUnavailable);
     }
     let mut pipeline = match IdlePreviewPipeline::realize(&spec) {

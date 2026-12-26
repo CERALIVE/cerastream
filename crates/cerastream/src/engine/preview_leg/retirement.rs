@@ -21,6 +21,7 @@ impl SharedPreviewLegState {
             .is_none_or(|idle| idle.stop_bounded(Duration::ZERO));
         if released {
             self.retiring = None;
+            self.closed.done();
         }
         released
     }
@@ -33,6 +34,7 @@ impl SharedPreviewLegState {
             .is_none_or(|idle| idle.stop_bounded(IDLE_SUSPEND_TIMEOUT));
         if released {
             self.retiring = None;
+            self.closed.done();
         }
         released
     }

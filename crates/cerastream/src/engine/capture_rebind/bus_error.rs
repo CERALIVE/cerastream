@@ -1,14 +1,14 @@
 //! Post-splice capture-leg failures (the mid-stream half of Todo 35): attributing
 //! a GStreamer bus `Error` back to the capture leg that raised it, and routing a
-//! degradable one through the SAME teardown + `degraded_inputs` tracking + calm
+//! degradable one through the SAME teardown + `Session::cameras` tracking + calm
 //! notice the hotplug rebind already uses.
 //!
 //! The pre-flight probe (`engine::capture::probe_capture_leg_spec`) protects only
 //! the START decision. A leg that PASSES the probe, is spliced, and then fails —
 //! the v4l2 buffer-allocation race inside the deliberate double-open window, or a
 //! genuine later failure — reached the operator ONLY as the generic
-//! `CaptureVideoError` the bus watch publishes for ANY pipeline error, and it never
-//! entered [`super::Session::degraded_inputs`], so `capture_rebind_tick`'s rejoin
+//! `CaptureVideoError` the bus watch publishes for ANY pipeline error, and
+//! [`super::Session::cameras`] never had it as lost, so `capture_rebind_tick`'s rejoin
 //! machinery could never bring it back: the leg sat in an untracked limbo and every
 //! `switch-input` to it answered `device not found`.
 //!
@@ -234,7 +234,7 @@ pub(crate) fn plan_bus_error(
 /// the SAME `Inner` mutex the engine's own run-loop ticks lock, so a bus-error
 /// degrade and a concurrent `capture_rebind_tick` degrade are serialized by one
 /// lock and cannot double-process a leg — whichever runs second finds the id
-/// already in `degraded_inputs` and publishes nothing.
+/// already lost and publishes nothing.
 #[derive(Clone, Default)]
 pub(crate) struct CaptureErrorRouter {
     inner: Option<Arc<Mutex<Inner>>>,
@@ -529,7 +529,7 @@ impl CaptureErrorRouter {
             composition_origin: composition,
             leg: leg.as_deref(),
             live_capture_ids: &live,
-            degraded_ids: &session.degraded_inputs,
+            degraded_ids: &session.cameras.lost(),
         });
         match plan {
             BusErrorDisposition::PassthroughSourceLost => {

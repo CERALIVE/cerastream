@@ -778,7 +778,7 @@ fn composition_stays_offered_while_an_active_session_has_a_degraded_secondary() 
         "/dev/video0".to_string(),
         composition("/dev/video1", CompositionLayout::PipTopRight),
     ));
-    session.degraded_inputs.push("/dev/video1".to_string());
+    session.cameras.lose("/dev/video1");
     engine.inner.lock().session = Some(session);
     // When capabilities are read, then degradation does not withdraw support or clear health.
     assert!(composition_offered(&engine));
@@ -789,7 +789,8 @@ fn composition_stays_offered_while_an_active_session_has_a_degraded_secondary() 
             .session
             .as_ref()
             .expect("active session")
-            .degraded_inputs,
+            .cameras
+            .lost(),
         ["/dev/video1"]
     );
 }
@@ -820,7 +821,7 @@ fn composition_capture_status_is_degraded_only_while_the_primary_is_down() {
         cerastream_ipc::events::CaptureState::Normal
     );
 
-    session.degraded_inputs.push("/dev/video1".into());
+    session.cameras.lose("/dev/video1");
     assert_eq!(
         session
             .composition_capture_status()
@@ -828,7 +829,7 @@ fn composition_capture_status_is_degraded_only_while_the_primary_is_down() {
             .state,
         cerastream_ipc::events::CaptureState::Degraded
     );
-    session.degraded_inputs.clear();
+    session.cameras.set_lost(&[]);
 
     // and once the primary loss latches the compositor down, it reports Degraded.
     session

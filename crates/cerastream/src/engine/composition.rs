@@ -90,7 +90,7 @@ pub(super) struct CompositionInputs {
     pub(super) session: CompositionSession,
     pub(super) legs: Vec<Leg>,
     pub(super) capture_targets: BTreeMap<String, CaptureLegTarget>,
-    pub(super) degraded_inputs: Vec<String>,
+    pub(super) cameras: super::stream_cameras::StreamCameras,
     pub(super) rebind: CaptureRebindCtx,
     pub(super) active: String,
     pub(super) input_codec: Option<String>,
@@ -588,7 +588,7 @@ impl super::Session {
     ) -> Option<cerastream_ipc::events::CaptureStatus> {
         use cerastream_ipc::events::{CaptureState, CaptureStatus, DegradedInput};
         let composition = self.composition.as_ref()?;
-        let state = if composition.is_down() || !self.degraded_inputs.is_empty() {
+        let state = if composition.is_down() || self.cameras.has_lost() {
             CaptureState::Degraded
         } else {
             CaptureState::Normal
@@ -599,11 +599,10 @@ impl super::Session {
             .filter(|leg| leg.is_capture)
             .map(|leg| leg.id.clone())
             .collect();
-        let degraded_inputs = self
-            .degraded_inputs
-            .iter()
-            .map(|id| DegradedInput {
-                input_id: id.clone(),
+        let lost = self.cameras.lost().into_iter();
+        let degraded_inputs = lost
+            .map(|input_id| DegradedInput {
+                input_id,
                 cause: None,
             })
             .collect();

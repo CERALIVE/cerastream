@@ -166,9 +166,8 @@ fn waiting_for_rear(engine: &Engine) {
     let inner = engine.inner.lock();
     assert_eq!(inner.state, StreamState::Streaming);
     let session = inner.session.as_ref().unwrap();
-    assert_eq!(session.degraded_inputs, ["rear"]);
-    let ctx = session.rebind.as_ref().unwrap();
-    assert_eq!(ctx.operator_active.as_ref().unwrap().id, "rear");
+    assert_eq!(session.cameras.lost(), ["rear"]);
+    assert_eq!(session.cameras.home_id(), Some("rear"));
     assert!(session.gate_sample().satisfied());
 }
 
@@ -216,7 +215,7 @@ fn return_rear(engine: &Engine, size: &str, backup: bool) {
     assert_eq!(on_air(engine), air("rear", size, cameras));
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().unwrap();
-    assert!(session.degraded_inputs.is_empty());
+    assert!(session.cameras.lost().is_empty());
     assert!(session.standby_since.is_none());
 }
 
@@ -324,10 +323,10 @@ async fn switch_to(engine: &Engine, id: &str) {
 fn picks(engine: &Engine) -> (Option<String>, Option<String>) {
     let inner = engine.inner.lock();
     let intended = inner.intent.intended.as_ref();
-    let ctx = inner.session.as_ref().and_then(|s| s.rebind.as_ref());
+    let home = inner.session.as_ref().and_then(|s| s.cameras.home_id());
     (
         intended.and_then(|params| params.input_id.clone()),
-        ctx.and_then(|ctx| ctx.operator_active.as_ref().map(|a| a.id.clone())),
+        home.map(str::to_owned),
     )
 }
 
@@ -502,13 +501,13 @@ async fn a_change_keeps_a_backup_on_air_that_has_the_picks_number() {
         {
             let inner = engine.inner.lock();
             let session = inner.session.as_ref().unwrap();
-            assert!(session.degraded_inputs.is_empty());
-            let ctx = session.rebind.as_ref().unwrap();
+            assert!(session.cameras.lost().is_empty());
             assert_eq!(
-                ctx.identities["rear"].as_deref(),
+                session.cameras.identity("rear").as_deref(),
                 Some("usb:2ca3:0023:REAR")
             );
-            assert_eq!(ctx.known["rear"].path.as_deref(), Some("front"));
+            let rear = session.cameras.place("rear").unwrap().camera().unwrap();
+            assert_eq!(rear.path.as_deref(), Some("front"));
         }
         discovery_lists(vec![rear("front"), front("rear")]);
         let mut on_rear = engine.inner.lock().current_params.clone().unwrap();
@@ -672,14 +671,7 @@ async fn an_unplugged_camera_stays_rejoinable_when_a_change_picks_another() {
         ["front", "rear", "front"],
         "never open an unplugged camera"
     );
-    let waiting = engine
-        .inner
-        .lock()
-        .session
-        .as_ref()
-        .unwrap()
-        .degraded_inputs
-        .clone();
+    let waiting = engine.inner.lock().session.as_ref().unwrap().cameras.lost();
     assert_eq!(waiting, ["rear"]);
     rediscover_rear(&engine);
     assert_eq!(

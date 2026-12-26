@@ -34,7 +34,7 @@ mod native;
 mod pipewire;
 mod release;
 pub(super) use release::RELEASE_WAIT;
-pub(super) use release::{request_null, CaptureRelease};
+pub(super) use release::{request_null, CameraKeys, CaptureRelease};
 #[cfg(test)]
 #[path = "tests/mic_routes.rs"]
 pub(super) mod tests;

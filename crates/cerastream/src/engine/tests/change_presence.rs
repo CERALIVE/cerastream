@@ -2,6 +2,8 @@
 //! or only just back. The camera is still plugged in, and `list-devices` says so for as
 //! long as the USB unit discovery verified stands at its port, and no longer.
 
+use super::closed_camera::{back, no_node};
+use super::number_taken::{open_cameras, streaming, A_NOW};
 use super::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -160,4 +162,64 @@ async fn a_camera_unplugged_during_a_live_change_is_not_listed() {
                 .expect("every graph is released");
         }
     }
+}
+
+/// A gets a new number as a change closes it, and the new graph has it open again at once. Its
+/// node is gone then, but discovery can still have, or only now get, the row for it. That is not
+/// a second camera, for `list-devices` or for the next change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_row_of_a_reopened_camera_is_not_another_one() {
+    if !in_own_process(
+        module_path!(),
+        "a_late_row_of_a_reopened_camera_is_not_another_one",
+    ) {
+        return;
+    }
+    for before_the_open in [true, false] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, None, false).await;
+        discovery_lists(&engine, vec![]);
+        if before_the_open {
+            on_close(opened_ports().len() - 1, {
+                let engine = Arc::clone(&engine);
+                move || {
+                    discovery_lists(&engine, vec![back(A_NOW, "5-1")]);
+                    on_open(|| no_node(A_NOW));
+                }
+            });
+        }
+        rebuild(&engine, Change::Apply).await;
+        if !before_the_open {
+            discovery_lists(&engine, vec![back(A_NOW, "5-1")]);
+            no_node(A_NOW);
+        }
+        assert_eq!(listed(&engine), [A], "{before_the_open}: after the change");
+
+        rebuild(&engine, Change::Apply).await;
+        let a = (A.to_string(), Some("usb:5-1".to_string()));
+        assert_eq!(open_cameras(&engine), [a], "{before_the_open}");
+        let waits = waiting(&engine).0;
+        assert!(waits.is_empty(), "{before_the_open}: waits for {waits:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The other camera input of a USB device has a node of its own while the engine has the first
+/// one open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_input_of_an_open_camera_stays_listed() {
+    if !in_own_process(
+        module_path!(),
+        "the_other_input_of_an_open_camera_stays_listed",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = streaming(&fixture, None, false).await;
+    has_two_inputs("5-1");
+    discovery_lists(&engine, vec![back(A_NOW, "5-1")]);
+    let mut cameras = listed(&engine);
+    cameras.sort();
+    assert_eq!(cameras, [A, A_NOW]);
+    engine.stop(None).await.expect("the stream stops");
 }

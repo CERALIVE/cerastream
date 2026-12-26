@@ -141,7 +141,7 @@ impl Cameras {
         if live_secondary {
             live.push((&secondary, 1));
         } else {
-            session.degraded_inputs.push(secondary.id.clone());
+            session.cameras.lose(&secondary.id);
         }
         for (device, index) in live {
             let target = session.capture_targets[&device.id].clone();
@@ -229,12 +229,7 @@ impl Cameras {
             .lock()
             .session
             .as_ref()
-            .is_some_and(|session| {
-                session
-                    .degraded_inputs
-                    .iter()
-                    .any(|degraded| degraded == id)
-            })
+            .is_some_and(|session| session.cameras.is_lost(id))
     }
 
     fn source_of(&self, id: &str) -> gst::Element {
@@ -569,10 +564,7 @@ async fn camera_rejoin_starts_no_native_step_after_a_matched_stop() {
     );
     assert!(!cameras.has_leg(&cameras.secondary.id));
     assert!(
-        !cameras
-            .engine
-            .kept_capture
-            .holds(std::slice::from_ref(&cameras.secondary.id)),
+        !cameras.engine.camera_held(&cameras.secondary),
         "the admitted probe never released its camera"
     );
     cameras.retire(&mut observer, parked).await;
@@ -1118,13 +1110,7 @@ async fn the_activation_check_degrades_a_moved_secondary_and_fails_a_moved_prima
                 .last_self_release
                 .is_empty();
             let traces = (tracks(&primary), tracks(&secondary), released);
-            (
-                verdict,
-                legs,
-                session.degraded_inputs.clone(),
-                cause,
-                traces,
-            )
+            (verdict, legs, session.cameras.lost(), cause, traces)
         };
         cameras.pipeline.set_state(gst::State::Null).unwrap();
         outcomes.push(outcome);
@@ -1165,7 +1151,7 @@ async fn a_composition_keeps_no_discovery_snapshot() {
     let build = ctx.builds[&cameras.secondary.id].clone();
     let routes =
         [&cameras.primary, &cameras.secondary].map(|camera| (camera.clone(), build.clone()));
-    let composed = CaptureRebindCtx::for_routes(routes.to_vec(), Default::default());
+    let (composed, _) = CaptureRebindCtx::for_routes(routes.to_vec(), Default::default(), &[]);
     assert_eq!((composed.builds.len(), composed.cameras.len()), (2, 0));
 }
 
@@ -1424,7 +1410,7 @@ fn queued_secondary(cameras: &Cameras) -> (Vec<gst::Element>, gst::Element, gst:
             1,
         )
         .unwrap();
-        session.degraded_inputs.clear();
+        session.cameras.set_lost(&[]);
         session.legs.push(Leg {
             id: cameras.secondary.id.clone(),
             sink_pad: leg.sink_pad,
@@ -1875,7 +1861,7 @@ async fn a_held_child_close_keeps_the_matched_stop_from_reading_released() {
     {
         let mut inner = cameras.engine.inner.lock();
         let session = inner.session.as_mut().unwrap();
-        session.degraded_inputs.clear();
+        session.cameras.set_lost(&[]);
         session.legs.push(Leg {
             id: cameras.secondary.id.clone(),
             sink_pad: cameras.compositor.request_pad_simple("sink_1").unwrap(),
@@ -2235,10 +2221,9 @@ async fn a_renumbered_camera_is_held_by_its_serial_identity() {
             .lock()
             .session
             .as_mut()
-            .and_then(|session| session.rebind.as_mut())
             .unwrap()
-            .identities
-            .insert(cameras.secondary.id.clone(), stable_identity(&returning));
+            .cameras
+            .set_identity(&cameras.secondary.id, stable_identity(&returning));
         discover(&cameras.engine, &[&cameras.primary, &returning]);
         let other = "/dev/video9".to_string();
         let held = hold_camera(

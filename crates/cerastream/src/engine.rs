@@ -152,6 +152,7 @@ mod runner;
 mod start_attempt;
 mod state;
 mod stop_ledger;
+mod stream_cameras;
 mod teardown;
 mod types;
 pub(crate) mod video_discovery;
@@ -494,12 +495,10 @@ pub(crate) struct Session {
     /// The GOP-preflight duration in ms when a probe ran; `None` when skipped.
     /// Reported as `active_encode.gop_probe_ms`.
     gop_probe_ms: Option<u64>,
-    /// Capture inputs currently degraded (signal-less at start, or vanished
-    /// mid-stream): they are absent from [`Self::legs`] but retain their device id
-    /// so the hotplug rebind can restore them (Todo 35). The stream continues on
-    /// the remaining legs; this list is the "degraded, not dead" record surfaced
-    /// as a non-fatal `Event::Error` notice.
-    degraded_inputs: Vec<String>,
+    /// The stream's cameras: which are lost, which one is the operator's pick, and who each
+    /// is. The lost ones (signal-less at start, or vanished mid-stream) are absent from
+    /// [`Self::legs`], and the hotplug rebind restores them (Todo 35).
+    cameras: stream_cameras::StreamCameras,
     /// The context the mid-stream rebind re-splices a returned device's leg with —
     /// `Some` only for a capture-leg transcode session, `None` for test-pattern,
     /// network, and passthrough sessions (which are never hotplug-reconciled).
@@ -603,7 +602,7 @@ impl Session {
             gop_probe_outcome: "skipped",
             transcode_reason: Some("not-compressed"),
             gop_probe_ms: None,
-            degraded_inputs: Vec::new(),
+            cameras: Default::default(),
             rebind: None,
             srt: None,
             standby_since: None,
@@ -701,6 +700,9 @@ pub(crate) struct Inner {
     rebuild_cameras: Vec<DiscoveredDevice>,
     /// The cameras the fresh Start in flight holds to the units it was asked for.
     start_picks: Vec<lifecycle::Pick>,
+    /// The cameras of the last Start or of the last stream, until discovery can have them
+    /// back. A running stream has records of its own for the cameras it knows.
+    closed: held_devices::SharedClosed,
     /// Counts untargeted Stops, for a Start that has no identity to stop yet.
     untargeted_stops: u64,
     /// What the change in flight carries over from the stream it replaces. Empty when
@@ -724,7 +726,6 @@ pub(crate) struct Inner {
     failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
     rate_adapt_dwell: Option<rate_adapt::AdaptDwell>,
     rate_adapt_projection: Option<StartParams>,
-    rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
     rate_adapt_restore_pending: bool,
     /// The recovery claim and the stream it belongs to, across graph rebuilds.
     capture_transition: Option<internal_transition::ActiveTransition>,
@@ -906,6 +907,7 @@ impl Engine {
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
                 start_picks: Vec::new(),
+                closed: held_devices::SharedClosed::default(),
                 untargeted_stops: 0,
                 rebuild: held_devices::Rebuild::default(),
                 stop_ledger: stop_ledger::StopLedger::default(),
@@ -916,7 +918,6 @@ impl Engine {
                 failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
                 rate_adapt_dwell: None,
                 rate_adapt_projection: None,
-                rate_adapt_origin: None,
                 rate_adapt_restore_pending: false,
                 capture_transition: None,
                 transition_scheduled: false,

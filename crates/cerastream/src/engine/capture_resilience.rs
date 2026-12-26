@@ -25,6 +25,7 @@ use super::capture::{CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::CaptureRebindCtx;
 use super::devices::CaptureFamily;
 use super::platform_plan::PlatformPlan;
+use super::stream_cameras::StreamCameras;
 
 /// Which leg a start makes active once the degrade dropped the signal-less ones,
 /// and whether that choice must be reported as a degraded SELECTION.
@@ -227,11 +228,13 @@ pub(crate) struct RenumberedReturn {
 }
 
 /// Find degraded legs that returned under a different node id, matched by
-/// reboot-stable identity — the renumber case a plain-id reconcile misses.
+/// reboot-stable identity — the renumber case a plain-id reconcile misses. `is_twin` tells
+/// that a listed camera is another one than the lost camera, though their identity is one.
 pub(crate) fn match_renumbered_returns(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
+    is_twin: impl Fn(&str, &str) -> bool,
     probe_due: impl Fn(&str) -> bool,
 ) -> Vec<RenumberedReturn> {
     let mut out = Vec::new();
@@ -246,6 +249,7 @@ pub(crate) fn match_renumbered_returns(
             pid != degraded_id
                 && !degraded_ids.iter().any(|d| d == pid)
                 && psid.as_deref() == Some(want.as_str())
+                && !is_twin(degraded_id, pid)
         });
         if let Some((present_id, _)) = successor {
             out.push(RenumberedReturn {
@@ -276,9 +280,11 @@ pub(crate) fn plan_rejoins(
     degraded_ids: &[String],
     present: &[(String, Option<String>)],
     identity_of: impl Fn(&str) -> Option<String>,
+    is_twin: impl Fn(&str, &str) -> bool,
     probe_due: impl Fn(&str) -> bool,
 ) -> Vec<Rejoin> {
-    let mut renumbered = match_renumbered_returns(degraded_ids, present, &identity_of, &probe_due);
+    let mut renumbered =
+        match_renumbered_returns(degraded_ids, present, &identity_of, &is_twin, &probe_due);
     renumbered.retain(|r| {
         let own = (r.degraded_id.clone(), identity_of(&r.degraded_id));
         !present.contains(&own)
@@ -287,7 +293,7 @@ pub(crate) fn plan_rejoins(
         .iter()
         .filter(|id| present.iter().any(|(pid, _)| pid == *id))
         .filter(|id| !renumbered.iter().any(|r| r.degraded_id == **id))
-        .filter(|id| probe_due(id))
+        .filter(|id| !is_twin(id, id) && probe_due(id))
         .map(|id| Rejoin {
             present_id: id.clone(),
             cleared_degraded_id: None,
@@ -300,19 +306,6 @@ pub(crate) fn plan_rejoins(
         });
     }
     out
-}
-
-/// Whether the camera `present`, listed under the number of a lost camera `own`, is another
-/// one of the lost cameras `waiting`. A camera nobody waits for replaces the lost one.
-pub(crate) fn taken_by_another(
-    present: &Option<String>,
-    own: &Option<String>,
-    waiting: &[(String, Option<String>)],
-) -> bool {
-    own.is_some()
-        && present.is_some()
-        && present != own
-        && waiting.iter().any(|(_, identity)| identity == present)
 }
 
 impl CaptureRebindCtx {
@@ -332,7 +325,7 @@ impl CaptureRebindCtx {
         requested: Option<&str>,
         degraded: &[String],
         spliced: super::capture_rebind::SplicedCapture,
-    ) -> Self {
+    ) -> (Self, StreamCameras) {
         let capture_causes: BTreeMap<_, _> = spliced
             .causes
             .into_iter()
@@ -351,7 +344,15 @@ impl CaptureRebindCtx {
             .iter()
             .filter(|(id, _)| devices.iter().all(|d| &d.id != id));
         ordered.extend(unlisted.cloned());
-        let operator_active = resolve_operator_active(requested, &ordered, degraded);
+        let home = resolve_operator_active(requested, &ordered, degraded);
+        let record = StreamCameras::of_graph(
+            ordered.iter().map(|(id, identity)| {
+                let camera = devices.iter().find(|device| device.id == *id).cloned();
+                (id.clone(), identity.clone(), camera)
+            }),
+            degraded,
+            home.as_ref().map(|home| home.id.as_str()),
+        );
         // The camera already known lost was never probed, so it has no cause: last.
         let is_lost = |id: &String| degraded.contains(id) && !capture_causes.contains_key(id);
         let mut cameras = devices.to_vec();
@@ -365,11 +366,11 @@ impl CaptureRebindCtx {
             video,
             input_mode,
         };
-        Self {
+        let context = Self {
             codecs: spliced.codecs,
             builds: ordered
-                .iter()
-                .map(|(id, _)| (id.clone(), build.clone()))
+                .into_iter()
+                .map(|(id, _)| (id, build.clone()))
                 .collect(),
             source_changes: CaptureRebindCtx::watch_sources(
                 devices.iter().map(|device| (device, &build)),
@@ -384,9 +385,6 @@ impl CaptureRebindCtx {
             committed_at: BTreeMap::new(),
             #[cfg(test)]
             test_clock: None,
-            operator_active,
-            identities: ordered.into_iter().collect(),
-            known: devices.iter().map(|d| (d.id.clone(), d.clone())).collect(),
             capture_keys: devices
                 .iter()
                 .map(|d| (d.id.clone(), super::capture::orientation::identity(d)))
@@ -394,27 +392,8 @@ impl CaptureRebindCtx {
             degraded_selected: None,
             capture_causes,
             cameras,
-        }
-    }
-
-    /// Recompute intent when the last check refuses another camera.
-    pub(crate) fn restart_intent(
-        &mut self,
-        requested: Option<&str>,
-        cameras: &[DiscoveredDevice],
-        degraded: &[String],
-    ) {
-        let mut ordered: Vec<(String, Option<String>)> = cameras
-            .iter()
-            .map(|device| (device.id.clone(), stable_identity(device)))
-            .collect();
-        // A camera known lost without a record waits under its remembered identity.
-        let unlisted = self.identities.iter().filter(|(id, _)| {
-            let id: &String = id;
-            cameras.iter().all(|camera| &camera.id != id)
-        });
-        ordered.extend(unlisted.map(|(id, identity)| (id.clone(), identity.clone())));
-        self.operator_active = resolve_operator_active(requested, &ordered, degraded);
+        };
+        (context, record)
     }
 
     /// The build context a rebind probes against, OWNED — so it can be carried
@@ -427,21 +406,21 @@ impl CaptureRebindCtx {
     pub(crate) fn for_routes(
         routes: Vec<(DiscoveredDevice, OwnedCaptureLegBuild)>,
         capture_causes: BTreeMap<String, CaptureCause>,
-    ) -> Self {
+        lost: &[String],
+    ) -> (Self, StreamCameras) {
         let source_changes =
             Self::watch_sources(routes.iter().map(|(device, build)| (device, build)));
         let capture_keys = routes
             .iter()
             .map(|(d, _)| (d.id.clone(), super::capture::orientation::identity(d)))
             .collect();
-        let identities = routes
-            .iter()
-            .map(|(device, _)| (device.id.clone(), stable_identity(device)))
-            .collect();
-        let known = routes
-            .iter()
-            .map(|(device, _)| (device.id.clone(), device.clone()))
-            .collect();
+        let cameras = routes.iter().map(|(device, _)| {
+            let identity = stable_identity(device);
+            (device.id.clone(), identity, Some(device.clone()))
+        });
+        let mut record = StreamCameras::of_graph(cameras, lost, None);
+        let picks: Vec<_> = routes.iter().map(|(own, _)| own.id.as_str()).collect();
+        record.set_picks(&picks);
         let previous_present = routes
             .iter()
             .map(|(device, _)| stable_identity(device).unwrap_or_else(|| device.id.clone()))
@@ -450,7 +429,7 @@ impl CaptureRebindCtx {
             .into_iter()
             .map(|(device, build)| (device.id, build))
             .collect();
-        Self {
+        let context = Self {
             builds,
             codecs: BTreeMap::new(),
             source_changes,
@@ -461,21 +440,12 @@ impl CaptureRebindCtx {
             committed_at: BTreeMap::new(),
             #[cfg(test)]
             test_clock: None,
-            operator_active: None,
-            identities,
-            known,
             capture_keys,
             degraded_selected: None,
             capture_causes,
             cameras: Vec::new(),
-        }
-    }
-
-    /// Records `device` as the camera of the route that has its ID.
-    pub(super) fn remember(&mut self, device: &DiscoveredDevice) {
-        self.identities
-            .insert(device.id.clone(), stable_identity(device));
-        self.known.insert(device.id.clone(), device.clone());
+        };
+        (context, record)
     }
 
     /// The route `from` is known as `to` from now on.
@@ -486,23 +456,14 @@ impl CaptureRebindCtx {
             }
         }
         rename(&mut self.builds, from, to);
-        rename(&mut self.identities, from, to);
         rename(&mut self.lanes, from, to);
         rename(&mut self.capture_keys, from, to);
         rename(&mut self.capture_causes, from, to);
-        // Its record gives up the number too, which another camera has.
-        if let Some(mut camera) = self.known.remove(from) {
-            to.clone_into(&mut camera.id);
-            self.known.insert(to.to_owned(), camera);
-        }
         // Every route's build names the camera the operator picked.
         for build in self.builds.values_mut() {
             if build.selected.as_deref() == Some(from) {
                 build.selected = Some(to.to_owned());
             }
-        }
-        if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == from) {
-            to.clone_into(&mut intent.id);
         }
     }
 
@@ -513,18 +474,11 @@ impl CaptureRebindCtx {
         build: OwnedCaptureLegBuild,
     ) {
         self.builds.remove(old_id);
-        self.identities.remove(old_id);
-        self.known.remove(old_id);
         self.lanes.remove(old_id);
         self.lanes.entry(device.id.clone()).or_default().reset();
         self.committed_at.remove(old_id);
         self.capture_causes.remove(old_id);
         self.builds.insert(device.id.clone(), build);
-        self.remember(device);
-        // It is still the source the operator picked.
-        if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == old_id) {
-            intent.id.clone_from(&device.id);
-        }
     }
 }
 
@@ -853,6 +807,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |id| (id == "/dev/video1").then(|| "usb:19f7:0080".to_string()),
+            |_, _| false,
             |_| true,
         );
         assert_eq!(
@@ -871,6 +826,7 @@ mod tests {
             &["/dev/video1".to_string()],
             &present,
             |_| Some("usb:19f7:0080".to_string()),
+            |_, _| false,
             |_| true,
         );
         assert!(matches.is_empty(), "a mismatched stable id is not a return");
@@ -935,7 +891,7 @@ mod tests {
         ] {
             let ids: Vec<String> = lost.iter().map(|(id, _)| id.clone()).collect();
             let identity_of = |id: &str| lost.iter().find(|(lost, _)| lost == id)?.1.clone();
-            let planned = plan_rejoins(&ids, &present, identity_of, |_| true);
+            let planned = plan_rejoins(&ids, &present, identity_of, |_, _| false, |_| true);
             let expected: Vec<Rejoin> = expected
                 .into_iter()
                 .map(|(present_id, cleared)| Rejoin {
@@ -945,5 +901,23 @@ mod tests {
                 .collect();
             assert_eq!(planned, expected, "{case}");
         }
+    }
+
+    /// Discovery lists a twin of the lost camera first, or alone.
+    #[test]
+    fn a_twin_is_no_return_of_the_camera_it_is_told_apart_from() {
+        let row = |id: &str| (id.to_string(), Some("a".to_string()));
+        let lost = ["video2".to_string()];
+        let is_twin = |lost: &str, id: &str| (lost, id) == ("video2", "video5");
+        let plan = |present: &[_]| {
+            let identity_of = |_: &str| Some("a".to_string());
+            plan_rejoins(&lost, present, identity_of, is_twin, |_| true)
+        };
+        assert_eq!(plan(&[row("video5")]), []);
+        let own = Rejoin {
+            present_id: "video7".into(),
+            cleared_degraded_id: Some("video2".into()),
+        };
+        assert_eq!(plan(&[row("video5"), row("video7")]), [own]);
     }
 }

@@ -375,7 +375,7 @@ fn signal_less_start_survives_degraded_with_a_playable_leg() {
         .expect("a signal-less leg degrades instead of failing the start");
 
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "hdmi"),
+        session.cameras.is_lost("hdmi"),
         "the signal-less HDMI leg is recorded degraded",
     );
     assert!(
@@ -484,7 +484,7 @@ fn selected_source_signal_less_at_start_never_repoints_to_another_camera() {
         "the provisional graph holds the placeholder pad",
     );
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "hdmi"),
+        session.cameras.is_lost("hdmi"),
         "the selected signal-less input is recorded for the final check",
     );
     assert!(
@@ -607,7 +607,7 @@ fn unselected_probe_error_rejoins_without_a_hotplug() {
     let mut params = capture_start_params();
     params.input_id = Some("program".into());
     let session = engine.build_session(&params).unwrap();
-    let waiting = session.degraded_inputs.clone();
+    let waiting = session.cameras.lost();
     let cause = session
         .rebind
         .as_ref()
@@ -625,7 +625,7 @@ fn unselected_probe_error_rejoins_without_a_hotplug() {
     let mut session = engine.inner.lock().session.take().unwrap();
     let rejoined = session.switch_target_pad("backup").is_some();
     let active = session.active.clone();
-    let remaining = session.degraded_inputs.clone();
+    let remaining = session.cameras.lost();
     session.teardown();
     assert_eq!(waiting, ["backup"]);
     assert_eq!(cause, Some(CaptureCause::NegotiationFailed));
@@ -730,7 +730,7 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
             "the vanished leg is torn down",
         );
         assert!(
-            session.degraded_inputs.iter().any(|d| d == "usb"),
+            session.cameras.is_lost("usb"),
             "the vanished device is recorded degraded",
         );
         assert_eq!(
@@ -760,7 +760,7 @@ fn mid_stream_vanish_then_return_rejoins_the_leg() {
             "the returned device rejoins as a live leg",
         );
         assert!(
-            !session.degraded_inputs.iter().any(|d| d == "usb"),
+            !session.cameras.is_lost("usb"),
             "the rejoined device is no longer degraded",
         );
         assert_eq!(
@@ -891,7 +891,7 @@ async fn assert_same_id_recovery(initial_active: &str, recovered_state: SourceSt
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         assert!(session.leg_pad("usb").unwrap().is_linked());
-        assert!(!session.degraded_inputs.iter().any(|id| id == "usb"));
+        assert!(!session.cameras.is_lost("usb"));
         assert_eq!(
             session
                 .switch
@@ -1023,7 +1023,7 @@ fn rejected_recovery_transition_keeps_the_leg_degraded_without_success_notices()
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         (
-            session.degraded_inputs.clone(),
+            session.cameras.lost(),
             session.leg_pad("usb").is_some(),
             session
                 .rebind
@@ -1095,7 +1095,7 @@ fn renumbered_rejoin_repromotes_to_active() {
             "the renumbered source is re-promoted to active by stable identity",
         );
         assert!(
-            !session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+            !session.cameras.is_lost("/dev/video1"),
             "the stale old-id degraded record is cleared by the renumbered return",
         );
     }
@@ -1197,7 +1197,7 @@ async fn degraded_inputs_publish_a_notice_at_start() {
     let mut rx = bus.subscribe();
     engine.set_test_session_factory(Arc::new(|| {
         let mut session = Session::fake(Arc::new(ConnectingTransport));
-        session.degraded_inputs = vec!["hdmi".to_string()];
+        session.cameras.set_lost(&["hdmi".to_string()]);
         Ok(session)
     }));
 
@@ -1234,7 +1234,9 @@ async fn a_degraded_selection_publishes_a_distinct_notice_at_start() {
     let mut rx = bus.subscribe();
     engine.set_test_session_factory(Arc::new(|| {
         let mut session = Session::fake(Arc::new(ConnectingTransport));
-        session.degraded_inputs = vec!["hdmi".to_string(), "usb1".to_string()];
+        session
+            .cameras
+            .set_lost(&["hdmi".to_string(), "usb1".to_string()]);
         session.rebind = Some(CaptureRebindCtx::fake_degraded_selected("hdmi"));
         Ok(session)
     }));
@@ -1277,7 +1279,9 @@ async fn a_degraded_selection_is_flagged_on_the_wire_not_only_in_its_prose() {
     let mut rx = bus.subscribe();
     engine.set_test_session_factory(Arc::new(|| {
         let mut session = Session::fake(Arc::new(ConnectingTransport));
-        session.degraded_inputs = vec!["hdmi".to_string(), "usb1".to_string()];
+        session
+            .cameras
+            .set_lost(&["hdmi".to_string(), "usb1".to_string()]);
         session.rebind = Some(CaptureRebindCtx::fake_degraded_selected("hdmi"));
         Ok(session)
     }));
@@ -1551,7 +1555,7 @@ fn a_post_splice_capture_error_degrades_while_another_leg_is_live() {
             "the crashed leg is removed from the live pipeline",
         );
         assert!(
-            session.degraded_inputs.iter().any(|d| d == "hdmi"),
+            session.cameras.is_lost("hdmi"),
             "and RECORDED degraded, so capture_rebind_tick can recover it",
         );
         assert!(
@@ -1610,7 +1614,7 @@ fn the_only_capture_leg_erroring_enters_standby_and_stays_rejoinable() {
         "the last real capture leg is torn down, same as any other lost leg",
     );
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "hdmi"),
+        session.cameras.is_lost("hdmi"),
         "and stays REJOINABLE — recorded degraded for the existing rejoin loop",
     );
     assert_eq!(
@@ -1625,7 +1629,7 @@ fn the_only_capture_leg_erroring_enters_standby_and_stays_rejoinable() {
 /// The unification proof: a leg degraded through the BUS-ERROR path is picked up
 /// and re-spliced by `capture_rebind_tick`'s EXISTING rejoin logic. The registry is
 /// UNCHANGED throughout — a fixed SoC HDMI-RX never leaves it, which is exactly why
-/// the pre-fix code could not recover: the leg was absent from `degraded_inputs`,
+/// the pre-fix code could not recover: the leg was absent from the lost cameras,
 /// so `plan_rejoins` never considered it and every switch answered "device not
 /// found" until an unrelated hotplug event happened by.
 #[test]
@@ -1647,9 +1651,8 @@ fn a_bus_error_degraded_leg_rejoins_through_the_existing_rebind_tick() {
             .session
             .as_ref()
             .unwrap()
-            .degraded_inputs
-            .iter()
-            .any(|d| d == "hdmi"),
+            .cameras
+            .is_lost("hdmi"),
         "the bus-error degrade recorded the leg",
     );
 
@@ -1663,7 +1666,7 @@ fn a_bus_error_degraded_leg_rejoins_through_the_existing_rebind_tick() {
             "the recovered leg is re-spliced by the existing rejoin machinery",
         );
         assert!(
-            !session.degraded_inputs.iter().any(|d| d == "hdmi"),
+            !session.cameras.is_lost("hdmi"),
             "and is no longer recorded degraded",
         );
     }
@@ -1753,7 +1756,7 @@ fn a_device_this_engine_holds_through_libuvc_is_not_torn_down_when_its_node_vani
             "the held leg survives its own node's disappearance",
         );
         assert!(
-            !session.degraded_inputs.iter().any(|d| d == "uvc"),
+            !session.cameras.is_lost("uvc"),
             "a self-inflicted node absence is not a degrade",
         );
     }
@@ -1838,7 +1841,7 @@ fn a_v4l2_driven_leg_still_degrades_when_its_node_vanishes() {
         "a real unplug still tears the leg down",
     );
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "mjpeg"),
+        session.cameras.is_lost("mjpeg"),
         "a real unplug is still recorded degraded",
     );
     drop(inner);
@@ -2106,7 +2109,7 @@ fn a_slow_rebind_probe_does_not_block_list_devices_or_the_watchdog() {
         .lock()
         .session
         .as_ref()
-        .is_some_and(|s| s.degraded_inputs.iter().any(|d| d == "usb")));
+        .is_some_and(|s| s.cameras.is_lost("usb")));
 
     // The device returns, and its probe is slow.
     let probing = Arc::new(AtomicBool::new(false));
@@ -2157,7 +2160,7 @@ fn a_slow_rebind_probe_does_not_block_list_devices_or_the_watchdog() {
         "and the slow probe's leg still rejoined once it finished"
     );
     assert!(
-        !session.degraded_inputs.iter().any(|d| d == "usb"),
+        !session.cameras.is_lost("usb"),
         "the rejoined device is no longer degraded"
     );
 }
@@ -2215,7 +2218,7 @@ fn a_probe_that_outlives_its_session_is_discarded_rather_than_committed() {
         let mut inner = engine.inner.lock();
         if let Some(session) = inner.session.as_mut() {
             session.session_id = "cs-replaced".to_string();
-            session.degraded_inputs.clear();
+            session.cameras.set_lost(&[]);
         }
     }
 
@@ -2403,7 +2406,7 @@ fn teardown_retains_the_capture_target_so_the_route_can_rejoin() {
 //   1. the secondary's follow-on error was read as an independent BRIO failure
 //      and the physically-untouched camera was torn out and reported unavailable;
 //   2. the composition PRIMARY was dispositioned `Surface`, so it never entered
-//      `degraded_inputs` — and `plan_rejoins` only ever looks there. An onboard
+//      the lost cameras — and `plan_rejoins` only ever looks there. An onboard
 //      HDMI-RX never leaves the device registry either (losing cable signal is
 //      not a device-vanish event), so `reconcile_capture_legs` could not see it
 //      as torn down. The primary sat in exactly the untracked limbo this module
@@ -2415,7 +2418,7 @@ fn teardown_retains_the_capture_target_so_the_route_can_rejoin() {
 ///
 /// The legs stay on the `fallbackswitch` the fake realizer spliced them onto.
 /// That is deliberate: what is under test is the CONTROL-PLANE state the
-/// bus-error router reads (`mode`, `composition`, `legs`, `degraded_inputs`), and
+/// bus-error router reads (`mode`, `composition`, `legs`, `cameras`), and
 /// an `identity` named like the real element is a faithful stand-in for
 /// "the object a compositor refusal names as its message `src`". The aggregator's
 /// own pad arithmetic belongs to GStreamer and is exercised on hardware.
@@ -2507,7 +2510,7 @@ fn composition_fault_and_source_change_share_a_dispatch_without_losing_recovery(
                 .capture_causes
                 .get(changed)
                 .copied();
-            (down, session.degraded_inputs.clone(), cause)
+            (down, session.cameras.lost(), cause)
         };
         engine.composition_suspend_tick();
         let queued = engine.inner.lock().intent.pending.is_some();
@@ -2569,9 +2572,9 @@ fn a_composition_primary_loss_does_not_report_the_untouched_secondary_as_failed(
          consequence of the primary loss, not a BRIO failure",
     );
     assert!(
-        !session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        !session.cameras.is_lost("/dev/video1"),
         "the untouched secondary must not be recorded degraded, got {:?}",
-        session.degraded_inputs,
+        session.cameras.lost(),
     );
     drop(inner);
     assert!(
@@ -2587,7 +2590,7 @@ fn a_composition_primary_loss_does_not_report_the_untouched_secondary_as_failed(
 }
 
 /// SYMPTOM 2 (non-recovery). The composition primary must be RECORDED degraded,
-/// because `degraded_inputs` is the only input to `plan_rejoins` — without the
+/// because the lost cameras are the only input to `plan_rejoins` — without the
 /// record there is no path back for a device that never leaves the registry, and
 /// the session stays dead through the cable's return (observed 2/2 on the board:
 /// `pipeline_playing: false` and `frames_emitted` frozen, forever).
@@ -2608,10 +2611,10 @@ fn a_composition_primary_loss_is_recorded_so_the_rejoin_loop_can_recover_it() {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "/dev/video0"),
+        session.cameras.is_lost("/dev/video0"),
         "the composition primary must be recorded degraded so capture_rebind_tick \
          owns its recovery, got {:?}",
-        session.degraded_inputs,
+        session.cameras.lost(),
     );
     assert!(
         !session.legs.iter().any(|l| l.id == "/dev/video0"),
@@ -2648,13 +2651,13 @@ fn a_composition_primary_leg_error_is_the_same_fault_as_a_compositor_refusal() {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "/dev/video0"),
+        session.cameras.is_lost("/dev/video0"),
         "the primary is recorded degraded whichever element reports first",
     );
     assert!(
-        !session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        !session.cameras.is_lost("/dev/video1"),
         "and the secondary is still not a casualty, got {:?}",
-        session.degraded_inputs,
+        session.cameras.lost(),
     );
 }
 
@@ -2679,7 +2682,7 @@ fn a_secondary_only_failure_in_a_healthy_composition_still_degrades_the_secondar
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        session.cameras.is_lost("/dev/video1"),
         "a genuine secondary-only failure still degrades the secondary",
     );
     assert!(
@@ -2722,9 +2725,9 @@ fn a_non_capture_error_in_a_composition_session_still_surfaces() {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
     assert!(
-        session.degraded_inputs.is_empty(),
+        session.cameras.lost().is_empty(),
         "an encoder failure degrades no capture leg, got {:?}",
-        session.degraded_inputs,
+        session.cameras.lost(),
     );
     assert_eq!(
         session.legs.iter().filter(|l| l.is_capture).count(),
@@ -2778,9 +2781,9 @@ fn a_composition_primary_rejoin_clears_the_latch_and_rebuilds_the_stale_secondar
             "and the composition latch is cleared",
         );
         assert!(
-            session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+            session.cameras.is_lost("/dev/video1"),
             "the stale secondary is queued for rebuild, got {:?}",
-            session.degraded_inputs,
+            session.cameras.lost(),
         );
         assert!(
             !session.legs.iter().any(|l| l.id == "/dev/video1"),
@@ -2793,9 +2796,9 @@ fn a_composition_primary_rejoin_clears_the_latch_and_rebuilds_the_stale_secondar
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
     assert!(
-        session.degraded_inputs.is_empty(),
+        session.cameras.lost().is_empty(),
         "the next tick restores the secondary, got {:?}",
-        session.degraded_inputs,
+        session.cameras.lost(),
     );
     assert_eq!(
         session.legs.iter().filter(|l| l.is_capture).count(),
@@ -2830,9 +2833,9 @@ fn the_composition_latch_is_cleared_so_a_later_secondary_failure_still_degrades(
     let inner = engine.inner.lock();
     let session = inner.session.as_ref().expect("a live session");
     assert!(
-        session.degraded_inputs.iter().any(|d| d == "/dev/video1"),
+        session.cameras.is_lost("/dev/video1"),
         "a genuine secondary failure after recovery degrades again, got {:?}",
-        session.degraded_inputs,
+        session.cameras.lost(),
     );
     drop(inner);
     assert!(

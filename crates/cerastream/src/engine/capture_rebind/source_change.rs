@@ -219,7 +219,7 @@ impl Session {
                 Some(id),
                 &shape,
                 &live,
-                &self.degraded_inputs,
+                &self.cameras.lost(),
             );
             // A new signal is a new recovery episode, not another retry of the
             // old signal, regardless of where it lands.

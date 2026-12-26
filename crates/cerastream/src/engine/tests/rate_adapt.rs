@@ -360,22 +360,14 @@ fn a_missing_intended_camera_keeps_its_rejoin_route_after_adapt() {
             .build_session(&request)
             .expect("adapted backup session")
     };
-    let inner = engine.inner.lock();
-    let mut adapted = adapted;
-    super::rate_adapt::preserve_intended_route(&inner, &mut adapted);
     assert!(adapted
         .rebind
         .as_ref()
         .unwrap()
         .builds
         .contains_key("chosen"));
-    assert!(adapted
-        .rebind
-        .as_ref()
-        .unwrap()
-        .identities
-        .contains_key("chosen"));
-    assert!(adapted.degraded_inputs.contains(&"chosen".to_string()));
+    assert!(adapted.cameras.place("chosen").is_some());
+    assert!(adapted.cameras.is_lost("chosen"));
     assert_eq!(adapted.active, "backup");
 }
 
