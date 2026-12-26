@@ -270,11 +270,12 @@ fn backup_projection(
         super::output_size::limit_to_backup(&mut projection, mode.resolution).ok()?;
     }
     projection.input_id = Some(backup_id.to_string());
+    // Selecting the backup must not give it the picked camera's capture format.
+    // Resolve it just as when this camera opened as a spare.
+    projection.pipeline = "auto".into();
+    projection.input_mode = None;
     // Passthrough has one camera, so the operator's could not come back.
     projection.video_passthrough = Some(cerastream_ipc::messages::VideoPassthrough::Off);
-    if projection.orientation_owner.is_some() {
-        projection.input_mode = None;
-    }
     projection.resolution = Some(format!("{}x{}", actual.0, actual.1));
     projection.framerate = Some(framerate_to_wire(mode.framerate));
     Some(projection)

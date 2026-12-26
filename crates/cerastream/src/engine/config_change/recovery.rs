@@ -260,9 +260,7 @@ impl Route {
             } else if let Some(id) = &self.implicit {
                 next.input_id = Some(id.clone());
             }
-            if let Some(queued) = &mut self.queued_backup {
-                *queued = limited(&next, queued)?;
-            }
+            self.update_queued_backup(&next, delta)?;
             return Ok(next);
         }
         if !self.retain {
@@ -289,10 +287,28 @@ impl Route {
                 super::super::output_size::limit_to_backup(&mut next, tier)?;
             }
         }
-        if let Some(queued) = &mut self.queued_backup {
-            *queued = limited(&next, queued)?;
-        }
+        self.update_queued_backup(&next, delta)?;
         Ok(next)
+    }
+
+    fn update_queued_backup(
+        &mut self,
+        next: &StartParams,
+        delta: &ChangeConfigParams,
+    ) -> Result<(), EngineError> {
+        if let Some(queued) = &mut self.queued_backup {
+            let mut backup = limited(next, queued)?;
+            // Before adaptation the running preset still belongs to the picked camera.
+            // Only an explicit edit changes the backup's own format.
+            if delta.pipeline.is_none() {
+                backup.pipeline.clone_from(&queued.pipeline);
+            }
+            if delta.input_mode.is_none() {
+                backup.input_mode = queued.input_mode;
+            }
+            *queued = backup;
+        }
+        Ok(())
     }
 
     pub(super) fn limit_backup(&self, next: &mut StartParams) -> Result<(), EngineError> {

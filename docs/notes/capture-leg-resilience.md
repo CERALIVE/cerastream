@@ -1458,8 +1458,12 @@ pad-actuation site records `(id, Instant)`; an operator `switch-input` writes
 the camera the stream goes back to and never that record) of `Retimed`/`Rescaled`/
 `RetimedRescaled` class, whose real mode does not exceed the operator's ceilings,
 held for `ADAPT_DWELL_MS` (5000 ms) of continuous dwell, requests `Adapt` at its
-real mode. A changed actuation instant or class restarts the dwell. Operator
-intent is unchanged and status reports `suspension.kind = rate_adapted`. The
+real mode. The backup still chooses its format automatically, just as it did
+before the rebuild. The picked camera's pipeline and input mode belong to
+the return, not to the backup. If Apply runs while adaptation is queued,
+only explicit format edits change the queued format.
+A changed actuation instant or class restarts the dwell. Operator intent
+is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
 the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
