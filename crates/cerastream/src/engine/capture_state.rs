@@ -121,19 +121,28 @@ impl Session {
                 let (width, height) = mode.resolution.dims();
                 (width, height, framerate_to_wire(mode.framerate))
             });
+        // A backup opened at a mode of its own has no class. A 4:3 size counts by its lines.
+        let builds = self.rebind.as_ref().map(|ctx| &ctx.builds);
+        let build = builds.and_then(|builds| builds.get(&leg.id));
+        let backup = build.is_some_and(|own| own.leg_build().selected != Some(leg.id.as_str()));
+        let own = backup && mode.class == SourceModeClass::Unusable;
+        let slower = own && framerate < framerate_to_wire(mode.framerate) - 0.01;
+        let smaller = own && height < mode.resolution.dims().1;
         Some(ActiveSourceMode {
             input_id: leg.id.clone(),
             width,
             height,
             framerate,
-            retimed: matches!(
-                mode.class,
-                SourceModeClass::Retimed | SourceModeClass::RetimedRescaled
-            ),
-            rescaled: matches!(
-                mode.class,
-                SourceModeClass::Rescaled | SourceModeClass::RetimedRescaled
-            ),
+            retimed: slower
+                || matches!(
+                    mode.class,
+                    SourceModeClass::Retimed | SourceModeClass::RetimedRescaled
+                ),
+            rescaled: smaller
+                || matches!(
+                    mode.class,
+                    SourceModeClass::Rescaled | SourceModeClass::RetimedRescaled
+                ),
         })
     }
 }

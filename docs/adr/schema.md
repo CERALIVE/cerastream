@@ -339,7 +339,9 @@ takes the largest one that counts as `resolution` or less, else the nearest abov
 That requires a converter with fit support, as `picture-shape` does. With an older
 one the camera is refused at a size it lacks.
 `active_encode.capture.active_source` reports the camera's own size, with
-`rescaled` false. A backup camera does not get this. Host-tested only.
+`rescaled` false. A backup camera with none of the five sizes opens in the same way, or
+at its fastest rate below `framerate`. For a backup, `rescaled` is true if the size it
+is open at has fewer lines than `resolution`. Host-tested only.
 
 <a id="source-orientation"></a>
 **Camera orientation (0.36.0, host-tested).** Wait for `source-orientation`

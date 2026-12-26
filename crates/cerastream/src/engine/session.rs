@@ -441,13 +441,64 @@ impl Engine {
         params: &StartParams,
         resolved: &ResolvedEncode,
     ) -> Result<PassthroughDecision, EngineError> {
+        let match_size =
+            (params.picture_shape == Some(PictureShape::MatchFeed)).then_some(resolved.output.size);
+        let mut probe_failure = None;
+        let decision = self.passthrough_decision(params, resolved, |device, kind| {
+            // The probe opens the camera: never one the release owner still
+            // holds, nor the route of a verified unit that has moved.
+            let refused = if self.camera_held(device) {
+                Some((
+                    CaptureCause::DeviceBusy,
+                    "is still held by an unconfirmed release",
+                ))
+            } else if attachment_moved(device) {
+                Some((
+                    CaptureCause::SourceChanged,
+                    "left its verified USB attachment",
+                ))
+            } else {
+                None
+            };
+            if let Some((cause, why)) = refused {
+                probe_failure = Some(camera_unavailable(&device.id, cause, why));
+                return GopProbe::Unknown { duration_ms: 0 };
+            }
+            resolved.probed.get_or_init(|| device.clone());
+            probe_gop(kind, resolved.capture_release(), match_size, resolved.exact).unwrap_or_else(
+                |error| {
+                    probe_failure = Some(error);
+                    GopProbe::Unknown { duration_ms: 0 }
+                },
+            )
+        });
+        probe_failure.map_or(Ok(decision), Err)
+    }
+
+    /// Whether `params` let their camera pass through, as far as that shows without opening it.
+    pub(super) fn may_pass_through(&self, params: &StartParams, resolved: &ResolvedEncode) -> bool {
+        let mut probes = false;
+        self.passthrough_decision(params, resolved, |_, _| {
+            probes = true;
+            GopProbe::Unknown { duration_ms: 0 }
+        });
+        probes
+    }
+
+    /// Every gate of passthrough, with `probe` run on the camera once the others let it through.
+    fn passthrough_decision(
+        &self,
+        params: &StartParams,
+        resolved: &ResolvedEncode,
+        probe: impl FnOnce(&DiscoveredDevice, &InputKind) -> GopProbe,
+    ) -> PassthroughDecision {
         let mode = params.video_passthrough.unwrap_or_default();
         if mode == VideoPassthrough::Off {
-            return Ok(PassthroughDecision::Transcode {
+            return PassthroughDecision::Transcode {
                 gop_probe_outcome: "skipped",
                 gop_probe_ms: None,
                 log_reason: "passthrough-off",
-            });
+            };
         }
         if mode == VideoPassthrough::On
             && (params.picture_shape == Some(PictureShape::Vertical)
@@ -459,14 +510,12 @@ impl Engine {
                     )
                 }))
         {
-            return Ok(PassthroughDecision::Transcode {
+            return PassthroughDecision::Transcode {
                 gop_probe_outcome: "skipped",
                 gop_probe_ms: None,
                 log_reason: "caps-change",
-            });
+            };
         }
-        let match_size =
-            (params.picture_shape == Some(PictureShape::MatchFeed)).then_some(resolved.output.size);
         // No Start carries an overlay, and the transcode graph's default one draws no
         // text: only an explicit request has a picture for passthrough to lose.
         let overlay = resolved.overrides.bitrate_overlay.unwrap_or(false);
@@ -479,40 +528,14 @@ impl Engine {
             &resolved.requested,
         );
         let adaptive_active = params.bitrate.balancer != BalancerAlgorithm::Fixed;
-        let probe_kind = static_result.as_ref().ok().cloned();
-        let mut probe_failure = None;
-        let decision = decide_passthrough(mode, adaptive_active, static_result, || {
-            if let Some(kind) = &probe_kind {
-                if let Some((device, _)) = &active {
-                    // The probe opens the camera: never one the release owner still
-                    // holds, nor the route of a verified unit that has moved.
-                    let refused = if self.camera_held(device) {
-                        Some((
-                            CaptureCause::DeviceBusy,
-                            "is still held by an unconfirmed release",
-                        ))
-                    } else if attachment_moved(device) {
-                        Some((
-                            CaptureCause::SourceChanged,
-                            "left its verified USB attachment",
-                        ))
-                    } else {
-                        None
-                    };
-                    if let Some((cause, why)) = refused {
-                        probe_failure = Some(camera_unavailable(&device.id, cause, why));
-                        return GopProbe::Unknown { duration_ms: 0 };
-                    }
-                    resolved.probed.get_or_init(|| device.clone());
-                }
-                match probe_gop(kind, resolved.capture_release(), match_size, resolved.exact) {
-                    Ok(gop) => return gop,
-                    Err(error) => probe_failure = Some(error),
-                }
-            }
-            GopProbe::Unknown { duration_ms: 0 }
-        });
-        probe_failure.map_or(Ok(decision), Err)
+        // The static gates let nothing through without a camera.
+        decide_passthrough(mode, adaptive_active, static_result, || {
+            active
+                .as_ref()
+                .map_or(GopProbe::Unknown { duration_ms: 0 }, |(device, kind)| {
+                    probe(device, kind)
+                })
+        })
     }
 
     /// Resolve the active capture device and its codec-matched [`InputKind`] (layer

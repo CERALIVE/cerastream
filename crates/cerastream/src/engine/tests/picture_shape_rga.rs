@@ -230,6 +230,78 @@ fn a_camera_with_only_four_by_three_sizes_needs_a_converter_that_adds_bars() {
     assert_eq!(planned.map(|mode| mode.size), fit.then_some((1440, 1080)));
 }
 
+/// What a backup is asked for beside a 720p stream with 30 fps, on a board whose converter adds bars
+/// (`fit`) or stretches the picture. Without bars it must not send a picture of another shape.
+#[test]
+fn a_backup_opens_at_a_size_of_another_shape_only_with_bars() {
+    use crate::engine::capture::{capture_leg_spec, CaptureIntent, CaptureLegBuild};
+    use cerastream_core::graph::Framerate;
+    use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
+    const CASE: &str = "CERASTREAM_BACKUP_BARS_TRIAL";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["legacy", "fit"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{case}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
+    gst::init().unwrap();
+    let fit = case == "fit";
+    let converter = if fit {
+        Converter::static_type()
+    } else {
+        Legacy::static_type()
+    };
+    for (factory, class) in [
+        ("rgaconvert", converter),
+        ("mppjpegdec", Decoder::static_type()),
+    ] {
+        gst::Element::register(None, factory, gst::Rank::PRIMARY, class).unwrap();
+    }
+    let session = Overrides {
+        resolution: Some(Resolution::P720),
+        framerate: Some(Framerate::F30),
+        ..Default::default()
+    };
+    let build = CaptureLegBuild {
+        out_caps: &leg_output_caps(&session, HardwareKind::Rk3588),
+        intent: CaptureIntent::Explicit(graph::SourceKind::UsbMjpeg),
+        selected: Some("front"),
+        overrides: &session,
+        plan: PlatformPlan::new(HardwareKind::Rk3588),
+        video: graph::VideoCodec::H264,
+        input_mode: None,
+    };
+    let asked = |sizes: &[(u32, u32)]| {
+        let mode = |&(w, h)| CapsEntry::new("image/jpeg").dims(w, h).framerate("30/1");
+        let camera = DiscoveredDevice::video("rear", "rear")
+            .with_caps_entries(sizes.iter().map(mode).collect());
+        let leg = capture_leg_spec(&build, &camera).unwrap();
+        let caps = leg.elements.iter().find_map(|e| e.prop_value("caps"));
+        caps.unwrap().to_owned()
+    };
+    let at = |w, h| format!("image/jpeg,width={w},height={h},framerate=30/1");
+    // It does not have 720p, so it refuses that and stays closed.
+    let own = if fit { at(640, 480) } else { at(1280, 720) };
+    assert_eq!(asked(&[(1920, 1080), (640, 480)]), own);
+    let own = if fit { at(960, 720) } else { at(1280, 720) };
+    assert_eq!(asked(&[(1440, 1080), (960, 720)]), own);
+    assert_eq!(asked(&[(1280, 720), (640, 480)]), at(1280, 720));
+}
+
 #[test]
 fn old_and_new_converter_keep_their_complete_graph_contracts() {
     const CASE: &str = "CERASTREAM_FIT_TRIAL";

@@ -47,7 +47,10 @@ pub(crate) mod orientation;
 mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
-use source_mode::{resolve_source_mode, SourceMode, SourceModeClass};
+use source_mode::{
+    at_any_rate, best_own_mode, lacks_size, none_within, resolve_source_mode, SourceMode,
+    SourceModeClass,
+};
 
 #[cfg(test)]
 pub(crate) use resolve::{auto_input_kind, explicit_input_kind, libuvc_matched_kind};
@@ -792,10 +795,16 @@ impl CaptureLegBuild<'_> {
         if matches!(kind, InputKind::HdmiV4l2 { .. }) {
             return (overrides, mode);
         }
+        let backup = self.selected != Some(device.id.as_str());
         if self.overrides.resolution.is_none() || self.overrides.framerate.is_none() {
+            // Without a set rate a camera keeps its own, but a backup still needs a size it has.
+            if let Some(media) = orientation::media(&kind).filter(|_| backup) {
+                let mode = resolve_source_mode(device, media, &at_any_rate(self.overrides));
+                overrides.resolution = self.overrides.resolution.map(|_| mode.resolution);
+            }
             return (overrides, None);
         }
-        if self.selected == Some(device.id.as_str()) {
+        if !backup {
             return (
                 overrides,
                 mode.map(|resolved| SourceMode {
@@ -814,6 +823,46 @@ impl CaptureLegBuild<'_> {
             overrides.framerate = Some(resolved.framerate);
         }
         (overrides, mode)
+    }
+
+    /// Whether `device` plays the size that is set by opening at another one, as a camera with only
+    /// 4:3 sizes always does. One without a mode to open at instead is asked for the size that is
+    /// set. If it opens, it has that size, whatever it lists.
+    pub(crate) fn needs_another_size(&self, device: &DiscoveredDevice) -> bool {
+        self.misses(device, false) && !self.has_none_within(device)
+    }
+
+    /// Whether the operator's camera `device` would be refused at the size that is set.
+    pub(crate) fn lacks_the_size(&self, device: &DiscoveredDevice) -> bool {
+        self.misses(device, self.adds_bars())
+    }
+
+    /// Whether `device` would be refused as a backup, because it has no mode as small and as slow
+    /// as the one that is set. One with only 4:3 sizes can open at a larger one too.
+    pub(crate) fn has_none_within(&self, device: &DiscoveredDevice) -> bool {
+        let own = |kind| orientation::own_mode(self.plan.kind, device, &kind, self.overrides);
+        let kind = super::held_devices::leg_input_kind(self, device).ok();
+        kind.and_then(own).is_none()
+            && self
+                .asked_media(device)
+                .is_some_and(|media| none_within(device, media, self.overrides, self.adds_bars()))
+    }
+
+    /// Whether a picture of another shape gets bars. An older converter stretches it instead.
+    fn adds_bars(&self) -> bool {
+        super::output_size::available(self.plan.kind)
+    }
+
+    /// The format in which `device` is opened at the mode that is set. A raw input is not asked for
+    /// a mode, nor is a camera that has one of its own.
+    fn asked_media(&self, device: &DiscoveredDevice) -> Option<&'static str> {
+        let kind = super::held_devices::leg_input_kind(self, device).ok()?;
+        orientation::media(&kind).filter(|_| orientation::bound(self.overrides, device).is_none())
+    }
+
+    fn misses(&self, device: &DiscoveredDevice, bars: bool) -> bool {
+        let asked = self.asked_media(device).zip(self.overrides.resolution);
+        asked.is_some_and(|(media, size)| lacks_size(device, media, size, bars))
     }
 
     /// The mode override that applies to `device`: the operator's pick when this
@@ -837,13 +886,15 @@ pub(crate) fn capture_leg_spec(
     let chosen = build.selected == Some(&device.id);
     let exact = if orientation::bound(build.overrides, device).is_some() {
         orientation::resolve(device, orientation::media(&kind), build.overrides)?
-    } else if !chosen {
-        None
-    } else if build.overrides.camera.is_some() {
+    } else if chosen && build.overrides.camera.is_some() {
         orientation::target_mode(build.plan.kind, device, &kind, build.overrides)?
     } else {
         orientation::own_mode(build.plan.kind, device, &kind, build.overrides)
     };
+    // The camera the operator chose is asked for the session's mode, whether it has that or not.
+    let media = orientation::media(&kind).filter(|_| !chosen);
+    let own = || best_own_mode(device, media?, build.overrides, build.adds_bars());
+    let exact = exact.or_else(own);
     if let Some(mode) = exact {
         return build_capture_leg_spec_with(
             build.plan,

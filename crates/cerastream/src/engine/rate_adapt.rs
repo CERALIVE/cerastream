@@ -5,12 +5,16 @@
 use std::time::{Duration, Instant};
 
 use cerastream_core::graph::config_mapping::framerate_to_wire;
-use cerastream_core::sources::DeviceKind;
+use cerastream_core::graph::Overrides;
+use cerastream_core::sources::{DeviceKind, DiscoveredDevice};
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, FailoverRatePolicy, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState};
 
+use super::capture::requested_capture_mode;
 use super::capture::source_mode::{SourceMode, SourceModeClass};
+use super::capture_resilience::OwnedCaptureLegBuild;
+use super::devices::CaptureFamily;
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
 use super::session::resolve_overrides;
 use super::{Engine, Inner, Session, SessionMode};
@@ -33,6 +37,41 @@ pub(super) struct AdaptDwell {
     automatic_since: Instant,
     class: SourceModeClass,
     since: Instant,
+}
+
+/// The camera an adapted stream waits for, and the mode the operator set for it.
+pub(super) struct Awaited {
+    id: String,
+    overrides: Overrides,
+    input_mode: Option<CaptureFamily>,
+}
+
+impl Inner {
+    pub(super) fn awaited(&self) -> Option<Awaited> {
+        self.adapted_backup()?;
+        let intended = self.intent.intended.as_ref()?;
+        Some(Awaited {
+            id: self.session.as_ref()?.cameras.pick()?.id().to_owned(),
+            overrides: resolve_overrides(intended).ok()?,
+            input_mode: requested_capture_mode(intended.input_mode).ok()?,
+        })
+    }
+}
+
+impl Awaited {
+    /// How the lost camera `route` is opened again as `device`, if not by `build` like any other.
+    /// The stream runs at the mode of a smaller or slower backup. If the awaited camera has none
+    /// like that, it would be refused each time, and the stream could never go back to it. So it is
+    /// opened in the mode it will stream in.
+    pub(super) fn reopened(
+        &self,
+        build: &OwnedCaptureLegBuild,
+        route: &str,
+        device: &DiscoveredDevice,
+    ) -> Option<OwnedCaptureLegBuild> {
+        (self.id == route && build.leg_build().has_none_within(device))
+            .then(|| build.at_own_mode(&device.id, &self.overrides, self.input_mode))
+    }
 }
 
 pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str) -> bool {

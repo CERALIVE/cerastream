@@ -197,7 +197,10 @@ The three producers:
   mode after `start_locked` and before the outcome gate, so an Auto request that
   resolves to transcode is a successful start but a FAILED resume, like a
   force-mode GOP refusal. Three failed resumes, one notice, session stays
-  suspended. An active healthy passthrough reports `capture.state = normal` with
+  suspended. A settings change that the lost camera can still pass through does not end
+  the wait, whatever sizes the backup has; in a layout, one to a size the camera on air
+  has does (`small_backup.rs`).
+  An active healthy passthrough reports `capture.state = normal` with
   its input id (a matrix finding; it reported no block).
 - **Adapt/Restore** (`rate_adapt.rs`, opt-in via `failover_rate_policy = adapt`;
   §4 below).
@@ -211,6 +214,9 @@ leg at start and at rejoin: highest advertised rate at a chosen geometry, highes
 geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
 `RetimedRescaled`/`Unusable`. The SELECTED leg's overrides are never touched, so
 the honest refusal for a camera that cannot do what the operator asked survives.
+A resolution without a rate limits a backup too, and one with none of the preset sizes
+opens at its own, as a picked one does. A size that neither the operator's camera nor an open backup
+has is undone.
 `Leg.source_mode` is `None` for synthetic, network and composition legs.
 
 `Session::select_failover_leg` replaces `legs.first()`: `rank_failover_candidates`
@@ -235,7 +241,8 @@ eligible) of a retimed/rescaled class, within the operator's ceilings, held for
 `ADAPT_DWELL_MS` (5000), requests `Adapt` at its real mode with
 `suspension.kind = rate_adapted`. The adapted session waits for the missing camera,
 which has kept its place in the camera record (`StreamCameras`), so its return
-can be seen; a stable 3 s return requests `Restore` with the ENTIRE original
+can be seen. If it has no mode as small and as slow as the backup's, it is opened in the
+one the operator set (`Awaited::reopened`). A stable 3 s return requests `Restore` with the ENTIRE original
 request, three bounded attempts. `reload-config` changes the policy at once,
 including idle. Selecting `retime` withdraws a queued quality `Adapt`, including
 one waiting for teardown admission. An `Adapt` already admitted to teardown runs
