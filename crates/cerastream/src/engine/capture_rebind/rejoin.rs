@@ -260,17 +260,8 @@ impl Engine {
                 }
             }
         };
-        for params in [
-            inner.current_params.as_mut(),
-            inner.intent.intended.as_mut(),
-            inner.intent.pending.as_mut().map(|r| &mut r.projection),
-            inner.rate_adapt_projection.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            follow(params);
-        }
+        stored_settings(inner).for_each(&follow);
+        inner.rate_adapt_projection.iter_mut().for_each(&follow);
         self.known_good.lock().update_camera_bindings(follow);
     }
 
@@ -290,17 +281,11 @@ impl Engine {
         let mut known_good = self.known_good.lock();
         known_good.update_camera_bindings(follow_params);
         known_good.update_mode_owner(follow);
-        for params in [
-            inner.current_params.as_mut(),
-            inner.intent.intended.as_mut(),
-            inner.intent.pending.as_mut().map(|r| &mut r.projection),
-            inner.rate_adapt_projection.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            follow_params(params);
-        }
+        stored_settings(inner).for_each(follow_params);
+        inner
+            .rate_adapt_projection
+            .iter_mut()
+            .for_each(follow_params);
         let queued = inner.intent.pending.as_mut();
         let restored = queued.and_then(|request| request.restore_input_id.as_mut());
         restored.into_iter().for_each(follow);
@@ -333,16 +318,7 @@ impl Engine {
                 }
             }
         }
-        for params in [
-            inner.current_params.as_mut(),
-            inner.intent.intended.as_mut(),
-            inner.intent.pending.as_mut().map(|r| &mut r.projection),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            follow(params);
-        }
+        stored_settings(inner).for_each(&follow);
         self.known_good.lock().update_camera_bindings(follow);
     }
 
@@ -416,6 +392,19 @@ impl Engine {
             self.move_picks(inner, id, &aside);
         }
     }
+}
+
+/// The settings that run, those the operator asked for, and those of a queued rebuild.
+fn stored_settings(
+    inner: &mut crate::engine::Inner,
+) -> impl Iterator<Item = &mut cerastream_ipc::messages::StartParams> {
+    [
+        inner.current_params.as_mut(),
+        inner.intent.intended.as_mut(),
+        inner.intent.pending.as_mut().map(|r| &mut r.projection),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 impl CaptureRebindCtx {
