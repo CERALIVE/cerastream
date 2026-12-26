@@ -111,6 +111,8 @@ struct Bench {
     taken_over: bool,
     /// The operator also stops and starts the stream.
     restarts: bool,
+    /// The cameras whose node discovery has listed. It drops such a row only once the node is gone.
+    has_row: Vec<usize>,
     /// What an event itself has shown to be wrong.
     wrong: Result<(), String>,
     /// The stream the cameras have joined.
@@ -149,6 +151,7 @@ impl Bench {
             undecidable: false,
             taken_over: false,
             restarts: false,
+            has_row: Vec::new(),
             wrong: Ok(()),
             stream: String::new(),
             now: Instant::now(),
@@ -257,6 +260,7 @@ impl Bench {
         (camera.plugged, camera.listed) = (true, false);
         (camera.hangs, camera.no_node) = (false, false);
         self.cameras[at].row = self.row(at);
+        self.has_row.retain(|own| *own != at);
     }
 
     fn unplug(&mut self, at: usize) {
@@ -300,6 +304,7 @@ impl Bench {
     fn list(&mut self) {
         self.join();
         let rows = self.rows();
+        self.has_row = self.with_a_node();
         self.engine_sees();
         discovery_lists(&self.engine, rows);
     }
@@ -521,6 +526,8 @@ impl Bench {
         // Discovery can still have to see what happened last.
         if random.chance(25) {
             self.log.push("late".into());
+            // The engine looks at the USB ports before it closes the stream.
+            self.join();
         } else {
             self.list();
         }
@@ -642,11 +649,15 @@ impl Bench {
                 return self.is_listed_once();
             }
             20..=44 => {
-                let mut rows = self.rows();
-                rows.retain(|_| random.chance(50));
+                self.rows();
+                let mut listed = self.with_a_node();
+                listed.retain(|at| self.is_listed_now(random, *at));
+                let rows = listed.iter().map(|at| self.cameras[*at].row.clone());
+                let rows: Vec<_> = rows.collect();
                 let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
                 self.log.push(format!("listed {ids:?}"));
                 discovery_lists(&self.engine, rows);
+                self.has_row = listed;
             }
             45..=59 if !plugged.is_empty() => {
                 let at = random.one_of(&plugged);
@@ -681,6 +692,11 @@ impl Bench {
             _ => {}
         }
         self.has_no_double()
+    }
+
+    /// Whether discovery has the row of a camera by now.
+    fn is_listed_now(&self, random: &mut Random, at: usize) -> bool {
+        random.chance(50) || self.has_row.contains(&at)
     }
 
     /// It is plugged in, mostly at the port it had at first.
@@ -719,6 +735,7 @@ impl Bench {
                 random.one_of(&free)
             };
             self.cameras[at].number = number;
+            self.has_row.retain(|own| *own != at);
             let name = self.cameras[at].name;
             self.log.push(format!("{name}#{number}"));
         }
@@ -747,8 +764,9 @@ impl Bench {
                 self.close(random, previewed.take().into_iter().collect());
                 listed = self.with_a_node();
                 if random.chance(50) {
-                    listed.retain(|at| *at == pick || random.chance(50));
+                    listed.retain(|at| *at == pick || self.is_listed_now(random, *at));
                 }
+                self.has_row.clone_from(&listed);
                 let rows = listed.iter().map(|at| self.cameras[*at].row.clone());
                 discovery_lists(&self.engine, rows.collect());
                 start.await
