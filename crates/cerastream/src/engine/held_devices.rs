@@ -288,12 +288,13 @@ impl StreamCameras {
                 if let Some(own) = own.filter(|own| taken.insert(own.id.clone())) {
                     row.id.clone_from(&own.id);
                 } else {
-                    let mut names = self.places().map(Place::identity);
-                    let shared = identity.is_some() && names.any(|own| own == identity.as_ref());
-                    let mut own = known
-                        .iter()
-                        .filter(|own| shared && stable_identity(own) == identity)
-                        .peekable();
+                    // Also those beside a camera that is passed through.
+                    let twins = self
+                        .places()
+                        .filter(|own| own.identity() == identity.as_ref());
+                    let twins: Vec<_> = twins.filter(|_| identity.is_some()).collect();
+                    let shared = !twins.is_empty();
+                    let mut own = twins.iter().filter_map(|own| own.last_seen()).peekable();
                     let twin = own.peek().is_some() && own.all(|own| another_camera(&row, own));
                     if shared && !twin || live && place.is_some_and(Place::is_open) {
                         return None;

@@ -1372,20 +1372,6 @@ async fn a_backup_unplugged_while_another_model_is_passed_through_keeps_its_plac
     }
     let fixture = Fixture::new();
     let engine = passing_through_with_a_twin(&fixture).await;
-    // This one is passed through in the smallest size only.
-    let third = |id: &str, devnum| {
-        let interface = plug("8-1", "8", devnum, "K1L2M3N4O5", false);
-        let entry = CapsEntry::new("video/x-h264")
-            .dims(852, 480)
-            .framerate("30/1");
-        let third = DiscoveredDevice {
-            serial: Some("UVC_Camera_other".into()),
-            ..discovered(id, "8-1", &interface)
-        };
-        third
-            .with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
-            .with_caps_entries(vec![entry])
-    };
     discovery_lists(&engine, vec![same_serial(C, "7-1"), third(A_NOW, "6")]);
     unplug_a();
     passthrough_fails(&engine).await;
@@ -1421,6 +1407,21 @@ async fn a_backup_unplugged_while_another_model_is_passed_through_keeps_its_plac
     assert_eq!(on_air(&engine).1, "8-1");
     assert_eq!(open_cameras(&engine).len(), 3);
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// A camera of another model at 8-1. It is passed through in the smallest size only.
+pub(super) fn third(id: &str, devnum: &'static str) -> DiscoveredDevice {
+    let interface = plug("8-1", "8", devnum, "K1L2M3N4O5", false);
+    let entry = CapsEntry::new("video/x-h264")
+        .dims(852, 480)
+        .framerate("30/1");
+    let third = DiscoveredDevice {
+        serial: Some("UVC_Camera_other".into()),
+        ..discovered(id, "8-1", &interface)
+    };
+    third
+        .with_caps(CapsSummary::from_entries(std::slice::from_ref(&entry)))
+        .with_caps_entries(vec![entry])
 }
 
 /// The backup is unplugged while its twin is passed through, and that one is unplugged later. Both

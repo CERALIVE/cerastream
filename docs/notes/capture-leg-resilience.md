@@ -1129,7 +1129,7 @@ often the old one of the other. `StreamCameras::apply` keeps them apart:
 | Lost, back on a number that is the ID of another open camera, or that another returned one keeps as its ID | The one it had |
 | Lost, back on any other number | That number; the stream follows it, as above |
 | Not of this stream, on a number that is the ID of an open camera, or of one closed a moment ago | Its identity, for example `usb:2ca3:0023:SERIAL`. Once that camera is unplugged, it takes its place |
-| The same, but it reports no identity, or that of one of the stream's cameras | Its USB port, for example `usb:8-1` |
+| The same, but it reports no identity, or that of one of the stream's cameras, also of one beside a passed through camera | Its USB port, for example `usb:8-1` |
 
 Recovery, `list-devices` and every rebuild name discovery's rows this way, and a camera is
 opened by its path or its USB address, never by its ID. A rebuild has no legs to ask, and

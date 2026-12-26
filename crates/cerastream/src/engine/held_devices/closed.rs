@@ -31,16 +31,24 @@ fn has_its_name(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     row.id == camera.id && !another_camera(row, camera)
 }
 
+/// Whether the two are one USB unit, as far as discovery could tell. A camera that was replugged
+/// or reset itself is another one.
+fn one_unit(row: &DiscoveredDevice, own: &DiscoveredDevice) -> bool {
+    let units = row.usb_attachment.as_ref().zip(own.usb_attachment.as_ref());
+    units.is_none_or(|(row, own)| row == own)
+}
+
 /// `first`, and the cameras that only `then` has. Under two names a camera would be opened
 /// twice, so each has one, its first. The other input of a USB device has a name of its own
-/// beside it.
+/// beside it. Of two units that were on one port, both stay: [`beside_closed`] looks which is there.
 fn named_once(
     mut first: Vec<DiscoveredDevice>,
     then: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
     let same = |row: &DiscoveredDevice, own: &DiscoveredDevice| {
-        let beside = || then.iter().any(|other| has_its_name(other, own));
-        has_its_name(row, own) || renumbered(row, own) && !beside()
+        let is_own = |other: &DiscoveredDevice| one_unit(other, own) && has_its_name(other, own);
+        let beside = || then.iter().any(is_own);
+        one_unit(row, own) && (has_its_name(row, own) || renumbered(row, own) && !beside())
     };
     let new = then
         .iter()
@@ -148,8 +156,15 @@ pub(in crate::engine) fn beside_closed(
     skip: impl Fn(&DiscoveredDevice) -> bool,
 ) -> Vec<DiscoveredDevice> {
     let root = sysfs_root();
-    for (at, camera) in picks.iter().chain(closed).enumerate() {
-        if skip(camera) || !attachment_stands(&root, camera) {
+    // The record can have a camera from before it was replugged too. That unit is gone, and must
+    // not pass for the one that is there now.
+    let there = |cameras: &[DiscoveredDevice]| -> Vec<_> {
+        let there = |own: &&DiscoveredDevice| attachment_stands(&root, own);
+        cameras.iter().filter(there).cloned().collect()
+    };
+    let (picks, closed) = (there(picks), there(closed));
+    for (at, camera) in picks.iter().chain(&closed).enumerate() {
+        if skip(camera) {
             continue;
         }
         // The other input of the same USB device has a name of its own in the record.
@@ -164,7 +179,7 @@ pub(in crate::engine) fn beside_closed(
                 row.id.clone_from(&camera.id);
             }
         }
-        rows = beside(rows, std::slice::from_ref(camera), closed);
+        rows = beside(rows, std::slice::from_ref(camera), &closed);
     }
     rows
 }
@@ -173,6 +188,7 @@ pub(in crate::engine) fn beside_closed(
 mod tests {
     use super::*;
     use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
+    use cerastream_core::sources::usb_attachment::UsbAttachment;
     use std::time::Duration;
 
     /// A camera the kernel never takes back is lost in the end, wherever its unit stands.
@@ -222,5 +238,28 @@ mod tests {
         let stream = record(&["/dev/video2", "/dev/video4"], Some(20));
         let both = ["/dev/video2", "/dev/video4"];
         assert_eq!(names(&stream, &preview), both);
+    }
+
+    /// The camera reset itself and got another number, and was opened under its old name after that.
+    /// The record from before the reset does not make it a USB device with two inputs.
+    #[test]
+    fn a_camera_that_was_replugged_is_no_second_input() {
+        let camera = |id: &str, inode| DiscoveredDevice {
+            usb_attachment: Some(UsbAttachment {
+                port: "5-1".into(),
+                bus: 5,
+                number: 9,
+                inode,
+            }),
+            ..DiscoveredDevice::video("camera", id).with_physical_group_id("usb:5-1")
+        };
+        let before = [camera("/dev/video4", 2), camera("/dev/video2", 1)];
+        let closed = Closed::since(vec![camera("/dev/video2", 2)], &before);
+        let there = closed.recent().iter().filter(|own| {
+            let unit = own.usb_attachment.as_ref();
+            unit.is_some_and(|unit| unit.inode == 2)
+        });
+        let there: Vec<_> = there.map(|own| own.id.as_str()).collect();
+        assert_eq!(there, ["/dev/video2"]);
     }
 }

@@ -119,7 +119,10 @@ their two closes discovery can have had the camera back under another number. Wi
 in the list a Start opened it twice, and a USB camera can be opened once: the Start failed, or
 the stream waited for a camera it already had. The name in the later record counts
 (`Closed::recent_with`). A Stop soon after a Start joins its cameras with the record of that
-Start by the same rule. For a moment discovery can also still have the row of the node a camera
+Start by the same rule. A camera that reset itself or was replugged is another USB unit, and the
+record can have an entry of the unit that is gone. `held_devices::beside_closed` leaves that out
+before it compares anything, or it would pass for a second input of the camera that is there, and
+that one would be listed under both names. For a moment discovery can also still have the row of the node a camera
 was opened from. `list-devices` drops it, for the stream's cameras and for the preview's. The
 simulated camera of the engine tests refuses a second open too.
 
