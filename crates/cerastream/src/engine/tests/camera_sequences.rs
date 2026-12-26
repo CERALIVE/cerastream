@@ -419,6 +419,10 @@ impl Stage {
             if in_a_row == 2 {
                 if let Some(on_air) = self.camera_on_air() {
                     self.cameras[on_air].joined = true;
+                    self.covers_since_a_change &= on_air != self.set.chosen;
+                } else {
+                    // A live return from standby starts a new episode, even for the same backup.
+                    self.covers_since_a_change = false;
                 }
                 for camera in &mut self.cameras {
                     camera.works = camera.plugged && camera.joined;
@@ -720,9 +724,13 @@ impl Stage {
         Ok(())
     }
 
-    async fn runs(&mut self, number: u64) -> Result<(), String> {
+    async fn decisions(
+        &mut self,
+        number: u64,
+        steps: impl Iterator<Item = usize>,
+    ) -> Result<(), String> {
         self.settle().await?;
-        for step in 0..STEPS {
+        for step in steps {
             // Each step has numbers of its own, so one that is left out does not change the others.
             let random = &mut Random::new(number * 1_000 + step as u64);
             match random.below(100) {
@@ -733,6 +741,11 @@ impl Stage {
                 _ => self.starts_again(random).await?,
             }
         }
+        Ok(())
+    }
+
+    async fn runs(&mut self, number: u64) -> Result<(), String> {
+        self.decisions(number, 0..STEPS).await?;
         println!("  all back");
         for at in 0..self.cameras.len() {
             if !self.cameras[at].plugged {
@@ -975,6 +988,20 @@ sequences! {
     a_layout_keeps_the_stream_right_2: 5, HD, 30, true;
     a_layout_keeps_the_stream_right_3: 6, HD, 30, true;
     a_layout_keeps_the_stream_right_4: 7, HD, 30, true;
+}
+
+/// In sequence 10 the first format request drops the only camera back from standby.
+/// Try the ordinary request first as well, while that camera can still answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_back_from_standby_undoes_an_impossible_format() {
+    if !isolated() {
+        return;
+    }
+    set_up((1920, 1080), 30);
+    let mut stage = Stage::start(3, false, true).await;
+    stage.decisions(10, (0..6).chain([7, 6])).await.unwrap();
+    assert_eq!(stage.camera_on_air(), None);
+    stage.stop().await.unwrap();
 }
 
 /// The other cameras have the rate of this one as well, so the operator can set it.
