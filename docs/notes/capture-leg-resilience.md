@@ -1442,7 +1442,7 @@ The same goes for a camera that lacks what is set and that an operator switched 
 through every change that leaves the size alone, also beside a camera that has it.
 
 A Start still refuses a picked camera that lacks what is set. So does a change that names a camera other than
-the picked one.
+the picked one, unless that one is on air in a mode of its own already and the change leaves the size alone.
 
 All of that needs a converter that adds bars (`output_size::available`). An older one would
 stretch a picture of another shape. There a backup is only opened at a preset size, also
