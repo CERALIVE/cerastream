@@ -69,6 +69,7 @@ use cerastream_core::sources::mode_barrier::{
 use cerastream_core::sources::{BarrierOutcome, DeviceKind, DiscoveredDevice, UsbIdentity};
 
 mod barrier;
+mod handoff;
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
@@ -87,7 +88,6 @@ use super::held_devices::Rebuild;
 use super::launch_watch::Outcome;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
-use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session};
 use mode_switch::usb_identity_of;
 
@@ -995,115 +995,6 @@ impl Engine {
         };
         let device = held.or_else(listed)?;
         usb_identity_of(&device)
-    }
-
-    /// Release the live session under the teardown deadline. Mirrors `stop`'s
-    /// ordered unwind but publishes NO `Stopping`/`Idle` status: mid-transaction the
-    /// stream is being REPLACED, not stopped, and a status flash would make every
-    /// consumer render a stop that never happened.
-    async fn teardown_for_change(
-        &self,
-        deadlines: ChangeDeadlines,
-    ) -> Result<Instant, TeardownTimeout> {
-        let due = std::time::Instant::now() + deadlines.teardown();
-        let deadline = self.inner.lock().rebuild.limit(due).into();
-        self.known_good.lock().forget_candidate();
-        #[cfg(test)]
-        if self
-            .test_change_io
-            .lock()
-            .as_ref()
-            .is_some_and(|io| !io.retire)
-        {
-            let mut inner = self.inner.lock();
-            inner.current_params = None;
-            let step = inner.holding_step();
-            self.project(&mut inner, StreamState::Idle, step);
-            return Ok(deadline);
-        }
-        self.retire_session();
-        self.teardown_until(deadline).await?;
-        Ok(deadline)
-    }
-
-    /// Build → connect → PLAYING through the SAME proven start path (device
-    /// handoff, audio-meter lease, control threads), then hold the result against
-    /// the outcome gate. With `needs_camera`, a result with no camera playing fails.
-    async fn start_and_gate<T>(
-        &self,
-        attempt: &str,
-        params: StartParams,
-        binding: Option<Arc<super::mic_routes::BoundAudio>>,
-        deadlines: ChangeDeadlines,
-        needs_camera: bool,
-        decide: impl FnOnce(&mut Inner, Outcome) -> T,
-    ) -> Result<T, String> {
-        #[cfg(test)]
-        {
-            let io = self.test_change_io.lock().clone();
-            if let Some(io) = io {
-                (io.start)(self, &params)?;
-                return Ok(decide(&mut self.inner.lock(), Outcome::Proven));
-            }
-        }
-        let origin = super::capture_resilience::StartOrigin::Operator;
-        let mut decide = Some(decide);
-        let mut finish = |inner: &mut Inner, outcome| {
-            decide
-                .take()
-                .map(|install| install(inner, outcome))
-                .ok_or_else(|| super::change_policy::REASON_SESSION_VANISHED.to_string())
-        };
-        let first = self
-            .start_locked(params.clone(), origin, binding.clone())
-            .await;
-        let (reason, loss) = match first {
-            Ok(_) => match self
-                .program_outcome(Some(attempt), deadlines, needs_camera, &mut finish)
-                .await
-            {
-                Ok(result) => return result,
-                Err(reason) => {
-                    let inner = self.inner.lock();
-                    let loss = inner
-                        .session
-                        .as_ref()
-                        .and_then(Session::rollback_camera_error);
-                    (reason, loss)
-                }
-            },
-            Err(error) if self.retirement_deadline().is_some() => (error.to_string(), Some(error)),
-            Err(error) => return Err(error.to_string()),
-        };
-        // A loss at open and one before picture confirmation spend the same
-        // single replacement. Never replay the refused change or a failed stand-in.
-        let Some(error @ EngineError::CaptureUnavailable { .. }) = loss else {
-            return Err(reason);
-        };
-        let until = {
-            let inner = self.inner.lock();
-            inner
-                .rebuild
-                .rollback_until
-                .filter(|_| !inner.rebuild.stood_in && inner.stop_ledger.change.is_open(attempt))
-        };
-        let Some(until) = until else {
-            return Err(reason);
-        };
-        let replacement = self
-            .stand_in_for_rollback(&params, Some(&error))
-            .unwrap_or(params);
-        self.teardown_for_change(deadlines)
-            .await
-            .map_err(|_| REASON_TEARDOWN_TIMEOUT.to_string())?;
-        if std::time::Instant::now() >= until {
-            return Err(reason);
-        }
-        self.start_locked(replacement, origin, binding)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.program_outcome(Some(attempt), deadlines, needs_camera, finish)
-            .await?
     }
 
     /// Test seam: hold a verdict for a change driven without `change-config`'s

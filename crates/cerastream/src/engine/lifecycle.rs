@@ -593,17 +593,7 @@ impl Engine {
         let video_due = match request {
             Ok(due) => due,
             Err(error) => {
-                // A failed PAUSED transition alone is not evidence of a lost camera.
-                let error = if !cancelled() && self.inner.lock().rebuild.restoring {
-                    session
-                        .rollback_camera_error()
-                        .or_else(|| {
-                            blocking_launch_work(rebuilding, || session.moved_passthrough())
-                        })
-                        .unwrap_or(error)
-                } else {
-                    error
-                };
+                let error = self.playback_error(&session, error, cancelled());
                 return Err(self.fail_built(error, session, launch).await);
             }
         };
