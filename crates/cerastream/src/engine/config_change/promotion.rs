@@ -56,6 +56,15 @@ impl KnownGoodTarget {
 }
 
 impl Engine {
+    /// Let Start return without waiting for the rollback proof. Apply checks
+    /// the same candidate itself if it owns the lifecycle before this tick.
+    pub fn known_good_tick(&self) {
+        let Some(_lifecycle) = self.lifecycle.try_lock_quiet() else {
+            return;
+        };
+        self.confirm_live_candidate();
+    }
+
     pub(super) async fn require_camera_rollback(
         &self,
         deadlines: ChangeDeadlines,

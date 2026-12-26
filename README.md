@@ -35,8 +35,9 @@ old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
 If the engine is just reopening a lost second camera, your choice goes first: it
 ends that attempt, which can take up to two more seconds.
-If you change settings just after Start, the engine checks the camera on
-air before replacing it. Once the video passes that check, the engine can
+If you change settings just after Start, the engine checks the video on
+air before replacing a camera, layout, test picture or network input.
+Once the video passes that check, the engine can
 restore the previous settings if the new connection fails.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. That includes
@@ -67,6 +68,9 @@ the camera is free.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it. Very wide or tall pictures can have black bars in the
 [preview](docs/PREVIEW.md) without changing the stream size.
+When a [backup camera](docs/notes/source-mode-ceiling.md) reports a range of
+frame rates, the engine can use a rate inside it. If the camera lists rates
+separately, the engine chooses from that list.
 
 [Camera orientation](docs/adr/schema.md#source-orientation) [EXISTS; host tests only].
 With `source-orientation`, request landscape or portrait capture on a USB

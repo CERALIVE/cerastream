@@ -243,7 +243,9 @@ async fn slice1_a_transaction_rebuild_never_creates_an_identity() {
 /// both read stopping during the handback, and no idle frame shows before L's
 /// end (round 6: the derived projection never passes through Idle).
 async fn a_terminal_handback_reads_stopping(early: bool) {
-    let (engine, server, gate) = apply_setup(if early { 2 } else { 0 }, &[2], |_, _| {});
+    // Start proves itself before teardown. Refuse both the replacement
+    // and the rollback so the late Stop reaches the terminal handoff.
+    let (engine, server, gate) = apply_setup(if early { 2 } else { 0 }, &[2, 3], |_, _| {});
     let (mut observer, _) = observe(&server).await;
     let mut operator = Peer::connect(&server).await;
     let l = start_legacy(&server, &mut operator).await;

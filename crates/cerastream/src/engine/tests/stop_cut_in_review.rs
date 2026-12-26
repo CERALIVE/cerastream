@@ -178,7 +178,7 @@ async fn review_cut_in_operator_is_not_masked_by_the_first_client_cause() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn review_cut_in_first_apply_does_not_roll_back_to_an_ended_stream() {
-    let (_engine, server, _gate) = gated_setup(0, &[4]);
+    let (engine, server, _gate) = gated_setup(0, &[4]);
     let mut peer = Peer::connect(&server).await;
     let a = start_scoped(&mut peer).await;
     let reply = peer
@@ -202,6 +202,10 @@ async fn review_cut_in_first_apply_does_not_roll_back_to_an_ended_stream() {
     params["srt"]["port"] = json!(9123);
     let started = peer.call("start", params).await;
     assert_eq!(started["result"]["attempt_id"], id, "{started}");
+    // The new stream has only one picture. Neither it nor the ended
+    // stream's proven settings may authorize a rollback.
+    engine.inner.lock().session.as_mut().unwrap().picture =
+        crate::engine::launch_watch::Picture::fixture_with_frames(Arc::new(AtomicU64::new(1)));
     let reply = peer
         .call("change-config", json!({"stream_id":id,"framerate":30}))
         .await;
