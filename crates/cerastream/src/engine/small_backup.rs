@@ -40,7 +40,7 @@ impl Inner {
 }
 
 impl Session {
-    /// Whether the camera of `place` lacks the size or the rate that `params` set, so that it would be
+    /// Whether the camera of `place` lacks the format, size or rate that `params` set, so that it would be
     /// refused as the picked one. `None` if nothing tells.
     pub(super) fn lacks_what_sets(&self, place: &Place, params: &StartParams) -> Option<bool> {
         let camera = place.camera()?;
@@ -51,7 +51,10 @@ impl Session {
             input_mode: requested_capture_mode(params.input_mode).ok()?,
             ..build.leg_build()
         };
-        Some(build.lacks_the_mode(camera))
+        // Without the requested format there is no size or rate for lacks_the_mode to check.
+        let missing_format = build.input_mode.is_some()
+            && super::held_devices::leg_input_kind(&build, camera).is_err();
+        Some(missing_format || build.lacks_the_mode(camera))
     }
 
     /// The pick, if a change to `next` is for that one: it is open beside the camera on air, and only that
