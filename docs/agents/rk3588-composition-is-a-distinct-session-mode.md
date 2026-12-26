@@ -51,6 +51,11 @@ close before the replacement can open on the live graph. Automatic recovery
 keeps its two 500 ms checks because the supervision loop handles returning
 cameras in sequence.
 
+An accepted live edit updates the whole layout in the pending Start or
+confirmed rollback settings. A later failed change restores that layout,
+including the second camera, opacity and custom rectangle. A live edit
+does not prove Start. A refused edit leaves the saved layout alone.
+
 A pick goes before a rejoin. Both need `sink_1`, and requesting a compositor pad
 a second time returns an invalid object. So `prepare_composition_secondary` takes
 the session's `InputSlot` alone (`InputSlot::pick`), where a rejoin only shares it.

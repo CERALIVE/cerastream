@@ -24,6 +24,8 @@ Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-s
 interruptible and separate from automatic recovery.
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
+Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
+for rollback without bypassing Start's picture check.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types

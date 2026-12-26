@@ -2,8 +2,7 @@ use super::*;
 use crate::engine::{composition::CompositionSession, SessionMode};
 use serde_json::json;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_layout_disable_before_first_tick_restores_the_layout() {
+async fn start_layout() -> (Engine, Arc<Counts>, StartParams) {
     gstreamer::init().unwrap();
     let engine = Engine::new(Config::default(), HardwareKind::Generic);
     let mut start = start_params();
@@ -27,21 +26,63 @@ async fn failed_layout_disable_before_first_tick_restores_the_layout() {
         session.mode = SessionMode::Composition;
         session.switch = None;
         session.active = "front".into();
-        session.composition = Some(CompositionSession::new(
+        session.composition = Some(CompositionSession::fake(
             gstreamer::ElementFactory::make("identity").build().unwrap(),
             session.active.clone(),
             layout.clone(),
+            Default::default(),
         ));
         Ok(session)
     }));
     engine.start(start.clone()).await.unwrap();
     assert!(engine.known_good_confirmed().is_none());
+    (engine, counts, start)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_layout_disable_before_first_tick_restores_the_layout() {
+    let (engine, counts, start) = start_layout().await;
+    assert_disable_reverts(engine, counts, start).await;
+}
+
+async fn assert_disable_reverts(engine: Engine, counts: Arc<Counts>, expected: StartParams) {
     let disable = serde_json::from_value(json!({"composition": null})).unwrap();
     let result = engine.change_config(disable).await.unwrap();
     assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
     assert_eq!(result.state, StreamState::Streaming);
     assert!(result.reason.unwrap().contains("transport connect"));
     assert_eq!(counts.sessions.load(Ordering::SeqCst), 3);
-    assert_eq!(engine.inner.lock().current_params.as_ref(), Some(&start));
+    assert_eq!(engine.inner.lock().current_params.as_ref(), Some(&expected));
     engine.stop(None).await.unwrap();
+}
+
+async fn revert_after_layout_edit(confirmed: bool) {
+    let (engine, counts, mut edited) = start_layout().await;
+    if confirmed {
+        engine.known_good_tick();
+        assert_eq!(engine.known_good_confirmed().as_ref(), Some(&edited));
+    }
+    let layout = edited.composition.as_mut().unwrap();
+    layout.layout = cerastream_ipc::messages::CompositionLayout::PbpLeftRight;
+    layout.alpha = Some(0.4);
+    let result = engine.run_live_composition_change(
+        "side-by-side",
+        edited.clone(),
+        edited.clone(),
+        edited.composition.clone().unwrap(),
+    );
+    assert_eq!(result.phase, ConfigChangePhase::Applied);
+    assert_eq!(counts.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.known_good_confirmed().is_some(), confirmed);
+    assert_disable_reverts(engine, counts, edited).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_live_layout_before_first_tick() {
+    revert_after_layout_edit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_keeps_live_layout_after_first_tick() {
+    revert_after_layout_edit(true).await;
 }
