@@ -1395,17 +1395,16 @@ a port where it lists less than before. It is still the pick, but it only stands
 
 * The backup stays on air for as long as it works. Then the picked camera takes over at once,
   and keeps the picture when the backup is back.
-* A later change keeps that. The settings can still name the picked camera by its old number, or
-  name the backup, and then the new graph opens it like any second camera. `Inner::join_cameras`
-  marks it again. A camera that the operator switched to is the one the settings name, and gets
-  no mark.
+* A later change keeps that, also one while the picked camera is away. By then the settings can
+  name it by an old number, so its place in the camera record tells (`Session::mark_stand_in`). A
+  stream that adapted to a backup is left out: what it runs with is the backup's mode.
 * Suspended passthrough is not tried with it, because the camera would refuse. It goes on waiting,
   also through a change that asks nothing else from the camera (`Engine::waits_through`).
 * A later change can rebuild the stream while no other camera opens. If it leaves the size and
   the rate alone, the picked camera is opened as it was (`Engine::stood_in`), so the change is
   applied and the picture stays.
 * Once it returns with what is set, the stream goes back to it as always. After an operator
-  switched to it, it does so in any mode.
+  switched to it, it does so in any mode, until a change sets another size (`Place::switched_to`).
 
 A Start still refuses a picked camera that lacks what is set.
 

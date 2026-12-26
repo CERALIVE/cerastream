@@ -533,6 +533,46 @@ async fn a_size_that_no_camera_has_is_undone_beside_a_camera_under_another_numbe
     }
 }
 
+/// The picked camera is back under a new number, is unplugged again, and is away while the operator
+/// changes something. Once it is back it still only stands in for the backup, which has the size that
+/// is set, by the change `before` it came back first or by the one `then`.
+async fn stays_on_air_after_a_change_while_away(
+    before: Option<serde_json::Value>,
+    then: serde_json::Value,
+) {
+    let fixture = Fixture::new();
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, mut both) = lost_beside(&fixture, ONLY_1080P, (1280, 720), choice).await;
+    if let Some(delta) = before {
+        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    }
+    both[0] = device("front-2", "serial-A", ONLY_1080P);
+    assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
+    after_a_while(&engine);
+    unplugged(&engine, "front-2", &both);
+    assert_eq!(change(&engine, then).await, ConfigChangePhase::Applied);
+    both[0] = device("front-3", "serial-A", ONLY_1080P);
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    after_a_while(&engine);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_working_backup_stays_on_air_after_another_change_while_the_picked_camera_is_away() {
+    if isolated() {
+        let size = json!({"resolution":"1280x720"});
+        stays_on_air_after_a_change_while_away(Some(size), json!({"pipeline":"auto"})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_working_backup_stays_on_air_if_its_size_is_set_while_the_picked_camera_is_away_again() {
+    if isolated() {
+        stays_on_air_after_a_change_while_away(None, json!({"resolution":"1280x720"})).await;
+    }
+}
+
 /// The operator switches to the picked camera, although it lacks the size that is set. So the stream goes
 /// back to it after an unplug, as to any camera. The same if it was alone on air for a change before.
 async fn goes_back_once_switched_to(alone_for: Option<serde_json::Value>) {
@@ -588,6 +628,59 @@ async fn a_stream_goes_back_to_the_second_camera_after_a_switch_and_a_change() {
     assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
     after_a_while(&engine);
     check_output(&engine, "rear", (1280, 720), "1920x1080").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The operator switched to the picked camera, although it lacks the size that is set. It is unplugged,
+/// and that size is set again while it is away. The stream still goes back to it once it is plugged in
+/// as `back_as`.
+async fn goes_back_after_a_change_while_away(back_as: &str) {
+    let fixture = Fixture::new();
+    let size = json!({"resolution":"1280x720"});
+    let (engine, mut both) = set_for_the_backup(&fixture, (1280, 720), size.clone(), false).await;
+    switch(&engine, "front").await;
+    unplugged(&engine, "front", &both);
+    assert_eq!(active(&engine), "rear");
+    assert_eq!(change(&engine, size).await, ConfigChangePhase::Applied);
+    both[0] = device(back_as, "serial-A", ONLY_1080P);
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    after_a_while(&engine);
+    check_output(&engine, back_as, (1920, 1080), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_back_to_a_camera_that_was_switched_to_after_a_change_while_it_is_away() {
+    if isolated() {
+        goes_back_after_a_change_while_away("front").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_back_to_a_renumbered_camera_after_a_change_while_it_is_away() {
+    if isolated() {
+        goes_back_after_a_change_while_away("front-2").await;
+    }
+}
+
+/// The operator switched to the first camera, and then sets a size that only the second one has. That
+/// counts more than the switch before: the stream does not go back to the first camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_size_counts_more_than_a_switch_before_it() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, both) = streams_beside(&fixture, ONLY_1080P, (1280, 720), choice).await;
+    switch(&engine, "rear").await;
+    switch(&engine, "front").await;
+    let delta = json!({"resolution":"1280x720"});
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    after_a_while(&engine);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
     engine.stop(None).await.unwrap();
 }
 

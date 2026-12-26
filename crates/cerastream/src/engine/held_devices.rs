@@ -160,6 +160,8 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
+    /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
+    pub(super) adapted: bool,
     /// It stands in for passthrough, which lost its camera.
     pub(super) suspends_passthrough: bool,
     /// The first camera of the suspended layout this stream stands in for. Only a rejoin
@@ -201,6 +203,7 @@ impl Rebuild {
         Self {
             cameras,
             held,
+            adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
             ..Self::default()
         }
@@ -388,21 +391,7 @@ impl Inner {
         };
         let graph = std::mem::take(&mut session.cameras);
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
-        // The settings can name another camera, or the pick by an old number. Then the graph opened
-        // the pick like a backup. If it lacks what is set, it still only stands in.
-        let named = params.input_id.as_deref();
-        let pick = session.cameras.pick();
-        let pick = pick.filter(|own| own.is_open() && named != Some(own.id()));
-        let stands_in = pick.and_then(Place::camera).filter(|camera| {
-            let own = session.rebind.as_ref();
-            let own = own.and_then(|ctx| ctx.builds.get(&camera.id));
-            own.map(|own| own.leg_build()).is_some_and(|own| {
-                own.selected != Some(camera.id.as_str()) && own.lacks_the_mode(camera)
-            })
-        });
-        if let Some(id) = stands_in.map(|camera| camera.id.clone()) {
-            session.cameras.set_stands_in(&id);
-        }
+        session.mark_stand_in(self.resizing(), self.rebuild.adapted);
         // A stream that adapted to a backup can have opened the pick again.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
         if let Some(id) = pick.filter(|id| session.cameras.home_id() != Some(id)) {

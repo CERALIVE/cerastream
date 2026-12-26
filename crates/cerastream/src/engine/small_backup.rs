@@ -18,7 +18,7 @@ use super::intent::Suspension;
 use super::rate_adapt::count_as_back;
 use super::session::{resolve_overrides, resolve_session_encode};
 use super::stream_cameras::Place;
-use super::{Engine, Inner, Leg};
+use super::{Engine, Inner, Leg, Session};
 
 impl Inner {
     /// Records an applied change as what the operator asked for. That ends a suspension, unless
@@ -35,6 +35,35 @@ impl Inner {
             if let Some(id) = pick {
                 count_as_back(session, &id);
             }
+        }
+    }
+}
+
+impl Session {
+    /// The graph runs from now on, and its pick can lack what is set, as after a change that only a backup
+    /// can play. Then the pick only stands in, also if it is away: once it is back, the settings can name
+    /// it by an old number, but its place tells. One that opened in exactly what is set has it, whatever
+    /// it lists. What the operator switched to counts until the size changes.
+    ///
+    /// A stream that `adapted` to a backup runs in that one's mode, which tells nothing about a pick that
+    /// is away.
+    pub(super) fn mark_stand_in(&mut self, resized: bool, adapted: bool) {
+        if resized {
+            self.cameras.forget_switch();
+        }
+        let pick = self.cameras.pick();
+        let Some(pick) = pick.filter(|own| own.is_open() || !adapted) else {
+            return;
+        };
+        let id = pick.id().to_owned();
+        let build = self.rebind.as_ref().and_then(|ctx| ctx.builds.get(&id));
+        let lacks = pick.camera().zip(build).is_some_and(|(camera, own)| {
+            let own = own.leg_build();
+            let has_it = pick.is_open() && own.selected == Some(id.as_str());
+            !has_it && own.lacks_the_mode(camera)
+        });
+        if lacks {
+            self.cameras.set_stands_in(&id);
         }
     }
 }

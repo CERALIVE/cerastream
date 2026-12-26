@@ -44,9 +44,11 @@ pub(super) struct Place {
     /// It was unplugged while the one beside it was passed through. If that one is gone too, a
     /// single camera at this port can be either, and counts as the pick.
     left: bool,
-    /// It is the pick, but lacks the size or the rate that is set, so it is open like a backup. The
-    /// graph does not go back to it while another camera works.
+    /// It is the pick, but lacks the size or the rate that is set, so it is open like a backup, or will
+    /// be once it is back. The graph does not go back to it while another camera works.
     stands_in: bool,
+    /// The operator switched the running stream to it, so it is the pick in whatever mode it has.
+    switched_to: bool,
 }
 
 impl Place {
@@ -191,6 +193,7 @@ impl StreamCameras {
                 maybe: Vec::new(),
                 left: false,
                 stands_in: false,
+                switched_to: false,
             });
         }
         record
@@ -236,19 +239,18 @@ impl StreamCameras {
         let home = home.map(|place| place.id.clone());
         for place in graph.places {
             let own = self.place(&place.id);
-            let (left, stands_in) = (place.left, place.stands_in);
-            let (seen, maybe) = (place.seen, place.maybe);
+            let (left, seen, maybe) = (place.left, place.seen, place.maybe);
             next.add(place.id, place.identity, place.camera, place.state);
             let Some(place) = next.places.last_mut() else {
                 continue;
             };
             place.left = left;
-            place.stands_in = stands_in;
             // One beside a passed through camera is still where discovery saw it.
             place.seen = seen;
             place.maybe = maybe;
             if let Some(own) = own {
                 place.key = own.key;
+                place.switched_to = own.switched_to;
                 place.picked_as.clone_from(&own.picked_as);
                 // One without a camera that left has lost its port to another one.
                 if place.camera.is_none() && !left {
@@ -302,6 +304,7 @@ impl StreamCameras {
             maybe: Vec::new(),
             left: false,
             stands_in: false,
+            switched_to: false,
         });
         self.next_key += 1;
     }
@@ -471,10 +474,11 @@ impl StreamCameras {
         }
     }
 
-    /// The pick is open as `id`, but only like a backup.
+    /// The pick is open as `id`, but only like a backup. One that the operator switched to is wanted as
+    /// it is.
     pub(super) fn set_stands_in(&mut self, id: &str) {
         if let Some(place) = self.place_mut(id) {
-            place.stands_in = true;
+            place.stands_in = !place.switched_to;
         }
     }
 
@@ -573,8 +577,17 @@ impl StreamCameras {
     pub(super) fn pick_live(&mut self, id: &str) {
         self.home = self.key_of(id);
         self.picks = self.home.into_iter().collect();
+        self.forget_switch();
         if let Some(place) = self.place_mut(id) {
             place.stands_in = false;
+            place.switched_to = true;
+        }
+    }
+
+    /// What the operator switched to counts no more, because a change sets another size.
+    pub(super) fn forget_switch(&mut self) {
+        for place in &mut self.places {
+            place.switched_to = false;
         }
     }
 

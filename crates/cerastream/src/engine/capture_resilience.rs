@@ -345,7 +345,7 @@ impl CaptureRebindCtx {
             .filter(|(id, _)| devices.iter().all(|d| &d.id != id));
         ordered.extend(unlisted.cloned());
         let home = resolve_operator_active(requested, &ordered, degraded);
-        let mut record = StreamCameras::of_graph(
+        let record = StreamCameras::of_graph(
             ordered.iter().map(|(id, identity)| {
                 let camera = devices.iter().find(|device| device.id == *id).cloned();
                 (id.clone(), identity.clone(), camera)
@@ -353,9 +353,6 @@ impl CaptureRebindCtx {
             degraded,
             home.as_ref().map(|home| home.id.as_str()),
         );
-        if let Some(id) = &spliced.stands_in {
-            record.set_stands_in(id);
-        }
         // The camera already known lost was never probed, so it has no cause: last.
         let is_lost = |id: &String| degraded.contains(id) && !capture_causes.contains_key(id);
         let mut cameras = devices.to_vec();

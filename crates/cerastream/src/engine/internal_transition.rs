@@ -368,6 +368,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let intended = inner.intent.intended.as_ref();
         let layout = intended.is_some_and(|own| own.composition.is_some());
         rebuild.stands_in = suspends || request.kind == TransitionKind::Adapt;
+        rebuild.adapted = request.kind == TransitionKind::Adapt;
         rebuild.suspends_passthrough = suspends && !layout;
         rebuild.link = engine.kept_link(Some(session), &request.projection);
         let primary = rebuild.cameras.pick().map(|own| own.id().to_owned());
