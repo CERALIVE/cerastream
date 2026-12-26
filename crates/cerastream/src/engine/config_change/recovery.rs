@@ -154,7 +154,7 @@ pub(super) fn select(
     };
     // The backup is asked for its own mode and what changes in it, the pick for all that the operator
     // set. If only the pick has that and works, the change is for that one.
-    let back_to = if adapted && same_family && pick.is_none() && !unconfirmed {
+    let back_to = if adapted && pick.is_none() && !unconfirmed {
         let next = merge_delta(&inner.intent.merge_base(running), delta);
         session.only_the_pick_has(&next, &merge_delta(running, delta))
     } else {

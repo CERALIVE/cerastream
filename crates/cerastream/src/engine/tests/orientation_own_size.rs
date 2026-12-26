@@ -478,6 +478,49 @@ async fn the_backup_covers_if_the_picked_camera_refuses_its_own_size() {
     engine.stop(None).await.unwrap();
 }
 
+/// The backup is asked for a size that it lacks, and the change is undone. The backup stays on air in the
+/// adapted stream.
+async fn is_undone_on_the_backup(engine: &Arc<Engine>, delta: serde_json::Value) {
+    assert_eq!(change(engine, delta).await, ConfigChangePhase::Reverted);
+    check_output(engine, "rear", (1280, 720), "1280x720").await;
+    assert!(is_adapted(engine));
+    engine.stop(None).await.unwrap();
+}
+
+/// The operator names the backup, so the change is not for the picked camera that has the size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_that_the_named_backup_lacks_is_undone_beside_the_picked_camera() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, _) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+    let delta = json!({"input_id":"rear","resolution":"1920x1080"});
+    is_undone_on_the_backup(&engine, delta).await;
+}
+
+/// Both cameras have only 30 fps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_neither_camera_has_is_undone_in_an_adapted_stream() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, _) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+    is_undone_on_the_backup(&engine, json!({"framerate":25})).await;
+}
+
+/// The picked camera has the size, but is still away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_that_only_a_lost_picked_camera_has_is_undone() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, _) = adapted_beside(&fixture, ONLY_1080P, (1280, 720), json!({})).await;
+    is_undone_on_the_backup(&engine, json!({"resolution":"1920x1080"})).await;
+}
+
 /// The backup is unplugged, so the picked camera is on air alone, still in the mode of the backup. Its own
 /// size can be set there as well, and the stream then goes back to it as always.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
