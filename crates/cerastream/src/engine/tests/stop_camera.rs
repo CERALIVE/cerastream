@@ -1342,8 +1342,12 @@ async fn camera_swap_does_not_hold_the_engine_mutex_during_the_layout_write() {
     let old = cameras.source_of(&cameras.secondary.id);
     let old_src = old.static_pad("src").unwrap();
     let eos_in = play_live(&cameras, &old_src).await;
+    // Dropping lifecycle before the write wakes the Stop runner. Park it
+    // before it takes `inner` so the probe measures the swap alone.
+    let parked = cameras.park_runner();
     let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &old).await;
     let lock_available = cameras.engine.inner.try_lock().is_some();
+    parked.resume.send(()).unwrap();
     resume.send(()).unwrap();
     let applied = apply.next_with_timeout(BOUND).await;
     assert_eq!(applied["result"]["phase"], "applied", "{applied}");
