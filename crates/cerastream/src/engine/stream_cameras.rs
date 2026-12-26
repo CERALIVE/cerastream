@@ -47,7 +47,8 @@ pub(super) struct Place {
     /// It is the pick, but lacks the size or the rate that is set, so it is open like a backup, or will
     /// be once it is back. The graph does not go back to it while another camera works.
     stands_in: bool,
-    /// The operator switched the running stream to it, so it is the pick in whatever mode it has.
+    /// The operator switched the running stream to it, or named it in a change without having what is set.
+    /// So it is the pick in whatever mode it has.
     switched_to: bool,
 }
 
@@ -482,6 +483,14 @@ impl StreamCameras {
         }
     }
 
+    /// The operator wants the camera `id` in whatever mode it has.
+    pub(super) fn wants_as_it_is(&mut self, id: &str) {
+        if let Some(place) = self.place_mut(id) {
+            place.stands_in = false;
+            place.switched_to = true;
+        }
+    }
+
     /// Whether `id` is the pick and open only like a backup, or was until it was lost.
     pub(super) fn stands_in(&self, id: &str) -> bool {
         self.place(id).is_some_and(|place| place.stands_in)
@@ -578,10 +587,7 @@ impl StreamCameras {
         self.home = self.key_of(id);
         self.picks = self.home.into_iter().collect();
         self.forget_switch();
-        if let Some(place) = self.place_mut(id) {
-            place.stands_in = false;
-            place.switched_to = true;
-        }
+        self.wants_as_it_is(id);
     }
 
     /// What the operator switched to counts no more, because a change sets another size.
