@@ -2356,7 +2356,8 @@ async fn only_the_lost_camera_comes_back_beside_another_that_fits() {
     }
 }
 
-/// A stream whose operator picked A, with all its `cameras` lost at once.
+/// A stream whose operator picked A, with all its `cameras` lost at once. Discovery has them back
+/// once the engine has closed all of them.
 async fn all_lost(fixture: &Fixture, cameras: &[DiscoveredDevice]) -> Engine {
     let engine = engine_with(fixture, cameras.to_vec());
     let mut params = uvc_start(&dual_codec_device(), "fixed", None);
@@ -2365,8 +2366,16 @@ async fn all_lost(fixture: &Fixture, cameras: &[DiscoveredDevice]) -> Engine {
     for camera in cameras {
         lose(&engine, &camera.id);
     }
+    back_once_closed(&engine, cameras.to_vec());
     assert_eq!(waiting(&engine).0.len(), cameras.len());
     engine
+}
+
+/// The engine closes the cameras it lost, whichever ends first, and only then discovery has `cameras`.
+fn back_once_closed(engine: &Engine, cameras: Vec<DiscoveredDevice>) {
+    *engine.device_registry_guard() = registry_with_devices(vec![]);
+    recovery_pass(engine);
+    *engine.device_registry_guard() = registry_with_devices(cameras);
 }
 
 /// A and the spare C, both lost at once.
@@ -2468,12 +2477,31 @@ async fn a_lost_camera_on_the_number_of_another_lost_one_comes_back() {
             recovery_pass(&engine);
             assert!(waiting(&engine).0.is_empty(), "{case}: C is ready now");
         }
-        // Either can be open first.
-        let mut live = live_cameras(&engine);
-        live.sort();
-        assert_eq!(live, [C, RENUMBERED], "{case}");
+        assert_eq!(live_cameras(&engine), [C, RENUMBERED], "{case}");
         engine.stop(None).await.expect("the stream stops");
     }
+}
+
+/// The backup is lost before the pick, and both are back at once. The pick is on air at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_is_opened_before_a_backup_that_was_lost_first() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_is_opened_before_a_backup_that_was_lost_first",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let c = discovered(C, "7-1", &plug("7-1", "7", "3", "Z9Y8X7W6V5", false));
+    let cameras = [c, a];
+    let engine = all_lost(&fixture, &cameras).await;
+    let opens = opened_ports().len();
+    recovery_pass(&engine);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    assert_eq!(opened_ports()[opens], Some("5-1"));
+    assert_eq!(live_cameras(&engine), [A, C]);
+    engine.stop(None).await.expect("the stream stops");
 }
 
 /// Two cameras return with their numbers swapped. Neither waits for the other, and each is
@@ -2489,7 +2517,7 @@ async fn two_lost_cameras_that_swapped_numbers_both_come_back() {
     let fixture = Fixture::new();
     let (engine, [a, c]) = both_lost(&fixture).await;
     let listed = vec![numbered(&c, A), numbered(&a, C)];
-    *engine.device_registry_guard() = registry_with_devices(listed);
+    *engine.device_registry_guard() = registry_with_devices(listed.clone());
     let clock = rebind_clock(&engine);
     for round in 1..=2 {
         for pass in 1..=4 {
@@ -2513,6 +2541,7 @@ async fn two_lost_cameras_that_swapped_numbers_both_come_back() {
             for id in [C, A] {
                 lose(&engine, id);
             }
+            back_once_closed(&engine, listed.clone());
         }
     }
     engine.stop(None).await.expect("the stream stops");

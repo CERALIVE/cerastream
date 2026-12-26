@@ -395,7 +395,7 @@ impl StreamCameras {
         self.by_key(*self.picks.first()?)
     }
 
-    fn is_pick(&self, id: &str) -> bool {
+    pub(super) fn is_pick(&self, id: &str) -> bool {
         self.key_of(id).is_some_and(|key| self.picks.contains(&key))
     }
 

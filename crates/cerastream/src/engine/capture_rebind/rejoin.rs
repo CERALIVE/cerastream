@@ -428,7 +428,8 @@ impl CaptureRebindCtx {
 }
 
 impl Session {
-    /// The lost cameras that are back and can be tried by now.
+    /// The lost cameras that are back and can be tried by now. The operator's pick comes first: from
+    /// black, the first one that opens goes on air, and the pick would have to wait behind a backup.
     pub(super) fn due_rejoins(
         &self,
         present: &[(String, Option<String>)],
@@ -436,13 +437,18 @@ impl Session {
         now: Instant,
     ) -> Vec<Rejoin> {
         let lane = |id: &str| self.rebind.as_ref()?.lanes.get(id);
-        dedupe_rejoins(plan_rejoins(
+        let mut rejoins = dedupe_rejoins(plan_rejoins(
             &self.cameras.lost(),
             present,
             |id| self.cameras.identity(id),
             |id, row| returns.is_another(id, row),
             |id| lane(id).is_none_or(|lane| lane.probe_due(now)),
-        ))
+        ));
+        rejoins.sort_by_key(|rejoin| {
+            let route = rejoin.cleared_degraded_id.as_ref();
+            !self.cameras.is_pick(route.unwrap_or(&rejoin.present_id))
+        });
+        rejoins
     }
 
     /// The picture is black, and no lost camera can be tried now. Then each camera that is new to the
