@@ -120,7 +120,7 @@ impl Engine {
             retiring.renew();
         }
         if retiring.handback_owed {
-            self.run_handback(retiring);
+            self.run_handback(retiring, None);
             return false;
         }
         if let Some(IdleReload::Pending { backend, .. }) = &retiring.idle_reload {

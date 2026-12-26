@@ -3,11 +3,15 @@
 use super::*;
 use serde_json::json;
 
+/// Refuses the next connection when `.0` is set. The engine only makes one if the open one is
+/// down, so it is down from then on until a connection succeeds (`.1`).
 #[derive(Default)]
-struct RejectOnce(AtomicBool);
+struct RejectOnce(AtomicBool, AtomicBool);
 impl Transport for RejectOnce {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
-        if self.0.swap(false, Ordering::SeqCst) {
+        let refused = self.0.swap(false, Ordering::SeqCst);
+        self.1.store(refused, Ordering::SeqCst);
+        if refused {
             return Err(TransportError::Connect(-1));
         }
         Ok(())
@@ -16,6 +20,9 @@ impl Transport for RejectOnce {
         Ok(data.len())
     }
     fn stats(&self) -> Result<TransportStats, TransportError> {
+        if self.0.load(Ordering::SeqCst) || self.1.load(Ordering::SeqCst) {
+            return Err(TransportError::NotConnected);
+        }
         Ok(TransportStats::default())
     }
     fn stop(&self) {}

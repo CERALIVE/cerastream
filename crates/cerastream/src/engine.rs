@@ -114,6 +114,7 @@ mod internal_transition;
 #[cfg(test)]
 #[path = "engine/tests/internal_transition.rs"]
 mod internal_transition_tests;
+mod kept_link;
 mod launch_watch;
 mod lifecycle;
 mod lifecycle_jobs;
@@ -396,6 +397,7 @@ pub(crate) struct Session {
     /// The connect parameters the appsink negotiated, kept so an in-process
     /// reconnect can re-`start` the SAME transport without a config round-trip.
     transport_cfg: TransportConfig,
+    relay_protocol: cerastream_core::config::RelayProtocol,
     /// In-process reconnect policy (ported backoff + bounded attempt window),
     /// driven by the exclusive egress worker when `reconnect_request` is raised.
     reconnect: ReconnectEpisode,
@@ -566,6 +568,7 @@ impl Session {
             capture_targets: BTreeMap::new(),
             transport,
             transport_cfg: TransportConfig::loopback(9000),
+            relay_protocol: Default::default(),
             reconnect: ReconnectEpisode::default(),
             reconnect_watchdog: Default::default(),
             reconnect_request: Arc::new(AtomicBool::new(false)),
