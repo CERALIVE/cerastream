@@ -351,7 +351,13 @@ impl StreamCameras {
     pub(super) fn known(&self) -> Vec<DiscoveredDevice> {
         let used = |place: &&Place| !place.is_idle() || self.picks.contains(&place.key);
         let used = self.places.iter().filter(used);
-        let mut known: Vec<_> = used.filter_map(|place| place.camera.clone()).collect();
+        let known = used.filter_map(|place| {
+            Some(DiscoveredDevice {
+                id: place.id.clone(),
+                ..place.last_seen()?.clone()
+            })
+        });
+        let mut known: Vec<_> = known.collect();
         // Passthrough resumes under this ID, so until then it is no other camera's.
         let picked = self.places.iter().filter_map(|place| {
             let id = place.picked_as.as_ref()?;
@@ -466,7 +472,9 @@ impl StreamCameras {
             }
             let twins = self.places.iter();
             let twins = twins.filter(|own| own.key != place.key && own.identity == place.identity);
-            let away: Vec<_> = twins.filter(is_away).collect();
+            // One that had this port is somewhere else now.
+            let had_it = |own: &&Place| own.last_seen().is_some_and(|own| at_port(camera, own));
+            let away: Vec<_> = twins.filter(|own| is_away(own) || had_it(own)).collect();
             Some(Sighting {
                 place: place.key,
                 camera: camera.clone(),
@@ -682,53 +690,65 @@ impl StreamCameras {
         let at = |row: &DiscoveredDevice, place: &Place| {
             place.last_seen().is_some_and(|own| at_port(row, own))
         };
-        let mut give = |order: &[&'a Place], fits: &dyn Fn(&DiscoveredDevice, &Place) -> bool| {
-            for &place in order {
-                if filled.iter().flatten().any(|own| own.key == place.key) {
-                    continue;
-                }
-                let free = (0..rows.len()).filter(|at| {
-                    filled[*at].is_none()
-                        && identities[*at] == place.identity
-                        && fits(&rows[*at], place)
-                });
-                // Of several rows, not the one of a camera that left, then the one with its number.
-                let of_another = |row| left.iter().any(|own| own.key != place.key && at(row, own));
-                let last = |at: &usize| (of_another(&rows[*at]), rows[*at].id != place.id);
-                if let Some(at) = free.min_by_key(last) {
-                    filled[at] = Some(place);
-                }
-            }
+        // It is not where it was: no camera is there, or that one fills the place of one that was
+        // somewhere else.
+        let is_away = |place: &Place, filled: &[Option<&Place>]| {
+            place.last_seen().is_none_or(|own| {
+                let mut rows = rows.iter().zip(filled);
+                let is_another = |by: &Place| !at(own, by);
+                !still_plugged_in(&root, own)
+                    || rows.any(|(row, by)| at_port(row, own) && by.is_some_and(is_another))
+            })
         };
+        let mut give =
+            |order: &[&'a Place], fits: &dyn Fn(&DiscoveredDevice, &Place, bool) -> bool| {
+                for &place in order {
+                    if filled.iter().flatten().any(|own| own.key == place.key) {
+                        continue;
+                    }
+                    let away = is_away(place, &filled);
+                    let free = (0..rows.len()).filter(|at| {
+                        filled[*at].is_none()
+                            && identities[*at] == place.identity
+                            && fits(&rows[*at], place, away)
+                    });
+                    // Of several rows, not the one of a camera that left, then the one with its number.
+                    let of_another =
+                        |row| left.iter().any(|own| own.key != place.key && at(row, own));
+                    let last = |at: &usize| (of_another(&rows[*at]), rows[*at].id != place.id);
+                    if let Some(at) = free.min_by_key(last) {
+                        filled[at] = Some(place);
+                    }
+                }
+            };
         // The camera that was on that port. One USB device can have two inputs, each with a
         // number, so that tells first.
         let there = |row: &DiscoveredDevice, own: &DiscoveredDevice| !another_camera(row, own);
-        give(&order, &|row, place| {
+        give(&order, &|row, place, _| {
             row.id == place.id && place.last_seen().is_none_or(|own| there(row, own))
         });
-        give(&order, &at);
+        give(&order, &|row, place, _| at(row, place));
         // A port that none of them had: one that is unplugged.
-        let unplugged = |row: &DiscoveredDevice, place: &Place| {
-            let own = place.last_seen();
+        let unplugged = |row: &DiscoveredDevice, place: &Place, away: bool| {
             place.identity.is_some()
-                && own.is_none_or(|own| there(row, own) || !still_plugged_in(&root, own))
+                && (away || place.last_seen().is_some_and(|own| there(row, own)))
         };
         // Or one at a port where it can be.
-        give(&order, &|row, place| {
-            unplugged(row, place) && place.can_be(row)
+        give(&order, &|row, place, away| {
+            unplugged(row, place, away) && place.can_be(row)
         });
         let pick = |place: &Place| self.picks.iter().position(|key| *key == place.key);
         order.sort_by_key(|place| pick(place).unwrap_or(usize::MAX));
         // Both cameras of a layout are picked, so there the numbers tell before the order.
         if self.picks.len() > 1 {
-            give(&order, &|row, place| {
-                row.id == place.id && unplugged(row, place)
+            give(&order, &|row, place, away| {
+                row.id == place.id && unplugged(row, place, away)
             });
         }
         let (picks, others): (Vec<_>, Vec<_>) =
             order.iter().partition(|place| pick(place).is_some());
         give(&picks, &unplugged);
-        give(&left, &at);
+        give(&left, &|row, place, _| at(row, place));
         give(&others, &unplugged);
         give(&left, &unplugged);
         filled

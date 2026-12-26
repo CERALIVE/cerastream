@@ -1075,8 +1075,9 @@ A stored pick means the camera that has a place under that ID, not whichever has
 Only a change that names a camera picks by number. A backup that is on air for passthrough is
 never kept as the camera to pass through, so a refused change cannot put it in the pick's place.
 When the operator's own stream is back, nothing is suspended or adapted any more, whatever
-brought it back. Apart from a Start or a Stop, `Inner::settle_deviation` is the only code that
-starts or ends either.
+brought it back. A change that was undone brings it back only if the restored stream has opened
+the lost camera, also if the settings name no camera (`Engine::on_air_request`). Apart from a
+Start or a Stop, `Inner::settle_deviation` is the only code that starts or ends either.
 
 A place never goes away in a change. Every camera of the stream that the new graph does not open
 is waited for (`Engine::split_lost`), also if the change runs before the engine has noticed that it
@@ -1095,9 +1096,10 @@ A passthrough stream has only its own camera open. Every other camera the stream
 place, whatever its model. The cameras with the same identity that were plugged in beside it have
 one too (`Engine::see`, at the Start and in every recovery pass), also once they are unplugged. If
 the passed through camera is gone later too, a single camera at that port can be either, and counts
-as the picked one; if both are back, the port tells. The stream that stands in opens them as
-backups, or waits for them. One that is plugged in later is a backup if the lost camera is still
-plugged in. One that got the number of the passed through camera has a name of its own, as in `list-devices`. While the other
+as the picked one; if both are back, the port tells. Until that one is open, the picked camera's
+place still has its own port, and a camera at a new port is opened too. The stream that stands in
+opens them as backups, or waits for them. One that is plugged in later is a backup if the lost
+camera is still plugged in. One that got the number of the passed through camera has a name of its own, as in `list-devices`. While the other
 stream stands in, a camera can return under another number or at another port. It keeps its place
 in the record, so the next stream has one place for it too, and waits for no camera that does not
 exist.

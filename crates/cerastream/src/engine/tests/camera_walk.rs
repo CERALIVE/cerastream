@@ -9,6 +9,7 @@ use super::change_presence::{discovery_lists, run_queued};
 use super::number_taken::stops_sending;
 use super::*;
 use crate::engine::stream_cameras::Place;
+use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
 /// The sequences each test runs. A sequence depends on its number alone.
 const WALKS: u64 = 6;
@@ -58,6 +59,8 @@ struct Camera {
     /// Discovery has listed it since it was plugged in.
     listed: bool,
     hangs: bool,
+    /// It hangs, and discovery does not list it either.
+    no_node: bool,
     /// The stream has a place for it: it was there when the stream was built, or it is a backup
     /// of the one that is passed through.
     joined: bool,
@@ -72,6 +75,10 @@ struct Camera {
 impl Camera {
     fn works(&self) -> bool {
         self.plugged && !self.hangs
+    }
+
+    fn has_node(&self) -> bool {
+        self.plugged && !self.no_node
     }
 
     /// D is the only one with a serial of its own.
@@ -91,6 +98,8 @@ struct Bench {
     undecidable: bool,
     /// A camera that is new to the stream took the place of an unplugged one.
     taken_over: bool,
+    /// A change was undone, and the stream does not wait for passthrough any more.
+    gave_up: bool,
     /// The stream the cameras have joined.
     stream: String,
     now: Instant,
@@ -110,6 +119,7 @@ impl Bench {
             plugged: name == 'A',
             listed: name == 'A',
             hangs: false,
+            no_node: false,
             joined: false,
             left: false,
             came_from: None,
@@ -124,6 +134,7 @@ impl Bench {
             pick: 0,
             undecidable: false,
             taken_over: false,
+            gave_up: false,
             stream: String::new(),
             now: Instant::now(),
             address: 20,
@@ -234,7 +245,8 @@ impl Bench {
         );
         let camera = &mut self.cameras[at];
         (camera.port, camera.number) = (port, number);
-        (camera.plugged, camera.listed, camera.hangs) = (true, false, false);
+        (camera.plugged, camera.listed) = (true, false);
+        (camera.hangs, camera.no_node) = (false, false);
         self.cameras[at].row = self.row(at);
     }
 
@@ -245,7 +257,7 @@ impl Bench {
         leaves_sysfs(&root().join(device));
         self.leaves_the_bus(at);
         let camera = &mut self.cameras[at];
-        (camera.plugged, camera.hangs) = (false, false);
+        (camera.plugged, camera.hangs, camera.no_node) = (false, false, false);
     }
 
     fn leaves_the_bus(&mut self, at: usize) {
@@ -275,7 +287,7 @@ impl Bench {
         .collect()
     }
 
-    /// Discovery lists every camera that is plugged in and not open. The kernel gives no number
+    /// Discovery lists every camera that has a node and is not open. The kernel gives no number
     /// twice.
     fn list(&mut self) {
         self.join();
@@ -283,7 +295,7 @@ impl Bench {
         let mut used = Vec::new();
         let mut rows = Vec::new();
         let is_open = |at: usize| open.iter().any(|(_, own)| *own == Some(at));
-        for at in self.cameras_that(|camera| camera.plugged) {
+        for at in self.cameras_that(Camera::has_node) {
             if is_open(at) {
                 continue;
             }
@@ -352,11 +364,49 @@ impl Bench {
             });
         }
         let pick_is_there = self.cameras[self.pick].plugged;
-        for camera in self.cameras.iter_mut().filter(|camera| camera.plugged) {
+        for camera in self.cameras.iter_mut().filter(|camera| camera.has_node()) {
             (camera.seen, camera.listed) = (camera.port, true);
             // Listed beside the pick, it is known from now on.
             camera.left &= !pick_is_there;
         }
+    }
+
+    /// A passed through camera is lost, and a change is undone before it is back. It is passed
+    /// through again after that.
+    async fn is_lost_in_an_undone_change(&mut self, random: &mut Random) -> Result<(), String> {
+        let is_passed_through = |world: &Self| {
+            let inner = world.engine.inner.lock();
+            let session = inner.session.as_ref();
+            session.is_some_and(|own| own.passthrough_camera.is_some())
+        };
+        // D would be scaled, so its change is not undone.
+        let undone = self.cameras.iter().all(Camera::is_twin);
+        let open = self.open().first().and_then(|(_, own)| *own);
+        let Some(at) = open.filter(|_| undone && is_passed_through(self)) else {
+            return Ok(());
+        };
+        self.log.push("| lost in a change".into());
+        if random.chance(50) {
+            self.leaves_the_bus(at);
+            self.cameras[at].hangs = true;
+            self.cameras[at].no_node = random.chance(50);
+        } else {
+            self.unplug(at);
+        }
+        self.notice().await;
+        self.pass(1).await;
+        self.change(random, "1280x720").await;
+        self.has_one_place_each()?;
+        if self.cameras[at].plugged {
+            self.unplug(at);
+        }
+        self.plug_in(at, self.cameras[at].port, 2 + random.below(6));
+        self.settle().await;
+        self.is_right()?;
+        if !is_passed_through(self) {
+            return Err("passthrough did not come back".into());
+        }
+        Ok(())
     }
 
     /// The engine notices every open camera that sends no more.
@@ -422,9 +472,21 @@ impl Bench {
         self.log.push(change.into());
         let size = serde_json::json!({ "resolution": change });
         let change = serde_json::from_value(size).unwrap();
+        let waited = self.has_passthrough();
         // One that finds no camera is refused.
-        let _ = self.engine.change_config(change).await;
+        let result = self.engine.change_config(change).await;
+        let applied = |own: &ChangeConfigResult| own.phase == ConfigChangePhase::Applied;
+        let undone = !result.as_ref().is_ok_and(applied);
+        self.gave_up |= undone && waited && !self.has_passthrough();
         self.join();
+    }
+
+    /// The stream passes its camera through, or waits for that.
+    fn has_passthrough(&self) -> bool {
+        let inner = self.engine.inner.lock();
+        let waits = inner.suspended_pick().is_some();
+        let session = inner.session.as_ref();
+        waits || session.is_some_and(|own| own.passthrough_camera.is_some())
     }
 
     async fn happens(&mut self, random: &mut Random) {
@@ -486,7 +548,13 @@ impl Bench {
                 let at = random.one_of(&works);
                 self.leaves_the_bus(at);
                 self.cameras[at].hangs = true;
-                self.log.push(format!("{} hangs", self.cameras[at].name));
+                self.cameras[at].no_node = self.address.is_multiple_of(2);
+                let how = if self.cameras[at].no_node {
+                    "hangs and has no node"
+                } else {
+                    "hangs"
+                };
+                self.log.push(format!("{} {how}", self.cameras[at].name));
                 self.notice().await;
             }
             69..=72 => {
@@ -523,12 +591,15 @@ impl Bench {
 
     /// The stream's record has one place for each camera, and has those open that the graph has.
     fn has_one_place_each(&self) -> Result<(), String> {
+        if self.gave_up {
+            return Err("an undone change ended the wait for passthrough".into());
+        }
         let open = self.open();
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().ok_or("the stream has ended")?;
         let record = &session.cameras;
         let lost = &record.lost();
-        let cameras = record.places().filter_map(Place::camera);
+        let cameras = record.places().filter_map(Place::last_seen);
         let mut cameras: Vec<_> = cameras
             .map(|own| (&own.physical_group_id, &own.serial))
             .collect();
@@ -554,14 +625,18 @@ impl Bench {
         Ok(())
     }
 
-    /// `list-devices` has every camera that is plugged in once, each under an ID of its own.
+    /// `list-devices` has every camera that is plugged in once, each under an ID of its own. One
+    /// without a node can be missing.
     fn is_listed_once(&self) -> Result<(), String> {
         let rows = self.engine.present_devices();
+        let without = self.cameras.iter().filter(|camera| camera.no_node);
+        let without: Vec<_> = without.map(|own| &own.row.physical_group_id).collect();
         let mut ports: Vec<_> = rows
             .iter()
             .map(|row| row.physical_group_id.clone())
+            .filter(|port| !without.contains(&port))
             .collect();
-        let there = self.cameras.iter().filter(|camera| camera.plugged);
+        let there = self.cameras.iter().filter(|camera| camera.has_node());
         let mut there: Vec<_> = there
             .map(|camera| camera.row.physical_group_id.clone())
             .collect();
@@ -663,6 +738,11 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
         }
         world.settle().await;
         result = world.is_right();
+    }
+    if result.is_ok() {
+        // Its own numbers, so a sequence stays the one it was.
+        let mut random = Random::new(!number);
+        result = world.is_lost_in_an_undone_change(&mut random).await;
     }
     let stopped = world.engine.stop(None).await;
     stopped.expect("the stream stops");

@@ -60,8 +60,15 @@ fn is_twin(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     identity.is_some() && stable_identity(row) == identity && another_camera(row, camera)
 }
 
+/// Whether `row` is a twin of `camera` that is there. The row of one that was replugged can still be
+/// in the list beside its new one.
+fn is_beside(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
+    is_twin(row, camera) && !attachment_moved(row)
+}
+
 impl Engine {
     /// `present` for a recovery pass, and which rows are the return of a camera of the stream.
+    /// Only the record decides that, also for a row with the number of the camera it returns as.
     /// Another camera on the number of one that is still plugged in is named apart. A camera the
     /// stream lost keeps the number it has, and [`Self::set_aside_taken`] gives it its own place.
     pub(in crate::engine) fn returning_cameras(
@@ -78,7 +85,7 @@ impl Engine {
         };
         let (mut present, returns) = name(present);
         let returned = |row: &DiscoveredDevice| {
-            let own = returns.place_of(&row.id).filter(|own| *own != row.id);
+            let own = returns.place_of(&row.id);
             own.is_some_and(|own| lost.iter().any(|id| id == own))
         };
         let new: Vec<_> = present
@@ -231,7 +238,7 @@ impl Engine {
     /// The record of the stream's cameras once `camera` is passed through.
     pub(in crate::engine) fn passing_through(&self, camera: &DiscoveredDevice) -> StreamCameras {
         let mut twins = self.build_cameras();
-        twins.retain(|row| is_twin(row, camera));
+        twins.retain(|row| is_beside(row, camera));
         let record = self.inner.lock().cameras().clone();
         record.passing_through(camera, twins)
     }
@@ -275,7 +282,7 @@ impl Engine {
         };
         let mut twins: Vec<_> = present
             .iter()
-            .filter(|row| is_twin(row, &camera))
+            .filter(|row| is_beside(row, &camera))
             .cloned()
             .collect();
         let beside = record.places().filter(|own| own.is_idle());

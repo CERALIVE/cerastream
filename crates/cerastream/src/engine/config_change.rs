@@ -895,7 +895,9 @@ impl Engine {
                         let adapted = inner.intent.suspension;
                         if inner.rebuild.stood_in {
                             inner.settle_deviation(Some(TransitionKind::Suspend), self.now_ms());
-                        } else if !adapted.is_some_and(|own| own.kind == TransitionKind::Adapt) {
+                        } else if !adapted.is_some_and(|own| own.kind == TransitionKind::Adapt)
+                            && inner.suspended_pick().is_none_or(|own| own.is_open())
+                        {
                             // Its camera was back, so the whole stream is.
                             inner.settle_deviation(None, 0);
                         }

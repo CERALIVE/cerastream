@@ -1175,6 +1175,107 @@ async fn a_backup_whose_number_another_camera_has_keeps_its_place() {
     }
 }
 
+/// The backup is open beside the picked camera. A hub drops both, and both are back under other
+/// numbers before the engine has noticed. A change then passes the picked one through. The backup
+/// has one place beside it, not a second one for the unit that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_replugged_before_passthrough_is_back_has_one_place() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_replugged_before_passthrough_is_back_has_one_place",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    let resize = |size: &str| {
+        let change = serde_json::json!({ "resolution": size });
+        engine.change_config(serde_json::from_value(change).unwrap())
+    };
+    discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+    resize("852x480").await.expect("the change runs");
+    assert_eq!(open_cameras(&engine).len(), 2, "both are encoded");
+    discovery_lists(&engine, vec![]);
+    unplug_a();
+    unplug_c();
+    plug("5-1", "5", "8", SERIAL, false);
+    plug("7-1", "7", "9", SERIAL, false);
+    let rows = [(A, "5-1"), ("/dev/video7", "7-1")];
+    let rows = rows.map(|(id, port)| same_serial(id, port));
+    discovery_lists(&engine, rows.to_vec());
+    resize("1920x1080").await.expect("the change runs");
+    assert_eq!(open_cameras(&engine).len(), 1, "A is passed through");
+    let places = {
+        let inner = engine.inner.lock();
+        let places = inner.session.as_ref().unwrap().cameras.places();
+        let ids: Vec<_> = places.map(|own| own.id().to_owned()).collect();
+        ids
+    };
+    assert_eq!(places.len(), 2, "{places:?}");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The camera that was passed through is lost. It hangs, or it is unplugged. A change is undone while
+/// the backup is on air. That does not mean that the camera is back: passthrough still waits for it,
+/// also if the operator left the pick to the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_still_comes_back_after_a_change_was_undone() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_still_comes_back_after_a_change_was_undone",
+    ) {
+        return;
+    }
+    for (pick, hangs) in [
+        (Some(A), true),
+        (Some(A), false),
+        (None, true),
+        (None, false),
+    ] {
+        for listed in [false, true] {
+            let case = format!("pick {pick:?}, hangs: {hangs}, listed: {listed}");
+            let fixture = Fixture::new();
+            let a = bench(fixture.root());
+            let c = c_like(&a);
+            let engine = Arc::new(engine_with(&fixture, vec![a, c]));
+            let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+            params.input_id = pick.map(str::to_owned);
+            let started = engine.start(params.clone()).await;
+            started.expect("the Start passes A through");
+            engine.force_known_good(params);
+            let rows = |listed: bool| {
+                let a = listed.then(|| same_serial(A, "5-1"));
+                a.into_iter().collect::<Vec<_>>()
+            };
+            discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+            if hangs {
+                a_leaves_the_bus();
+            } else {
+                unplug_a();
+            }
+            passthrough_fails(&engine).await;
+            discovery_lists(&engine, rows(listed && hangs));
+            settle(&engine);
+            assert_eq!(on_air(&engine).1, "7-1", "{case}");
+            refused_change(&engine).await;
+            assert_eq!(on_air(&engine).1, "7-1", "{case}");
+
+            back_at_home(&engine, "/dev/video5");
+            assert_eq!(on_air(&engine).1, "5-1", "{case}");
+            engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+            assert!(engine.inner.lock().intent.pending.is_some(), "{case}");
+            run_queued(&engine).await;
+            assert_eq!(
+                open_cameras(&engine).len(),
+                1,
+                "{case}: passthrough is back"
+            );
+            assert_eq!(on_air(&engine).1, "5-1", "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
+}
+
 /// The picked camera has two backups with its serial, and both are unplugged. One is back at a new
 /// port, and nothing tells which one it is. The other one is back at the port of either of them after
 /// the picked camera was unplugged too. No picked camera was ever there, so it is the backup.
@@ -1363,6 +1464,62 @@ async fn a_backup_unplugged_beside_a_passed_through_camera_is_not_forgotten() {
             if alone { "7-1" } else { "6-1" },
             "{case}"
         );
+        assert_eq!(open_cameras(&engine).len(), 2, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The backup is unplugged while its twin is passed through, and that one is unplugged later. The
+/// backup is back alone and hangs. It counts as the picked one, but it is not open. So the picked
+/// one is still itself when it is back at its own port. At a new port nothing tells it apart, but it
+/// is opened and covers for the other one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pick_is_opened_although_its_backup_hangs_and_counts_as_it() {
+    if !in_own_process(
+        module_path!(),
+        "the_pick_is_opened_although_its_backup_hangs_and_counts_as_it",
+    ) {
+        return;
+    }
+    for (port, changed) in [("5-1", false), ("5-1", true), ("6-1", false), ("6-1", true)] {
+        let case = format!("back at {port}, changed: {changed}");
+        let fixture = Fixture::new();
+        let engine = passing_through_with_a_twin(&fixture).await;
+        unplug_c();
+        discovery_lists(&engine, vec![]);
+        engine.capture_rebind_tick();
+        unplug_a();
+        passthrough_fails(&engine).await;
+        let backup = same_serial("/dev/video5", "7-1");
+        plug("7-1", "7", "9", SERIAL, false);
+        a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+        discovery_lists(&engine, vec![backup.clone()]);
+        settle(&engine);
+        if changed {
+            let change = serde_json::json!({ "resolution": "852x480" });
+            let change = engine.change_config(serde_json::from_value(change).unwrap());
+            change.await.expect_err("no camera is open");
+        }
+        plug(port, &port[..1], "8", SERIAL, false);
+        let pick = same_serial("/dev/video6", port);
+        discovery_lists(&engine, vec![pick, backup]);
+        settle(&engine);
+        assert_eq!(on_air(&engine).1, port, "{case}");
+        assert_eq!(waiting(&engine).0.len(), 1, "{case}");
+
+        unplug("7-1");
+        plug("7-1", "7", "10", SERIAL, false);
+        // Discovery makes a new row for it.
+        discovery_lists(&engine, vec![same_serial("/dev/video5", "7-1")]);
+        // After a hang the engine waits for up to half a minute between two tries.
+        let now = rebind_clock(&engine);
+        for _ in 0..12 {
+            recovery_pass(&engine);
+            *now.lock() += Duration::from_secs(5);
+        }
+        let pick = if port == "5-1" { port } else { "7-1" };
+        assert_eq!(on_air(&engine).1, pick, "{case}");
         assert_eq!(open_cameras(&engine).len(), 2, "{case}");
         assert!(waiting(&engine).0.is_empty(), "{case}");
         engine.stop(None).await.expect("the stream stops");
@@ -1811,6 +1968,109 @@ async fn a_change_undone_after_passthrough_ended_does_not_pass_the_backup_throug
     back_at_home(&engine, "/dev/video5");
     assert_eq!(on_air(&engine).1, "5-1");
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// The backup hangs until the engine waits longer between two tries, and is unplugged. A twin the
+/// stream does not know has its number at another port, before the next try. The backup is back at
+/// its own port then, under a new number. One of the two is open, and covers for the picked camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_the_number_of_a_backup_that_hung_is_opened() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_with_the_number_of_a_backup_that_hung_is_opened",
+    ) {
+        return;
+    }
+    for hung in [false, true] {
+        let case = format!("hung: {hung}");
+        let fixture = Fixture::new();
+        let engine = encoding_with_a_twin(&fixture).await;
+        let now = rebind_clock(&engine);
+        if hung {
+            c_hangs(&engine, &now);
+        }
+        unplug("7-1");
+        if !hung {
+            stops_sending(&engine, C);
+        }
+        plug("6-1", "6", "9", SERIAL, false);
+        let other = same_serial(C, "6-1");
+        discovery_lists(&engine, vec![other.clone()]);
+        recovery_pass(&engine);
+        plug("7-1", "7", "10", SERIAL, false);
+        for _ in 0..12 {
+            *now.lock() += Duration::from_secs(5);
+            let own = same_serial("/dev/video6", "7-1");
+            let is_open = |row: &DiscoveredDevice| {
+                let mut open = open_cameras(&engine).into_iter();
+                open.any(|(_, port)| port == row.physical_group_id)
+            };
+            let mut rows = vec![other.clone(), own];
+            rows.retain(|row| !is_open(row));
+            discovery_lists(&engine, rows);
+            recovery_pass(&engine);
+        }
+        assert_eq!(open_cameras(&engine).len(), 2, "{case}");
+        assert!(waiting(&engine).0.is_empty(), "{case}");
+        assert_eq!(on_air(&engine).1, "5-1", "{case}");
+        unplug("5-1");
+        stops_sending(&engine, A);
+        assert_ne!(on_air(&engine).1, "5-1", "{case}: the backup covers for A");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The picked camera hangs, and is moved to another port with its number. The backup is moved to
+/// the port the picked one had, before the next try. Each is still the camera it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_camera_that_hung_is_on_air_again_although_its_backup_has_its_port() {
+    if !in_own_process(
+        module_path!(),
+        "a_moved_camera_that_hung_is_on_air_again_although_its_backup_has_its_port",
+    ) {
+        return;
+    }
+    for number in [C, "/dev/video6"] {
+        let fixture = Fixture::new();
+        let a = bench(fixture.root());
+        let c = c_like(&a);
+        let engine = Arc::new(engine_with(&fixture, vec![a, c]));
+        let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+        // The picked one is at 7-1 here.
+        params.input_id = Some(C.into());
+        engine.start(params).await.expect("the Start streams C");
+        let now = rebind_clock(&engine);
+        c_hangs(&engine, &now);
+        unplug("7-1");
+        plug("6-1", "6", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(number, "6-1")]);
+        recovery_pass(&engine);
+        unplug("5-1");
+        stops_sending(&engine, A);
+        plug("7-1", "7", "10", SERIAL, false);
+        for _ in 0..12 {
+            *now.lock() += Duration::from_secs(5);
+            let mut rows = vec![same_serial(number, "6-1"), same_serial(A, "7-1")];
+            let open: Vec<_> = open_cameras(&engine).into_iter().map(|own| own.1).collect();
+            rows.retain(|row| !open.contains(&row.physical_group_id));
+            discovery_lists(&engine, rows);
+            recovery_pass(&engine);
+        }
+        assert_eq!(on_air(&engine).1, "6-1", "the picked one as {number}");
+        assert_eq!(open_cameras(&engine).len(), 2, "the picked one as {number}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The camera at 7-1 answers no try until the engine waits for half a minute between two.
+fn c_hangs(engine: &Engine, now: &Arc<parking_lot::Mutex<Instant>>) {
+    a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+    stops_sending(engine, C);
+    discovery_lists(engine, vec![same_serial(C, "7-1")]);
+    for _ in 0..60 {
+        recovery_pass(engine);
+        *now.lock() += Duration::from_secs(1);
+    }
 }
 
 /// A change to a size that no camera sends, which is undone.

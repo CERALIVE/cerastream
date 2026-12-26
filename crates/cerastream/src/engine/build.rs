@@ -390,7 +390,11 @@ impl Engine {
         let rebuild = &inner.rebuild;
         let restored =
             restored.filter(|_| rebuild.restoring && !rebuild.backing_up && !rebuild.stood_in);
-        restored.or_else(|| requested.map(str::to_string))
+        // Settings that name no camera still go back to the one that passthrough lost.
+        let lost = inner.suspended_pick().map(|own| own.id().to_owned());
+        let lost = lost.filter(|_| rebuild.restoring);
+        let asked = restored.or_else(|| requested.map(str::to_string));
+        asked.or(lost)
     }
 
     fn realize_transcode_tail(
