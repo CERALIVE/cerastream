@@ -650,7 +650,19 @@ pub(super) fn record_attached(
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
         } else {
-            ctx.replace_route(&job.route_id, &job.device, job.build.clone());
+            // A renumbered inset keeps the stream ceilings, not its rejoin mode.
+            let route = match job.target {
+                CaptureLegTarget::Compositor {
+                    pad_index: crate::engine::composition::SECONDARY_PAD_INDEX,
+                    ..
+                } => ctx.snapshot_build(&job.route_id),
+                _ => None,
+            };
+            ctx.replace_route(
+                &job.route_id,
+                &job.device,
+                route.unwrap_or_else(|| job.build.clone()),
+            );
             session.capture_targets.remove(&job.route_id);
             // Legal only in this branch: a same-id return needs the `Lost`
             // entry teardown leaves behind, and this route has moved to a

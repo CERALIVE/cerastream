@@ -907,7 +907,11 @@ pub(crate) fn capture_leg_spec(
     let exact = exact
         .or_else(own)
         .or_else(|| source_mode::listed_mode(device, &kind));
-    if let Some(mode) = exact {
+    if let Some(mut mode) = exact {
+        // Translate only the request, never the mode retained for settings and recovery.
+        if matches!(kind, InputKind::UvcH264 { .. } | InputKind::UvcH265 { .. }) {
+            mode.rate = source_mode::plugin_rate(mode.rate);
+        }
         return build_capture_leg_spec_with(
             build.plan,
             &kind,

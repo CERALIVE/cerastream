@@ -216,6 +216,28 @@ pub(crate) fn best_own_mode(
     })
 }
 
+/// Recover the nearest 100 ns camera interval from V4L2's shortened fraction.
+/// Only named rates tolerate one tick of rounding. Others need the exact interval.
+pub(super) fn plugin_rate((num, den): (u32, u32)) -> (u32, u32) {
+    const SECOND: u32 = 10_000_000;
+    let ticks = u64::from(SECOND) * u64::from(den);
+    let rounded = (ticks + u64::from(num) / 2) / u64::from(num);
+    let Ok(interval @ 1..=SECOND) = u32::try_from(rounded) else {
+        return (num, den);
+    };
+    let whole = (SECOND + interval / 2) / interval;
+    if whole <= 1000 && (interval * whole).abs_diff(SECOND) <= whole {
+        return (whole, 1);
+    }
+    for name in [24_000, 30_000, 60_000, 120_000] {
+        let error = (u64::from(interval) * u64::from(name)).abs_diff(u64::from(SECOND) * 1001);
+        if error <= u64::from(name) {
+            return (name, 1001);
+        }
+    }
+    (SECOND, interval)
+}
+
 /// Whether `device` lists modes, but none of `size`, or none of it at `rate` if that is given. A width
 /// given only as a range can be any. A camera with only 4:3 sizes lacks no size with `bars`: it opens
 /// at one of its own, whatever is set.

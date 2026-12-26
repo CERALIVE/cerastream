@@ -1293,6 +1293,167 @@ fn standby_never_counts_as_a_live_capture_leg() {
     );
 }
 
+#[test]
+fn composition_secondary_uses_plugin_fractions_only_for_compressed_usb_fallbacks() {
+    gstreamer::init().unwrap();
+    let session = Overrides {
+        resolution: Some(Resolution::P720),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+    let route = CaptureLegBuild {
+        selected: None,
+        ..leg_build("primary", &session)
+    };
+    for media in ["video/x-h264", "video/x-h265", "image/jpeg"] {
+        for (listed, plugin) in [
+            ("27021/1127", "24000/1001"),
+            ("2997/100", "30000/1001"),
+            ("30060/1003", "30000/1001"),
+            ("7013/117", "60000/1001"),
+            ("4975/83", "60000/1001"),
+            ("24/1", "24/1"),
+            ("30/1", "30/1"),
+            ("60/1", "60/1"),
+            ("10000000/333668", "10000000/333668"),
+        ] {
+            // The only size is larger than the stream, so no preset fits.
+            let device = camera("inset", media, Resolution::P1080, listed);
+            let build = route.secondary_build(&device);
+            let graph = capture_leg_spec(&build.leg_build(), &device).unwrap();
+            let rate = if media == "image/jpeg" {
+                listed
+            } else {
+                plugin
+            };
+            let caps = format!("{media},width=1920,height=1080,framerate={rate}");
+            assert_eq!(
+                graph.elements.iter().find_map(|e| e.prop_value("caps")),
+                Some(caps.as_str()),
+                "{media} listed {listed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn composition_secondary_uses_the_default_size_with_or_without_orientation() {
+    use super::session::resolve_session_encode_with_audio_backend;
+    use cerastream_core::config::AudioBackend;
+    use cerastream_ipc::messages::SourceOrientation;
+
+    let primary = camera("primary", "image/jpeg", Resolution::P1080, "60/1");
+    let secondary = camera("secondary", "image/jpeg", Resolution::P1080, "30/1");
+    let engine = fake_engine(vec![primary.clone(), secondary.clone()], None);
+    let config = CompositionConfig {
+        rect: None,
+        secondary_input_id: "secondary".into(),
+        layout: CompositionLayout::PipTopRight,
+        alpha: None,
+    };
+    let requests = [None, Some(SourceOrientation::Landscape)].map(|orientation| {
+        let mut params = request("primary");
+        params.composition = Some(config.clone());
+        params.resolution = None;
+        params.framerate = Some(60.);
+        params.source_orientation = orientation;
+        engine.prepare_orientation(&mut params).unwrap();
+        let resolved = resolve_session_encode_with_audio_backend(
+            HardwareKind::Generic,
+            &params,
+            AudioBackend::Alsa,
+            Some(&primary),
+        )
+        .unwrap();
+        assert_eq!(resolved.requested.resolution, None);
+        assert_eq!(resolved.overrides.resolution, Some(Resolution::P1080));
+        assert_eq!(resolved.requested.camera.is_some(), orientation.is_some());
+        let selection = CompositionSelection {
+            primary: primary.clone(),
+            secondary: secondary.clone(),
+        };
+        let pipeline = gstreamer::Pipeline::new();
+        let compositor = gstreamer::ElementFactory::make("fallbackswitch")
+            .build()
+            .unwrap();
+        pipeline.add(&compositor).unwrap();
+        let inputs = engine
+            .build_composition_inputs(&pipeline, compositor, &config, selection, &resolved, None)
+            .unwrap();
+        let route = inputs.rebind.snapshot_build("secondary").unwrap();
+        let build = route.leg_build().secondary_build(&secondary);
+        let graph = capture_leg_spec(&build.leg_build(), &secondary).unwrap();
+        graph
+            .elements
+            .iter()
+            .find_map(|e| e.prop_value("caps"))
+            .unwrap()
+            .to_owned()
+    });
+    assert_eq!(
+        requests,
+        ["image/jpeg,width=1920,height=1080,framerate=30/1"; 2]
+    );
+}
+
+#[test]
+fn composition_secondary_uses_a_mode_the_camera_offers() {
+    gstreamer::init().unwrap();
+    let primary = camera("primary", "image/jpeg", Resolution::P720, "30/1");
+    let mut params = request("primary");
+    params.resolution = Some("1280x720".into());
+    params.framerate = Some(30.);
+    let resolved = resolve_session_encode(HardwareKind::Rk3588, &params).unwrap();
+    let config = CompositionConfig {
+        rect: None,
+        secondary_input_id: "secondary".into(),
+        layout: CompositionLayout::PipTopRight,
+        alpha: None,
+    };
+    for (width, height, rates, expected) in [
+        (1280, 720, "[5/1,20/1]", "20/1"),
+        (1920, 1080, "{15/1,60/1}", "60/1"),
+        (852, 480, "25/1", "25/1"),
+    ] {
+        let size = format!("image/jpeg,width={width},height={height}");
+        let caps = format!("{size},framerate=(fraction){rates}");
+        let secondary = DiscoveredDevice::video("secondary", "secondary")
+            .with_probed_caps(&caps.parse().unwrap());
+        let selection = CompositionSelection {
+            primary: primary.clone(),
+            secondary: secondary.clone(),
+        };
+        let engine = fake_engine(vec![primary.clone(), secondary.clone()], None);
+        let pipeline = gstreamer::Pipeline::new();
+        let compositor = gstreamer::ElementFactory::make("fallbackswitch")
+            .build()
+            .unwrap();
+        pipeline.add(&compositor).unwrap();
+        let inputs = engine
+            .build_composition_inputs(&pipeline, compositor, &config, selection, &resolved, None)
+            .unwrap();
+        let route = inputs.rebind.snapshot_build("secondary").unwrap();
+        let route = route.leg_build();
+        assert_eq!(route.overrides.resolution, Some(Resolution::P720));
+        assert_eq!(route.overrides.framerate, Some(Framerate::F30));
+        let build = route.secondary_build(&secondary);
+        let graph = capture_leg_spec(&build.leg_build(), &secondary).unwrap();
+        let asked = graph
+            .elements
+            .iter()
+            .find_map(|e| e.prop_value("caps"))
+            .unwrap();
+        assert_eq!(asked, format!("{size},framerate={expected}"));
+        let replacement = camera("new", "image/jpeg", Resolution::P720, "30/1");
+        let swapped = route.secondary_build(&replacement);
+        let graph = capture_leg_spec(&swapped.leg_build(), &replacement).unwrap();
+        assert_eq!(
+            graph.elements.iter().find_map(|e| e.prop_value("caps")),
+            Some("image/jpeg,width=1280,height=720,framerate=30/1")
+        );
+    }
+}
+
 /// Composition sessions never build the standby leg: `build_composition_inputs`
 /// (the composition arm's leg assembly, exercised here with a `fallbackswitch`
 /// stand-in for `rgacompositor` since the real element is RK3588-only and
