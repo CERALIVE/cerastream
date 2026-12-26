@@ -366,8 +366,16 @@ pub(super) fn idle_camera(
     device: &DiscoveredDevice,
     deliverable: impl Fn(&DiscoveredDevice) -> DeliverableModes,
 ) -> DiscoveredDevice {
-    use super::capture::source_mode::{rate_value, FRAMERATES_DESCENDING};
     use cerastream_core::sources::DvProbe;
+
+    let camera = spelled_out(device);
+    let modes = super::devices::current_modes(&camera, |_| DvProbe::Unsupported, deliverable);
+    camera.with_caps_entries(modes)
+}
+
+/// `device` with single rates for a range of them, and one mode for each width of a list.
+pub(super) fn spelled_out(device: &DiscoveredDevice) -> DiscoveredDevice {
+    use super::capture::source_mode::{rate_value, FRAMERATES_DESCENDING};
 
     let mut entries = Vec::with_capacity(device.caps_entries.len());
     for (index, mut entry) in device.caps_entries.iter().cloned().enumerate() {
@@ -391,9 +399,7 @@ pub(super) fn idle_camera(
         }
         entries.push(entry);
     }
-    let camera = device.clone().with_caps_entries(entries);
-    let modes = super::devices::current_modes(&camera, |_| DvProbe::Unsupported, deliverable);
-    camera.with_caps_entries(modes)
+    device.clone().with_caps_entries(entries)
 }
 
 /// A saved hint can belong to a different camera. Only constrain axes the

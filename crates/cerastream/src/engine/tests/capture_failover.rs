@@ -22,7 +22,7 @@ use gstreamer::prelude::*;
 
 use super::bitrate_bounds::BitrateBounds;
 use super::capture::source_mode::{SourceMode, SourceModeClass};
-use super::capture::{CaptureIntent, CaptureLegBuild};
+use super::capture::{capture_leg_spec, CaptureIntent, CaptureLegBuild};
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience_tests::teardown_live_session;
 use super::composition::CompositionSelection;
@@ -141,7 +141,7 @@ fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
         };
         let build = leg_build("chosen", &lower);
         let larger = camera("backup", media, Resolution::P1080, "30/1");
-        assert!(!build.needs_another_size(&larger), "{media}");
+        assert!(build.needs_another_size(&larger), "{media}");
         assert!(build.lacks_the_size(&larger), "{media}");
     }
 }
@@ -153,12 +153,11 @@ fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
     let mode = |w, h| CapsEntry::new("image/jpeg").dims(w, h).framerate("30/1");
     let own = [mode(1440, 1080), mode(960, 720)];
     let mixed = [mode(1440, 1080), mode(1280, 720)];
-    for (size, mixed_lacks, mixed_moves) in [
-        // It has no smaller mode to open at, so it is asked for exactly this size.
-        (Resolution::P480, true, false),
-        (Resolution::P720, false, false),
-        (Resolution::P1080, true, true),
-        (Resolution::P1440, true, true),
+    for (size, mixed_lacks) in [
+        (Resolution::P480, true),
+        (Resolution::P720, false),
+        (Resolution::P1080, true),
+        (Resolution::P1440, true),
     ] {
         let overrides = Overrides {
             resolution: Some(size),
@@ -175,26 +174,28 @@ fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
             assert!(build.needs_another_size(&camera(&own)), "{case}");
             let mixed = camera(&mixed);
             assert_eq!(build.lacks_the_size(&mixed), mixed_lacks, "{case}");
-            assert_eq!(build.needs_another_size(&mixed), mixed_moves, "{case}");
+            assert_eq!(build.needs_another_size(&mixed), mixed_lacks, "{case}");
         }
     }
 }
 
-/// A camera with only 4:3 sizes opens beside a smaller backup at a larger size of its own, but only
-/// at the rate that is set.
+/// A camera with only 4:3 sizes opens beside a smaller backup at a larger size of its own, at the rate
+/// that is set or the nearest it has.
 #[test]
-fn a_camera_with_only_large_four_by_three_sizes_opens_at_the_set_rate_only() {
+fn a_camera_with_only_large_four_by_three_sizes_opens_at_the_nearest_rate() {
+    gstreamer::init().unwrap();
     let overrides = Overrides {
         resolution: Some(Resolution::P480),
         framerate: Some(Framerate::F25),
         ..Overrides::default()
     };
     let build = leg_build("another", &overrides);
-    for (rates, refused) in [
-        (vec!["25/1"], false),
-        (vec!["30/1", "25/1"], false),
-        (vec!["30/1"], true),
-        (vec!["30/1", "20/1"], true),
+    for (rates, asked) in [
+        (vec!["25/1"], 25),
+        (vec!["30/1", "25/1"], 25),
+        (vec!["30/1"], 30),
+        (vec!["30/1", "20/1"], 30),
+        (vec!["20/1", "15/1"], 20),
     ] {
         let mode = |rate| {
             CapsEntry::new("image/jpeg")
@@ -204,7 +205,15 @@ fn a_camera_with_only_large_four_by_three_sizes_opens_at_the_set_rate_only() {
         let modes = rates.iter().copied().map(mode).collect();
         let camera = camera("camera", "image/jpeg", Resolution::P1080, "30/1");
         let camera = camera.with_caps_entries(modes);
-        assert_eq!(build.has_none_within(&camera), refused, "{rates:?}");
+        let (overrides, _) = build.per_device(&camera);
+        let build = CaptureLegBuild {
+            overrides: &overrides,
+            ..build
+        };
+        let leg = capture_leg_spec(&build, &camera).unwrap();
+        let caps = leg.elements.iter().find_map(|e| e.prop_value("caps"));
+        let own = format!("image/jpeg,width=1440,height=1080,framerate={asked}/1");
+        assert_eq!(caps, Some(own.as_str()), "{rates:?}");
     }
 }
 
