@@ -1379,13 +1379,21 @@ HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
 
 A small backup that opens must not make a change stick that the operator's camera can
 never play. If that camera does not list the size a change sets, and no open backup has
-exactly that size, the change is undone (`refuse_a_size_no_camera_has`), whichever of
+exactly that size, the change is undone (`refuse_what_no_camera_has`), whichever of
 them is on air. A backup with 1080p and 640x480 would open at 640x480 for 480p, and the
 operator's camera would stay closed although it works. A camera with only 4:3 sizes
 lacks none: it opens whatever is set. An open camera counts as having the size only if it was
 asked for exactly that. The operator's own can be open in another mode, because it stands in or
 is back under a number that the settings do not name. A change that leaves the size alone is
 never refused for it.
+
+A frame rate that no camera has is undone too. Otherwise a backup that lacks it as well would take the
+place of the operator's camera, and keep it. A backup counts as having the rate if it is opened at it,
+at whatever size (`CaptureLegBuild::needs_another_rate`), also if its driver gives a range and the rate is
+within that. The change is not undone if the operator's camera lacked what was set before as well: it stands
+in then, and another rate costs it nothing. Only a change of the rate itself counts (`Rebuild::rerated`). A
+stream that adapted to a backup can run at another rate than the one that is set, and changing any other
+setting there is no reason to look at it.
 
 If a backup does have the new size, it goes on air. The picked camera is asked for that size too.
 If it lists no such mode and refuses, it is opened beside the backup like a backup, in the best
