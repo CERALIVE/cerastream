@@ -139,6 +139,10 @@ pub(super) fn standby_recovery_factory() -> Arc<SessionFactory> {
     planned_factory(vec![Plan::healthy(), Plan::failed(), Plan::healthy()]).0
 }
 
+pub(super) fn healthy_session_factory() -> Arc<SessionFactory> {
+    planned_factory(vec![Plan::healthy()]).0
+}
+
 type Rx = tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>;
 async fn streaming(plans: Vec<Plan>) -> (Arc<Engine>, Arc<Counts>, Rx) {
     streaming_with(plans, params()).await
@@ -229,7 +233,7 @@ fn request_lower_mode(engine: &Arc<Engine>) {
     assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
 }
 
-async fn wait_for_recovery_job(engine: &Engine) {
+pub(super) async fn wait_for_recovery_job(engine: &Engine) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while engine.lifecycle_jobs.has_work() {
             tokio::task::yield_now().await;

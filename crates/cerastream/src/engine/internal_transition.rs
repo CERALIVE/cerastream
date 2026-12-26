@@ -486,6 +486,9 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
 
     if primary_ok {
+        if request.kind == TransitionKind::Resume {
+            engine.identify_saved_layout();
+        }
         return;
     }
 

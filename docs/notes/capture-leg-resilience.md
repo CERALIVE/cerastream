@@ -1247,6 +1247,9 @@ If the main camera comes back first, a rollback records its return even
 while it streams alone. That lets the layout resume once the second camera
 returns. After a successful resume, the engine puts both camera choices and
 the layout back into the saved settings if they held only the stand-in.
+It also saves the main camera's USB identity when available. If a later
+format change fails after the camera gets a new device number, rollback
+can follow the same camera to that number.
 The next rollback then restores the layout with the settings applied during
 the wait.
 
