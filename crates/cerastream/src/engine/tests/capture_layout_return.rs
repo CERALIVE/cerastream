@@ -371,13 +371,11 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     assert_eq!(named(&matrix), [moved]);
 }
 
-fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
+fn rebuild_without_secondary(matrix: &Matrix, present: Vec<DiscoveredDevice>, expected: &str) {
     use crate::engine::{composition::validate_request_with, platform_plan::PlatformPlan};
 
-    let mut matrix = layout();
     let engine = &matrix.engine;
-    present.push(first("a-cam"));
-    let mut params = retire_layout(&matrix, present.clone());
+    let mut params = retire_layout(matrix, present);
     let mut session = engine
         .build_or_replace(&mut params, |params| {
             if let Some(layout) = &params.composition {
@@ -393,8 +391,8 @@ fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
             }
             engine.build_session_with_origin(params, AudioBackend::Alsa, StartOrigin::Internal)
         })
-        .expect("the first camera can stream alone");
-    assert_eq!(session.active, "a-cam", "before any recovery tick");
+        .expect("the available camera can stream alone");
+    assert_eq!(session.active, expected, "before any recovery tick");
     session.pipeline.set_state(gst::State::Playing).unwrap();
     {
         let mut inner = engine.inner.lock();
@@ -405,6 +403,12 @@ fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
         inner.rebuild = Rebuild::default();
         inner.change_in_flight = false;
     }
+}
+
+fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
+    let mut matrix = layout();
+    present.push(first("a-cam"));
+    rebuild_without_secondary(&matrix, present.clone(), "a-cam");
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
     assert!(settled(&matrix).is_none(), "the inset is still missing");
     present.push(second("b-renumbered"));
@@ -420,6 +424,38 @@ fn rollback_without_secondary_keeps_the_primary_instead_of_black() {
 #[test]
 fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
     rollback_without_secondary(vec![camera("0-third", "image/jpeg")]);
+}
+
+#[test]
+fn rollback_without_either_layout_camera_returns_to_the_secondary() {
+    let mut matrix = layout();
+    let third = camera("0-third", "image/jpeg");
+    rebuild_without_secondary(&matrix, vec![third.clone()], "0-third");
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam", "b-cam"]);
+
+    let (start, clock) = matrix.clock();
+    matrix.registry(vec![third, second("b-cam")]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
+    matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam"]);
+    matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
+    matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+}
+
+#[test]
+fn rollback_without_secondary_keeps_the_automatically_selected_primary() {
+    let mut matrix = layout();
+    {
+        let mut inner = matrix.engine.inner.lock();
+        let mut automatic = inner.current_params.clone().unwrap();
+        automatic.input_id = None;
+        inner.current_params = Some(automatic.clone());
+        inner.intent.intended = Some(automatic.clone());
+        drop(inner);
+        matrix.engine.force_known_good(automatic);
+    }
+    let present = vec![camera("0-third", "image/jpeg"), first("a-cam")];
+    rebuild_without_secondary(&matrix, present, "a-cam");
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
 }
 
 #[path = "traded_numbers.rs"]

@@ -64,24 +64,33 @@ impl Engine {
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
-        let mut inner = self.inner.lock();
         let Some(EngineError::CaptureUnavailable { capture_causes, .. }) = failed else {
             return None;
         };
+        // Validation checks the inset first, so its absence says nothing about the primary.
+        let missing_inset = params.composition.as_ref().is_some_and(|layout| {
+            capture_causes
+                .iter()
+                .any(|entry| entry.device == layout.secondary_input_id)
+        });
+        let available = missing_inset.then(|| self.build_cameras());
+        let mut inner = self.inner.lock();
         if !inner.rebuild.restoring {
             return None;
         }
-        let stand_in = if let Some(layout) = &params.composition {
-            let missing_inset = capture_causes
-                .iter()
-                .any(|entry| entry.device == layout.secondary_input_id);
-            if missing_inset {
-                // The primary can open now. Keep a switching graph so the inset can rejoin.
+        let stand_in = if params.composition.is_some() {
+            let primary = params
+                .input_id
+                .as_deref()
+                .or_else(|| inner.rebuild.cameras.pick().map(|own| own.id()));
+            let present = available
+                .as_ref()
+                .and_then(|rows| rows.iter().find(|row| Some(row.id.as_str()) == primary));
+            if let Some(camera) = present {
+                // Keep a switching graph so the inset can rejoin.
                 let mut alone = without_passthrough(params);
                 alone.composition = None;
-                if alone.input_id.is_none() {
-                    alone.input_id = inner.rebuild.cameras.pick().map(|own| own.id().to_owned());
-                }
+                alone.input_id = Some(camera.id.clone());
                 alone
             } else {
                 inner.rebuild.layout_primary.clone_from(&params.input_id);

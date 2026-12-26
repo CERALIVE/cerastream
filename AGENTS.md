@@ -27,6 +27,7 @@ persist echoed requests or temporary standby clamps.
 Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 for rollback without bypassing Start's picture check.
 If rollback loses only the second camera, keep the main camera on air.
+If both are missing, preserve the second camera's return from backup.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
