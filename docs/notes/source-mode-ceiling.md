@@ -24,6 +24,13 @@ open at 3840×2160 at 30 fps. A camera with only exact 1920×1080 entries instea
 to 1920×1080 when the session asks for 3840×2160. Media types never mix, so a
 dual-format camera's H.264 rates cannot select an MJPEG source mode.
 
+The tolerance is for choosing a preset, not for asking a camera to open.
+For MJPEG capture and Match the feed measurement, `listed_mode` uses the
+matching fraction at that size if the preset fraction is absent. A camera
+can require `2997/100` or `30000/1001` even though the program uses `7013/234`.
+H.264 and H.265 keep the plugin's preset fractions, not V4L2's shortened ones.
+An explicit orientation or exact fallback mode already carries its own rate.
+
 Only the composition **secondary** applies both selected axes to its source
 `Overrides`. The primary and `composition_caps` output retain the session's
 exact resolution and rate. A selected camera with none of the preset sizes is
