@@ -180,6 +180,8 @@ pub(super) struct Rebuild {
     pub(super) resized: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
+    /// Both rollback graphs, their handoff and picture proof share one start budget.
+    pub(super) rollback_until: Option<Instant>,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
     /// what the live loss of that camera falls back to.
     pub(super) stood_in: bool,
@@ -193,6 +195,10 @@ pub(super) struct Rebuild {
 }
 
 impl Rebuild {
+    pub(super) fn limit(&self, due: Instant) -> Instant {
+        self.rollback_until.map_or(due, |end| end.min(due))
+    }
+
     /// For the stream that takes the place of the one `inner` has.
     pub(super) fn replacing(inner: &Inner) -> Self {
         let Some(session) = &inner.session else {
@@ -459,6 +465,20 @@ impl Session {
             .chain(self.passthrough_camera.as_deref())
             .cloned()
             .collect()
+    }
+
+    /// A failed open can precede USB removal. Only the selected open or the
+    /// camera that ended a direct graph is evidence against the active input.
+    pub(super) fn rollback_camera_error(&self) -> Option<EngineError> {
+        let state = self.picture.graph.state.lock();
+        let selected = state.selected.is_some_and(|id| state.lost().contains(&id));
+        (selected || state.failed_camera.as_ref() == Some(&self.active)).then(|| {
+            camera_unavailable(
+                &self.active,
+                CaptureCause::NoSignal,
+                "stopped sending video",
+            )
+        })
     }
 
     pub(super) fn moved_passthrough(&self) -> Option<EngineError> {

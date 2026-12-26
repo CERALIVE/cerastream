@@ -46,6 +46,8 @@ mod preview_handoff;
 mod rejoin_presence;
 #[path = "replug_start.rs"]
 mod replug_start;
+#[path = "rollback_loss.rs"]
+mod rollback_loss;
 #[path = "silent_resize.rs"]
 mod silent_resize;
 #[path = "unplug_during_change.rs"]
@@ -80,6 +82,7 @@ struct Bus {
     two_inputs: Option<&'static str>,
     built: usize,
     on_open: Option<Hook>,
+    last_open: glib::WeakRef<FirstMatchCamera>,
     fault: Option<replug_start::Fault>,
     /// The only sizes of the camera on A's port, which refuses every other one.
     sizes_of_a: Option<&'static [(u32, u32)]>,
@@ -588,6 +591,11 @@ mod camera {
                     keep_sizes(self.obj().upcast_ref(), sizes);
                 }
                 *self.open.lock() = Some(open);
+                BUS.lock()
+                    .as_mut()
+                    .unwrap()
+                    .last_open
+                    .set(Some(&self.obj()));
             }
             let done = self.parent_change_state(step);
             if step == gst::StateChange::PausedToReady {

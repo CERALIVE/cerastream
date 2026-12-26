@@ -758,6 +758,8 @@ impl Engine {
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
+        let until = std::time::Instant::now()
+            + std::time::Duration::from_millis(deadlines.start_bound_ms());
         if let Some((identity, input_id)) = barrier {
             let outcome = self
                 .await_change_barrier(attempt_id, &identity, input_id.as_deref())
@@ -820,6 +822,7 @@ impl Engine {
         {
             let mut inner = self.inner.lock();
             inner.rebuild.restoring = true;
+            inner.rebuild.rollback_until = Some(until);
             inner.rebuild.backing_up = backing_up;
             inner.rebuild.stands_in = backing_up;
         }
@@ -915,12 +918,21 @@ impl Engine {
                 },
             )
             .await;
-        self.inner.lock().rebuild.restoring = false;
+        {
+            let mut inner = self.inner.lock();
+            inner.rebuild.restoring = false;
+            inner.rebuild.rollback_until = None;
+        }
         match restored {
             Ok(result) => result,
             Err(rollback_cause) => {
                 if let Some(stopped) = self.change_stopped(attempt_id) {
                     return stopped;
+                }
+                if rollback_cause == REASON_TEARDOWN_TIMEOUT {
+                    return self
+                        .terminal_idle(attempt_id, REASON_TEARDOWN_TIMEOUT, None)
+                        .await;
                 }
                 let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
                     return self
@@ -993,7 +1005,8 @@ impl Engine {
         &self,
         deadlines: ChangeDeadlines,
     ) -> Result<Instant, TeardownTimeout> {
-        let deadline = Instant::now() + deadlines.teardown();
+        let due = std::time::Instant::now() + deadlines.teardown();
+        let deadline = self.inner.lock().rebuild.limit(due).into();
         self.known_good.lock().forget_candidate();
         #[cfg(test)]
         if self
@@ -1033,15 +1046,64 @@ impl Engine {
                 return Ok(decide(&mut self.inner.lock(), Outcome::Proven));
             }
         }
-        self.start_locked(
-            params,
-            super::capture_resilience::StartOrigin::Operator,
-            binding,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        self.program_outcome(Some(attempt), deadlines, needs_camera, decide)
+        let origin = super::capture_resilience::StartOrigin::Operator;
+        let mut decide = Some(decide);
+        let mut finish = |inner: &mut Inner, outcome| {
+            decide
+                .take()
+                .map(|install| install(inner, outcome))
+                .ok_or_else(|| super::change_policy::REASON_SESSION_VANISHED.to_string())
+        };
+        let first = self
+            .start_locked(params.clone(), origin, binding.clone())
+            .await;
+        let (reason, loss) = match first {
+            Ok(_) => match self
+                .program_outcome(Some(attempt), deadlines, needs_camera, &mut finish)
+                .await
+            {
+                Ok(result) => return result,
+                Err(reason) => {
+                    let inner = self.inner.lock();
+                    let loss = inner
+                        .session
+                        .as_ref()
+                        .and_then(Session::rollback_camera_error);
+                    (reason, loss)
+                }
+            },
+            Err(error) if self.retirement_deadline().is_some() => (error.to_string(), Some(error)),
+            Err(error) => return Err(error.to_string()),
+        };
+        // A loss at open and one before picture confirmation spend the same
+        // single replacement. Never replay the refused change or a failed stand-in.
+        let Some(error @ EngineError::CaptureUnavailable { .. }) = loss else {
+            return Err(reason);
+        };
+        let until = {
+            let inner = self.inner.lock();
+            inner
+                .rebuild
+                .rollback_until
+                .filter(|_| !inner.rebuild.stood_in && inner.stop_ledger.change.is_open(attempt))
+        };
+        let Some(until) = until else {
+            return Err(reason);
+        };
+        let replacement = self
+            .stand_in_for_rollback(&params, Some(&error))
+            .unwrap_or(params);
+        self.teardown_for_change(deadlines)
             .await
+            .map_err(|_| REASON_TEARDOWN_TIMEOUT.to_string())?;
+        if std::time::Instant::now() >= until {
+            return Err(reason);
+        }
+        self.start_locked(replacement, origin, binding)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.program_outcome(Some(attempt), deadlines, needs_camera, finish)
+            .await?
     }
 
     /// Test seam: hold a verdict for a change driven without `change-config`'s

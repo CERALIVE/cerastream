@@ -60,8 +60,9 @@ pub(crate) struct ChangeDeadlines {
     pub(crate) gate_ms: u64,
 }
 
-/// Teardowns one transaction can run, worst case: the live session, the failed
-/// replacement, and the failed rollback session.
+/// Separate teardown budgets: the live session, the failed replacement, and
+/// the failed rollback session. A camera handoff inside rollback spends that
+/// start's remaining time, not a fourth teardown budget.
 ///
 /// THREE, not two — the third is easy to miss and it is not optional. A rollback
 /// session that reached PLAYING but failed the gate is still committed; dropping
@@ -69,8 +70,8 @@ pub(crate) struct ChangeDeadlines {
 /// and its pipeline out of NULL, so the capture device would never be released.
 pub(crate) const MAX_TEARDOWNS: u64 = 3;
 
-/// Build→connect→play→gate sequences one transaction can run: the replacement and
-/// the single rollback. There is no retry loop.
+/// Start budgets: the replacement and the single rollback. A camera loss
+/// can replace the rollback graph once, without restarting its clock.
 pub(crate) const MAX_START_ATTEMPTS: u64 = 2;
 
 impl super::Engine {
@@ -103,8 +104,8 @@ impl ChangeDeadlines {
     }
 
     /// Upper bound on the WHOLE transaction, derived from the transaction's real
-    /// shape rather than from `attempt × 2`: at most [`MAX_TEARDOWNS`] teardowns
-    /// and [`MAX_START_ATTEMPTS`] starts. A concurrent change is refused rather
+    /// shape rather than from `attempt × 2`: [`MAX_TEARDOWNS`] teardown budgets
+    /// and [`MAX_START_ATTEMPTS`] start budgets. A concurrent change is refused rather
     /// than queued, so nothing else can extend this.
     #[must_use]
     pub(crate) const fn worst_case_bound_ms(self) -> u64 {
