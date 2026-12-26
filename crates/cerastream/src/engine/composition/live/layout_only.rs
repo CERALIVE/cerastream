@@ -81,7 +81,7 @@ impl Engine {
                 .change
                 .reserve_install(attempt, applied.clone())
                 .map_err(Failure::Stopped)?;
-            install.apply(inner);
+            install.apply(self, inner);
             Ok(applied)
         }));
         #[cfg(test)]
