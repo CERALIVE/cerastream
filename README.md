@@ -63,6 +63,8 @@ pixel aspect ratio. If there is no picture, send video or choose a fixed shape.
 RTMP and SRT can send audio before the first picture. If a camera is still
 closing after a failed read, the stream keeps running. Retry Apply once
 the camera is free.
+When the stream adapts to a backup, the backup uses its own capture format.
+The picked camera keeps its format for when it returns.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it. Very wide or tall pictures can have black bars in the
 [preview](docs/PREVIEW.md) without changing the stream size.
