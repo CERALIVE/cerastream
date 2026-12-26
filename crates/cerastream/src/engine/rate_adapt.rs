@@ -11,10 +11,8 @@ use cerastream_ipc::events::{Event, FailoverRatePolicy, SuspensionKind, Transiti
 use cerastream_ipc::messages::{StartParams, StreamState};
 
 use super::capture::source_mode::{SourceMode, SourceModeClass};
-use super::capture::{requested_capture_mode, CaptureLegBuild};
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
 use super::session::resolve_overrides;
-use super::stream_cameras::Place;
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const ADAPT_DWELL_MS: u64 = 5_000;
@@ -35,28 +33,6 @@ pub(super) struct AdaptDwell {
     automatic_since: Instant,
     class: SourceModeClass,
     since: Instant,
-}
-
-/// Whether the picked camera, open again as `id`, has the size and the rate that the operator set. A
-/// try to go back to one without them would fail, and interrupt the stream each time.
-fn can_go_back(session: &Session, id: &str, intended: &StartParams) -> bool {
-    let camera = session.cameras.pick().and_then(Place::camera);
-    let build = session.rebind.as_ref().and_then(|ctx| ctx.builds.get(id));
-    let (Some(camera), Some(build), Ok(overrides), Ok(input_mode)) = (
-        camera,
-        build,
-        resolve_overrides(intended),
-        requested_capture_mode(intended.input_mode),
-    ) else {
-        return true;
-    };
-    let build = CaptureLegBuild {
-        selected: Some(&camera.id),
-        overrides: &overrides,
-        input_mode,
-        ..build.leg_build()
-    };
-    !build.lacks_the_mode(camera)
 }
 
 pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str) -> bool {
@@ -143,13 +119,16 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         return None;
                     }
                     let intended = inner.intent.intended.as_ref()?;
-                    let id = &session.cameras.pick()?.id().to_owned();
+                    let pick = session.cameras.pick()?;
+                    let id = &pick.id().to_owned();
                     let committed = session.rebind.as_ref()?.committed_at.get(id)?;
                     if now.saturating_duration_since(*committed)
                         >= Duration::from_millis(RESUME_STABLE_DWELL_MS)
                         && !inner.operator_stop_matched()
                         && !capture_loss_observed(engine, session, id)
-                        && can_go_back(session, id, intended)
+                        // A try to go back to one without what is set would fail, and interrupt
+                        // the stream each time.
+                        && session.lacks_what_sets(pick, intended) != Some(true)
                     {
                         inner.rate_adapt_restore_pending = true;
                         let mut primary = intended.clone();
