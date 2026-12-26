@@ -512,6 +512,49 @@ fn rollback_without_secondary_keeps_the_automatically_selected_primary() {
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
 }
 
+/// Rollback left the main camera alone on air. One change is applied there and the next one undone, and the
+/// layout still returns with its second camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rolled_back_layout_returns_after_changes_on_the_main_camera_alone() {
+    use crate::engine::start_attempt::LegacyStream;
+    use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+
+    let matrix = layout();
+    rebuild_without_secondary(&matrix, vec![first("a-cam")], "a-cam");
+    let running = {
+        let mut inner = matrix.engine.inner.lock();
+        // The matrix never ran a Start, and an Apply is refused without the stream of one.
+        inner.legacy_stream = Some(LegacyStream::new().unwrap());
+        inner.current_params.clone().unwrap()
+    };
+    let encoder = StartParams {
+        pipeline: "v4l_mjpeg".into(),
+        ..running
+    };
+    let refused = || EngineError::Internal("refused".into());
+    for (delta, builds, phase) in [
+        (
+            serde_json::json!({"pipeline":"v4l_mjpeg"}),
+            vec![Ok(encoder.clone())],
+            Applied,
+        ),
+        (
+            serde_json::json!({"framerate":25}),
+            vec![Err(refused()), Ok(encoder)],
+            Reverted,
+        ),
+    ] {
+        matrix.internal_factory(Arc::new(Mutex::new(builds)));
+        let change = serde_json::from_value(delta).unwrap();
+        let result = matrix.engine.change_config(change).await.unwrap();
+        assert_eq!(result.phase, phase, "{result:?}");
+        matrix.assert_capture(CaptureState::Degraded, "a-cam", &["b-cam"]);
+        assert!(settled(&matrix).is_none(), "the inset is still missing");
+    }
+    matrix.registry(vec![first("a-cam"), second("b-renumbered")]);
+    assert_resumes(&matrix, "a-cam", "b-renumbered");
+}
+
 #[path = "traded_numbers.rs"]
 mod traded_numbers;
 

@@ -56,6 +56,71 @@ async fn encoded_rollback_loses_its_camera_at_open() {
     engine.stop(None).await.unwrap();
 }
 
+/// A layout waits for its main camera A, and C is on air alone. C drops as a refused change is undone, so the
+/// rollback starts twice. The layout is still waited for, and asked for once both cameras are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_loses_the_camera_that_stands_in_for_a_layout() {
+    use crate::engine::intent::Suspension;
+    use cerastream_ipc::events::SuspensionKind::CompositionPrimaryAbsent;
+
+    if !in_own_process(
+        module_path!(),
+        "rollback_loses_the_camera_that_stands_in_for_a_layout",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = stream(&fixture, None).await;
+    unplug_a();
+    number_taken::stops_sending(&engine, A);
+    lost_together::settle(&engine);
+    assert_eq!(on_air(&engine).1, "7-1");
+    store_layout(&engine, A, C);
+    engine.inner.lock().intent.suspension = Some(Suspension {
+        kind: TransitionKind::Suspend,
+        suspension_kind: CompositionPrimaryAbsent,
+        since_ms: 1,
+    });
+    let change = |delta| {
+        let engine = Arc::clone(&engine);
+        async move {
+            let delta = serde_json::from_value(delta).unwrap();
+            let reply = engine.change_config(delta).await.unwrap();
+            assert_eq!(reply.state, StreamState::Streaming, "{reply:?}");
+            reply.phase
+        }
+    };
+    let encoder = change(serde_json::json!({ "pipeline": "auto" })).await;
+    assert_eq!(encoder, ConfigChangePhase::Applied);
+    at_open(&engine, unplug_c);
+    let size = change(serde_json::json!({ "resolution": "3840x2160" })).await;
+    assert_eq!(size, ConfigChangePhase::Reverted);
+    assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+
+    plug("5-1", "5", "8", SERIAL, false);
+    plug("7-1", "7", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(A, "5-1"), same_serial(C, "7-1")]);
+    lost_together::settle(&engine);
+    {
+        let mut inner = engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        for back in ctx.committed_at.values_mut() {
+            *back = back.checked_sub(Duration::from_secs(60)).unwrap();
+        }
+    }
+    engine.composition_suspend_tick();
+    {
+        let inner = engine.inner.lock();
+        let request = inner.intent.pending.as_ref().expect("the layout resumes");
+        assert_eq!(request.kind, TransitionKind::Resume);
+        let layout = &request.projection;
+        assert_eq!(layout.input_id.as_deref(), Some(A));
+        assert_eq!(layout.composition.as_ref().unwrap().secondary_input_id, C);
+    }
+    engine.stop(None).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rollback_loses_a_camera_still_listed_by_the_kernel() {
     if !in_own_process(

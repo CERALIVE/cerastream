@@ -147,6 +147,63 @@ async fn applied(engine: &Engine, delta: serde_json::Value) {
     assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
 }
 
+/// The backup has neither the set size nor the picked camera's format. An automatic source keeps it on air,
+/// both while the adaptation is queued and once the stream has adapted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_source_keeps_the_mjpeg_backup_and_the_return_to_h264() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let front = dual_format(BOTH);
+    let (engine, rear) = pair(&fixture, &front);
+    let choice = json!({"pipeline":"libuvch264"});
+    for queued in [true, false] {
+        *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+        queue_adaptation(&engine, choice.clone(), rear.clone()).await;
+        if !queued {
+            run_pending(&engine).await;
+        }
+        applied(&engine, json!({"pipeline":"auto"})).await;
+        if queued {
+            check_output(&engine, "rear", HD, "1920x1080").await;
+            run_pending(&engine).await;
+        }
+        check_output(&engine, "rear", HD, "1280x720").await;
+        assert_eq!(pad(&engine, "rear").unwrap().0, JPEG, "queued: {queued}");
+        restore(&engine, front.clone(), rear.clone()).await;
+        assert_eq!(pad(&engine, "front").unwrap().0, AVC, "queued: {queued}");
+        engine.stop(None).await.unwrap();
+    }
+}
+
+/// The stream adapted to the backup, and the picked camera is back without the backup's size. The operator
+/// names it. It is on air at once, at a size of its own and in the format that was set for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn naming_the_returned_camera_opens_it_in_the_format_set_for_it() {
+    if !isolated() {
+        return;
+    }
+    AVC_LACKS.set(HD).unwrap();
+    let fixture = Fixture::new();
+    let front = dual_format(BOTH);
+    let (engine, rear) = pair(&fixture, &front);
+    let choice = json!({"pipeline":"libuvch264","input_mode":"uvc_h264"});
+    for delta in [
+        json!({"input_id":"front"}),
+        json!({"input_id":"front","pipeline":"libuvch264"}),
+        json!({"input_id":"front","pipeline":"auto"}),
+    ] {
+        *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
+        takeover(&engine, choice.clone(), rear.clone()).await;
+        rejoin(&engine, front.clone(), rear.clone()).await;
+        applied(&engine, delta.clone()).await;
+        check_output(&engine, "front", FULL, "1280x720").await;
+        assert_eq!(pad(&engine, "front").unwrap().0, AVC, "{delta}");
+        engine.stop(None).await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resizing_after_switch_does_not_restore_the_oriented_cameras_h264_format() {
     if !isolated() {
