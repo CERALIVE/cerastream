@@ -325,12 +325,16 @@ graph conversion site is `cerastream_core::graph::config_mapping`
 <a id="camera-own-size"></a>
 The selected USB camera is opened at exactly `resolution`, and refused if it
 lacks that size. A camera with none of the five sizes in its capture format, such
-as one with only 4:3 sizes, is opened at a size of its own instead. Each of its
+as one with only 4:3 sizes, is opened at a size of its own instead. A size that it
+has only at rates that cannot be set, such as 15 fps, does not count as one of the
+five, unless it is `resolution` and no `framerate` is set. Each of its
 sizes counts as the largest preset its shorter side reaches: 1440x1080 and
 1600x1200 as 1080p, 1280x960 as 720p, anything below 480 lines as 480p. The engine
 takes the largest one that counts as `resolution` or less, else the nearest above.
 `framerate` must still match a rate the camera has. The picture is fitted into
 `resolution` without stretching it, or the output follows it with `match-feed`.
+That requires a converter with fit support, as `picture-shape` does. With an older
+one the camera is refused at a size it lacks.
 `active_encode.capture.active_source` reports the camera's own size, with
 `rescaled` false. A backup camera does not get this. Host-tested only.
 
