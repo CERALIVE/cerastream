@@ -841,7 +841,6 @@ impl Engine {
             }
 
             self.set_aside_taken(&mut inner, &mut returns);
-            let awaited = inner.awaited();
             let Some(session) = inner.session.as_mut() else {
                 return (notices, work);
             };
@@ -891,10 +890,6 @@ impl Engine {
                 else {
                     continue;
                 };
-                let awaited = awaited.as_ref();
-                let build = awaited
-                    .and_then(|own| own.reopened(&build, route_id, device))
-                    .unwrap_or(build);
                 let original = build.leg_build();
                 let selected = (original.selected == Some(route_id))
                     .then_some(device.id.as_str())

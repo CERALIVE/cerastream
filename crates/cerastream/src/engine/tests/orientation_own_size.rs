@@ -90,8 +90,8 @@ async fn a_camera_with_only_four_by_three_sizes_follows_a_change_and_a_replug() 
 
 const FOUR_BY_THREE: &[(u32, u32)] = &[(1440, 1080), (960, 720)];
 
-/// A picked camera with the sizes `front` streams at 1080p and is unplugged. The backup beside it,
-/// with only the size `rear`, is on air.
+/// A picked camera with the sizes `front` streams at 1080p, or at the resolution in `choice`, and is
+/// unplugged. The backup beside it, with only the size `rear`, is on air.
 async fn lost_beside(
     fixture: &Fixture,
     front: &'static [(u32, u32)],
@@ -104,8 +104,9 @@ async fn lost_beside(
     let rear = device("rear", "serial-B", &[rear]);
     let both = vec![front, rear.clone()];
     *engine.device_registry_guard() = registry_with_devices(both.clone());
-    start_at(&engine, "1920x1080", choice).await;
-    check_output(&engine, "front", OWN.get().unwrap()[0], "1920x1080").await;
+    let output = choice["resolution"].as_str().unwrap_or("1920x1080");
+    start_at(&engine, output, choice.clone()).await;
+    check_output(&engine, "front", OWN.get().unwrap()[0], output).await;
     *engine.device_registry_guard() = registry_with_devices(vec![rear]);
     engine.capture_rebind_tick();
     assert_eq!(engine.inner.lock().session.as_ref().unwrap().active, "rear");
@@ -126,6 +127,32 @@ async fn plugged_in_again(engine: &Arc<Engine>, cameras: Vec<DiscoveredDevice>) 
     })
     .await
     .expect("the picked camera is open again")
+}
+
+/// The backup has only a mode that is larger or faster than the 720p stream with 30 fps. It works, so
+/// it takes over, scaled or slowed down. The picked camera then comes back as always.
+async fn stands_in(rear: (u32, u32), rate: u32) {
+    REAR_RATE.set(rate).unwrap();
+    let fixture = Fixture::new();
+    let choice = json!({"resolution":"1280x720"});
+    let (engine, both) = lost_beside(&fixture, &[(1280, 720)], rear, choice).await;
+    check_output(&engine, "rear", rear, "1280x720").await;
+    assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_with_only_1080p_stands_in_for_a_720p_camera() {
+    if isolated() {
+        stands_in((1920, 1080), 30).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_with_only_60_fps_stands_in_for_a_camera_with_30() {
+    if isolated() {
+        stands_in((1280, 720), 60).await;
+    }
 }
 
 /// The stream of [`lost_beside`] adapted to the smaller backup.
@@ -204,7 +231,7 @@ async fn returns_beside_a_slower_backup(front: &'static [(u32, u32)], rear: (u32
     returns_after_adapting(front, rear, opened, json!({})).await;
 }
 
-/// It can open at a size larger than the stream's, but not at a rate it does not have.
+/// It is opened at a rate it has, which is faster than the stream's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_with_only_four_by_three_sizes_returns_beside_a_slower_backup() {
     if isolated() {
@@ -212,8 +239,7 @@ async fn a_camera_with_only_four_by_three_sizes_returns_beside_a_slower_backup()
     }
 }
 
-/// A slower rate that it also has does not help: it opens at its own size only at the rate that is
-/// set.
+/// It also has a slower rate than the stream's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_with_only_a_large_four_by_three_size_and_a_slower_rate_returns() {
     if isolated() {
@@ -258,6 +284,52 @@ async fn a_camera_with_only_1080p_returns_after_a_change_of_the_adapted_stream()
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
     goes_back(&engine).await;
     engine.stop(None).await.unwrap();
+}
+
+/// While the picked camera is away, the operator sets a `change` that only the backup can play. Once
+/// the camera is back it is open again, so it can stand in. But the stream does not try to go back
+/// to it: each try would fail and interrupt the stream.
+async fn stays_on_the_backup(
+    front: &'static [(u32, u32)],
+    rear: (u32, u32),
+    change: serde_json::Value,
+) {
+    let fixture = Fixture::new();
+    let (engine, both) = adapted_beside(&fixture, front, rear, json!({})).await;
+    let result = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+    plugged_in_again(&engine, both).await;
+    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(30));
+    assert!(engine.inner.lock().intent.pending.is_none());
+    check_output(&engine, "rear", rear, &format!("{}x{}", rear.0, rear.1)).await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_does_not_try_a_camera_without_the_size_that_is_set() {
+    if isolated() {
+        let change = json!({"resolution":"1280x720"});
+        stays_on_the_backup(ONLY_1080P, (1280, 720), change).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_does_not_try_a_camera_without_the_rate_that_is_set() {
+    if isolated() {
+        REAR_RATE.set(25).unwrap();
+        stays_on_the_backup(ONLY_1080P, (1280, 720), json!({"framerate":25})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_does_not_try_a_four_by_three_camera_without_the_rate_that_is_set() {
+    if isolated() {
+        REAR_RATE.set(25).unwrap();
+        stays_on_the_backup(FOUR_BY_THREE, (1280, 720), json!({"framerate":25})).await;
+    }
 }
 
 /// Status shows the size a camera is open at. Only a backup is reported as smaller than what is set.

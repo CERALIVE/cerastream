@@ -294,9 +294,10 @@ fn a_backup_opens_at_a_size_of_another_shape_only_with_bars() {
         caps.unwrap().to_owned()
     };
     let at = |w, h| format!("image/jpeg,width={w},height={h},framerate=30/1");
-    // It does not have 720p, so it refuses that and stays closed.
-    let own = if fit { at(640, 480) } else { at(1280, 720) };
+    let own = if fit { at(640, 480) } else { at(1920, 1080) };
     assert_eq!(asked(&[(1920, 1080), (640, 480)]), own);
+    assert_eq!(asked(&[(1920, 1080)]), at(1920, 1080));
+    // It does not have 720p, so it refuses that and stays closed.
     let own = if fit { at(960, 720) } else { at(1280, 720) };
     assert_eq!(asked(&[(1440, 1080), (960, 720)]), own);
     assert_eq!(asked(&[(1280, 720), (640, 480)]), at(1280, 720));

@@ -2091,10 +2091,15 @@ async fn refused_changes_do_not_pass_the_backup_through() {
 async fn backup_on_the_picked_number(fixture: &Fixture) -> Arc<Engine> {
     let engine = passing_through_with_a_twin(fixture).await;
     let third = plug("8-1", "8", "6", "K1L2M3N4O5", false);
-    let third = DiscoveredDevice {
+    let mut third = DiscoveredDevice {
         serial: Some("UVC_Camera_other".into()),
         ..discovered("/dev/video6", "8-1", &third)
     };
+    // It has the size that the change below asks for.
+    let small = |media| CapsEntry::new(media).dims(852, 480).framerate("30/1");
+    third
+        .caps_entries
+        .extend(["video/x-h264", "video/x-h265"].map(small));
     discovery_lists(&engine, vec![same_serial(C, "7-1"), third]);
     unplug_a();
     passthrough_fails(&engine).await;
