@@ -32,10 +32,10 @@ removed was never the binding one.
 `capture::source_mode::resolve_source_mode` makes the session rate and resolution
 **ceilings** for that leg: the highest advertised rate at a chosen geometry and
 the highest advertised geometry no larger than the session's. A
-camera advertising the session rate keeps byte-identical caps, the chosen rate is
-never ABOVE the session's (so a secondary can never cost more capture bandwidth
-than before), and a device advertising nothing usable keeps the session rate so
-the operator still gets the honest refusal.
+camera advertising the session rate keeps byte-identical caps. If no preset
+fits, the inset uses the [backup mode rules](../notes/source-mode-ceiling.md)
+at each open. A camera with only larger or faster modes can use more
+capture bandwidth. This fallback has host tests only.
 
 This pure classifier has five verdicts: `Native`, `Retimed`, `Rescaled`,
 `RetimedRescaled`, and `Unusable`. Composition applies BOTH selected axes only

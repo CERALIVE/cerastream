@@ -453,6 +453,12 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 return;
             }
             inner.settle_deviation(Some(request.kind), since_ms);
+            if matches!(
+                request.kind,
+                TransitionKind::Suspend | TransitionKind::Resume
+            ) {
+                engine.propose_layout_recovery(inner);
+            }
             if request.kind == TransitionKind::Resume {
                 let running = inner.current_params.as_ref();
                 if let Some(whole) = running.filter(|own| own.composition.is_some()) {
@@ -486,6 +492,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
 
     if primary_ok {
+        engine.confirm_live_candidate();
         if request.kind == TransitionKind::Resume {
             engine.identify_saved_layout();
         }

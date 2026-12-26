@@ -15,21 +15,18 @@ Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENT
 <!-- workspace-hard-rules:end -->
 
 ## ROLE
-The sole CeraLive streaming engine: typed capture graphs, encode, bonded egress,
-control IPC, local preview and audio meter. Hardware receipts remain tuple-specific.
+Typed capture graphs, encode, bonded egress, IPC, preview and audio meter.
+Hardware evidence is tuple-specific.
 Any accepted targeted Stop interrupts Start, Apply and layout writes. Only an
 operator Stop interrupts camera work, including secondary preparation. A
 quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
-Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
-interruptible and separate from automatic recovery.
-Preserve [layout recovery](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
-across encoder changes, frame rate changes and rollbacks.
-Persist applied live controls for Apply, rollback and camera recovery; never
-persist echoed requests or temporary standby clamps.
-Keep the last applied [live layout](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
-for rollback without bypassing Start's picture check.
-If rollback loses only the second camera, keep the main camera on air.
-If both are missing, preserve the second camera's return from backup.
+Keep the [inset wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
+interruptible and separate from recovery.
+Preserve the [latest layout](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
+through inset, encoder and rate changes and rollback. Require picture proof
+before saving a replacement. Either layout camera beats a spare.
+Persist applied live controls for Apply, rollback and recovery, never
+echoed requests or standby clamps.
 
 ## STRUCTURE
 - `crates/` — engine, core, HAL, IPC, transport and shared types
@@ -53,17 +50,16 @@ selected camera open. Previously admitted
 frames can finish but cannot prove a new choice. Never report an unconfirmed
 picture change as applied or reverted. Keep any program that passes Apply's
 live check available for rollback even before the first supervision tick.
-Treat camera loss through rollback confirmation as live loss. Keep the
-handoff inside the same rollback deadline.
+Treat each camera loss through rollback confirmation as live loss, including
+a backup lost at open. Keep every handoff inside the same rollback deadline.
 
-Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
-qualification limits and specialist contracts. Start here by subsystem:
+See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
 
 - Build and release: [prerequisites](docs/agents/build.md), [target-suite packaging](docs/agents/the-release-deb-is-built-in-the-target-suite.md), [CI caches](docs/agents/ci-cache-contract.md), [soaks](docs/agents/soak-gating-pr-fast-vs-release-full.md).
 - Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).
 - Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory, Start wait and camera handoff](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
-- [Backup camera modes](docs/notes/source-mode-ceiling.md): keep rates tied to their size and distinguish ranges from lists.
-- Use the listed fraction for MJPEG capture and measurement. Keep plugin presets for H.264 and H.265.
+- [Camera modes](docs/notes/source-mode-ceiling.md): rates per size; lists differ from ranges. Reopen insets against resolved stream size.
+- MJPEG capture and measurement use listed rates. H.26x uses plugin names or exact intervals.
 - Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [readiness retry, failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
 - Video: [which camera opened](docs/agents/picture.md), [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).

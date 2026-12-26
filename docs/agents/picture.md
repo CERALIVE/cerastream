@@ -47,6 +47,11 @@ Before tearing down a layout, test picture or network stream, Apply checks
 the pending Start against the same proof as the supervision tick. It does
 not wait for missing video or restart an unproven program.
 
+If a layout loses its main camera before that check, the stand-in or
+resumed layout can supply the first proof. While that proof is pending,
+the engine refuses a settings change that would tear down the layout or
+its stand-in. A live layout edit needs no teardown.
+
 For cameras, the second picture can arrive between
 the check that saves a known-good configuration and Apply's live check.
 If the live check passes and there is no saved target, keep the proven
@@ -72,8 +77,9 @@ standby accounting. Restore the saved bitrate bounds on a successful exit.
 A camera can fail after its probe, even after playback starts but before
 rollback is confirmed. A failure from the selected source counts even
 while the kernel still lists it. Release the failed graph before building
-its replacement. Keep the original pick. Both graphs, their handoff and
-the program check share one rollback deadline.
+its replacement. If the backup also fails at open, select again from the
+remaining cameras or use black standby. Keep the original pick. All graphs,
+their handoffs and the program check share one rollback deadline.
 
 Start processes pending losses before it commits. Losing an unused input
 does not revoke the chosen camera or start a shorter wait. Only a cut to

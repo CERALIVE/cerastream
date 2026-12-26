@@ -61,8 +61,7 @@ impl Engine {
                 .and_then(|context| context.snapshot_build(&route_id))
                 .ok_or_else(|| {
                     EngineError::Internal("composition secondary has no rebind route".into())
-                })?
-                .with_selected(input_id.to_string());
+                })?;
             let target = CaptureLegTarget::Compositor {
                 element: composition.element.clone(),
                 pad_index: SECONDARY_PAD_INDEX,
@@ -114,7 +113,10 @@ impl Engine {
         #[cfg(not(test))]
         let spec = None;
         let spec = match spec.map_or_else(
-            || bus_error::named_capture_leg_spec(&job.build.leg_build(), &job.device),
+            || {
+                let build = job.build.leg_build().secondary_build(&job.device);
+                bus_error::named_capture_leg_spec(&build.leg_build(), &job.device)
+            },
             Ok,
         ) {
             Ok(spec) => spec,

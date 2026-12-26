@@ -44,6 +44,12 @@ ends that attempt, which can take up to two more seconds.
 If the main camera drops out of a picture-in-picture layout, the second
 camera takes over. Changing the encoder or frame rate, or undoing a failed
 change, still lets the layout return when the main camera is ready.
+If you move the inset or choose a different camera for it while you wait,
+the layout returns with your latest choice.
+Even if the main camera drops just after Start, a failed settings change
+can restore the second camera alone or the layout once it returns.
+If a third camera covers for both, the first layout camera to return
+takes over once it has been back for three seconds.
 If you change settings just after Start, the engine checks the video on
 air before replacing a camera, layout, test picture or network input.
 Once the video passes that check, the engine can
@@ -61,11 +67,18 @@ time to start. If the camera on air fails during Apply or rollback, the
 stream can show black while an open backup warms up. The engine checks
 the backup's video and the send result within the original time limit.
 If the picked camera disconnects while the engine restores your settings,
-a backup or black standby carries the stream until that camera returns.
+the engine switches to a backup. If that camera also disconnects as it
+opens, the next working camera takes over. With none left, the stream
+stays on black standby until a camera returns.
 A settings change that restarts the stream closes and reopens a USB H.264
 or H.265 camera, and so does each attempt to bring a lost one back. Switching the
 second camera of a live layout opens one and closes the other. The device list
 keeps each camera meanwhile, unless it is unplugged or replaced by another.
+The second camera uses a size and rate it offers. For example, a camera
+limited to 20 fps can appear in a 30 fps stream. If you leave the size
+unset, the engine uses the stream's default size to choose the second camera's mode.
+For H.264 and H.265 cameras, the engine requests fractional rates such as
+7.5, 23.976, 29.97, 59.94 and 119.88 fps in the form the camera plugin accepts.
 
 [Picture shape and output locks](docs/adr/schema.md#picture-shape) [EXISTS; host tests only].
 When the running engine advertises `picture-shape`, choose widescreen, vertical

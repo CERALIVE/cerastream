@@ -8,6 +8,8 @@ use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
 #[path = "camera_sequences.rs"]
 mod camera_sequences;
+#[path = "layout_choice.rs"]
+mod layout_choice;
 
 fn rig(fixture: &Fixture, sizes: &'static [(u32, u32)]) -> Arc<Engine> {
     OWN.set(sizes).unwrap();

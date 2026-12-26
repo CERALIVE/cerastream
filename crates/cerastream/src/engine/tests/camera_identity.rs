@@ -32,6 +32,8 @@ pub(super) mod camera_walk;
 mod change_presence;
 #[path = "closed_camera.rs"]
 mod closed_camera;
+#[path = "compressed_inset.rs"]
+mod compressed_inset;
 #[path = "lost_together.rs"]
 mod lost_together;
 #[path = "mjpeg_activation.rs"]

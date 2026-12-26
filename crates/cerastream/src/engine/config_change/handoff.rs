@@ -65,7 +65,6 @@ impl Engine {
                 .ok_or_else(|| REASON_SESSION_VANISHED.to_string())
         };
         let mut next = params.clone();
-        let mut replaced = false;
         loop {
             let started = self.start_locked(next, origin, binding.clone()).await;
             let (reason, loss) = match started {
@@ -88,27 +87,25 @@ impl Engine {
                 }
                 Err(error) => return Err(error.to_string()),
             };
-            // A loss at open and one before picture confirmation spend the same
-            // single replacement. Never replay the refused change or a failed stand-in.
-            // Only a layout whose cameras go one after the other gets a second one.
+            // A backup can fail at the same boundary as the original camera.
+            // Only rollback has a deadline here; never replay the refused change.
             let Some(error @ EngineError::CaptureUnavailable { .. }) = loss else {
                 return Err(reason);
             };
-            let (until, spent) = {
+            let until = {
                 let inner = self.inner.lock();
                 let open = inner.stop_ledger.change.is_open(attempt);
-                let until = inner.rebuild.rollback_until.filter(|_| open);
-                (until, replaced || inner.rebuild.stood_in)
+                inner.rebuild.rollback_until.filter(|_| open)
             };
             let Some(until) = until else {
                 return Err(reason);
             };
             next = match self.stand_in_for_rollback(&params, Some(&error)) {
                 Some(stand_in) => stand_in,
-                None if spent => return Err(reason),
+                // A layout must choose its surviving camera, not replay both.
+                None if params.composition.is_some() => return Err(reason),
                 None => params.clone(),
             };
-            replaced = true;
             self.teardown_for_change(deadlines)
                 .await
                 .map_err(|_| REASON_TEARDOWN_TIMEOUT.to_string())?;

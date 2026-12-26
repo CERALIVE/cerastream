@@ -67,8 +67,15 @@ impl Engine {
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
-        let Some(EngineError::CaptureUnavailable { capture_causes, .. }) = failed else {
-            return None;
+        let capture_causes = match failed? {
+            EngineError::CaptureUnavailable { capture_causes, .. } => capture_causes.as_slice(),
+            // The selected main camera can be absent before either probe runs.
+            EngineError::DeviceNotFound(id)
+                if params.composition.is_some() && params.input_id.as_ref() == Some(id) =>
+            {
+                &[]
+            }
+            _ => return None,
         };
         // Validation checks the inset first, so its absence says nothing about the primary.
         let missing_inset = params.composition.as_ref().is_some_and(|layout| {
@@ -88,7 +95,10 @@ impl Engine {
             .main_alone
             .as_ref()
             .is_some_and(|main| capture_causes.iter().any(|entry| entry.device == *main));
-        if !inner.rebuild.restoring || inner.rebuild.stood_in && !main_lost {
+        // Only layouts have a fixed sequence of stand-ins. Passthrough
+        // keeps the same transcode projection if its backup also drops.
+        let layout_stood_in = params.composition.is_some() && inner.rebuild.stood_in;
+        if !inner.rebuild.restoring || layout_stood_in && !main_lost {
             return None;
         }
         let stand_in = if params.composition.is_some() {

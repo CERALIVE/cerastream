@@ -115,7 +115,7 @@ impl Engine {
     /// in. Every other camera of the stream that is not opened is waited for too, also one that was
     /// only beside a passed through one. If another camera has its ID now, it waits under another one
     /// (`StreamCameras::set_aside`), unless it is the `requested` one: that camera takes over.
-    /// A stream that stands in for a layout never opens its first camera.
+    /// A stream that stands in for a layout never opens its lost first camera.
     pub(in crate::engine) fn split_lost(
         &self,
         origin: StartOrigin,

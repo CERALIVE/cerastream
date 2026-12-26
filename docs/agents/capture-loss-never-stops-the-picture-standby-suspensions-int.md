@@ -131,8 +131,10 @@ session's. `engine/internal_transition.rs` is a second transaction type beside
   transition may reduce). A reverted operator change leaves `intended`
   untouched; an applied change that still runs a reduced projection sets
   `projection_diverged` so the NEXT delta merges onto intent, not onto the
-  projection. Internal starts never propose `KnownGood` and never write the
-  persisted idle-preview geometry.
+  projection. Internal starts never write the persisted idle-preview geometry.
+  If Start lost its layout before confirmation, a successful suspension or
+  resume proposes the replacement for the same picture check. It does not
+  replace an existing confirmed target or prove a camera from black.
 - **One attempt, then the safe harbor, then honest Idle.** Mandatory retained
   teardown of the outgoing session; ONE outcome-gated `start_locked` awaited as
   a single attempt with no `timeout`/`select!` around it (a timeout racing a
@@ -169,8 +171,10 @@ The three producers:
   OWED-or-failed floor.) After `COMPOSITION_SUSPEND_GRACE_MS` (2000)
   without a rejoin the tick requests `Suspend`: a switching transcode session on
   the secondary alone, full-frame, `suspension.kind = composition_primary_absent`.
-  The stand-in starts with the lost cameras degraded and never opens the primary
-  itself: only a rejoin times its return and moves the stored layout to a new number.
+  The stand-in starts with the lost cameras degraded and never opens a lost
+  primary itself: only a rejoin times its return and moves the stored layout to
+  a new number. If a rollback finds only the inset missing, the primary opens
+  normally and the inset rejoins.
   A third camera that gets the lost primary's number takes its place, by design: the
   layout resumes with it, and the old primary, back under another number, stays off air
   ([§10](../notes/capture-leg-resilience.md#dedupe-and-re-promotion-dwell)).

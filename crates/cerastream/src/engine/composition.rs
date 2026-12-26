@@ -538,7 +538,31 @@ pub(super) fn secondary_capture_unavailable(device: &str, cause: CaptureCause) -
 }
 
 pub(super) fn validate_geometry_support(config: &CompositionConfig) -> Result<(), EngineError> {
-    geometry::validate(config)
+    geometry::validate(config)?;
+    if config
+        .alpha
+        .is_some_and(|alpha| !alpha.is_finite() || !(0.0..=1.0).contains(&alpha))
+    {
+        return Err(EngineError::ParamsInvalid(
+            "composition alpha must be finite and between 0 and 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// A new inset can be checked even when the main camera is away.
+pub(super) fn secondary_camera<'a>(
+    primary: Option<&str>,
+    id: &str,
+    devices: &'a [DiscoveredDevice],
+) -> Result<&'a DiscoveredDevice, EngineError> {
+    if id.trim().is_empty() || primary == Some(id) {
+        return Err(secondary_unavailable(id));
+    }
+    devices
+        .iter()
+        .find(|device| device.id == id)
+        .ok_or_else(|| secondary_unavailable(id))
 }
 
 pub(crate) fn validate_request_with(
@@ -556,26 +580,9 @@ pub(crate) fn validate_request_with(
             CaptureCause::CompositionUnsupported,
         ));
     }
-    if config.secondary_input_id.trim().is_empty() {
-        return Err(secondary_unavailable(&config.secondary_input_id));
-    }
-    if config
-        .alpha
-        .is_some_and(|alpha| !alpha.is_finite() || !(0.0..=1.0).contains(&alpha))
-    {
-        return Err(EngineError::ParamsInvalid(
-            "composition alpha must be finite and between 0 and 1".to_string(),
-        ));
-    }
-    let secondary = devices
-        .iter()
-        .find(|device| device.id == config.secondary_input_id)
-        .cloned()
-        .ok_or_else(|| secondary_unavailable(&config.secondary_input_id))?;
+    let secondary =
+        secondary_camera(primary_input_id, &config.secondary_input_id, devices)?.clone();
     let primary = match primary_input_id {
-        Some(id) if id == config.secondary_input_id => {
-            return Err(secondary_unavailable(&config.secondary_input_id));
-        }
         Some(id) => devices
             .iter()
             .find(|device| device.id == id)

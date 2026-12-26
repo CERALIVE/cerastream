@@ -589,6 +589,9 @@ impl Session {
         }
         released &= null_requested;
         if null_requested {
+            for pattern in &self.picture.patterns {
+                released &= pattern.after_null();
+            }
             released &= self.picture.removals.after_null(&self.pipeline);
         }
         if let Some(mix) = &self.audio_mix {
