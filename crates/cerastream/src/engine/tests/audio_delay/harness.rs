@@ -16,7 +16,8 @@ use super::super::audio::{
 use super::super::network::{attach_embedded_audio, NetworkAudioBranch};
 use super::super::AUDIO_DELAY_ELEMENT;
 
-pub(super) struct PipelineStop(pub gst::Pipeline);
+/// Stops a pipeline when dropped, and gives up on one that does not stop in time.
+pub(in crate::engine) struct PipelineStop(pub gst::Pipeline);
 
 impl Drop for PipelineStop {
     fn drop(&mut self) {
@@ -47,23 +48,19 @@ fn bounded_teardown<T>(
     });
     match finished.recv_timeout(timeout) {
         Ok(()) => {
-            worker
-                .join()
-                .expect("audio_delay PipelineStop worker panicked");
+            worker.join().expect("PipelineStop worker panicked");
             true
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            eprintln!("WARNING audio_delay PipelineStop teardown timed out after {timeout:?}; quarantining native pipeline and worker");
+            eprintln!("WARNING PipelineStop teardown timed out after {timeout:?}; quarantining native pipeline and worker");
             // Keep native references alive while the blocked transition still owns them.
             std::mem::forget(quarantine);
             std::mem::forget(worker);
             false
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            worker
-                .join()
-                .expect("audio_delay PipelineStop worker panicked");
-            unreachable!("audio_delay PipelineStop worker exited without acknowledgement");
+            worker.join().expect("PipelineStop worker panicked");
+            unreachable!("PipelineStop worker exited without acknowledgement");
         }
     }
 }
