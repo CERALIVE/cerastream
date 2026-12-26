@@ -71,7 +71,8 @@ pub(crate) struct ChangeDeadlines {
 pub(crate) const MAX_TEARDOWNS: u64 = 3;
 
 /// Start budgets: the replacement and the single rollback. A camera loss
-/// can replace the rollback graph once, without restarting its clock.
+/// can replace the rollback graph once, or twice if a layout loses both cameras
+/// in turn, without restarting its clock.
 pub(crate) const MAX_START_ATTEMPTS: u64 = 2;
 
 impl super::Engine {
@@ -292,6 +293,12 @@ impl KnownGood {
     ) {
         if let Some(target) = self.confirmed.as_mut() {
             target.relocate(identity, from, input_id);
+        }
+    }
+
+    pub(super) fn identify_confirmed(&mut self, identity: Option<UsbIdentity>) {
+        if let Some(target) = self.confirmed.as_mut() {
+            target.input_identity = identity;
         }
     }
 

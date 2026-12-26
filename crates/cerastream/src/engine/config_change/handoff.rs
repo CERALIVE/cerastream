@@ -64,55 +64,57 @@ impl Engine {
                 .map(|install| install(inner, outcome))
                 .ok_or_else(|| REASON_SESSION_VANISHED.to_string())
         };
-        let first = self
-            .start_locked(params.clone(), origin, binding.clone())
-            .await;
-        let (reason, loss) = match first {
-            Ok(_) => match self
-                .program_outcome(Some(attempt), deadlines, needs_camera, &mut finish)
-                .await
-            {
-                Ok(result) => return result,
-                Err(reason) => {
-                    let inner = self.inner.lock();
-                    let loss = inner
-                        .session
-                        .as_ref()
-                        .and_then(Session::rollback_camera_error);
-                    (reason, loss)
+        let mut next = params.clone();
+        let mut replaced = false;
+        loop {
+            let started = self.start_locked(next, origin, binding.clone()).await;
+            let (reason, loss) = match started {
+                Ok(_) => match self
+                    .program_outcome(Some(attempt), deadlines, needs_camera, &mut finish)
+                    .await
+                {
+                    Ok(result) => return result,
+                    Err(reason) => {
+                        let inner = self.inner.lock();
+                        let loss = inner
+                            .session
+                            .as_ref()
+                            .and_then(Session::rollback_camera_error);
+                        (reason, loss)
+                    }
+                },
+                Err(error) if self.retirement_deadline().is_some() => {
+                    (error.to_string(), Some(error))
                 }
-            },
-            Err(error) if self.retirement_deadline().is_some() => (error.to_string(), Some(error)),
-            Err(error) => return Err(error.to_string()),
-        };
-        // A loss at open and one before picture confirmation spend the same
-        // single replacement. Never replay the refused change or a failed stand-in.
-        let Some(error @ EngineError::CaptureUnavailable { .. }) = loss else {
-            return Err(reason);
-        };
-        let until = {
-            let inner = self.inner.lock();
-            inner
-                .rebuild
-                .rollback_until
-                .filter(|_| !inner.rebuild.stood_in && inner.stop_ledger.change.is_open(attempt))
-        };
-        let Some(until) = until else {
-            return Err(reason);
-        };
-        let replacement = self
-            .stand_in_for_rollback(&params, Some(&error))
-            .unwrap_or(params);
-        self.teardown_for_change(deadlines)
-            .await
-            .map_err(|_| REASON_TEARDOWN_TIMEOUT.to_string())?;
-        if std::time::Instant::now() >= until {
-            return Err(reason);
+                Err(error) => return Err(error.to_string()),
+            };
+            // A loss at open and one before picture confirmation spend the same
+            // single replacement. Never replay the refused change or a failed stand-in.
+            // Only a layout whose cameras go one after the other gets a second one.
+            let Some(error @ EngineError::CaptureUnavailable { .. }) = loss else {
+                return Err(reason);
+            };
+            let (until, spent) = {
+                let inner = self.inner.lock();
+                let open = inner.stop_ledger.change.is_open(attempt);
+                let until = inner.rebuild.rollback_until.filter(|_| open);
+                (until, replaced || inner.rebuild.stood_in)
+            };
+            let Some(until) = until else {
+                return Err(reason);
+            };
+            next = match self.stand_in_for_rollback(&params, Some(&error)) {
+                Some(stand_in) => stand_in,
+                None if spent => return Err(reason),
+                None => params.clone(),
+            };
+            replaced = true;
+            self.teardown_for_change(deadlines)
+                .await
+                .map_err(|_| REASON_TEARDOWN_TIMEOUT.to_string())?;
+            if std::time::Instant::now() >= until {
+                return Err(reason);
+            }
         }
-        self.start_locked(replacement, origin, binding)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.program_outcome(Some(attempt), deadlines, needs_camera, finish)
-            .await?
     }
 }

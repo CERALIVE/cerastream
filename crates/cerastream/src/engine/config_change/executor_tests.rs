@@ -396,6 +396,104 @@ async fn failed_candidate_rolls_back_the_confirmed_physical_camera_at_its_fresh_
     assert_confirmed_rollback("camera-A", "/dev/video7").await;
 }
 
+/// The layout returns before a refused format change renumbers its main camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_layout_rolls_back_at_the_main_cameras_fresh_node() {
+    use crate::engine::composition_suspend::suspend_to_secondary_projection;
+    use crate::engine::internal_transition_tests::{
+        healthy_session_factory, wait_for_recovery_job,
+    };
+    use cerastream_ipc::EngineControl;
+
+    gstreamer::init().unwrap();
+    let front = camera("camera-A", "/dev/video1");
+    let rear = camera("camera-B", "/dev/video2");
+    let listed = |cameras: &[DiscoveredDevice]| {
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+        let now = Instant::now();
+        for camera in cameras {
+            registry.observe_added(camera.clone(), now);
+        }
+        registry.flush(now);
+        registry
+    };
+    let both = [front, rear];
+    for change_in_wait in [false, true] {
+        let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+        *engine.device_registry_guard() = listed(&both);
+        engine.set_test_session_factory(healthy_session_factory());
+        let layout: StartParams = serde_json::from_value(serde_json::json!({
+            "pipeline":"libuvch264","input_id":both[0].id,"video_passthrough":"off",
+            "audio":{"mode":"none"},"srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+            "bitrate":{"min_bitrate":500,"max_bitrate":6000},
+            "composition":{"secondary_input_id":both[1].id,"layout":"pip-top-right"}
+        }))
+        .unwrap();
+        engine.start(layout.clone()).await.unwrap();
+        engine.force_known_good(layout.clone());
+        let go = |kind, params| {
+            Engine::request_internal_transition(&mut engine.inner.lock(), kind, params);
+            assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+        };
+        let alone = suspend_to_secondary_projection(&layout).unwrap();
+        go(TransitionKind::Suspend, alone);
+        wait_for_recovery_job(&engine).await;
+        *engine.device_registry_guard() = listed(&both[1..]);
+        if change_in_wait {
+            let rate = serde_json::from_value(serde_json::json!({"framerate":25})).unwrap();
+            let applied = engine.change_config(rate).await.unwrap();
+            assert_eq!(applied.phase, ConfigChangePhase::Applied);
+        }
+        *engine.device_registry_guard() = listed(&both);
+        let whole = engine.inner.lock().intent.intended.clone().unwrap();
+        go(TransitionKind::Resume, whole);
+        wait_for_recovery_job(&engine).await;
+        let resumed = engine.inner.lock().current_params.clone().unwrap();
+        assert_eq!(resumed.composition, layout.composition);
+
+        let node = "/dev/video7";
+        *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo {
+            retire: true,
+            barrier: usb_identity_of(&both[0]),
+            outcome: BarrierOutcome::Resolved { node: node.into() },
+            start: Box::new(move |engine, params| {
+                *engine.device_registry_guard() = listed(&[]);
+                if params.pipeline == "usb_mjpeg" {
+                    assert_eq!(params.input_id.as_deref(), Some(node));
+                    return Err("the new format does not run".into());
+                }
+                let cameras = engine.build_cameras();
+                let main = cameras
+                    .iter()
+                    .find(|c| Some(&c.id) == params.input_id.as_ref());
+                let main =
+                    main.ok_or_else(|| format!("device not found: {:?}", params.input_id))?;
+                assert_eq!(main.hardware_serial.as_deref(), Some("camera-A"));
+                let mut inner = engine.inner.lock();
+                inner.current_params = Some(params.clone());
+                inner.state = StreamState::Streaming;
+                Ok(())
+            }),
+        }));
+        let change = serde_json::json!({"pipeline":"usb_mjpeg","composition":null});
+        let result = engine
+            .change_config(serde_json::from_value(change).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.phase,
+            ConfigChangePhase::Reverted,
+            "change during wait: {change_in_wait}, {result:?}"
+        );
+        assert_eq!(result.state, StreamState::Streaming);
+        let restored = engine.inner.lock().current_params.clone().unwrap();
+        assert_eq!(restored.input_id.as_deref(), Some(node));
+        assert_eq!(restored.composition, layout.composition);
+        assert_eq!(restored.pipeline, layout.pipeline);
+        assert_eq!(restored.framerate, resumed.framerate);
+    }
+}
+
 #[tokio::test]
 async fn unrelated_confirmed_camera_with_the_same_old_path_is_not_relocated() {
     assert_confirmed_rollback("camera-B", "/dev/video1").await;

@@ -1237,6 +1237,22 @@ already lists again: only a rejoin records when the primary came back and moves 
 stored layout to the ID it came back under. The camera record keeps the primary across a
 failed resume, also while the safe harbor has no camera.
 
+Changing the encoder or frame rate does not pick the second camera permanently,
+even if it has the set resolution. Rolling back to a proven single-camera
+stream also keeps the layout waiting. If the operator changes the resolution
+to one the second camera has, that change is for the second camera and ends
+the wait. See `Engine::waits_through` in `small_backup.rs`.
+
+If the main camera comes back first, a rollback records its return even
+while it streams alone. That lets the layout resume once the second camera
+returns. After a successful resume, the engine puts both camera choices and
+the layout back into the saved settings if they held only the stand-in.
+It also saves the main camera's USB identity when available. If a later
+format change fails after the camera gets a new device number, rollback
+can follow the same camera to that number.
+The next rollback then restores the layout with the settings applied during
+the wait.
+
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
 and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not
@@ -1269,10 +1285,7 @@ A settings change while the backup is on air is applied, and the wait goes on, w
 sizes the backup has. Passthrough then resumes with the new settings. That holds only if
 the change leaves the camera, the layout and the passthrough choice alone, and if the lost
 camera lists the size and still passes the static gates; a resume that must fail would only
-interrupt the stream. A suspended layout goes on waiting only if the camera on air can play
-the size that is set by opening at another one. If it has that size, the change is for that
-camera and ends the wait. See `small_backup.rs`, called by `change_config` before it retires
-the graph and again when the change is applied.
+interrupt the stream.
 
 If the settings name no camera, the applied change goes back to the lost one as well
 (`on_air_request`).
@@ -1413,7 +1426,10 @@ a port where it lists less than before. It is still the pick, but it only stands
   (`Session::ask_as_the_layout`).
 * A later change can rebuild the stream while the picked camera is on air, or while no other camera
   opens. If it leaves the size alone, the picked camera is opened as it was
-  (`Engine::opens_in_its_own_mode`), so the change is applied and the picture stays.
+  (`Engine::opens_in_its_own_mode`), so the change is applied and the picture stays. The same goes for a
+  backup on air, which a change of the source asks for exactly what is set. The size and the rate that count
+  are those the stream ran with (`Rebuild::ran_with`), not those the operator set: a stream that adapted to a
+  backup keeps that one's mode while another camera is on air. A frame rate that no camera has is still undone.
 * A change that names the picked camera puts it on air at once, as a manual switch does. It is opened in
   its own mode for that, also if the change sets another size with it, or if it is back under a number
   that the stream does not know yet (`Engine::names_the_pick`). A size that no camera has is still undone.
@@ -1426,7 +1442,7 @@ The same goes for a camera that lacks what is set and that an operator switched 
 through every change that leaves the size alone, also beside a camera that has it.
 
 A Start still refuses a picked camera that lacks what is set. So does a change that names a camera other than
-the picked one.
+the picked one, unless that one is on air in a mode of its own already and the change leaves the size alone.
 
 All of that needs a converter that adds bars (`output_size::available`). An older one would
 stretch a picture of another shape. There a backup is only opened at a preset size, also
@@ -1472,8 +1488,14 @@ pad-actuation site records `(id, Instant)`; an operator `switch-input` writes
 the camera the stream goes back to and never that record) of `Retimed`/`Rescaled`/
 `RetimedRescaled` class, whose real mode does not exceed the operator's ceilings,
 held for `ADAPT_DWELL_MS` (5000 ms) of continuous dwell, requests `Adapt` at its
-real mode. A changed actuation instant or class restarts the dwell. Operator
-intent is unchanged and status reports `suspension.kind = rate_adapted`. The
+real mode. The backup still chooses its format automatically, just as it did
+before the rebuild. The picked camera's pipeline and input mode belong to
+the return, not to the backup. Repeating the selected pipeline in Apply
+does not change the backup's format, whether adaptation is queued or live.
+Switch ends the automatic return. The next Apply keeps the camera on air
+in its working mode unless the operator changes it.
+A changed actuation instant or class restarts the dwell. Operator intent
+is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
 the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.

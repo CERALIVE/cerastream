@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use cerastream_core::graph::GraphSpec;
+use cerastream_core::graph::{GraphSpec, Overrides};
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -49,6 +49,7 @@ use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
 use super::kept_link::KeptLink;
 use super::mic_routes::CameraKeys;
+use super::session::resolve_overrides;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
 
@@ -160,6 +161,9 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
+    /// What the stream ran with then. If it adapted to a backup, that is the mode of the backup and not what the
+    /// operator set.
+    pub(super) ran_with: Option<Overrides>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -183,11 +187,13 @@ pub(super) struct Rebuild {
     pub(super) rerated: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
-    /// Both rollback graphs, their handoff and picture proof share one start budget.
+    /// All rollback graphs, their handoffs and picture proof share one start budget.
     pub(super) rollback_until: Option<Instant>,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
     /// what the live loss of that camera falls back to.
     pub(super) stood_in: bool,
+    /// The main camera of a layout, if that restore runs it alone. Its loss allows one more stand-in.
+    pub(super) main_alone: Option<String>,
     /// That restore keeps the backup on air while camera recovery is pending.
     pub(super) backing_up: bool,
     /// During Apply on a fallback, the primary still owns the capture preset.
@@ -222,6 +228,10 @@ impl Rebuild {
         Self {
             cameras,
             on_air: Some(session.active.clone()),
+            ran_with: inner
+                .current_params
+                .as_ref()
+                .and_then(|own| resolve_overrides(own).ok()),
             held,
             adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
@@ -420,9 +430,10 @@ impl Inner {
         if for_layout {
             session.ask_as_the_layout();
         }
-        // A stream that adapted to a backup can have opened the pick again.
+        // A stream that adapted to a backup can have opened the pick again, and so can one that stands
+        // in for a layout, which waits for that camera also while it is on air alone.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
-        if let Some(id) = pick.filter(|id| session.cameras.home_id() != Some(id)) {
+        if let Some(id) = pick.filter(|id| for_layout || session.cameras.home_id() != Some(id)) {
             super::rate_adapt::count_as_back(session, &id);
         }
     }
@@ -482,18 +493,30 @@ impl Session {
             .collect()
     }
 
-    /// A failed open can precede USB removal. Only the selected open or the
-    /// camera that ended a direct graph is evidence against the active input.
+    /// A failed open can precede USB removal. A layout has two sources
+    /// that can end the graph, so preserve which one failed.
     pub(super) fn rollback_camera_error(&self) -> Option<EngineError> {
-        let state = self.picture.graph.state.lock();
-        let selected = state.selected.is_some_and(|id| state.lost().contains(&id));
-        (selected || state.failed_camera.as_ref() == Some(&self.active)).then(|| {
-            camera_unavailable(
-                &self.active,
-                CaptureCause::NoSignal,
-                "stopped sending video",
-            )
-        })
+        let graph = &self.picture.graph;
+        // A V4L2 camera opens, and can fail, before the switch selects it.
+        let on_air = self.leg_pad(&self.active).and_then(|pad| graph.token(pad));
+        let state = graph.state.lock();
+        let selected = state.selected.or(on_air);
+        let selected = selected.is_some_and(|id| state.lost().contains(&id));
+        let failed = if selected {
+            &self.active
+        } else {
+            let inset = self.composition.as_ref().map(|c| &c.secondary_input_id);
+            let camera = state.failed_camera.as_ref()?;
+            if camera != &self.active && Some(camera) != inset {
+                return None;
+            }
+            camera
+        };
+        Some(camera_unavailable(
+            failed,
+            CaptureCause::NoSignal,
+            "stopped sending video",
+        ))
     }
 
     pub(super) fn moved_passthrough(&self) -> Option<EngineError> {

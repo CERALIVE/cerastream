@@ -551,7 +551,8 @@ impl Engine {
             let on_air = self.on_air_request(params.input_id.as_deref());
             blocking_launch_work(rebuilding, || {
                 session.refuse_moved_cameras(camera_origin, on_air.as_deref())
-            })
+            })?;
+            self.refuse_lost_main(&session)
         });
         if let Err(error) = checked {
             return Err(self.fail_built(error, session, launch).await);
