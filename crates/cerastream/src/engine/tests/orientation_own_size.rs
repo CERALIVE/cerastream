@@ -527,6 +527,25 @@ async fn a_working_backup_stays_on_air_through_another_encoder_beside_the_named_
     }
 }
 
+/// The same if neither camera was ever unplugged: the backup went on air because only that one has the new
+/// size. The picked camera was open before the second change, but not on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_working_backup_stays_on_air_through_another_encoder_beside_an_open_camera() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let delta = json!({"resolution":"1280x720"});
+    let (engine, both) = set_for_the_backup(&fixture, (1280, 720), delta, false).await;
+    let encoder = json!({"pipeline":"auto"});
+    assert_eq!(change(&engine, encoder).await, ConfigChangePhase::Applied);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    after_a_while(&engine);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
 /// The picked camera opens at 1080p then, which is not the size that this change sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_size_that_no_camera_has_is_undone_beside_a_camera_under_another_number() {
@@ -577,8 +596,12 @@ async fn a_working_backup_stays_on_air_if_its_size_is_set_while_the_picked_camer
 }
 
 /// The operator switches to the picked camera, although it lacks the size that is set. So the stream goes
-/// back to it after an unplug, as to any camera. The same if it was alone on air for a change before.
-async fn goes_back_once_switched_to(alone_for: Option<serde_json::Value>) {
+/// back to it after an unplug, as to any camera. The same if it was alone on air for a change before the
+/// switch, and after a change that follows it.
+async fn goes_back_once_switched_to(
+    alone_for: Option<serde_json::Value>,
+    then: Option<serde_json::Value>,
+) {
     let fixture = Fixture::new();
     let delta = json!({"resolution":"1280x720"});
     let (engine, both) = set_for_the_backup(&fixture, (1280, 720), delta, false).await;
@@ -590,6 +613,10 @@ async fn goes_back_once_switched_to(alone_for: Option<serde_json::Value>) {
         switch(&engine, "rear").await;
     }
     switch(&engine, "front").await;
+    if let Some(delta) = then {
+        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+        check_output(&engine, "front", (1920, 1080), "1280x720").await;
+    }
     unplugged(&engine, "front", &both);
     check_output(&engine, "rear", (1280, 720), "1280x720").await;
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
@@ -601,14 +628,22 @@ async fn goes_back_once_switched_to(alone_for: Option<serde_json::Value>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_goes_back_to_a_camera_without_the_set_size_that_was_switched_to() {
     if isolated() {
-        goes_back_once_switched_to(None).await;
+        goes_back_once_switched_to(None, None).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_goes_back_to_a_camera_without_the_set_size_that_was_alone_and_switched_to() {
     if isolated() {
-        goes_back_once_switched_to(Some(json!({"pipeline":"auto"}))).await;
+        goes_back_once_switched_to(Some(json!({"pipeline":"auto"})), None).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_back_to_a_camera_without_the_set_size_that_was_switched_to_before_a_change()
+{
+    if isolated() {
+        goes_back_once_switched_to(None, Some(json!({"framerate":25}))).await;
     }
 }
 
@@ -684,6 +719,112 @@ async fn another_size_counts_more_than_a_switch_before_it() {
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
     after_a_while(&engine);
     check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The stream is set to 1080p, which only the first camera has. The operator switches to the second one,
+/// with 720p.
+async fn switched_to_720p(fixture: &Fixture) -> (Arc<Engine>, Vec<DiscoveredDevice>) {
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, both) = streams_beside(fixture, ONLY_1080P, (1280, 720), choice).await;
+    switch(&engine, "rear").await;
+    check_output(&engine, "rear", (1280, 720), "1920x1080").await;
+    (engine, both)
+}
+
+/// The camera that the operator switched to stays on air through each of the `changes`. None of them
+/// sets another size.
+async fn keeps_the_one_switched_to(changes: &[serde_json::Value]) {
+    let fixture = Fixture::new();
+    let (engine, mut both) = switched_to_720p(&fixture).await;
+    for delta in changes {
+        eprintln!("switched to, then {delta}");
+        assert_eq!(
+            change(&engine, delta.clone()).await,
+            ConfigChangePhase::Applied
+        );
+        after_a_while(&engine);
+        check_output(&engine, "rear", (1280, 720), "1920x1080").await;
+    }
+    // It is still the one that the stream goes back to.
+    unplugged(&engine, "rear", &both);
+    both.reverse();
+    assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
+    after_a_while(&engine);
+    check_output(&engine, "rear", (1280, 720), "1920x1080").await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_camera_switched_to_stays_on_air_through_another_encoder() {
+    if isolated() {
+        keeps_the_one_switched_to(&[json!({"pipeline":"auto"})]).await;
+    }
+}
+
+/// The first change takes the preset from the other camera. So the next one asks this camera too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_camera_switched_to_stays_on_air_through_one_change_after_another() {
+    if isolated() {
+        let same = json!({"resolution":"1920x1080"});
+        let encoder = json!({"pipeline":"auto"});
+        keeps_the_one_switched_to(&[encoder, same, json!({"framerate":25})]).await;
+    }
+}
+
+/// The first camera was unplugged and is back beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_camera_switched_to_stays_on_air_beside_the_first_one_that_is_back() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, both) = switched_to_720p(&fixture).await;
+    unplugged(&engine, "front", &both);
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    let delta = json!({"pipeline":"auto"});
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    after_a_while(&engine);
+    check_output(&engine, "rear", (1280, 720), "1920x1080").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The picked camera covers for the backup, which is back beside it with the size that is set. A change
+/// of another setting leaves the picture where it is, as the return of the backup did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_camera_that_covers_stays_on_air_beside_the_backup_that_is_back() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let size = json!({"resolution":"1280x720"});
+    let (engine, mut both) = set_for_the_backup(&fixture, (1280, 720), size, false).await;
+    unplugged(&engine, "rear", &both);
+    both.reverse();
+    assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
+    after_a_while(&engine);
+    check_output(&engine, "front", (1920, 1080), "1280x720").await;
+    let delta = json!({"pipeline":"auto"});
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    after_a_while(&engine);
+    check_output(&engine, "front", (1920, 1080), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The first camera is gone. A change that is no matter of the size is applied, and costs no picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_camera_switched_to_stays_on_air_alone_through_another_frame_rate() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, both) = switched_to_720p(&fixture).await;
+    unplugged(&engine, "front", &both);
+    for delta in [json!({"pipeline":"auto"}), json!({"framerate":25})] {
+        eprintln!("switched to, alone, then {delta}");
+        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+        check_output(&engine, "rear", (1280, 720), "1920x1080").await;
+    }
     engine.stop(None).await.unwrap();
 }
 

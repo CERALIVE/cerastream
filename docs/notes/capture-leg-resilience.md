@@ -1403,11 +1403,14 @@ a port where it lists less than before. It is still the pick, but it only stands
 * The same goes for a suspended layout, which opens its main camera in exactly what is set. The
   stream on the second camera asks the main one for that at its return
   (`Session::ask_as_the_layout`).
-* A later change can rebuild the stream while no other camera opens. If it leaves the size and
-  the rate alone, the picked camera is opened as it was (`Engine::stood_in`), so the change is
-  applied and the picture stays.
+* A later change can rebuild the stream while the picked camera is on air, or while no other camera
+  opens. If it leaves the size alone, the picked camera is opened as it was
+  (`Engine::opens_as_before`), so the change is applied and the picture stays.
 * Once it returns with what is set, the stream goes back to it as always. After an operator
   switched to it, it does so in any mode, until a change sets another size (`Place::switched_to`).
+
+The same goes for a camera that lacks what is set and that an operator switched to. It stays on air
+through every change that leaves the size alone, also beside a camera that has it.
 
 A Start still refuses a picked camera that lacks what is set.
 

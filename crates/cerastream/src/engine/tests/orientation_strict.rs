@@ -114,7 +114,8 @@ fn recordings() {
 }
 
 fn record_sizes(sizes: &[(u32, u32)]) {
-    let rates = std::collections::BTreeSet::from([30, rate_of("rear")]);
+    // A rate that the camera lacks links as well. It refuses once it is opened.
+    let rates = std::collections::BTreeSet::from([25, 30, rate_of("rear")]);
     let modes = rates.iter().flat_map(|rate| {
         sizes.iter().map(move |(w, h)| {
             record(
