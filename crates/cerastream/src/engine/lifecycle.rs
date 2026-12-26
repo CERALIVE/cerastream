@@ -318,8 +318,25 @@ impl Engine {
             Launch::Recovery
         };
         self.claim_start(&params, origin, launch)?;
-        self.launch_graph(params, origin, None, binding, launch, Instant::now())
-            .await
+        let requested = Instant::now();
+        let run =
+            |params| self.launch_graph(params, origin, None, binding.clone(), launch, requested);
+        if !self.inner.lock().rebuild.restoring {
+            return run(params).await;
+        }
+        // A camera can pass its probe and disappear while the graph connects or opens.
+        // Replace only that uncommitted graph, under the original rollback claim.
+        let result = run(params.clone()).await;
+        let Some(deadline) = self.retirement_deadline() else {
+            return result;
+        };
+        let Some(stand_in) = self.stand_in_for_rollback(&params, result.as_ref().err()) else {
+            return result;
+        };
+        self.teardown_until(deadline).await.map_err(|_| {
+            EngineError::Internal(cerastream_ipc::messages::REASON_TEARDOWN_TIMEOUT.into())
+        })?;
+        run(stand_in).await
     }
 
     /// Every admission (scoped, legacy, rebuild) first finishes an unwound end
@@ -583,7 +600,16 @@ impl Engine {
         .await;
         let video_due = match request {
             Ok(due) => due,
-            Err(e) => return Err(self.fail_built(e, session, launch).await),
+            Err(error) => {
+                // A failed PAUSED transition alone is not evidence of a lost camera.
+                let error = if !cancelled() && self.inner.lock().rebuild.restoring {
+                    blocking_launch_work(rebuilding, || session.moved_passthrough())
+                        .unwrap_or(error)
+                } else {
+                    error
+                };
+                return Err(self.fail_built(error, session, launch).await);
+            }
         };
         if cancelled() {
             self.retire_failed_start(session, launch);

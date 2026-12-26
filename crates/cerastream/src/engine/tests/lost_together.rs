@@ -2218,6 +2218,72 @@ async fn refused_changes_do_not_pass_the_backup_through() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twins_lost_after_the_rollback_probe_keep_the_stream_on_air() {
+    if !in_own_process(
+        module_path!(),
+        "twins_lost_after_the_rollback_probe_keep_the_stream_on_air",
+    ) {
+        return;
+    }
+    rollback_loses_twins(true, false).await;
+    rollback_loses_twins(false, false).await;
+    rollback_loses_twins(true, true).await;
+}
+
+async fn rollback_loses_twins(with_spare: bool, at_open: bool) {
+    let fixture = Fixture::new();
+    let engine = passing_through_with_a_twin(&fixture).await;
+    let mut cameras = vec![same_serial(C, "7-1")];
+    if with_spare {
+        let other = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+        cameras.push(discovered("/dev/video6", "8-1", &other));
+    }
+    discovery_lists(&engine, cameras);
+    // The refused size never connects. Rollback has probed A but not opened it for playback.
+    let restoring = Arc::clone(&engine);
+    BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(move || {
+        assert!(restoring.inner.lock().rebuild.restoring);
+        let unplug = || {
+            unplug_a();
+            unplug_c();
+        };
+        if at_open {
+            let mut bus = BUS.lock();
+            let bus = bus.as_mut().unwrap();
+            bus.on_ready = Some((bus.ready, Box::new(unplug)));
+        } else {
+            unplug();
+        }
+    }));
+    let change = serde_json::json!({ "resolution": "3840x2160" });
+    let result = engine.change_config(serde_json::from_value(change).unwrap());
+    let result = result.await.expect("the change runs");
+    assert!(BUS.lock().as_ref().unwrap().on_connect.is_none());
+    assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
+    assert_eq!(
+        (result.phase, result.state),
+        (
+            cerastream_ipc::messages::ConfigChangePhase::Reverted,
+            StreamState::Streaming
+        ),
+        "{result:?}"
+    );
+    if with_spare {
+        assert_eq!(on_air(&engine).1, "8-1");
+    } else {
+        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    }
+    assert!(!is_passed_through(&engine));
+    back_at_home(&engine, "/dev/video5");
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+    run_queued(&engine).await;
+    assert!(is_passed_through(&engine));
+    assert_eq!(on_air(&engine).1, "5-1");
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// Both twins drop out while a third camera keeps streaming. Only the backup comes
 /// back, on the number originally picked, just before a settings change.
 async fn backup_on_the_picked_number(fixture: &Fixture) -> Arc<Engine> {

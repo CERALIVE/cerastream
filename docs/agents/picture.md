@@ -65,6 +65,11 @@ the spare. With no real input left, a camera Apply can revert once and
 restore the previous settings on black. Every camera cut to black starts
 standby accounting. Restore the saved bitrate bounds on a successful exit.
 
+A successful probe does not guarantee the camera will still be there
+when rollback connects or opens it. Release the refused graph before
+using the same stand-in as for loss at the probe. Keep the original pick
+and require the stand-in to pass the program check.
+
 Start processes pending losses before it commits. Losing an unused input
 does not revoke the chosen camera or start a shorter wait. Only a cut to
 a different open starts the spare's first-frame check. If a primary error
