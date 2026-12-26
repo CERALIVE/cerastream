@@ -514,6 +514,20 @@ impl OwnedCaptureLegBuild {
         build
     }
 
+    /// The same output, from the camera `selected` at the size, rate and format that are its own.
+    pub(crate) fn at_own_mode(
+        &self,
+        selected: &str,
+        own: &Overrides,
+        input_mode: Option<CaptureFamily>,
+    ) -> Self {
+        let mut build = self.with_selected(selected.to_owned());
+        build.overrides.resolution = own.resolution;
+        build.overrides.framerate = own.framerate;
+        build.input_mode = input_mode;
+        build
+    }
+
     pub(crate) fn leg_build(&self) -> CaptureLegBuild<'_> {
         CaptureLegBuild {
             out_caps: &self.out_caps,

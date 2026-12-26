@@ -364,9 +364,9 @@ pub(crate) fn target_mode(
     })
 }
 
-/// The mode the chosen camera opens in if it has none of the sizes a stream can be set to, as
-/// one with only 4:3 sizes. Asking it for the size that is set could only fail. `None` for any
-/// other camera, which is asked for exactly that size.
+/// The mode a camera opens in if it has none of the sizes a stream can be set to, as one with
+/// only 4:3 sizes. Asking it for the size that is set could only fail. `None` for any other
+/// camera. That one is asked for exactly that size if it is the chosen one.
 pub(crate) fn own_mode(
     platform: HardwareKind,
     device: &DiscoveredDevice,
@@ -379,7 +379,7 @@ pub(crate) fn own_mode(
 }
 
 /// Whether `device` lists sizes in this format, but none that a stream can be set to.
-fn lacks_standard_sizes(device: &DiscoveredDevice, media: &str) -> bool {
+pub(super) fn lacks_standard_sizes(device: &DiscoveredDevice, media: &str) -> bool {
     let camera = preview_publish::idle_camera(device, |_| DeliverableModes::Unknown);
     let mut modes = camera
         .caps_entries
@@ -470,7 +470,7 @@ pub(crate) fn resolve(
     .map(Some)
 }
 
-fn fraction(text: &str) -> Option<(u32, u32)> {
+pub(super) fn fraction(text: &str) -> Option<(u32, u32)> {
     let (num, den) = text.split_once('/').unwrap_or((text, "1"));
     let pair = (num.parse().ok()?, den.parse().ok()?);
     (pair.0 > 0 && pair.1 > 0 && i32::try_from(pair.0).is_ok() && i32::try_from(pair.1).is_ok())

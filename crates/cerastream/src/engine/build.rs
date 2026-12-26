@@ -167,6 +167,12 @@ fn realized_program_elements(
     Ok((encoder, sink))
 }
 
+fn realized_program_mux(pipeline: &gst::Pipeline) -> Result<gst::Element, EngineError> {
+    pipeline
+        .by_name("mux")
+        .ok_or_else(|| EngineError::Internal("realized graph has no program mux".to_string()))
+}
+
 /// The two test pictures play only while they are wanted ([`super::pattern`]). Black, the
 /// passive standby leg, always follows the pipeline: a program that lost its last camera has
 /// to show it at once. `session_switch.rs::switchable_leg` keeps it out of every operator
@@ -396,7 +402,7 @@ impl Engine {
             restored.filter(|_| rebuild.restoring && !rebuild.backing_up && !rebuild.stood_in);
         // Settings that name no camera still go back to the one that passthrough lost.
         let lost = inner.suspended_pick().map(|own| own.id().to_owned());
-        let lost = lost.filter(|_| rebuild.restoring);
+        let lost = lost.filter(|_| rebuild.restoring || rebuild.stands_in);
         let asked = restored.or_else(|| requested.map(str::to_string));
         asked.or(lost)
     }
@@ -557,9 +563,7 @@ impl Engine {
         let (encoder, appsink) = realized_program_elements(&realized)?;
         let mut picture = super::launch_watch::Picture::bind(&pipeline, video)?;
         drop(realized);
-        let mux = pipeline.by_name("mux").ok_or_else(|| {
-            EngineError::Internal("realized graph has no program mux".to_string())
-        })?;
+        let mux = realized_program_mux(&pipeline)?;
 
         let mut srt = None;
         let out_caps = leg_output_caps(output, self.platform);
@@ -672,6 +676,7 @@ impl Engine {
                     &mut capture_targets,
                     resolved.capture_release(),
                 )?;
+                self.refuse_a_size_no_camera_has(origin, params, &build, &cameras, &legs)?;
                 // A rollback restores the stream it replaced and is never refused
                 // (`Engine::camera_origin`); like any live rebuild it stands by.
                 if params.orientation_owner.is_some() && !self.inner.lock().rebuild.restoring {

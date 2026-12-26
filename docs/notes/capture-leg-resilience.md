@@ -1264,6 +1264,19 @@ passthrough policy. A resume is judged on the REALIZED mode after `start_locked`
 before the outcome gate: an Auto request that resolves to transcode is a
 successful start but a failed resume, exactly like a force-mode GOP refusal.
 Three failed resumes end in one notice with the transcode session left suspended.
+
+A settings change while the backup is on air is applied, and the wait goes on, whatever
+sizes the backup has. Passthrough then resumes with the new settings. That holds only if
+the change leaves the camera, the layout and the passthrough choice alone, and if the lost
+camera lists the size and still passes the static gates; a resume that must fail would only
+interrupt the stream. A suspended layout goes on waiting only if the camera on air can play
+the size that is set by opening at another one. If it has that size, the change is for that
+camera and ends the wait. See `small_backup.rs`, called by `change_config` before it retires
+the graph and again when the change is applied.
+
+If the settings name no camera, the applied change goes back to the lost one as well
+(`on_air_request`).
+
 An active, healthy passthrough session reports `normal` with its input id (a
 matrix finding; it reported no capture block before).
 
@@ -1275,8 +1288,8 @@ Otherwise passthrough would resume the other one.
 A settings change can come before that. If the camera is open again, or if the change picks
 it from discovery's list, the change runs the operator's own settings with passthrough, and not
 those of the stream that stands in. If the change names the camera by the number it has now,
-every stored name moves to that number (`Engine::pick_is_back`). A change while the camera is
-away ends the suspension as before, and the backup is encoded.
+every stored name moves to that number (`Engine::pick_is_back`). The suspension ends with such a
+change. One while the camera is away keeps it, as said above, and the backup is encoded until then.
 
 ### Adapt and Restore
 
@@ -1339,7 +1352,16 @@ session's, answering `Native`, `Retimed`, `Rescaled`, `RetimedRescaled` or
 `Unusable`. A width-list structure that cannot spell its width keeps the session
 geometry at the known height and is judged device-wide for rate; a genuinely
 1080p-max ladder selects 1080p under a 2160p session; missing evidence keeps the
-session values so the existing refusal stays visible. `CaptureLegBuild::per_device`
+session values so the existing refusal stays visible. If only a resolution is set, a
+backup is limited to it all the same and keeps its own rate. A USB camera with none of
+the preset sizes opens at [one of its own](../adr/schema.md#camera-own-size), like a
+picked one (`orientation::own_mode`). So the picked camera also opens beside the backup
+that a stream adapted to, where it counts as a backup, and the stream goes back to it (for
+one that has no mode there, see [`failover_rate_policy`](#failover_rate_policy)). One
+whose preset sizes are all too large, or that has no preset rate, opens at the best other
+mode it lists within the session's (`best_own_mode`). In both cases the class stays
+`Unusable`, and status reports the real size.
+`CaptureLegBuild::per_device`
 applies BOTH axes to every NON-selected capture leg at start and at rejoin
 (`capture_rebind.rs` recomputes the verdict from the freshly returned device and
 carries it through the unlocked probe into the generation-fenced commit). The
@@ -1348,6 +1370,17 @@ that cannot do what the operator asked survives; its `source_mode` reports the
 session mode as `Native` only if its ladder can reach it, else `Unusable`.
 `Leg.source_mode` is `None` for synthetic, network and composition legs. RK3588
 HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
+
+A small backup that opens must not make a change stick that the operator's camera can
+never play. If that camera does not list the size a change sets, and no open backup has
+exactly that size, the change is undone (`refuse_a_size_no_camera_has`), whichever of
+them is on air. A backup with 1080p and 640x480 would open at 640x480 for 480p, and the
+operator's camera would stay closed although it works. A camera with only 4:3 sizes
+lacks none: it opens whatever is set.
+
+All of that needs a converter that adds bars (`output_size::available`). An older one would
+stretch a picture of another shape. There a backup is only opened at a preset size, also
+at a rate that is not a preset, and a camera with only 4:3 sizes does lack the size.
 
 ### Ranked failover, synthetic excluded
 
@@ -1394,6 +1427,12 @@ intent is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
 the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
+On its return that camera is opened like any backup, within the size and rate of the
+adapted stream. If it lists no mode that small and that slow, as one with only 1080p beside
+a 720p backup, it is opened in the mode the operator set (`Awaited::reopened`), and its
+picture is scaled down or retimed until the stream goes back to it. That is only for the
+camera the stream waits for. Another backup without such a mode stays closed, and a stream
+that never adapted opens its cameras as before.
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live

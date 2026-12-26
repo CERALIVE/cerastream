@@ -18,14 +18,21 @@ mod own_size;
 
 pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
+/// The only frame rate of the camera `rear`, instead of the 30 of every other one.
+static REAR_RATE: OnceLock<u32> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
 static OWN: OnceLock<&[(u32, u32)]> = OnceLock::new();
-/// One more size of that camera, only at a frame rate that cannot be set.
+/// One more mode of that camera, at a frame rate that cannot be set.
 static ODD: OnceLock<(u32, u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
+fn rate_of(id: &str) -> u32 {
+    let own = REAR_RATE.get().filter(|_| id == "rear");
+    own.copied().unwrap_or(30)
+}
+
 pub(super) fn native(id: &str) -> String {
-    if let Some(sizes) = OWN.get() {
+    if let Some(sizes) = OWN.get().filter(|_| id != "rear" || REAR.get().is_none()) {
         return sizes
             .iter()
             .map(|(w, h)| format!("image/jpeg,width={w},height={h},framerate=30/1"))
@@ -50,17 +57,25 @@ pub(super) fn native(id: &str) -> String {
         } else {
             *REAR.get().unwrap()
         };
-        format!("image/jpeg,width={w},height={h},framerate=30/1")
+        format!(
+            "image/jpeg,width={w},height={h},framerate={}/1",
+            rate_of(id)
+        )
     } else {
         "image/jpeg,width=1080,height=1920,framerate=30/1;image/jpeg,width=1920,height=1080,framerate=30/1".into()
     }
 }
 
 fn device(id: &str, serial: &str, sizes: &[(u32, u32)]) -> DiscoveredDevice {
+    let rate = format!("{}/1", rate_of(id));
     let mut camera = DiscoveredDevice::video(id, id).with_caps_entries(
         sizes
             .iter()
-            .map(|&(w, h)| CapsEntry::new("image/jpeg").dims(w, h).framerate("30/1"))
+            .map(|&(w, h)| CapsEntry::new("image/jpeg").dims(w, h).framerate(&rate))
+            .chain(ODD.get().filter(|_| id != "rear").map(|(w, h, fps)| {
+                let odd = CapsEntry::new("image/jpeg").dims(*w, *h);
+                odd.framerate(&format!("{fps}/1"))
+            }))
             .collect(),
     );
     camera.serial = Some(serial.into());
@@ -95,21 +110,18 @@ fn recordings() {
 }
 
 fn record_sizes(sizes: &[(u32, u32)]) {
-    MODES
-        .set(
-            sizes
-                .iter()
-                .map(|(w, h)| {
-                    record(
-                        &format!(
-                            "video/x-raw,format=I420,width={w},height={h},framerate=30/1 ! jpegenc"
-                        ),
-                        1,
-                    )
-                })
-                .collect(),
-        )
-        .unwrap();
+    let rates = std::collections::BTreeSet::from([30, rate_of("rear")]);
+    let modes = rates.iter().flat_map(|rate| {
+        sizes.iter().map(move |(w, h)| {
+            record(
+                &format!(
+                    "video/x-raw,format=I420,width={w},height={h},framerate={rate}/1 ! jpegenc"
+                ),
+                1,
+            )
+        })
+    });
+    MODES.set(modes.collect()).unwrap();
 }
 
 async fn launch(engine: &Arc<Engine>, direction: &str) {
@@ -174,7 +186,8 @@ async fn check_output(engine: &Engine, id: &str, size: (u32, u32), output: &str)
     })
     .await
     .unwrap();
-    assert_eq!(mode, (size.0, size.1, 30.0), "{id} negotiated source pad");
+    let rate = f64::from(rate_of(id));
+    assert_eq!(mode, (size.0, size.1, rate), "{id} negotiated source pad");
     let active = engine
         .inner
         .lock()

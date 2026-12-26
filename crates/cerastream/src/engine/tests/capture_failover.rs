@@ -107,6 +107,107 @@ fn an_unconfigured_backup_keeps_its_unconstrained_source() {
     assert_eq!(mode, None);
 }
 
+/// Without a set rate a backup keeps its own, but it is still asked for a size it has. A mode it
+/// lists without a width may be any.
+#[test]
+fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
+    for media in ["image/jpeg", "video/x-h264", "video/x-h265"] {
+        let backup = camera("backup", media, Resolution::P1080, "30/1");
+        let overrides = Overrides {
+            framerate: None,
+            ..session_mode()
+        };
+        let build = leg_build("chosen", &overrides);
+        assert!(build.needs_another_size(&backup), "{media}");
+        let (resolved, mode) = build.per_device(&backup);
+        assert_eq!(
+            (resolved.resolution, mode),
+            (Some(Resolution::P1080), None),
+            "{media}"
+        );
+        assert_eq!(resolved.framerate, None, "{media}");
+
+        let mut unspelled = backup.clone();
+        unspelled.caps_entries[0].width = None;
+        unspelled.caps_entries[0].height = Some(2160);
+        let same = camera("backup", media, Resolution::P2160, "30/1");
+        for other in [same, unspelled, backup.with_caps_entries(vec![])] {
+            assert!(!build.needs_another_size(&other), "{media}: {other:?}");
+            assert!(!build.lacks_the_size(&other), "{media}: {other:?}");
+        }
+        let lower = Overrides {
+            resolution: Some(Resolution::P720),
+            ..session_mode()
+        };
+        let build = leg_build("chosen", &lower);
+        let larger = camera("backup", media, Resolution::P1080, "30/1");
+        assert!(!build.needs_another_size(&larger), "{media}");
+        assert!(build.lacks_the_size(&larger), "{media}");
+    }
+}
+
+/// A camera with only 4:3 sizes opens at one of its own whatever is set, so it lacks no size, but it
+/// always needs another one. With one normal size it is a normal camera.
+#[test]
+fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
+    let mode = |w, h| CapsEntry::new("image/jpeg").dims(w, h).framerate("30/1");
+    let own = [mode(1440, 1080), mode(960, 720)];
+    let mixed = [mode(1440, 1080), mode(1280, 720)];
+    for (size, mixed_lacks, mixed_moves) in [
+        // It has no smaller mode to open at, so it is asked for exactly this size.
+        (Resolution::P480, true, false),
+        (Resolution::P720, false, false),
+        (Resolution::P1080, true, true),
+        (Resolution::P1440, true, true),
+    ] {
+        let overrides = Overrides {
+            resolution: Some(size),
+            framerate: Some(Framerate::F30),
+            ..Overrides::default()
+        };
+        for selected in ["camera", "another"] {
+            let build = leg_build(selected, &overrides);
+            let camera = |modes: &[CapsEntry]| {
+                camera("camera", "image/jpeg", size, "30/1").with_caps_entries(modes.to_vec())
+            };
+            let case = format!("{size:?}, selected {selected}");
+            assert!(!build.lacks_the_size(&camera(&own)), "{case}");
+            assert!(build.needs_another_size(&camera(&own)), "{case}");
+            let mixed = camera(&mixed);
+            assert_eq!(build.lacks_the_size(&mixed), mixed_lacks, "{case}");
+            assert_eq!(build.needs_another_size(&mixed), mixed_moves, "{case}");
+        }
+    }
+}
+
+/// A camera with only 4:3 sizes opens beside a smaller backup at a larger size of its own, but only
+/// at the rate that is set.
+#[test]
+fn a_camera_with_only_large_four_by_three_sizes_opens_at_the_set_rate_only() {
+    let overrides = Overrides {
+        resolution: Some(Resolution::P480),
+        framerate: Some(Framerate::F25),
+        ..Overrides::default()
+    };
+    let build = leg_build("another", &overrides);
+    for (rates, refused) in [
+        (vec!["25/1"], false),
+        (vec!["30/1", "25/1"], false),
+        (vec!["30/1"], true),
+        (vec!["30/1", "20/1"], true),
+    ] {
+        let mode = |rate| {
+            CapsEntry::new("image/jpeg")
+                .dims(1440, 1080)
+                .framerate(rate)
+        };
+        let modes = rates.iter().copied().map(mode).collect();
+        let camera = camera("camera", "image/jpeg", Resolution::P1080, "30/1");
+        let camera = camera.with_caps_entries(modes);
+        assert_eq!(build.has_none_within(&camera), refused, "{rates:?}");
+    }
+}
+
 fn built_session(engine: &Engine, selected: &str) -> Session {
     engine
         .build_session(&request(selected))
