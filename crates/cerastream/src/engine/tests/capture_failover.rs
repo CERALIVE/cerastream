@@ -245,6 +245,58 @@ fn backup_input(width: u32, height: u32, rates: &str) -> String {
 }
 
 #[test]
+fn compressed_usb_inputs_keep_plugin_fractions_for_shortened_rates() {
+    gstreamer::init().unwrap();
+    for media in ["video/x-h264", "video/x-h265"] {
+        for (listed, preset, expected) in [
+            ("2997/100", Framerate::F2997, "7013/234"),
+            ("7013/117", Framerate::F5994, "60000/1001"),
+        ] {
+            let device = camera("camera", media, Resolution::P720, listed);
+            for selected in ["camera", "another"] {
+                let session = Overrides {
+                    resolution: Some(Resolution::P720),
+                    framerate: Some(preset),
+                    ..Overrides::default()
+                };
+                let build = leg_build(selected, &session);
+                let (overrides, _) = build.per_device(&device);
+                let build = CaptureLegBuild {
+                    overrides: &overrides,
+                    ..build
+                };
+                let graph = capture_leg_spec(&build, &device).unwrap();
+                let caps = format!("{media},width=1280,height=720,framerate={expected}");
+                assert_eq!(
+                    graph.elements.iter().find_map(|e| e.prop_value("caps")),
+                    Some(caps.as_str()),
+                    "{selected} selected, camera lists {listed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn match_feed_measures_mjpeg_at_the_listed_fraction() {
+    let engine = fake_engine(vec![], None);
+    let mut params = request("chosen");
+    params.picture_shape = Some(cerastream_ipc::messages::PictureShape::MatchFeed);
+    params.resolution = Some("1280x720".into());
+    params.framerate = Some(29.97);
+    for rate in ["2997/100", "30000/1001"] {
+        let device = camera("chosen", "image/jpeg", Resolution::P720, rate);
+        let input = engine.picture_input(&params, &[device]).unwrap();
+        let source = SourceSpec::build_camera(input.kind, input.exact);
+        let caps = format!("image/jpeg,width=1280,height=720,framerate={rate}");
+        assert_eq!(
+            source.elements.iter().find_map(|e| e.prop_value("caps")),
+            Some(caps.as_str())
+        );
+    }
+}
+
+#[test]
 fn backup_input_keeps_the_exact_mjpeg_fraction() {
     let input = backup_input(1280, 720, "30000/1001");
     let offered = "image/jpeg,width=1280,height=720,framerate=30000/1001";

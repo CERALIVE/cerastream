@@ -1,6 +1,6 @@
 use cerastream_core::graph::config_mapping::framerate_from_wire;
 use cerastream_core::graph::{Framerate, Overrides, Resolution};
-use cerastream_core::sources::DiscoveredDevice;
+use cerastream_core::sources::{DiscoveredDevice, InputKind};
 
 use super::orientation::{fraction, lacks_standard_sizes, ExactMode};
 use crate::engine::preview_publish::{expanded_entries, spelled_out};
@@ -124,19 +124,26 @@ pub(crate) fn resolve_source_mode(
     }
 }
 
-/// Presets compare within a tolerance, but the source filter needs an exact fraction.
-pub(super) fn listed_mode(
+/// V4L2 needs its listed MJPEG fraction. The H.26x plugin uses preset
+/// fractions instead, even when V4L2 lists a shortened fraction.
+pub(in crate::engine) fn listed_mode(
     device: &DiscoveredDevice,
-    media: &str,
-    request: &Overrides,
+    kind: &InputKind,
 ) -> Option<ExactMode> {
-    let size = request.resolution?.dims();
-    let preset = request.framerate?;
+    let InputKind::Mjpeg {
+        resolution: Some(resolution),
+        framerate: Some(preset),
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let size = resolution.dims();
     let expanded = (!device.caps_details.is_empty()).then(|| expanded_entries(device, false));
     let entries = expanded.as_ref().unwrap_or(&device.caps_entries);
     let rates = entries
         .iter()
-        .filter(|e| e.media_type == media && e.width.zip(e.height) == Some(size))
+        .filter(|e| e.media_type == "image/jpeg" && e.width.zip(e.height) == Some(size))
         .flat_map(|e| &e.framerates);
     let mut listed = None;
     for text in rates {
@@ -145,7 +152,7 @@ pub(super) fn listed_mode(
         }
         if let Some(rate) = fraction(text) {
             let mode = ExactMode { size, rate };
-            if framerate_from_wire(mode.fps()).ok() == Some(preset) {
+            if framerate_from_wire(mode.fps()).ok() == Some(*preset) {
                 listed.get_or_insert(mode);
             }
         }

@@ -884,12 +884,11 @@ pub(crate) fn capture_leg_spec(
         orientation::own_mode(build.plan.kind, device, &kind, build.overrides)
     };
     // The camera the operator chose is asked for the session's mode, whether it has that or not.
-    let media = orientation::media(&kind);
-    let backup = media.filter(|_| !chosen);
-    let own = || best_own_mode(device, backup?, build.overrides, build.adds_bars());
+    let media = orientation::media(&kind).filter(|_| !chosen);
+    let own = || best_own_mode(device, media?, build.overrides, build.adds_bars());
     let exact = exact
         .or_else(own)
-        .or_else(|| source_mode::listed_mode(device, media?, build.overrides));
+        .or_else(|| source_mode::listed_mode(device, &kind));
     if let Some(mode) = exact {
         return build_capture_leg_spec_with(
             build.plan,
