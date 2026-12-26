@@ -32,6 +32,10 @@ change, the engine opens it once more, for up to two more seconds, before the
 previous settings return. Stop, or unplugging the camera, ends that wait at once.
 If you switch from picture-in-picture to side by side and the next settings
 change fails, the engine restores side by side.
+If only the second camera is unplugged when the engine restores a layout,
+the main camera stays on air while the engine waits for the second one.
+If both are unplugged and a backup is on air, the second camera can take
+over after three seconds of stable video when it returns first.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
@@ -59,6 +63,8 @@ backup. A change on an unused input does not shorten the chosen camera's
 time to start. If the camera on air fails during Apply or rollback, the
 stream can show black while an open backup warms up. The engine checks
 the backup's video and the send result within the original time limit.
+If the picked camera disconnects while the engine restores your settings,
+a backup or black standby carries the stream until that camera returns.
 A settings change that restarts the stream closes and reopens a USB H.264
 or H.265 camera, and so does each attempt to bring a lost one back. Switching the
 second camera of a live layout opens one and closes the other. The device list
@@ -71,12 +77,19 @@ pixel aspect ratio. If there is no picture, send video or choose a fixed shape.
 RTMP and SRT can send audio before the first picture. If a camera is still
 closing after a failed read, the stream keeps running. Retry Apply once
 the camera is free.
+When the stream adapts to a backup, the backup uses its own capture format.
+The picked camera keeps its format for when it returns.
+If you switch back to it before the automatic return, changing another
+setting keeps that camera on air.
 On a locked stream, automatic backup adaptation can reduce the output size
 but never enlarge it. Very wide or tall pictures can have black bars in the
 [preview](docs/PREVIEW.md) without changing the stream size.
 When a [backup camera](docs/notes/source-mode-ceiling.md) reports a range of
 frame rates, the engine can use a rate inside it. If the camera lists rates
 separately, the engine chooses from that list.
+An MJPEG camera that lists 29.97 fps as `30000/1001` gets that exact
+fraction during capture and when Match the feed measures the picture.
+The stream rate stays the same.
 
 [Camera orientation](docs/adr/schema.md#source-orientation) [EXISTS; host tests only].
 With `source-orientation`, request landscape or portrait capture on a USB

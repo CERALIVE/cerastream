@@ -71,7 +71,7 @@ impl Engine {
             capture::requested_capture_mode(params.input_mode)?,
         )?;
         Ok(Input {
-            exact,
+            exact: exact.or_else(|| capture::source_mode::listed_mode(device, &kind)),
             kind,
             camera: Some(device.clone()),
         })

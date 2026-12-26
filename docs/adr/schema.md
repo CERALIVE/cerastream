@@ -1385,9 +1385,12 @@ stands even if the Stop lands before the Apply reply.
 | **with measurement** | **70 000** | base + **1** read including open and close | |
 
 The budget is `3 × teardown + 2 × start`, not the intuitive `attempt × 2`.
-A transaction runs at most two start attempts (the replacement and the single
-rollback) but **three** teardowns: the live session, the failed replacement, and
-the failed rollback session. This third unwind applies when the rollback cannot
+A transaction has two start budgets (the replacement and the single
+rollback) and **three** separate teardown budgets: the live session, the failed
+replacement, and the failed rollback session. If a camera fails during rollback,
+the first graph, its release and one replacement graph share the **same**
+25 000 ms rollback deadline, including picture confirmation. The handoff never
+adds a teardown or start budget. The third separate unwind applies when the rollback cannot
 stay live. A session that reached PLAYING is still committed, and dropping
 it without the ordered unwind would leave its control threads running and its
 pipeline out of NULL, so the capture device would never be released.

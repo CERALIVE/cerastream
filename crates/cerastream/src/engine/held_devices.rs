@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use cerastream_core::graph::GraphSpec;
+use cerastream_core::graph::{GraphSpec, Overrides};
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -49,6 +49,7 @@ use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
 use super::kept_link::KeptLink;
 use super::mic_routes::CameraKeys;
+use super::session::resolve_overrides;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
 
@@ -160,6 +161,9 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
+    /// What the stream ran with then. If it adapted to a backup, that is the mode of the backup and not what the
+    /// operator set.
+    pub(super) ran_with: Option<Overrides>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -183,6 +187,8 @@ pub(super) struct Rebuild {
     pub(super) rerated: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
+    /// Both rollback graphs, their handoff and picture proof share one start budget.
+    pub(super) rollback_until: Option<Instant>,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
     /// what the live loss of that camera falls back to.
     pub(super) stood_in: bool,
@@ -196,6 +202,18 @@ pub(super) struct Rebuild {
 }
 
 impl Rebuild {
+    pub(super) fn limit(&self, due: Instant) -> Instant {
+        self.rollback_until.map_or(due, |end| end.min(due))
+    }
+
+    /// The cameras that the change names, unless it is being undone.
+    pub(super) fn named(&self) -> &[String] {
+        if self.restoring {
+            return &[];
+        }
+        &self.picked
+    }
+
     /// For the stream that takes the place of the one `inner` has.
     pub(super) fn replacing(inner: &Inner) -> Self {
         let Some(session) = &inner.session else {
@@ -208,6 +226,10 @@ impl Rebuild {
         Self {
             cameras,
             on_air: Some(session.active.clone()),
+            ran_with: inner
+                .current_params
+                .as_ref()
+                .and_then(|own| resolve_overrides(own).ok()),
             held,
             adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
@@ -397,16 +419,19 @@ impl Inner {
         };
         let graph = std::mem::take(&mut session.cameras);
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
-        session.mark_stand_in(self.resizing(), self.rebuild.adapted);
-        let waits = self.rebuild.stands_in && !self.rebuild.adapted;
-        let layout = waits && !self.stands_in_for_one_camera();
-        if layout {
+        let rebuild = &self.rebuild;
+        let waits = rebuild.stands_in && !rebuild.adapted;
+        // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
+        let for_layout = waits && !self.stands_in_for_one_camera();
+        let named = if for_layout { &[] } else { rebuild.named() };
+        session.mark_stand_in(self.resizing() || for_layout, rebuild.adapted, named);
+        if for_layout {
             session.ask_as_the_layout();
         }
         // A stream that adapted to a backup can have opened the pick again, and so can one that stands
         // in for a layout, which waits for that camera also while it is on air alone.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
-        if let Some(id) = pick.filter(|id| layout || session.cameras.home_id() != Some(id)) {
+        if let Some(id) = pick.filter(|id| for_layout || session.cameras.home_id() != Some(id)) {
             super::rate_adapt::count_as_back(session, &id);
         }
     }
@@ -466,6 +491,39 @@ impl Session {
             .collect()
     }
 
+    /// A failed open can precede USB removal. A layout has two sources
+    /// that can end the graph, so preserve which one failed.
+    pub(super) fn rollback_camera_error(&self) -> Option<EngineError> {
+        let state = self.picture.graph.state.lock();
+        let selected = state.selected.is_some_and(|id| state.lost().contains(&id));
+        let failed = if selected {
+            &self.active
+        } else {
+            let inset = self.composition.as_ref().map(|c| &c.secondary_input_id);
+            let camera = state.failed_camera.as_ref()?;
+            if camera != &self.active && Some(camera) != inset {
+                return None;
+            }
+            camera
+        };
+        Some(camera_unavailable(
+            failed,
+            CaptureCause::NoSignal,
+            "stopped sending video",
+        ))
+    }
+
+    pub(super) fn moved_passthrough(&self) -> Option<EngineError> {
+        let camera = self.passthrough_camera.as_deref()?;
+        attachment_moved(camera).then(|| {
+            camera_unavailable(
+                &camera.id,
+                CaptureCause::SourceChanged,
+                "left its verified USB attachment",
+            )
+        })
+    }
+
     /// A launch's last check before the program plays: the probe, and then the
     /// transport connect, ran since each camera was resolved. A verified camera that
     /// has left its attachment, or whose node opened another one
@@ -487,13 +545,8 @@ impl Session {
             .as_mut()
             .map(|ctx| std::mem::take(&mut ctx.cameras))
             .unwrap_or_default();
-        let passthrough = self.passthrough_camera.as_deref();
-        if let Some(camera) = passthrough.filter(|camera| attachment_moved(camera)) {
-            return Err(camera_unavailable(
-                &camera.id,
-                CaptureCause::SourceChanged,
-                "left its verified USB attachment",
-            ));
+        if let Some(error) = self.moved_passthrough() {
+            return Err(error);
         }
         let unproved = super::play_state::unproved(&self.picture.graph);
         let moved: Vec<String> = self

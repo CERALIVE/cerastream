@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
@@ -59,50 +59,61 @@ impl Engine {
     /// What a rollback runs once `failed` says the camera `params` need is gone: the stream
     /// the live loss of that camera falls back to, from which the same ticks resume `params`.
     /// Only passthrough and picture-in-picture need one. Any other stream stands by itself.
-    fn stand_in_for_rollback(
+    pub(super) fn stand_in_for_rollback(
         &self,
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
-        let mut inner = self.inner.lock();
-        // Layout selection can fail before either camera opens. A missing inset
-        // must not put the working main camera on the list of lost inputs.
-        if !inner.rebuild.restoring {
-            return None;
-        }
-        let layout = params.composition.as_ref();
-        let missing_inset = match failed? {
+        let capture_causes = match failed? {
+            EngineError::CaptureUnavailable { capture_causes, .. } => capture_causes.as_slice(),
+            // The selected main camera can be absent before either probe runs.
             EngineError::DeviceNotFound(id)
-                if layout.is_some() && params.input_id.as_ref() == Some(id) =>
+                if params.composition.is_some() && params.input_id.as_ref() == Some(id) =>
             {
-                false
-            }
-            EngineError::CaptureUnavailable { capture_causes, .. } => {
-                capture_causes.iter().any(|entry| {
-                    entry.cause == CaptureCause::SecondaryUnavailable
-                        && layout.is_some_and(|c| c.secondary_input_id == entry.device)
-                })
+                &[]
             }
             _ => return None,
         };
-        let stand_in = if missing_inset {
-            StartParams {
-                composition: None,
-                ..params.clone()
+        // Validation checks the inset first, so its absence says nothing about the primary.
+        let missing_inset = params.composition.as_ref().is_some_and(|layout| {
+            capture_causes
+                .iter()
+                .any(|entry| entry.device == layout.secondary_input_id)
+        });
+        let available = missing_inset.then(|| self.build_cameras());
+        let mut inner = self.inner.lock();
+        if !inner.rebuild.restoring || inner.rebuild.stood_in {
+            return None;
+        }
+        let stand_in = if params.composition.is_some() {
+            let primary = params
+                .input_id
+                .as_deref()
+                .or_else(|| inner.rebuild.cameras.pick().map(|own| own.id()));
+            // An open can fail before discovery removes the camera.
+            let present = available.as_ref().and_then(|rows| {
+                rows.iter().find(|row| {
+                    Some(row.id.as_str()) == primary
+                        && !capture_causes.iter().any(|entry| entry.device == row.id)
+                })
+            });
+            if let Some(camera) = present {
+                // Keep a switching graph so the inset can rejoin.
+                let mut alone = without_passthrough(params);
+                alone.composition = None;
+                alone.input_id = Some(camera.id.clone());
+                alone
+            } else {
+                inner.rebuild.layout_primary.clone_from(&params.input_id);
+                super::composition_suspend::suspend_to_secondary_projection(params)?
             }
         } else {
-            super::composition_suspend::suspend_to_secondary_projection(params).or_else(|| {
-                (params.video_passthrough == Some(VideoPassthrough::On))
-                    .then(|| without_passthrough(params))
-            })?
+            (params.video_passthrough == Some(VideoPassthrough::On))
+                .then(|| without_passthrough(params))?
         };
         inner.rebuild.stood_in = true;
         inner.rebuild.stands_in = true;
         inner.rebuild.suspends_passthrough = params.composition.is_none();
-        let primary = params.input_id.as_ref();
-        inner.rebuild.layout_primary = primary
-            .filter(|_| params.composition.is_some() && !missing_inset)
-            .cloned();
         Some(stand_in)
     }
 

@@ -1437,14 +1437,23 @@ a port where it lists less than before. It is still the pick, but it only stands
   (`Session::ask_as_the_layout`).
 * A later change can rebuild the stream while the picked camera is on air, or while no other camera
   opens. If it leaves the size alone, the picked camera is opened as it was
-  (`Engine::opens_as_before`), so the change is applied and the picture stays.
+  (`Engine::opens_in_its_own_mode`), so the change is applied and the picture stays. The same goes for a
+  backup on air, which a change of the source asks for exactly what is set. The size and the rate that count
+  are those the stream ran with (`Rebuild::ran_with`), not those the operator set: a stream that adapted to a
+  backup keeps that one's mode while another camera is on air. A frame rate that no camera has is still undone.
+* A change that names the picked camera puts it on air at once, as a manual switch does. It is opened in
+  its own mode for that, also if the change sets another size with it, or if it is back under a number
+  that the stream does not know yet (`Engine::names_the_pick`). A size that no camera has is still undone.
+  A stream that adapted to a backup keeps the size of that one, as with any camera that is named there.
 * Once it returns with what is set, the stream goes back to it as always. After an operator
-  switched to it, it does so in any mode, until a change sets another size (`Place::switched_to`).
+  switched to it, or named it like that, it does so in any mode, until a change sets another size
+  (`Place::switched_to`).
 
 The same goes for a camera that lacks what is set and that an operator switched to. It stays on air
 through every change that leaves the size alone, also beside a camera that has it.
 
-A Start still refuses a picked camera that lacks what is set.
+A Start still refuses a picked camera that lacks what is set. So does a change that names a camera other than
+the picked one, unless that one is on air in a mode of its own already and the change leaves the size alone.
 
 All of that needs a converter that adds bars (`output_size::available`). An older one would
 stretch a picture of another shape. There a backup is only opened at a preset size, also
@@ -1490,8 +1499,14 @@ pad-actuation site records `(id, Instant)`; an operator `switch-input` writes
 the camera the stream goes back to and never that record) of `Retimed`/`Rescaled`/
 `RetimedRescaled` class, whose real mode does not exceed the operator's ceilings,
 held for `ADAPT_DWELL_MS` (5000 ms) of continuous dwell, requests `Adapt` at its
-real mode. A changed actuation instant or class restarts the dwell. Operator
-intent is unchanged and status reports `suspension.kind = rate_adapted`. The
+real mode. The backup still chooses its format automatically, just as it did
+before the rebuild. The picked camera's pipeline and input mode belong to
+the return, not to the backup. Repeating the selected pipeline in Apply
+does not change the backup's format, whether adaptation is queued or live.
+Switch ends the automatic return. The next Apply keeps the camera on air
+in its working mode unless the operator changes it.
+A changed actuation instant or class restarts the dwell. Operator intent
+is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
 the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.

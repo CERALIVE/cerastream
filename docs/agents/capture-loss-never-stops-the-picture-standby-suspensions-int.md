@@ -223,7 +223,7 @@ opens at its own, as a picked one does. One with only larger or faster modes ope
 nearest (`best_own_mode`): a working camera that can stand in is used. A size or a frame rate that neither the operator's camera nor an open backup
 has is undone. If the backup has it, the backup goes on air and stays there while it works; the
 operator's camera is open beside it like a backup (`StreamCameras::stands_in`) and takes over if
-the backup is lost.
+the backup is lost, or at once if a change names it.
 `Leg.source_mode` is `None` for synthetic, network and composition legs.
 
 `Session::select_failover_leg` replaces `legs.first()`: `rank_failover_candidates`
