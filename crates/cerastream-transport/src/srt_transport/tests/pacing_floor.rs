@@ -288,6 +288,122 @@ fn a_live_floor_reaches_the_socket_with_the_next_send_and_the_next_connect() {
     );
 }
 
+/// The rate libsrt keeps its sending below, as it reports it.
+fn send_limit_kbps(transport: &SrtTransport) -> f64 {
+    let sock = transport.live_socket().expect("a live socket");
+    // SAFETY: the test's transport keeps `sock` open.
+    let stats = unsafe { srt::bstats(sock) }.expect("stats of a live socket");
+    stats.mbpsMaxBW * 1_000.0
+}
+
+/// Send media at `kbps` like a live source, a slice every 20 ms, for as long as `go_on`
+/// wants. It gets libsrt's limit after each slice.
+fn stream(transport: &SrtTransport, kbps: usize, mut go_on: impl FnMut(f64) -> bool) {
+    const SLICE_MS: usize = 20;
+    let slice = vec![0x47; kbps * SLICE_MS / 8];
+    let mut due = Instant::now();
+    loop {
+        assert_eq!(transport.send(&slice), Ok(slice.len()));
+        due += Duration::from_millis(SLICE_MS as u64);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        if !go_on(send_limit_kbps(transport)) {
+            return;
+        }
+    }
+}
+
+/// A passthrough camera that returns goes on with the connection of the black picture.
+/// libsrt then still kept to the black picture's rate until it had measured the camera:
+/// over a second of video queued up, and it took 6 s to catch up.
+#[test]
+fn without_a_floor_new_media_is_not_held_to_the_old_rate() {
+    const BLACK_KBPS: usize = 500;
+    const CAMERA_KBPS: usize = 12_000;
+    let listener = Listener::bind();
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    transport.set_input_rate_floor(BLACK_KBPS as u32);
+    transport
+        .start(&TransportConfig::loopback(listener.port))
+        .expect("connect to in-process listener");
+    let deadline = Instant::now() + BOUND;
+    stream(&transport, BLACK_KBPS, |limit| {
+        assert!(
+            Instant::now() < deadline,
+            "never measured the black picture"
+        );
+        limit > 2.0 * BLACK_KBPS as f64
+    });
+
+    transport.set_input_rate_floor(0);
+    let mut limits = Vec::new();
+    // Past the time without a limit, and one more second for libsrt's own measurement.
+    stream(&transport, CAMERA_KBPS, |limit| {
+        limits.push(limit);
+        limits.len() < 200
+    });
+
+    // libsrt takes a new floor with its next timer or ACK.
+    let held = limits[5..].iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        held > CAMERA_KBPS as f64 / 2.0,
+        "held to {held} kbps: {limits:?}"
+    );
+    let last = *limits.last().unwrap();
+    assert!(
+        last < 2.0 * CAMERA_KBPS as f64,
+        "libsrt no longer paces by what it measures: {last} kbps"
+    );
+    assert_eq!(live_floor(&transport), 0);
+}
+
+/// The time without a limit ends early with a new target, as when the next graph encodes
+/// again, and with a new connection, which has nothing old to forget.
+#[test]
+fn a_new_target_or_connection_ends_the_time_without_a_limit() {
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    let (kept, next) = (TestSock::new(), TestSock::new());
+    transport
+        .start_blocking(Arc::clone(&kept), || {})
+        .expect("the first connect");
+    for kbps in [0, 1_500, 0] {
+        transport.set_input_rate_floor(kbps);
+        assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    }
+    transport
+        .start_blocking(Arc::clone(&next), || {})
+        .expect("the next connect");
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+
+    let unlimited = UNLIMITED_KBPS;
+    assert_eq!(*kept.floors.lock(), [unlimited, 1_500, unlimited]);
+    assert!(next.floors.lock().is_empty());
+}
+
+/// A camera that returns again gets the whole time again, not what the last return left.
+#[test]
+fn every_return_gets_its_own_time_without_a_limit() {
+    let transport = SrtTransport::srtla_feed().expect("reaper thread must spawn");
+    let kept = TestSock::new();
+    transport
+        .start_blocking(Arc::clone(&kept), || {})
+        .expect("the connect");
+    transport.set_input_rate_floor(0);
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+
+    // Move the clock instead of waiting for the first time to run out.
+    let before = Instant::now().checked_sub(INPUT_MEASURED_AFTER).unwrap();
+    let began = transport.unlimited_since.lock().replace(before);
+    assert!(began.is_some(), "the first send starts the time");
+    assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    for kbps in [1_500, 0] {
+        transport.set_input_rate_floor(kbps);
+        assert_eq!(transport.send(&[0x47; 188]), Ok(188));
+    }
+
+    let unlimited = UNLIMITED_KBPS;
+    assert_eq!(*kept.floors.lock(), [unlimited, 0, 1_500, unlimited]);
+}
+
 /// Closing the socket under the slot stands in for a link that broke between two
 /// sends: the send reports it, as it would without a floor change, and the
 /// reconnect that replaces the socket applies the floor the broken one refused.

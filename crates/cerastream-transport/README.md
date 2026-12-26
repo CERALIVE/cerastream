@@ -113,12 +113,14 @@ option on a live socket from any other thread: libsrt deadlocks if an `srt_send`
 waiting on a full send buffer, and the stream never recovers. Until a floor is set a
 socket connects without one, and one that refuses it logs a warning and keeps its
 previous pacing. The engine sets it to the adaptive controller's current
-target: the ceiling at Start, then every target change (passthrough never sets
-it). With `SRTO_MAXBW=0` libsrt paces at 1.2 x max(floor, measured input rate):
-the floor keeps a low first measurement from queueing the frames that follow, a
-backlog the adaptive balancer reads as congestion, and following the target keeps
-retransmissions within the rate the controller allows. `send` segments the
-payload into `srt_send` chunks (1316 full / 1128 reduced — ceracoder's `-r`). `stats` reads
+target: the ceiling at Start, then every target change. Passthrough has no floor. When it
+takes over a connection the floor goes back to `0`, and for 2.5 s nothing limits the
+sending: what libsrt measured last was the picture before, often a black one, and it
+needs up to that long to measure the camera. With `SRTO_MAXBW=0` libsrt paces at
+1.2 x max(floor, measured input rate): the floor keeps a low first measurement from
+queueing the frames that follow, a backlog the adaptive balancer reads as congestion, and
+following the target keeps retransmissions within the rate the controller allows. `send`
+segments the payload into `srt_send` chunks (1316 full / 1128 reduced — ceracoder's `-r`). `stats` reads
 `srt_bstats(clear=1)` + the `SRTO_SNDDATA` send-buffer depth into [`TransportStats`].
 It also carries cumulative received ACK + NAK packets as internal peer-feedback
 metadata. Advancing feedback distinguishes active loss recovery from a silent peer;

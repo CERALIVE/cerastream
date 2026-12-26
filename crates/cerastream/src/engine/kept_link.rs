@@ -85,7 +85,7 @@ impl KeptLink {
         }
         session.transport = link.transport;
         if session.encoder.is_none() {
-            // Passthrough paces at what libsrt measures, not at the last encoder's rate.
+            // Passthrough paces at what libsrt measures of the camera, not at a rate from before.
             session.transport.set_input_rate_floor(0);
         }
         cerastream_core::jlog!(Info, "live change: going on with the open connection");
