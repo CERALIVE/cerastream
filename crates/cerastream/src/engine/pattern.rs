@@ -218,6 +218,12 @@ impl Pattern {
         elements.all(|element| element.current_state() == gst::State::Null)
     }
 
+    /// A failed PAUSED transition can leave locked children in READY. They
+    /// do not follow the parent back to NULL during a camera handoff.
+    pub(super) fn after_null(&self) -> bool {
+        self.is_closed() || self.close()
+    }
+
     /// After its input of the switch: these would wait for a frame in there.
     fn close(&self) -> bool {
         let mut closed = true;
