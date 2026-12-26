@@ -66,7 +66,9 @@ impl Engine {
     ) -> Option<StartParams> {
         let mut inner = self.inner.lock();
         let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
-        if !lost || !inner.rebuild.restoring || inner.rebuild.stood_in {
+        // A later handoff projects from the original settings again, even
+        // when the first stand-in was chosen inside build_or_replace.
+        if !lost || !inner.rebuild.restoring {
             return None;
         }
         let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)

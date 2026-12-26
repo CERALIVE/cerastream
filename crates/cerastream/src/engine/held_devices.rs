@@ -183,7 +183,7 @@ pub(super) struct Rebuild {
     pub(super) rerated: bool,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
-    /// Both rollback graphs, their handoff and picture proof share one start budget.
+    /// All rollback graphs, handoffs and picture proof share one start budget.
     pub(super) rollback_until: Option<Instant>,
     /// That restore found the camera of its passthrough or picture-in-picture gone, and runs
     /// what the live loss of that camera falls back to.

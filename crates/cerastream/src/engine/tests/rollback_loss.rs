@@ -45,6 +45,177 @@ fn at_open(engine: &Arc<Engine>, loss: fn()) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_drops_as_the_replacement_opens_it() {
+    if !in_own_process(module_path!(), "backup_drops_as_the_replacement_opens_it") {
+        return;
+    }
+    for mode in [Some("on"), None] {
+        for spare in [true, false] {
+            successive_losses(mode, spare).await;
+        }
+    }
+}
+
+async fn successive_losses(mode: Option<&str>, spare: bool) {
+    let fixture = Fixture::new();
+    let engine = stream(&fixture, mode).await;
+    if spare {
+        let other = plug("8-1", "8", "6", "K1L2M3N4O5", false);
+        discovery_lists(
+            &engine,
+            vec![
+                same_serial(C, "7-1"),
+                discovered("/dev/video6", "8-1", &other),
+            ],
+        );
+    }
+    let observer = Arc::clone(&engine);
+    let (sent, mut seen) = tokio::sync::oneshot::channel();
+    let (connected, mut final_deadline) = tokio::sync::oneshot::channel();
+    BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(move || {
+        let until = observer.inner.lock().rebuild.rollback_until.unwrap();
+        let mut bus = BUS.lock();
+        let bus = bus.as_mut().unwrap();
+        bus.on_ready = Some((bus.ready, Box::new(unplug_a)));
+        bus.on_connect = Some(Box::new(move || {
+            assert_eq!(observer.inner.lock().rebuild.rollback_until, Some(until));
+            // Synchronous READY barrier: no camera can open until this returns.
+            let mut bus = BUS.lock();
+            let bus = bus.as_mut().unwrap();
+            bus.on_ready = Some((
+                bus.ready,
+                Box::new(move || {
+                    unplug_c();
+                    sent.send(until).unwrap();
+                }),
+            ));
+            bus.on_connect = Some(Box::new(move || {
+                let deadline = observer.inner.lock().rebuild.rollback_until;
+                connected.send(deadline).unwrap();
+            }));
+        }));
+    }));
+    let change = serde_json::json!({ "resolution": "3840x2160" });
+    let reply = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .unwrap();
+    let until = seen.try_recv().expect("replacement reached READY");
+    assert_eq!(
+        (reply.phase, reply.state),
+        (ConfigChangePhase::Reverted, StreamState::Streaming),
+        "{mode:?} spare={spare}: {reply:?}"
+    );
+    assert!(Instant::now() < until);
+    assert_eq!(final_deadline.try_recv().unwrap(), Some(until));
+    if spare {
+        assert_eq!(on_air(&engine).1, "8-1");
+    } else {
+        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    }
+    assert!(engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .switch
+        .is_some());
+    assert!(waiting(&engine).0.contains(&A.to_string()));
+    assert!(waiting(&engine).0.contains(&C.to_string()));
+    if mode.is_some() {
+        plug("5-1", "5", "8", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial("/dev/video5", "5-1")]);
+        lost_together::settle(&engine);
+        engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+        run_queued(&engine).await;
+        assert_eq!(on_air(&engine).1, "5-1");
+        assert!(engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .passthrough_camera
+            .is_some());
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_drops_when_the_pick_was_already_gone_at_build() {
+    if !in_own_process(
+        module_path!(),
+        "backup_drops_when_the_pick_was_already_gone_at_build",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = stream(&fixture, Some("on")).await;
+    unplug_a();
+    at_open(&engine, unplug_c);
+    let change = serde_json::json!({ "resolution": "3840x2160" });
+    let reply = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .unwrap();
+    assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
+    assert_eq!(
+        (reply.phase, reply.state),
+        (ConfigChangePhase::Reverted, StreamState::Streaming),
+        "{reply:?}"
+    );
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_drops_before_or_after_the_replacement_open() {
+    if !in_own_process(
+        module_path!(),
+        "backup_drops_before_or_after_the_replacement_open",
+    ) {
+        return;
+    }
+    for playing in [false, true] {
+        let fixture = Fixture::new();
+        let engine = stream(&fixture, Some("on")).await;
+        let (entered, at_commit) = tokio::sync::oneshot::channel();
+        let (resume, held) = tokio::sync::oneshot::channel();
+        BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(move || {
+            unplug_a();
+            if !playing {
+                BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(unplug_c));
+            }
+        }));
+        if playing {
+            *engine.start_commit_barrier.lock() = Some((entered, held));
+        }
+        let loss = async {
+            if playing {
+                at_commit.await.unwrap();
+                assert_eq!(opened_ports().last(), Some(&Some("7-1")));
+                let camera = BUS.lock().as_ref().unwrap().last_open.upgrade().unwrap();
+                unplug_c();
+                gst::element_error!(camera, gst::ResourceError::Read, ("backup unplugged"));
+                resume.send(()).unwrap();
+            }
+        };
+        let change = serde_json::json!({ "resolution": "3840x2160" });
+        let undo = engine.change_config(serde_json::from_value(change).unwrap());
+        let (reply, ()) = tokio::join!(undo, loss);
+        let reply = reply.unwrap();
+        assert_eq!(
+            (reply.phase, reply.state),
+            (ConfigChangePhase::Reverted, StreamState::Streaming),
+            "{playing:?}: {reply:?}"
+        );
+        assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+        engine.stop(None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_rollback_loses_its_camera_at_open() {
     if !in_own_process(module_path!(), "encoded_rollback_loses_its_camera_at_open") {
         return;

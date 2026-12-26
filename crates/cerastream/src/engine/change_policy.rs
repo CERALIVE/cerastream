@@ -71,7 +71,7 @@ pub(crate) struct ChangeDeadlines {
 pub(crate) const MAX_TEARDOWNS: u64 = 3;
 
 /// Start budgets: the replacement and the single rollback. A camera loss
-/// can replace the rollback graph once, without restarting its clock.
+/// can replace the rollback graph without restarting its clock.
 pub(crate) const MAX_START_ATTEMPTS: u64 = 2;
 
 impl super::Engine {
