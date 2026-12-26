@@ -22,6 +22,8 @@ operator Stop interrupts camera work, including secondary preparation. A
 quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Keep the [secondary picture wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 interruptible and separate from automatic recovery.
+Preserve [layout recovery](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
+across encoder changes, frame rate changes and rollbacks.
 Persist applied live controls for Apply, rollback and camera recovery; never
 persist echoed requests or temporary standby clamps.
 

@@ -100,6 +100,10 @@ impl Engine {
         if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
             return false;
         }
+        // Only a new size can make the layout's secondary the permanent choice.
+        if next.composition.is_some() && base.resolution == next.resolution {
+            return true;
+        }
         let (backup, camera, stands_in) = {
             let inner = self.inner.lock();
             let cameras = inner.cameras();
