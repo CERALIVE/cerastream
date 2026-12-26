@@ -11,6 +11,46 @@ use cerastream_ipc::messages::ConfigChangePhase;
 
 const RENUMBERED: &str = "/dev/video5";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_proof_keeps_a_secondary_swapped_during_identity_lookup() {
+    if !in_own_process(
+        module_path!(),
+        "start_proof_keeps_a_secondary_swapped_during_identity_lookup",
+    ) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let cameras = swap_bench(root.path(), Some(BOUND)).await;
+    let engine = &cameras.engine;
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.active.clone_from(&cameras.primary.id);
+        session.produced.store(2, Ordering::Relaxed);
+        session.picture.emit(2);
+        session.liveness.record(1);
+        session.liveness.record(2);
+        engine
+            .known_good
+            .lock()
+            .propose(cameras.params.clone(), None);
+    }
+    let (entered, lookup) = oneshot::channel();
+    let (resume, held) = mpsc::channel();
+    *engine.identity_lookup_barrier.lock() = Some((entered, held));
+    let worker = Arc::clone(engine);
+    let proof = std::thread::spawn(move || worker.known_good_tick());
+    reached(lookup, "Start's camera identity lookup").await;
+    let result = swap_in(&cameras, A);
+    resume.send(()).unwrap();
+    joined(proof);
+    cameras.pipeline.set_state(gst::State::Null).unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+    let mut expected = cameras.params.clone();
+    expected.composition.as_mut().unwrap().secondary_input_id = A.into();
+    assert_eq!(engine.known_good_confirmed(), Some(expected));
+}
+
 /// A live layout whose second camera A stopped sending, and discovery's record of A.
 async fn second_camera_lost(root: &std::path::Path) -> (Cameras, DiscoveredDevice) {
     let cameras = swap_bench(root, Some(BOUND)).await;
