@@ -15,7 +15,8 @@
 //!     [`CatchUpRing::skip_to_live`] (§7.2).
 //!
 //! The control path preallocates the free list at session start and grows it
-//! when a live edit raises the ceiling (§6.1). Neither resets the cursors.
+//! when a live edit raises the ceiling (§6.1). Neither resets the cursors. A
+//! passthrough camera ignores that ceiling: see [`CatchUpRing::follow_camera`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,6 +77,7 @@ struct Retained {
 pub(crate) struct Pending {
     /// The chunk's sequence, quoted back to [`CatchUpRing::commit_sent`].
     pub(crate) seq: u64,
+    pub(crate) produced_ms: u64,
     /// Whether this chunk is the first after a discard/rewind and must carry the
     /// MPEG-TS `discontinuity_indicator`.
     pub(crate) discontinuous: bool,
@@ -99,6 +101,8 @@ pub(crate) struct RingStats {
 struct RingInner {
     capacity_bytes: u64,
     max_bitrate_bps: u64,
+    /// Set for passthrough, see [`CatchUpRing::follow_camera`].
+    camera_paced: bool,
     chunks: VecDeque<Retained>,
     free: Vec<Vec<u8>>,
     free_cap: usize,
@@ -116,6 +120,12 @@ struct RingInner {
     /// the deeper tier already replayed, and announce a second discontinuity for
     /// one outage.
     resume_floor_seq: u64,
+    /// Everything before this has been sent once, so a rewind repeats it.
+    replay_end_seq: u64,
+    /// Everything before this was held while there was no connection to send it on.
+    outage_end_seq: u64,
+    /// Media of the current outage aged out and is counted as a skip.
+    outage_counted: bool,
     /// Set by any discard or rewind; cleared when the chunk that carried the mark
     /// is committed — so one gap is marked exactly once however many chunks it
     /// swallowed.
@@ -173,6 +183,18 @@ impl RingInner {
             None => false,
         }
     }
+
+    fn has_fresh_media(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.chunks
+            .back()
+            .is_some_and(|newest| now_ms.saturating_sub(newest.produced_ms) <= window_ms)
+    }
+
+    fn backlog_is_stale(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.chunks
+            .get((self.sent_seq - self.head_seq) as usize)
+            .is_some_and(|oldest| now_ms.saturating_sub(oldest.produced_ms) > window_ms)
+    }
 }
 
 /// The bounded RAM catch-up ring (see the module note).
@@ -198,6 +220,7 @@ impl CatchUpRing {
             inner: Mutex::new(RingInner {
                 capacity_bytes,
                 max_bitrate_bps: 0,
+                camera_paced: false,
                 chunks: VecDeque::with_capacity(slots),
                 free,
                 free_cap: slots,
@@ -206,6 +229,9 @@ impl CatchUpRing {
                 next_seq: 0,
                 sent_seq: 0,
                 resume_floor_seq: 0,
+                replay_end_seq: 0,
+                outage_end_seq: 0,
+                outage_counted: false,
                 discontinuity_pending: false,
                 closed: false,
                 dropped_unsent: 0,
@@ -225,6 +251,16 @@ impl CatchUpRing {
         );
         ring.inner.get_mut().max_bitrate_bps = max_bitrate_bps;
         ring
+    }
+
+    /// Passthrough: the camera sets the rate and ignores the configured ceiling.
+    /// Bound the ring by its window instead, whatever the camera sends in it, up
+    /// to the absolute cap. Buffers beyond the initial free list are allocated as
+    /// media fills them, so memory follows the camera.
+    pub(crate) fn follow_camera(&self) {
+        let mut inner = self.inner.lock();
+        inner.camera_paced = true;
+        inner.capacity_bytes = RING_ABSOLUTE_CAP_BYTES;
     }
 
     /// Live edits are serialized by the session lock. Keep the largest budget
@@ -256,17 +292,26 @@ impl CatchUpRing {
     }
 
     /// Only scan on socket replacement. A lower ceiling cannot shorten the
-    /// margin for media already handed to the old socket at a higher rate.
+    /// margin for media already handed to the old socket at a higher rate. A
+    /// camera has no ceiling to go by, only the rate it really sent.
     pub(crate) fn rewind_bitrate_bps(&self) -> u64 {
         let inner = self.inner.lock();
-        inner
+        let mut replayable = inner
             .chunks
             .iter()
             .take_while(|chunk| chunk.seq < inner.sent_seq)
             .filter(|chunk| chunk.seq >= inner.resume_floor_seq)
-            .fold(inner.max_bitrate_bps, |rate, chunk| {
-                rate.max(chunk.ceiling_bps)
-            })
+            .peekable();
+        if inner.camera_paced {
+            let start_ms = replayable.peek().map_or(0, |chunk| chunk.produced_ms);
+            let (bytes, end_ms) = replayable.fold((0, start_ms), |(bytes, _), chunk| {
+                (bytes + chunk.bytes.len() as u64, chunk.produced_ms)
+            });
+            return bytes * 8_000 / end_ms.saturating_sub(start_ms).max(1);
+        }
+        replayable.fold(inner.max_bitrate_bps, |rate, chunk| {
+            rate.max(chunk.ceiling_bps)
+        })
     }
 
     pub(crate) fn capacity_bytes(&self) -> u64 {
@@ -335,6 +380,7 @@ impl CatchUpRing {
                 out.extend_from_slice(&chunk.bytes);
                 return Some(Pending {
                     seq: chunk.seq,
+                    produced_ms: chunk.produced_ms,
                     discontinuous: inner.discontinuity_pending || chunk.prefix_removed,
                 });
             }
@@ -350,6 +396,7 @@ impl CatchUpRing {
         let mut inner = self.inner.lock();
         if inner.sent_seq == seq {
             inner.sent_seq += 1;
+            inner.outage_counted = false;
             inner.discontinuity_pending = false;
         }
     }
@@ -384,12 +431,14 @@ impl CatchUpRing {
     /// what the window still holds; the first replayed chunk is marked.
     pub(crate) fn rewind(&self, chunks: usize) {
         let mut inner = self.inner.lock();
+        inner.outage_end_seq = inner.next_seq;
         let target = inner
             .sent_seq
             .saturating_sub(chunks as u64)
             .max(inner.head_seq)
             .max(inner.resume_floor_seq);
         if target < inner.sent_seq {
+            inner.replay_end_seq = inner.replay_end_seq.max(inner.sent_seq);
             inner.sent_seq = target;
             inner.discontinuity_pending = true;
             drop(inner);
@@ -397,30 +446,60 @@ impl CatchUpRing {
         }
     }
 
+    /// The span of the last `chunks` that were sent, in media time.
+    pub(crate) fn sent_span_ms(&self, chunks: usize) -> u64 {
+        let inner = self.inner.lock();
+        let end = (inner.sent_seq - inner.head_seq) as usize;
+        let mut sent = inner.chunks.range(end.saturating_sub(chunks)..end);
+        let first = sent.next();
+        let last = sent.next_back().or(first);
+        first.zip(last).map_or(0, |(first, last)| {
+            last.produced_ms.saturating_sub(first.produced_ms)
+        })
+    }
+
+    /// Worker side: nothing can be sent until the connection is replaced, so what
+    /// piles up now is an outage and no congestion (§6.5).
+    pub(crate) fn mark_outage(&self) {
+        let mut inner = self.inner.lock();
+        inner.outage_end_seq = inner.next_seq;
+    }
+
     /// [`Self::skip_to_live`]'s test WITHOUT its discard, so the worker can hand
     /// an aged backlog to a deeper tier instead of losing it. Asking
     /// `skip_to_live` is not an option: asking it is what destroys the backlog.
     pub(crate) fn backlog_aged(&self, now_ms: u64) -> bool {
-        let inner = self.inner.lock();
-        if inner.sent_seq >= inner.next_seq {
-            return false;
-        }
-        let index = (inner.sent_seq - inner.head_seq) as usize;
-        now_ms.saturating_sub(inner.chunks[index].produced_ms) > self.window_ms
+        self.inner.lock().backlog_is_stale(now_ms, self.window_ms)
     }
 
     /// Worker side, evaluated every iteration (§6.5): if the oldest UNSENT chunk
     /// is older than the window, abandon the whole backlog, mark the next live
-    /// chunk discontinuous, and resume live. ONE atomic operation on the deque —
+    /// chunk discontinuous, and resume live. Media held during an outage is no such
+    /// backlog while any of it is fresh. ONE atomic operation on the deque —
     /// there is no intermediate state in which it is half-cleared or the flag is
     /// set without the clear having happened.
     pub(crate) fn skip_to_live(&self, now_ms: u64) -> bool {
         let mut inner = self.inner.lock();
-        if inner.sent_seq >= inner.next_seq {
-            return false;
+        // Repeated media is no backlog and an outage is no congestion: pass over
+        // what is too old, or it takes what is still fresh down with it.
+        let end = if inner.has_fresh_media(now_ms, self.window_ms) {
+            inner.outage_end_seq
+        } else {
+            inner.replay_end_seq
+        };
+        let dropped = inner.dropped_unsent;
+        while inner.sent_seq < end && inner.backlog_is_stale(now_ms, self.window_ms) {
+            inner.dropped_unsent += u64::from(inner.sent_seq >= inner.replay_end_seq);
+            inner.sent_seq += 1;
+            inner.discontinuity_pending = true;
         }
-        let index = (inner.sent_seq - inner.head_seq) as usize;
-        if now_ms.saturating_sub(inner.chunks[index].produced_ms) <= self.window_ms {
+        // An outage is one skip, however long media keeps ageing out of it.
+        if inner.dropped_unsent > dropped && !inner.outage_counted {
+            inner.outage_counted = true;
+            inner.skip_to_live += 1;
+            return true;
+        }
+        if !inner.backlog_is_stale(now_ms, self.window_ms) {
             return false;
         }
         let abandoned = inner.next_seq - inner.sent_seq;

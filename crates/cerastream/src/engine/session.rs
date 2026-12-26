@@ -623,6 +623,7 @@ impl Engine {
         let reconnect_request = Arc::new(AtomicBool::new(false));
         let spool = self.build_spool()?;
         let egress = EgressHandles::for_start(params);
+        egress.ring.follow_camera();
         let produced = Arc::new(AtomicU64::new(0));
         attach_appsink(
             &appsink,

@@ -21,6 +21,9 @@ use crate::engine::STANDBY_LEG_ID;
 #[path = "delayed_pcr.rs"]
 mod delayed_pcr;
 
+#[path = "passthrough_break.rs"]
+mod passthrough_break;
+
 /// What the next `libuvch264src` delivers, by default 640x360 at 30 fps.
 struct Stand {
     raw_caps: Option<String>,

@@ -25,6 +25,8 @@ abandons expired content; a restart can happen with no egress discard at all.
 
 - **Unit:** one successful age-based discard decision, however many chunks it drops.
   An empty ring, an already-sent backlog or an age at/below the window is not a skip.
+  While the connection is down, the first unsent media that ages out is the skip; what
+  ages out after it belongs to the same one.
 - **Excluded:** producer capacity evictions, disk-spool drops, reconnect attempts,
   and receiver losses. One outage can cause several skips; a skip can happen before
   the link recovers. Multiplying the count by the window is not lost media duration.

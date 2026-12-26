@@ -33,9 +33,10 @@ use cerastream_transport::{Transport, TransportError};
 use crate::spool::DiskSpool;
 
 use super::buffering::drain_step;
-use super::catchup::CatchUpRing;
+use super::catchup::{window_ms, CatchUpRing};
 use super::egress_signals::{
-    resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
+    resume_rewind_chunks, LinkEdgeLog, ReplayPace, SendBufferDetector, RECONNECT_POLL_MS,
+    STATS_POLL_MS,
 };
 use super::encode::streaming_status;
 use super::pipeline::{egress_chunk_guarded, EgressOutcome};
@@ -276,6 +277,17 @@ impl EgressWorker {
         self.handles.ring.rewind(rewind);
     }
 
+    /// How long the next chunk of a replay still has to wait (ADR-0009 §6.3).
+    fn replay_wait_ms(&self, replay: &mut ReplayPace, produced_ms: u64) -> u64 {
+        // Stop cancels redials first, then waits for the tail.
+        if self.handles.reconnect_cancel.check().is_err() {
+            return 0;
+        }
+        let now_ms = self.ctx.now_ms();
+        let oldest_ms = now_ms.saturating_sub(window_ms(self.latency_ms));
+        replay.wait_ms(produced_ms, oldest_ms, now_ms)
+    }
+
     #[cfg(test)]
     pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
         self.send_pending(payload, None)
@@ -345,6 +357,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     let mut last_stats = Instant::now();
     let mut last_reconnect_poll = Instant::now();
     let mut resume_pending = None;
+    let mut replay = ReplayPace::default();
     // An episode stays open across many iterations: `reconnect_request` is a
     // one-shot edge that `reconnect_step` consumes, so the worker — not the flag —
     // is what remembers the episode still needs pumping.
@@ -466,6 +479,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     ..
                 })) => {
                     worker.rewind_after_replacement();
+                    replay = ReplayPace::start();
                     detector.rearm();
                     last_answer = None;
                     reconnecting = false;
@@ -496,6 +510,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             }
         }
         if blocked {
+            worker.handles.ring.mark_outage();
             thread::sleep(idle);
             continue;
         }
@@ -505,6 +520,8 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             if let Ok(stats) = worker.transport.stats() {
                 let depth = stats.send_buf_pkts.unwrap_or(0);
                 worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
+                let unacked_ms = worker.handles.ring.sent_span_ms(depth as usize);
+                replay.observe(stats.rtt_ms, unacked_ms);
                 if !detector.continuous_feedback(stats.peer_feedback_packets) {
                     last_answer = None;
                 }
@@ -559,6 +576,11 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         let Some(pending) = worker.handles.ring.next_unsent(&mut buf, idle) else {
             continue;
         };
+        let wait_ms = worker.replay_wait_ms(&mut replay, pending.produced_ms);
+        if wait_ms > 0 {
+            thread::sleep(idle.min(Duration::from_millis(wait_ms)));
+            continue;
+        }
         let marker = if pending.discontinuous {
             mark_chunk_discontinuous(&mut buf)
         } else {
