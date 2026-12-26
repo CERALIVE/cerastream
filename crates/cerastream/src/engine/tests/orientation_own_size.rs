@@ -1419,6 +1419,32 @@ async fn a_rate_that_no_camera_has_is_undone_while_the_picked_one_is_away() {
     }
 }
 
+/// The same with an automatic source, which asks the backup on air for exactly what is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_with_an_automatic_source() {
+    if isolated() {
+        let delta = json!({"pipeline":"auto","framerate":25});
+        a_rate_is_undone(ONLY_1080P, (1280, 720), true, delta).await;
+    }
+}
+
+/// The same with the picked camera alone on air, in a stream that adapted to a smaller backup which is lost by now.
+/// The stream still goes back to the size that is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_that_no_camera_has_is_undone_with_an_automatic_source_once_a_backup_is_lost() {
+    if isolated() {
+        let fixture = Fixture::new();
+        let (engine, both) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+        unplugged(&engine, "rear", &both);
+        assert_eq!(active(&engine), "front");
+        let delta = json!({"pipeline":"auto","framerate":25});
+        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Reverted);
+        assert_eq!(active(&engine), "front");
+        goes_back(&engine).await;
+        engine.stop(None).await.unwrap();
+    }
+}
+
 /// Only the picked camera has the rate, and it is away. The change is applied, and the stream goes back to
 /// that camera.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
