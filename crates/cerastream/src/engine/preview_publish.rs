@@ -375,6 +375,16 @@ pub(super) fn idle_camera(
 
 /// `device` with single rates for a range of them, and one mode for each width of a list.
 pub(super) fn spelled_out(device: &DiscoveredDevice) -> DiscoveredDevice {
+    device
+        .clone()
+        .with_caps_entries(expanded_entries(device, false))
+}
+
+/// Exact camera filters can also use range endpoints. Never round those to nearby presets.
+pub(super) fn expanded_entries(
+    device: &DiscoveredDevice,
+    keep_bounds: bool,
+) -> Vec<cerastream_core::sources::CapsEntry> {
     use super::capture::source_mode::{rate_value, FRAMERATES_DESCENDING};
 
     let mut entries = Vec::with_capacity(device.caps_entries.len());
@@ -382,12 +392,15 @@ pub(super) fn spelled_out(device: &DiscoveredDevice) -> DiscoveredDevice {
         if let Some(detail) = device.caps_details.get(&index) {
             if let (true, [min, max]) = (detail.rate_range, entry.framerates.as_slice()) {
                 let bounds = rate_value(min)..=rate_value(max);
-                entry.framerates = FRAMERATES_DESCENDING
+                if !keep_bounds {
+                    entry.framerates.clear();
+                }
+                let presets = FRAMERATES_DESCENDING
                     .iter()
                     .map(|fps| fps.fraction())
                     .filter(|rate| bounds.contains(&rate_value(rate)))
-                    .map(str::to_owned)
-                    .collect();
+                    .map(str::to_owned);
+                entry.framerates.extend(presets);
             }
             if !detail.widths.is_empty() {
                 for &width in &detail.widths {
@@ -399,7 +412,7 @@ pub(super) fn spelled_out(device: &DiscoveredDevice) -> DiscoveredDevice {
         }
         entries.push(entry);
     }
-    device.clone().with_caps_entries(entries)
+    entries
 }
 
 /// A saved hint can belong to a different camera. Only constrain axes the

@@ -217,6 +217,77 @@ fn a_camera_with_only_large_four_by_three_sizes_opens_at_the_nearest_rate() {
     }
 }
 
+fn backup_input(width: u32, height: u32, rates: &str) -> String {
+    gstreamer::init().unwrap();
+    let caps = format!("image/jpeg,width={width},height={height},framerate=(fraction){rates}");
+    let backup =
+        DiscoveredDevice::video("backup", "Backup").with_probed_caps(&caps.parse().unwrap());
+    let session = Overrides {
+        resolution: Some(Resolution::P720),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+    let build = CaptureLegBuild {
+        out_caps: "video/x-raw,format=I420,width=1280,height=720,framerate=30/1",
+        ..leg_build("chosen", &session)
+    };
+    let (overrides, _) = build.per_device(&backup);
+    let build = CaptureLegBuild {
+        overrides: &overrides,
+        ..build
+    };
+    let leg = capture_leg_spec(&build, &backup).unwrap();
+    leg.elements
+        .iter()
+        .find_map(|e| e.prop_value("caps"))
+        .expect("camera input filter")
+        .to_owned()
+}
+
+#[test]
+fn backup_input_uses_the_range_limit_below_all_presets() {
+    assert_eq!(
+        backup_input(1280, 720, "[5/1,20/1]"),
+        "image/jpeg,width=1280,height=720,framerate=20/1"
+    );
+    assert_eq!(
+        backup_input(1280, 720, "[5/1,24999/1000]"),
+        "image/jpeg,width=1280,height=720,framerate=24999/1000"
+    );
+}
+
+#[test]
+fn backup_input_never_borrows_a_rate_from_a_larger_size() {
+    let rates = "[5/1,20/1];image/jpeg,width=1920,height=1080,framerate=30/1";
+    assert_eq!(
+        backup_input(1280, 720, rates),
+        "image/jpeg,width=1280,height=720,framerate=20/1"
+    );
+}
+
+#[test]
+fn backup_input_uses_the_camera_size_at_a_rate_inside_the_range() {
+    assert_eq!(
+        backup_input(852, 480, "[5/1,60/1]"),
+        "image/jpeg,width=852,height=480,framerate=30/1"
+    );
+}
+
+#[test]
+fn backup_input_distinguishes_a_rate_range_from_a_list() {
+    for (rates, expected) in [
+        ("[5/1,60/1]", 30),
+        ("{5/1,60/1}", 5),
+        ("{5/1,30/1,60/1}", 30),
+    ] {
+        assert_eq!(
+            backup_input(1280, 720, rates),
+            format!("image/jpeg,width=1280,height=720,framerate={expected}/1"),
+            "{rates}"
+        );
+    }
+}
+
 fn built_session(engine: &Engine, selected: &str) -> Session {
     engine
         .build_session(&request(selected))
