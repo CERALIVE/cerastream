@@ -747,6 +747,40 @@ async fn a_backup_unplugged_just_before_a_start_keeps_no_other_one_closed() {
     }
 }
 
+/// A is passed through right after a Stop. C hangs, still plugged in and without a node, and a camera
+/// of another model has its number. The engine closed C a moment ago, so both are listed. A change that
+/// ends passthrough opens the new one, and waits for C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_opens_the_camera_that_has_the_number_of_a_closed_one() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_opens_the_camera_that_has_the_number_of_a_closed_one",
+    ) {
+        return;
+    }
+    for change in [Change::Apply, Change::Automatic] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, Some("on"), true).await;
+        // This record does not end during the test.
+        *engine.inner.lock().closed.lock() = Closed::new(vec![back(C, "7-1")]);
+        a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+        no_node(C);
+        discovery_lists(&engine, vec![third(C, "6")]);
+        recovery_pass(&engine);
+        if matches!(change, Change::Automatic) {
+            a_leaves_the_bus();
+            passthrough_fails(&engine).await;
+        } else {
+            let resize = serde_json::json!({ "resolution": "852x480" });
+            let resize = engine.change_config(serde_json::from_value(resize).unwrap());
+            resize.await.expect("the change runs");
+        }
+        let open = open_ports(&engine);
+        assert!(open.contains(&"usb:8-1".into()), "{change:?}: {open:?}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
 /// The transport cannot connect.
 struct Refusing;
 impl Transport for Refusing {

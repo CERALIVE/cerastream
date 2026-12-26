@@ -855,12 +855,16 @@ pub(crate) fn merge_held(
 
 /// `present` with the cameras in `known` put back. This engine had them open a moment
 /// ago, and discovery lists a camera again only about half a second after its close.
-/// Each is built once, under the ID the build was asked for.
+/// Each is built once, under the ID the build was asked for. If that is the ID of a camera that is
+/// not in `known` by now, it keeps the name it has in `present`.
 pub(super) fn put_back(
     present: Vec<DiscoveredDevice>,
     known: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
-    let mut cameras = merge_held(drop_renumbered(present, known), known);
+    let others = drop_renumbered(present.clone(), known);
+    let known = known.iter().filter(|camera| !taken(&others, camera));
+    let known: Vec<_> = known.cloned().collect();
+    let mut cameras = merge_held(drop_renumbered(present, &known), &known);
     cameras.sort_by(|left, right| left.id.cmp(&right.id));
     cameras
 }

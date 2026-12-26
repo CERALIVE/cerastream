@@ -2063,6 +2063,81 @@ async fn a_moved_camera_that_hung_is_on_air_again_although_its_backup_has_its_po
     }
 }
 
+/// A camera of another model is passed through, and is lost. Its backup hangs and is unplugged. One with
+/// the serial of that backup is plugged in first, so it counts as it. The backup is back at its own port
+/// before the next try, and covers. Passthrough resumes and is lost once more: each of the two is open,
+/// and the stream waits for the passed through camera only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_and_the_camera_taken_for_it_keep_their_places_beside_passthrough() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_and_the_camera_taken_for_it_keep_their_places_beside_passthrough",
+    ) {
+        return;
+    }
+    const FIRST: &str = "/dev/video5";
+    const OWN: &str = "/dev/video6";
+    let fixture = Fixture::new();
+    bench(fixture.root());
+    unplug("5-1");
+    plug("7-1", "7", "3", SERIAL, false);
+    let cameras = vec![same_serial(C, "7-1"), third(A_NOW, "6")];
+    let engine = Arc::new(engine_with(&fixture, cameras));
+    let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+    params.input_id = Some(A_NOW.into());
+    params.resolution = Some("852x480".into());
+    let started = engine.start(params.clone()).await;
+    started.expect("the Start passes the third one through");
+    engine.force_known_good(params);
+    assert_eq!(open_cameras(&engine).len(), 1, "it is passed through");
+
+    discovery_lists(&engine, vec![same_serial(C, "7-1")]);
+    a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));
+    unplug("8-1");
+    passthrough_fails(&engine).await;
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    let now = rebind_clock(&engine);
+    for _ in 0..60 {
+        recovery_pass(&engine);
+        *now.lock() += Duration::from_secs(1);
+    }
+    unplug("7-1");
+    plug("5-1", "5", "8", SERIAL, false);
+    let first = same_serial(FIRST, "5-1");
+    discovery_lists(&engine, vec![first.clone()]);
+    recovery_pass(&engine);
+    plug("7-1", "7", "9", SERIAL, false);
+    discovery_lists(&engine, vec![same_serial(OWN, "7-1"), first.clone()]);
+    recovery_pass(&engine);
+    assert_eq!(on_air(&engine), (OWN.into(), "7-1".into()));
+
+    discovery_lists(&engine, vec![third("/dev/video7", "9")]);
+    settle(&engine);
+    assert_eq!(on_air(&engine).1, "8-1");
+    engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(60));
+    run_queued(&engine).await;
+    assert_eq!(open_cameras(&engine).len(), 1, "passthrough is back");
+    let both = vec![same_serial(OWN, "7-1"), first];
+    discovery_lists(&engine, both.clone());
+    recovery_pass(&engine);
+
+    unplug("8-1");
+    passthrough_fails(&engine).await;
+    let open = |engine: &Engine| -> Vec<_> {
+        let mut ports: Vec<_> = open_cameras(engine).into_iter().map(|own| own.1).collect();
+        ports.sort();
+        ports
+    };
+    let mut rows = both;
+    rows.retain(|row| !open(&engine).contains(&row.physical_group_id));
+    discovery_lists(&engine, rows);
+    settle(&engine);
+    let ports = ["usb:5-1", "usb:7-1"].map(|port| Some(port.to_string()));
+    assert_eq!(open(&engine), ports);
+    assert_eq!(waiting(&engine).0.len(), 1, "{:?}", waiting(&engine).0);
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// The camera at 7-1 answers no try until the engine waits for half a minute between two.
 fn c_hangs(engine: &Engine, now: &Arc<parking_lot::Mutex<Instant>>) {
     a_on_the_bus(|units| units.retain(|unit| unit.port != "7-1"));

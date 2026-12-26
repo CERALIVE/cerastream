@@ -227,12 +227,15 @@ impl StreamCameras {
         let home = home.map(|place| place.id.clone());
         for place in graph.places {
             let own = self.place(&place.id);
-            let left = place.left;
+            let (left, seen, maybe) = (place.left, place.seen, place.maybe);
             next.add(place.id, place.identity, place.camera, place.state);
             let Some(place) = next.places.last_mut() else {
                 continue;
             };
             place.left = left;
+            // One beside a passed through camera is still where discovery saw it.
+            place.seen = seen;
+            place.maybe = maybe;
             if let Some(own) = own {
                 place.key = own.key;
                 place.picked_as.clone_from(&own.picked_as);
