@@ -20,6 +20,12 @@ choose from the current camera's modes, not the previous camera's choice.
 If every mode is larger or faster, the nearest one can take more capture
 bandwidth. No listed mode means the probe still decides readiness.
 
+After choosing a fallback, `best_own_mode` converts shortened V4L2 rates
+for the H.264 and H.265 plugin only. It recovers the nearest camera interval
+in 100 ns ticks. An interval within one tick of `24000/1001`, `30000/1001`
+or `60000/1001` gets that broadcast fraction. Other rates and MJPEG requests
+keep their original fractions. This does not change how modes are ranked.
+
 Rate selection first reads entries at the selected resolution. Listed
 rates use the same preset tolerance as the configuration (less than
 0.01 fps), so rounded fractions match 29.97 or 59.94 without admitting 30 or

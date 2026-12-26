@@ -1213,6 +1213,49 @@ fn standby_never_counts_as_a_live_capture_leg() {
 }
 
 #[test]
+fn composition_secondary_uses_plugin_fractions_only_for_compressed_usb_fallbacks() {
+    gstreamer::init().unwrap();
+    let session = Overrides {
+        resolution: Some(Resolution::P720),
+        framerate: Some(Framerate::F30),
+        ..Overrides::default()
+    };
+    let route = CaptureLegBuild {
+        selected: None,
+        ..leg_build("primary", &session)
+    };
+    for media in ["video/x-h264", "video/x-h265", "image/jpeg"] {
+        for (listed, plugin) in [
+            ("27021/1127", "24000/1001"),
+            ("2997/100", "30000/1001"),
+            ("30060/1003", "30000/1001"),
+            ("7013/117", "60000/1001"),
+            ("4975/83", "60000/1001"),
+            ("24/1", "24/1"),
+            ("30/1", "30/1"),
+            ("60/1", "60/1"),
+            ("10000000/333668", "10000000/333668"),
+        ] {
+            // The only size is larger than the stream, so no preset fits.
+            let device = camera("inset", media, Resolution::P1080, listed);
+            let build = route.secondary_build(&device);
+            let graph = capture_leg_spec(&build.leg_build(), &device).unwrap();
+            let rate = if media == "image/jpeg" {
+                listed
+            } else {
+                plugin
+            };
+            let caps = format!("{media},width=1920,height=1080,framerate={rate}");
+            assert_eq!(
+                graph.elements.iter().find_map(|e| e.prop_value("caps")),
+                Some(caps.as_str()),
+                "{media} listed {listed}"
+            );
+        }
+    }
+}
+
+#[test]
 fn composition_secondary_uses_the_default_size_with_or_without_orientation() {
     use super::session::resolve_session_encode_with_audio_backend;
     use cerastream_core::config::AudioBackend;
