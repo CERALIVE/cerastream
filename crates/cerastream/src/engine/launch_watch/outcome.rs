@@ -181,7 +181,7 @@ impl Engine {
                 };
                 let expired = now >= deadline && stalled && !strict;
                 notices.extend(session.choose_survivor(now, &mut edits, expired));
-                (notices, deadline)
+                (notices, inner.rebuild.limit(deadline))
             };
             edits.run(Some(&self.kept_capture), Some((&self.inner, path)));
             for event in notices {
