@@ -22,6 +22,8 @@ static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 static REAR_RATE: OnceLock<u32> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
 static OWN: OnceLock<&[(u32, u32)]> = OnceLock::new();
+/// A size that it lacks for now, because its port is too slow.
+static TOO_FAST: parking_lot::Mutex<Option<(u32, u32)>> = parking_lot::Mutex::new(None);
 /// One more mode of that camera, at a frame rate that cannot be set.
 static ODD: OnceLock<(u32, u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
@@ -33,8 +35,10 @@ fn rate_of(id: &str) -> u32 {
 
 pub(super) fn native(id: &str) -> String {
     if let Some(sizes) = OWN.get().filter(|_| id != "rear" || REAR.get().is_none()) {
+        let too_fast = *TOO_FAST.lock();
         return sizes
             .iter()
+            .filter(|size| too_fast != Some(**size))
             .map(|(w, h)| format!("image/jpeg,width={w},height={h},framerate=30/1"))
             .chain(
                 ODD.get().map(|(w, h, fps)| {

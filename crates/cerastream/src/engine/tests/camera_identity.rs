@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::passthrough_start::uvc_start;
-use super::recorded_camera::{record, replaying, Recording, TICK};
+use super::recorded_camera::{keep_sizes, record, replaying, Recording, TICK};
 use super::*;
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry};
@@ -81,6 +81,8 @@ struct Bus {
     built: usize,
     on_open: Option<Hook>,
     fault: Option<replug_start::Fault>,
+    /// The only sizes of the camera on A's port, which refuses every other one.
+    sizes_of_a: Option<&'static [(u32, u32)]>,
     /// Runs once, when the camera of this open (by index) closes.
     on_close: Option<(usize, Hook)>,
     /// Runs once, when this camera element (by index) is built: after the last
@@ -580,6 +582,10 @@ mod camera {
                         );
                         return Err(gst::StateChangeError);
                     }
+                }
+                let sizes = BUS.lock().as_ref().unwrap().sizes_of_a;
+                if let Some(sizes) = sizes.filter(|_| port == Some("5-1")) {
+                    keep_sizes(self.obj().upcast_ref(), sizes);
                 }
                 *self.open.lock() = Some(open);
             }
