@@ -79,12 +79,13 @@ impl Session {
     /// The graph runs from now on, and its pick can lack what is set, as after a change that only a backup
     /// can play. Then the pick only stands in, also if it is away: once it is back, the settings can name
     /// it by an old number, but its place tells. One that opened in exactly what is set has it, whatever
-    /// it lists. What the operator switched to counts until the size changes.
+    /// it lists. What the operator switched to counts until the size changes, or a layout is set, so it
+    /// `counts_no_more`. The `named` cameras are those that the change picks, which counts as much.
     ///
     /// A stream that `adapted` to a backup runs in that one's mode, which tells nothing about a pick that
     /// is away.
-    pub(super) fn mark_stand_in(&mut self, resized: bool, adapted: bool) {
-        if resized {
+    pub(super) fn mark_stand_in(&mut self, counts_no_more: bool, adapted: bool, named: &[String]) {
+        if counts_no_more {
             self.cameras.forget_switch();
         }
         let pick = self.cameras.pick();
@@ -98,7 +99,9 @@ impl Session {
             let has_it = pick.is_open() && own.selected == Some(id.as_str());
             !has_it && own.lacks_the_mode(camera)
         });
-        if lacks {
+        if lacks && named.contains(&id) {
+            self.cameras.wants_as_it_is(&id);
+        } else if lacks {
             self.cameras.set_stands_in(&id);
         }
     }
@@ -186,11 +189,27 @@ impl Engine {
         self.may_pass_through(&resumed, &resolved)
     }
 
-    /// Whether the picked `camera`, which refused what is set, was open in a mode of its own already. It
-    /// is opened like that again if it was on air, because a change that leaves the size alone must not
-    /// cost its picture. That can be a backup too: a change of the source asks the camera on air. One that
-    /// was open beside a backup is needed if no other camera is in `legs`.
-    pub(super) fn opens_as_before(
+    /// The selected one of the `cameras`, if it refused what is set and is opened in a mode of its own
+    /// instead: it is not in `legs`, and it is wanted as it is.
+    pub(super) fn opens_in_its_own_mode<'a>(
+        &self,
+        build: &CaptureLegBuild,
+        cameras: &'a [DiscoveredDevice],
+        legs: &[Leg],
+    ) -> Option<&'a DiscoveredDevice> {
+        let is_selected = |own: &&DiscoveredDevice| build.selected == Some(own.id.as_str());
+        let camera = cameras.iter().find(is_selected)?;
+        let refused = legs.iter().all(|leg| leg.id != camera.id) && build.lacks_the_mode(camera);
+        let is_wanted =
+            || self.keeps_its_own_mode(build, camera, legs) || self.names_the_pick(camera, cameras);
+        (refused && is_wanted()).then_some(camera)
+    }
+
+    /// Whether `camera` was open in a mode of its own already. It is opened like that again if it was on
+    /// air, because a change that leaves the size alone must not cost its picture. That can be a backup
+    /// too: a change of the source asks the camera on air. One that was open beside a backup is needed if
+    /// no other camera is in `legs`.
+    fn keeps_its_own_mode(
         &self,
         build: &CaptureLegBuild,
         camera: &DiscoveredDevice,
@@ -201,13 +220,26 @@ impl Engine {
             return false;
         };
         let was = inner.rebuild.cameras.place(&camera.id);
-        build.selected == Some(camera.id.as_str())
-            && legs.iter().all(|leg| leg.id != camera.id)
-            && before.resolution == build.overrides.resolution
+        before.resolution == build.overrides.resolution
             && build.with(before).lacks_the_mode(camera)
-            && build.lacks_the_mode(camera)
             && was.is_some_and(Place::is_open)
             && (legs.is_empty() || inner.rebuild.on_air.as_ref() == Some(&camera.id))
+    }
+
+    /// Whether the change that runs names `camera`, one of the `cameras`, and that is the stream's pick. It
+    /// can be back under a number that the stream does not know yet.
+    fn names_the_pick(&self, camera: &DiscoveredDevice, cameras: &[DiscoveredDevice]) -> bool {
+        let known = {
+            let inner = self.inner.lock();
+            if !inner.rebuild.named().contains(&camera.id) {
+                return false;
+            }
+            inner.rebuild.cameras.clone()
+        };
+        let mut places = cameras.iter().zip(known.fill(cameras));
+        let own = places.find(|(row, _)| row.id == camera.id);
+        own.and_then(|(_, place)| place)
+            .is_some_and(|place| known.is_pick(place.id()))
     }
 
     /// Refuses a change to a size or a frame rate that neither the operator's camera nor an open backup
@@ -215,7 +247,7 @@ impl Engine {
     /// sends, and the operator's camera would lose its place to a backup for nothing. That camera is the
     /// one the change names, or else the stream's pick, also while a backup is on air. The camera that
     /// was asked for exactly what is set has it, whatever it lists. Every other one was opened in a mode
-    /// of its own.
+    /// of its own, and so was the operator's camera if it `stands_in`.
     pub(super) fn refuse_what_no_camera_has(
         &self,
         origin: StartOrigin,
@@ -223,6 +255,7 @@ impl Engine {
         build: &CaptureLegBuild,
         cameras: &[DiscoveredDevice],
         legs: &[Leg],
+        stands_in: Option<&String>,
     ) -> Result<(), EngineError> {
         let inner = self.inner.lock();
         let rebuild = &inner.rebuild;
@@ -235,7 +268,7 @@ impl Engine {
         };
         let backup = |leg: &Leg| {
             let own = known(&leg.id);
-            own.filter(|_| build.selected != Some(leg.id.as_str()))
+            own.filter(|_| build.selected != Some(leg.id.as_str()) || stands_in == Some(&leg.id))
         };
         let open = legs.iter().filter(|leg| leg.is_capture);
         // `None` if one of them is not known, or was asked for exactly what is set.

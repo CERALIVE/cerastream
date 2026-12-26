@@ -200,6 +200,14 @@ pub(super) struct Rebuild {
 }
 
 impl Rebuild {
+    /// The cameras that the change names, unless it is being undone.
+    pub(super) fn named(&self) -> &[String] {
+        if self.restoring {
+            return &[];
+        }
+        &self.picked
+    }
+
     /// For the stream that takes the place of the one `inner` has.
     pub(super) fn replacing(inner: &Inner) -> Self {
         let Some(session) = &inner.session else {
@@ -405,9 +413,13 @@ impl Inner {
         };
         let graph = std::mem::take(&mut session.cameras);
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
-        session.mark_stand_in(self.resizing(), self.rebuild.adapted);
-        let waits = self.rebuild.stands_in && !self.rebuild.adapted;
-        if waits && !self.stands_in_for_one_camera() {
+        let rebuild = &self.rebuild;
+        let waits = rebuild.stands_in && !rebuild.adapted;
+        // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
+        let for_layout = waits && !self.stands_in_for_one_camera();
+        let named = if for_layout { &[] } else { rebuild.named() };
+        session.mark_stand_in(self.resizing() || for_layout, rebuild.adapted, named);
+        if for_layout {
             session.ask_as_the_layout();
         }
         // A stream that adapted to a backup can have opened the pick again.
