@@ -77,8 +77,17 @@ If both hold, the leg is the SRT one described below, under the id `rtmp_localho
 pipeline `rtmp`. H.264 costs one more short connection to the gateway, 15 to 100 ms on a
 workstation, and is then read exactly as before.
 
-A publisher that comes after the question, but within the 5 s of Start, is still read over
-RTMP. For H.265 that Start fails as it always did, and the next one succeeds.
+**A publisher that comes while Start waits.** Nobody publishes yet, so the graph gets the RTMP
+reader, which dials every 250 ms. H.264 is served there as soon as it comes. H.265 is not: the
+reader takes a program without video as a refusal and dials again. After every refusal
+`engine/network/late_h265.rs` asks the gateway over SRT, beside the reader. Once it lists
+H.265, the SRT leg takes the place of the RTMP reader in the same graph. Nothing had come from
+that reader, so microphones and the connection to the relay stay as they are. The first
+picture then has 3 s more, but Start always answers within 9 s, because CeraUI waits 10 s. The
+short read for Match feed does the same within its own 4.85 s.
+
+Outside that wait nothing asks. A publisher that comes after Start has failed needs a new Start,
+with H.264 as with H.265.
 
 ### When an SRT publisher leaves [EXISTS; host-verified, not yet run on a board]
 

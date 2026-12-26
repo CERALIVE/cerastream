@@ -557,7 +557,6 @@ impl Engine {
             return Err(self.fail_built(error, session, launch).await);
         }
 
-        let video_due = Instant::now() + Duration::from_secs(5);
         let restoring =
             origin == StartOrigin::Internal && self.inner.lock().rate_adapt_restore_pending;
         let strict = camera_origin == StartOrigin::Operator || restoring;
@@ -586,13 +585,14 @@ impl Engine {
             .await?;
             let refusable = launch == Launch::Apply && !self.inner.lock().rebuild.restoring;
             pattern_notice = session.start_pattern(refusable, &cancelled).await?;
-            self.wait_for_program(&mut session, launch, due, &cancelled)
+            self.wait_for_publisher(&mut session, launch, due, requested, &cancelled)
                 .await
         }
         .await;
-        if let Err(e) = request {
-            return Err(self.fail_built(e, session, launch).await);
-        }
+        let video_due = match request {
+            Ok(due) => due,
+            Err(e) => return Err(self.fail_built(e, session, launch).await),
+        };
         if cancelled() {
             self.retire_failed_start(session, launch);
             return Err(EngineError::StartCancelled);

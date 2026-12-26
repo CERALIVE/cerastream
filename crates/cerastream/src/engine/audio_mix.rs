@@ -33,7 +33,7 @@ use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
 use super::encode::{link, make, property_error, set_audio_delay_signed};
 use super::mic_routes::BoundAudio;
-use super::network::resolve_network_audio_branch;
+use super::network::{resolve_network_audio_branch, NetworkAudioBranch};
 use super::{Engine, AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 use crate::audio::{resolve_audio_plan, AudioAction, AudioActuator, AudioLeg, AudioPlan};
 
@@ -779,11 +779,22 @@ fn build_embedded_switch(pipeline: &gst::Pipeline) -> Result<gst::Element, Engin
     Ok(switch)
 }
 
-/// Feed the program from the SRT input's sound, with silence whenever it has none.
 pub(super) fn attach_srt_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     audio: Option<&AudioConfig>,
+    srt: &mut super::network::standby::SrtLeg,
+) -> Result<(), EngineError> {
+    let branch = resolve_network_audio_branch(audio);
+    feed_srt_audio(pipeline, mux, &branch, initial_audio_delay_ms(audio), srt)
+}
+
+/// Feed the program from the SRT input's sound, with silence whenever it has none.
+pub(super) fn feed_srt_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    branch: &NetworkAudioBranch,
+    delay_ms: i32,
     srt: &mut super::network::standby::SrtLeg,
 ) -> Result<(), EngineError> {
     if !srt.takes_audio() {
@@ -791,9 +802,9 @@ pub(super) fn attach_srt_audio(
     }
     if pipeline.by_name("a_in_embedded_head").is_none() {
         let switch = build_embedded_switch(pipeline)?;
-        let (encoder, parser) = make_audio_encode_pair(&resolve_network_audio_branch(audio))?;
+        let (encoder, parser) = make_audio_encode_pair(branch)?;
         super::audio::build_program_audio_tail(pipeline, mux, &switch, &encoder, &parser)?;
-        set_audio_delay_signed(pipeline, initial_audio_delay_ms(audio))?;
+        set_audio_delay_signed(pipeline, delay_ms)?;
     }
     let missing = || EngineError::Internal("embedded audio switch is missing".into());
     let switch = pipeline

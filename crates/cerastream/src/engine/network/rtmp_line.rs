@@ -42,6 +42,10 @@ impl Line {
             state: Mutex::new(State::Free),
         });
         source.set_property("host", &line.name);
+        // A connection can still be made after everybody else has let go of the line. The open
+        // request holds the source, and the source holds the line, which ends that one too.
+        let last = Arc::clone(&line);
+        source.add_weak_ref_notify(move || drop(last));
         let mut lines = LINES.lock();
         lines.retain(|line| line.strong_count() > 0);
         lines.push(Arc::downgrade(&line));

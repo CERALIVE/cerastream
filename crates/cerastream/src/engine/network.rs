@@ -11,7 +11,7 @@ use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::{self, AudioCodec, ElementSpec, SourceKind};
-use cerastream_core::sources::{srt_ingest_uri, InputKind};
+use cerastream_core::sources::{srt_ingest_uri, InputKind, SRT_INGEST_DEFAULT_PORT};
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 use cerastream_hal::platform::{Provider, Slot};
 use cerastream_ipc::error::EngineError;
@@ -26,6 +26,7 @@ use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
 pub(in crate::engine) mod gateway;
+pub(in crate::engine) mod late_h265;
 pub(in crate::engine) mod paced_reader;
 #[cfg(test)]
 #[path = "tests/rtmp_ingest.rs"]
@@ -169,10 +170,8 @@ fn rtmp_source() -> Result<gst::Element, EngineError> {
 
 /// This graph is given up: its RTMP reader must not dial again while it is taken down.
 pub(super) fn stop_redials(pipeline: &gst::Pipeline) {
-    for element in pipeline.children() {
-        if let Ok(reader) = element.downcast::<rtmp_reader::RtmpReader>() {
-            reader.retire();
-        }
+    if let Some(reader) = rtmp_reader::reader_of(pipeline) {
+        reader.retire();
     }
 }
 
@@ -460,18 +459,19 @@ pub(crate) fn splice_network_leg(
     codec_cell: Option<Arc<NetworkCodecCell>>,
     plan: PlatformPlan,
 ) -> Result<(gst::Pad, Option<standby::SrtLeg>), EngineError> {
+    let id = id.as_str().to_string();
+    let srt_input = |port| srt_unit::SrtInput {
+        port,
+        plan,
+        audio: audio.is_some(),
+        codec: codec_cell.clone(),
+        #[cfg(test)]
+        refuse_start: Arc::default(),
+    };
     if let InputKind::SrtIngest { port } = kind {
         let (video, switch_pad, rate) =
             build_network_video_branch(pipeline, switch, caps, index, plan)?;
-        let input = srt_unit::SrtInput {
-            port: *port,
-            plan,
-            audio: audio.is_some(),
-            codec: codec_cell,
-            #[cfg(test)]
-            refuse_start: Arc::default(),
-        };
-        let id = id.as_str().to_string();
+        let input = srt_input(*port);
         let srt = standby::SrtLeg::splice(pipeline, switch, id, input, video, rate)?;
         return Ok((switch_pad, Some(srt)));
     }
@@ -484,8 +484,21 @@ pub(crate) fn splice_network_leg(
     }
     link(&source, &demux)?;
 
-    let (video_head, switch_pad, _) =
+    let (video_head, switch_pad, rate) =
         build_network_video_branch(pipeline, switch, caps, index, plan)?;
+    if let Some(reader) = source.downcast_ref::<rtmp_reader::RtmpReader>() {
+        reader.keep_instead(late_h265::Instead {
+            id,
+            input: srt_input(SRT_INGEST_DEFAULT_PORT),
+            demux: demux.clone(),
+            switch: switch.clone(),
+            mux: mux.clone(),
+            video: video_head.clone(),
+            rate,
+            audio,
+            audio_delay_ms: Arc::clone(&audio_delay_ms),
+        });
+    }
 
     let pipeline_weak = pipeline.downgrade();
     let mux = mux.clone();

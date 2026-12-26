@@ -6,6 +6,9 @@
 //! ends the attempts: `stop_redials` in `network` calls off the next one as soon as the
 //! graph is given up, before it is taken down.
 //!
+//! A program without video for this reader is no better than none, so that ends in a redial
+//! as well. `late_h265` finds out what it is.
+//!
 //! A gateway that refuses the connection itself is a fault, and is still reported.
 //!
 //! Never `rtmpsrc` here. To end a read, it closes its librtmp session on the thread that
@@ -14,7 +17,7 @@
 //! not end, and a Stop waits for it. `rtmp2src` ends its reads under a lock. It does lose a
 //! connection that is not answered yet, so this bin hangs up first: see `rtmp_line`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -23,6 +26,8 @@ use gstreamer::{self as gst, glib, prelude::*, subclass::prelude::*};
 use gstreamer_base::{prelude::*, BaseSrc};
 use parking_lot::Mutex;
 
+use super::gateway::lists_no_video;
+use super::late_h265::Instead;
 use super::rtmp_line::Line;
 
 /// Short, because the first keyframe has to arrive within the same Start as well.
@@ -34,6 +39,9 @@ mod imp {
     #[derive(Default)]
     pub struct RtmpReader {
         pub(super) served: AtomicBool,
+        /// How often the gateway had nothing for it.
+        pub(super) refused: AtomicUsize,
+        pub(super) instead: Mutex<Option<Instead>>,
         told: AtomicBool,
         pub(super) retired: Mutex<bool>,
         pub(super) line: OnceLock<Arc<Line>>,
@@ -110,8 +118,13 @@ impl RtmpReader {
             gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
             move |pad, info| {
                 let Some(event) = info.event() else {
-                    if let Some(reader) = owner.upgrade() {
-                        reader.imp().served.store(true, Ordering::Release);
+                    let first = info.buffer().and_then(|first| first.map_readable().ok());
+                    if first.is_some_and(|first| lists_no_video(&first)) {
+                        info.flow_res = Err(gst::FlowError::Eos);
+                        return gst::PadProbeReturn::Handled;
+                    }
+                    if owner.upgrade().is_some_and(|reader| !reader.serve()) {
+                        return gst::PadProbeReturn::Drop;
                     }
                     // `rtmp2src` ends the connection of a stream it plays by itself.
                     line.free();
@@ -119,6 +132,9 @@ impl RtmpReader {
                 };
                 if event.type_() != gst::EventType::Eos {
                     return gst::PadProbeReturn::Ok;
+                }
+                if let Some(reader) = owner.upgrade() {
+                    reader.imp().refused.fetch_add(1, Ordering::AcqRel);
                 }
                 redial(pad, owner.clone(), Arc::clone(&line));
                 gst::PadProbeReturn::Drop
@@ -132,10 +148,40 @@ impl RtmpReader {
         Ok(reader)
     }
 
-    /// No attempt starts after this returns. One that is under way goes on.
+    /// No attempt starts after this returns. One that is under way goes on, but nothing
+    /// comes through any more unless something already did.
     pub(super) fn retire(&self) {
         *self.imp().retired.lock() = true;
     }
+
+    fn serve(&self) -> bool {
+        let retired = self.imp().retired.lock();
+        if !*retired {
+            self.imp().served.store(true, Ordering::Release);
+        }
+        !*retired
+    }
+
+    pub(super) fn served(&self) -> bool {
+        self.imp().served.load(Ordering::Acquire)
+    }
+
+    pub(super) fn refused(&self) -> usize {
+        self.imp().refused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn keep_instead(&self, instead: Instead) {
+        *self.imp().instead.lock() = Some(instead);
+    }
+
+    pub(super) fn take_instead(&self) -> Option<Instead> {
+        self.imp().instead.lock().take()
+    }
+}
+
+pub(super) fn reader_of(pipeline: &gst::Pipeline) -> Option<RtmpReader> {
+    let mut elements = pipeline.children().into_iter();
+    elements.find_map(|element| element.downcast().ok())
 }
 
 /// Only a source that starts anew connects again. Nothing here waits for the gateway, so

@@ -24,8 +24,11 @@ use super::{drain, rtmp_line::Line, rtmp_source, srt_source};
 /// The gateway runs on this machine and lists its tracks before it sends any media.
 const LIST_WAIT: Duration = Duration::from_secs(1);
 /// Over SRT, a program without sound starts with its next keyframe.
-const KEYFRAME_WAIT: Duration = Duration::from_secs(3);
+pub(super) const KEYFRAME_WAIT: Duration = Duration::from_secs(3);
 const SLICE: Duration = Duration::from_millis(20);
+pub(in crate::engine) const OVER_SRT: InputKind = InputKind::SrtIngest {
+    port: SRT_INGEST_DEFAULT_PORT,
+};
 
 /// What a graph for `asked` has to read. If the gateway does not answer, that is `asked`,
 /// and the graph reports what is wrong.
@@ -42,9 +45,16 @@ pub(in crate::engine) fn reader_for(
         return Ok(asked);
     }
     cerastream_core::jlog!(Info, "RTMP input is H.265, reading it over SRT");
-    Ok(InputKind::SrtIngest {
-        port: SRT_INGEST_DEFAULT_PORT,
-    })
+    Ok(OVER_SRT)
+}
+
+/// Whether it has H.265 for a graph that is waiting already. `over` ends the question.
+pub(super) fn h265_over_srt(over: Arc<ReconnectCancel>) -> Result<bool, EngineError> {
+    let gateway = Gateway {
+        owner: None,
+        cancel: Some(over),
+    };
+    gateway.has_h265_over_srt()
 }
 
 struct Gateway<'a> {
@@ -151,7 +161,7 @@ fn failed(bus: Option<&gst::Bus>) -> bool {
 }
 
 /// Whether `onMetaData` names codec 0 for the video: the program has none for this reader.
-fn lists_no_video(message: &[u8]) -> bool {
+pub(super) fn lists_no_video(message: &[u8]) -> bool {
     // The name of an AMF0 property, then type 0 for a number, then its 8 bytes.
     const VIDEO: &[u8] = b"videocodecid\0";
     let value = message
