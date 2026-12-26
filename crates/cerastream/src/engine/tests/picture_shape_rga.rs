@@ -71,6 +71,41 @@ mod imp {
         }
     }
 
+    #[derive(Default)]
+    pub struct Decoder;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Decoder {
+        const NAME: &'static str = "CeraJpegDecoder";
+        type Type = super::Decoder;
+        type ParentType = gst::Element;
+    }
+
+    impl ObjectImpl for Decoder {}
+    impl GstObjectImpl for Decoder {}
+    impl ElementImpl for Decoder {
+        fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+            static META: OnceLock<gst::subclass::ElementMetadata> = OnceLock::new();
+            Some(META.get_or_init(|| {
+                gst::subclass::ElementMetadata::new(
+                    "JPEG fixture",
+                    "Codec/Decoder/Image/Hardware",
+                    "Stands in for the hardware decoder",
+                    "CeraLive",
+                )
+            }))
+        }
+
+        fn pad_templates() -> &'static [gst::PadTemplate] {
+            static SINK: OnceLock<Vec<gst::PadTemplate>> = OnceLock::new();
+            SINK.get_or_init(|| {
+                let caps = gst::Caps::new_empty_simple("image/jpeg");
+                let (sink, always) = (gst::PadDirection::Sink, gst::PadPresence::Always);
+                vec![gst::PadTemplate::new("sink", sink, always, &caps).unwrap()]
+            })
+        }
+    }
+
     #[glib::object_subclass]
     impl ObjectSubclass for Converter {
         const NAME: &'static str = "CeraFitConverter";
@@ -115,6 +150,84 @@ glib::wrapper! {
 
 glib::wrapper! {
     pub struct Legacy(ObjectSubclass<imp::Legacy>) @extends gst::Element, gst::Object;
+}
+
+glib::wrapper! {
+    pub struct Decoder(ObjectSubclass<imp::Decoder>) @extends gst::Element, gst::Object;
+}
+
+/// Without bars the picture would be stretched, so the camera is asked for the size that is
+/// set, and refuses it.
+#[test]
+fn a_camera_with_only_four_by_three_sizes_needs_a_converter_that_adds_bars() {
+    use crate::engine::capture::{capture_leg_spec, orientation, CaptureIntent, CaptureLegBuild};
+    use cerastream_core::sources::{CapsEntry, DiscoveredDevice};
+    const CASE: &str = "CERASTREAM_BARS_TRIAL";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["legacy", "fit"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{case}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
+    gst::init().unwrap();
+    let fit = case == "fit";
+    let converter = if fit {
+        Converter::static_type()
+    } else {
+        Legacy::static_type()
+    };
+    for (factory, class) in [
+        ("rgaconvert", converter),
+        ("mppjpegdec", Decoder::static_type()),
+    ] {
+        gst::Element::register(None, factory, gst::Rank::PRIMARY, class).unwrap();
+    }
+    let camera = DiscoveredDevice::video("front", "front").with_caps_entries(vec![CapsEntry::new(
+        "image/jpeg",
+    )
+    .dims(1440, 1080)
+    .framerate("30/1")]);
+    let params = serde_json::from_value(serde_json::json!({
+        "pipeline":"usb_mjpeg","input_id":"front","resolution":"1920x1080","framerate":30,
+        "srt":{"host":"127.0.0.1","port":9000,"latency_ms":200},
+        "bitrate":{"min_bitrate":500,"max_bitrate":3000}
+    }))
+    .unwrap();
+    let mut requested = crate::engine::session::resolve_overrides(&params).unwrap();
+    let planned =
+        orientation::configure(HardwareKind::Rk3588, &params, Some(&camera), &mut requested)
+            .unwrap();
+    let build = CaptureLegBuild {
+        out_caps: &leg_output_caps(&output(), HardwareKind::Rk3588),
+        intent: CaptureIntent::Explicit(graph::SourceKind::UsbMjpeg),
+        selected: Some("front"),
+        overrides: &requested,
+        plan: PlatformPlan::new(HardwareKind::Rk3588),
+        video: graph::VideoCodec::H264,
+        input_mode: None,
+    };
+    let leg = capture_leg_spec(&build, &camera).unwrap();
+    let asked = leg.elements.iter().find_map(|e| e.prop_value("caps"));
+    let width = if fit { 1440 } else { 1920 };
+    assert_eq!(
+        asked,
+        Some(format!("image/jpeg,width={width},height=1080,framerate=30/1").as_str())
+    );
+    assert_eq!(planned.map(|mode| mode.size), fit.then_some((1440, 1080)));
 }
 
 #[test]
