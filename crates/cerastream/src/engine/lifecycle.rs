@@ -518,20 +518,15 @@ impl Engine {
                 "primary unavailable during restore".into(),
             ));
         }
-        session.pace_from_ceiling();
 
         // Offload the transport connect off the async worker: the SRT/SRTLA
         // handshake can block for seconds on a flaky link, and every other IPC
         // call (and the watchdog ping) must stay answerable meanwhile. The
         // unconnected transport was made in build_session; we connect it here.
-        if let Err(e) = self
-            .connect_graph(
-                &params,
-                Arc::clone(&session.transport),
-                cancel.clone().filter(|_| rebuilding),
-            )
-            .await
-        {
+        let connected = self
+            .connect_graph(&params, &mut session, cancel.clone().filter(|_| rebuilding))
+            .await;
+        if let Err(e) = connected {
             return Err(self.fail_built(e, session, launch).await);
         }
         if cancelled() {
@@ -751,12 +746,20 @@ impl Engine {
         })
     }
 
+    /// Connect `session`, unless it goes on with the connection of the graph it replaces.
     async fn connect_graph(
         &self,
         params: &StartParams,
-        transport: Arc<dyn cerastream_transport::Transport>,
+        session: &mut Session,
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Result<(), EngineError> {
+        let link = self.inner.lock().rebuild.link.clone();
+        let kept = link.is_some_and(|link| blocking_launch_work(true, || link.hand_over(session)));
+        session.pace_from_ceiling();
+        if kept {
+            return Ok(());
+        }
+        let transport = Arc::clone(&session.transport);
         let tcfg = self.transport_config(params);
         let progress = self.lifecycle.progress();
         progress();
@@ -871,7 +874,7 @@ impl Engine {
         session.encoder.is_some()
             && session.spool.is_none()
             && matches!(
-                self.cfg.lock().srt.relay_protocol,
+                self.relay_protocol(),
                 RelayProtocol::Srt | RelayProtocol::Srtla
             )
             && !matches!(

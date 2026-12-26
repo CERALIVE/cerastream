@@ -34,6 +34,8 @@ use super::{Engine, Session, SessionFactory, CHANGE_CONFIG_WORST_CASE_BOUND_MS, 
 
 #[path = "config_change/capture_defaults.rs"]
 mod capture_defaults;
+#[path = "config_change/kept_link.rs"]
+mod kept_link;
 #[path = "config_change/live_settings.rs"]
 mod live_settings;
 

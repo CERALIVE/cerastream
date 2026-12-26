@@ -160,6 +160,34 @@ fn encoder_bitrate_honors_live_bounds_under_transport_pressure() {
     assert_eq!(*applied.last().unwrap(), 2_550);
 }
 
+/// A live change goes on with the connection, and libsrt counts losses per connection.
+#[test]
+fn losses_from_before_this_session_do_not_lower_its_bitrate() {
+    let transport = Arc::new(SimulatedTransport::new(TransportStats {
+        rtt_ms: 20.0,
+        send_buf_pkts: Some(0),
+        send_rate_mbps: 6.0,
+        pkt_send_loss: Some(5_000),
+        peer_feedback_packets: Some(2_000),
+    }));
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000)));
+
+    let applied = run_loop(
+        BalancerAlgorithm::Adaptive,
+        Arc::clone(&transport),
+        bounds,
+        |values| {
+            if values.len() == 100 {
+                transport.stats.lock().pkt_send_loss = Some(5_500);
+            }
+            values.len() == 200
+        },
+    );
+
+    assert_eq!(changes(&applied[..100]), [6_000]);
+    assert!(*applied.last().unwrap() < 6_000, "a new loss still counts");
+}
+
 #[test]
 fn srt_pacing_floor_follows_the_adaptive_target_down() {
     // Given: the adaptive controller on a congested bond.

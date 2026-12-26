@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::kept_link::{KeptLink, Link};
 use super::lifecycle::Step;
 use super::mic_routes::CaptureRelease;
 use super::runner::Runner;
@@ -537,24 +538,26 @@ impl Engine {
     /// Returns true when native release has already settled and only restore is owed.
     fn request_terminal_audio_restore(&self, inner: &mut Inner, deadline: Instant) -> bool {
         let restore_only = inner.retiring.is_none();
+        let link = inner.rebuild.link.clone();
         let retiring = inner
             .retiring
             .get_or_insert_with(|| SessionRetirement::new(false, deadline, &self.runner));
-        self.start_handback(retiring);
+        self.start_handback(retiring, link);
         restore_only
     }
 
-    fn start_handback(&self, retiring: &mut SessionRetirement) {
+    fn start_handback(&self, retiring: &mut SessionRetirement, link: Option<KeptLink>) {
         if std::mem::replace(&mut retiring.restore_audio, true) {
             return;
         }
         retiring.handback_owed = true;
         if !retiring.failed() {
-            self.run_handback(retiring);
+            self.run_handback(retiring, link);
         }
     }
 
-    fn run_handback(&self, retiring: &mut SessionRetirement) {
+    /// The stream has ended, so a connection the change kept for it closes here too.
+    fn run_handback(&self, retiring: &mut SessionRetirement, link: Option<KeptLink>) {
         let native = retiring.native_released.clone();
         let kept = Arc::clone(&self.kept_capture);
         let preview = Arc::clone(&self.preview_leg);
@@ -565,7 +568,11 @@ impl Engine {
         retiring.spawn_native("capture-preview-handback", move || {
             #[cfg(test)]
             super::runner::seams::park(hold);
-            if native.is_some_and(|released| !*released.wait()) {
+            let released = native.is_none_or(|released| *released.wait());
+            if let Some(link) = link {
+                link.close();
+            }
+            if !released {
                 // The native job itself reports the failure, retaining its resources.
                 return Ok(Settled::Released);
             }
@@ -722,27 +729,40 @@ impl Engine {
         session.cancel_reconnect();
         let kept = Arc::clone(&self.kept_capture);
         let stream_ends = audio != ReleaseAudio::KeepBackend;
+        let next = inner.rebuild.link.clone().filter(|_| !stream_ends);
         let closed = inner.closing(&session);
         self.install_release(inner, audio, move |overdue| {
             let report = move || {
                 let _slot = overdue.send(());
             };
-            if !unwound() || !session.teardown_retained(&kept, stream_ends, report) {
+            // A dead connection is not worth keeping: it closes with its graph, as ever.
+            let next = next.filter(|_| session.transport.stats().is_ok());
+            let keep_link = next.is_some();
+            if !unwound() || !session.teardown_retained(&kept, stream_ends, keep_link, report) {
+                if keep_link {
+                    session.transport.stop();
+                }
                 return Err(Unreleased::Session {
                     _session: Box::new(session),
                 });
             }
             // A release is not acknowledged until the independent captures and
-            // the transport's field-owned reaper are gone as well.
+            // the transport's field-owned reaper are gone as well, or the open
+            // connection waits for the next graph.
             if let Some(capture) = session.mic_release.take() {
                 if !capture.release_all() {
+                    session.transport.stop();
                     session.mic_release = Some(capture);
                     return Err(Unreleased::Session {
                         _session: Box::new(session),
                     });
                 }
             }
+            let link = next.map(|next| (next, Link::of(&session)));
             drop(session);
+            if let Some((next, link)) = link {
+                next.keep(link);
+            }
             closed.done();
             crate::memory_policy::after_session_drop();
             Ok(())
@@ -811,7 +831,7 @@ impl Engine {
             Ok(Settled::Released)
         });
         if audio == ReleaseAudio::RestoreBackend {
-            self.start_handback(&mut retiring);
+            self.start_handback(&mut retiring, None);
         }
         inner.retiring = Some(retiring);
     }
