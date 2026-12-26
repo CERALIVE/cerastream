@@ -197,8 +197,9 @@ The three producers:
   mode after `start_locked` and before the outcome gate, so an Auto request that
   resolves to transcode is a successful start but a FAILED resume, like a
   force-mode GOP refusal. Three failed resumes, one notice, session stays
-  suspended. A settings change to a size the backup on air has ends the wait; one it
-  can only play at another size does not (`small_backup.rs`, also for a layout).
+  suspended. A settings change that the lost camera can still pass through does not end
+  the wait, whatever sizes the backup has; in a layout, one to a size the camera on air
+  has does (`small_backup.rs`).
   An active healthy passthrough reports `capture.state = normal` with
   its input id (a matrix finding; it reported no block).
 - **Adapt/Restore** (`rate_adapt.rs`, opt-in via `failover_rate_policy = adapt`;

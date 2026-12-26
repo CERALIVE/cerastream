@@ -83,13 +83,17 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
+        if build.lacks_the_size(&camera) {
+            return false;
+        }
+        if next.composition.is_some() {
+            return build.needs_another_size(&backup);
+        }
         let resumed = StartParams {
             input_id: Some(camera.id.clone()),
             ..next.clone()
         };
-        build.needs_another_size(&backup)
-            && !build.lacks_the_size(&camera)
-            && (next.composition.is_some() || self.may_pass_through(&resumed, &resolved))
+        self.may_pass_through(&resumed, &resolved)
     }
 
     /// Refuses a change to a size that neither the operator's camera nor an open backup has, so that

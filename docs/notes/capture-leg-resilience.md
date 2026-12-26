@@ -1265,15 +1265,14 @@ before the outcome gate: an Auto request that resolves to transcode is a
 successful start but a failed resume, exactly like a force-mode GOP refusal.
 Three failed resumes end in one notice with the transcode session left suspended.
 
-A settings change while the backup is on air ends the wait if that backup has the size
-that is set: the change is for the backup then. If the backup can only play it by opening
-at another size, only the lost camera can send it, so the change is applied and the wait
-goes on.
-Passthrough then resumes with the new settings. That holds only if the change leaves the
-camera, the layout and the passthrough choice alone, and if the lost camera lists the
-size and still passes the static gates; a resume that must fail would only interrupt the
-stream. A suspended layout follows the same rule. See `small_backup.rs`, called by
-`change_config` before it retires the graph and again when the change is applied.
+A settings change while the backup is on air is applied, and the wait goes on, whatever
+sizes the backup has. Passthrough then resumes with the new settings. That holds only if
+the change leaves the camera, the layout and the passthrough choice alone, and if the lost
+camera lists the size and still passes the static gates; a resume that must fail would only
+interrupt the stream. A suspended layout goes on waiting only if the camera on air can play
+the size that is set by opening at another one. If it has that size, the change is for that
+camera and ends the wait. See `small_backup.rs`, called by `change_config` before it retires
+the graph and again when the change is applied.
 
 If the settings name no camera, the applied change goes back to the lost one as well
 (`on_air_request`).
@@ -1289,8 +1288,8 @@ Otherwise passthrough would resume the other one.
 A settings change can come before that. If the camera is open again, or if the change picks
 it from discovery's list, the change runs the operator's own settings with passthrough, and not
 those of the stream that stands in. If the change names the camera by the number it has now,
-every stored name moves to that number (`Engine::pick_is_back`). A change while the camera is
-away ends the suspension as before, and the backup is encoded.
+every stored name moves to that number (`Engine::pick_is_back`). The suspension ends with such a
+change. One while the camera is away keeps it, as said above, and the backup is encoded until then.
 
 ### Adapt and Restore
 

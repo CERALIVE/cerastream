@@ -786,7 +786,7 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
     }
     let (apply, automatic) = (Some(Change::Apply), Some(Change::Automatic));
     let other = Some("Z9Y8X7W6V5");
-    // An Apply that the backup can play ends the suspension, and a rate adaptation has its own.
+    // A rate adaptation has a suspension of its own.
     for (backup, port, change, resumes) in [
         (None, "6-1", None, true),
         (None, "6-1", automatic, false),
@@ -794,7 +794,7 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
         (other, "6-1", apply, true),
         (other, "6-1", automatic, false),
         (Some(SERIAL), "6-1", None, true),
-        (Some(SERIAL), "6-1", apply, false),
+        (Some(SERIAL), "6-1", apply, true),
         (Some(SERIAL), "6-1", automatic, false),
         (Some(SERIAL), "7-1", None, true),
     ] {
@@ -962,6 +962,30 @@ async fn wrong_after_a_change(
         engine.stop(None).await.expect("the stream stops");
     }
     wrong
+}
+
+/// The backup has the size that the change sets, alone or beside others, so it can play it. The
+/// change is not for the backup: passthrough still comes back by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resumes_after_a_change_to_a_size_the_backup_has() {
+    use cerastream_ipc::messages::ConfigChangePhase::Applied;
+    use LostOne::{Away, Listed};
+
+    if !in_own_process(
+        module_path!(),
+        "passthrough_resumes_after_a_change_to_a_size_the_backup_has",
+    ) {
+        return;
+    }
+    const ONLY_IT: &[(u32, u32)] = &[(852, 480)];
+    const IT_AND_1080P: &[(u32, u32)] = &[(1920, 1080), (852, 480)];
+    let mut wrong = Vec::new();
+    for sizes in [ONLY_IT, IT_AND_1080P] {
+        for lost_one in [Away, Listed] {
+            wrong.extend(wrong_after_a_change(sizes, lost_one, "852x480", Applied).await);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A is open again, but not on air yet. A change that names no camera passes it through again, and it is
