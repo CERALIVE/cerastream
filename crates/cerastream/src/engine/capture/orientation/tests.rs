@@ -170,3 +170,80 @@ fn orientation_ranks_complete_tuples_by_tier_area_width_then_rate() {
         at((1620, 960), 25)
     );
 }
+
+#[test]
+fn own_size_serves_the_tier_its_lines_reach_at_the_rate_that_is_set() {
+    let own = |rows: &[(u32, u32, &str)], size, fps| {
+        let d = camera(rows.iter().map(|&(w, h, r)| entry(JPEG, w, h, r)).collect());
+        own_size(&d, JPEG, &axes(Some(size), fps), |_| {
+            DeliverableModes::Unknown
+        })
+    };
+    let old = [
+        (640, 480, "30/1"),
+        (800, 600, "30/1"),
+        (1280, 960, "30/1"),
+        (1600, 1200, "30/1"),
+        (1600, 1200, "15/1"),
+    ];
+    for (size, opened) in [
+        (P480, (800, 600)),
+        (P720, (1280, 960)),
+        (P1080, (1600, 1200)),
+        (P2160, (1600, 1200)),
+    ] {
+        assert_eq!(own(&old, size, Some(F30)), Some(at(opened, 30)));
+        assert_eq!(own(&old, size, None), Some(at(opened, 30)));
+    }
+    assert_eq!(own(&old, P1080, Some(F25)), None);
+    let slow = [(1600, 1200, "15/1"), (640, 480, "30/1")];
+    assert_eq!(own(&slow, P1080, Some(F30)), Some(at((640, 480), 30)));
+
+    let large = [(2592, 1944, "30/1"), (1440, 1080, "30/1")];
+    assert_eq!(own(&large, P480, Some(F30)), Some(at((1440, 1080), 30)));
+    let small = [(320, 240, "30/1")];
+    assert_eq!(own(&small, P480, Some(F30)), Some(at((320, 240), 30)));
+
+    let rounded = [(1440, 1080, "10000000/166833")];
+    assert_eq!(
+        own(&rounded, P1080, Some(F5994)),
+        Some(ExactMode {
+            size: (1440, 1080),
+            rate: (10_000_000, 166_833)
+        })
+    );
+}
+
+#[test]
+fn own_size_is_only_for_a_camera_without_any_standard_size() {
+    let hd = axes(Some(P1080), Some(F30));
+    let own = |rows, media: &str, request: &Overrides, answer: DeliverableModes| {
+        own_size(&camera(rows), media, request, |_| answer.clone())
+    };
+    let unknown = || DeliverableModes::Unknown;
+    let four_by_three = |media| vec![entry(media, 1440, 1080, "30/1")];
+    let mut standard = four_by_three(JPEG);
+    standard.push(entry(JPEG, 1280, 720, "25/1"));
+    assert_eq!(own(standard, JPEG, &hd, unknown()), None);
+    // A width list may hold a standard size, as on the BRIO.
+    let mut list = four_by_three(JPEG);
+    list.push(CapsEntry {
+        width: None,
+        ..entry(JPEG, 0, 2160, "30/1")
+    });
+    assert_eq!(own(list, JPEG, &hd, unknown()), None);
+    assert_eq!(own(vec![], JPEG, &hd, unknown()), None);
+    let unset = axes(None, Some(F30));
+    assert_eq!(own(four_by_three(JPEG), JPEG, &unset, unknown()), None);
+
+    // The sizes of the other format do not count.
+    let mut both = four_by_three(AVC);
+    both.push(entry(JPEG, 1920, 1080, "30/1"));
+    let verdict = DeliverableModes::accepted(&[AVC], four_by_three(AVC));
+    assert_eq!(
+        own(both.clone(), AVC, &hd, verdict),
+        Some(at((1440, 1080), 30))
+    );
+    assert_eq!(own(both.clone(), JPEG, &hd, unknown()), None);
+    assert_eq!(own(both, AVC, &hd, unknown()), None);
+}

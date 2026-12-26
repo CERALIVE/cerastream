@@ -13,11 +13,23 @@ mod matrix;
 #[path = "orientation_family.rs"]
 mod family;
 
+#[path = "orientation_own_size.rs"]
+mod own_size;
+
 pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
+/// The only sizes of the camera, instead of the usual ones.
+static OWN: OnceLock<&[(u32, u32)]> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn native(id: &str) -> String {
+    if let Some(sizes) = OWN.get() {
+        return sizes
+            .iter()
+            .map(|(w, h)| format!("image/jpeg,width={w},height={h},framerate=30/1"))
+            .collect::<Vec<_>>()
+            .join(";");
+    }
     if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
         matrix::FAIL_NEXT.lock().take();
         return "image/jpeg,width=320,height=240,framerate=30/1".into();
@@ -72,10 +84,14 @@ async fn start_with(
 }
 
 fn recordings() {
+    record_sizes(&[(1080, 1920), (1920, 1080), (1280, 720), (320, 240)]);
+}
+
+fn record_sizes(sizes: &[(u32, u32)]) {
     MODES
         .set(
-            [(1080, 1920), (1920, 1080), (1280, 720), (320, 240)]
-                .into_iter()
+            sizes
+                .iter()
                 .map(|(w, h)| {
                     record(
                         &format!(
