@@ -1413,7 +1413,10 @@ a port where it lists less than before. It is still the pick, but it only stands
   (`Session::ask_as_the_layout`).
 * A later change can rebuild the stream while the picked camera is on air, or while no other camera
   opens. If it leaves the size alone, the picked camera is opened as it was
-  (`Engine::opens_as_before`), so the change is applied and the picture stays.
+  (`Engine::opens_as_before`), so the change is applied and the picture stays. The same goes for a backup
+  on air, which a change of the source asks for exactly what is set. The size and the rate that count are
+  those the stream ran with (`Rebuild::ran_with`), not those the operator set: a stream that adapted to a
+  backup keeps that one's mode while another camera is on air.
 * Once it returns with what is set, the stream goes back to it as always. After an operator
   switched to it, it does so in any mode, until a change sets another size (`Place::switched_to`).
 

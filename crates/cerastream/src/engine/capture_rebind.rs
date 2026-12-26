@@ -671,7 +671,7 @@ impl Engine {
                     device.id
                 ),
             }
-            if tries.is_empty() && !as_backup && origin == StartOrigin::Internal {
+            if tries.is_empty() && !as_backup {
                 let mut cameras = devices.iter();
                 if let Some(own) = cameras.find(|own| self.opens_as_before(build, own, legs)) {
                     outcomes.retain(|outcome| outcome.id != own.id);

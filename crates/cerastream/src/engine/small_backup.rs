@@ -185,7 +185,8 @@ impl Engine {
 
     /// Whether the picked `camera`, which refused what is set, was open in a mode of its own already. It
     /// is opened like that again if it was on air, because a change that leaves the size alone must not
-    /// cost its picture. One that was open beside a backup is needed if no other camera is in `legs`.
+    /// cost its picture. That can be a backup too: a change of the source asks the camera on air. One that
+    /// was open beside a backup is needed if no other camera is in `legs`.
     pub(super) fn opens_as_before(
         &self,
         build: &CaptureLegBuild,
@@ -193,14 +194,14 @@ impl Engine {
         legs: &[Leg],
     ) -> bool {
         let inner = self.inner.lock();
-        let Some(before) = inner.set_before() else {
+        let Some(before) = &inner.rebuild.ran_with else {
             return false;
         };
         let was = inner.rebuild.cameras.place(&camera.id);
         build.selected == Some(camera.id.as_str())
             && legs.iter().all(|leg| leg.id != camera.id)
             && before.resolution == build.overrides.resolution
-            && build.with(&before).lacks_the_mode(camera)
+            && build.with(before).lacks_the_mode(camera)
             && build.lacks_the_mode(camera)
             && was.is_some_and(Place::is_open)
             && (legs.is_empty() || inner.rebuild.on_air.as_ref() == Some(&camera.id))
