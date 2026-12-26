@@ -11,6 +11,9 @@ static AVC_MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 /// The next H.264 open fails, as on a camera that refuses the mode.
 static REFUSE: AtomicBool = AtomicBool::new(false);
 
+#[path = "backup_format.rs"]
+mod backup_format;
+
 mod uvc {
     use super::*;
     use gstreamer::glib::subclass::Signal;
