@@ -142,6 +142,53 @@ pub(super) fn rig(fixture: &Fixture, avc: [(u32, u32); 2]) -> Arc<Engine> {
     Arc::new(engine)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_picked_camera_has_the_size_and_format_set_together() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, BOTH);
+    REAR.set((1280, 720)).unwrap();
+    let rear = device("rear", "serial-B", &[(1280, 720)]);
+    let both = || registry_with_devices(vec![dual_format(BOTH), rear.clone()]);
+    *engine.device_registry_guard() = both();
+    let choice = json!({"pipeline":"auto","input_mode":"mjpeg","picture_shape":null});
+    launch_as(&engine, choice).await;
+    check_output(&engine, "front", (1920, 1080), "1920x1080").await;
+    *engine.device_registry_guard() = registry_with(rear.clone());
+    engine.capture_rebind_tick();
+    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(6));
+    crate::engine::tests::live_apply_camera_return::run_pending(&engine).await;
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    *engine.device_registry_guard() = both();
+    engine.settled_rebind_tick();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pad(&engine, "front").is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the picked camera opened beside the backup");
+    for (mode, phase) in [
+        ("uvc_h265", ConfigChangePhase::Reverted),
+        ("uvc_h264", ConfigChangePhase::Applied),
+    ] {
+        let delta = json!({"resolution":"1920x1080","input_mode":mode});
+        let result = engine
+            .change_config(serde_json::from_value(delta).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.phase, phase, "{mode}: {result:?}");
+        if phase == ConfigChangePhase::Reverted {
+            check_output(&engine, "rear", (1280, 720), "1280x720").await;
+        }
+    }
+    check_output(&engine, "front", (1920, 1080), "1920x1080").await;
+    assert_eq!(pad(&engine, "front").unwrap().0, AVC);
+    engine.stop(None).await.unwrap();
+}
+
 async fn start_in_jpeg(engine: &Arc<Engine>, direction: &str) {
     launch_as(
         engine,
