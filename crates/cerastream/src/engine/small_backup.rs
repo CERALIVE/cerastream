@@ -124,10 +124,10 @@ impl Engine {
     }
 
     /// Refuses a change to a size that neither the operator's camera nor an open backup has, so that
-    /// it is undone. Applied, a backup at another size would keep that camera's place, and the
-    /// camera would stay closed, also if it works. The operator's camera is the one the change
-    /// names, or else the stream's pick, also while a backup is on air. A camera that opened has the
-    /// size, whatever it lists.
+    /// it is undone. Applied, the stream would show a picture in a size that no camera sends. The
+    /// operator's camera is the one the change names, or else the stream's pick, also while a backup
+    /// is on air. The camera that was asked for exactly what is set has the size, whatever it lists.
+    /// Every other one was opened in a mode of its own.
     pub(super) fn refuse_a_size_no_camera_has(
         &self,
         origin: StartOrigin,
@@ -138,29 +138,28 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let inner = self.inner.lock();
         let rebuild = &inner.rebuild;
-        let change = inner.change_in_flight && !rebuild.restoring;
-        if !change || origin != StartOrigin::Operator {
+        if !inner.resizing() || origin != StartOrigin::Operator {
             return Ok(());
         }
         let known = |id: &str| {
             let listed = cameras.iter().find(|camera| camera.id == id);
             listed.or_else(|| rebuild.cameras.place(id)?.camera())
         };
-        let has_another =
-            |leg: &Leg| known(&leg.id).is_some_and(|own| build.needs_another_size(own));
+        let has_another = |leg: &Leg| {
+            build.selected != Some(leg.id.as_str())
+                && known(&leg.id).is_some_and(|own| build.needs_another_size(own))
+        };
         let named = params.input_id.as_ref();
         let named = named.filter(|id| rebuild.picked.contains(id));
         let wanted = rebuild.followed.as_ref().or(named).map(String::as_str);
         let wanted = wanted.or_else(|| rebuild.cameras.pick().map(Place::id));
         let mut open = legs.iter().filter(|leg| leg.is_capture);
         match wanted.filter(|id| known(id).is_some_and(|own| build.lacks_the_size(own))) {
-            Some(wanted) if open.all(|leg| leg.id != *wanted && has_another(leg)) => {
-                Err(camera_unavailable(
-                    wanted,
-                    CaptureCause::NegotiationFailed,
-                    "does not have the resolution that is set",
-                ))
-            }
+            Some(wanted) if open.all(has_another) => Err(camera_unavailable(
+                wanted,
+                CaptureCause::NegotiationFailed,
+                "does not have the resolution that is set",
+            )),
             _ => Ok(()),
         }
     }

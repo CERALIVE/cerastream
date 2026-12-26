@@ -1381,7 +1381,10 @@ never play. If that camera does not list the size a change sets, and no open bac
 exactly that size, the change is undone (`refuse_a_size_no_camera_has`), whichever of
 them is on air. A backup with 1080p and 640x480 would open at 640x480 for 480p, and the
 operator's camera would stay closed although it works. A camera with only 4:3 sizes
-lacks none: it opens whatever is set.
+lacks none: it opens whatever is set. An open camera counts as having the size only if it was
+asked for exactly that. The operator's own can be open in another mode, because it stands in or
+is back under a number that the settings do not name. A change that leaves the size alone is
+never refused for it.
 
 If a backup does have the new size, it goes on air. The picked camera is asked for that size too.
 If it lists no such mode and refuses, it is opened beside the backup like a backup, in the best
@@ -1391,6 +1394,10 @@ a port where it lists less than before. It is still the pick, but it only stands
 
 * The backup stays on air for as long as it works. Then the picked camera takes over at once,
   and keeps the picture when the backup is back.
+* A later change keeps that. The settings can still name the picked camera by its old number, or
+  name the backup, and then the new graph opens it like any second camera. `Inner::join_cameras`
+  marks it again. A camera that the operator switched to is the one the settings name, and gets
+  no mark.
 * Suspended passthrough is not tried with it, because the camera would refuse. It goes on waiting,
   also through a change that asks nothing else from the camera (`Engine::waits_through`).
 * A later change can rebuild the stream while no other camera opens. If it leaves the size and
