@@ -22,8 +22,8 @@ send announces the resume without rewinding.
 Only SRT and SRTLA sessions with a program encoder, no disk spool and
 no RTMP input qualify. When an answer ends doubt, egress signals the session's bitrate thread
 to [request a program keyframe](keyframe-routing.md) only if at least half
-the configured SRT latency elapsed since the previous observed increase
-in ACK + NAK on this socket. At 2 s latency that means 1 s of silence.
+the SRT latency in force (the receiver's maximum if lower) elapsed since
+the previous observed increase in ACK + NAK on this socket. At 2 s latency that means 1 s of silence.
 The alarm can come late, so its timestamp does not start the clock.
 Missing or decreasing counts and socket replacement reset this history.
 Shorter gaps or an unknown previous answer still resume normally.
@@ -150,7 +150,7 @@ lost packets it made no measurable difference: the replacement took 2 s
 or longer in 2 of 16 cases with the rule and in 2 of 26 without it. With
 a packet lost just before a 1.25 s cut, the rule suppressed the needed
 request in all three runs, and the picture was clean 0.84 s later on
-average. So the rule was left out.
+average than without it. So the rule was left out.
 
 ## Recovery keyframes on the ROCK 5B+ (2026-12-24)
 
