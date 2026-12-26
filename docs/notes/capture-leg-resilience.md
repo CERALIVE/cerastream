@@ -1413,14 +1413,20 @@ a port where it lists less than before. It is still the pick, but it only stands
   (`Session::ask_as_the_layout`).
 * A later change can rebuild the stream while the picked camera is on air, or while no other camera
   opens. If it leaves the size alone, the picked camera is opened as it was
-  (`Engine::opens_as_before`), so the change is applied and the picture stays.
+  (`Engine::opens_in_its_own_mode`), so the change is applied and the picture stays.
+* A change that names the picked camera puts it on air at once, as a manual switch does. It is opened in
+  its own mode for that, also if the change sets another size with it, or if it is back under a number
+  that the stream does not know yet (`Engine::names_the_pick`). A size that no camera has is still undone.
+  A stream that adapted to a backup keeps the size of that one, as with any camera that is named there.
 * Once it returns with what is set, the stream goes back to it as always. After an operator
-  switched to it, it does so in any mode, until a change sets another size (`Place::switched_to`).
+  switched to it, or named it like that, it does so in any mode, until a change sets another size
+  (`Place::switched_to`).
 
 The same goes for a camera that lacks what is set and that an operator switched to. It stays on air
 through every change that leaves the size alone, also beside a camera that has it.
 
-A Start still refuses a picked camera that lacks what is set.
+A Start still refuses a picked camera that lacks what is set. So does a change that names a camera other than
+the picked one.
 
 All of that needs a converter that adds bars (`output_size::available`). An older one would
 stretch a picture of another shape. There a backup is only opened at a preset size, also

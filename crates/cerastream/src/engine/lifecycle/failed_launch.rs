@@ -5,6 +5,23 @@ use super::*;
 use crate::engine::retirement::ReleaseAudio;
 
 impl Engine {
+    /// A failed PAUSED transition alone is not evidence of a lost camera.
+    /// Check the selected source before handing the graph to retirement.
+    pub(super) fn playback_error(
+        &self,
+        session: &Session,
+        error: EngineError,
+        cancelled: bool,
+    ) -> EngineError {
+        if cancelled || !self.inner.lock().rebuild.restoring {
+            return error;
+        }
+        session
+            .rollback_camera_error()
+            .or_else(|| blocking_launch_work(true, || session.moved_passthrough()))
+            .unwrap_or(error)
+    }
+
     /// A failed launch's graph goes to verified custody. Whether the identity
     /// ends is decided in the section that installs it.
     pub(super) fn retire_failed_start(&self, session: Session, launch: Launch) {

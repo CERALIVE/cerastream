@@ -127,7 +127,13 @@ mod imp {
                         }
                         return;
                     }
-                    self.graph.state.lock().ended = true;
+                    let camera =
+                        crate::engine::capture_rebind::bus_error::attribute_bus_error(msg.src());
+                    let mut state = self.graph.state.lock();
+                    if !state.ended {
+                        state.failed_camera = camera;
+                    }
+                    state.ended = true;
                 }
                 gst::MessageView::Element(e)
                     if e.structure()

@@ -49,6 +49,8 @@ selected camera open. Previously admitted
 frames can finish but cannot prove a new choice. Never report an unconfirmed
 picture change as applied or reverted. Keep any program that passes Apply's
 live check available for rollback even before the first supervision tick.
+Treat camera loss through rollback confirmation as live loss. Keep the
+handoff inside the same rollback deadline.
 
 Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
 qualification limits and specialist contracts. Start here by subsystem:
@@ -57,6 +59,7 @@ qualification limits and specialist contracts. Start here by subsystem:
 - Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).
 - Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory, Start wait and camera handoff](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
 - [Backup camera modes](docs/notes/source-mode-ceiling.md): keep rates tied to their size and distinguish ranges from lists.
+- Use the listed fraction for MJPEG capture and measurement. Keep plugin presets for H.264 and H.265.
 - Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [readiness retry, failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
 - Choose the inset camera's [mode](docs/notes/source-mode-ceiling.md) at each open using the resolved stream size, including its default.
