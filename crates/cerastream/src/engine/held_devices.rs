@@ -461,6 +461,17 @@ impl Session {
             .collect()
     }
 
+    pub(super) fn moved_passthrough(&self) -> Option<EngineError> {
+        let camera = self.passthrough_camera.as_deref()?;
+        attachment_moved(camera).then(|| {
+            camera_unavailable(
+                &camera.id,
+                CaptureCause::SourceChanged,
+                "left its verified USB attachment",
+            )
+        })
+    }
+
     /// A launch's last check before the program plays: the probe, and then the
     /// transport connect, ran since each camera was resolved. A verified camera that
     /// has left its attachment, or whose node opened another one
@@ -482,13 +493,8 @@ impl Session {
             .as_mut()
             .map(|ctx| std::mem::take(&mut ctx.cameras))
             .unwrap_or_default();
-        let passthrough = self.passthrough_camera.as_deref();
-        if let Some(camera) = passthrough.filter(|camera| attachment_moved(camera)) {
-            return Err(camera_unavailable(
-                &camera.id,
-                CaptureCause::SourceChanged,
-                "left its verified USB attachment",
-            ));
+        if let Some(error) = self.moved_passthrough() {
+            return Err(error);
         }
         let unproved = super::play_state::unproved(&self.picture.graph);
         let moved: Vec<String> = self

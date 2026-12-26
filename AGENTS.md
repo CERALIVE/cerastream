@@ -47,6 +47,7 @@ selected camera open. Previously admitted
 frames can finish but cannot prove a new choice. Never report an unconfirmed
 picture change as applied or reverted. Keep any program that passes Apply's
 live check available for rollback even before the first supervision tick.
+Treat a camera lost while rollback connects or opens it as a live loss.
 
 Use the [task map](docs/agents/README.md#where-to-look) for exact code paths,
 qualification limits and specialist contracts. Start here by subsystem:

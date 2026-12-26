@@ -59,14 +59,14 @@ impl Engine {
     /// What a rollback runs once `failed` says the camera `params` need is gone: the stream
     /// the live loss of that camera falls back to, from which the same ticks resume `params`.
     /// Only passthrough and picture-in-picture need one. Any other stream stands by itself.
-    fn stand_in_for_rollback(
+    pub(super) fn stand_in_for_rollback(
         &self,
         params: &StartParams,
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
         let mut inner = self.inner.lock();
         let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
-        if !lost || !inner.rebuild.restoring {
+        if !lost || !inner.rebuild.restoring || inner.rebuild.stood_in {
             return None;
         }
         let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)
