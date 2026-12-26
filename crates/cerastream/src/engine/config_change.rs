@@ -976,6 +976,16 @@ impl Engine {
             });
             (selected, held)
         };
+        #[cfg(test)]
+        {
+            let barrier = self.identity_lookup_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("identity lookup observer");
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("resume lookup");
+            }
+        }
         let listed = || {
             let mut cameras = self.present_devices().into_iter();
             cameras.find(|camera| camera.id == selected)
