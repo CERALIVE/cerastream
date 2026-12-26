@@ -170,6 +170,10 @@ impl SrtLeg {
         })
     }
 
+    pub(in crate::engine) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(in crate::engine) fn takes_audio(&self) -> bool {
         self.input.audio
     }
@@ -191,9 +195,12 @@ impl SrtLeg {
             .find(|pad| pad.property::<u32>("priority") == 1)
             .ok_or_else(|| EngineError::Internal("SRT audio has no silence pad".into()))?;
         let flow = self.flow();
+        // Zero, unless this input takes over in a graph that already waits for it.
+        let since = self.rate.current_running_time().unwrap_or_default();
+        let until = since + gst::ClockTime::from_nseconds(latency);
         silence.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             let pts = info.buffer().and_then(|buffer| buffer.pts());
-            if flow.run.lock().is_some() || pts.is_some_and(|time| time.nseconds() >= latency) {
+            if flow.run.lock().is_some() || pts.is_some_and(|time| time >= until) {
                 gst::PadProbeReturn::Remove
             } else {
                 gst::PadProbeReturn::Drop

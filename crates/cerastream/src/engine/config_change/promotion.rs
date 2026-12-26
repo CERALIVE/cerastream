@@ -26,9 +26,7 @@ impl Session {
         if self.rebind.is_some() || self.srt.is_some() {
             return self.legs.iter().any(|leg| {
                 leg.id == self.active
-                    && (leg.is_capture
-                        || self.srt.is_some()
-                            && leg.id == cerastream_core::graph::SourceKind::SrtPort4000.as_str())
+                    && (leg.is_capture || self.srt.as_ref().is_some_and(|srt| srt.id() == leg.id))
             });
         }
         self.active != crate::engine::STANDBY_LEG_ID

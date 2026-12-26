@@ -192,7 +192,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 | [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory |
 | [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
 | [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
-| [`docs/notes/rtmp-srt-pull.md`](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, black matching the last compatible SRT picture and the returning publisher's own color labels |
+| [`docs/notes/rtmp-srt-pull.md`](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, H.265 published over RTMP, black matching the last compatible SRT picture and the returning publisher's own color labels |
 | [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
 | [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 source: consume `libuvch264src` as a dependency |
 | [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |

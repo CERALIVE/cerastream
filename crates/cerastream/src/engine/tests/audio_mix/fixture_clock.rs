@@ -17,8 +17,18 @@ glib::wrapper! {
 impl FixtureClock {
     /// From its first packet on, time runs at most `late` past the sound that passed `pad`.
     pub fn follow(&self, pad: &gst::Pad, late: gst::ClockTime) {
+        self.follow_from(gst::ClockTime::MAX, pad, late);
+    }
+
+    /// Time also waits for the first packet, whose sound starts at `start`.
+    pub fn follow_from(&self, start: gst::ClockTime, pad: &gst::Pad, late: gst::ClockTime) {
         let clock = self.clone();
-        let point = clock.imp().elapsed.lock().add_point();
+        let point = {
+            let mut elapsed = clock.imp().elapsed.lock();
+            let point = elapsed.add_point();
+            elapsed.expect_next_by(point, start.saturating_add(late));
+            point
+        };
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             let buffer = info.buffer().unwrap();
             let end = buffer.pts().unwrap() + buffer.duration().unwrap();
