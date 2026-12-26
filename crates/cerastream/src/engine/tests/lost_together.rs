@@ -734,8 +734,8 @@ async fn passthrough_resumes_a_camera_that_is_back_on_another_port() {
     }
 }
 
-/// A is passed through and is lost, and the backup on air is smaller than the resolution a change
-/// sets. The change is applied, and the stream still waits for A: once A is back, it passes through
+/// A is passed through and is lost, and the backup on air can only play the resolution a change
+/// sets at a smaller size. The change is applied, and the stream still waits for A: once A is back, it passes through
 /// again, with the new settings. So it does if discovery lists A again before that change. A size
 /// that A does not have either is undone, and A passes through again as before. The operator can
 /// also have left the pick to the engine.
@@ -750,22 +750,26 @@ async fn passthrough_resumes_after_a_change_the_backup_is_too_small_for() {
     ) {
         return;
     }
+    const SMALL: &[(u32, u32)] = &[(852, 480)];
+    const VGA: &[(u32, u32)] = &[(640, 480)];
+    const LARGE_AND_SMALL: &[(u32, u32)] = &[(2560, 1440), (640, 480)];
     let cases = [
-        (852, false, "1920x1080", Applied),
-        (852, true, "1920x1080", Applied),
-        (640, false, "1920x1080", Applied),
-        (640, true, "1920x1080", Applied),
-        (852, false, "3840x2160", Reverted),
-        (852, true, "3840x2160", Reverted),
+        (SMALL, false, "1920x1080", Applied),
+        (SMALL, true, "1920x1080", Applied),
+        (VGA, false, "1920x1080", Applied),
+        (VGA, true, "1920x1080", Applied),
+        (LARGE_AND_SMALL, false, "1920x1080", Applied),
+        (SMALL, false, "3840x2160", Reverted),
+        (SMALL, true, "3840x2160", Reverted),
     ];
     let mut wrong = Vec::new();
-    for (width, listed_before, size, phase) in cases {
+    for (sizes, listed_before, size, phase) in cases {
         for (rate, pick) in [(None, Some(A)), (Some(30.0), Some(A)), (None, None)] {
             let case = format!(
-                "{width}x480, {size}, rate {rate:?}, pick {pick:?}, A listed: {listed_before}"
+                "{sizes:?}, {size}, rate {rate:?}, pick {pick:?}, A listed: {listed_before}"
             );
             let fixture = Fixture::new();
-            let engine = Arc::new(beside_a(&fixture, width));
+            let engine = Arc::new(beside_a(&fixture, sizes));
             let c = engine.device_registry_guard().get(C).unwrap().clone();
             let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
             params.input_id = pick.map(str::to_owned);
@@ -833,7 +837,7 @@ async fn a_layout_resumes_after_a_change_its_second_camera_is_too_small_for() {
         return;
     }
     let fixture = Fixture::new();
-    let engine = Arc::new(beside_a(&fixture, 852));
+    let engine = Arc::new(beside_a(&fixture, &[(852, 480)]));
     let c = engine.device_registry_guard().get(C).unwrap().clone();
     let mut params = uvc_start(&dual_codec_device(), "fixed", None);
     params.input_id = Some(A.into());

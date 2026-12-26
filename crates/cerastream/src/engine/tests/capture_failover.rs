@@ -107,8 +107,8 @@ fn an_unconfigured_backup_keeps_its_unconstrained_source() {
     assert_eq!(mode, None);
 }
 
-/// Without a set rate a backup keeps its own, but it is still asked for a size it has. It is too
-/// small only if everything it lists is. A mode it lists without a width may be any.
+/// Without a set rate a backup keeps its own, but it is still asked for a size it has. A mode it
+/// lists without a width may be any.
 #[test]
 fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
     for media in ["image/jpeg", "video/x-h264", "video/x-h265"] {
@@ -118,7 +118,7 @@ fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
             ..session_mode()
         };
         let build = leg_build("chosen", &overrides);
-        assert!(build.is_too_small(&backup), "{media}");
+        assert!(build.needs_another_size(&backup), "{media}");
         let (resolved, mode) = build.per_device(&backup);
         assert_eq!(
             (resolved.resolution, mode),
@@ -132,7 +132,7 @@ fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
         unspelled.caps_entries[0].height = Some(2160);
         let same = camera("backup", media, Resolution::P2160, "30/1");
         for other in [same, unspelled, backup.with_caps_entries(vec![])] {
-            assert!(!build.is_too_small(&other), "{media}: {other:?}");
+            assert!(!build.needs_another_size(&other), "{media}: {other:?}");
             assert!(!build.lacks_the_size(&other), "{media}: {other:?}");
         }
         let lower = Overrides {
@@ -141,23 +141,23 @@ fn a_backup_needs_no_set_rate_to_open_at_its_largest_size() {
         };
         let build = leg_build("chosen", &lower);
         let larger = camera("backup", media, Resolution::P1080, "30/1");
-        assert!(!build.is_too_small(&larger), "{media}");
+        assert!(build.needs_another_size(&larger), "{media}");
         assert!(build.lacks_the_size(&larger), "{media}");
     }
 }
 
-/// A camera with only 4:3 sizes opens at one of its own whatever is set, so it lacks no size. It is
-/// too small for one with more lines than it has. With one normal size it is a normal camera.
+/// A camera with only 4:3 sizes opens at one of its own whatever is set, so it lacks no size, but it
+/// always needs another one. With one normal size it is a normal camera.
 #[test]
 fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
     let mode = |w, h| CapsEntry::new("image/jpeg").dims(w, h).framerate("30/1");
     let own = [mode(1440, 1080), mode(960, 720)];
     let mixed = [mode(1440, 1080), mode(1280, 720)];
-    for (size, too_small, mixed_lacks) in [
-        (Resolution::P480, false, true),
-        (Resolution::P720, false, false),
-        (Resolution::P1080, false, true),
-        (Resolution::P1440, true, true),
+    for (size, mixed_lacks) in [
+        (Resolution::P480, true),
+        (Resolution::P720, false),
+        (Resolution::P1080, true),
+        (Resolution::P1440, true),
     ] {
         let overrides = Overrides {
             resolution: Some(size),
@@ -171,13 +171,39 @@ fn a_camera_with_only_four_by_three_sizes_lacks_no_size() {
             };
             let case = format!("{size:?}, selected {selected}");
             assert!(!build.lacks_the_size(&camera(&own)), "{case}");
-            assert_eq!(build.is_too_small(&camera(&own)), too_small, "{case}");
-            assert_eq!(build.lacks_the_size(&camera(&mixed)), mixed_lacks, "{case}");
+            assert!(build.needs_another_size(&camera(&own)), "{case}");
+            let mixed = camera(&mixed);
+            assert_eq!(build.lacks_the_size(&mixed), mixed_lacks, "{case}");
+            assert_eq!(build.needs_another_size(&mixed), mixed_lacks, "{case}");
         }
-        let build = leg_build("another", &overrides);
-        let mixed = camera("camera", "image/jpeg", size, "30/1").with_caps_entries(mixed.to_vec());
-        let small = !matches!(size, Resolution::P480 | Resolution::P720);
-        assert_eq!(build.is_too_small(&mixed), small, "{size:?}");
+    }
+}
+
+/// A camera with only 4:3 sizes opens beside a smaller backup at a larger size of its own, but only
+/// at the rate that is set.
+#[test]
+fn a_camera_with_only_large_four_by_three_sizes_opens_at_the_set_rate_only() {
+    let overrides = Overrides {
+        resolution: Some(Resolution::P480),
+        framerate: Some(Framerate::F25),
+        ..Overrides::default()
+    };
+    let build = leg_build("another", &overrides);
+    for (rates, refused) in [
+        (vec!["25/1"], false),
+        (vec!["30/1", "25/1"], false),
+        (vec!["30/1"], true),
+        (vec!["30/1", "20/1"], true),
+    ] {
+        let mode = |rate| {
+            CapsEntry::new("image/jpeg")
+                .dims(1440, 1080)
+                .framerate(rate)
+        };
+        let modes = rates.iter().copied().map(mode).collect();
+        let camera = camera("camera", "image/jpeg", Resolution::P1080, "30/1");
+        let camera = camera.with_caps_entries(modes);
+        assert_eq!(build.has_none_within(&camera), refused, "{rates:?}");
     }
 }
 

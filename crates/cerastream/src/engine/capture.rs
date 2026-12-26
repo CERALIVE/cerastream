@@ -48,8 +48,8 @@ mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
 use source_mode::{
-    at_any_rate, best_own_mode, falls_short, lacks_size, none_within, resolve_source_mode,
-    SourceMode, SourceModeClass,
+    at_any_rate, best_own_mode, lacks_size, none_within, resolve_source_mode, SourceMode,
+    SourceModeClass,
 };
 
 #[cfg(test)]
@@ -825,24 +825,26 @@ impl CaptureLegBuild<'_> {
         (overrides, mode)
     }
 
-    /// Whether no mode that `device` lists reaches the size that is set.
-    pub(crate) fn is_too_small(&self, device: &DiscoveredDevice) -> bool {
-        self.misses(device, falls_short)
+    /// Whether `device` can play the size that is set only by opening at another one. A camera
+    /// with only 4:3 sizes always does.
+    pub(crate) fn needs_another_size(&self, device: &DiscoveredDevice) -> bool {
+        self.misses(device, false)
     }
 
-    /// Whether `device` lists modes, but none of the size that is set.
+    /// Whether the operator's camera `device` would be refused at the size that is set.
     pub(crate) fn lacks_the_size(&self, device: &DiscoveredDevice) -> bool {
-        let bars = self.adds_bars();
-        self.misses(device, |device, media, size| {
-            lacks_size(device, media, size, bars)
-        })
+        self.misses(device, self.adds_bars())
     }
 
     /// Whether `device` would be refused as a backup, because it has no mode as small and as slow
-    /// as the one that is set.
+    /// as the one that is set. One with only 4:3 sizes can open at a larger one too.
     pub(crate) fn has_none_within(&self, device: &DiscoveredDevice) -> bool {
-        self.asked_media(device)
-            .is_some_and(|media| none_within(device, media, self.overrides, self.adds_bars()))
+        let own = |kind| orientation::own_mode(self.plan.kind, device, &kind, self.overrides);
+        let kind = super::held_devices::leg_input_kind(self, device).ok();
+        kind.and_then(own).is_none()
+            && self
+                .asked_media(device)
+                .is_some_and(|media| none_within(device, media, self.overrides, self.adds_bars()))
     }
 
     /// Whether a picture of another shape gets bars. An older converter stretches it instead.
@@ -857,16 +859,9 @@ impl CaptureLegBuild<'_> {
         orientation::media(&kind).filter(|_| orientation::bound(self.overrides, device).is_none())
     }
 
-    fn misses(
-        &self,
-        device: &DiscoveredDevice,
-        misses: impl Fn(&DiscoveredDevice, &str, graph::Resolution) -> bool,
-    ) -> bool {
-        let Some(size) = self.overrides.resolution else {
-            return false;
-        };
-        self.asked_media(device)
-            .is_some_and(|media| misses(device, media, size))
+    fn misses(&self, device: &DiscoveredDevice, bars: bool) -> bool {
+        let asked = self.asked_media(device).zip(self.overrides.resolution);
+        asked.is_some_and(|(media, size)| lacks_size(device, media, size, bars))
     }
 
     /// The mode override that applies to `device`: the operator's pick when this

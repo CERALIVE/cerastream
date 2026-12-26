@@ -1,6 +1,6 @@
-//! A settings change of a live stream whose backup is smaller than the resolution that is set.
+//! A settings change of a live stream whose backup does not have the resolution that is set.
 //!
-//! A backup is opened at the size it has, so the change is applied with the backup on air. That
+//! A backup is opened at a size it has, so the change is applied with the backup on air. That
 //! must not cost the operator the camera they picked. A suspended stream goes on waiting for it,
 //! because only that camera can send what was set. And a size that camera does not have either
 //! is undone, or it would stay closed for the rest of the stream.
@@ -39,9 +39,9 @@ impl Inner {
 
 impl Engine {
     /// Whether a suspended stream goes on waiting for its camera once the change from `base` to
-    /// `next`, which runs as `projection`, is applied. A change that the backup on air can play is
-    /// for that backup. One it is too small for is for the camera that is lost, if that can send it
-    /// and the operator still wants it in its place.
+    /// `next`, which runs as `projection`, is applied. A change to a size that the backup on air has
+    /// is for that backup. Any other is for the camera that is lost, if that can send it and the
+    /// operator still wants it in its place.
     pub(super) fn waits_through(
         &self,
         base: &StartParams,
@@ -85,15 +85,16 @@ impl Engine {
             input_id: Some(camera.id.clone()),
             ..next.clone()
         };
-        build.is_too_small(&backup)
+        build.needs_another_size(&backup)
             && !build.lacks_the_size(&camera)
             && (next.composition.is_some() || self.may_pass_through(&resumed, &resolved))
     }
 
-    /// Refuses a change to a size that the operator's camera does not have and that every open
-    /// backup is too small for, so that it is undone. That camera is the one the change names, or
-    /// else the stream's pick, also while a backup is on air. A camera that opened has the size,
-    /// whatever it lists.
+    /// Refuses a change to a size that neither the operator's camera nor an open backup has, so that
+    /// it is undone. Applied, a backup at another size would keep that camera's place, and the
+    /// camera would stay closed, also if it works. The operator's camera is the one the change
+    /// names, or else the stream's pick, also while a backup is on air. A camera that opened has the
+    /// size, whatever it lists.
     pub(super) fn refuse_a_size_no_camera_has(
         &self,
         origin: StartOrigin,
@@ -112,14 +113,15 @@ impl Engine {
             let listed = cameras.iter().find(|camera| camera.id == id);
             listed.or_else(|| rebuild.cameras.place(id)?.camera())
         };
-        let too_small = |leg: &Leg| known(&leg.id).is_some_and(|own| build.is_too_small(own));
+        let has_another =
+            |leg: &Leg| known(&leg.id).is_some_and(|own| build.needs_another_size(own));
         let named = params.input_id.as_ref();
         let named = named.filter(|id| rebuild.picked.contains(id));
         let wanted = rebuild.followed.as_ref().or(named).map(String::as_str);
         let wanted = wanted.or_else(|| rebuild.cameras.pick().map(Place::id));
         let mut open = legs.iter().filter(|leg| leg.is_capture);
         match wanted.filter(|id| known(id).is_some_and(|own| build.lacks_the_size(own))) {
-            Some(wanted) if open.all(|leg| leg.id != *wanted && too_small(leg)) => {
+            Some(wanted) if open.all(|leg| leg.id != *wanted && has_another(leg)) => {
                 Err(camera_unavailable(
                     wanted,
                     CaptureCause::NegotiationFailed,

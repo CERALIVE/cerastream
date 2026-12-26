@@ -22,7 +22,7 @@ static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 static REAR_RATE: OnceLock<u32> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
 static OWN: OnceLock<&[(u32, u32)]> = OnceLock::new();
-/// One more size of that camera, only at a frame rate that cannot be set.
+/// One more mode of that camera, at a frame rate that cannot be set.
 static ODD: OnceLock<(u32, u32, u32)> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 
@@ -72,6 +72,10 @@ fn device(id: &str, serial: &str, sizes: &[(u32, u32)]) -> DiscoveredDevice {
         sizes
             .iter()
             .map(|&(w, h)| CapsEntry::new("image/jpeg").dims(w, h).framerate(&rate))
+            .chain(ODD.get().filter(|_| id != "rear").map(|(w, h, fps)| {
+                let odd = CapsEntry::new("image/jpeg").dims(*w, *h);
+                odd.framerate(&format!("{fps}/1"))
+            }))
             .collect(),
     );
     camera.serial = Some(serial.into());

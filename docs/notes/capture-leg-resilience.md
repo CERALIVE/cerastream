@@ -1265,9 +1265,10 @@ before the outcome gate: an Auto request that resolves to transcode is a
 successful start but a failed resume, exactly like a force-mode GOP refusal.
 Three failed resumes end in one notice with the transcode session left suspended.
 
-A settings change while the backup is on air ends the wait if that backup can send the
-size that is set: the change is for the backup then. If the backup is too small for it,
-only the lost camera can send that size, so the change is applied and the wait goes on.
+A settings change while the backup is on air ends the wait if that backup has the size
+that is set: the change is for the backup then. If the backup can only play it by opening
+at another size, only the lost camera can send it, so the change is applied and the wait
+goes on.
 Passthrough then resumes with the new settings. That holds only if the change leaves the
 camera, the layout and the passthrough choice alone, and if the lost camera lists the
 size and still passes the static gates; a resume that must fail would only interrupt the
@@ -1366,9 +1367,11 @@ session mode as `Native` only if its ladder can reach it, else `Unusable`.
 HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
 
 A small backup that opens must not make a change stick that the operator's camera can
-never play. If that camera does not list the size a change sets, and every open backup
-is smaller than it, the change is undone (`refuse_a_size_no_camera_has`), whichever of
-them is on air. A camera with only 4:3 sizes lacks none: it opens whatever is set.
+never play. If that camera does not list the size a change sets, and no open backup has
+exactly that size, the change is undone (`refuse_a_size_no_camera_has`), whichever of
+them is on air. A backup with 1080p and 640x480 would open at 640x480 for 480p, and the
+operator's camera would stay closed although it works. A camera with only 4:3 sizes
+lacks none: it opens whatever is set.
 
 All of that needs a converter that adds bars (`output_size::available`). An older one would
 stretch a picture of another shape. There a backup is only opened at a preset size, also

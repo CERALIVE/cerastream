@@ -212,6 +212,16 @@ async fn a_camera_with_only_four_by_three_sizes_returns_beside_a_slower_backup()
     }
 }
 
+/// A slower rate that it also has does not help: it opens at its own size only at the rate that is
+/// set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_with_only_a_large_four_by_three_size_and_a_slower_rate_returns() {
+    if isolated() {
+        ODD.set((1440, 1080, 20)).unwrap();
+        returns_beside_a_slower_backup(&[(1440, 1080)], (852, 480)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_with_only_1080p_returns_beside_a_slower_backup() {
     if isolated() {
@@ -352,11 +362,7 @@ async fn starts_beside(odd: (u32, u32, u32), size: &'static [(u32, u32)], resolu
     ODD.set(odd).unwrap();
     let fixture = Fixture::new();
     let engine = rig(&fixture, size);
-    let camera = device("front", "serial-A", size);
-    let mut modes = camera.caps_entries.clone();
-    let slow = CapsEntry::new("image/jpeg").dims(odd.0, odd.1);
-    modes.push(slow.framerate(&format!("{}/1", odd.2)));
-    *engine.device_registry_guard() = registry_with(camera.with_caps_entries(modes));
+    *engine.device_registry_guard() = registry_with(device("front", "serial-A", size));
     start_at(&engine, resolution, json!({})).await;
     check_output(&engine, "front", size[0], resolution).await;
     engine.stop(None).await.unwrap();

@@ -310,12 +310,11 @@ async fn a_change_right_after_a_failed_rejoin_keeps_the_camera_listed() {
     }
 }
 
-/// A, and C with one H.265 mode of this width.
-pub(super) fn beside_a(fixture: &Fixture, width: u32) -> Engine {
+/// A, and C with an H.265 mode of each of these sizes.
+pub(super) fn beside_a(fixture: &Fixture, sizes: &[(u32, u32)]) -> Engine {
     let a = bench(fixture.root());
-    let entries = vec![CapsEntry::new("video/x-h265")
-        .dims(width, 480)
-        .framerate("30/1")];
+    let mode = |&(w, h)| CapsEntry::new("video/x-h265").dims(w, h).framerate("30/1");
+    let entries: Vec<_> = sizes.iter().map(mode).collect();
     let c = h265_camera()
         .with_caps(CapsSummary::from_entries(&entries))
         .with_caps_entries(entries);
@@ -335,7 +334,7 @@ async fn a_smaller_backup_is_used_at_any_resolution() {
         let case = format!("{width}x480, rate {rate:?}");
         for failed_rejoin in [false, true] {
             let fixture = Fixture::new();
-            let engine = Arc::new(beside_a(&fixture, width));
+            let engine = Arc::new(beside_a(&fixture, &[(width, 480)]));
             let mut params = uvc_start(&dual_codec_device(), "fixed", None);
             params.input_id = Some(A.into());
             params.framerate = rate;
@@ -365,7 +364,7 @@ async fn a_smaller_backup_is_used_at_any_resolution() {
         }
 
         let fixture = Fixture::new();
-        let engine = beside_a(&fixture, width);
+        let engine = beside_a(&fixture, &[(width, 480)]);
         let mut params = uvc_start(&dual_codec_device(), "fixed", None);
         params.input_id = Some(A.into());
         params.resolution = Some("1920x1080".into());
@@ -379,23 +378,30 @@ async fn a_smaller_backup_is_used_at_any_resolution() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A change to a size that A does not have, and that its backup is too small for, is undone,
-/// whichever is on air, also in a stream that adapted to the backup. Applied, it would leave the
-/// stream on the backup, and A closed.
+/// A change to a size that A does not have, and that its backup can only play at another one, is
+/// undone, whichever is on air, also in a stream that adapted to the backup. Applied, it would
+/// leave the stream on the backup, and A closed. A larger size of the backup makes no difference:
+/// it opens at the one below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_size_that_no_camera_has_is_undone() {
     if !in_own_process(module_path!(), "a_size_that_no_camera_has_is_undone") {
         return;
     }
-    for (size, rate) in [
-        ("3840x2160", None),
-        ("3840x2160", Some(30.0)),
-        ("1280x720", None),
+    const SMALL: &[(u32, u32)] = &[(852, 480)];
+    const LARGE_AND_SMALL: &[(u32, u32)] = &[(1920, 1080), (640, 480)];
+    for (sizes, size, rate) in [
+        (SMALL, "3840x2160", None),
+        (SMALL, "3840x2160", Some(30.0)),
+        (SMALL, "1280x720", None),
+        (LARGE_AND_SMALL, "1280x720", None),
+        (LARGE_AND_SMALL, "852x480", Some(30.0)),
     ] {
         for (a_is_lost, adapted) in [(false, false), (true, false), (true, true)] {
-            let case = format!("{size}, rate {rate:?}, A lost {a_is_lost}, adapted {adapted}");
+            let case = format!(
+                "{sizes:?} at {size}, rate {rate:?}, A lost {a_is_lost}, adapted {adapted}"
+            );
             let fixture = Fixture::new();
-            let engine = Arc::new(beside_a(&fixture, 852));
+            let engine = Arc::new(beside_a(&fixture, sizes));
             let mut params = uvc_start(&dual_codec_device(), "fixed", None);
             params.input_id = Some(A.into());
             params.framerate = rate;

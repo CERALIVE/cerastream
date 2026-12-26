@@ -197,8 +197,8 @@ The three producers:
   mode after `start_locked` and before the outcome gate, so an Auto request that
   resolves to transcode is a successful start but a FAILED resume, like a
   force-mode GOP refusal. Three failed resumes, one notice, session stays
-  suspended. A settings change the backup on air can play ends the wait; one it is
-  too small for does not (`small_backup.rs`, also for a layout).
+  suspended. A settings change to a size the backup on air has ends the wait; one it
+  can only play at another size does not (`small_backup.rs`, also for a layout).
   An active healthy passthrough reports `capture.state = normal` with
   its input id (a matrix finding; it reported no block).
 - **Adapt/Restore** (`rate_adapt.rs`, opt-in via `failover_rate_policy = adapt`;
@@ -214,8 +214,8 @@ geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
 `RetimedRescaled`/`Unusable`. The SELECTED leg's overrides are never touched, so
 the honest refusal for a camera that cannot do what the operator asked survives.
 A resolution without a rate limits a backup too, and one with none of the preset sizes
-opens at its own, as a picked one does. A size the operator's camera lacks and every open backup is too small
-for is undone.
+opens at its own, as a picked one does. A size that neither the operator's camera nor an open backup
+has is undone.
 `Leg.source_mode` is `None` for synthetic, network and composition legs.
 
 `Session::select_failover_leg` replaces `legs.first()`: `rank_failover_candidates`
