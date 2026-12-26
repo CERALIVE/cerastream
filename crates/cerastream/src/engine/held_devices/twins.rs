@@ -110,10 +110,10 @@ impl Engine {
     ///
     /// A row that fills the place of a lost one (`StreamCameras::fill`) under another number is
     /// not opened either, unless it is `picked`: every stored name still means the old ID, and only
-    /// the rejoin moves those. Nor is a twin of a lost one that is still plugged in. Both are
-    /// taken out of `cameras`, so the new stream has no second record of them. Every other camera of
-    /// the stream that is not opened is waited for too, also one that was only beside a passed
-    /// through one. If another camera has its ID now, it waits under another one
+    /// the rejoin moves those. It is taken out of `cameras`, so the new stream has no second record
+    /// of it. A row that fills no place is a backup, also a twin of a lost one that is still plugged
+    /// in. Every other camera of the stream that is not opened is waited for too, also one that was
+    /// only beside a passed through one. If another camera has its ID now, it waits under another one
     /// (`StreamCameras::set_aside`), unless it is the `requested` one: that camera takes over.
     /// A stream that stands in for a layout never opens its first camera.
     pub(in crate::engine) fn split_lost(
@@ -147,14 +147,14 @@ impl Engine {
         };
         let places = places.for_build(requested);
         // The record of the camera passthrough lost is among `cameras`, also while that is gone. So is
-        // that of one replugged before its loss was noticed, beside the row it has now: at its port,
-        // or at one where the stream knows no camera. Without such a row only the open can tell.
-        let is_known = |row: &DiscoveredDevice| places.places().any(|own| own.can_be(row));
+        // that of one replugged before its loss was noticed, beside the row it has now, which fills its
+        // place. Without such a row only the open can tell.
+        let there = cameras.iter().filter(|row| !attachment_moved(row));
+        let there: Vec<_> = there.cloned().collect();
+        let back = places.fill(&there);
         let is_elsewhere = |camera: &DiscoveredDevice| {
-            let is_it = |row: &DiscoveredDevice| {
-                renumbered(row, camera) || is_twin(row, camera) && !is_known(row)
-            };
-            cameras.iter().any(is_it)
+            there.iter().any(|row| renumbered(row, camera))
+                || back.iter().flatten().any(|own| own.id() == camera.id)
         };
         let is_gone = |camera: &DiscoveredDevice| {
             suspended.as_ref() == Some(&camera.id) && !self.still_committed(camera)
@@ -187,20 +187,9 @@ impl Engine {
                 lost.push(camera);
             }
         }
-        // A twin that fills no place can still take over from a camera that is waited for, unless that
-        // one is back already. Beside the one passthrough lost, no other camera was open, so there
-        // it is a backup.
         let is_lost = |own: &str| lost.iter().any(|(id, _)| id == own);
-        let is_back = |own: &str| filled.iter().flatten().any(|place| place.id() == own);
         let left = |row: &DiscoveredDevice, place: Option<&Place>| {
-            let identity = stable_identity(row);
-            let takes_over = |(id, own): &(String, Option<String>)| {
-                *own == identity && suspended.as_ref() != Some(id) && !is_back(id)
-            };
-            place.map_or_else(
-                || identity.is_some() && lost.iter().any(takes_over),
-                |own| own.id() != row.id && is_lost(own.id()),
-            )
+            place.is_some_and(|own| own.id() != row.id && is_lost(own.id()))
         };
         let open = rows.iter().zip(&filled).filter(|(row, place)| {
             !is_lost(&row.id) && (picked == Some(&row.id) || !left(row, **place))

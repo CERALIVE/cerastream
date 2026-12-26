@@ -1071,7 +1071,7 @@ async fn a_backup_replugged_after_a_refused_change_has_one_place() {
         same_serial("/dev/video6", "7-1"),
     ];
     discovery_lists(&engine, cameras.clone());
-    recovery_pass(&engine);
+    settle(&engine);
     engine.passthrough_suspend_tick_at(Instant::now());
     assert_eq!(open_cameras(&engine).len(), 2);
     refused_change(&engine).await;
@@ -2091,7 +2091,7 @@ fn back_at_home(engine: &Engine, id: &str) {
 }
 
 /// The camera at `port` is unplugged.
-fn unplug(port: &str) {
+pub(super) fn unplug(port: &str) {
     std::fs::remove_file(root().join("sys/bus/usb/devices").join(port)).unwrap();
     a_on_the_bus(|units| units.retain(|unit| unit.port != port));
 }

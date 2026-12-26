@@ -239,7 +239,8 @@ fn twin() -> DiscoveredDevice {
 }
 
 /// Discovery misses A just after the engine has closed it, and then its twin looks like A under
-/// a new number. It is not, while A is plugged in. Once A is unplugged, the twin takes over.
+/// a new number. It is not, while A is plugged in. Once A is unplugged, the twin takes over. If the
+/// stream changes before that, the twin is a backup, and A keeps its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_twin_replaces_a_lost_camera_only_once_it_is_unplugged() {
     if !in_own_process(
@@ -259,7 +260,8 @@ async fn a_twin_replaces_a_lost_camera_only_once_it_is_unplugged() {
         }
         let clock = rebind_clock(&engine);
         recovery_pass(&engine);
-        assert!(!opened_ports().contains(&Some("6-1")), "{change:?}");
+        let opened = opened_ports().contains(&Some("6-1"));
+        assert_eq!(opened, change.is_some(), "{change:?}");
         assert_eq!(active_input(&engine).as_deref(), Some(C), "{change:?}");
         assert_eq!(waiting(&engine).0, [A], "{change:?}");
 
@@ -267,7 +269,17 @@ async fn a_twin_replaces_a_lost_camera_only_once_it_is_unplugged() {
         recovery_pass(&engine);
         *clock.lock() += Duration::from_millis(REPROMOTE_DWELL_MS);
         recovery_pass(&engine);
-        assert_eq!(on_air(&engine), (TWIN.into(), "6-1".into()), "{change:?}");
+        if change.is_none() {
+            assert_eq!(on_air(&engine), (TWIN.into(), "6-1".into()));
+        } else {
+            assert_eq!(on_air(&engine), (C.into(), "7-1".into()), "{change:?}");
+            assert_eq!(waiting(&engine).0, [A], "{change:?}");
+            plug("5-1", "5", "10", SERIAL, false);
+            discovery_lists(&engine, vec![a_renumbered()]);
+            settle(&engine);
+            assert_eq!(on_air(&engine), (A_NOW.into(), "5-1".into()), "{change:?}");
+            assert_eq!(open_cameras(&engine).len(), 3, "{change:?}");
+        }
         assert!(waiting(&engine).0.is_empty(), "{change:?}");
         engine.stop(None).await.expect("the stream stops");
     }

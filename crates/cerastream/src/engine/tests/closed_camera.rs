@@ -4,7 +4,7 @@
 
 use super::super::orientation_preview::Mjpeg;
 use super::change_presence::{discovery_lists, listed, rebuild, run_queued, Change};
-use super::lost_together::{passthrough_fails, third};
+use super::lost_together::{passthrough_fails, third, unplug};
 use super::number_reuse::{behind, newcomer};
 use super::number_taken::{
     on_air, open_cameras, oriented, same_serial, stops_sending, streaming, taker, A_NOW, T,
@@ -694,6 +694,57 @@ async fn a_cameras_microphone_is_not_taken_for_the_camera() {
     assert_eq!(on_air(&engine), (A.into(), "5-1".into()));
     assert_eq!(open_ports(&engine), PORTS);
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// Two backups report one serial. One is unplugged or replugged just before the Start, so discovery
+/// still lists it as it was. The other one is open all the same, and this one once it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_unplugged_just_before_a_start_keeps_no_other_one_closed() {
+    if !in_own_process(
+        module_path!(),
+        "a_backup_unplugged_just_before_a_start_keeps_no_other_one_closed",
+    ) {
+        return;
+    }
+    let places = ["7-1", "9-1"].into_iter();
+    let places = places.flat_map(|port| [C, "/dev/video5"].map(|number| (port, number)));
+    for (port, number) in places {
+        for replugged in [false, true] {
+            let case = format!("replugged: {replugged}, back at {port} as {number}");
+            let fixture = Fixture::new();
+            let a = bench(fixture.root());
+            plug("7-1", "7", "3", SERIAL, false);
+            plug("6-1", "6", "8", SERIAL, false);
+            let cameras = vec![a, same_serial(C, "7-1"), same_serial(A_NOW, "6-1")];
+            let engine = Arc::new(engine_with(&fixture, cameras));
+            unplug("7-1");
+            let plugged_in = || plug(port, &port[..1], "9", SERIAL, false);
+            if replugged {
+                plugged_in();
+            }
+            let started = engine.start(request(None)).await;
+            started.expect("the Start streams A");
+            let open = open_ports(&engine);
+            assert!(open.contains(&"usb:6-1".into()), "{case}: {open:?}");
+
+            if !replugged {
+                plugged_in();
+            }
+            let is_open = open.contains(&format!("usb:{port}"));
+            let row = (!is_open).then(|| same_serial(number, port));
+            discovery_lists(&engine, row.into_iter().collect());
+            // After a failed try the engine waits for up to half a minute.
+            let now = rebind_clock(&engine);
+            for _ in 0..12 {
+                recovery_pass(&engine);
+                *now.lock() += Duration::from_secs(5);
+            }
+            assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+            assert_eq!(open_ports(&engine).len(), 3, "{case}");
+            assert!(waiting(&engine).0.is_empty(), "{case}");
+            engine.stop(None).await.expect("the stream stops");
+        }
+    }
 }
 
 /// The transport cannot connect.
