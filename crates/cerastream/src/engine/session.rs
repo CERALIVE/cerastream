@@ -23,9 +23,7 @@ use cerastream_core::sources::{DiscoveredDevice, InputKind, SourceSpec};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_hal::{BitrateUnit, HardwareKind};
 use cerastream_ipc::error::{CaptureCause, EngineError};
-use cerastream_ipc::messages::{
-    BalancerAlgorithm, CaptureDeviceKind, PictureShape, StartParams, VideoPassthrough,
-};
+use cerastream_ipc::messages::{BalancerAlgorithm, PictureShape, StartParams, VideoPassthrough};
 use cerastream_transport::reconnect::ReconnectEpisode;
 
 use super::audio::initial_audio_delay_ms;
@@ -146,7 +144,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     let exact = orientation::configure(platform, params, capture, &mut requested)?;
     let resolution = match requested.resolution {
         Some(resolution) => Some(resolution),
-        None => default_resolution(platform, intent, capture, params.input_mode)?,
+        None => default_resolution(platform, intent, capture, params)?,
     };
     let overrides = Overrides {
         resolution,
@@ -195,7 +193,7 @@ fn default_resolution(
     platform: HardwareKind,
     intent: CaptureIntent,
     capture: Option<&DiscoveredDevice>,
-    input_mode: Option<CaptureDeviceKind>,
+    params: &StartParams,
 ) -> Result<Option<Resolution>, EngineError> {
     let advertised = |kind: SourceKind| {
         cerastream_hal::profile(platform)
@@ -203,13 +201,13 @@ fn default_resolution(
             .iter()
             .find(|source| source_kind_from_pipeline(source.id).is_ok_and(|id| id == kind))
     };
+    let of_capture = |source| {
+        let orientation = capture.and_then(|device| orientation::in_force(params, device));
+        capture_default_resolution(platform, source, capture, params.input_mode, orientation)
+    };
     let kind = match intent {
         CaptureIntent::TestPattern => return Ok(None),
-        CaptureIntent::Auto => {
-            return Ok(Some(capture_default_resolution(
-                platform, None, capture, input_mode,
-            )))
-        }
+        CaptureIntent::Auto => return Ok(Some(of_capture(None))),
         CaptureIntent::Explicit(kind) => kind,
     };
     match kind {
@@ -228,12 +226,7 @@ fn default_resolution(
         | SourceKind::V4lMjpeg
         | SourceKind::UsbMjpeg
         | SourceKind::LibuvcH264
-        | SourceKind::UvcH265 => Ok(Some(capture_default_resolution(
-            platform,
-            advertised(kind),
-            capture,
-            input_mode,
-        ))),
+        | SourceKind::UvcH265 => Ok(Some(of_capture(advertised(kind)))),
         SourceKind::TestPattern | SourceKind::AudioOnly | SourceKind::Decklink => Ok(None),
     }
 }
@@ -566,7 +559,7 @@ impl Engine {
             self.platform,
             capture_intent_from_pipeline(&params.pipeline)?,
             capture.as_ref(),
-            params.input_mode,
+            params,
         )
     }
 

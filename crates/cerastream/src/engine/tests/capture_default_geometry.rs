@@ -5,8 +5,10 @@
 //! only: the capture side keeps the request, so a camera negotiates as before.
 
 use super::*;
+use crate::engine::capture::default_resolution::capture_default_resolution;
 use crate::engine::session::resolve_session_encode_with_audio_backend;
 use cerastream_core::sources::DvMode;
+use cerastream_ipc::messages::SourceOrientation;
 
 #[path = "output_geometry.rs"]
 mod output_geometry;
@@ -173,6 +175,17 @@ fn capture_start_without_a_resolution_encodes_what_the_dialog_shows() {
             Some(camera("/dev/video7", &[("video/x-raw", 1280, 720)])),
             "1920x1080",
         ),
+        (
+            "Cam Link is scaled, so its lines count",
+            rk,
+            "camlink",
+            None,
+            Some(camera(
+                "/dev/video7",
+                &[("video/x-raw", 1920, 1200), ("video/x-raw", 1280, 720)],
+            )),
+            "1920x1080",
+        ),
         ("no camera known", rk, "hdmi", None, None, "1920x1080"),
         ("no camera known", rk, "usb_mjpeg", None, None, "1920x1080"),
         ("no camera known", rk, "libuvch264", None, None, "1920x1080"),
@@ -202,6 +215,159 @@ fn capture_start_without_a_resolution_encodes_what_the_dialog_shows() {
             "{case}: the capture side keeps the request"
         );
     }
+}
+
+/// A USB camera is asked for exactly the pixels of a size, so CeraUI offers it a
+/// size only with those (`modesByTier` in `@ceraui/rpc`). Its height alone would
+/// make 1600x1200 and 720x1280 count as 1080p.
+#[test]
+fn a_usb_camera_encodes_by_default_a_size_the_dialog_offers_it() {
+    type Modes = [(u32, u32, &'static str)];
+    let mjpeg = |modes: &Modes| {
+        let mode = |&(w, h, rate)| CapsEntry::new("image/jpeg").dims(w, h).framerate(rate);
+        DiscoveredDevice::video("Camera", "/dev/video7")
+            .with_caps_entries(modes.iter().map(mode).collect())
+    };
+    let cases: [(&str, &Modes, &str); 8] = [
+        (
+            "a 4:3 size beside 720p",
+            &[(1600, 1200, "30/1"), (1280, 720, "30/1")],
+            "1280x720",
+        ),
+        (
+            "720p in both directions",
+            &[(1280, 720, "30/1"), (720, 1280, "30/1")],
+            "1280x720",
+        ),
+        (
+            "one size above 1080p is no ceiling",
+            &[(2560, 1440, "30/1")],
+            "2560x1440",
+        ),
+        (
+            "640x480 is not 480p",
+            &[(3840, 2160, "30/1"), (640, 480, "30/1")],
+            "3840x2160",
+        ),
+        (
+            "none of the sizes: the lines count",
+            &[(1440, 1080, "30/1"), (960, 720, "30/1")],
+            "1920x1080",
+        ),
+        (
+            "none of the sizes, portrait: the short side counts",
+            &[(720, 1280, "30/1"), (720, 1280, "60/1")],
+            "1280x720",
+        ),
+        (
+            "720p only at a rate that cannot be set",
+            &[(1280, 720, "15/1"), (1600, 1200, "30/1")],
+            "1920x1080",
+        ),
+        (
+            "1080p beside other sizes",
+            &[
+                (1920, 1080, "30/1"),
+                (1600, 1200, "30/1"),
+                (1280, 720, "30/1"),
+            ],
+            "1920x1080",
+        ),
+    ];
+    let encoded = cases.map(|(case, modes, _)| {
+        let resolved = resolve_session_encode_with_audio_backend(
+            HardwareKind::Rk3588,
+            &start("usb_mjpeg"),
+            AudioBackend::Alsa,
+            Some(&mjpeg(modes)),
+        )
+        .expect(case);
+        (case, resolved_encode_wire(&resolved.overrides).0)
+    });
+    assert_eq!(
+        encoded,
+        cases.map(|(case, _, expected)| (case, expected.to_string()))
+    );
+}
+
+/// With an orientation saved the camera is opened at its best size within the
+/// one asked for, so CeraUI offers every size that one of that orientation fits
+/// into (`orientedOutputCaps`). It holds for the camera it was saved for only.
+#[test]
+fn a_turned_camera_encodes_by_default_what_the_dialog_offers_it() {
+    gst::init().expect("GStreamer");
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.set_test_leg_realizer(Arc::new(|pipeline, switch, id, index| {
+        crate::engine::capture_resilience_tests::realize_fake_playable(pipeline, switch, id, index)
+            .map(Some)
+    }));
+    let camera = |path: &str, serial: &str, sizes: &[(u32, u32)]| {
+        let modes: Vec<_> = sizes.iter().map(|&(w, h)| ("image/jpeg", w, h)).collect();
+        let mut camera = camera(path, &modes);
+        camera.serial = Some(serial.into());
+        camera
+    };
+    let first = camera("/dev/video7", "A", &[(1280, 720), (720, 1280)]);
+    let second = camera("/dev/video8", "B", &[(1280, 720), (480, 640)]);
+    let wide = camera(
+        "/dev/video9",
+        "C",
+        &[(1280, 720), (1920, 1200), (720, 1280)],
+    );
+    discover(&engine, &[&first, &second, &wide]);
+    let encoded = |params: &StartParams| {
+        let mut session = engine.build_session(params).expect("the session builds");
+        let encoded = session.encode_resolution.clone();
+        let _ = session.pipeline.set_state(gst::State::Null);
+        session.teardown();
+        encoded
+    };
+    let mut seen = Vec::new();
+    for camera in [&first, &second] {
+        for orientation in [
+            None,
+            Some(SourceOrientation::Landscape),
+            Some(SourceOrientation::Portrait),
+        ] {
+            let mut params = start("v4l_mjpeg");
+            params.input_id = Some(camera.id.clone());
+            params.source_orientation = orientation;
+            engine.prepare_orientation(&mut params).expect("it has it");
+            let alone = encoded(&params);
+            // The orientation stays with its camera when another one is selected.
+            let other = if camera.id == first.id {
+                &second
+            } else {
+                &first
+            };
+            params.input_id = Some(other.id.clone());
+            seen.push((orientation, alone, encoded(&params)));
+        }
+    }
+    let row = |orientation, alone: &str| (orientation, alone.to_string(), "1280x720".to_string());
+    let rows = [
+        row(None, "1280x720"),
+        row(Some(SourceOrientation::Landscape), "1920x1080"),
+        row(Some(SourceOrientation::Portrait), "1920x1080"),
+    ];
+    assert_eq!(seen, [rows.clone(), rows].concat());
+
+    // Its best mode is scaled down to that size, not 720p up.
+    let mut params = start("v4l_mjpeg");
+    params.input_id = Some(wide.id);
+    params.source_orientation = Some(SourceOrientation::Landscape);
+    engine.prepare_orientation(&mut params).expect("it has it");
+    let opened = params.orientation_owner.and_then(|owner| owner.opened);
+    assert_eq!(opened, Some((1920, 1200, 30, 1)));
+
+    // A mode of the other orientation offers nothing.
+    let split = camera("/dev/video10", "D", &[(2560, 1440), (720, 1280)]);
+    let size = |orientation| {
+        let rk = HardwareKind::Rk3588;
+        capture_default_resolution(rk, None, Some(&split), None, Some(orientation)).dims()
+    };
+    assert_eq!(size(SourceOrientation::Landscape), (2560, 1440));
+    assert_eq!(size(SourceOrientation::Portrait), (1920, 1080));
 }
 
 /// The caps of the program's own legs (both test patterns and black standby):

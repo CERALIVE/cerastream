@@ -300,13 +300,17 @@ device offers it, else the nearest size it offers below, else above. The offer
 is the platform's ladder up to `platform.max_resolution` (only
 `sources[].default_resolution` for a source without
 `supports_resolution_override`), narrowed by the device's `list-devices` modes
-in the format it is captured in: one reported mode (an HDMI receiver's signal)
-caps the ladder, several modes are an exact menu, and a device with no known
-modes encodes 1080p. That default sets the encode size only: the camera is
-opened as with no `resolution`, so it never turns passthrough off and never
-selects a camera mode. Safe harbor's black standby keeps that size. The test
-pattern, and a network source its platform does not advertise, encode
-640x480. An absent `framerate` encodes
+in the format it is captured in. One raw mode (an HDMI receiver's signal)
+caps the ladder, several raw modes are a menu by their lines, and a device with
+no known modes encodes 1080p. A USB camera (H.264, H.265, MJPEG) offers a size
+only with exactly its pixels, so 1600x1200 is not 1080p. With none of the sizes
+at a rate that can be set, each mode counts as the size its shorter side reaches.
+With `source_orientation`, the camera it was sent for offers every size that one
+of its modes in that orientation fits into. That default sets the encode size
+only: the camera is opened as with no `resolution`, so it never turns
+passthrough off and never selects a camera mode. Safe harbor's black standby
+keeps that size. The test pattern, and a network source its platform does not
+advertise, encode 640x480. An absent `framerate` encodes
 30 fps on every source; `sources[].default_framerate` does not change it.
 `status.active_encode` reports the geometry actually encoded.
 `resolution` is the pixel form `"WxH"` (e.g. `"1920x1080"`), never a UI token
