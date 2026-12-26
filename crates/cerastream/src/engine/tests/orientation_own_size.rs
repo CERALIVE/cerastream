@@ -524,6 +524,25 @@ async fn a_working_backup_stays_on_air_through_another_encoder_beside_the_named_
     }
 }
 
+/// The same if neither camera was ever unplugged: the backup went on air because only that one has the new
+/// size. The picked camera was open before the second change, but not on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_working_backup_stays_on_air_through_another_encoder_beside_an_open_camera() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let delta = json!({"resolution":"1280x720"});
+    let (engine, both) = set_for_the_backup(&fixture, (1280, 720), delta, false).await;
+    let encoder = json!({"pipeline":"auto"});
+    assert_eq!(change(&engine, encoder).await, ConfigChangePhase::Applied);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    after_a_while(&engine);
+    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    engine.stop(None).await.unwrap();
+}
+
 /// The picked camera opens at 1080p then, which is not the size that this change sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_size_that_no_camera_has_is_undone_beside_a_camera_under_another_number() {
