@@ -396,12 +396,14 @@ impl Inner {
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
         session.mark_stand_in(self.resizing(), self.rebuild.adapted);
         let waits = self.rebuild.stands_in && !self.rebuild.adapted;
-        if waits && !self.stands_in_for_one_camera() {
+        let layout = waits && !self.stands_in_for_one_camera();
+        if layout {
             session.ask_as_the_layout();
         }
-        // A stream that adapted to a backup can have opened the pick again.
+        // A stream that adapted to a backup can have opened the pick again, and so can one that stands
+        // in for a layout, which waits for that camera also while it is on air alone.
         let pick = session.cameras.pick().map(|own| own.id().to_owned());
-        if let Some(id) = pick.filter(|id| session.cameras.home_id() != Some(id)) {
+        if let Some(id) = pick.filter(|id| layout || session.cameras.home_id() != Some(id)) {
             super::rate_adapt::count_as_back(session, &id);
         }
     }

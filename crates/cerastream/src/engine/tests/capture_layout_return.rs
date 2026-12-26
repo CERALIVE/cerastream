@@ -322,15 +322,10 @@ fn a_layout_of_other_cameras_is_left_alone() {
     assert_eq!(kept.params, other);
 }
 
-/// A settings change fails because the first camera is gone, and its rollback stands in with
-/// the second one. A rebuild opens again what the engine had open through libuvc, but this
-/// camera has its kernel driver: only the layout knows of it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
-    let matrix = layout();
+fn retire_layout(matrix: &Matrix, present: Vec<DiscoveredDevice>) -> StartParams {
     let engine = &matrix.engine;
-    *engine.device_registry.lock().unwrap() = registry(vec![second("b-cam")]);
-    let (mut replaced, mut params) = {
+    *engine.device_registry.lock().unwrap() = registry(present);
+    let (mut replaced, params) = {
         let mut inner = engine.inner.lock();
         let rebuild = Rebuild::replacing(&inner);
         inner.rebuild = rebuild;
@@ -341,6 +336,17 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     };
     let _ = replaced.pipeline.set_state(gst::State::Null);
     replaced.teardown();
+    params
+}
+
+/// A settings change fails because the first camera is gone, and its rollback stands in with
+/// the second one. A rebuild opens again what the engine had open through libuvc, but this
+/// camera has its kernel driver: only the layout knows of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
+    let matrix = layout();
+    let engine = &matrix.engine;
+    let mut params = retire_layout(&matrix, vec![second("b-cam")]);
     let built = engine.build_or_replace(&mut params, |params| {
         if params.composition.is_some() {
             return Err(EngineError::CaptureUnavailable {
@@ -363,6 +369,57 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
     assert_eq!(legs(&matrix), ["a-renumbered", "b-cam"], "not opened again");
     let moved = ["a-renumbered".to_string(), "b-cam".to_string()];
     assert_eq!(named(&matrix), [moved]);
+}
+
+fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
+    use crate::engine::{composition::validate_request_with, platform_plan::PlatformPlan};
+
+    let mut matrix = layout();
+    let engine = &matrix.engine;
+    present.push(first("a-cam"));
+    let mut params = retire_layout(&matrix, present.clone());
+    let mut session = engine
+        .build_or_replace(&mut params, |params| {
+            if let Some(layout) = &params.composition {
+                // The host has no hardware compositor. Run its camera validation.
+                validate_request_with(
+                    PlatformPlan::new(HardwareKind::Rk3588),
+                    params.input_id.as_deref(),
+                    layout,
+                    &engine.build_cameras(),
+                    true,
+                )?;
+                panic!("the second camera is unplugged");
+            }
+            engine.build_session_with_origin(params, AudioBackend::Alsa, StartOrigin::Internal)
+        })
+        .expect("the first camera can stream alone");
+    assert_eq!(session.active, "a-cam", "before any recovery tick");
+    session.pipeline.set_state(gst::State::Playing).unwrap();
+    {
+        let mut inner = engine.inner.lock();
+        inner.join_cameras(&mut session, &params);
+        inner.session = Some(session);
+        inner.current_params = Some(params);
+        inner.settle_deviation(Some(TransitionKind::Suspend), 0);
+        inner.rebuild = Rebuild::default();
+        inner.change_in_flight = false;
+    }
+    matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    assert!(settled(&matrix).is_none(), "the inset is still missing");
+    present.push(second("b-renumbered"));
+    matrix.registry(present);
+    assert_resumes(&matrix, "a-cam", "b-renumbered");
+}
+
+#[test]
+fn rollback_without_secondary_keeps_the_primary_instead_of_black() {
+    rollback_without_secondary(vec![]);
+}
+
+#[test]
+fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
+    rollback_without_secondary(vec![camera("0-third", "image/jpeg")]);
 }
 
 #[path = "traded_numbers.rs"]

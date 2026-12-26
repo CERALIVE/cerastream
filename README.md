@@ -32,6 +32,8 @@ change, the engine opens it once more, for up to two more seconds, before the
 previous settings return. Stop, or unplugging the camera, ends that wait at once.
 If you switch from picture-in-picture to side by side and the next settings
 change fails, the engine restores side by side.
+If the second camera is unplugged when the engine restores a layout,
+the main camera stays on air while the engine waits for the second one.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.

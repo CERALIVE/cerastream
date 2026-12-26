@@ -65,20 +65,35 @@ impl Engine {
         failed: Option<&EngineError>,
     ) -> Option<StartParams> {
         let mut inner = self.inner.lock();
-        let lost = matches!(failed, Some(EngineError::CaptureUnavailable { .. }));
-        if !lost || !inner.rebuild.restoring {
+        let Some(EngineError::CaptureUnavailable { capture_causes, .. }) = failed else {
+            return None;
+        };
+        if !inner.rebuild.restoring {
             return None;
         }
-        let stand_in = super::composition_suspend::suspend_to_secondary_projection(params)
-            .or_else(|| {
-                (params.video_passthrough == Some(VideoPassthrough::On))
-                    .then(|| without_passthrough(params))
-            })?;
+        let stand_in = if let Some(layout) = &params.composition {
+            let missing_inset = capture_causes
+                .iter()
+                .any(|entry| entry.device == layout.secondary_input_id);
+            if missing_inset {
+                // The primary can open now. Keep a switching graph so the inset can rejoin.
+                let mut alone = without_passthrough(params);
+                alone.composition = None;
+                if alone.input_id.is_none() {
+                    alone.input_id = inner.rebuild.cameras.pick().map(|own| own.id().to_owned());
+                }
+                alone
+            } else {
+                inner.rebuild.layout_primary.clone_from(&params.input_id);
+                super::composition_suspend::suspend_to_secondary_projection(params)?
+            }
+        } else {
+            (params.video_passthrough == Some(VideoPassthrough::On))
+                .then(|| without_passthrough(params))?
+        };
         inner.rebuild.stood_in = true;
         inner.rebuild.stands_in = true;
         inner.rebuild.suspends_passthrough = params.composition.is_none();
-        let primary = params.input_id.as_ref();
-        inner.rebuild.layout_primary = primary.filter(|_| params.composition.is_some()).cloned();
         Some(stand_in)
     }
 
