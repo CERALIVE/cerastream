@@ -5,18 +5,16 @@
 use std::time::{Duration, Instant};
 
 use cerastream_core::graph::config_mapping::framerate_to_wire;
-use cerastream_core::graph::Overrides;
-use cerastream_core::sources::{DeviceKind, DiscoveredDevice};
+use cerastream_core::sources::DeviceKind;
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, FailoverRatePolicy, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState};
 
-use super::capture::requested_capture_mode;
 use super::capture::source_mode::{SourceMode, SourceModeClass};
-use super::capture_resilience::OwnedCaptureLegBuild;
-use super::devices::CaptureFamily;
+use super::capture::{requested_capture_mode, CaptureLegBuild};
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
 use super::session::resolve_overrides;
+use super::stream_cameras::Place;
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const ADAPT_DWELL_MS: u64 = 5_000;
@@ -39,39 +37,26 @@ pub(super) struct AdaptDwell {
     since: Instant,
 }
 
-/// The camera an adapted stream waits for, and the mode the operator set for it.
-pub(super) struct Awaited {
-    id: String,
-    overrides: Overrides,
-    input_mode: Option<CaptureFamily>,
-}
-
-impl Inner {
-    pub(super) fn awaited(&self) -> Option<Awaited> {
-        self.adapted_backup()?;
-        let intended = self.intent.intended.as_ref()?;
-        Some(Awaited {
-            id: self.session.as_ref()?.cameras.pick()?.id().to_owned(),
-            overrides: resolve_overrides(intended).ok()?,
-            input_mode: requested_capture_mode(intended.input_mode).ok()?,
-        })
-    }
-}
-
-impl Awaited {
-    /// How the lost camera `route` is opened again as `device`, if not by `build` like any other.
-    /// The stream runs at the mode of a smaller or slower backup. If the awaited camera has none
-    /// like that, it would be refused each time, and the stream could never go back to it. So it is
-    /// opened in the mode it will stream in.
-    pub(super) fn reopened(
-        &self,
-        build: &OwnedCaptureLegBuild,
-        route: &str,
-        device: &DiscoveredDevice,
-    ) -> Option<OwnedCaptureLegBuild> {
-        (self.id == route && build.leg_build().has_none_within(device))
-            .then(|| build.at_own_mode(&device.id, &self.overrides, self.input_mode))
-    }
+/// Whether the picked camera, open again as `id`, has the size and the rate that the operator set. A
+/// try to go back to one without them would fail, and interrupt the stream each time.
+fn can_go_back(session: &Session, id: &str, intended: &StartParams) -> bool {
+    let camera = session.cameras.pick().and_then(Place::camera);
+    let build = session.rebind.as_ref().and_then(|ctx| ctx.builds.get(id));
+    let (Some(camera), Some(build), Ok(overrides), Ok(input_mode)) = (
+        camera,
+        build,
+        resolve_overrides(intended),
+        requested_capture_mode(intended.input_mode),
+    ) else {
+        return true;
+    };
+    let build = CaptureLegBuild {
+        selected: Some(&camera.id),
+        overrides: &overrides,
+        input_mode,
+        ..build.leg_build()
+    };
+    !build.lacks_the_mode(camera)
 }
 
 pub(super) fn capture_loss_observed(engine: &Engine, session: &Session, id: &str) -> bool {
@@ -164,6 +149,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         >= Duration::from_millis(RESUME_STABLE_DWELL_MS)
                         && !inner.operator_stop_matched()
                         && !capture_loss_observed(engine, session, id)
+                        && can_go_back(session, id, intended)
                     {
                         inner.rate_adapt_restore_pending = true;
                         let mut primary = intended.clone();

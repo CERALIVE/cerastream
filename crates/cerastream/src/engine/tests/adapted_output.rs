@@ -149,6 +149,11 @@ impl Backup {
         }
     }
 
+    /// Without the rate that a change sets, the stream would not go back to the front camera.
+    fn front_has_25_fps(&mut self) {
+        self.front.caps_entries[0].framerates.push("25/1".into());
+    }
+
     fn rejoin(&self) {
         *self.engine.device_registry_guard() =
             registry_with_devices(vec![self.front.clone(), self.rear.clone()]);
@@ -185,7 +190,8 @@ impl Backup {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fps_apply_on_backup_keeps_primary_for_restore() {
     let fixture = Fixture::new();
-    let backup = Backup::start(&fixture, true, false).await;
+    let mut backup = Backup::start(&fixture, true, false).await;
+    backup.front_has_25_fps();
     backup.check("rear", "720x1280", 30);
     let result = backup
         .engine
@@ -276,29 +282,49 @@ async fn failed_primary_build_keeps_backup_pixels_through_harbor() {
 /// that one when it returns, not for the backup's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_camera_with_a_single_mode_is_reopened_in_it() {
-    use crate::engine::capture::source_mode::{SourceMode, SourceModeClass};
-    use cerastream_core::graph::{Framerate, Resolution};
-
-    let mut planned = Vec::new();
+    let mut asked = Vec::new();
     for faster in [false, true] {
         let fixture = Fixture::new();
         let backup = Backup::start(&fixture, true, faster).await;
         backup.rejoin();
         {
             let inner = backup.engine.inner.lock();
-            let legs = &inner.session.as_ref().unwrap().legs;
-            let front = legs.iter().find(|leg| leg.id == "front").unwrap();
-            planned.push(front.source_mode.unwrap());
+            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+            let build = ctx.builds["front"].leg_build();
+            let leg = crate::engine::capture::capture_leg_spec(&build, &backup.front).unwrap();
+            let caps = leg.elements.iter().find_map(|e| e.prop_value("caps"));
+            asked.push(caps.unwrap().to_owned());
         }
         backup.run_restore().await;
         backup.engine.stop(None).await.unwrap();
     }
-    let own = |framerate| SourceMode {
-        resolution: Resolution::P1080,
-        framerate,
-        class: SourceModeClass::Native,
-    };
-    assert_eq!(planned, [own(Framerate::F30), own(Framerate::F60)]);
+    let own = |fps| format!("image/jpeg,width=1920,height=1080,framerate={fps}/1");
+    assert_eq!(asked, [own(30), own(60)]);
+}
+
+/// The driver of the front camera gives a range of rates. The set one is within it, so the stream
+/// goes back to the camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_goes_back_to_a_camera_with_a_range_of_rates() {
+    fn ranged(id: &str, w: u32, h: u32, fps: &str) -> DiscoveredDevice {
+        if id != "front" {
+            return device(id, w, h, fps);
+        }
+        let caps = format!("image/jpeg,width={w},height={h},framerate=[5/1,60/1]");
+        let caps: gst::Caps = caps.parse().unwrap();
+        DiscoveredDevice::video(id, id).with_probed_caps(&caps)
+    }
+    let fixture = Fixture::new();
+    let transport = Arc::new(StubTransport);
+    let backup = Backup::live(&fixture, true, false, true, transport, ranged).await;
+    let since = backup.lose_front();
+    let engine = &backup.engine;
+    engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    run_pending(engine).await;
+    backup.check("rear", "720x1280", 30);
+    backup.restore(false).await;
+    backup.check("front", "1080x1920", 30);
+    backup.engine.stop(None).await.unwrap();
 }
 
 fn refuse_primary_build(backup: &Backup) {
@@ -316,7 +342,8 @@ fn refuse_primary_build(backup: &Backup) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rollback_after_rate_only_restore_uses_the_primary_not_a_previous_backup_edit() {
     let fixture = Fixture::new();
-    let backup = Backup::start(&fixture, true, true).await;
+    let mut backup = Backup::start(&fixture, true, true).await;
+    backup.front_has_25_fps();
     let delta = serde_json::from_value(json!({"framerate":25})).unwrap();
     assert_eq!(
         backup.engine.change_config(delta).await.unwrap().phase,
