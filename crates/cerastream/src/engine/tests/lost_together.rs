@@ -7,6 +7,7 @@ use super::number_taken::{
     on_air, open_cameras, oriented, same_serial, stops_sending, streaming, A_NOW,
 };
 use super::*;
+use crate::engine::devices::capture_video_devices;
 
 /// Where a camera is plugged in, and the number discovery lists it under, if it does yet.
 type Place = (Option<&'static str>, &'static str);
@@ -566,6 +567,129 @@ async fn a_change_can_pick_the_new_number_of_a_camera_that_is_waited_for() {
     assert_eq!(on_air(&engine), a, "{result:?}");
     assert_eq!(waiting(&engine), (vec![], vec![]), "{result:?}");
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// A is passed through, drops out and is back under a new number. Before it is passed through again,
+/// the operator sends a change that names A as `list-devices` does. A is not on air yet then, or it is
+/// and discovery cannot list it. The change is applied. One that A cannot play is undone, and A is
+/// passed through again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_can_name_a_passed_through_camera_that_has_a_new_number() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_can_name_a_passed_through_camera_that_has_a_new_number",
+    ) {
+        return;
+    }
+    let (other, twin) = (Some("Z9Y8X7W6V5"), Some(SERIAL));
+    let (scaled, refused) = (Some("852x480"), Some("1280x720"));
+    // Without a backup the picture is black until A is on air, and no change runs then.
+    for (backup, size, port, is_on_air) in [
+        (None, None, "5-1", true),
+        (None, None, "6-1", true),
+        (None, refused, "5-1", true),
+        (other, None, "5-1", false),
+        (other, scaled, "5-1", true),
+        (other, refused, "5-1", false),
+        (twin, None, "5-1", false),
+        (twin, None, "6-1", false),
+        (twin, None, "6-1", true),
+        (twin, scaled, "5-1", false),
+        (twin, refused, "6-1", false),
+    ] {
+        let case = format!("backup {backup:?}, {size:?}, back at {port}, on air: {is_on_air}");
+        let fixture = Fixture::new();
+        let engine = if backup == twin {
+            passing_through_with_a_twin(&fixture).await
+        } else {
+            streaming(&fixture, Some("on"), backup.is_some()).await
+        };
+        let mut rows = Vec::new();
+        rows.extend(backup.map(|serial| match serial {
+            SERIAL => same_serial(C, "7-1"),
+            _ => h265_camera(),
+        }));
+        unplug_a();
+        discovery_lists(&engine, rows.clone());
+        passthrough_fails(&engine).await;
+        plug(port, &port[..1], "9", SERIAL, false);
+        rows.push(same_serial(A_NOW, port));
+        discovery_lists(&engine, rows);
+        if is_on_air {
+            on_air_again(&engine, port);
+        }
+        let named = format!("usb:{port}");
+        let mut listed = engine.present_devices().into_iter();
+        let a = listed.find(|row| row.physical_group_id.as_ref() == Some(&named));
+        assert_eq!(a.unwrap().id, A_NOW, "{case}");
+
+        let mut change = serde_json::json!({ "input_id": A_NOW });
+        if let Some(size) = size {
+            change["resolution"] = size.into();
+        }
+        let change = engine.change_config(serde_json::from_value(change).unwrap());
+        let answer = change.await.expect("the change runs");
+        let applied = cerastream_ipc::messages::ConfigChangePhase::Applied;
+        assert_eq!(
+            answer.phase == applied,
+            size != refused,
+            "{case}: {answer:?}"
+        );
+        assert_eq!(on_air(&engine), (A_NOW.into(), port.into()), "{case}");
+        let waits = waiting(&engine).0;
+        assert!(waits.iter().all(|id| id == C), "{case}: {waits:?}");
+        assert_eq!(is_passed_through(&engine), size != scaled, "{case}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The same, but the change names no camera. A is on air again, so discovery cannot list it. That
+/// does not mean that A is gone: it stays on air, and is passed through if the change allows that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_keeps_a_passed_through_camera_that_is_on_air_again() {
+    if !in_own_process(
+        module_path!(),
+        "a_change_keeps_a_passed_through_camera_that_is_on_air_again",
+    ) {
+        return;
+    }
+    for (size, passes) in [("1920x1080", true), ("852x480", false)] {
+        let fixture = Fixture::new();
+        let engine = streaming(&fixture, Some("on"), false).await;
+        unplug_a();
+        discovery_lists(&engine, vec![]);
+        passthrough_fails(&engine).await;
+        plug("5-1", "5", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(A_NOW, "5-1")]);
+        on_air_again(&engine, "5-1");
+        let change = serde_json::json!({ "resolution": size });
+        let change = engine.change_config(serde_json::from_value(change).unwrap());
+        let answer = change.await.expect("the change runs");
+        let applied = cerastream_ipc::messages::ConfigChangePhase::Applied;
+        assert_eq!(answer.phase, applied, "{size}: {answer:?}");
+        assert_eq!(on_air(&engine).1, "5-1", "{size}");
+        assert_eq!(waiting(&engine), (vec![], vec![]), "{size}");
+        assert_eq!(is_passed_through(&engine), passes, "{size}");
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// A is back at `port`, and on air again in the stream that stands in. It has no node then, so
+/// discovery lists only the cameras that are not open.
+fn on_air_again(engine: &Engine, port: &str) {
+    let listed = capture_video_devices(&engine.device_registry_guard());
+    settle(engine);
+    assert_eq!(on_air(engine), (A_NOW.into(), port.into()));
+    let open = open_cameras(engine).into_iter().map(|(_, port)| port);
+    let open: Vec<_> = open.collect();
+    let rows = listed.into_iter();
+    let rows = rows.filter(|row| !open.contains(&row.physical_group_id));
+    discovery_lists(engine, rows.collect());
+}
+
+fn is_passed_through(engine: &Engine) -> bool {
+    let inner = engine.inner.lock();
+    inner.session.as_ref().unwrap().passthrough_camera.is_some()
 }
 
 /// A is lost, and the backup on air is its twin: both report one serial. The twin is no return

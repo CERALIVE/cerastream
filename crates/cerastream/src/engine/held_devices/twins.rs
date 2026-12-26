@@ -142,7 +142,10 @@ impl Engine {
             let named = |id: &str| inner.rebuild.picked.iter().any(|own| own == id);
             let picked = picked.filter(|id| named(id) || cameras.place(id).is_none());
             let places = cameras.clone().picked_by_number(&inner.rebuild.picked);
-            let suspended = suspended.map(|own| own.id().to_owned());
+            // The change has just closed one that was open in the stream that stands in, so discovery
+            // does not list it yet.
+            let is_away = |own: &&Place| !own.is_open() || inner.rebuild.suspends_passthrough;
+            let suspended = suspended.filter(is_away).map(|own| own.id().to_owned());
             (suspended, carried, primary, places, picked)
         };
         let places = places.for_build(requested);
