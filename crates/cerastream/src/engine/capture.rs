@@ -11,7 +11,7 @@ use gstreamer_app as gst_app;
 
 use cerastream_core::graph::properties::apply_properties;
 use cerastream_core::graph::{
-    self, GraphError, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
+    self, Framerate, GraphError, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{
     CapsEntry, DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT,
@@ -48,8 +48,7 @@ mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
 use source_mode::{
-    at_any_rate, best_own_mode, lacks_size, none_within, resolve_source_mode, SourceMode,
-    SourceModeClass,
+    at_any_rate, best_own_mode, lacks_mode, resolve_source_mode, SourceMode, SourceModeClass,
 };
 
 #[cfg(test)]
@@ -825,27 +824,20 @@ impl CaptureLegBuild<'_> {
         (overrides, mode)
     }
 
-    /// Whether `device` plays the size that is set by opening at another one, as a camera with only
-    /// 4:3 sizes always does. One without a mode to open at instead is asked for the size that is
-    /// set. If it opens, it has that size, whatever it lists.
+    /// Whether `device` plays the size that is set only by opening at another one, as a camera with
+    /// only 4:3 sizes always does.
     pub(crate) fn needs_another_size(&self, device: &DiscoveredDevice) -> bool {
-        self.misses(device, false) && !self.has_none_within(device)
+        self.misses(device, None, false)
     }
 
     /// Whether the operator's camera `device` would be refused at the size that is set.
     pub(crate) fn lacks_the_size(&self, device: &DiscoveredDevice) -> bool {
-        self.misses(device, self.adds_bars())
+        self.misses(device, None, self.adds_bars())
     }
 
-    /// Whether `device` would be refused as a backup, because it has no mode as small and as slow
-    /// as the one that is set. One with only 4:3 sizes can open at a larger one too.
-    pub(crate) fn has_none_within(&self, device: &DiscoveredDevice) -> bool {
-        let own = |kind| orientation::own_mode(self.plan.kind, device, &kind, self.overrides);
-        let kind = super::held_devices::leg_input_kind(self, device).ok();
-        kind.and_then(own).is_none()
-            && self
-                .asked_media(device)
-                .is_some_and(|media| none_within(device, media, self.overrides, self.adds_bars()))
+    /// The same at the size and the rate that are set.
+    pub(crate) fn lacks_the_mode(&self, device: &DiscoveredDevice) -> bool {
+        self.misses(device, self.overrides.framerate, self.adds_bars())
     }
 
     /// Whether a picture of another shape gets bars. An older converter stretches it instead.
@@ -860,9 +852,9 @@ impl CaptureLegBuild<'_> {
         orientation::media(&kind).filter(|_| orientation::bound(self.overrides, device).is_none())
     }
 
-    fn misses(&self, device: &DiscoveredDevice, bars: bool) -> bool {
+    fn misses(&self, device: &DiscoveredDevice, rate: Option<Framerate>, bars: bool) -> bool {
         let asked = self.asked_media(device).zip(self.overrides.resolution);
-        asked.is_some_and(|(media, size)| lacks_size(device, media, size, bars))
+        asked.is_some_and(|(media, size)| lacks_mode(device, media, size, rate, bars))
     }
 
     /// The mode override that applies to `device`: the operator's pick when this

@@ -1355,12 +1355,14 @@ geometry at the known height and is judged device-wide for rate; a genuinely
 session values so the existing refusal stays visible. If only a resolution is set, a
 backup is limited to it all the same and keeps its own rate. A USB camera with none of
 the preset sizes opens at [one of its own](../adr/schema.md#camera-own-size), like a
-picked one (`orientation::own_mode`). So the picked camera also opens beside the backup
-that a stream adapted to, where it counts as a backup, and the stream goes back to it (for
-one that has no mode there, see [`failover_rate_policy`](#failover_rate_policy)). One
-whose preset sizes are all too large, or that has no preset rate, opens at the best other
-mode it lists within the session's (`best_own_mode`). In both cases the class stays
-`Unusable`, and status reports the real size.
+picked one (`orientation::own_mode`). One whose preset sizes are all too large, or that has
+no preset rate, opens at the best other mode it lists within the session's. If all its
+modes are larger or faster, as with only 1080p in a 720p stream, it opens at the nearest of
+them, and its picture is scaled down or loses frames (both `best_own_mode`). A working
+camera that can stand in is used. In all these cases the class stays `Unusable`, and status
+reports the real size. So the picked camera also opens beside the smaller or slower backup
+that a stream adapted to, where it counts as a backup, and the stream goes back to it. With
+an older converter, which adds no bars, only a preset size is opened.
 `CaptureLegBuild::per_device`
 applies BOTH axes to every NON-selected capture leg at start and at rejoin
 (`capture_rebind.rs` recomputes the verdict from the freshly returned device and
@@ -1428,11 +1430,10 @@ adapted session waits for the missing intended camera, which has kept its place 
 the camera record, so its return can be seen; a stable
 three-second return requests `Restore` with the whole original request.
 On its return that camera is opened like any backup, within the size and rate of the
-adapted stream. If it lists no mode that small and that slow, as one with only 1080p beside
-a 720p backup, it is opened in the mode the operator set (`Awaited::reopened`), and its
-picture is scaled down or retimed until the stream goes back to it. That is only for the
-camera the stream waits for. Another backup without such a mode stays closed, and a stream
-that never adapted opens its cameras as before.
+adapted stream, or at its nearest larger or faster mode if it has none there. Its picture is
+then scaled down or retimed until the stream goes back to it. If it does not have the size
+and rate that are set, as after a change while it was away, it stays open as a backup and no
+return is tried: each would fail and interrupt the stream (`can_go_back`).
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live

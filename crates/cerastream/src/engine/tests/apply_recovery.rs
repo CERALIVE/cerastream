@@ -49,12 +49,11 @@ async fn arrange(
         vertical,
         transport,
         |id, w, h, fps| {
-            DiscoveredDevice::video(id, id).with_caps_entries(
-                [fps, "25/1"]
-                    .into_iter()
-                    .map(|rate| CapsEntry::new("image/jpeg").dims(w, h).framerate(rate))
-                    .collect(),
-            )
+            // Every size and rate that an edit asks for.
+            let mode = |(w, h), rate| CapsEntry::new("image/jpeg").dims(w, h).framerate(rate);
+            let at = |size| [fps, "25/1"].map(|rate| mode(size, rate));
+            let modes = [(w, h), (852, 480)].into_iter().flat_map(at);
+            DiscoveredDevice::video(id, id).with_caps_entries(modes.collect())
         },
     )
     .await;
