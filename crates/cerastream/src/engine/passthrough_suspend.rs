@@ -3,11 +3,11 @@
 
 use std::time::{Duration, Instant};
 
-use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
-use super::held_devices::attachment_moved;
+use super::held_devices::{attachment_moved, camera_unavailable};
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const RESUME_STABLE_DWELL_MS: u64 =
@@ -123,6 +123,21 @@ impl Engine {
         inner.rebuild.stands_in = true;
         inner.rebuild.suspends_passthrough = params.composition.is_none();
         Some(stand_in)
+    }
+
+    /// Refuses the start of a layout's main camera alone if that gives no picture, although it can still be
+    /// plugged in and listed. Another camera would cover for it, and the stream would only wait for the main
+    /// one. The next stand-in goes back to the second camera too.
+    pub(super) fn refuse_lost_main(&self, session: &Session) -> Result<(), EngineError> {
+        let main = self.inner.lock().rebuild.main_alone.clone();
+        main.filter(|id| session.cameras.is_lost(id))
+            .map_or(Ok(()), |id| {
+                Err(camera_unavailable(
+                    &id,
+                    CaptureCause::NoSignal,
+                    "gives no picture",
+                ))
+            })
     }
 
     pub(crate) fn passthrough_suspend_tick(&self) {
