@@ -17,7 +17,7 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 
 use cerastream_ipc::bus::{EventBus, DEFAULT_BUS_CAPACITY};
-use cerastream_ipc::constants::PREVIEW_SOCKET_PATH;
+use cerastream_ipc::constants::{ENGINE_FEATURES, PREVIEW_SOCKET_PATH};
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{AuthorityView, Event};
@@ -134,7 +134,7 @@ impl EngineControl for NoopEngine {
             profile_catalog_version: None,
             preview: None,
             network_embedded_audio: None,
-            features: None,
+            features: Some(ENGINE_FEATURES.into_iter().map(String::from).collect()),
             pixel_paths: None,
         })
     }
@@ -450,6 +450,22 @@ async fn malformed_line_yields_parse_error_and_connection_survives() {
     let ok = c.recv().await.unwrap();
     assert_eq!(ok["id"], 9);
     assert_eq!(ok["result"]["applied"]["max_bitrate"], 6000);
+}
+
+#[tokio::test]
+async fn live_program_output_is_negotiated_in_capabilities_not_hello() {
+    let (path, _bus) = spawn_server();
+    let mut client = Client::connect(&path).await;
+    let hello = client.hello().await;
+    assert_eq!(hello["result"]["protocol"], "cerastream-ipc/1");
+    assert!(hello["result"].get("features").is_none());
+
+    let reply = client.call(2, "get-capabilities", json!({})).await;
+    let features = reply["result"]["features"].as_array().unwrap();
+    assert!(
+        features.contains(&json!("live-program-output")),
+        "{features:?}"
+    );
 }
 
 #[tokio::test]

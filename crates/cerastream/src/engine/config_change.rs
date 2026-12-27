@@ -335,9 +335,10 @@ impl Engine {
                 .project_layout_main(&merged)
                 .filter(|_| !live_composition && route.is_none())
                 .map(str::to_owned);
+            let output_edit = inner.output_edit(&delta);
             let rebuild = &mut inner.rebuild;
             rebuild.resized = merged.resolution != base.resolution;
-            rebuild.rerated = merged.framerate != base.framerate;
+            rebuild.output_edit = output_edit;
             rebuild.cover_format = delta
                 .input_mode
                 .flatten()
@@ -370,9 +371,16 @@ impl Engine {
         };
         if let Some(main) = main_alone {
             projection.input_id = Some(main);
+        } else if route.is_none() && delta.input_id.is_none() && !live_composition {
+            self.inner.lock().keep_program_camera(&mut projection);
         }
         let waits = route.is_none() && self.waits_through(suspension, &base, &merged, &projection);
-        self.inner.lock().rebuild.stands_in |= waits;
+        {
+            let mut inner = self.inner.lock();
+            let cover =
+                delta.input_id.is_none() && inner.projects_cover(route.as_ref(), &projection);
+            inner.rebuild.stands_in |= waits || cover;
+        }
         // Prevention first (the rollback is only the backstop): an unrealizable
         // request is refused with the stream STILL RUNNING and no `config-change`
         // event published at all, so a typo never costs a restart.
@@ -582,7 +590,10 @@ impl Engine {
         // The old session is retired, so this is all that was changed on it live.
         let retired = {
             let mut inner = self.inner.lock();
-            inner.rebuild.mode_owner = route.and_then(|r| r.mode_owner(&projection));
+            inner.rebuild.mode_owner = match route {
+                Some(route) => route.mode_owner(&projection),
+                None => inner.layout_mode_owner(&intended, &projection),
+            };
             let planned = projection.input_id.clone();
             for params in [&mut intended, &mut projection] {
                 inner.intent.carry_live(claimed.as_ref(), params);
@@ -713,7 +724,8 @@ impl Engine {
                         .or(target.input_identity);
                     self.known_good.lock().confirm(target);
                     inner.intent.unconfirmed = false;
-                    if let Ok(geometry) = geometry {
+                    if let Ok(mut geometry) = geometry {
+                        geometry.resolution = intended.resolution.as_ref().and(geometry.resolution);
                         preview.apply(&geometry, &intended);
                     }
                     let policy = intended.failover_rate_policy.unwrap_or_default();
@@ -726,6 +738,7 @@ impl Engine {
                     }
                     if let Some(route) = route {
                         route.settle(inner, Some((intended, &projection)));
+                        inner.restore_cover_home(route);
                     } else {
                         inner.settle_change(intended, &projection, self.now_ms());
                     }

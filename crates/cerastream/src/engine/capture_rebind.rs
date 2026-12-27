@@ -575,10 +575,15 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
-        let (launching, resizing, cover) = {
+        let (launching, resizing, program, cover) = {
             let inner = self.inner.lock();
             let cover = build.serving_cover(&inner.rebuild, devices);
-            (inner.launching(), inner.resizing(), cover)
+            (
+                inner.launching(),
+                inner.resizing(),
+                inner.rebuild.program_output(),
+                cover,
+            )
         };
         let mut stands_in = None;
         let mut tries: VecDeque<_> = devices.iter().map(|device| (device, false)).collect();
@@ -586,14 +591,11 @@ impl Engine {
             let serving = cover.as_ref().filter(|d| d.id == original.id);
             let device = serving.unwrap_or(original);
             capture_targets.insert(device.id.clone(), target.clone());
-            let build = &CaptureLegBuild {
-                selected: build.selected.filter(|_| !as_backup),
-                ..*build
-            };
-            let (overrides, source_mode) = build.per_device(device);
+            let source = build.for_output(device, program || as_backup);
+            let (overrides, source_mode) = source.per_device(device);
             let device_build = CaptureLegBuild {
                 overrides: &overrides,
-                ..*build
+                ..source
             };
             let id = Some(device.id.as_str());
             let probe = if device.usb_attachment.is_none() {
@@ -679,7 +681,7 @@ impl Engine {
                     device.id
                 ),
             }
-            if tries.is_empty() && !as_backup {
+            if tries.is_empty() && !as_backup && !program {
                 if let Some(own) = self.opens_in_its_own_mode(build, devices, legs) {
                     outcomes.retain(|outcome| outcome.id != own.id);
                     tries.push_back((own, true));

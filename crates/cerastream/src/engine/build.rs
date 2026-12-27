@@ -521,12 +521,17 @@ impl Engine {
     pub(super) fn build_transcode_session(
         &self,
         params: &StartParams,
-        resolved: ResolvedEncode,
+        mut resolved: ResolvedEncode,
         gop_probe: (&'static str, Option<u64>),
         transcode_reason: Option<&'static str>,
         composition_selection: Option<CompositionSelection>,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
+        // Rank against both program axes, even when Start left one at its default.
+        if self.inner.lock().rebuild.program_output() {
+            resolved.requested.resolution = resolved.overrides.resolution;
+            resolved.requested.framerate = Some(resolved.output.framerate);
+        }
         let (gop_probe_outcome, gop_probe_ms) = gop_probe;
         let ResolvedEncode {
             profile,

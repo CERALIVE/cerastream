@@ -45,7 +45,8 @@ one scheduled flag prevents duplicate workers before the spawned task acquires
 the transaction claim. A reverted operator change leaves the previous intent
 untouched; an applied change that still runs a reduced projection keeps a
 separate divergence marker, so the next
-delta continues to merge onto the operator's intent instead of the projection.
+delta continues to merge onto the operator's intent. For the picture on air,
+an omitted output axis keeps its running value, not the future primary's.
 The computed worst-case bound is three 5 s teardowns plus two 25 s start/gate
 sequences, 65 s, matching the IPC constant. The current host tests prove this
 transaction and the real standby-start graph, as well as the composition,
@@ -88,10 +89,10 @@ that choice still supersedes a waiting Adapt or Restore. Apply takes the live
 camera snapshot after acquiring lifecycle. From route admission through the
 outcome gate, the rebuild owns camera selection and rejects competing switches.
 A full rebuild uses discovery plus held devices, not just the open pads. With
-no requested resolution, a camera pick uses that camera's default for unlocked
-output. Encoded dimensions are never a request to capture at that size.
-After a manual pick ends adaptation, Apply keeps the current capture preset
-unless the edit explicitly requests a resolution. For example, a 720p-only
+`switch-input` the camera must already be open. Switch changes the picture,
+not the program size or rate. A later output edit keeps that camera and
+its capture family, even if another camera offers the requested pair.
+For example, a 720p-only
 backup stays at 1280x720 capture when changing to 25 fps, even when the output
 is locked at 720x1280 or 960x720. While automatic recovery is still pending,
 the primary keeps its separate intended preset.
@@ -105,7 +106,7 @@ picture during a failed Restore. For example, a 1080x1920 stream adapted to
 Only a working primary restores 1080x1920. The saved lock in the receipt is
 for restarting the primary, not a measurement of the temporary backup.
 
-The originally intended device's committed, stable three-second return queues
+An eligible intended device's committed, stable three-second return queues
 `Restore` with the operator settings including subsequent edits. A physically missing
 device would otherwise disappear from the rebuilt session's discovery roster;
 the adapted session retains its identity and rejoin route so its eventual
@@ -121,6 +122,9 @@ plan's DESIGN-FIRST requirement. The characterization test
 the policy the implementation realizes.
 
 ## Context
+
+**Historical failure before per-leg admission.** The following describes
+the original graph, not today's Switch targets or recovery behavior.
 
 The engine splices one capture leg per discovered video device onto a shared
 `fallbackswitch` (`engine/build.rs`: "Real capture legs — one per discovered
@@ -168,7 +172,8 @@ leaving its USB port, ends that wait at once. No other refusal gets it, nor do
 backups, a layout's second camera, changes that keep the resolution, rollbacks,
 automatic rebuilds or inputs without a verified USB attachment, HDMI included.
 Passthrough has its own check of up to four seconds (`probe_gop`) and no retry.
-If that check sees nothing, the change transcodes, and that check has the retry.
+Only an eligible transcode path gets the resize retry. A failed probe
+does not authorize converting live passthrough for a nonnative output edit.
 Auto can use another playable camera. If the operator named the refused camera,
 the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
 and the ordered causes. The provisional pad in the unstarted graph never puts a
@@ -442,7 +447,11 @@ possibly renumbered to a NEW engine device id after the replug — the returning
 leg was re-spliced but the active pad stayed on the fallback, so the operator's
 chosen source silently stopped being live. PR #66 closes that gap.
 
-The engine now tracks the operator's *intended* active source (`ActiveIntent`)
+**Historical behavior in PR #66.** For current attachment matching and
+return timing, see [rejoin and dwell](#dedupe-and-re-promotion-dwell).
+An output edit does not undo a subsequent manual Switch.
+
+That change tracked the operator's *intended* active source (`ActiveIntent`)
 distinctly from the currently-active leg, matched by the reboot-stable device
 identity (`stable_id`, the same published field the CeraUI source list keys on),
 falling back to the raw engine device id when no stable identity is available so
@@ -1237,6 +1246,11 @@ already lists again: only a rejoin records when the primary came back and moves 
 stored layout to the ID it came back under. The camera record keeps the primary across a
 failed resume, also while the safe harbor has no camera.
 
+During the grace period the active ID can still name the lost main.
+An output edit with only the inset left uses that survivor and retains
+the ordered layout. With neither camera left, refuse before teardown,
+even if the compositor still shows the last picture.
+
 Changing the encoder, frame rate or resolution does not pick the second
 camera permanently. `Engine::waits_through` keeps the layout waiting
 independently of the cover's size. Rolling back to a proven single-camera
@@ -1367,8 +1381,8 @@ change. One while the camera is away keeps it, as said above, and the backup is 
 ### Adapt and Restore
 
 `rate_adapt.rs` is the third producer and is opt-in (§12 for the policy). It
-requests `Adapt` at the backup's real mode and `Restore` with the ENTIRE original
-operator request; both ride the same transaction, and a failed restore takes the
+requests `Adapt` at the backup's real mode and `Restore` with the operator's
+intent including accepted edits; both ride the same transaction, and a failed restore takes the
 safe harbor, re-establishes the backup projection and retries at most three
 times. The backup is always encoded, also if the operator asked for passthrough. A
 passthrough session has one camera and no recovery routes, so the operator's could not
@@ -1407,7 +1421,8 @@ it does not spin.
 
 ## §12 Backup source modes and retime reporting
 
-**Recorded 2026-09-23. Host-verified; no board has run it.**
+**Historical evidence (2026-09-23).** The host checks below covered the
+original backup policy, not live program output. No board ran those checks.
 
 A backup camera is rarely the same camera. The session may be 2160p59.94 on
 HDMI while the only other real source is a 1080p30 webcam. Before this effort the
@@ -1438,16 +1453,38 @@ that a stream adapted to, where it counts as a backup, and the stream goes back 
 an older converter, which adds no bars, only a preset size is opened.
 Some drivers give only the lowest and the highest rate. Such a range counts as every preset
 rate in it (`spelled_out`).
-`CaptureLegBuild::per_device`
-applies BOTH axes to every NON-selected capture leg at start and at rejoin
-(`capture_rebind.rs` recomputes the verdict from the freshly returned device and
-carries it through the unlocked probe into the generation-fenced commit). The
-SELECTED leg's overrides are not touched, so the honest refusal for a camera
-that cannot do what the operator asked survives (in a live stream it can stand in, see
-below); its `source_mode` reports the
-session mode as `Native` only if its ladder can reach it, else `Unusable`.
-`Leg.source_mode` is `None` for synthetic, network and composition legs. RK3588
-HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
+
+### Live program output and camera choice [PARTIAL]
+
+Require [live-program-output](../agents/capability-contract.md#live-program-output)
+on this connection. On a live camera transcode, Apply can set resolution,
+frame rate or both within the platform and pipeline limits. Keep the other
+live value when only one changes. The serving camera need not offer the
+output pair, even if no other camera offers it either. Keep the camera
+selected by Switch or the working cover. A new explicit camera pick wins.
+An output edit alone neither picks a backup nor brings back the original
+camera ahead of its dwell.
+
+`CaptureLegBuild::for_output` lets `per_device` rank [real source modes](source-mode-ceiling.md)
+for the selected camera too, including the main camera of a layout.
+Keep the camera's capture family and any explicit orientation constraints.
+Scale or retime after capture. RK3588 HDMI-RX uses queried DV timings.
+Keep the route for rejoin, not the mode chosen for one open. Recompute
+the mode from the returning attachment. A failed edit restores the
+previous program, not the rejected pair.
+
+Known total loss or black standby blocks Apply before teardown. Loss
+during an admitted change still follows rollback and standby rules.
+Only the same stream carries accepted nonnative output across rebuilds.
+Idle selection and a fresh Start, including after process restart, keep
+their native checks. Neither passthrough nor its suspended return gains
+permission to scale or retime.
+
+<details>
+<summary>Historical Apply rules before live program output (superseded)</summary>
+
+The following records the old rollback and camera-cut outcomes, including
+the old rule that a resize could cancel Switch. It is not current guidance.
 
 A small backup that opens must not make a change stick that the operator's camera can
 never play. If that camera does not list the size a change sets, and no open backup has
@@ -1507,6 +1544,8 @@ All of that needs a converter that adds bars (`output_size::available`). An olde
 stretch a picture of another shape. There a backup is only opened at a preset size, also
 at a rate that is not a preset, and a camera with only 4:3 sizes does lack the size.
 
+</details>
+
 ### Ranked failover, synthetic excluded
 
 `Session::select_failover_leg` (`session_switch.rs`) replaces the old
@@ -1520,8 +1559,8 @@ fallback tier selects `STANDBY_LEG_ID` (§9), never `a`/`b`.
 
 ### Retime counters
 
-A retimed backup means the session's `videorate` is duplicating frames. That is
-now reported rather than inferred: `retime_watch.rs::read_retime_counters` reads
+A slower input may need duplicates and a faster one may need drops.
+Use measurements: `retime_watch.rs::read_retime_counters` reads
 the active capture leg's `videorate` `in`/`out`/`drop`/`duplicate` properties
 with the same checked read `encoder_health.rs` uses (name, `u64` type, READABLE;
 a missing counter makes the whole sample absent, never a fabricated zero).
@@ -1532,16 +1571,17 @@ previous sample and is false until two polls exist. Status carries
 `retime: {in, out, drop, duplicate}`; switch targets carry `source_width`,
 `source_height` and `source_framerate`. Absent means unknown, not native.
 
-The size and rate in `active_source` are the source's negotiated caps, so an HDMI input
-reports its signal under a smaller output too. The plan's mode stands in until the source
-has negotiated. `retimed` and `rescaled` say that the camera falls short of the session's
-rate or size. A larger or faster signal that is reduced to the output sets neither.
+For live program output, `active_source` requires negotiated capture caps.
+`retimed` compares the input and encoded rates in either direction
+(difference greater than 0.01 fps); `rescaled` compares dimensions.
+Neither flag counts delivered frames. The ordinary backup classifier can
+use its planned mode before negotiation and reports shortfalls instead.
 
 ### `failover_rate_policy`
 
 `start.failover_rate_policy` defaults to `retime`: the backup stays on the
-existing `videorate`/scaling path and nothing rebuilds; the receiver keeps seeing
-the session's mode with duplicated frames. `adapt` is opt-in and is `rate_adapt.rs`'s
+existing `videorate`/scaling path without rebuilding just to match the
+backup. `adapt` is opt-in and is `rate_adapt.rs`'s
 producer (§11): an AUTOMATICALLY selected backup (the successful automatic
 pad-actuation site records `(id, Instant)`; an operator `switch-input` writes
 the camera the stream goes back to and never that record) of `Retimed`/`Rescaled`/
@@ -1556,18 +1596,20 @@ automatic cover must actually send that format before Apply can succeed.
 The engine checks its source pad before decode, even after layout removal
 or a loss during a previous change. A mismatch rolls back. The check
 does not bind idle spares or carry the failed request into the next edit.
-Switch ends the automatic return. The next Apply keeps the camera on air
-in its working mode unless the operator changes it.
+Switch ends the automatic return. An output edit keeps the switched
+camera, even when it needs a different native mode.
 A changed actuation instant or class restarts the dwell. Operator intent
 is unchanged and status reports `suspension.kind = rate_adapted`. The
 adapted session waits for the missing intended camera, which has kept its place in
-the camera record, so its return can be seen; a stable
-three-second return requests `Restore` with the whole original request.
+the camera record, so its return can be seen; an eligible camera stable
+for three seconds can trigger `Restore` with the latest accepted intent.
 On its return that camera is opened like any backup, within the size and rate of the
 adapted stream, or at its nearest larger or faster mode if it has none there. Its picture is
-then scaled down or retimed until the stream goes back to it. If it does not have the format,
-size or rate that is set, as after a change while it was away, it stays open as a backup and no
-return is tried: each would fail and interrupt the stream (`Session::lacks_what_sets`).
+then scaled or retimed. `Session::lacks_what_sets` checks the requested
+capture format and, before an automatic cut, the intended size and rate.
+If the pick is already serving live program output after the cover failed,
+restoring output on that camera is not a cut. The format still matters,
+but a nonnative output pair alone does not block that restore.
 The producer and teardown admission check the queued camera ID for absence
 already observed in rebind state or committed discovery. The check never waits
 for discovery or opens a camera. A missing node is not evidence against a live
@@ -1577,11 +1619,10 @@ told apart. A manual switch supersedes the request.
 Dropping a stale request does not retire the graph, spend a restore attempt, or
 clear the rejoin roster.
 
-A change to an adapted stream is for the backup, which is asked for its own mode and what the change
-sets. If the backup lacks that and the picked camera is open and has it, the change is for that one
-(`Session::only_the_pick_has`). The stream then goes back to it at once, with all that the operator
-set. For example, a change to 1080p and H.264 together goes to the picked camera if it can
-send that mode and the backup only has MJPEG. If it refuses, the backup covers for it as in any change.
+On an adapted stream, an explicit `input_mode` edit can target the
+reopened pick if only it can satisfy the request (`Session::only_the_pick_has`).
+For example, asking for H.264 as well as 1080p can select that camera
+over an MJPEG-only cover. Asking for 1080p alone cannot.
 
 `reload-config` changes the policy immediately, including while idle.
 Selecting `retime` withdraws a queued quality adaptation, including one already
@@ -1600,7 +1641,7 @@ pair has no ranked backup pool.
 
 ### What is proven, and what is not
 
-- **Host-verified.** `capture/source_mode.rs`'s inline tests and
+- **Historical host results for the original backup policy.** `capture/source_mode.rs`'s inline tests and
   `engine/tests/composition.rs` pin the mode matrix including the BRIO
   width-list case and the 1080p-only case, on the effective source capsfilter
   and not only the classifier verdict; `engine/tests/capture_failover.rs` pins per-device application at start
@@ -1620,6 +1661,9 @@ pair has no ranked backup pool.
   restores after the dwell, are todo 17's R-D/R-E rows, OWED.
 
 ## Summary from the former README
+
+**Historical summary.** For current Apply and Switch behavior, see
+[live program output and camera choice](#live-program-output-and-camera-choice-partial).
 
 The two session modes that have no built-in fallback get one of their own. A
 picture-in-picture composition that loses its main HDMI source freezes its

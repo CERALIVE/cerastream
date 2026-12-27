@@ -379,8 +379,7 @@ fn is_adapted(engine: &Engine) -> bool {
     engine.inner.lock().adapted_backup().is_some()
 }
 
-/// The operator changes `then` in the stream of [`back_beside`]. Only the picked camera has what that
-/// sets, so it goes on air at once, in `size`. The stream goes back to it after an unplug, as always.
+/// The cover keeps playing until the picked camera completes its return dwell.
 async fn is_brought_back_by(
     front: &'static [(u32, u32)],
     before: Option<serde_json::Value>,
@@ -390,7 +389,11 @@ async fn is_brought_back_by(
 ) {
     let fixture = Fixture::new();
     let (engine, both) = back_beside(&fixture, front, (1280, 720), before, id).await;
+    let live = then["resolution"].as_str().unwrap_or("1280x720").to_owned();
     assert_eq!(change(&engine, then).await, ConfigChangePhase::Applied);
+    check_jpeg(&engine, "rear", (1280, 720), &live, 30).await;
+    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(30));
+    super::super::super::live_apply_camera_return::run_pending(&engine).await;
     let output = format!("{}x{}", size.0, size.1);
     check_output(&engine, id, size, &output).await;
     assert!(!is_adapted(&engine));
@@ -460,7 +463,8 @@ async fn the_first_camera_is_on_air_once_its_own_size_is_set_again() {
             *engine.device_registry_guard() = registry_with_devices(listed);
         }
     }
-    check_output(&engine, "front", (1920, 1080), "1920x1080").await;
+    check_jpeg(&engine, "rear", (1280, 720), "1920x1080", 30).await;
+    goes_back(&engine).await;
     let intended = engine.inner.lock().intent.intended.clone();
     assert_eq!(intended.unwrap().input_id, None);
     engine.stop(None).await.unwrap();
@@ -475,58 +479,127 @@ async fn the_backup_covers_if_the_picked_camera_refuses_its_own_size() {
     }
     let fixture = Fixture::new();
     let (engine, both) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+    check_cover(&engine).await;
     *matrix::FAIL_NEXT.lock() = Some("front".into());
     let phase = change(&engine, json!({"resolution":"1920x1080"})).await;
     assert_eq!(phase, ConfigChangePhase::Applied);
     assert!(matrix::FAIL_NEXT.lock().is_none());
-    check_output(&engine, "rear", (1280, 720), "1920x1080").await;
-    plugged_in_again(&engine, both).await;
-    after_a_while(&engine);
-    check_output(&engine, "front", (1920, 1080), "1920x1080").await;
+    check_jpeg(&engine, "rear", (1280, 720), "1920x1080", 30).await;
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    check_open_front(&engine);
+    assert_eq!(active(&engine), "rear", "before adapted restore");
+    assert!(is_adapted(&engine));
+    goes_back(&engine).await;
+    check_jpeg(&engine, "front", (1920, 1080), "1920x1080", 30).await;
+    assert!(!is_adapted(&engine));
     engine.stop(None).await.unwrap();
 }
 
-/// The backup is asked for a size that it lacks, and the change is undone. The backup stays on air in the
-/// adapted stream.
-async fn is_undone_on_the_backup(engine: &Arc<Engine>, delta: serde_json::Value) {
-    assert_eq!(change(engine, delta).await, ConfigChangePhase::Reverted);
-    check_output(engine, "rear", (1280, 720), "1280x720").await;
+async fn applied_on_backup(
+    engine: &Arc<Engine>,
+    delta: serde_json::Value,
+    output: &str,
+    rate: i32,
+) {
     assert!(is_adapted(engine));
-    engine.stop(None).await.unwrap();
+    assert_eq!(change(engine, delta).await, ConfigChangePhase::Applied);
+    check_jpeg(engine, "rear", (1280, 720), output, rate).await;
+}
+
+fn check_pick(engine: &Engine, id: &str) {
+    let inner = engine.inner.lock();
+    let intended = inner.intent.intended.as_ref().unwrap();
+    assert_eq!(intended.input_id.as_deref(), Some(id));
+    assert_eq!(inner.cameras().pick().unwrap().id(), id);
+}
+
+async fn check_cover(engine: &Engine) {
+    check_jpeg(engine, "rear", (1280, 720), "1280x720", 30).await;
+    check_open_front(engine);
+}
+
+fn check_open_front(engine: &Engine) {
+    assert_eq!(
+        matrix::pad(engine, "front"),
+        Some(("image/jpeg".into(), 1920, 1080, gst::Fraction::new(30, 1)))
+    );
+    check_pick(engine, "front");
+}
+
+fn check_named_after_dwell(engine: &Engine, id: &str) {
+    after_a_while(engine);
+    assert_eq!(active(engine), id);
+    engine.rate_adapt_tick_at(Instant::now() + Duration::from_secs(30));
+    assert!(engine.inner.lock().intent.pending.is_none());
+    assert!(!is_adapted(engine));
+    check_pick(engine, id);
 }
 
 /// The operator names the backup, so the change is not for the picked camera that has the size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_size_that_the_named_backup_lacks_is_undone_beside_the_picked_camera() {
+async fn a_size_that_the_named_backup_lacks_is_applied_beside_the_picked_camera() {
     if !isolated() {
         return;
     }
     let fixture = Fixture::new();
-    let (engine, _) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+    let (engine, both) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+    check_cover(&engine).await;
     let delta = json!({"input_id":"rear","resolution":"1920x1080"});
-    is_undone_on_the_backup(&engine, delta).await;
+    applied_on_backup(&engine, delta, "1920x1080", 30).await;
+    check_pick(&engine, "rear");
+    assert!(!is_adapted(&engine));
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    assert_eq!(active(&engine), "rear");
+    check_named_after_dwell(&engine, "rear");
+    check_jpeg(&engine, "rear", (1280, 720), "1920x1080", 30).await;
+    engine.stop(None).await.unwrap();
+}
+
+/// The same resize without a name leaves the return to front outstanding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resizing_the_adapted_backup_without_a_pick_returns_to_front_after_dwell() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, both) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
+    check_cover(&engine).await;
+    let delta = json!({"resolution":"1920x1080"});
+    applied_on_backup(&engine, delta, "1920x1080", 30).await;
+    check_pick(&engine, "front");
+    assert!(is_adapted(&engine));
+    assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    assert_eq!(active(&engine), "rear");
+    goes_back(&engine).await;
+    assert!(!is_adapted(&engine));
+    check_pick(&engine, "front");
+    check_jpeg(&engine, "front", (1920, 1080), "1920x1080", 30).await;
+    engine.stop(None).await.unwrap();
 }
 
 /// Both cameras have only 30 fps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_neither_camera_has_is_undone_in_an_adapted_stream() {
+async fn a_rate_that_neither_camera_has_is_applied_in_an_adapted_stream() {
     if !isolated() {
         return;
     }
     let fixture = Fixture::new();
     let (engine, _) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
-    is_undone_on_the_backup(&engine, json!({"framerate":25})).await;
+    applied_on_backup(&engine, json!({"framerate":25}), "1280x720", 25).await;
+    engine.stop(None).await.unwrap();
 }
 
 /// The picked camera has the size, but is still away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_size_that_only_a_lost_picked_camera_has_is_undone() {
+async fn a_size_that_only_a_lost_picked_camera_has_is_applied() {
     if !isolated() {
         return;
     }
     let fixture = Fixture::new();
     let (engine, _) = adapted_beside(&fixture, ONLY_1080P, (1280, 720), json!({})).await;
-    is_undone_on_the_backup(&engine, json!({"resolution":"1920x1080"})).await;
+    let delta = json!({"resolution":"1920x1080"});
+    applied_on_backup(&engine, delta, "1920x1080", 30).await;
+    engine.stop(None).await.unwrap();
 }
 
 /// The backup is unplugged, so the picked camera is on air alone, still in the mode of the backup. Its own
@@ -558,13 +631,10 @@ async fn the_backup_stays_on_air_through_a_change_that_is_not_for_the_picked_cam
     let fixture = Fixture::new();
     let front = &[(1920, 1080), (1280, 720)];
     let (engine, _) = back_beside(&fixture, front, (1280, 720), None, "front").await;
-    for (size, phase) in [
-        ("852x480", ConfigChangePhase::Reverted),
-        ("1280x720", ConfigChangePhase::Applied),
-    ] {
+    for size in ["852x480", "1280x720"] {
         let changed = change(&engine, json!({"resolution":size})).await;
-        assert_eq!(changed, phase, "{size}");
-        check_output(&engine, "rear", (1280, 720), "1280x720").await;
+        assert_eq!(changed, ConfigChangePhase::Applied, "{size}");
+        check_jpeg(&engine, "rear", (1280, 720), size, 30).await;
         assert!(is_adapted(&engine));
     }
     engine.stop(None).await.unwrap();
@@ -575,8 +645,7 @@ async fn change(engine: &Arc<Engine>, delta: serde_json::Value) -> ConfigChangeP
     engine.change_config(delta).await.unwrap().phase
 }
 
-/// The operator sets a `delta` that only the backup can play, while the picked camera with 1080p
-/// `is_away` or works. The backup goes on air, and the picked one is open beside it once it is there.
+/// An edit alone never cuts to the backup. Lose front to exercise the subsequent cover and return.
 async fn set_for_the_backup(
     fixture: &Fixture,
     rear: (u32, u32),
@@ -589,14 +658,31 @@ async fn set_for_the_backup(
     } else {
         streams_beside(fixture, ONLY_1080P, rear, choice).await
     };
+    let output = delta["resolution"]
+        .as_str()
+        .unwrap_or("1920x1080")
+        .to_owned();
+    let rate = delta["framerate"]
+        .as_i64()
+        .unwrap_or(30)
+        .try_into()
+        .unwrap();
+    let serving = if is_away { "rear" } else { "front" };
+    assert_eq!(active(&engine), serving, "before output Apply");
     assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
-    assert_eq!(active(&engine), "rear");
+    assert_eq!(active(&engine), serving, "immediately after output Apply");
+    if !is_away {
+        check_jpeg(&engine, "front", (1920, 1080), &output, rate).await;
+        unplugged(&engine, "front", &both);
+    }
+    assert_eq!(active(&engine), "rear", "front absent before first rebind");
+    check_jpeg(&engine, "rear", rear, &output, rate).await;
     assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
     (engine, both)
 }
 
 /// The cameras have been open for so long that the stream goes back to the one it waits for.
-fn after_a_while(engine: &Engine) {
+pub(super) fn after_a_while(engine: &Engine) {
     let mut inner = engine.inner.lock();
     let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
     let due = ctx.now() + Duration::from_secs(30);
@@ -620,21 +706,29 @@ async fn covers_for_the_backup(rear: (u32, u32), delta: serde_json::Value, is_aw
         .unwrap_or("1920x1080")
         .to_owned();
     let (engine, both) = set_for_the_backup(&fixture, rear, delta, is_away).await;
+    assert_eq!(active(&engine), "rear", "after first front rebind");
     after_a_while(&engine);
+    assert_eq!(active(&engine), "rear", "after first front dwell");
     check_output(&engine, "rear", rear, &output).await;
     // The same after the picked camera was unplugged once more.
     unplugged(&engine, "front", &both);
+    assert_eq!(active(&engine), "rear", "after second front loss");
     assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
+    assert_eq!(active(&engine), "rear", "after second front rebind");
     after_a_while(&engine);
+    assert_eq!(active(&engine), "rear", "after second front dwell");
     check_output(&engine, "rear", rear, &output).await;
 
     unplugged(&engine, "rear", &both);
+    assert_eq!(active(&engine), "front", "immediately after rear loss");
     check_output(&engine, "front", (1920, 1080), &output).await;
 
     *engine.device_registry_guard() = registry_with_devices(both);
     engine.settled_rebind_tick();
     assert!(matrix::pad(&engine, "rear").is_some());
+    assert_eq!(active(&engine), "front", "after rear rebind");
     after_a_while(&engine);
+    assert_eq!(active(&engine), "front", "after rear dwell");
     check_output(&engine, "front", (1920, 1080), &output).await;
     engine.stop(None).await.unwrap();
 }
@@ -700,13 +794,22 @@ async fn stays_on_air_through(id: &str, then: serde_json::Value, phase: ConfigCh
     let choice = json!({"failover_rate_policy":"retime"});
     let (engine, mut both) = lost_beside(&fixture, ONLY_1080P, (1280, 720), choice).await;
     let delta = json!({"resolution":"1280x720"});
+    assert_eq!(active(&engine), "rear", "before 720p Apply");
     assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    assert_eq!(active(&engine), "rear", "immediately after 720p Apply");
     both[0] = device(id, "serial-A", ONLY_1080P);
     assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
+    let output = then["resolution"].as_str().unwrap_or("1280x720").to_owned();
+    let rate = then["framerate"].as_i64().unwrap_or(30).try_into().unwrap();
+    assert_eq!(active(&engine), "rear", "after {id} rebind before {then}");
     assert_eq!(change(&engine, then).await, phase);
+    assert_eq!(active(&engine), "rear", "immediately after second Apply");
+    check_jpeg(&engine, "rear", (1280, 720), &output, rate).await;
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    assert_eq!(active(&engine), "rear", "after second {id} rebind");
     after_a_while(&engine);
-    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    assert_eq!(active(&engine), "rear", "after {id} dwell");
+    check_jpeg(&engine, "rear", (1280, 720), &output, rate).await;
     engine.stop(None).await.unwrap();
 }
 
@@ -755,8 +858,7 @@ async fn a_working_backup_stays_on_air_through_another_encoder_beside_the_named_
     }
 }
 
-/// The same if neither camera was ever unplugged: the backup went on air because only that one has the new
-/// size. The picked camera was open before the second change, but not on air.
+/// Both are open. Only the operator's Switch puts the backup on air before the second change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_working_backup_stays_on_air_through_another_encoder_beside_an_open_camera() {
     if !isolated() {
@@ -764,7 +866,11 @@ async fn a_working_backup_stays_on_air_through_another_encoder_beside_an_open_ca
     }
     let fixture = Fixture::new();
     let delta = json!({"resolution":"1280x720"});
-    let (engine, both) = set_for_the_backup(&fixture, (1280, 720), delta, false).await;
+    let choice = json!({"failover_rate_policy":"retime"});
+    let (engine, both) = streams_beside(&fixture, ONLY_1080P, (1280, 720), choice).await;
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    check_jpeg(&engine, "front", (1920, 1080), "1280x720", 30).await;
+    switch(&engine, "rear").await;
     let encoder = json!({"pipeline":"auto"});
     assert_eq!(change(&engine, encoder).await, ConfigChangePhase::Applied);
     check_output(&engine, "rear", (1280, 720), "1280x720").await;
@@ -776,10 +882,10 @@ async fn a_working_backup_stays_on_air_through_another_encoder_beside_an_open_ca
 
 /// The picked camera opens at 1080p then, which is not the size that this change sets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_size_that_no_camera_has_is_undone_beside_a_camera_under_another_number() {
+async fn a_size_that_no_camera_has_is_applied_beside_a_camera_under_another_number() {
     if isolated() {
         let neither = json!({"resolution":"3840x2160"});
-        stays_on_air_through("front-2", neither, ConfigChangePhase::Reverted).await;
+        stays_on_air_through("front-2", neither, ConfigChangePhase::Applied).await;
     }
 }
 
@@ -793,17 +899,30 @@ async fn stays_on_air_after_a_change_while_away(
     let fixture = Fixture::new();
     let choice = json!({"failover_rate_policy":"retime"});
     let (engine, mut both) = lost_beside(&fixture, ONLY_1080P, (1280, 720), choice).await;
+    let resized = before.is_some();
     if let Some(delta) = before {
+        assert_eq!(active(&engine), "rear", "before first away Apply");
         assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+        assert_eq!(active(&engine), "rear", "after first away Apply");
     }
     both[0] = device("front-2", "serial-A", ONLY_1080P);
     assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
+    assert_eq!(active(&engine), "rear", "after front-2 rebind");
     after_a_while(&engine);
+    if resized {
+        assert_eq!(active(&engine), "rear", "after front-2 dwell at 720p");
+    } else {
+        eprintln!("after front-2 dwell at original 1080p: {}", active(&engine));
+    }
     unplugged(&engine, "front-2", &both);
+    assert_eq!(active(&engine), "rear", "before away Apply {then}");
     assert_eq!(change(&engine, then).await, ConfigChangePhase::Applied);
+    assert_eq!(active(&engine), "rear", "immediately after away Apply");
     both[0] = device("front-3", "serial-A", ONLY_1080P);
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
+    assert_eq!(active(&engine), "rear", "after front-3 rebind");
     after_a_while(&engine);
+    assert_eq!(active(&engine), "rear", "after front-3 dwell");
     check_output(&engine, "rear", (1280, 720), "1280x720").await;
     engine.stop(None).await.unwrap();
 }
@@ -929,10 +1048,9 @@ async fn a_stream_goes_back_to_a_renumbered_camera_after_a_change_while_it_is_aw
     }
 }
 
-/// The operator switched to the first camera, and then sets a size that only the second one has. That
-/// counts more than the switch before: the stream does not go back to the first camera.
+/// Only rear offers 720p. The encoder scales front rather than undoing the switch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_size_counts_more_than_a_switch_before_it() {
+async fn a_size_change_keeps_the_switched_front_camera() {
     if !isolated() {
         return;
     }
@@ -941,12 +1059,13 @@ async fn another_size_counts_more_than_a_switch_before_it() {
     let (engine, both) = streams_beside(&fixture, ONLY_1080P, (1280, 720), choice).await;
     switch(&engine, "rear").await;
     switch(&engine, "front").await;
+    check_output(&engine, "front", (1920, 1080), "1920x1080").await;
     let delta = json!({"resolution":"1280x720"});
     assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
-    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    check_jpeg(&engine, "front", (1920, 1080), "1280x720", 30).await;
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
     after_a_while(&engine);
-    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    check_jpeg(&engine, "front", (1920, 1080), "1280x720", 30).await;
     engine.stop(None).await.unwrap();
 }
 
@@ -1057,10 +1176,10 @@ async fn the_camera_switched_to_stays_on_air_alone_through_another_frame_rate() 
 }
 
 /// The backup is gone, and the picked camera is on air without the size that is set. A change to another
-/// setting keeps it there, a size it lacks as well is undone, and one it has is used.
+/// setting keeps it there, whether or not it has the requested output size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_picked_camera_that_covers_for_the_backup_stays_on_air_through_changes() {
-    use ConfigChangePhase::{Applied, Reverted};
+    use ConfigChangePhase::Applied;
     if !isolated() {
         return;
     }
@@ -1070,12 +1189,12 @@ async fn a_picked_camera_that_covers_for_the_backup_stays_on_air_through_changes
     unplugged(&engine, "rear", &both);
     for (delta, phase, output) in [
         (json!({"pipeline":"auto"}), Applied, "1280x720"),
-        (json!({"resolution":"852x480"}), Reverted, "1280x720"),
+        (json!({"resolution":"852x480"}), Applied, "852x480"),
         (json!({"resolution":"1920x1080"}), Applied, "1920x1080"),
     ] {
         eprintln!("covers through {delta}");
         assert_eq!(change(&engine, delta).await, phase);
-        check_output(&engine, "front", (1920, 1080), output).await;
+        check_jpeg(&engine, "front", (1920, 1080), output, 30).await;
     }
     engine.stop(None).await.unwrap();
 }
@@ -1245,8 +1364,17 @@ async fn layout_after_change(delta: serde_json::Value, phase: ConfigChangePhase)
     let choice = json!({"resolution":"1280x720","failover_rate_policy":"retime"});
     let (engine, mut both) = lost_beside(&fixture, &[(1280, 720)], (1280, 720), choice).await;
     suspend_a_layout(&engine).await;
+    let output = delta["resolution"]
+        .as_str()
+        .unwrap_or("1280x720")
+        .to_owned();
+    let rate = delta["framerate"]
+        .as_i64()
+        .unwrap_or(30)
+        .try_into()
+        .unwrap();
     assert_eq!(change(&engine, delta).await, phase);
-    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    check_jpeg(&engine, "rear", (1280, 720), &output, rate).await;
     assert_eq!(asked_after_a_while(&engine), None);
 
     both[0].id = "front-2".into();
@@ -1261,7 +1389,7 @@ async fn layout_after_change(delta: serde_json::Value, phase: ConfigChangePhase)
             layout.composition.as_ref().unwrap().secondary_input_id,
             "rear"
         );
-        assert_eq!(layout.resolution.as_deref(), Some("1280x720"));
+        assert_eq!(layout.resolution.as_deref(), Some(output.as_str()));
     }
     engine.stop(None).await.unwrap();
 }
@@ -1283,17 +1411,28 @@ async fn a_layout_returns_after_a_rate_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_layout_returns_after_an_undone_size_change() {
+async fn a_layout_returns_after_a_rescaled_size_change() {
     if isolated() {
         layout_after_change(
             json!({"resolution":"3840x2160"}),
+            ConfigChangePhase::Applied,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_returns_after_an_undone_format_change() {
+    if isolated() {
+        layout_after_change(
+            json!({"input_mode":"uvc_h264"}),
             ConfigChangePhase::Reverted,
         )
         .await;
     }
 }
 
-/// Both cameras drop out. The main one comes back first and streams alone through two changes.
+/// Both cameras drop out. The main one returns first and keeps the resized output through rollback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn layout_rollback_waits_for_the_secondary_when_the_main_camera_is_on_air() {
     if !isolated() {
@@ -1315,15 +1454,20 @@ async fn layout_rollback_waits_for_the_secondary_when_the_main_camera_is_on_air(
     let applied = change(&engine, json!({"pipeline":"auto"})).await;
     assert_eq!(applied, ConfigChangePhase::Applied);
     check_output(&engine, "front", (1280, 720), "1280x720").await;
-    let undone = change(&engine, json!({"resolution":"3840x2160"})).await;
+    let resized = change(&engine, json!({"resolution":"3840x2160"})).await;
+    assert_eq!(resized, ConfigChangePhase::Applied);
+    check_jpeg(&engine, "front", (1280, 720), "3840x2160", 30).await;
+    let undone = change(&engine, json!({"input_mode":"uvc_h264"})).await;
     assert_eq!(undone, ConfigChangePhase::Reverted);
-    check_output(&engine, "front", (1280, 720), "1280x720").await;
+    check_jpeg(&engine, "front", (1280, 720), "3840x2160", 30).await;
     assert_eq!(asked_after_a_while(&engine), None);
 
     both.swap(0, 1);
     assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
     assert_eq!(active(&engine), "front");
     assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
+    let pending = engine.inner.lock().intent.pending.clone().unwrap();
+    assert_eq!(pending.projection.resolution.as_deref(), Some("3840x2160"));
     engine.stop(None).await.unwrap();
 }
 
@@ -1444,9 +1588,8 @@ async fn a_layout_waits_for_the_set_size_through_changes() {
     engine.stop(None).await.unwrap();
 }
 
-/// No camera has the frame rate 25 that the operator sets. The change is undone, and the picture stays on
-/// the camera that is on air. That is the backup while the picked one `is_away`.
-async fn a_rate_is_undone(
+/// Both cameras capture at 30. Only the program changes to 25.
+async fn a_rate_is_applied(
     front: &'static [(u32, u32)],
     rear: (u32, u32),
     is_away: bool,
@@ -1459,81 +1602,118 @@ async fn a_rate_is_undone(
     } else {
         streams_beside(&fixture, front, rear, choice).await
     };
-    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Reverted);
+    let output = delta["resolution"]
+        .as_str()
+        .unwrap_or("1920x1080")
+        .to_owned();
+    let stream = engine.inner.lock().current_stream();
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
     let (on_air, size) = if is_away {
         ("rear", rear)
     } else {
         ("front", front[0])
     };
-    check_output(&engine, on_air, size, "1920x1080").await;
+    check_jpeg(&engine, on_air, size, &output, 25).await;
     if is_away {
-        plugged_in_again(&engine, both).await;
+        let stream = stream.unwrap();
+        assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
+        assert_eq!(active(&engine), "rear", "after front rebind");
         after_a_while(&engine);
-        check_output(&engine, "front", front[0], "1920x1080").await;
+        check_jpeg(&engine, "rear", rear, &output, 25).await;
+        check_open_front(&engine);
+        {
+            let inner = engine.inner.lock();
+            let pick = inner.cameras().pick().unwrap().camera().unwrap();
+            assert_eq!(pick.serial.as_deref(), Some("serial-A"));
+            assert!(inner.cameras().lost().is_empty());
+        }
+
+        // Front lacks 25, but must take over without waiting if rear drops.
+        unplugged(&engine, "rear", &both);
+        assert_eq!(active(&engine), "front", "immediately after rear loss");
+        check_jpeg(&engine, "front", front[0], &output, 25).await;
+        let mut returning = both;
+        returning.reverse();
+        let width = i32::try_from(rear.0).unwrap();
+        let height = i32::try_from(rear.1).unwrap();
+        assert_eq!(plugged_in_again(&engine, returning).await, (width, height));
+        assert_eq!(active(&engine), "front", "after rear rebind");
+        after_a_while(&engine);
+        check_jpeg(&engine, "front", front[0], &output, 25).await;
+        let jpeg = (
+            "image/jpeg".to_owned(),
+            width,
+            height,
+            gst::Fraction::new(30, 1),
+        );
+        assert_eq!(matrix::pad(&engine, "rear"), Some(jpeg));
+        assert!(engine.inner.lock().cameras().lost().is_empty());
+        assert_eq!(engine.inner.lock().current_stream(), Some(stream));
     }
     engine.stop(None).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone() {
+async fn a_rate_that_no_camera_has_is_applied() {
     if isolated() {
-        a_rate_is_undone(ONLY_1080P, (1920, 1080), false, json!({"framerate":25})).await;
+        a_rate_is_applied(ONLY_1080P, (1920, 1080), false, json!({"framerate":25})).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone_beside_a_smaller_backup() {
+async fn a_rate_that_no_camera_has_is_applied_beside_a_smaller_backup() {
     if isolated() {
-        a_rate_is_undone(ONLY_1080P, (1280, 720), false, json!({"framerate":25})).await;
+        a_rate_is_applied(ONLY_1080P, (1280, 720), false, json!({"framerate":25})).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone_on_a_camera_with_only_four_by_three_sizes() {
+async fn a_rate_that_no_camera_has_is_applied_on_a_camera_with_only_four_by_three_sizes() {
     if isolated() {
-        a_rate_is_undone(FOUR_BY_THREE, (1280, 720), false, json!({"framerate":25})).await;
+        a_rate_is_applied(FOUR_BY_THREE, (1280, 720), false, json!({"framerate":25})).await;
     }
 }
 
 /// The backup has the size that is set with it, but not the rate either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone_with_a_size() {
+async fn a_rate_that_no_camera_has_is_applied_with_a_size() {
     if isolated() {
         let delta = json!({"resolution":"1280x720","framerate":25});
-        a_rate_is_undone(ONLY_1080P, (1280, 720), false, delta).await;
+        a_rate_is_applied(ONLY_1080P, (1280, 720), false, delta).await;
     }
 }
 
-/// The picked camera is away. Applied, the rate would keep it off the air once it is back.
+/// Front can cover at 25 without displacing a working rear.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone_while_the_picked_one_is_away() {
+async fn a_rate_that_no_camera_has_is_applied_while_the_picked_one_is_away() {
     if isolated() {
-        a_rate_is_undone(ONLY_1080P, (1920, 1080), true, json!({"framerate":25})).await;
+        a_rate_is_applied(ONLY_1080P, (1920, 1080), true, json!({"framerate":25})).await;
     }
 }
 
 /// The same with an automatic source, which asks the backup on air for exactly what is set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone_with_an_automatic_source() {
+async fn a_rate_that_no_camera_has_is_applied_with_an_automatic_source() {
     if isolated() {
         let delta = json!({"pipeline":"auto","framerate":25});
-        a_rate_is_undone(ONLY_1080P, (1280, 720), true, delta).await;
+        a_rate_is_applied(ONLY_1080P, (1280, 720), true, delta).await;
     }
 }
 
 /// The same with the picked camera alone on air, in a stream that adapted to a smaller backup which is lost by now.
 /// The stream still goes back to the size that is set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rate_that_no_camera_has_is_undone_with_an_automatic_source_once_a_backup_is_lost() {
+async fn a_rate_that_no_camera_has_is_applied_with_an_automatic_source_once_a_backup_is_lost() {
     if isolated() {
         let fixture = Fixture::new();
         let (engine, both) = back_beside(&fixture, ONLY_1080P, (1280, 720), None, "front").await;
         unplugged(&engine, "rear", &both);
         assert_eq!(active(&engine), "front");
         let delta = json!({"pipeline":"auto","framerate":25});
-        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Reverted);
-        assert_eq!(active(&engine), "front");
+        assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+        check_jpeg(&engine, "front", (1920, 1080), "1280x720", 25).await;
         goes_back(&engine).await;
+        check_jpeg(&engine, "front", (1920, 1080), "1920x1080", 25).await;
         engine.stop(None).await.unwrap();
     }
 }
@@ -1568,7 +1748,7 @@ async fn a_size_that_a_backup_with_another_rate_has_is_applied() {
     }
 }
 
-/// The backup gives its rates as a range from 30 to 60. It can send 50, so it goes on air at that.
+/// Rear offers 50. Front stays on air until explicitly switched, then rear sends 50.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rate_within_the_range_of_a_backup_is_applied() {
     if !isolated() {
@@ -1581,7 +1761,9 @@ async fn a_rate_within_the_range_of_a_backup_is_applied() {
     let (engine, _) = streams_beside(&fixture, ONLY_1080P, (1920, 1080), choice).await;
     let delta = json!({"framerate":50});
     assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
-    check_output(&engine, "rear", (1920, 1080), "1920x1080").await;
+    check_jpeg(&engine, "front", (1920, 1080), "1920x1080", 50).await;
+    switch(&engine, "rear").await;
+    check_jpeg(&engine, "rear", (1920, 1080), "1920x1080", 50).await;
     engine.stop(None).await.unwrap();
 }
 
@@ -1856,10 +2038,9 @@ async fn a_picked_camera_without_the_set_size_is_on_air_once_named_in_an_adapted
     }
 }
 
-/// No camera has the size. The change is undone, also if it names the picked camera, and the picture stays
-/// where it is.
+/// An explicit pick changes the picture even when neither camera has the output size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_size_that_no_camera_has_is_undone_with_a_named_camera() {
+async fn a_size_that_no_camera_has_is_applied_with_a_named_camera() {
     if !isolated() {
         return;
     }
@@ -1867,12 +2048,13 @@ async fn a_size_that_no_camera_has_is_undone_with_a_named_camera() {
     let size = json!({"resolution":"1280x720"});
     let (engine, both) = set_while_away(&fixture, (1280, 720), size).await;
     assert_eq!(plugged_in_again(&engine, both.clone()).await, (1920, 1080));
+    check_cover(&engine).await;
     let delta = json!({"input_id":"front","resolution":"852x480"});
-    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Reverted);
-    check_output(&engine, "rear", (1280, 720), "1280x720").await;
-    // Nothing of it counts afterwards.
+    assert_eq!(change(&engine, delta).await, ConfigChangePhase::Applied);
+    check_pick(&engine, "front");
+    check_jpeg(&engine, "front", (1920, 1080), "852x480", 30).await;
     assert_eq!(plugged_in_again(&engine, both).await, (1920, 1080));
-    after_a_while(&engine);
-    check_output(&engine, "rear", (1280, 720), "1280x720").await;
+    check_named_after_dwell(&engine, "front");
+    check_jpeg(&engine, "front", (1920, 1080), "852x480", 30).await;
     engine.stop(None).await.unwrap();
 }

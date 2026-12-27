@@ -32,6 +32,7 @@ pub(crate) fn apply_camera_delta(
     params: &mut StartParams,
     delta: &cerastream_ipc::messages::ChangeConfigParams,
     cameras: &[DiscoveredDevice],
+    inherited_tier: Option<Resolution>,
 ) -> Result<(), EngineError> {
     let intent = super::capture_intent_from_pipeline(&params.pipeline)?;
     if super::network_leg(intent).is_some() || intent == super::CaptureIntent::TestPattern {
@@ -45,6 +46,35 @@ pub(crate) fn apply_camera_delta(
     let Some(device) = selected(params, cameras) else {
         return Ok(());
     };
+    // Keep the established orientation and tuple if only the program changes
+    // and the camera cannot supply the new pair. A fresh pick remains strict.
+    if delta.input_id.is_none()
+        && delta.input_mode.is_none()
+        && delta.pipeline.is_none()
+        && (delta.resolution.is_some() || delta.framerate.is_some())
+    {
+        let mode = session::resolve_overrides(params)?;
+        let media = params
+            .orientation_owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .running
+                    .iter()
+                    .find(|c| owns(&c.id, &c.identity, device))
+            })
+            .and_then(|c| devices::family_from_wire_kind(c.family))
+            .map(devices::family_media_type);
+        let tier = mode.resolution.or(inherited_tier);
+        if media.zip(tier).is_some_and(|(media, size)| {
+            if in_force(params, device) == Some(SourceOrientation::Portrait) {
+                return !offers_portrait(device, media, size, mode.framerate);
+            }
+            super::source_mode::lacks_mode(device, media, size, mode.framerate, false)
+        }) {
+            return Ok(());
+        }
+    }
     let Some(owner) = &mut params.orientation_owner else {
         return Ok(());
     };
@@ -89,6 +119,35 @@ pub(crate) fn apply_camera_delta(
         }
     }
     Ok(())
+}
+
+/// The tier is landscape. Only a rate listed on its portrait counterpart can
+/// replace the running portrait tuple.
+fn offers_portrait(
+    device: &DiscoveredDevice,
+    media: &str,
+    tier: Resolution,
+    rate: Option<Framerate>,
+) -> bool {
+    let (long, short) = tier.dims();
+    let size = (short, long);
+    let ceiling = rate.and_then(|fps| rate_value(fps.fraction()));
+    let eligible = |listed| {
+        let mode = ExactMode { size, rate: listed };
+        within_ceiling(mode, ceiling) && framerate_from_wire(mode.fps()).ok() == rate
+    };
+    preview_publish::expanded_entries(device, false)
+        .iter()
+        .any(|entry| {
+            entry.media_type == media
+                && entry.width.zip(entry.height) == Some(size)
+                && (rate.is_none()
+                    || entry
+                        .framerates
+                        .iter()
+                        .filter_map(|text| fraction(text))
+                        .any(eligible))
+        })
 }
 
 pub(crate) fn owns(id: &str, key: &Option<String>, device: &DiscoveredDevice) -> bool {
@@ -525,6 +584,11 @@ enum Selection {
     OwnSize,
 }
 
+// A listed rate can round to the wire preset and still exceed it.
+fn within_ceiling(mode: ExactMode, ceiling: Option<f64>) -> bool {
+    ceiling.is_none_or(|limit| mode.fps() <= limit)
+}
+
 fn rank(
     device: &DiscoveredDevice,
     media: &str,
@@ -609,7 +673,7 @@ fn rank(
                 request.framerate.is_some()
                     && framerate_from_wire(mode.fps()).ok() != request.framerate
             } else {
-                max_rate.is_some_and(|limit| mode.fps() > limit)
+                !within_ceiling(mode, max_rate)
             };
             if wrong_rate
                 || !camera.caps_entries.iter().any(|row| {

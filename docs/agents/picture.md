@@ -77,6 +77,11 @@ outcome window. Verified audio keeps its outer request deadline. Polling
 does not extend these windows for each camera. Blocking native operations
 are not wall-clock promises.
 
+Refuse an output edit before teardown on black standby or when a layout
+has already lost both cameras. A frozen main picture is not a live input.
+If only the inset survives, rebuild on it and keep the ordered pair for
+return. Loss discovered during an admitted change follows rollback rules.
+
 After a confirmed loss, a real input can still be open behind black.
 Keep it eligible. Do not infer an empty roster or confirm the replacement
 from black. A spare must advance and meet the send check in the original
@@ -114,8 +119,9 @@ next tick. Only retirement can flush the program queue.
 installs no settings. The actual graph remains observable. Keep accepted
 intent, the proved rollback recipe and its mode owner separate. A later
 partial edit starts from accepted fields, not the live trial. An explicit
-input format (including a clear), pipeline or capture size binds to the
-new selection, not the previous camera's preset. A retained
+input format (including a clear) or pipeline binds to the new selection,
+not the previous camera's preset. A [program output](capability-contract.md#live-program-output)
+edit alone does not select a camera. A retained
 backup can limit its own projection, never the primary intent. See the
 [protocol contract](../adr/schema.md#11-change-config--client--server-requestresponse).
 Ship compatible client handling before enabling this result in a release.

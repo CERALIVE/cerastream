@@ -2,7 +2,8 @@
 //! the graph. Both attempts use that same view, even after a failed candidate.
 use super::{merge_delta, ChangeConfigParams, EngineError, Inner, StartParams};
 use crate::engine::{
-    capture, capture_resilience::ActiveIntent, rate_adapt, SessionMode, STANDBY_LEG_ID,
+    capture, capture_resilience::ActiveIntent, rate_adapt, small_backup::OutputEdit, SessionMode,
+    STANDBY_LEG_ID,
 };
 use cerastream_ipc::events::{FailoverRatePolicy, TransitionKind};
 use cerastream_ipc::messages::VideoPassthrough;
@@ -27,6 +28,48 @@ pub(super) struct Route {
     back_to: Option<String>,
 }
 
+impl Inner {
+    /// Neither discovery order nor a rejoined main that is still waiting
+    /// for dwell gets to choose the picture during a layout rebuild.
+    pub(super) fn keep_program_camera(&self, projection: &mut StartParams) {
+        if !self.rebuild.program_output() || self.intent.unconfirmed {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        if session
+            .legs
+            .iter()
+            .any(|l| l.is_capture && l.id == session.active)
+            && (projection.input_id.is_none()
+                || self.covering_layout() && self.rebuild.output_edit.is_some())
+        {
+            projection.input_id = Some(session.active.clone());
+        }
+    }
+
+    pub(super) fn output_edit(&self, delta: &ChangeConfigParams) -> Option<OutputEdit> {
+        if delta.resolution.is_none() && delta.framerate.is_none() {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        if session.is_passthrough() {
+            return Some(OutputEdit::Passthrough);
+        }
+        if self.suspended_pick().is_some() {
+            return Some(OutputEdit::SuspendedPassthrough);
+        }
+        session
+            .legs
+            .iter()
+            .any(|leg| {
+                leg.is_capture && (leg.id == session.active || session.composition.is_some())
+            })
+            .then_some(OutputEdit::Encoded)
+    }
+}
+
 pub(super) fn select(
     inner: &Inner,
     delta: &ChangeConfigParams,
@@ -39,6 +82,13 @@ pub(super) fn select(
         .as_ref()
         .ok_or(EngineError::NotStreaming)?;
     let adapted = inner.adapted_backup().is_some();
+    if session.composition.as_ref().is_some_and(|c| c.is_down())
+        && !session.legs.iter().any(|leg| leg.is_capture)
+    {
+        return Err(EngineError::ParamsInvalid(
+            "no camera is available; try again when video returns".into(),
+        ));
+    }
     if session.active == STANDBY_LEG_ID
         && (adapted || session.rebind.is_some() || inner.intent.suspension.is_some())
     {
@@ -158,11 +208,12 @@ pub(super) fn select(
     } else {
         (None, None)
     };
-    // The backup is asked for its own mode and what changes in it, the pick for all that the operator
-    // set. If only the pick has that and works, the change is for that one.
-    let back_to = if adapted && pick.is_none() && !unconfirmed {
-        let next = merge_delta(&inner.intent.merge_base(running), delta);
-        session.only_the_pick_has(&next, &merge_delta(running, delta))
+    // A capture-family request can target the returning camera. Output axes never select it.
+    let back_to = if adapted && pick.is_none() && !unconfirmed && delta.input_mode.is_some() {
+        let mut format = merge_delta(running, delta);
+        format.resolution = None;
+        format.framerate = None;
+        session.only_the_pick_has(&format, &format)
     } else {
         None
     };
@@ -192,8 +243,9 @@ pub(super) fn select(
         previous,
         same_family,
         // An explicit pipeline for a new pick or an unconfirmed trial is binding.
-        keeps_pipeline: delta.pipeline.is_none()
-            || repeats_pipeline && delta.input_id.is_none() && !unconfirmed,
+        keeps_pipeline: !session.cameras.switched_back(&session.active)
+            && (delta.pipeline.is_none()
+                || repeats_pipeline && delta.input_id.is_none() && !unconfirmed),
         previous_origin: session.cameras.home(),
         preset_owner: if unconfirmed {
             // Only omitted capture settings inherit the proven owner. The
@@ -292,8 +344,15 @@ impl Route {
         if !self.retain {
             // Once a pick ends recovery, the working preset belongs to that
             // camera. A picture lock or a shape edit is not a capture request.
+            if delta.framerate.is_none() {
+                intended.framerate = self.previous.framerate;
+            }
             if delta.resolution.is_none() {
-                intended.resolution.clone_from(&self.previous.resolution);
+                // Keep a default on the live projection only. Idle preview
+                // must not save it as a configured camera size.
+                if intended.resolution.is_some() {
+                    intended.resolution.clone_from(&self.previous.resolution);
+                }
                 if delta.picture_shape.is_none() {
                     intended.locked_size.clone_from(&self.previous.locked_size);
                 }
@@ -301,6 +360,12 @@ impl Route {
             // Switch changes the active pad, not the preset that opened it.
             // Rebuild that pad as it ran without saving auto over the user's choice.
             let mut next = intended.clone();
+            if next.resolution.is_none() && delta.picture_shape.is_none() {
+                next.resolution.clone_from(&self.previous.resolution);
+            }
+            if delta.input_id.is_none() && next.input_id != self.previous.input_id {
+                next.input_id.clone_from(&self.previous.input_id);
+            }
             if next.input_id == self.previous.input_id && self.keeps_pipeline {
                 next.pipeline.clone_from(&self.previous.pipeline);
                 // Switch drops the format of the camera it left; do not bring that one back.

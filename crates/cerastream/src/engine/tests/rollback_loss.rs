@@ -1,4 +1,4 @@
-//! A refused size never connects. The next connect belongs to rollback.
+//! Reject the candidate before it connects. The next connect belongs to rollback.
 use super::change_presence::{discovery_lists, run_queued};
 use super::number_taken::{on_air, open_cameras, same_serial};
 use super::*;
@@ -29,6 +29,18 @@ async fn refused_size(engine: &Engine) {
         (ConfigChangePhase::Reverted, StreamState::Streaming),
         "{reply:?}"
     );
+}
+
+/// These cameras advertise all selectable formats. Fail just the candidate build,
+/// leaving the real camera opens, loss hooks and shared rollback deadline intact.
+fn reject_candidate(engine: &Arc<Engine>) {
+    let weak = Arc::downgrade(engine);
+    engine.set_test_session_factory(Arc::new(move || {
+        let engine = weak.upgrade().unwrap();
+        assert!(!engine.inner.lock().rebuild.restoring);
+        *engine.test_session_factory.lock() = None;
+        Err(EngineError::Internal("candidate build failed".into()))
+    }));
 }
 
 async fn undo(engine: &Engine) {
@@ -297,6 +309,9 @@ async fn backup_drops_as_the_replacement_opens_it() {
 async fn successive_losses(mode: Option<&str>, spare: bool) {
     let fixture = Fixture::new();
     let engine = stream(&fixture, mode).await;
+    if mode.is_none() {
+        reject_candidate(&engine);
+    }
     if spare {
         let other = plug("8-1", "8", "6", "K1L2M3N4O5", false);
         discovery_lists(
@@ -461,6 +476,7 @@ async fn encoded_rollback_loses_its_camera_at_open() {
     let fixture = Fixture::new();
     let engine = stream(&fixture, None).await;
     at_open(&engine, unplug_a);
+    reject_candidate(&engine);
     undo(&engine).await;
     engine.stop(None).await.unwrap();
 }
@@ -478,6 +494,7 @@ async fn rollback_loses_a_camera_that_opens_before_it_is_selected() {
     let engine = stream(&fixture, None).await;
     BUS.lock().as_mut().unwrap().opens_in_ready = true;
     at_open(&engine, unplug_a);
+    reject_candidate(&engine);
     undo(&engine).await;
     engine.stop(None).await.unwrap();
 }
@@ -598,10 +615,11 @@ async fn layout_without_its_second_camera(fixture: &Fixture, third: bool) -> Arc
 }
 
 /// A change that no camera can do is undone, and the stream goes on.
-async fn back_to_the_layout(engine: &Engine) {
+async fn back_to_the_layout(engine: &Arc<Engine>) {
     // This host cannot run the layout, so A is on air alone. An undo only goes back to the layout if that
     // is what the stream runs. Otherwise it goes back to the camera on air.
     engine.inner.lock().session.as_mut().unwrap().mode = SessionMode::Composition;
+    reject_candidate(engine);
     let change = serde_json::json!({ "composition": null, "resolution": "3840x2160" });
     let reply = engine
         .change_config(serde_json::from_value(change).unwrap())
@@ -669,6 +687,7 @@ async fn rollback_loses_the_camera_that_stands_in_for_a_layout() {
     let encoder = change(serde_json::json!({ "pipeline": "auto" })).await;
     assert_eq!(encoder, ConfigChangePhase::Applied);
     at_open(&engine, unplug_c);
+    reject_candidate(&engine);
     let size = change(serde_json::json!({ "resolution": "3840x2160" })).await;
     assert_eq!(size, ConfigChangePhase::Reverted);
     assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
@@ -694,6 +713,9 @@ async fn rollback_loses_a_camera_still_listed_by_the_kernel() {
         let fixture = Fixture::new();
         let engine = stream(&fixture, mode).await;
         at_open(&engine, a_leaves_the_bus);
+        if mode.is_none() {
+            reject_candidate(&engine);
+        }
         undo(&engine).await;
         assert!(root().join("sys/bus/usb/devices/5-1").exists());
         engine.stop(None).await.unwrap();

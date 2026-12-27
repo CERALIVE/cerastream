@@ -48,8 +48,8 @@ the replacement. You can still list devices or stop the stream during the wait.
 If the engine is just reopening a lost second camera, your choice goes first: it
 ends that attempt, which can take up to two more seconds.
 If the main camera drops out of a picture-in-picture layout, the second
-camera takes over. Changing the encoder, frame rate or a size both cameras
-support still lets the layout return, even with automatic camera selection.
+camera takes over. Changing the encoder or program output still lets
+the layout return, even with automatic camera selection.
 If you pick the second camera as main in settings while it covers, it
 stays main. The original camera returns in the inset. With Auto on,
 you can also choose the returning camera for the inset while the second
@@ -83,7 +83,7 @@ disappears after its first check. The camera can return before the sound.
 If a settings change cannot be confirmed while the stream continues, the engine reports
 `rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
 is not saved. The next edit uses the last accepted settings. A new camera
-format or capture size applies to the chosen camera, even when it was the
+format applies to the chosen camera, even when it was the
 backup. A change on an unused input does not shorten the chosen camera's
 time to start. If the camera on air fails during Apply or rollback, the
 stream can show black while an open backup warms up. The engine checks
@@ -145,14 +145,18 @@ During [idle preview](docs/PREVIEW.md#camera-presence-during-open), a USB
 H.264 or H.265 camera can lose its video node. The engine keeps it listed
 while its verified USB attachment matches, not after unplug or replacement.
 
-On both normal widescreen and locked camera streams, Apply follows the live
-camera during recovery. A deliberate camera pick replaces the automatic return.
-If you keep the backup and change frame rate, the camera keeps its working
-capture resolution, regardless of the output shape.
-If only the picked camera can handle a new size and format together,
-Apply returns to it as soon as it is open beside the adapted backup.
-A camera on air stays on air through a settings change, even if another
-camera plugged in since has its device number.
+[Live program output](docs/agents/capability-contract.md#live-program-output) [PARTIAL].
+When the running engine advertises `live-program-output`, Apply can change
+the resolution, frame rate or both of a live camera transcode. A setting
+you omit keeps its live value. Even after Switch, the camera on air stays
+on air. For example, a camera that only offers 1080p30 can supply a
+720p25 stream if the pipeline supports it. The engine scales and retimes
+the picture. The camera still sends 1080p30.
+
+An output edit keeps a working backup on air without forcing an early
+return. An explicit camera pick takes precedence. A nonnative output
+belongs to this stream only. Passthrough and a fresh Start still require
+compatible camera settings.
 Apply can open a newly listed camera. Clear the selection to let the engine
 choose automatically. A quick switch requires an already open camera.
 While camera loss leaves the program black, Apply asks you to try again and

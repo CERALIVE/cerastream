@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use cerastream_core::graph::{GraphSpec, Overrides};
+use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -49,7 +49,7 @@ use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
 use super::kept_link::KeptLink;
 use super::mic_routes::CameraKeys;
-use super::session::resolve_overrides;
+use super::small_backup::RunningGeometry;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
 
@@ -160,9 +160,8 @@ pub(super) struct Rebuild {
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
-    /// What the stream ran with then. If it adapted to a backup, that is the mode of the backup and not what the
-    /// operator set.
-    pub(super) ran_with: Option<Overrides>,
+    /// Capture constraints and program geometry before either replacement attempt.
+    pub(super) ran_with: Option<RunningGeometry>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -182,9 +181,8 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change asks for another resolution.
     pub(super) resized: bool,
-    /// The change asks for another frame rate than the operator had set. A stream that adapted to a backup can
-    /// run at yet another one.
-    pub(super) rerated: bool,
+    /// Actual route before a live output edit, never inferred from saved policy.
+    pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
     pub(super) cover_format: Option<&'static str>,
     pub(super) previous_cover_format: Option<&'static str>,
@@ -228,13 +226,12 @@ impl Rebuild {
         cameras.restore_picked_name();
         let mut held = session.held_devices();
         held.extend(session.reopening_devices());
-        let running = inner.current_params.as_ref();
         Self {
             cameras,
             on_air: Some(session.active.clone()),
             previous_cover_format: inner.covering_format(),
             passthrough_return: inner.passthrough_return(),
-            ran_with: running.and_then(|own| resolve_overrides(own).ok()),
+            ran_with: inner.running_geometry(session),
             held,
             adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
@@ -429,7 +426,8 @@ impl Inner {
         // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
         let for_layout = waits && !self.stands_in_for_one_camera();
         let named = if for_layout { &[] } else { rebuild.named() };
-        session.mark_stand_in(self.resizing() || for_layout, rebuild.adapted, named);
+        session.cameras.program_output = rebuild.program_output();
+        session.mark_stand_in(for_layout, rebuild.adapted, named);
         if for_layout {
             session.ask_as_the_layout();
         } else if waits && self.suspended_pick().is_some() {

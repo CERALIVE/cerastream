@@ -53,7 +53,8 @@
     "video-passthrough-on",
     "prepare-start-fence",
     "picture-shape",
-    "source-orientation"
+    "source-orientation",
+    "live-program-output"
   ],
   "fec_capable": true,
   "latency_range": {
