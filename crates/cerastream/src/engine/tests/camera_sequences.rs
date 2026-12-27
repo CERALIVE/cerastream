@@ -1143,6 +1143,16 @@ async fn a_picked_second_camera_is_the_main_one_and_takes_another_rate() {
     }
 }
 
+async fn restart_with_auto(stage: &Stage) {
+    stage.stop().await.unwrap();
+    let mut choice = layout();
+    choice["input_id"] = Value::Null;
+    camera_pictures::forget();
+    stage.expects();
+    start_at(&stage.engine, "1280x720", choice).await;
+    stage.rests().await;
+}
+
 /// A layout has no named main camera, from the start or since a change while it was away. The camera comes back
 /// into the layout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1154,13 +1164,7 @@ async fn a_layout_with_an_automatic_main_camera_returns() {
     for from_the_start in [true, false] {
         let mut stage = layout_beside(2).await;
         if from_the_start {
-            stage.stop().await.unwrap();
-            let mut choice = layout();
-            choice["input_id"] = Value::Null;
-            camera_pictures::forget();
-            stage.expects();
-            start_at(&stage.engine, "1280x720", choice).await;
-            stage.rests().await;
+            restart_with_auto(&stage).await;
         }
         let stream = stage.engine.inner.lock().current_stream().unwrap();
         stage.unplug(MAIN);
@@ -1189,6 +1193,94 @@ async fn a_layout_with_an_automatic_main_camera_returns() {
             let inner = stage.engine.inner.lock();
             assert_eq!(inner.current_stream(), Some(stream));
             assert_eq!(inner.intent.intended.as_ref().unwrap().input_id, None);
+        }
+        stage.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn choosing_the_returned_auto_camera_as_inset_keeps_the_cover_as_main() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for queued in [false, true] {
+        let mut stage = layout_beside(if queued { 3 } else { 2 }).await;
+        restart_with_auto(&stage).await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        let original = Look {
+            main: Some(MAIN),
+            inset: Some(SECOND),
+        };
+        assert!(stage.viewers_see().await.unwrap() == Some(original));
+        stage.unplug(MAIN);
+        for _ in 0..4 {
+            stage.half_a_minute().await;
+        }
+        assert!(stage.viewers_see().await.unwrap() == Some(Look::one(SECOND)));
+        stage.plug_in(MAIN, queued);
+        let front = stage.cameras[MAIN].id.clone();
+        {
+            let mut inner = stage.engine.inner.lock();
+            assert_eq!(inner.intent.intended.as_ref().unwrap().input_id, None);
+            let session = inner.session.as_ref().unwrap();
+            let pick = session.cameras.pick().unwrap();
+            assert_eq!(pick.id(), front);
+            assert!(pick.is_back());
+            let since = session.rebind.as_ref().unwrap().committed_at[&front];
+            let ms = if queued { 3000 } else { 2999 };
+            composition_suspend_tick_at(&mut inner, since + Duration::from_millis(ms));
+            assert_eq!(inner.intent.pending.is_some(), queued);
+        }
+        if queued {
+            assert_queued_pair(&stage, MAIN, SECOND);
+        }
+        let swapped = Look {
+            main: Some(SECOND),
+            inset: Some(MAIN),
+        };
+        camera_pictures::expect(vec![(1, Look::one(SECOND)), (2, swapped)]);
+        let edit = json!({"composition":{"layout":"pip-top-right","secondary_input_id":front}});
+        assert_eq!(stage.change(&edit).await, Some(ConfigChangePhase::Applied));
+        assert!(stage.viewers_see().await.unwrap() == Some(Look::one(SECOND)));
+        if queued {
+            assert_eq!(
+                stage.change(&impossible_alone()).await,
+                Some(ConfigChangePhase::Reverted)
+            );
+        }
+        {
+            let mut inner = stage.engine.inner.lock();
+            assert!(inner.intent.pending.is_none());
+            assert!(inner.intent.waiting_for_inset);
+            let session = inner.session.as_ref().unwrap();
+            assert_eq!(session.cameras.pick().unwrap().id(), "rear");
+            let since = session.rebind.as_ref().unwrap().committed_at["rear"];
+            composition_suspend_tick_at(&mut inner, since + Duration::from_millis(2999));
+            assert!(inner.intent.pending.is_none());
+            composition_suspend_tick_at(&mut inner, since + Duration::from_secs(3));
+            assert!(inner.intent.pending.is_some());
+        }
+        assert_queued_pair(&stage, SECOND, MAIN);
+        run_pending(&stage.engine).await;
+        stage.rests().await;
+        stage.half_a_minute().await;
+        assert!(stage.viewers_see().await.unwrap() == Some(swapped));
+        {
+            let inner = stage.engine.inner.lock();
+            let own = inner.intent.intended.as_ref().unwrap();
+            assert_eq!(own.input_id, None);
+            assert_eq!(own.composition.as_ref().unwrap().secondary_input_id, front);
+            assert_eq!(inner.current_stream(), Some(stream));
+            assert!(inner.intent.pending.is_none());
+            assert!(inner.intent.projection_kind().is_none());
+            let encode = inner.session.as_ref().unwrap().active_encode();
+            assert_eq!(encode.active_input.as_deref(), Some("rear"));
+            let capture = encode.capture.unwrap();
+            assert_eq!(capture.state, cerastream_ipc::events::CaptureState::Normal);
+            assert!(capture.suspension.is_none());
+            assert!(capture.live_inputs.contains(&front));
+            assert!(capture.live_inputs.iter().any(|id| id == "rear"));
         }
         stage.stop().await.unwrap();
     }

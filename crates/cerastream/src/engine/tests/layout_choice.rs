@@ -172,8 +172,19 @@ async fn an_invalid_inset_does_not_replace_the_waiting_layout() {
     }
     assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
     assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
+    // An inset-only edit cannot displace an explicitly selected main.
+    let conflict = json!({"composition":{"secondary_input_id":"front","layout":"pip-top-right"}});
+    assert!(matches!(
+        engine
+            .change_config(serde_json::from_value(conflict).unwrap())
+            .await,
+        Err(cerastream_ipc::error::EngineError::CaptureUnavailable { .. })
+    ));
+    assert_eq!(engine.inner.lock().counter, before);
     let pending = engine.inner.lock().intent.pending.clone().unwrap();
+    assert_eq!(pending.projection.input_id.as_deref(), Some("front"));
     let inset = pending.projection.composition.unwrap();
+    assert_eq!(inset.secondary_input_id, "rear");
     assert_eq!(inset.layout, CompositionLayout::PipTopRight);
     engine.stop(None).await.unwrap();
 }

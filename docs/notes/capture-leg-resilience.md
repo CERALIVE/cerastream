@@ -1244,6 +1244,13 @@ stream also keeps the wait. Picking the inset as main during suspension
 without a new layout exchanges the two roles before projection. A failed
 edit leaves the previous order intact.
 
+If the main camera was automatic and has reopened while the inset still
+covers, choosing that returning camera as the new inset keeps the cover
+as main. Apply uses the reopened camera's current place, even after a
+device number change. Only a proven change replaces the queued pair.
+The saved main preference stays null. An explicitly named main cannot
+also be the inset, even if the edit only changes the inset.
+
 Moving or resizing the inset, changing its opacity or choosing another
 inset camera keeps the wait for the main camera. The engine checks the
 layout even though the temporary graph has no compositor. A newly

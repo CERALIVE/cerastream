@@ -44,6 +44,17 @@ impl Inner {
     ) {
         let waiting = self.intent.suspension;
         let layout = intended.composition.is_some();
+        // A proven main-only projection can resolve Auto differently from
+        // the old layout. Commit its places, not a named preference.
+        if let (None, Some(pair), Some(main), None, Some(session)) = (
+            &intended.input_id,
+            &intended.composition,
+            &running.input_id,
+            &running.composition,
+            &mut self.session,
+        ) {
+            session.cameras.set_picks(&[main, &pair.secondary_input_id]);
+        }
         self.intent.set_intended(intended, running);
         if !self.rebuild.stands_in || (!layout && waiting.is_none()) {
             return self.settle_deviation(None, 0);

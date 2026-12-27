@@ -51,8 +51,10 @@ If the main camera drops out of a picture-in-picture layout, the second
 camera takes over. Changing the encoder, frame rate or a size both cameras
 support still lets the layout return, even with automatic camera selection.
 If you pick the second camera as main in settings while it covers, it
-stays main. The original camera returns in the inset. Using Switch
-instead leaves the layout and keeps the camera you switched to.
+stays main. The original camera returns in the inset. With Auto on,
+you can also choose the returning camera for the inset while the second
+camera covers. The second camera stays main and Auto stays on.
+Using Switch instead leaves the layout and keeps the camera you switched to.
 If you ask for a format the camera covering the layout cannot send,
 the engine undoes the change. If that camera disconnects during the
 change, a working spare takes over. With no spare, the stream stays

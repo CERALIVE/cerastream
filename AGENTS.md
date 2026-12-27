@@ -1,4 +1,4 @@
-# cerastream — streaming engine
+# cerastream: streaming engine
 
 Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENTS.md)
 
@@ -34,13 +34,13 @@ Persist applied live controls for Apply, rollback and recovery, never
 echoed requests or standby clamps.
 
 ## STRUCTURE
-- `crates/` — engine, core, HAL, IPC, transport and shared types
+- `crates/`: engine, core, HAL, IPC, transport and shared types
 - `crates/cerastream-ipc/tests/fixtures/ipc/` (IPC corpus)
-- `ci/` — suite pins and cross-build tooling
-- `packaging/` — device package contracts
-- `scripts/` — ownership, LOC and template gates
-- `tests/` — integration, boot and hardware drills
-- `docs/` — ADRs, engineering notes and preserved contracts
+- `ci/`: suite pins and cross-build tooling
+- `packaging/`: device package contracts
+- `scripts/`: ownership, LOC and template gates
+- `tests/`: integration, boot and hardware drills
+- `docs/`: ADRs, engineering notes and preserved contracts
 
 ## COMMANDS
 [Gates, CI and soaks](docs/agents/commands.md).
@@ -82,7 +82,7 @@ See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
 - Consumers import producer types and never shadow wire types; a CeraUI consumer of a new field merges only after the producer commit is on main.
 - Keep IPC additive within its major; update Rust and schema.md together and regenerate fixtures, never hand-edit them; CeraUI mirrors the schemas in Zod.
 - CeraUI owns its client in-repo (packages/cerastream); never reintroduce an npm bindings package.
-- Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager` (CeraUI's own pin), because it installs and tests CeraUI's lockfile.
+- Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager`, because it installs and tests CeraUI's lockfile.
 - No path above this checkout in tracked code, tests or docs; no sibling fixture symlinks.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.

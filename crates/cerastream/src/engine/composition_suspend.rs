@@ -234,6 +234,19 @@ impl Inner {
     pub(super) fn project_layout_main(&self, params: &StartParams) -> Option<&str> {
         let inset = &params.composition.as_ref()?.secondary_input_id;
         let old = self.intent.intended.as_ref()?.composition.as_ref()?;
+        // The explicit inset takes the returned Auto pick's place. Keep the
+        // other layout camera on air, not the first camera in discovery.
+        let session = self.session.as_ref()?;
+        if params.input_id.is_none()
+            && session.active == old.secondary_input_id
+            && session.active != *inset
+            && session
+                .cameras
+                .pick()
+                .is_some_and(|pick| pick.is_open() && pick.id() == inset)
+        {
+            return Some(&session.active);
+        }
         if self.intent.waiting_for_inset
             || (old.secondary_input_id == *inset && self.cameras().is_lost(inset))
         {
