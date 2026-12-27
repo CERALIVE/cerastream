@@ -550,10 +550,29 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             standby_only_projection(&intended, source_default),
         )
     };
+    run_fallback(
+        &engine,
+        &cancel,
+        fallback,
+        harbor_params,
+        deadlines,
+        since_ms,
+    )
+    .await;
+}
+
+async fn run_fallback(
+    engine: &Engine,
+    cancel: &AtomicBool,
+    fallback: TransitionKind,
+    fallback_params: StartParams,
+    deadlines: ChangeDeadlines,
+    since_ms: u64,
+) {
     engine.inner.lock().rebuild.stands_in = true;
     let result = attempt_and_gate(
-        &engine,
-        harbor_params,
+        engine,
+        fallback_params,
         deadlines,
         false,
         |inner, outcome| {
@@ -576,12 +595,12 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         },
     )
     .await;
-    if handover(&engine) {
+    if handover(engine) {
         return;
     }
     if cancel.load(Ordering::SeqCst) {
-        let teardown_end = retire_and_wait(&engine, deadlines).await;
-        finish_terminal(&engine, teardown_end).await;
+        let teardown_end = retire_and_wait(engine, deadlines).await;
+        finish_terminal(engine, teardown_end).await;
         return;
     }
     if result.is_ok() {
@@ -593,11 +612,11 @@ async fn run_internal_transition(engine: Arc<Engine>) {
 
     // The safe harbor also failed its gate. Retire it (a no-op if it never
     // committed) and settle Idle with the typed notice.
-    let torn_down = retire_and_wait(&engine, deadlines).await;
-    if handover(&engine) {
+    let torn_down = retire_and_wait(engine, deadlines).await;
+    if handover(engine) {
         return;
     }
-    finish_terminal(&engine, torn_down).await;
+    finish_terminal(engine, torn_down).await;
     engine.publish(internal_transition_failed_error(if torn_down.is_none() {
         "teardown_timeout"
     } else if fallback == TransitionKind::Suspend {

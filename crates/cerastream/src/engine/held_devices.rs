@@ -156,8 +156,7 @@ pub(crate) fn held_for(
 /// flight only.
 #[derive(Default)]
 pub(super) struct Rebuild {
-    /// The stream's cameras as they were before the change. Every graph the change tries is
-    /// built from these, so one that fails leaves nothing behind.
+    /// Every graph the change tries starts with the same pre-change cameras.
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
@@ -188,6 +187,7 @@ pub(super) struct Rebuild {
     pub(super) rerated: bool,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
     pub(super) cover_format: Option<&'static str>,
+    pub(super) previous_cover_format: Option<&'static str>,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
     /// All rollback graphs, their handoffs and picture proof share one start budget.
@@ -232,6 +232,7 @@ impl Rebuild {
         Self {
             cameras,
             on_air: Some(session.active.clone()),
+            previous_cover_format: inner.covering_format(),
             passthrough_return: inner.passthrough_return(),
             ran_with: running.and_then(|own| resolve_overrides(own).ok()),
             held,

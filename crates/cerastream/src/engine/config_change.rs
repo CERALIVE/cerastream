@@ -82,10 +82,11 @@ mod terminal;
 pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 
 use super::audio_mix::rebind::copy_bindings;
-use super::capture::{network_leg, orientation, CaptureIntent};
+use super::capture::{network_leg, CaptureIntent};
 use super::change_policy::{merge_delta, ChangeDeadlines, REASON_NO_KNOWN_GOOD};
 use super::held_devices::Rebuild;
 use super::launch_watch::Outcome;
+use super::passthrough_suspend::NamedPrimary;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
 use super::{Engine, Inner, Session};
@@ -127,6 +128,11 @@ struct PreparedChange {
     projection: StartParams,
     /// The intent both were derived from.
     claimed: Option<super::intent::LiveSnapshot>,
+}
+
+struct Rollback {
+    target: Option<super::change_policy::KnownGoodTarget>,
+    primary: Option<NamedPrimary>,
 }
 
 /// How often the outcome gate re-samples the session.
@@ -278,7 +284,10 @@ impl Engine {
         self.await_picture_release().await?;
         self.see_now();
         // The stream only stands in for passthrough while the camera of that is away.
-        let suspension = suspension.filter(|_| !self.pick_is_back());
+        let (back, primary) = suspension
+            .map(|_| self.passthrough_pick(delta.input_id.as_ref().and_then(Option::as_deref)))
+            .unwrap_or_default();
+        let suspension = suspension.filter(|_| !back);
         let mut cameras = self.stream_devices(&[]);
         cameras.retain(|device| device.kind == DeviceKind::Video);
         if let Some(read) = &picture {
@@ -370,37 +379,7 @@ impl Engine {
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
         }
-        if projection.orientation_owner.is_some() {
-            let intent = super::capture::capture_intent_from_pipeline(&projection.pipeline)?;
-            if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
-                let cameras = self.build_cameras();
-                if let Some(session) = self
-                    .inner
-                    .lock()
-                    .session
-                    .as_ref()
-                    .filter(|_| !route.as_ref().is_some_and(|r| r.unconfirmed))
-                {
-                    session.remember_running_cameras(&mut projection);
-                }
-                orientation::apply_camera_delta(self.platform, &mut projection, &delta, &cameras)?;
-                let input = self.picture_input(&projection, &cameras)?;
-                if let Some(device) = input.camera.as_ref() {
-                    orientation::remember(&mut projection, device, input.exact);
-                }
-            } else {
-                orientation::apply_camera_delta(self.platform, &mut projection, &delta, &[])?;
-            }
-            if !route
-                .as_ref()
-                .is_some_and(|r| r.unconfirmed && r.is_recovering())
-            {
-                merged
-                    .orientation_owner
-                    .clone_from(&projection.orientation_owner);
-                merged.source_orientation = projection.source_orientation;
-            }
-        }
+        self.apply_orientation(&delta, route.as_ref(), &mut projection, &mut merged)?;
         let primary_input_id = if live_composition {
             self.inner
                 .lock()
@@ -491,6 +470,7 @@ impl Engine {
                 },
                 deadlines,
                 route.as_ref(),
+                primary,
             )
             .await
         };
@@ -514,7 +494,9 @@ impl Engine {
     ) -> ChangeConfigResult {
         self.admit_unclaimed(attempt_id, super::authority::CutIn::Apply);
         self.inner.lock().claim_in_flight();
-        let result = self.apply_change(attempt_id, change, deadlines, None).await;
+        let result = self
+            .apply_change(attempt_id, change, deadlines, None, None)
+            .await;
         let mut inner = self.inner.lock();
         inner.stop_ledger.change.release(attempt_id);
         inner.change_in_flight = false;
@@ -563,6 +545,7 @@ impl Engine {
         change: PreparedChange,
         deadlines: ChangeDeadlines,
         route: Option<&recovery::Route>,
+        primary: Option<NamedPrimary>,
     ) -> ChangeConfigResult {
         let PreparedChange {
             mut intended,
@@ -572,8 +555,12 @@ impl Engine {
         // Resolved BEFORE the teardown, while the outgoing session's device is
         // still identifiable: after the teardown the leg is gone and with it the
         // only record of which physical unit was being held.
-        let mut previous = self.rollback_target(route);
-        if let (Some(session), Some(good)) = (self.inner.lock().session.as_ref(), previous.as_mut())
+        let mut previous = Rollback {
+            target: self.rollback_target(route),
+            primary,
+        };
+        if let (Some(session), Some(good)) =
+            (self.inner.lock().session.as_ref(), previous.target.as_mut())
         {
             if !route.is_some_and(|r| r.unconfirmed) {
                 session.remember_running_cameras(&mut good.params);
@@ -619,7 +606,7 @@ impl Engine {
                         &identity,
                         projection.input_id.as_deref(),
                         node,
-                        previous.as_mut(),
+                        previous.target.as_mut(),
                     );
                     if intended.input_id.is_some() && intended.input_id == projection.input_id {
                         intended.input_id = Some(input_id.clone());
@@ -772,9 +759,13 @@ impl Engine {
         attempt_id: &str,
         cause: &str,
         deadlines: ChangeDeadlines,
-        mut previous: Option<super::change_policy::KnownGoodTarget>,
+        rollback: Rollback,
         route: Option<&recovery::Route>,
     ) -> ChangeConfigResult {
+        let Rollback {
+            target: mut previous,
+            primary,
+        } = rollback;
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
@@ -817,12 +808,16 @@ impl Engine {
                 )
                 .await;
         };
+        let named = primary.and_then(|pick| self.returning_primary(&pick));
+        let pin;
         let (retired, same_binding, layout_stand_in) = {
             let mut inner = self.inner.lock();
             let layout_stand_in = inner.restores_layout_stand_in(&good.params);
             let backing_up = layout_stand_in
                 || inner.restores_passthrough_cover(&good.params)
                 || route.is_some_and(|r| r.is_recovering());
+            // Keep the cover's recovery record if this open only manages transcode.
+            pin = self.restore_named_primary(&mut inner, &mut good, named);
             inner.rebuild.mode_owner = good
                 .mode_owner
                 .clone()
@@ -950,6 +945,7 @@ impl Engine {
                 },
             )
             .await;
+        drop(pin);
         {
             let mut inner = self.inner.lock();
             inner.rebuild.restoring = false;

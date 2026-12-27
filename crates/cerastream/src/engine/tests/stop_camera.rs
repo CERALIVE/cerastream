@@ -2269,6 +2269,8 @@ async fn a_full_apply_never_reopens_a_camera_an_entered_probe_owns() {
         probe,
         json!({"layout":"pip-top-right"}),
     );
+    // This fixture bypasses Start. The layout worked before the secondary dropped.
+    cameras.engine.force_known_good(cameras.params.clone());
     let receiver = hdmi_receiver(&cameras.secondary.id, &frames);
     discover(&cameras.engine, &[&cameras.primary, &receiver]);
     cameras.engine.set_change_deadlines(ChangeDeadlines {
@@ -2323,6 +2325,29 @@ async fn a_full_apply_never_reopens_a_camera_an_entered_probe_owns() {
         json!({"attempt_id":"full","phase":"rollback_failed","reason":"teardown_timeout","state":"idle"}),
         "the Apply did not end at its teardown deadline: {reply}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_apply_keeps_the_layout_when_the_proof_store_is_empty() {
+    let cameras = Cameras::on(
+        HardwareKind::Generic,
+        false,
+        source(),
+        json!({"layout":"pip-top-right"}),
+    );
+    let mut apply = Peer::connect(&cameras.server).await;
+    apply
+        .send(
+            "change-config",
+            json!({"stream_id":cameras.stream,"attempt_id":"full","composition":null}),
+        )
+        .await;
+    let reply = apply.next_with_timeout(BOUND).await;
+    assert_eq!(reply["error"]["data"]["code"], "cerastream.params.invalid");
+    assert_eq!(reply["error"]["message"], "invalid params: no_known_good");
+    let inner = cameras.engine.inner.lock();
+    assert_eq!(inner.state, StreamState::Streaming);
+    assert_eq!(inner.session.as_ref().unwrap().pipeline, cameras.pipeline);
 }
 
 /// One recovery pass spends one budget: a close that outlives it leaves the

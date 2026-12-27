@@ -33,6 +33,57 @@ impl Session {
     }
 }
 
+/// Apply holds lifecycle throughout the launch, so no fresh Start can own picks.
+pub(super) struct PrimaryPin<'a>(&'a Engine);
+
+impl Drop for PrimaryPin<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lock().start_picks.clear();
+    }
+}
+
+impl Engine {
+    /// Undo the setting, not the verified return of the camera it was for.
+    /// Change only this launch recipe. The cover stays proven until the gate.
+    pub(super) fn restore_named_primary(
+        &self,
+        inner: &mut Inner,
+        good: &mut KnownGoodTarget,
+        named: Option<DiscoveredDevice>,
+    ) -> Option<PrimaryPin<'_>> {
+        let camera = named?;
+        let intended = inner.intent.intended.as_ref()?;
+        if inner.intent.unconfirmed
+            || !inner.restores_passthrough_cover(&good.params)
+            || !inner.rebuild.cameras.is_pick(&camera.id)
+            || !inner.start_picks.is_empty()
+            || !inner
+                .rebuild_cameras
+                .iter()
+                .any(|row| row.id == camera.id && row.usb_attachment == camera.usb_attachment)
+            || intended.video_passthrough != Some(VideoPassthrough::On)
+            || intended
+                .input_id
+                .as_ref()
+                .is_some_and(|id| *id != camera.id)
+        {
+            return None;
+        }
+        good.params.input_id = Some(camera.id.clone());
+        good.params.video_passthrough = intended.video_passthrough;
+        good.mode_owner.clone_from(&good.params.input_id);
+        good.input_identity = usb_identity_of(&camera);
+        // Exclude a new occupant during handoff. Unlike a fresh Start, loss
+        // must still reach the live fallback, not fail admission.
+        inner.start_picks.push(crate::engine::lifecycle::Pick {
+            row: camera,
+            listed: false,
+            closed: false,
+        });
+        Some(PrimaryPin(self))
+    }
+}
+
 impl KnownGoodTarget {
     pub(super) fn witness(&mut self, session: &Session) {
         if session.goes_back_to(&self.params) != session.active {
@@ -58,13 +109,24 @@ impl KnownGoodTarget {
 }
 
 impl Engine {
+    /// Recheck the attachment after the refused graph has released its cameras.
+    pub(super) fn returning_primary(&self, pick: &NamedPrimary) -> Option<DiscoveredDevice> {
+        self.start_cameras(None).into_iter().find(|row| {
+            row.id == pick.id
+                && row.usb_attachment.as_ref() == Some(&pick.unit)
+                && !crate::engine::held_devices::attachment_moved(row)
+        })
+    }
+
     pub(super) fn confirm_restored_picture(&self, inner: &Inner, good: &KnownGoodTarget) {
         let mut restored = good.clone();
         if let Some(session) = inner.session.as_ref() {
             if session.active == crate::engine::STANDBY_LEG_ID {
                 return;
             }
-            if inner.rebuild.suspends_passthrough && !session.is_passthrough() {
+            if !session.is_passthrough()
+                && (inner.rebuild.suspends_passthrough || inner.suspended_pick().is_some())
+            {
                 restored.params.video_passthrough = Some(VideoPassthrough::Off);
             }
             restored.witness(session);

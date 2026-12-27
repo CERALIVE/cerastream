@@ -2196,6 +2196,26 @@ async fn undo_keeps_the_inset_that_replaced_a_spare() {
     }
 }
 
+async fn first_return_replaces_spare(stage: &Stage, start: Instant, first: usize) {
+    for (ms, expected) in [(2999, THIRD), (3000, first)] {
+        let now = start + Duration::from_millis(ms);
+        rebind_at(stage, now);
+        {
+            let mut inner = stage.engine.inner.lock();
+            composition_suspend_tick_at(&mut inner, now);
+            assert!(inner.intent.pending.is_none());
+        }
+        assert_eq!(stage.camera_on_air(), Some(expected));
+        camera_pictures::arrives(Look::one(expected)).await.unwrap();
+        if ms == 2999 {
+            stage.engine.known_good_tick();
+            let saved = stage.engine.known_good_confirmed().unwrap();
+            assert_eq!(saved.input_id.as_deref(), Some("third"));
+            assert!(saved.composition.is_none());
+        }
+    }
+}
+
 async fn layout_returns(orders: &[(usize, usize)], edit: Option<Value>) {
     use cerastream_ipc::events::{CaptureState, SuspensionKind};
 
@@ -2213,23 +2233,7 @@ async fn layout_returns(orders: &[(usize, usize)], edit: Option<Value>) {
         let start = Instant::now() + stage.ahead;
         rebind_at(&stage, start);
         stage.plug_in(first, first == MAIN);
-        for (ms, expected) in [(2999, THIRD), (3000, first)] {
-            let now = start + Duration::from_millis(ms);
-            rebind_at(&stage, now);
-            {
-                let mut inner = stage.engine.inner.lock();
-                composition_suspend_tick_at(&mut inner, now);
-                assert!(inner.intent.pending.is_none());
-            }
-            assert_eq!(stage.camera_on_air(), Some(expected));
-            camera_pictures::arrives(Look::one(expected)).await.unwrap();
-            if ms == 2999 {
-                stage.engine.known_good_tick();
-                let saved = stage.engine.known_good_confirmed().unwrap();
-                assert_eq!(saved.input_id.as_deref(), Some("third"));
-                assert!(saved.composition.is_none());
-            }
-        }
+        first_return_replaces_spare(&stage, start, first).await;
         stage.cameras[first].works = true;
         if let Some(delta) = &edit {
             stage.rests().await;

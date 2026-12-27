@@ -108,6 +108,46 @@ impl Engine {
         self.lock_output(merged)
     }
 
+    pub(super) fn apply_orientation(
+        &self,
+        delta: &ChangeConfigParams,
+        route: Option<&recovery::Route>,
+        projection: &mut StartParams,
+        merged: &mut StartParams,
+    ) -> Result<(), EngineError> {
+        use capture::{network_leg, orientation, CaptureIntent};
+
+        if projection.orientation_owner.is_some() {
+            let intent = capture::capture_intent_from_pipeline(&projection.pipeline)?;
+            if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
+                let cameras = self.build_cameras();
+                if let Some(session) = self
+                    .inner
+                    .lock()
+                    .session
+                    .as_ref()
+                    .filter(|_| !route.is_some_and(|r| r.unconfirmed))
+                {
+                    session.remember_running_cameras(projection);
+                }
+                orientation::apply_camera_delta(self.platform, projection, delta, &cameras)?;
+                let input = self.picture_input(projection, &cameras)?;
+                if let Some(device) = input.camera.as_ref() {
+                    orientation::remember(projection, device, input.exact);
+                }
+            } else {
+                orientation::apply_camera_delta(self.platform, projection, delta, &[])?;
+            }
+            if !route.is_some_and(|r| r.unconfirmed && r.is_recovering()) {
+                merged
+                    .orientation_owner
+                    .clone_from(&projection.orientation_owner);
+                merged.source_orientation = projection.source_orientation;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn read_before_change(
         &self,
         delta: &ChangeConfigParams,

@@ -15,6 +15,12 @@ pub(super) const RESUME_STABLE_DWELL_MS: u64 =
     super::capture_resilience::recovery_lanes::REPROMOTE_DWELL_MS;
 pub(super) const MAX_RESUME_ATTEMPTS: u32 = 3;
 
+/// The operator named the suspended primary, not just a node it used to own.
+pub(super) struct NamedPrimary {
+    pub(super) id: String,
+    pub(super) unit: UsbAttachment,
+}
+
 pub(super) fn request_passthrough_suspend(inner: &mut Inner, input_id: &str) -> bool {
     if inner.intent.pending.is_some() || inner.change_in_flight {
         return false;

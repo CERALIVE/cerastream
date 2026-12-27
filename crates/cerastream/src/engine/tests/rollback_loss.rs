@@ -191,6 +191,37 @@ async fn undo_keeps_the_encoded_cover_and_the_same_attachment_clock() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn naming_the_open_primary_undoes_the_size_without_waiting_for_resume() {
+    if !in_own_process(
+        module_path!(),
+        "naming_the_open_primary_undoes_the_size_without_waiting_for_resume",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let id = "/dev/video5";
+    let engine = covering(&fixture, false, id).await;
+    queue_return(&engine, return_time(&engine));
+    let change = serde_json::json!({"input_id": id, "resolution": "3840x2160"});
+    let reply = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
+    assert_eq!(on_air(&engine), (id.into(), "5-1".into()));
+    let good = engine.known_good_confirmed().unwrap();
+    assert_eq!(good.input_id.as_deref(), Some(id));
+    assert_eq!(good.video_passthrough, Some(VideoPassthrough::On));
+    {
+        let inner = engine.inner.lock();
+        assert!(inner.session.as_ref().unwrap().is_passthrough());
+        assert!(inner.intent.pending.is_none() && inner.intent.suspension.is_none());
+        assert!(inner.start_picks.is_empty());
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_after_resume_keeps_the_proven_passthrough() {
     if !in_own_process(
         module_path!(),
