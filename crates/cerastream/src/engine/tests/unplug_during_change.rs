@@ -91,6 +91,7 @@ mod microphone {
                 let mut state = STATE.lock();
                 state.1 += 1;
                 let mut refuse = state.0;
+                drop(state);
                 if REFUSE_BRIDGE.load(Ordering::Acquire) {
                     let pipeline = self
                         .obj()
@@ -101,7 +102,8 @@ mod microphone {
                     let sink = pipeline.iterate_sinks().next().unwrap().unwrap();
                     if sink.is::<gstreamer_app::AppSink>() {
                         REFUSED.fetch_add(1, Ordering::Release);
-                        if let Some(hook) = ON_REFUSAL.lock().take() {
+                        let hook = ON_REFUSAL.lock().take();
+                        if let Some(hook) = hook {
                             hook();
                         }
                         refuse = true;
