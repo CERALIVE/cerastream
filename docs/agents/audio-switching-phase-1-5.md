@@ -14,6 +14,18 @@ work until NULL. A pending close refuses Start, including an internal
 restart that could otherwise substitute silence for a missing device.
 ALSA still checks PLAYING without requiring a buffer.
 
+The program opens the microphone again after the check. For a single
+unbound PipeWire microphone, only rollback of a live settings change can
+use silence if that second open fails because the device is unavailable.
+The failed capture must close and Stop must not have cancelled the launch.
+The switch waits for fresh audio from the selected microphone. The camera
+can come back independently.
+
+Start, the proposed settings, automatic suspension, resume, adaptation and
+the safe-harbor attempt still reject that failed second open. This does not
+change how the engine handles a missing device or a failed first check.
+A bound route still needs its proof.
+
 **Vetted microphone recovery [PARTIAL; synthetic host evidence only].**
 `check-mic-routes` enumerates the USB report cohort independently of sound,
 joins current capture/control and udev evidence and compares two bounded snapshots.

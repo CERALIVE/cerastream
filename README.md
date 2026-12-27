@@ -56,9 +56,10 @@ Once the video passes that check, the engine can
 restore the previous settings if the new connection fails.
 Once live, losing the last camera
 keeps the stream on black and the camera eligible to return. That includes
-unplugging it in the middle of a settings change: if its own microphone was in
-use, the stream is also silent until both are back. If a settings
-change cannot be confirmed while the stream continues, the engine reports
+unplugging it in the middle of a settings change. When the engine rolls
+back that change, it can keep streaming in silence if the microphone
+disappears after its first check. The camera can return before the sound.
+If a settings change cannot be confirmed while the stream continues, the engine reports
 `rollback_failed`, `streaming`, and `picture_unconfirmed_live`. The trial
 is not saved. The next edit uses the last accepted settings. A new camera
 format or capture size applies to the chosen camera, even when it was the

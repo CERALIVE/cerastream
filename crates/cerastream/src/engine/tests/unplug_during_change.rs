@@ -7,6 +7,7 @@ use cerastream_core::sources::PipeWireNodeIdentity;
 use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
 use crate::engine::audio::ProgramAudioBranch;
+use crate::engine::config_change_tests::kept_link::Receiver;
 use crate::engine::egress::EgressHandles;
 use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 
@@ -18,6 +19,11 @@ mod microphone {
 
     /// Refuses to open, and the number of times it was opened.
     pub static STATE: parking_lot::Mutex<(bool, usize)> = parking_lot::Mutex::new((false, 0));
+
+    pub static REFUSE_BRIDGE: AtomicBool = AtomicBool::new(false);
+    pub static PROBE: parking_lot::Mutex<Option<gst::Pipeline>> = parking_lot::Mutex::new(None);
+    pub static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    pub static ON_REFUSAL: parking_lot::Mutex<Option<Hook>> = parking_lot::Mutex::new(None);
 
     /// Takes the place of `pipewiresrc`. Discovery decides whether the microphone is there,
     /// as for a kernel-backed PipeWire node, and [`STATE`] whether it opens.
@@ -84,7 +90,26 @@ mod microphone {
             if step == gst::StateChange::ReadyToPaused {
                 let mut state = STATE.lock();
                 state.1 += 1;
-                if state.0 {
+                let mut refuse = state.0;
+                if REFUSE_BRIDGE.load(Ordering::Acquire) {
+                    let pipeline = self
+                        .obj()
+                        .parent()
+                        .unwrap()
+                        .downcast::<gst::Pipeline>()
+                        .unwrap();
+                    let sink = pipeline.iterate_sinks().next().unwrap().unwrap();
+                    if sink.is::<gstreamer_app::AppSink>() {
+                        REFUSED.fetch_add(1, Ordering::Release);
+                        if let Some(hook) = ON_REFUSAL.lock().take() {
+                            hook();
+                        }
+                        refuse = true;
+                    } else {
+                        *PROBE.lock() = Some(pipeline);
+                    }
+                }
+                if refuse {
                     gst::element_imp_error!(self, gst::ResourceError::NotFound, ["not found"]);
                     return Err(gst::StateChangeError);
                 }
@@ -133,6 +158,10 @@ async fn streaming(
     passthrough: Option<&str>,
     audio: serde_json::Value,
 ) -> Arc<Engine> {
+    stream_to(fixture, passthrough, audio, None).await
+}
+
+fn register_microphone() {
     gst::Element::register(
         None,
         "pipewiresrc",
@@ -140,11 +169,26 @@ async fn streaming(
         StandInMicrophone::static_type(),
     )
     .unwrap();
+}
+
+async fn stream_to(
+    fixture: &Fixture,
+    passthrough: Option<&str>,
+    audio: serde_json::Value,
+    receiver: Option<&Receiver>,
+) -> Arc<Engine> {
+    register_microphone();
     let a = bench(fixture.root());
     let mut engine = fixture.routed_engine(AudioBackend::Pipewire);
-    fixture.set_transport(&mut engine, Arc::new(Connecting));
     discovery_lists(&engine, vec![a, microphone()]);
     let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
+    if let Some(receiver) = receiver {
+        params.srt.port = receiver.port;
+        let srt = engine.make_transport_unconnected().unwrap();
+        fixture.set_transport(&mut engine, Arc::new(Kept(srt)));
+    } else {
+        fixture.set_transport(&mut engine, Arc::new(Connecting));
+    }
     params.input_id = Some(A.into());
     params.audio = Some(serde_json::from_value(audio).unwrap());
     let started = engine.start(params.clone()).await;
@@ -243,6 +287,160 @@ fn stands_by_without_a(engine: &Engine, result: &ChangeConfigResult, case: &str)
     );
     assert_eq!(active_input(engine).as_deref(), Some(STANDBY_LEG_ID));
     assert_eq!(waiting(engine).0, [A], "{case}");
+}
+
+/// A retained SRT connection never dials again. The new graph sets its pace in
+/// connect_graph just after handoff, before opening its cameras.
+struct Kept(Arc<dyn Transport>);
+
+impl Transport for Kept {
+    fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError> {
+        self.0.start(cfg)
+    }
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        self.0.send(payload)
+    }
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        self.0.stats()
+    }
+    fn set_input_rate_floor(&self, kbps: u32) {
+        self.0.set_input_rate_floor(kbps);
+        run_hook(|bus| bus.on_connect.take());
+    }
+    fn stop(&self) {
+        self.0.stop();
+    }
+}
+
+#[test]
+fn a_failed_bridge_cannot_bypass_start_route_or_stop() {
+    use crate::engine::audio::AudioSafety;
+    use crate::engine::audio_mix::ProgramAudioBuild;
+    use crate::engine::mic_routes::BoundAudio;
+
+    if !in_own_process(
+        module_path!(),
+        "a_failed_bridge_cannot_bypass_start_route_or_stop",
+    ) {
+        return;
+    }
+    register_microphone();
+    let fixture = Fixture::new();
+    let engine = fixture.routed_engine(AudioBackend::Pipewire);
+    discovery_lists(&engine, vec![microphone()]);
+    microphone::REFUSE_BRIDGE.store(true, Ordering::Release);
+    let cancel = Arc::new(cerastream_transport::ReconnectCancel::default());
+    let safety = AudioSafety {
+        cancel: Some(cancel.clone()),
+        kept: Some(Arc::default()),
+    };
+    let audio = serde_json::from_value(track()).unwrap();
+    let refusal = |origin, bound| {
+        let pipeline = gst::Pipeline::new();
+        let mux = gst::ElementFactory::make("mpegtsmux").build().unwrap();
+        pipeline.add(&mux).unwrap();
+        let result = engine.build_single_program_audio(&ProgramAudioBuild {
+            pipeline: &pipeline,
+            mux: &mux,
+            audio: Some(&audio),
+            is_network: false,
+            backend: AudioBackend::Pipewire,
+            origin,
+            bound,
+            safety: &safety,
+        });
+        match result {
+            Err(error) => error,
+            Ok((_, active)) => panic!("{origin:?} unexpectedly launched on {active:?}"),
+        }
+    };
+    let no_local = Arc::new(BoundAudio::no_local());
+    assert!(matches!(
+        refusal(StartOrigin::Internal, Some(&no_local)),
+        EngineError::ParamsInvalid(reason) if reason == "mic-route-proof-unavailable"
+    ));
+    assert_eq!(microphone::STATE.lock().1, 0);
+    assert!(matches!(
+        refusal(StartOrigin::Operator, None),
+        EngineError::ParamsInvalid(reason) if reason.starts_with("audio-device-unavailable:")
+    ));
+    assert_eq!(microphone::REFUSED.load(Ordering::Acquire), 1);
+    // Automatic transitions use Internal too, but are not undoing an Apply.
+    assert!(!engine.inner.lock().rebuild.restoring);
+    assert!(matches!(
+        refusal(StartOrigin::Internal, None),
+        EngineError::ParamsInvalid(reason) if reason.starts_with("audio-device-unavailable:")
+    ));
+    assert_eq!(microphone::REFUSED.load(Ordering::Acquire), 2);
+    assert!(cancel.check().is_ok());
+
+    // Stop arrives at the very open that rollback could otherwise replace with silence.
+    engine.inner.lock().rebuild.restoring = true;
+    *microphone::ON_REFUSAL.lock() = Some(Box::new(move || cancel.cancel()));
+    assert!(matches!(
+        refusal(StartOrigin::Internal, None),
+        EngineError::StartCancelled
+    ));
+    assert_eq!(microphone::REFUSED.load(Ordering::Acquire), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_losing_the_microphone_after_probe_keeps_the_same_stream() {
+    if !in_own_process(
+        module_path!(),
+        "rollback_losing_the_microphone_after_probe_keeps_the_same_stream",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    let engine = stream_to(&fixture, None, track(), Some(&receiver)).await;
+    let stream = engine.inner.lock().current_stream().unwrap();
+    receiver.expect_program(&engine);
+
+    // NewGraphConnecting: only A leaves discovery. Its microphone still probes.
+    on_close(opened_ports().len() - 1, || {
+        BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(|| {
+            unplug_a();
+            microphone::REFUSE_BRIDGE.store(true, Ordering::Release);
+        }));
+    });
+    let result = resize(&engine).await;
+    let probe = microphone::PROBE.lock().take().expect("rollback probe");
+    assert_eq!(probe.current_state(), gst::State::Null);
+    let refused = microphone::REFUSED.load(Ordering::Acquire);
+    assert!(refused > 0, "program bridge never opened: {result:?}");
+    eprintln!("probe closed at NULL, refused {refused} program open(s): {result:?}");
+    stands_by_without_a(&engine, &result, "after microphone probe");
+    assert_eq!(result.reason.as_deref(), Some("no_camera"));
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    assert_eq!(active_audio(&engine), "silence");
+    eprintln!(
+        "standby: {:?}, {}",
+        active_input(&engine),
+        active_audio(&engine)
+    );
+    receiver.expect_program(&engine);
+
+    plug_back_in(&engine);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    assert_eq!(active_audio(&engine), "silence");
+    heard_again(&engine, || {
+        microphone::REFUSE_BRIDGE.store(false, Ordering::Release);
+    })
+    .await;
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    assert_eq!(active_audio(&engine), MIC);
+    eprintln!(
+        "returned: {:?}, {}",
+        active_input(&engine),
+        active_audio(&engine)
+    );
+    receiver.expect_program(&engine);
+    engine.stop(None).await.unwrap();
+    receiver.expect_closed();
 }
 
 /// The ROCK's Pocket 3, unplugged during a live size change: the change found no camera,

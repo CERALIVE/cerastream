@@ -94,6 +94,7 @@ See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
 - Reader shutdown must not crash the engine. Use `rtmp2src`, never `rtmpsrc`; cancel redials before graph teardown.
 - Quarantine unresolved GStreamer teardown; never abandon still-owned pipelines or race replacement ownership.
 - Ordinary PipeWire [preflight](docs/agents/audio-switching-phase-1-5.md) waits for audio only to protect close. Require PLAYING and confirmed release, not delivery. Keep ALSA independent of buffer arrival.
+- Only a live settings rollback may replace a failed single unbound PipeWire microphone open after preflight with silence. Require confirmed close and honor cancellation. Never extend this to automatic transitions.
 - Admit live camera-swap steps separately; same-node inventory DV reads get bounded grace before NULL and never claim capture.
 - No engine await in IPC inbound select!; no engine mutex held across bounded GStreamer probes.
 - Release from canonical main SHA only; immutable tags, target-suite containers, suite-coupled plugin pin and both ELF GLIBC gates.
