@@ -32,9 +32,9 @@ use cerastream_transport::reconnect::ReconnectEpisode;
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
 use super::audio::{
-    attach_device_audio, attach_device_audio_initial, attach_lost_device_audio,
-    attach_silence_audio, audio_device_unavailable, initial_audio_delay_ms, probe_program_audio,
-    resolve_selected_audio, DeviceAudioAttach, ProgramAudioBranch, ResolvedAudioDevice,
+    attach_device_audio_initial, attach_silence_audio, audio_device_unavailable,
+    initial_audio_delay_ms, probe_program_audio, realize_audio_source, resolve_selected_audio,
+    AudioSourceFactory, DeviceAudioAttach, InitialAudio, ProgramAudioBranch, ResolvedAudioDevice,
     AUDIO_SILENCE_LEG_ID,
 };
 use super::audio_mix::ProgramAudioBuild;
@@ -969,48 +969,47 @@ impl Engine {
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
-                    .unwrap_or(device.as_str())
-                    .to_string();
-                if let Some(bound) = bound {
-                    let (resolved, factory, initially_lost) =
-                        bound.source(backend, &device, origin)?;
-                    let resolved = resolved.with_safety(safety.clone());
-                    let branch = attach_device_audio_initial(
-                        pipeline,
-                        mux,
-                        DeviceAudioAttach {
-                            device_id: &device_id,
-                            device: &resolved,
-                            branch: &enc,
-                            delay_ms,
-                        },
-                        factory,
-                        initially_lost,
-                    )?;
-                    let active = branch.active_id();
-                    return Ok((Some(Arc::new(Mutex::new(branch))), Some(active)));
-                }
-                let resolved_result =
-                    resolve_selected_audio(backend, &device, &self.device_registry);
-                let missing = resolved_result.is_err()
-                    || resolved_result.as_ref().is_ok_and(|(resolved, timeout)| {
-                        probe_program_audio(backend, resolved.target(), Some(*timeout), safety)
-                            .is_err()
-                    });
-                // Silence may stand in for an absent mic, not an outstanding
-                // probe close. Let failed-launch retirement own that handoff.
-                if missing && !safety.allows_silence(origin, backend) {
-                    return Err(audio_device_unavailable(backend, &device));
-                }
-                let resolved = resolved_result
-                    .map(|(resolved, _)| resolved)
-                    .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device))
-                    .with_safety(safety.clone());
-                let branch = if missing {
-                    attach_lost_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?
+                    .unwrap_or(device.as_str());
+                let (resolved, factory, initial) = if let Some(bound) = bound {
+                    let (resolved, factory, lost) = bound.source(backend, &device, origin)?;
+                    (resolved, factory, InitialAudio::decided(lost))
                 } else {
-                    attach_device_audio(pipeline, mux, &device_id, &resolved, &enc, delay_ms)?
+                    let selected = resolve_selected_audio(backend, &device, &self.device_registry);
+                    let missing = selected.is_err()
+                        || selected.as_ref().is_ok_and(|(resolved, timeout)| {
+                            probe_program_audio(backend, resolved.target(), Some(*timeout), safety)
+                                .is_err()
+                        });
+                    safety.admit()?;
+                    let initial = if missing {
+                        if !safety.allows_silence(origin, backend) {
+                            return Err(audio_device_unavailable(backend, &device));
+                        }
+                        InitialAudio::Lost
+                    } else if origin == StartOrigin::Internal && self.inner.lock().rebuild.restoring
+                    {
+                        InitialAudio::Rollback
+                    } else {
+                        InitialAudio::Required
+                    };
+                    let resolved = selected
+                        .map(|(resolved, _)| resolved)
+                        .unwrap_or_else(|_| ResolvedAudioDevice::new(backend, &device, &device));
+                    let factory: Arc<AudioSourceFactory> = Arc::new(realize_audio_source);
+                    (resolved, factory, initial)
                 };
+                let branch = attach_device_audio_initial(
+                    pipeline,
+                    mux,
+                    DeviceAudioAttach {
+                        device_id,
+                        device: &resolved.with_safety(safety.clone()),
+                        branch: &enc,
+                        delay_ms,
+                    },
+                    factory,
+                    initial,
+                )?;
                 let active = branch.active_id();
                 Ok((Some(Arc::new(Mutex::new(branch))), Some(active)))
             }

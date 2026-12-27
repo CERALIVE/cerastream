@@ -24,14 +24,14 @@ struct Got {
 /// An SRT listener on loopback, with every byte and every connection it got. `srtsrc` can
 /// hang if it is stopped just as it starts to listen. So it does not listen again once the
 /// caller has left, and stopping it has a time limit.
-struct Receiver {
+pub(in crate::engine) struct Receiver {
     _pipeline: PipelineStop,
-    port: u16,
+    pub(in crate::engine) port: u16,
     got: Arc<(Mutex<Got>, Condvar)>,
 }
 
 impl Receiver {
-    fn listen() -> Self {
+    pub(in crate::engine) fn listen() -> Self {
         gst::init().unwrap();
         let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
@@ -86,6 +86,23 @@ impl Receiver {
             .1
             .wait_while_until(&mut got, |got| !enough(got), late)
             .timed_out()
+    }
+
+    /// Match fresh mux output, not bytes still arriving from the previous graph.
+    pub(in crate::engine) fn expect_program(&self, engine: &Engine) {
+        let from = self.got.0.lock().bytes.len();
+        let sent = tap(engine);
+        assert!(self.wait(|got| {
+            let sent = sent.lock();
+            sent.len() >= 188 * 7 && position(&got.bytes[from..], &sent[..188 * 7]).is_some()
+        }));
+        let got = self.got.0.lock();
+        assert_eq!(got.callers, ["caller-added"]);
+        eprintln!("SRT: {:?}, {} bytes", got.callers, got.bytes.len());
+    }
+
+    pub(in crate::engine) fn expect_closed(&self) {
+        assert!(self.wait(|got| got.callers == ["caller-added", "caller-removed"]));
     }
 }
 

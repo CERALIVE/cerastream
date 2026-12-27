@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use super::super::audio::{
     build_device_audio_source, make_silence_source, resolve_audio_device, AudioSourceFactory,
-    ProgramAudioBranch, ResolvedAudioDevice,
+    InitialAudio, ProgramAudioBranch, ResolvedAudioDevice,
 };
 use super::super::capture_resilience::StartOrigin;
 use super::super::encode::{link, make, property_error};
@@ -370,7 +370,7 @@ impl CaptureOpen<'_> {
                 device,
                 &resolved.with_safety(self.safety.clone()),
                 source,
-                initially_lost,
+                InitialAudio::decided(initially_lost),
                 &format!("cerastream-program-audio-{serial}"),
             );
         }
@@ -392,7 +392,7 @@ impl CaptureOpen<'_> {
             device,
             &resolved.with_safety(self.safety.clone()),
             Arc::clone(self.factory),
-            lost,
+            InitialAudio::decided(lost),
             &format!("cerastream-program-audio-{serial}"),
         )
     }

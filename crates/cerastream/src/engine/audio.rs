@@ -34,6 +34,7 @@ mod preflight;
 mod target;
 
 use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
+use super::capture_resilience::StartOrigin;
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::mic_routes::CaptureRelease;
 use super::network::NetworkAudioBranch;
@@ -749,6 +750,7 @@ pub(crate) fn attach_silence_audio(
 /// device leg (priority 0) and an `audiotestsrc wave=silence` companion (priority
 /// one) into a manual `fallbackswitch`, then the shared tail. The device leg starts
 /// active; the actuator drives the switch thereafter.
+#[cfg(test)]
 pub(crate) fn attach_device_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
@@ -770,38 +772,38 @@ pub(crate) fn attach_device_audio(
     )
 }
 
-/// Start an unavailable explicit target on the existing device/silence switch.
-/// Its real source factory remains installed for the actuator's ordinary
-/// device-present rebuild cadence; the initial placeholder never opens it.
-pub(crate) fn attach_lost_device_audio(
-    pipeline: &gst::Pipeline,
-    mux: &gst::Element,
-    device_id: &str,
-    device: &ResolvedAudioDevice,
-    branch: &NetworkAudioBranch,
-    delay_ms: i32,
-) -> Result<ProgramAudioBranch, EngineError> {
-    attach_device_audio_initial(
-        pipeline,
-        mux,
-        DeviceAudioAttach {
-            device_id,
-            device,
-            branch,
-            delay_ms,
-        },
-        Arc::new(realize_audio_source),
-        true,
-    )
+/// Only rollback of a live settings change may replace a failed program
+/// open with silence here. Mixes and bound routes decide separately.
+pub(super) enum InitialAudio {
+    Required,
+    Lost,
+    Rollback,
 }
 
+impl InitialAudio {
+    pub(super) fn decided(lost: bool) -> Self {
+        if lost {
+            Self::Lost
+        } else {
+            Self::Required
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn attach_device_audio_with_factory(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     attach: DeviceAudioAttach<'_>,
     source_factory: Arc<AudioSourceFactory>,
 ) -> Result<ProgramAudioBranch, EngineError> {
-    attach_device_audio_initial(pipeline, mux, attach, source_factory, false)
+    attach_device_audio_initial(
+        pipeline,
+        mux,
+        attach,
+        source_factory,
+        InitialAudio::Required,
+    )
 }
 
 pub(super) fn attach_device_audio_initial(
@@ -809,7 +811,7 @@ pub(super) fn attach_device_audio_initial(
     mux: &gst::Element,
     attach: DeviceAudioAttach<'_>,
     source_factory: Arc<AudioSourceFactory>,
-    initially_lost: bool,
+    initial: InitialAudio,
 ) -> Result<ProgramAudioBranch, EngineError> {
     let (encoder, parser) = make_audio_encode_pair(attach.branch)?;
     fix_program_clock(pipeline, attach.device.backend());
@@ -818,7 +820,7 @@ pub(super) fn attach_device_audio_initial(
         attach.device_id,
         attach.device,
         source_factory,
-        initially_lost,
+        initial,
         PIPEWIRE_BRIDGE_CHANNEL,
     )?;
     build_program_audio_tail(pipeline, mux, branch.output(), &encoder, &parser)?;
@@ -833,7 +835,7 @@ pub(super) fn build_device_audio_source(
     device_id: &str,
     device: &ResolvedAudioDevice,
     source_factory: Arc<AudioSourceFactory>,
-    initially_lost: bool,
+    initial: InitialAudio,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
     let container = container.upcast_ref::<gst::Bin>();
@@ -850,6 +852,7 @@ pub(super) fn build_device_audio_source(
 
     let source_spec = program_audio_source_spec(device.backend(), device.target());
     let mut leaf = None;
+    let mut initially_lost = matches!(initial, InitialAudio::Lost);
     let (source, capture_bridge) = if initially_lost {
         let source = match device.backend() {
             AudioBackend::Alsa => make_silence_source(container)?,
@@ -871,12 +874,31 @@ pub(super) fn build_device_audio_source(
             }
             AudioBackend::Pipewire => {
                 let source = pipewire_program_source(container, channel)?;
-                let bridge = build_pipewire_capture_bridge(
+                let opened = build_pipewire_capture_bridge(
                     device,
                     &source_spec,
                     Arc::clone(&source_factory),
                     &source,
-                )?;
+                );
+                // The failed bridge has dropped. Never cover a pending close
+                // or cancellation with silence, or attach a second switch.
+                let bridge = match opened {
+                    Err(EngineError::ParamsInvalid(reason))
+                        if matches!(initial, InitialAudio::Rollback)
+                            && reason.starts_with("audio-device-unavailable:") =>
+                    {
+                        device.safety.admit()?;
+                        if !device
+                            .safety
+                            .allows_silence(StartOrigin::Internal, device.backend())
+                        {
+                            return Err(EngineError::ParamsInvalid(reason));
+                        }
+                        initially_lost = true;
+                        OpenBridge::default()
+                    }
+                    other => other?,
+                };
                 (source, bridge)
             }
         }

@@ -37,7 +37,7 @@ mod capture_defaults;
 #[path = "config_change/early_start.rs"]
 mod early_start;
 #[path = "config_change/kept_link.rs"]
-mod kept_link;
+pub(super) mod kept_link;
 #[path = "config_change/live_settings.rs"]
 mod live_settings;
 

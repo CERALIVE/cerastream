@@ -60,7 +60,7 @@ fn initial_and_rebuilt_alsa_sources_compensate_the_capture_clock() {
                 assert_eq!(spec.prop_value("slave-method"), Some("none"));
                 Ok(source.upcast())
             }),
-            false,
+            InitialAudio::Required,
             "alsa-wiring",
         )
         .unwrap();
@@ -144,7 +144,7 @@ fn alsa_device_loss_keeps_black_video_silence_and_program_clock_running() {
         "fixture",
         &device,
         Arc::new(move |_| Ok(captured_source.clone())),
-        false,
+        InitialAudio::Required,
         "alsa-loss",
     )
     .unwrap();
