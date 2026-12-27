@@ -64,18 +64,24 @@ impl Engine {
             if session.active == crate::engine::STANDBY_LEG_ID {
                 return;
             }
+            if inner.rebuild.suspends_passthrough && !session.is_passthrough() {
+                restored.params.video_passthrough = Some(VideoPassthrough::Off);
+            }
             restored.witness(session);
         }
         self.known_good.lock().confirm(restored);
     }
 
-    /// Prove the graph that took over, even if the previous layout was proven.
-    /// The wanted layout stays in intent. Black cannot displace the last proof.
-    pub(in crate::engine) fn propose_layout_recovery(&self, inner: &Inner) {
+    /// Prove the working camera, not the layout or passthrough it covers.
+    pub(in crate::engine) fn propose_camera_recovery(&self, inner: &Inner) {
         let Some(params) = inner.current_params.as_ref() else {
             return;
         };
-        if params.composition.is_none() && !inner.restores_layout_stand_in(params) {
+        if params.composition.is_none()
+            && !inner.restores_layout_stand_in(params)
+            && !inner.restores_passthrough_cover(params)
+            && !inner.session.as_ref().is_some_and(Session::is_passthrough)
+        {
             return;
         }
         let mut good = self.known_good.lock();
@@ -92,13 +98,41 @@ impl Engine {
         });
     }
 
-    pub(super) fn require_layout_rollback(&self) -> Result<(), EngineError> {
-        self.confirm_live_candidate();
-        let good = self.known_good.lock();
-        if good.has_candidate() || good.confirmed_target().is_none() {
-            return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
+    pub(super) async fn require_layout_rollback(
+        &self,
+        deadlines: ChangeDeadlines,
+    ) -> Result<(), EngineError> {
+        // A camera can leave standby just before Apply. Its pad has caps
+        // before its pictures reach the mux. Keep the graph until they do.
+        let due = Instant::now() + deadlines.gate();
+        let order = self.inner.lock().intent.camera_order;
+        loop {
+            self.confirm_live_candidate();
+            {
+                let inner = self.inner.lock();
+                if inner.stop_cuts_in(super::super::authority::CutIn::Apply)
+                    || inner.intent.camera_order != order
+                {
+                    return Err(EngineError::NotStreaming);
+                }
+                let cut = inner.session.as_ref().is_some_and(|s| {
+                    let state = s.picture.graph.state.lock();
+                    state.layout_revision.is_some_and(|r| r != state.revision)
+                });
+                let good = self.known_good.lock();
+                if !cut && !good.has_candidate() && good.confirmed_target().is_some() {
+                    return Ok(());
+                }
+                if !cut
+                    || !inner.covering_layout()
+                    || !inner.session.as_ref().is_some_and(Session::eligible)
+                    || Instant::now() >= due
+                {
+                    return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
+                }
+            }
+            tokio::time::sleep_until(due.min(Instant::now() + GATE_POLL)).await;
         }
-        Ok(())
     }
 
     /// Let Start return without waiting for the rollback proof. Apply checks
@@ -153,13 +187,23 @@ impl Engine {
     }
 
     pub(in crate::engine) fn confirm_live_candidate(&self) {
-        let (owner, active, order, bus, mut selected) = {
+        let (owner, active, order, revision, bus, mut selected) = {
             let inner = self.inner.lock();
             let Some(s) = inner.session.as_ref() else {
                 return;
             };
-            if !s.eligible() || inner.operator_stop_matched() {
+            if inner.operator_stop_matched() {
                 return;
+            }
+            let (revision, layout) = {
+                let state = s.picture.graph.state.lock();
+                (state.revision, state.layout_revision)
+            };
+            if !s.eligible() || layout.is_some() && !inner.covering_layout() {
+                return;
+            }
+            if layout.is_some_and(|saved| saved != revision) {
+                self.propose_camera_recovery(&inner);
             }
             let Some(candidate) = self.known_good.lock().candidate() else {
                 return;
@@ -168,6 +212,7 @@ impl Engine {
                 s.picture.graph.clone(),
                 s.active.clone(),
                 inner.intent.camera_order,
+                revision,
                 s.pipeline.bus(),
                 candidate.params,
             )
@@ -211,11 +256,15 @@ impl Engine {
         }
         s.remember_running_cameras(&mut candidate.params);
         {
-            let proof = owner.state.lock();
-            if !s.picture.proved(&proof) {
+            let mut proof = owner.state.lock();
+            if proof.revision != revision || !s.picture.proved(&proof) {
                 return;
             }
-            owner.finish();
+            if proof.layout_revision.is_some() {
+                proof.layout_revision = Some(revision);
+            } else {
+                owner.finish();
+            }
         }
         self.known_good.lock().confirm(candidate);
     }

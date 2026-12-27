@@ -78,7 +78,11 @@ impl Engine {
             if outcome == Outcome::Proven && !inner.rebuild.restoring {
                 if let Some(media) = inner.rebuild.cover_format {
                     let session = inner.session.as_ref().ok_or(REASON_SESSION_VANISHED)?;
-                    if !session.serving_format_is(media) {
+                    // A loss during launch can put an automatic leg on air even without a suspension.
+                    let cover = inner.restores_layout_stand_in(&params)
+                        || session.rebind.is_some()
+                            && session.preset_owner().as_ref() != Some(&session.active);
+                    if cover && !session.serving_format_is(media) {
                         return Err(format!(
                             "input-format-unsupported: '{}' is not sending {media}",
                             session.active

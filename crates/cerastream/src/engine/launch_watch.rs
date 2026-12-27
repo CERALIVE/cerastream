@@ -55,7 +55,9 @@ pub(super) struct State {
     pub(super) changed: BTreeMap<String, super::capture_rebind::source_change::Notice>,
     pub(super) provisional: bool,
     pub(super) selected: Option<Open>,
-    revision: u64,
+    pub(super) revision: u64,
+    /// A layout's switching graph can change cover without another launch.
+    pub(super) layout_revision: Option<u64>,
     pending: bool,
     raw: u64,
     cut: u64,

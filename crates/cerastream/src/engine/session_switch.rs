@@ -198,7 +198,7 @@ impl super::Engine {
             let mut inner = self.inner.lock();
             match inner.start_picture(&params.input_id) {
                 Some(started) => started,
-                None => return inner.switch_live_input(params),
+                None => return inner.switch_live_input(params, &self.known_good),
             }
         };
         let _waiting = self.waiting_switches.enter(ticket.picture());
@@ -209,7 +209,7 @@ impl super::Engine {
                 inner
                     .same_graph(&graph)
                     .and_then(|_| ticket.check())
-                    .and_then(|_| inner.switch_live_input(params))
+                    .and_then(|_| inner.switch_live_input(params, &self.known_good))
                     .inspect(|_| ticket.commit())
             }
             Err(error) => Err(error),
@@ -258,6 +258,7 @@ impl super::Inner {
     pub(super) fn switch_live_input(
         &mut self,
         params: &super::SwitchInputParams,
+        known_good: &Mutex<super::change_policy::KnownGood>,
     ) -> Result<std::sync::Arc<parking_lot::Mutex<super::SwitchMetrics>>, super::EngineError> {
         use super::{EngineError, SessionMode};
         use std::time::Instant;
@@ -311,9 +312,17 @@ impl super::Inner {
         }
         session.switched(&params.input_id);
         session.note_operator_switch(&params.input_id);
+        // Only a committed choice supersedes an unfinished layout cut.
+        // Stop can clear the return request without choosing a picture.
+        let graph = &session.picture.graph;
+        if graph.state.lock().layout_revision.take().is_some() {
+            graph.finish();
+            known_good.lock().forget_candidate();
+        }
         let metrics = Arc::clone(&session.metrics);
         self.intent.on_switch_input(&params.input_id);
         self.settle_deviation(None, 0);
+        self.report_suspension();
         Ok(metrics)
     }
 }

@@ -40,8 +40,8 @@ camera Auto already put on air still lets the inset return. If you
 choose another available inset camera, it appears once the pair is stable.
 Choosing a different main camera in settings also keeps the layout.
 The new main stays on air and the selected inset returns when ready.
-If both are unplugged and a backup is on air, the second camera can take
-over after three seconds of stable video when it returns first.
+If the second camera disconnects as the layout returns, the main camera
+continues alone. The engine still waits for the second camera.
 When you switch the second camera in a live layout, the engine keeps the
 old camera connected while it waits up to two seconds for a picture from
 the replacement. You can still list devices or stop the stream during the wait.
@@ -55,16 +55,22 @@ stays main. The original camera returns in the inset. With Auto on,
 you can also choose the returning camera for the inset while the second
 camera covers. The second camera stays main and Auto stays on.
 Using Switch instead leaves the layout and keeps the camera you switched to.
-If you ask for a format the camera covering the layout cannot send,
-the engine undoes the change. If that camera disconnects during the
+If the backup on air cannot send the capture format you request,
+the engine undoes the change. This also applies after you turn off
+the layout or a camera drops during an earlier change.
+If the backup disconnects during the
 change, a working spare takes over. With no spare, the stream stays
 on black until a camera returns.
 If you move the inset or choose a different camera for it while you wait,
 the layout returns with your latest choice.
 Even if the main camera drops just after Start, a failed settings change
 can restore the second camera alone or the layout once it returns.
-If a third camera covers for both, the first layout camera to return
-takes over once it has been back for three seconds.
+If a third camera covers for both, the first layout camera ready for
+its role takes over after three seconds. It stays on air until the
+other camera is ready for three seconds too. If a settings change fails
+in the meantime, the engine restores the camera that took over, not the spare.
+If you stop before that camera proves its picture, the pending settings
+change cannot use the spare's old picture to go ahead.
 If you change settings just after Start, the engine checks the video on
 air before replacing a camera, layout, test picture or network input.
 Once the video passes that check, the engine can
@@ -86,6 +92,9 @@ If the picked camera disconnects while the engine restores your settings,
 the engine switches to a backup. If that camera also disconnects as it
 opens, the next working camera takes over. With none left, the stream
 stays on black standby until a camera returns.
+If a backup covers for a passthrough camera, undoing a settings change
+keeps the working picture. Once the original camera has been back for
+three seconds, the engine tries passthrough again.
 A settings change that restarts the stream closes and reopens a USB H.264
 or H.265 camera, and so does each attempt to bring a lost one back. Switching the
 second camera of a live layout opens one and closes the other. The device list

@@ -23,13 +23,13 @@ quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Keep the [inset wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 interruptible and separate from recovery.
 Preserve the [latest layout](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
-through inset, encoder and rate changes and rollback. Require picture proof
-before saving a replacement. Either layout camera beats a spare.
-Save a proven layout cover separately from the wanted layout. Check explicit
-format edits against the camera on air. Black is not a camera proof.
-Keep the ordered pair across shared size edits. Auto resumes by physical
-place. Picking the inset during suspension swaps roles; Switch cancels return.
-Keep a lost inset rejoinable across Apply. Report it degraded, not the main camera absent.
+through inset, encoder and rate edits and rollback. Keep order on shared resizes.
+Require fresh proof per cut. Either eligible member beats a spare after dwell.
+Main alone never proves both. Separate proof from intent. Stop and black
+prove nothing. Check formats on air even after layout removal, not on idle spares.
+Prove passthrough; time each USB attachment. Auto tracks place. Picking the
+inset while suspended swaps roles; Switch cancels return. Keep a lost inset
+rejoinable on Apply. Report it degraded, not main absent.
 Persist applied live controls for Apply, rollback and recovery, never
 echoed requests or standby clamps.
 

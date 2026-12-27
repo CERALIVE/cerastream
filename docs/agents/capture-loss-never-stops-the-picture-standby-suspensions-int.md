@@ -132,20 +132,21 @@ session's. `engine/internal_transition.rs` is a second transaction type beside
   untouched; an applied change that still runs a reduced projection sets
   `projection_diverged` so the NEXT delta merges onto intent, not onto the
   projection. Internal starts never write the persisted idle-preview geometry.
-  If Start lost its layout before confirmation, a successful suspension or
-  resume proposes the replacement for the same picture check. It does not
-  replace an existing confirmed target or prove a camera from black.
-- **One attempt, then the safe harbor, then honest Idle.** Mandatory retained
-  teardown of the outgoing session; ONE outcome-gated `start_locked` awaited as
-  a single attempt with no `timeout`/`select!` around it (a timeout racing a
-  half-built GStreamer start is the one thing this must never do); on failure,
-  retire the candidate and make ONE attempt at
-  `intent.rs::standby_only_projection` (operator codec, rate, audio, transport;
-  no capture source; the BLACK standby leg, never synthetic `a`/`b`); on that
-  failure too, exactly one Idle plus one typed `capture_video_error`. Every one
-  of the five terminal branches calls `publish_idle_and_restore` exactly once,
-  and it restores the persisted audio backend explicitly rather than relying on
-  `stop_locked`'s early return when the session is already gone.
+  The stand-in or resumed layout can supply the first rollback proof or
+  replace an older one. While a single camera covers a layout, keep the
+  [picture check](picture.md) active across cuts. The next camera must
+  prove its own pictures before an edit can retire that graph. Apply
+  can wait one gate window for that cut, even on exit from black. An open
+  camera, black and frames from the previous selection cannot do that.
+  A single shot never proves the pair.
+- **One attempt and one fallback.** Retire the outgoing session and await
+  `start_locked` and its outcome gate without racing a half-built graph
+  against a timeout. On failure, retire the candidate first. If a layout
+  Resume reports inset loss and no main loss, use the second launch for
+  the main alone. Otherwise use `intent.rs::standby_only_projection`:
+  black with the operator's codec, rate, audio and transport, never `a` or
+  `b`. There is no third launch. If the fallback fails, retire it, restore
+  the audio backend and publish one Idle and a typed `capture_video_error`.
 - **Cancellation is a phase-boundary check.** `stop`/`shutdown` set
   `transition_cancel` BEFORE waiting on `lifecycle`; the task reads it only
   between teardown, start and gate, never inside a poll loop. `inner` is never
@@ -178,11 +179,15 @@ The three producers:
   A third camera that gets the lost primary's number takes its place, by design: the
   layout resumes with it, and the old primary, back under another number, stays off air
   ([§10](../notes/capture-leg-resilience.md#dedupe-and-re-promotion-dwell)).
-  A primary committed and stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms
-  re-promotion dwell), with the secondary not lost, requests `Resume`; a failed resume takes the safe harbor
-  and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice
-  and the session stays on the secondary. Resume uses the named main camera or
-  the retained main place for Auto. A size edit keeps the pair. Picking the
+  Either eligible member replaces a spare after 3000 ms. If the main is
+  serving, report the missing inset as degraded with its cause or
+  `secondary-unavailable`, not `composition_primary_absent`. Keep the pair
+  pending. `Resume` needs the main at the requested size and the inset
+  present. Count `RESUME_STABLE_DWELL_MS` (3000 ms) from the later
+  commitment. A return through black requests another suspension and
+  counts toward `MAX_RESUME_ATTEMPTS` (3). At the limit, send one notice
+  and stay suspended. Resume uses the named main camera or the retained
+  main place for Auto. A shared size change keeps the ordered pair. Picking the
   inset as main during the wait swaps roles. Losing only the secondary degrades it
   alone and reports `degraded` (a matrix finding; it reported `normal`).
 - **Passthrough** (`passthrough_suspend.rs`). Source elements carry
@@ -202,8 +207,8 @@ The three producers:
   resolves to transcode is a successful start but a FAILED resume, like a
   force-mode GOP refusal. Three failed resumes, one notice, session stays
   suspended. A settings change that the lost camera can still pass through does not end
-  the wait, whatever sizes the backup has; in a layout, one to a size the camera on air
-  has does (`small_backup.rs`).
+  the wait, whatever sizes the backup has. Layout recovery is separate:
+  `small_backup.rs` keeps the pair even when the cover supports the new size.
   An active healthy passthrough reports `capture.state = normal` with
   its input id (a matrix finding; it reported no block).
 - **Adapt/Restore** (`rate_adapt.rs`, opt-in via `failover_rate_policy = adapt`;

@@ -482,10 +482,12 @@ impl StreamCameras {
         }
         // Whichever camera of a layout is back first carries the picture, not a third one.
         let back = self.key_of(&camera.id);
+        // A camera open only as a backup cannot reclaim the shot. It
+        // must not block the other layout member from replacing a spare.
         let waits = self
             .home
             .and_then(|key| self.by_key(key))
-            .is_some_and(Place::is_lost);
+            .is_some_and(|home| !home.is_back() || !self.picks.contains(&home.key));
         if let ([main, inset], Some(key), true) = (self.picks.as_slice(), back, waits) {
             if key == *main || key == *inset {
                 self.home = Some(key);

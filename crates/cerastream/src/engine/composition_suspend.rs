@@ -38,7 +38,7 @@
 
 use std::time::{Duration, Instant};
 
-use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
@@ -216,6 +216,27 @@ fn request_suspend_to_secondary(inner: &mut Inner) {
 }
 
 impl Inner {
+    /// Reuse the second launch for a switching graph only on attributed
+    /// inset loss. Discovery alone cannot rule out a simultaneous main loss.
+    pub(super) fn layout_survivor(
+        &self,
+        intended: &StartParams,
+        failure: &EngineError,
+    ) -> Option<StartParams> {
+        let EngineError::CaptureUnavailable { capture_causes, .. } = failure else {
+            return None;
+        };
+        let main = self.layout_main(intended)?;
+        let inset = &intended.composition.as_ref()?.secondary_input_id;
+        let lost = |id: &str| capture_causes.iter().any(|entry| entry.device == id);
+        (lost(inset) && !lost(main)).then(|| StartParams {
+            input_id: Some(main.to_owned()),
+            composition: None,
+            video_passthrough: Some(cerastream_ipc::messages::VideoPassthrough::Off),
+            ..intended.clone()
+        })
+    }
+
     /// The serving role is independent of whether the inset is lost,
     /// newly chosen or already back and waiting for the layout dwell.
     pub(super) fn serving_layout_main(&self, params: &StartParams) -> Option<&str> {

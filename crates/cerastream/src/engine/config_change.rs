@@ -329,13 +329,11 @@ impl Engine {
             let rebuild = &mut inner.rebuild;
             rebuild.resized = merged.resolution != base.resolution;
             rebuild.rerated = merged.framerate != base.framerate;
-            if (suspension.is_some() || main.is_some()) && base.composition.is_some() {
-                rebuild.cover_format = delta
-                    .input_mode
-                    .flatten()
-                    .and_then(super::devices::family_from_wire_kind)
-                    .map(super::devices::family_media_type);
-            }
+            rebuild.cover_format = delta
+                .input_mode
+                .flatten()
+                .and_then(super::devices::family_from_wire_kind)
+                .map(super::devices::family_media_type);
             main
         };
         let suspension = suspension.or(main_alone.as_ref().map(|_| TransitionKind::Suspend));
@@ -440,7 +438,7 @@ impl Engine {
         if route.is_some() {
             self.require_camera_rollback(deadlines).await?;
         } else if base.composition.is_some() && !live_composition {
-            self.require_layout_rollback()?;
+            self.require_layout_rollback(deadlines).await?;
         }
         // A `stop` may have won the lifecycle race while we waited for it: its
         // verdict refuses `applying`, which otherwise goes out in this section.
@@ -822,7 +820,9 @@ impl Engine {
         let (retired, same_binding, layout_stand_in) = {
             let mut inner = self.inner.lock();
             let layout_stand_in = inner.restores_layout_stand_in(&good.params);
-            let backing_up = layout_stand_in || route.is_some_and(|r| r.is_recovering());
+            let backing_up = layout_stand_in
+                || inner.restores_passthrough_cover(&good.params)
+                || route.is_some_and(|r| r.is_recovering());
             inner.rebuild.mode_owner = good
                 .mode_owner
                 .clone()
@@ -939,9 +939,8 @@ impl Engine {
                             inner.settle_deviation(Some(TransitionKind::Suspend), self.now_ms());
                         } else if !layout_stand_in
                             && !adapted.is_some_and(|own| own.kind == TransitionKind::Adapt)
-                            && inner.suspended_pick().is_none_or(|own| own.is_back())
+                            && !inner.still_owes_passthrough()
                         {
-                            // Its camera was back, so the whole stream is.
                             inner.settle_deviation(None, 0);
                         }
                         inner.report_suspension();

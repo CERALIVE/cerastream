@@ -29,13 +29,6 @@ use serde_json::Value;
 // Historical failures behind the steps left out of the walks. Some now have passing short tests below,
 // including the unsupported format while the main camera is away. No test expects a fault.
 
-// After a second loss, a layout takes too simple a way out. The picture is black for some seconds if the second
-// camera drops as the layout returns. If both cameras were away and only one is back, a third one stays on air.
-
-// If a change puts a backup on air for the chosen camera, nothing remembers that it only covers. The chosen one
-// dropped as the change opened it, or a layout was turned off without its main camera. From then on, no change
-// asks that backup for a format, so one that no camera has is reported as applied.
-
 // Without any camera, a change is to be refused. One that turns the layout off is applied, if it comes in the
 // two seconds in which the layout waits for its main camera.
 
@@ -163,8 +156,6 @@ struct Stage {
     adapts: bool,
     /// The stream has a layout, or can have one.
     layouts: bool,
-    /// The camera on air was put there by a change, and covers for the chosen one.
-    covers_since_a_change: bool,
     /// How far the engine's clock is ahead.
     ahead: Duration,
     /// Nothing happened since the stream was last right for some time.
@@ -198,7 +189,6 @@ impl Stage {
             set: Set::new(layouts),
             adapts,
             layouts,
-            covers_since_a_change: false,
             ahead: Duration::ZERO,
             settled: false,
             _fixture: fixture,
@@ -219,7 +209,6 @@ impl Stage {
             choice["composition"] = layout()["composition"].clone();
         }
         println!("  start {choice}");
-        self.covers_since_a_change = false;
         for camera in &mut self.cameras {
             camera.joined = camera.plugged;
             camera.works = camera.plugged;
@@ -257,7 +246,6 @@ impl Stage {
     /// The camera is unplugged, and discovery knows, but the engine has not looked yet.
     fn pull(&mut self, at: usize) {
         println!("  -{}", self.cameras[at].id);
-        self.covers_since_a_change &= self.camera_on_air() != Some(at);
         self.cameras[at].plugged = false;
         self.settled = false;
         self.expects();
@@ -402,10 +390,6 @@ impl Stage {
             if in_a_row == 2 {
                 if let Some(on_air) = self.camera_on_air() {
                     self.cameras[on_air].joined = true;
-                    self.covers_since_a_change &= on_air != self.set.chosen;
-                } else {
-                    // A live return from standby starts a new episode, even for the same backup.
-                    self.covers_since_a_change = false;
                 }
                 for camera in &mut self.cameras {
                     camera.works = camera.plugged && camera.joined;
@@ -427,7 +411,6 @@ impl Stage {
 
     /// The operator changes a setting. The phase that ended in, or none if it was refused at once.
     async fn change(&mut self, delta: &Value) -> Option<ConfigChangePhase> {
-        let before = self.camera_on_air();
         let stream = self.engine.inner.lock().current_stream().unwrap();
         let asked = serde_json::from_value(delta.clone()).unwrap();
         let answer = self.engine.change_config(asked).await;
@@ -440,8 +423,6 @@ impl Stage {
             for camera in &mut self.cameras {
                 camera.joined |= camera.plugged;
             }
-            let another = self.camera_on_air() != before;
-            self.covers_since_a_change |= another || self.set.layout;
         }
         phase.ok()
     }
@@ -750,11 +731,7 @@ impl Stage {
             self.unplug(random.one_of(&there));
         } else {
             let one = random.one_of(&away);
-            // Known to go wrong: a third camera stays on air if only one of the two of a layout is back.
-            let stands_in = self.set.layout && self.cameras.len() > 2 && there.is_empty();
-            for at in if stands_in { away } else { vec![one] } {
-                self.plug_in(at, at != SECOND && random.chance(40));
-            }
+            self.plug_in(one, one != SECOND && random.chance(40));
         }
         // The next thing can happen before the stream has settled. A layout gives its main camera two seconds
         // to come back, and sends nothing for that long.
@@ -771,11 +748,6 @@ impl Stage {
         (away(MAIN), away(SECOND))
     }
 
-    /// A change put a backup on air for the chosen camera.
-    fn covers(&self) -> bool {
-        self.covers_since_a_change && self.camera_on_air() != Some(self.set.chosen)
-    }
-
     /// The step is known to go wrong. See the list at the top.
     fn left_out(step: &str) -> Result<(), String> {
         println!("  left out: {step}");
@@ -788,10 +760,8 @@ impl Stage {
             return self.is_refused(encoder()).await;
         };
         let (no_main, no_second) = self.lacks();
+        let no_second = no_second && !no_main;
         match random.below(3) {
-            0 if no_second && !no_main => {
-                Self::left_out("a change without the second camera of a layout")
-            }
             0 => {
                 let next = Set {
                     encoder: "auto",
@@ -799,8 +769,6 @@ impl Stage {
                 };
                 self.applies(encoder(), next).await
             }
-            1 if self.covers() => Self::left_out("a format while a camera covers since a change"),
-            1 if no_main => Self::left_out("an undo without the main camera of a layout"),
             1 if no_second => self.is_undone(impossible_alone()).await,
             1 => self.is_undone(impossible()).await,
             _ => {
@@ -878,20 +846,8 @@ impl Stage {
             return self.a_cable_moves(random).await;
         }
         let (at, time) = (random.one_of(&cameras), 1 + random.below(2));
-        let (no_main, no_second) = self.lacks();
-        if no_second {
-            if can_be_done {
-                return Self::left_out("a change without the second camera of a layout");
-            }
+        if !can_be_done && self.lacks().1 {
             delta = impossible_alone();
-        }
-        // A third one takes over if the change can still go on without the second one.
-        let goes_on = self.cameras.len() > 2 && can_be_done && time == 1;
-        if no_main && !goes_on {
-            return Self::left_out("the last camera of a layout drops in a change");
-        }
-        if !can_be_done && self.covers() {
-            return Self::left_out("a format while a camera covers since a change");
         }
         self.unplug_as_it_opens(at, time);
         let phase = self.change(&delta).await;
@@ -988,6 +944,7 @@ async fn a_backup_back_from_standby_undoes_an_impossible_format() {
     let mut stage = Stage::start(3, false, true).await;
     stage.decisions(10, (0..6).chain([7, 6])).await.unwrap();
     assert_eq!(stage.camera_on_air(), None);
+    stage.is_refused(impossible()).await.unwrap();
     stage.stop().await.unwrap();
 }
 
@@ -998,6 +955,86 @@ async fn a_slower_backup_keeps_the_stream_right() {
         ODD.set((HD.0, HD.1, 25)).unwrap();
         sequences(3, HD, 25, false).await;
     }
+}
+
+async fn undo_on_rear(stage: &mut Stage) {
+    assert_eq!(stage.camera_on_air(), Some(SECOND));
+    let before = matrix::pad(&stage.engine, "rear").unwrap();
+    assert_eq!(before.0, "image/jpeg");
+    let output = stage.output().unwrap();
+    stage.is_undone(impossible()).await.unwrap();
+    assert_eq!(matrix::pad(&stage.engine, "rear"), Some(before));
+    assert_eq!(stage.output(), Some(output));
+    assert_eq!(
+        stage.engine.known_good_confirmed().unwrap().input_mode,
+        None
+    );
+}
+
+/// The chosen camera drops as a change opens it, and its backup covers for it. A format that no camera has is
+/// undone after that, as it is if the camera was unplugged at any other time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_is_asked_for_after_the_chosen_camera_dropped_in_a_change() {
+    if !isolated() {
+        return;
+    }
+    set_up((1920, 1080), 30);
+    for (adapts, delta) in [(true, encoder()), (true, impossible()), (false, encoder())] {
+        let mut stage = Stage::start(2, false, adapts).await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.settle().await.unwrap();
+        stage.unplug_as_it_opens(MAIN, 1);
+        let phase = stage.change(&delta).await;
+        if phase == Some(ConfigChangePhase::Applied) {
+            assert_eq!(delta, encoder());
+            stage.set.encoder = "auto";
+        } else {
+            assert_eq!(phase, Some(ConfigChangePhase::Reverted));
+        }
+        assert!(stage.dropped(MAIN), "the change opens the chosen camera");
+        stage.settle().await.unwrap();
+        assert_eq!(stage.camera_on_air(), Some(SECOND));
+        undo_on_rear(&mut stage).await;
+        stage.plug_in(MAIN, false);
+        stage.settle().await.unwrap();
+        assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+        stage.stop().await.unwrap();
+    }
+}
+
+/// The main camera of a layout is away, and the layout is turned off. Its second camera covers for the main one.
+/// A format that no camera has is undone after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_format_is_asked_for_after_a_layout_is_turned_off_without_its_main_camera() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    let next = Set {
+        layout: false,
+        ..stage.set.clone()
+    };
+    let off = json!({"composition":null});
+    stage.applies(off, next).await.unwrap();
+    undo_on_rear(&mut stage).await;
+    // Neither the refused format nor the old layout may leak into another edit.
+    let next = Set {
+        encoder: "auto",
+        ..stage.set.clone()
+    };
+    stage.applies(encoder(), next).await.unwrap();
+    let jpeg = json!({"input_mode":"mjpeg"});
+    assert_eq!(stage.change(&jpeg).await, Some(ConfigChangePhase::Applied));
+    assert_eq!(matrix::pad(&stage.engine, "rear").unwrap().0, "image/jpeg");
+    assert!(stage.viewers_see().await.unwrap() == Some(Look::one(SECOND)));
+    stage
+        .applies(json!({"input_mode":null}), stage.set.clone())
+        .await
+        .unwrap();
+    returns(stage).await;
 }
 
 /// A layout of the main and the second camera is on air, with or without a third one beside it.
@@ -1854,4 +1891,478 @@ async fn a_layout_goes_on_if_its_second_camera_drops() {
             returns(stage).await;
         }
     }
+}
+
+/// The second camera drops as the layout returns. The main one is on air, and the picture is never black.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_that_returns_without_its_second_camera_is_never_black() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    stage.plug_in(MAIN, false);
+    stage.unplug_as_it_opens(SECOND, 2);
+    for _ in 0..8 {
+        stage.half_a_minute().await;
+        camera_pictures::none_was_wrong().unwrap();
+        assert!(stage.camera_on_air().is_some(), "the main camera works");
+    }
+    assert!(stage.dropped(SECOND), "the layout opens the second camera");
+    stage.settle().await.unwrap();
+    returns(stage).await;
+}
+
+/// Both cameras of a layout are away, and a third one covers. Whichever of the two is back first goes on air,
+/// also after a change in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_camera_covers_only_until_one_of_a_layout_is_back() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for (first, changes) in [(MAIN, false), (SECOND, false), (SECOND, true)] {
+        let mut stage = layout_beside(3).await;
+        stage.unplug(MAIN);
+        stage.unplug(SECOND);
+        stage.settle().await.unwrap();
+        assert_eq!(stage.camera_on_air(), Some(THIRD));
+        if changes {
+            let next = Set {
+                encoder: "auto",
+                ..stage.set.clone()
+            };
+            stage.applies(encoder(), next).await.unwrap();
+        }
+        stage.plug_in(first, false);
+        stage.settle().await.unwrap();
+        assert_eq!(stage.camera_on_air(), Some(first));
+        returns(stage).await;
+    }
+}
+
+fn rebind_at(stage: &Stage, now: Instant) {
+    let mut inner = stage.engine.inner.lock();
+    let session = inner.session.as_mut().unwrap();
+    session.rebind.as_mut().unwrap().test_clock = Some(Arc::new(move || now));
+    drop(inner);
+    stage.engine.settled_rebind_tick();
+}
+
+/// Front takes over from third, but no new picture can cross the selection yet.
+async fn withheld_return() -> (Stage, gst::Pad, gst::PadProbeId) {
+    let mut stage = layout_beside(3).await;
+    stage.unplug(MAIN);
+    stage.unplug(SECOND);
+    stage.settle().await.unwrap();
+    let next = Set {
+        encoder: "auto",
+        ..stage.set.clone()
+    };
+    stage.applies(encoder(), next).await.unwrap();
+    let start = Instant::now() + stage.ahead;
+    rebind_at(&stage, start);
+    stage.plug_in(MAIN, true);
+    rebind_at(&stage, start + Duration::from_millis(2999));
+    camera_pictures::arrives(Look::one(THIRD)).await.unwrap();
+    let pad = {
+        let inner = stage.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        session.switch.as_ref().unwrap().static_pad("src").unwrap()
+    };
+    // Block probes run before the selector's admission counter.
+    let probe = pad
+        .add_probe(
+            gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            |_, _| gst::PadProbeReturn::Drop,
+        )
+        .unwrap();
+    rebind_at(&stage, start + Duration::from_secs(3));
+    assert_eq!(stage.on_air().as_deref(), Some("front-2"));
+    stage.engine.set_bus(cerastream_ipc::EventBus::new());
+    (stage, pad, probe)
+}
+
+async fn poll_pending(mut call: std::pin::Pin<&mut impl std::future::Future>) {
+    std::future::poll_fn(|cx| {
+        assert!(call.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+fn pending_cut(engine: &Engine) {
+    let inner = engine.inner.lock();
+    assert!(inner.change_in_flight);
+    let session = inner.session.as_ref().unwrap();
+    assert!(!session.picture.proved(&session.picture.graph.state.lock()));
+    let good = engine.known_good.lock();
+    assert!(good.has_candidate());
+    assert_eq!(good.confirmed().unwrap().input_id.as_deref(), Some("third"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unscoped_stop_cannot_prove_a_layout_cut_for_apply() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let (stage, pad, probe) = withheld_return().await;
+    let engine = &stage.engine;
+    let mut events = engine.bus.get().unwrap().subscribe();
+    let (generation, graph) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (inner.counter, session.picture.graph.clone())
+    };
+    let delta = serde_json::from_value(json!({"composition":null})).unwrap();
+    let mut apply = Box::pin(engine.change_config(delta));
+    poll_pending(apply.as_mut()).await;
+    pending_cut(engine);
+    let mut stop = Box::pin(engine.stop(None));
+    poll_pending(stop.as_mut()).await;
+    {
+        let inner = engine.inner.lock();
+        assert!(inner.intent.projection_kind().is_none());
+        assert_eq!(inner.untargeted_stops, 1);
+    }
+    let result = tokio::time::timeout(Duration::from_secs(1), apply)
+        .await
+        .expect("the cancelled wait must not spend the three-second gate");
+    let after = engine.inner.lock().counter;
+    let original = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .is_some_and(|s| Arc::ptr_eq(&graph, &s.picture.graph));
+    pad.remove_probe(probe);
+    let stopped = stop.await.unwrap();
+    assert_eq!(stopped.state, StreamState::Idle);
+    assert!(engine.inner.lock().session.is_none());
+    let mut phases = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(event) => {
+                if let Event::ConfigChange { phase, .. } = &event.params {
+                    phases.push(*phase);
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(error) => panic!("lost event: {error}"),
+        }
+    }
+    println!("cut: {result:?}, phases={phases:?}, graphs={generation}->{after}, {stopped:?}");
+    assert!(phases.is_empty());
+    assert_eq!(after, generation);
+    assert!(original);
+    assert_eq!(
+        engine.known_good_confirmed().unwrap().input_id.as_deref(),
+        Some("third")
+    );
+    assert!(matches!(result, Err(EngineError::ParamsInvalid(reason)) if reason == "no_known_good"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_cut_must_prove_its_own_picture_before_undo() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let (stage, pad, probe) = withheld_return().await;
+    let engine = &stage.engine;
+    let stream = engine.inner.lock().current_stream().unwrap();
+    let delta = serde_json::from_value(impossible_alone()).unwrap();
+    let mut apply = Box::pin(engine.change_config(delta));
+    poll_pending(apply.as_mut()).await;
+    pending_cut(engine);
+    pad.remove_probe(probe);
+    camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+    let result = apply.await.unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Reverted);
+    stage.is_right().await.unwrap();
+    let saved = engine.known_good_confirmed().unwrap();
+    assert_eq!(saved.input_id.as_deref(), Some("front-2"));
+    assert!(saved.composition.is_none());
+    assert_eq!(engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_or_targeted_stop_cancels_a_pending_layout_cut() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for cause in [None, Some("client"), Some("operator")] {
+        let (stage, pad, probe) = withheld_return().await;
+        let engine = &stage.engine;
+        let stream = engine.inner.lock().current_stream().unwrap().0;
+        let generation = engine.inner.lock().counter;
+        let delta = serde_json::from_value(json!({"composition":null})).unwrap();
+        let mut apply = Box::pin(engine.change_config(delta));
+        poll_pending(apply.as_mut()).await;
+        pending_cut(engine);
+        if let Some(cause) = cause {
+            engine.clone().serving();
+            let request = json!({"attempt_id":stream,"cause":cause});
+            let mut stop = Box::pin(engine.stop(Some(serde_json::from_value(request).unwrap())));
+            poll_pending(stop.as_mut()).await;
+            assert!(matches!(apply.await, Err(EngineError::NotStreaming)));
+            pad.remove_probe(probe);
+            let stopped = stop.await.unwrap();
+            assert_eq!(stopped.state, StreamState::Idle);
+            assert_eq!(
+                stopped.outcome,
+                Some(cerastream_ipc::messages::TargetedStopOutcome::Released)
+            );
+            engine.close_runner().await;
+        } else {
+            // Reaffirming the selected ID is still a new operator decision.
+            switch(engine, "front-2").await;
+            assert!(matches!(apply.await, Err(EngineError::NotStreaming)));
+            pad.remove_probe(probe);
+            assert!(!engine.known_good.lock().has_candidate());
+            let intended = engine.inner.lock().intent.intended.clone().unwrap();
+            assert!(intended.composition.is_none());
+            assert_eq!(intended.input_id.as_deref(), Some("front-2"));
+            camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+            stage.stop().await.unwrap();
+        }
+        assert_eq!(engine.inner.lock().counter, generation);
+        assert!(engine.inner.lock().session.is_none());
+        assert_eq!(
+            engine.known_good_confirmed().unwrap().input_id.as_deref(),
+            Some("third")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_cut_that_never_proves_keeps_the_original_graph() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let (stage, pad, probe) = withheld_return().await;
+    let engine = &stage.engine;
+    let generation = engine.inner.lock().counter;
+    let delta = serde_json::from_value(json!({"composition":null})).unwrap();
+    let mut apply = Box::pin(engine.change_config(delta));
+    poll_pending(apply.as_mut()).await;
+    pending_cut(engine);
+    let result = tokio::time::timeout(Duration::from_secs(5), apply)
+        .await
+        .expect("one preflight deadline");
+    assert!(matches!(result, Err(EngineError::ParamsInvalid(reason)) if reason == "no_known_good"));
+    assert_eq!(engine.inner.lock().counter, generation);
+    assert_eq!(
+        engine.known_good_confirmed().unwrap().input_id.as_deref(),
+        Some("third")
+    );
+    pad.remove_probe(probe);
+    stage.rests().await;
+    stage.is_right().await.unwrap();
+    stage.stop().await.unwrap();
+}
+
+/// The first return replaces the spare. The next return restores the pair, not another single shot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_layout_return_waits_its_own_three_seconds_after_an_edit() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    layout_returns(&[(MAIN, SECOND), (SECOND, MAIN)], None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_keeps_the_main_that_replaced_a_spare() {
+    if isolated() {
+        set_up(HD, 30);
+        layout_returns(&[(MAIN, SECOND)], Some(impossible_alone())).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_keeps_the_inset_that_replaced_a_spare() {
+    if isolated() {
+        set_up(HD, 30);
+        layout_returns(&[(SECOND, MAIN)], Some(impossible())).await;
+    }
+}
+
+async fn layout_returns(orders: &[(usize, usize)], edit: Option<Value>) {
+    use cerastream_ipc::events::{CaptureState, SuspensionKind};
+
+    for &(first, last) in orders {
+        let mut stage = layout_beside(3).await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.unplug(MAIN);
+        stage.unplug(SECOND);
+        stage.settle().await.unwrap();
+        let next = Set {
+            encoder: "auto",
+            ..stage.set.clone()
+        };
+        stage.applies(encoder(), next).await.unwrap();
+        let start = Instant::now() + stage.ahead;
+        rebind_at(&stage, start);
+        stage.plug_in(first, first == MAIN);
+        for (ms, expected) in [(2999, THIRD), (3000, first)] {
+            let now = start + Duration::from_millis(ms);
+            rebind_at(&stage, now);
+            {
+                let mut inner = stage.engine.inner.lock();
+                composition_suspend_tick_at(&mut inner, now);
+                assert!(inner.intent.pending.is_none());
+            }
+            assert_eq!(stage.camera_on_air(), Some(expected));
+            camera_pictures::arrives(Look::one(expected)).await.unwrap();
+            if ms == 2999 {
+                stage.engine.known_good_tick();
+                let saved = stage.engine.known_good_confirmed().unwrap();
+                assert_eq!(saved.input_id.as_deref(), Some("third"));
+                assert!(saved.composition.is_none());
+            }
+        }
+        stage.cameras[first].works = true;
+        if let Some(delta) = &edit {
+            stage.rests().await;
+            let status = |stage: &Stage| {
+                let inner = stage.engine.inner.lock();
+                assert!(inner.intent.pending.is_none());
+                let encode = inner.session.as_ref().unwrap().active_encode();
+                let capture = encode.capture.unwrap();
+                println!("gap {:?}: {capture:?}", encode.active_input);
+                (encode.active_input, capture)
+            };
+            let before = status(&stage);
+            let saved = stage.engine.known_good_confirmed().unwrap();
+            let undone = stage.is_undone(delta.clone()).await;
+            let after = status(&stage);
+            undone.unwrap();
+            for (active, capture) in [before, after] {
+                assert_eq!(active.as_ref(), Some(&stage.cameras[first].id));
+                assert_eq!(capture.state, CaptureState::Degraded);
+                assert!(capture.live_inputs.contains(&stage.cameras[first].id));
+                assert!(capture.live_inputs.contains(&stage.cameras[THIRD].id));
+                assert_eq!(capture.degraded_inputs.len(), 1);
+                let lost = &capture.degraded_inputs[0];
+                assert_eq!(lost.input_id, stage.cameras[last].id);
+                assert_eq!(
+                    lost.cause,
+                    (last == SECOND)
+                        .then_some(cerastream_ipc::error::CaptureCause::SecondaryUnavailable)
+                );
+                assert_eq!(
+                    capture.suspension.map(|s| s.kind),
+                    (first == SECOND).then_some(SuspensionKind::CompositionPrimaryAbsent)
+                );
+            }
+            assert_eq!(saved.input_id.as_ref(), Some(&stage.cameras[first].id));
+            assert!(saved.composition.is_none());
+        }
+        let back = start + Duration::from_secs(5);
+        rebind_at(&stage, back);
+        stage.plug_in(last, false);
+        for ms in [2999, 3000] {
+            let now = back + Duration::from_millis(ms);
+            rebind_at(&stage, now);
+            {
+                let mut inner = stage.engine.inner.lock();
+                composition_suspend_tick_at(&mut inner, now);
+                let pending = inner.intent.pending.as_ref().map(|p| p.kind);
+                assert_eq!(pending, (ms == 3000).then_some(TransitionKind::Resume));
+            }
+            assert_eq!(stage.camera_on_air(), Some(first));
+            camera_pictures::arrives(Look::one(first)).await.unwrap();
+        }
+        run_pending(&stage.engine).await;
+        stage.rests().await;
+        stage.is_right().await.unwrap();
+        assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+        stage.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_loss_on_resume_keeps_front_through_an_encoder_edit() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for open in [1, 2] {
+        let mut stage = layout_beside(3).await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.unplug(MAIN);
+        stage.settle().await.unwrap();
+        stage.plug_in(MAIN, false);
+        stage.unplug_as_it_opens(SECOND, open);
+        stage.half_a_minute().await;
+        assert!(stage.dropped(SECOND));
+        assert_eq!(stage.camera_on_air(), Some(MAIN));
+        stage.is_right().await.unwrap();
+        let proven = stage.engine.known_good_confirmed().unwrap();
+        assert_eq!(proven.input_id.as_deref(), Some("front"));
+        assert!(proven.composition.is_none());
+        let next = Set {
+            encoder: "auto",
+            ..stage.set.clone()
+        };
+        stage.applies(encoder(), next).await.unwrap();
+        stage.plug_in(SECOND, false);
+        stage.settle().await.unwrap();
+        assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+        stage.stop().await.unwrap();
+    }
+}
+
+/// Front can only cover at a smaller size. It cannot block rear from replacing the spare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_below_the_set_size_does_not_block_the_other_layout_camera() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(3).await;
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    stage.unplug(MAIN);
+    stage.unplug(SECOND);
+    stage.settle().await.unwrap();
+    let start = Instant::now() + stage.ahead;
+    *TOO_FAST.lock() = Some(HD);
+    GONE.lock().retain(|id| id != "front");
+    let mut rows = stage.rows();
+    rows.push(device("front", "serial-A", &[SD]));
+    *stage.engine.device_registry_guard() = registry_with_devices(rows);
+    rebind_at(&stage, start);
+    rebind_at(&stage, start + Duration::from_secs(4));
+    assert_eq!(stage.camera_on_air(), Some(THIRD));
+    assert!(stage.engine.inner.lock().cameras().stands_in("front"));
+    GONE.lock().retain(|id| id != "rear");
+    stage.cameras[SECOND].plugged = true;
+    stage.expects();
+    let mut rows = stage.rows();
+    rows.push(device("front", "serial-A", &[SD]));
+    *stage.engine.device_registry_guard() = registry_with_devices(rows);
+    rebind_at(&stage, start + Duration::from_secs(5));
+    for (ms, expected) in [(7999, THIRD), (8000, SECOND)] {
+        let now = start + Duration::from_millis(ms);
+        rebind_at(&stage, now);
+        composition_suspend_tick_at(&mut stage.engine.inner.lock(), now);
+        assert!(stage.engine.inner.lock().intent.pending.is_none());
+        assert_eq!(stage.camera_on_air(), Some(expected));
+        camera_pictures::arrives(Look::one(expected)).await.unwrap();
+    }
+    stage.unplug(MAIN);
+    *TOO_FAST.lock() = None;
+    stage.plug_in(MAIN, false);
+    stage.settle().await.unwrap();
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
 }

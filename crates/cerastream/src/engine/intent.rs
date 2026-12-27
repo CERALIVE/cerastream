@@ -42,9 +42,30 @@ impl Inner {
         self.current_params.as_ref()
     }
 
+    pub(super) fn covering_layout(&self) -> bool {
+        !self.intent.unconfirmed
+            && self.intent.projection_kind() == Some(TransitionKind::Suspend)
+            && self
+                .intent
+                .intended
+                .as_ref()
+                .is_some_and(|p| p.composition.is_some())
+    }
+
     /// A replacement session starts without any suspension metadata.
     /// Report the transaction that survives the outcome gate, not its candidate.
     pub(super) fn report_suspension(&mut self) {
+        // A cut can change which role is missing without rebuilding the graph.
+        // Keep the pair, its dwell and any queued return intact.
+        if self.covering_layout() {
+            if let Some(session) = &self.session {
+                let since = self.intent.suspension.map_or_else(
+                    || session.origin.elapsed().as_millis() as u64,
+                    |s| s.since_ms,
+                );
+                self.settle_suspension(Some(TransitionKind::Suspend), since);
+            }
+        }
         if let Some(session) = self.session.as_mut() {
             session.capture_suspension = self
                 .intent
@@ -68,10 +89,7 @@ impl Inner {
         }
     }
 
-    /// The graph that runs is accepted: it stands in for the stream the operator asked for, by
-    /// `kind`, or it is that stream. Nothing else says when a stream is suspended or adapted, and
-    /// when that is over.
-    pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
+    fn settle_suspension(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
         let before = self.intent.suspension;
         let intended = self.intent.intended.as_ref();
         // A main-only graph still owes the layout even when the inset
@@ -89,7 +107,12 @@ impl Inner {
                 .map_or(own.suspension_kind, |before| before.suspension_kind),
             ..own
         });
-        let layout = intended.and_then(|own| {
+    }
+
+    /// Accept the running graph and its camera places.
+    pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
+        self.settle_suspension(kind, since_ms);
+        let layout = self.intent.intended.as_ref().and_then(|own| {
             let inset = &own.composition.as_ref()?.secondary_input_id;
             Some([own.input_id.as_deref()?, inset])
         });
