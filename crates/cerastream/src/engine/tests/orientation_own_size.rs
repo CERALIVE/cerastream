@@ -6,6 +6,8 @@ use crate::engine::composition_suspend::{suspend_to_secondary_projection, RESUME
 use cerastream_ipc::events::TransitionKind;
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
+#[path = "camera_sequences.rs"]
+mod camera_sequences;
 #[path = "layout_choice.rs"]
 mod layout_choice;
 

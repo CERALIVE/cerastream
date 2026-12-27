@@ -1,0 +1,1161 @@
+//! Long sequences of what happens to the cameras of a live stream, with settings changes in between, and the
+//! failures found that way as short tests. The walks in `camera_walk.rs` ask which camera is which. These ask
+//! what the viewers get. Each camera refuses what it does not list, and a layout is really built.
+//!
+//! Whatever came before, this has to hold ([`Stage::is_right`]):
+//!
+//! 1. The stream ends only when the operator stops it.
+//! 2. A camera that works is on air, and what leaves the engine is what that one sends now. The picture is
+//!    never black and never an old one while a camera works, also not for a moment. `camera_pictures.rs` reads
+//!    every single one that goes out, from the event on that changes what viewers should see.
+//! 3. The chosen camera is on air if it is there, in the mode that is set. A layout has both of its cameras.
+//! 4. A change that no camera can do is undone. It is not reported as applied, and all settings are as before.
+//!    With no camera at all, a change is refused.
+//! 5. A change leaves the camera on air where it is, unless it names another one.
+//!
+//! A sequence depends on its number alone. `CERASTREAM_CAMERA_SEQUENCES` runs that many of them for each set
+//! of cameras, instead of [`SEQUENCES`].
+
+use super::camera_pictures::{self, Look};
+use super::*;
+use crate::engine::composition::{READY_TRIAL_SPEC, SOFTWARE_COMPOSITOR};
+use crate::engine::composition_suspend::composition_suspend_tick_at;
+use crate::engine::tests::camera_identity::camera_walk::Random;
+use crate::engine::tests::live_apply_camera_return::run_pending;
+use crate::engine::STANDBY_LEG_ID;
+use cerastream_core::graph::spec::ElementSpec;
+use serde_json::Value;
+
+// Known to go wrong today. The sequences leave these steps out, and each case gets its test together with its
+// fix. Nothing in this file expects one of the faults.
+
+// An undo that cannot do without a camera that is gone. The stream ends
+//   * if the main camera of a layout is unplugged, and a change is undone after that,
+//   * if the second camera is on air alone, and drops as a change opens it. With a third camera, only if that
+//     happens after the check of the change, and
+//   * if the chosen camera drops during an undo, and then the one that replaces it.
+
+// What a layout waits for is guessed from the settings. Its main camera is away, and it does not return after
+//   * another layout, or the two cameras swapped,
+//   * a size that the second camera has as well,
+//   * an automatic source, or
+//   * a format that no camera has, which is also reported as applied.
+// If the second camera is picked instead, all later changes are refused. A layout without a named main camera
+// never returns, and one that lost it before it was confirmed ends the stream with the next undone change.
+// Walk 5639 of `camera_walk.rs` can end encoded instead of passed through.
+
+// While the second camera of a layout is away, any other change is refused, although the main camera can do it.
+
+// A change that is undone without the second camera of a layout reports that the main camera is gone.
+
+// After a second loss, a layout takes too simple a way out. The picture is black for some seconds if the second
+// camera drops as the layout returns. If both cameras were away and only one is back, a third one stays on air.
+
+// If a change puts a backup on air for the chosen camera, nothing remembers that it only covers. The chosen one
+// dropped as the change opened it, or a layout was turned off without its main camera. From then on, no change
+// asks that backup for a format, so one that no camera has is reported as applied.
+
+// Without any camera, a change is to be refused. One that turns the layout off is applied, if it comes in the
+// two seconds in which the layout waits for its main camera.
+
+// A size or a rate that the camera on air cannot send. A live change to one is to be rescaled and applied on
+// that camera. It is not to be undone, and never to put another camera on air. Passthrough cannot rescale, so
+// it refuses. Today such a change is undone, or another camera goes on air, or it is applied in a mode that no
+// camera sends. The second camera of a layout is also asked for a size and a rate that it lacks.
+
+/// The sequences each test runs.
+const SEQUENCES: u64 = 2;
+/// What happens in one sequence, before every camera is back.
+const STEPS: usize = 24;
+/// The tests that run sequences. Each has numbers of its own.
+const PARTS: u64 = 8;
+
+const HD: (u32, u32) = (1280, 720);
+const SD: (u32, u32) = (852, 480);
+
+/// The camera a stream starts with. In a layout it is the main one.
+const MAIN: usize = 0;
+/// A backup with one size and rate. In a layout it is the inset.
+const SECOND: usize = 1;
+/// A backup with the modes of the main camera, which is in no layout.
+const THIRD: usize = 2;
+static CAMERAS: [(&str, &str); 3] = [
+    ("front", "serial-A"),
+    ("rear", "serial-B"),
+    ("third", "serial-C"),
+];
+
+struct Camera {
+    name: &'static str,
+    serial: &'static str,
+    /// Its name, or that with another number.
+    id: String,
+    plugged: bool,
+    /// The stream has opened it: it was there at the Start, at a change after that, or as nothing else was left.
+    joined: bool,
+    /// The stream had it open when it last came to rest, so nothing has to wait for it.
+    works: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct Set {
+    size: (u32, u32),
+    rate: u32,
+    chosen: usize,
+    layout: bool,
+    encoder: &'static str,
+}
+
+impl Set {
+    const fn new(layout: bool) -> Self {
+        Self {
+            size: HD,
+            rate: 30,
+            chosen: MAIN,
+            layout,
+            encoder: "v4l_mjpeg",
+        }
+    }
+
+    /// The cameras viewers are to see, the main one first.
+    fn cameras(&self) -> Vec<usize> {
+        let mut cameras = vec![self.chosen];
+        cameras.extend(self.layout.then_some(SECOND));
+        cameras
+    }
+}
+
+fn encoder() -> Value {
+    json!({"pipeline":"auto"})
+}
+
+/// No camera here sends that format, and nothing can be rescaled to it.
+fn impossible() -> Value {
+    json!({"input_mode":"uvc_h264"})
+}
+
+fn impossible_alone() -> Value {
+    json!({"composition":null,"input_mode":"uvc_h264"})
+}
+
+fn layout() -> Value {
+    json!({"composition":{"secondary_input_id":"rear","layout":"pip-top-right"}})
+}
+
+/// The modes of the cameras in this process. The main and the third one have both sizes at 30 fps.
+fn set_up(second: (u32, u32), rate: u32) {
+    OWN.set(&[HD, SD]).unwrap();
+    REAR.set(second).unwrap();
+    REAR_RATE.set(rate).unwrap();
+    record_sizes(&[HD, SD, second]);
+    SOFTWARE_COMPOSITOR.store(true, Ordering::SeqCst);
+    let sizes = [
+        (MAIN, HD),
+        (MAIN, SD),
+        (SECOND, second),
+        (THIRD, HD),
+        (THIRD, SD),
+    ];
+    camera_pictures::watch(&sizes);
+}
+
+fn sizes(at: usize) -> &'static [(u32, u32)] {
+    let own = REAR.get().filter(|_| at == SECOND);
+    own.map_or_else(|| *OWN.get().unwrap(), std::slice::from_ref)
+}
+
+/// Whether the camera can send what is set as it is.
+fn can(at: usize, set: &Set) -> bool {
+    let odd = ODD.get().filter(|_| at != SECOND);
+    odd == Some(&(set.size.0, set.size.1, set.rate))
+        || (set.rate == rate_of(CAMERAS[at].0) && sizes(at).contains(&set.size))
+}
+
+/// A stream, and the cameras as they are, whatever the engine makes of it.
+struct Stage {
+    engine: Arc<Engine>,
+    cameras: Vec<Camera>,
+    set: Set,
+    /// The stream follows a backup in its size and rate.
+    adapts: bool,
+    /// The stream has a layout, or can have one.
+    layouts: bool,
+    /// The camera on air was put there by a change, and covers for the chosen one.
+    covers_since_a_change: bool,
+    /// How far the engine's clock is ahead.
+    ahead: Duration,
+    /// Nothing happened since the stream was last right for some time.
+    settled: bool,
+    _fixture: Fixture,
+}
+
+impl Stage {
+    async fn start(cameras: usize, layouts: bool, adapts: bool) -> Self {
+        GONE.lock().clear();
+        AT_OPEN.lock().clear();
+        let fixture = Fixture::new();
+        let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+        fixture.set_transport(&mut engine, Arc::new(StubTransport));
+        let engine = Arc::new(engine);
+        let trial = ElementSpec::new("compositor");
+        READY_TRIAL_SPEC
+            .lock()
+            .push((Arc::as_ptr(&engine) as usize, trial));
+        let cameras = CAMERAS[..cameras].iter().map(|&(name, serial)| Camera {
+            name,
+            serial,
+            id: name.into(),
+            plugged: true,
+            joined: true,
+            works: true,
+        });
+        let mut stage = Self {
+            engine,
+            cameras: cameras.collect(),
+            set: Set::new(layouts),
+            adapts,
+            layouts,
+            covers_since_a_change: false,
+            ahead: Duration::ZERO,
+            settled: false,
+            _fixture: fixture,
+        };
+        stage.list();
+        stage.launch().await;
+        stage
+    }
+
+    async fn launch(&mut self) {
+        let mut choice = json!({
+            "pipeline": self.set.encoder,
+            "input_id": self.cameras[self.set.chosen].id,
+            "framerate": self.set.rate,
+            "failover_rate_policy": if self.adapts { "adapt" } else { "retime" },
+        });
+        if self.set.layout {
+            choice["composition"] = layout()["composition"].clone();
+        }
+        println!("  start {choice}");
+        self.covers_since_a_change = false;
+        for camera in &mut self.cameras {
+            camera.joined = camera.plugged;
+            camera.works = camera.plugged;
+        }
+        camera_pictures::forget();
+        self.expects();
+        let (width, height) = self.set.size;
+        start_at(&self.engine, &format!("{width}x{height}"), choice).await;
+        self.settled = false;
+        self.rests().await;
+    }
+
+    async fn stop(&self) -> Result<(), String> {
+        let stopped = self.engine.stop(None).await;
+        stopped.map_err(|error| format!("the stream does not stop: {error}"))?;
+        let inner = self.engine.inner.lock();
+        if inner.session.is_some() || inner.state != StreamState::Idle {
+            return Err(format!("the stream is {:?} after the Stop", inner.state));
+        }
+        camera_pictures::none_was_wrong()
+    }
+
+    fn rows(&self) -> Vec<DiscoveredDevice> {
+        let row = |(at, own): (usize, &Camera)| {
+            let camera = || device(&own.id, own.serial, sizes(at));
+            own.plugged.then(camera)
+        };
+        self.cameras.iter().enumerate().filter_map(row).collect()
+    }
+
+    fn list(&self) {
+        *self.engine.device_registry_guard() = registry_with_devices(self.rows());
+    }
+
+    /// The camera is unplugged, and discovery knows, but the engine has not looked yet.
+    fn pull(&mut self, at: usize) {
+        println!("  -{}", self.cameras[at].id);
+        self.covers_since_a_change &= self.camera_on_air() != Some(at);
+        self.cameras[at].plugged = false;
+        self.settled = false;
+        self.expects();
+        GONE.lock().push(self.cameras[at].id.clone());
+        self.list();
+    }
+
+    fn unplug(&mut self, at: usize) {
+        self.pull(at);
+        self.engine.capture_rebind_tick();
+    }
+
+    /// The camera is back, `renumbered` or as it was. The second one keeps its number: the simulated camera
+    /// knows its one mode by that.
+    fn plug_in(&mut self, at: usize, renumbered: bool) {
+        let camera = &mut self.cameras[at];
+        if renumbered && camera.id == camera.name {
+            camera.id = format!("{}-2", camera.name);
+        } else if renumbered {
+            camera.id = camera.name.into();
+        }
+        // Nothing is left under its old number.
+        GONE.lock().retain(|id| *id != camera.id);
+        camera.plugged = true;
+        camera.works = false;
+        println!("  +{}", camera.id);
+        self.settled = false;
+        self.expects();
+        self.list();
+        self.engine.settled_rebind_tick();
+    }
+
+    /// The camera is unplugged as the engine opens it for that `time` from now on.
+    fn unplug_as_it_opens(&self, at: usize, time: usize) {
+        let id = self.cameras[at].id.clone();
+        println!("  -{id} as it opens, time {time}");
+        let (gone, rows) = (id.clone(), self.rows());
+        let engine = Arc::downgrade(&self.engine);
+        let without = self.allowed(&self.set, Some(at));
+        let unplug = move || {
+            camera_pictures::expect(without);
+            let left = {
+                let mut all_gone = GONE.lock();
+                all_gone.push(gone);
+                let there = |row: &DiscoveredDevice| !all_gone.contains(&row.id);
+                rows.into_iter().filter(there).collect()
+            };
+            // Discovery hears of it on a thread of its own, as from udev.
+            let (heard, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Some(engine) = engine.upgrade() {
+                    *engine.device_registry_guard() = registry_with_devices(left);
+                }
+                heard.send(()).expect("the camera is being opened");
+            });
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("discovery hears of it");
+        };
+        AT_OPEN.lock().push((id, time, Box::new(unplug)));
+    }
+
+    /// The engine did open the camera of [`Self::unplug_as_it_opens`] that often, so it is gone.
+    fn dropped(&mut self, at: usize) -> bool {
+        self.settled = false;
+        let reached = AT_OPEN
+            .lock()
+            .iter()
+            .all(|(id, ..)| *id != self.cameras[at].id);
+        self.cameras[at].plugged &= !reached;
+        reached
+    }
+
+    /// No change runs any more, and a camera on air has proven the settings.
+    async fn rests(&self) {
+        let engine = &self.engine;
+        let rests = || {
+            engine.known_good_tick();
+            let inner = engine.inner.lock();
+            if inner.change_in_flight || inner.transition_scheduled {
+                return false;
+            }
+            let shows_a_camera = inner.session.as_ref().is_some_and(|own| {
+                let mut legs = own.legs.iter();
+                legs.any(|leg| leg.is_capture && leg.id == own.active)
+            });
+            let unproven = shows_a_camera && engine.known_good.lock().has_candidate();
+            !unproven
+        };
+        let over = async {
+            while !rests() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), over)
+            .await
+            .expect("the stream comes to rest");
+    }
+
+    /// Time passes, with everything the engine does by itself.
+    async fn half_a_minute(&mut self) {
+        self.ahead += Duration::from_secs(30);
+        let now = Instant::now() + self.ahead;
+        {
+            let mut inner = self.engine.inner.lock();
+            let ctx = inner.session.as_mut().and_then(|own| own.rebind.as_mut());
+            if let Some(ctx) = ctx {
+                ctx.test_clock = Some(Arc::new(move || now));
+            }
+        }
+        self.engine.capture_rebind_tick();
+        self.engine.settled_rebind_tick();
+        // Longer than the engine waits for a camera that has just come back, or for one that is lost.
+        let later = now + Duration::from_secs(60);
+        self.engine.rate_adapt_tick_at(later);
+        self.engine.passthrough_suspend_tick_at(later);
+        composition_suspend_tick_at(&mut self.engine.inner.lock(), later);
+        for _ in 0..3 {
+            if self.engine.inner.lock().intent.pending.is_none() {
+                break;
+            }
+            run_pending(&self.engine).await;
+            self.rests().await;
+        }
+    }
+
+    /// The stream has to become right within four minutes, and stay it. It may only take that time if a camera
+    /// is back that was away. A wrong picture on the way there is not forgiven.
+    async fn settle(&mut self) -> Result<(), String> {
+        println!("  time");
+        let mut in_a_row = 0;
+        for _ in 0..8 {
+            self.half_a_minute().await;
+            let waits = in_a_row == 0 && self.can_get_better();
+            self.goes_on()?;
+            let look = self.viewers_see().await?;
+            if waits && !self.is_best(look) {
+                self.settings_are_right(true)?;
+                continue;
+            }
+            self.check(look)?;
+            in_a_row += 1;
+            if in_a_row == 2 {
+                if let Some(on_air) = self.camera_on_air() {
+                    self.cameras[on_air].joined = true;
+                    self.covers_since_a_change &= on_air != self.set.chosen;
+                } else {
+                    // A live return from standby starts a new episode, even for the same backup.
+                    self.covers_since_a_change = false;
+                }
+                for camera in &mut self.cameras {
+                    camera.works = camera.plugged && camera.joined;
+                }
+                self.settled = true;
+                self.expects();
+                return Ok(());
+            }
+        }
+        Err("the stream does not settle".into())
+    }
+
+    async fn settle_first(&mut self) -> Result<(), String> {
+        if self.settled {
+            return Ok(());
+        }
+        self.settle().await
+    }
+
+    /// The operator changes a setting. The phase that ended in, or none if it was refused at once.
+    async fn change(&mut self, delta: &Value) -> Option<ConfigChangePhase> {
+        let before = self.camera_on_air();
+        let asked = serde_json::from_value(delta.clone()).unwrap();
+        let answer = self.engine.change_config(asked).await;
+        let phase = answer.map(|own| own.phase);
+        println!("  {delta}: {phase:?}");
+        self.rests().await;
+        if phase.is_ok() {
+            // It is built again, with every camera that is there.
+            for camera in &mut self.cameras {
+                camera.joined |= camera.plugged;
+            }
+            let another = self.camera_on_air() != before;
+            self.covers_since_a_change |= another || self.set.layout;
+        }
+        phase.ok()
+    }
+
+    /// A change that a camera can do is applied, and everything is right at once.
+    async fn applies(&mut self, delta: Value, next: Set) -> Result<(), String> {
+        let before = self.on_air();
+        camera_pictures::expect(self.allowed(&next, None));
+        let phase = self.change(&delta).await;
+        if phase != Some(ConfigChangePhase::Applied) {
+            return Err(format!("{delta} is not applied: {phase:?}"));
+        }
+        let names_a_camera = next.chosen != self.set.chosen;
+        self.set = next;
+        self.is_right().await?;
+        self.kept(before.filter(|_| !names_a_camera))
+    }
+
+    /// A change that cannot be done is tried, and undone. That leaves everything as it was.
+    async fn is_undone(&mut self, delta: Value) -> Result<(), String> {
+        self.changes_nothing(delta, Some(ConfigChangePhase::Reverted))
+            .await
+    }
+
+    /// Without any camera, a change is not even tried.
+    async fn is_refused(&mut self, delta: Value) -> Result<(), String> {
+        self.changes_nothing(delta, None).await
+    }
+
+    async fn changes_nothing(
+        &mut self,
+        delta: Value,
+        ends: Option<ConfigChangePhase>,
+    ) -> Result<(), String> {
+        let before = self.on_air();
+        let phase = self.change(&delta).await;
+        if phase != ends {
+            return Err(format!("{delta} ends as {phase:?}, not {ends:?}"));
+        }
+        self.is_right().await?;
+        self.kept(before)
+    }
+
+    /// The camera that was on air `before` still is.
+    fn kept(&self, before: Option<String>) -> Result<(), String> {
+        let now = self.on_air();
+        match before {
+            Some(before) if now.as_ref() != Some(&before) => {
+                Err(format!("a change put {now:?} on air instead of {before}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn on_air(&self) -> Option<String> {
+        let inner = self.engine.inner.lock();
+        inner.session.as_ref().map(|own| own.active.clone())
+    }
+
+    fn camera_on_air(&self) -> Option<usize> {
+        let active = self.on_air()?;
+        self.cameras.iter().position(|own| own.id == active)
+    }
+
+    fn plugged(&self) -> Vec<usize> {
+        let all = 0..self.cameras.len();
+        all.filter(|at| self.cameras[*at].plugged).collect()
+    }
+
+    /// What viewers get from the cameras that are `there`, and how good that is. All backups are equally good.
+    fn best(set: &Set, there: &[usize]) -> Vec<(u8, Look)> {
+        let mut own = set.cameras();
+        own.retain(|at| there.contains(at));
+        match (own.first(), own.get(1)) {
+            (Some(&main), Some(&inset)) => {
+                let (main, inset) = (Some(main), Some(inset));
+                vec![(3, Look { main, inset })]
+            }
+            (Some(&one), None) => vec![(if set.layout { 2 } else { 3 }, Look::one(one))],
+            _ if there.is_empty() => vec![(0, Look::BLACK)],
+            _ => there.iter().map(|at| (1, Look::one(*at))).collect(),
+        }
+    }
+
+    /// What viewers may see if `set` is what the operator has, and the camera `gone` is unplugged. A camera that
+    /// has just come back can still need time. Until then, only what the others give is right.
+    fn allowed(&self, set: &Set, gone: Option<usize>) -> Vec<(u8, Look)> {
+        let mut there = self.plugged();
+        there.retain(|at| Some(*at) != gone);
+        let (works, back): (Vec<_>, Vec<_>) =
+            there.into_iter().partition(|at| self.cameras[*at].works);
+        let mut allowed = Vec::new();
+        for some in 0..1 << back.len() {
+            let mut there = works.clone();
+            let ready = back
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| some >> bit & 1 == 1);
+            there.extend(ready.map(|(_, at)| *at));
+            allowed.extend(Self::best(set, &there));
+        }
+        allowed
+    }
+
+    /// A camera that needs time can give viewers more than those that work now.
+    fn can_get_better(&self) -> bool {
+        let there = self.plugged();
+        let works = there.iter().copied().filter(|at| self.cameras[*at].works);
+        let rank = |cameras: &[usize]| Self::best(&self.set, cameras)[0].0;
+        rank(&works.collect::<Vec<_>>()) < rank(&there)
+    }
+
+    fn expects(&self) {
+        camera_pictures::expect(self.allowed(&self.set, None));
+    }
+
+    /// What the engine says is on air. A layout without its main camera sends nothing for two seconds.
+    fn look(&self) -> Result<Option<Look>, String> {
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().ok_or("the stream has ended")?;
+        if session.active == STANDBY_LEG_ID {
+            return Ok(Some(Look::BLACK));
+        }
+        let at = |id: &str| self.cameras.iter().position(|own| own.id == id);
+        let main = at(&session.active);
+        let main = Some(main.ok_or_else(|| format!("{} is on air", session.active))?);
+        let layout = session.composition.as_ref();
+        if layout.is_some_and(crate::engine::composition::CompositionSession::is_down) {
+            return Ok(None);
+        }
+        let mut open = session.legs.iter().filter(|leg| leg.is_capture);
+        let second = layout.map(|own| own.secondary_input_id.clone());
+        let second = second.filter(|id| open.any(|leg| leg.id == *id));
+        let inset = second.and_then(|id| at(&id));
+        Ok(Some(Look { main, inset }))
+    }
+
+    /// Viewers really see what the engine says is on air, and no picture was wrong until now.
+    async fn viewers_see(&self) -> Result<Option<Look>, String> {
+        camera_pictures::none_was_wrong()?;
+        let look = self.look()?;
+        if let Some(look) = look {
+            camera_pictures::arrives(look).await?;
+        }
+        Ok(look)
+    }
+
+    fn settings_are_right(&self, waits: bool) -> Result<(), String> {
+        let Set { size, rate, .. } = self.set;
+        let chosen = &self.cameras[self.set.chosen];
+        let expected = json!({
+            "input_id": chosen.id,
+            "resolution": format!("{}x{}", size.0, size.1),
+            "framerate": f64::from(rate),
+            "pipeline": self.set.encoder,
+            "second": self.set.layout.then_some("rear"),
+            "input_mode": null,
+        });
+        let inner = self.engine.inner.lock();
+        let own = inner.intent.intended.as_ref().ok_or("nothing is set")?;
+        let layout = own.composition.as_ref();
+        // It can have another number, and the stream has not opened it yet.
+        let is_old = |id: &&String| {
+            waits && !chosen.works && (*id == chosen.name || **id == format!("{}-2", chosen.name))
+        };
+        let id = own.input_id.as_ref();
+        let id = id.filter(is_old).map_or(id, |_| Some(&chosen.id));
+        let actual = json!({
+            "input_id": id,
+            "resolution": own.resolution,
+            "framerate": own.framerate,
+            "pipeline": own.pipeline,
+            "second": layout.map(|layout| &layout.secondary_input_id),
+            "input_mode": own.input_mode,
+        });
+        if actual != expected {
+            return Err(format!("the settings are {actual}, not {expected}"));
+        }
+        Ok(())
+    }
+
+    /// The stream goes on, and no camera is on air that is gone.
+    fn goes_on(&self) -> Result<(), String> {
+        let active = self.on_air().ok_or("the stream has ended")?;
+        let state = self.engine.inner.lock().state;
+        if state != StreamState::Streaming {
+            return Err(format!("the stream is {state:?}"));
+        }
+        let gone = self.cameras.iter().filter(|own| !own.plugged);
+        if gone.map(|own| &own.id).any(|id| *id == active) {
+            return Err(format!("{active} is on air, but gone"));
+        }
+        Ok(())
+    }
+
+    /// Everything that the head of this file asks for.
+    async fn is_right(&self) -> Result<(), String> {
+        self.goes_on()?;
+        self.check(self.viewers_see().await?)
+    }
+
+    fn is_best(&self, look: Option<Look>) -> bool {
+        Self::best(&self.set, &self.plugged())
+            .iter()
+            .any(|(_, own)| Some(*own) == look)
+    }
+
+    fn check(&self, look: Option<Look>) -> Result<(), String> {
+        self.settings_are_right(false)?;
+        if !self.is_best(look) {
+            let best = Self::best(&self.set, &self.plugged());
+            let best: Vec<_> = best.iter().map(|(_, own)| own.to_string()).collect();
+            let look = look.map_or_else(|| "nothing".into(), |own| own.to_string());
+            return Err(format!("{look} is on air, not {}", best.join(" or ")));
+        }
+        let both = self
+            .set
+            .cameras()
+            .iter()
+            .all(|at| self.cameras[*at].plugged);
+        self.has_the_layout(self.set.layout && both)?;
+        let id = &self.cameras[self.set.chosen].id;
+        // A stream can follow a backup in its size and rate.
+        if look.and_then(|own| own.main) != Some(self.set.chosen) {
+            return Ok(());
+        }
+        let Set { size, rate, .. } = self.set;
+        let sent =
+            matrix::pad(&self.engine, id).map(|(_, width, height, rate)| (width, height, rate));
+        let mode = (
+            size.0 as i32,
+            size.1 as i32,
+            gst::Fraction::new(rate as i32, 1),
+        );
+        if sent != Some(mode) {
+            return Err(format!("{id} sends {sent:?}, not {mode:?}"));
+        }
+        let output = self.output();
+        let set = (format!("{}x{}", size.0, size.1), f64::from(rate));
+        if output.as_ref() != Some(&set) {
+            return Err(format!("the stream has {output:?}, not {set:?}"));
+        }
+        Ok(())
+    }
+
+    /// The size and the rate of the stream, whatever its camera sends.
+    fn output(&self) -> Option<(String, f64)> {
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref()?;
+        Some((session.encode_resolution.clone(), session.encode_framerate))
+    }
+
+    /// The layout is on air if `both` of its cameras are there. Without one it can be on air with the other.
+    fn has_the_layout(&self, both: bool) -> Result<(), String> {
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().ok_or("the stream has ended")?;
+        let live = session.composition.as_ref();
+        let works = live.is_some_and(|own| !own.is_down());
+        if both && !works {
+            return Err("both cameras of the layout are there, but it is not on air".into());
+        }
+        if live.is_some() && !self.set.layout {
+            return Err("a layout is on air that is not set".into());
+        }
+        Ok(())
+    }
+
+    async fn decisions(
+        &mut self,
+        number: u64,
+        steps: impl Iterator<Item = usize>,
+    ) -> Result<(), String> {
+        self.settle().await?;
+        for step in steps {
+            // Each step has numbers of its own, so one that is left out does not change the others.
+            let random = &mut Random::new(number * 1_000 + step as u64);
+            match random.below(100) {
+                0..=49 => self.a_cable_moves(random).await?,
+                50..=74 => self.a_setting_changes(random).await?,
+                75..=84 => self.another_picture_is_chosen(random).await?,
+                85..=94 => self.a_camera_drops_in_a_change(random).await?,
+                _ => self.starts_again(random).await?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn runs(&mut self, number: u64) -> Result<(), String> {
+        self.decisions(number, 0..STEPS).await?;
+        println!("  all back");
+        for at in 0..self.cameras.len() {
+            if !self.cameras[at].plugged {
+                self.plug_in(at, false);
+            }
+        }
+        self.settle().await
+    }
+
+    async fn a_cable_moves(&mut self, random: &mut Random) -> Result<(), String> {
+        // The third camera of a stream with layouts stays, as a stand-in for the other two.
+        let last = if self.layouts { SECOND } else { THIRD };
+        let (there, away): (Vec<_>, Vec<_>) = (0..=last).partition(|at| self.cameras[*at].plugged);
+        if away.is_empty() || (!there.is_empty() && random.chance(45)) {
+            self.unplug(random.one_of(&there));
+        } else {
+            let one = random.one_of(&away);
+            // Known to go wrong: a third camera stays on air if only one of the two of a layout is back.
+            let stands_in = self.set.layout && self.cameras.len() > 2 && there.is_empty();
+            for at in if stands_in { away } else { vec![one] } {
+                self.plug_in(at, at != SECOND && random.chance(40));
+            }
+        }
+        // The next thing can happen before the stream has settled. A layout gives its main camera two seconds
+        // to come back, and sends nothing for that long.
+        if !self.set.layout && random.chance(30) {
+            self.goes_on()?;
+            return self.viewers_see().await.map(|_| ());
+        }
+        self.settle().await
+    }
+
+    /// Whether the main and the second camera of a layout are away.
+    fn lacks(&self) -> (bool, bool) {
+        let away = |at: usize| self.set.layout && !self.cameras[at].plugged;
+        (away(MAIN), away(SECOND))
+    }
+
+    /// A change put a backup on air for the chosen camera.
+    fn covers(&self) -> bool {
+        self.covers_since_a_change && self.camera_on_air() != Some(self.set.chosen)
+    }
+
+    /// The step is known to go wrong. See the list at the top.
+    fn left_out(step: &str) -> Result<(), String> {
+        println!("  left out: {step}");
+        Ok(())
+    }
+
+    async fn a_setting_changes(&mut self, random: &mut Random) -> Result<(), String> {
+        self.settle_first().await?;
+        let Some(on_air) = self.camera_on_air() else {
+            return self.is_refused(encoder()).await;
+        };
+        let (no_main, no_second) = self.lacks();
+        match random.below(3) {
+            0 if no_second && !no_main => {
+                Self::left_out("a change without the second camera of a layout")
+            }
+            0 => {
+                let next = Set {
+                    encoder: "auto",
+                    ..self.set.clone()
+                };
+                self.applies(encoder(), next).await
+            }
+            1 if self.covers() => Self::left_out("a format while a camera covers since a change"),
+            1 if no_main => Self::left_out("an undo without the main camera of a layout"),
+            1 if no_second => self.is_undone(impossible_alone()).await,
+            1 => self.is_undone(impossible()).await,
+            _ => {
+                let mut options = Vec::new();
+                for size in [HD, SD] {
+                    let delta = json!({"resolution":format!("{}x{}", size.0, size.1)});
+                    let next = self.set.clone();
+                    options.push((delta, Set { size, ..next }));
+                }
+                for rate in [25, 30] {
+                    let next = self.set.clone();
+                    options.push((json!({"framerate":rate}), Set { rate, ..next }));
+                }
+                options.retain(|(_, next)| *next != self.set);
+                let (delta, next) = options.swap_remove(random.below(options.len()));
+                let mut cameras = next.cameras();
+                cameras.push(on_air);
+                if cameras.iter().any(|at| !can(*at, &next)) {
+                    return Self::left_out("a size or a rate that one of the cameras lacks");
+                }
+                self.applies(delta, next).await
+            }
+        }
+    }
+
+    /// The operator picks another camera, or turns a layout on or off.
+    async fn another_picture_is_chosen(&mut self, random: &mut Random) -> Result<(), String> {
+        self.settle_first().await?;
+        let there = self.plugged();
+        let mut next = self.set.clone();
+        if self.layouts {
+            next.layout = !self.set.layout;
+            let mut cameras = next.cameras().into_iter();
+            return if next.layout && cameras.all(|at| there.contains(&at) && can(at, &next)) {
+                self.applies(layout(), next).await
+            } else if !next.layout && !there.is_empty() {
+                self.applies(json!({"composition":null}), next).await
+            } else {
+                self.a_cable_moves(random).await
+            };
+        }
+        // A stream that adapted to its backup keeps that one's size if a camera is named in it.
+        let adapted = self.adapts && !there.contains(&self.set.chosen);
+        let mut others = there;
+        others.retain(|at| *at != self.set.chosen && can(*at, &self.set));
+        if others.is_empty() || adapted {
+            return self.a_cable_moves(random).await;
+        }
+        next.chosen = random.one_of(&others);
+        let id = self.cameras[next.chosen].id.clone();
+        // A switch only goes to a camera that the stream has open.
+        if !self.cameras[next.chosen].joined || random.chance(50) {
+            return self.applies(json!({"input_id":id}), next).await;
+        }
+        println!("  switch to {id}");
+        camera_pictures::expect(self.allowed(&next, None));
+        switch(&self.engine, &id).await;
+        self.set = next;
+        self.is_right().await
+    }
+
+    /// A camera is unplugged as a change, or the undo of one, opens it. It has to be opened that often.
+    async fn a_camera_drops_in_a_change(&mut self, random: &mut Random) -> Result<(), String> {
+        self.settle_first().await?;
+        let can_be_done = random.chance(50);
+        let mut delta = if can_be_done { encoder() } else { impossible() };
+        if self.camera_on_air().is_none() {
+            return self.is_refused(delta).await;
+        }
+        let mut cameras = self.plugged();
+        if self.set.layout {
+            cameras.retain(|at| *at != THIRD);
+        }
+        if cameras.is_empty() {
+            return self.a_cable_moves(random).await;
+        }
+        let (at, time) = (random.one_of(&cameras), 1 + random.below(2));
+        let (no_main, no_second) = self.lacks();
+        if no_second {
+            if can_be_done {
+                return Self::left_out("a change without the second camera of a layout");
+            }
+            delta = impossible_alone();
+        }
+        // A third one takes over if the change can still go on without the second one.
+        let goes_on = self.cameras.len() > 2 && can_be_done && time == 1;
+        if no_main && !goes_on {
+            return Self::left_out("the last camera of a layout drops in a change");
+        }
+        if !can_be_done && self.covers() {
+            return Self::left_out("a format while a camera covers since a change");
+        }
+        self.unplug_as_it_opens(at, time);
+        let phase = self.change(&delta).await;
+        if !self.dropped(at) {
+            let name = self.cameras[at].name;
+            return Err(format!(
+                "{delta} does not open {name} {time} times, so it is still there"
+            ));
+        }
+        match phase {
+            Some(ConfigChangePhase::Applied) if can_be_done => self.set.encoder = "auto",
+            Some(ConfigChangePhase::Reverted) => {}
+            _ => return Err(format!("{delta} ends as {phase:?} after the loss")),
+        }
+        self.settle().await
+    }
+
+    /// The operator stops the stream, and starts it with a camera that can send what is set.
+    async fn starts_again(&mut self, random: &mut Random) -> Result<(), String> {
+        let mut next = Set::new(false);
+        let mut able = self.plugged();
+        able.retain(|at| can(*at, &next) && (!self.layouts || *at == MAIN));
+        if able.is_empty() {
+            return self.a_cable_moves(random).await;
+        }
+        self.stop().await?;
+        next.chosen = random.one_of(&able);
+        next.layout = self.layouts && self.cameras[SECOND].plugged && random.chance(80);
+        self.set = next;
+        self.launch().await;
+        self.settle().await
+    }
+}
+
+async fn sequence(number: u64, layouts: bool) -> Result<(), String> {
+    let mut random = Random::new(number);
+    let cameras = if layouts { 2 + random.below(2) } else { 3 };
+    let adapts = !layouts && random.chance(50);
+    let mut stage = Stage::start(cameras, layouts, adapts).await;
+    let result = stage.runs(number).await;
+    result.and(stage.stop().await)
+}
+
+async fn sequences(part: u64, second: (u32, u32), rate: u32, layouts: bool) {
+    set_up(second, rate);
+    let asked = std::env::var("CERASTREAM_CAMERA_SEQUENCES").ok();
+    let count = asked.map_or(SEQUENCES, |count| count.parse().expect("a number"));
+    let mut wrong = Vec::new();
+    for at in 0..count {
+        let number = at * PARTS + part;
+        println!("sequence {number}");
+        if let Err(error) = sequence(number, layouts).await {
+            println!("  WRONG: {error}");
+            wrong.push(format!("{number}: {error}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {count} sequences go wrong. Their steps are above.\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+macro_rules! sequences {
+    ($($name:ident: $($set:expr),*;)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            if isolated() {
+                sequences($($set),*).await;
+            }
+        }
+    )*};
+}
+
+sequences! {
+    a_backup_of_the_same_size_keeps_the_stream_right: 0, HD, 30, false;
+    a_smaller_backup_keeps_the_stream_right: 1, SD, 30, false;
+    a_larger_backup_keeps_the_stream_right: 2, (1920, 1080), 30, false;
+    a_layout_keeps_the_stream_right_1: 4, HD, 30, true;
+    a_layout_keeps_the_stream_right_2: 5, HD, 30, true;
+    a_layout_keeps_the_stream_right_3: 6, HD, 30, true;
+    a_layout_keeps_the_stream_right_4: 7, HD, 30, true;
+}
+
+/// In sequence 10 the first format request drops the only camera back from standby.
+/// Try the ordinary request first as well, while that camera can still answer it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_back_from_standby_undoes_an_impossible_format() {
+    if !isolated() {
+        return;
+    }
+    set_up((1920, 1080), 30);
+    let mut stage = Stage::start(3, false, true).await;
+    stage.decisions(10, (0..6).chain([7, 6])).await.unwrap();
+    assert_eq!(stage.camera_on_air(), None);
+    stage.stop().await.unwrap();
+}
+
+/// The other cameras have the rate of this one as well, so the operator can set it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slower_backup_keeps_the_stream_right() {
+    if isolated() {
+        ODD.set((HD.0, HD.1, 25)).unwrap();
+        sequences(3, HD, 25, false).await;
+    }
+}
+
+/// A layout of the main and the second camera is on air, with or without a third one beside it.
+async fn layout_beside(cameras: usize) -> Stage {
+    println!("a layout, {cameras} cameras");
+    let mut stage = Stage::start(cameras, true, false).await;
+    stage.settle().await.unwrap();
+    stage
+}
+
+/// Both cameras of the layout are back, and it is on air again.
+async fn returns(mut stage: Stage) {
+    for at in [MAIN, SECOND] {
+        if !stage.cameras[at].plugged {
+            stage.plug_in(at, false);
+        }
+    }
+    stage.settle().await.unwrap();
+    stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_is_on_air_again_after_a_change_without_its_main_camera() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for (cameras, renumbered) in [(2, false), (2, true), (3, false)] {
+        let mut stage = layout_beside(cameras).await;
+        stage.unplug(MAIN);
+        stage.settle().await.unwrap();
+        let next = Set {
+            encoder: "auto",
+            ..stage.set.clone()
+        };
+        stage.applies(encoder(), next).await.unwrap();
+        stage.plug_in(MAIN, renumbered);
+        returns(stage).await;
+    }
+}
+
+/// The main camera drops as the undo of a change opens it. The second one goes on air alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_goes_on_if_its_main_camera_drops_in_an_undo() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for (cameras, time) in [(2, 1), (2, 2), (3, 2)] {
+        for delta in [impossible(), impossible_alone()] {
+            let mut stage = layout_beside(cameras).await;
+            stage.unplug_as_it_opens(MAIN, time);
+            let phase = stage.change(&delta).await;
+            assert_eq!(phase, Some(ConfigChangePhase::Reverted));
+            assert!(stage.dropped(MAIN), "the undo opens the main camera");
+            stage.settle().await.unwrap();
+            assert_eq!(stage.camera_on_air(), Some(SECOND));
+            returns(stage).await;
+        }
+    }
+}
+
+/// The second camera is away. The main one is on air at once after an undo, not black and not a third camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_without_the_second_camera_of_a_layout_keeps_the_main_one_on_air() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for cameras in [2, 3] {
+        for noticed in [true, false] {
+            let mut stage = layout_beside(cameras).await;
+            if noticed {
+                stage.unplug(SECOND);
+            } else {
+                stage.pull(SECOND);
+            }
+            stage.is_undone(impossible_alone()).await.unwrap();
+            stage.settle().await.unwrap();
+            returns(stage).await;
+        }
+    }
+}
+
+/// Both cameras of a layout are unplugged, and there is no other one, so a change finds none. It is undone, and
+/// the camera that is back first goes on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_finds_no_camera_is_undone_and_either_one_comes_back() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for first in [MAIN, SECOND] {
+        let mut stage = layout_beside(2).await;
+        stage.pull(MAIN);
+        stage.pull(SECOND);
+        let phase = stage.change(&json!({"composition":null})).await;
+        assert_eq!(phase, Some(ConfigChangePhase::Reverted));
+        stage.settle().await.unwrap();
+        stage.plug_in(first, false);
+        stage.settle().await.unwrap();
+        assert_eq!(stage.camera_on_air(), Some(first));
+        returns(stage).await;
+    }
+}
+
+/// Both cameras of a layout are unplugged, and a third one covers for them until they are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_camera_covers_for_both_cameras_of_a_layout() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for (first, then) in [(MAIN, SECOND), (SECOND, MAIN)] {
+        let mut stage = layout_beside(3).await;
+        stage.unplug(first);
+        stage.settle().await.unwrap();
+        stage.unplug(then);
+        stage.settle().await.unwrap();
+        assert_eq!(stage.camera_on_air(), Some(THIRD));
+        returns(stage).await;
+    }
+}
+
+/// The second camera of a layout drops as a change or its undo opens it. The main one goes on air alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_goes_on_if_its_second_camera_drops() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for (cameras, time) in [(2, 1), (2, 2), (3, 2)] {
+        for delta in [encoder(), impossible(), impossible_alone()] {
+            let mut stage = layout_beside(cameras).await;
+            stage.unplug_as_it_opens(SECOND, time);
+            let phase = stage.change(&delta).await;
+            assert!(stage.dropped(SECOND), "the change opens the second camera");
+            if phase == Some(ConfigChangePhase::Applied) && delta == encoder() {
+                stage.set.encoder = "auto";
+            } else {
+                assert_eq!(phase, Some(ConfigChangePhase::Reverted), "{delta}");
+            }
+            stage.settle().await.unwrap();
+            assert_eq!(stage.camera_on_air(), Some(MAIN));
+            returns(stage).await;
+        }
+    }
+}

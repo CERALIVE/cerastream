@@ -13,6 +13,9 @@ pub(super) const TICK: &str = "video/x-raw,format=I420,width=16,height=16,framer
 /// The caps a camera offers for one mode, and that mode's access units.
 pub(super) type Recording = (gst::Caps, Vec<gst::Buffer>);
 
+/// The modes of one camera, and how many pictures it has sent, over all the times it was opened.
+pub(super) type Marks = (Vec<Recording>, &'static AtomicUsize);
+
 /// The first `frames` access units of `chain`, from raw caps to encoded caps,
 /// with the caps the encoder sent them with.
 pub(super) fn record(chain: &str, frames: usize) -> Recording {
@@ -57,6 +60,8 @@ mod encoder {
     pub struct Encoder {
         pub(super) recordings: parking_lot::Mutex<Vec<Recording>>,
         pub(super) any_mode: std::sync::atomic::AtomicBool,
+        /// Goes on where the last camera that counts here stopped, instead of at the first unit.
+        pub(super) sent: parking_lot::Mutex<Option<&'static AtomicUsize>>,
         units: parking_lot::Mutex<(Vec<gst::Buffer>, usize)>,
     }
 
@@ -156,8 +161,12 @@ mod encoder {
             };
             let mut units = self.units.lock();
             let (recorded, next) = &mut *units;
+            let sent = self
+                .sent
+                .lock()
+                .map(|own| own.fetch_add(1, Ordering::SeqCst));
             let mut unit = recorded
-                .get(*next % recorded.len().max(1))
+                .get(sent.unwrap_or(*next) % recorded.len().max(1))
                 .ok_or(gst::FlowError::NotNegotiated)?
                 .copy();
             *next += 1;
@@ -196,11 +205,22 @@ pub(super) fn replaying(recordings: Vec<Recording>, any_mode: bool) -> gst::Elem
     encoder.upcast()
 }
 
-/// The camera built on `bin` has only modes with these `sizes` from now on.
-pub(super) fn keep_sizes(bin: &gst::Bin, sizes: &[(u32, u32)]) {
+fn encoder_of(bin: &gst::Bin) -> StandInEncoder {
     let mut elements = bin.children().into_iter();
     let encoder = elements.find_map(|own| own.downcast::<StandInEncoder>().ok());
-    let encoder = encoder.expect("the camera replays its recordings");
+    encoder.expect("the camera replays its recordings")
+}
+
+/// The camera built on `bin` sends these pictures, and counts them.
+pub(super) fn send(bin: &gst::Bin, (recordings, sent): Marks) {
+    let encoder = encoder_of(bin);
+    *encoder.imp().recordings.lock() = recordings;
+    *encoder.imp().sent.lock() = Some(sent);
+}
+
+/// The camera built on `bin` has only modes with these `sizes` from now on.
+pub(super) fn keep_sizes(bin: &gst::Bin, sizes: &[(u32, u32)]) {
+    let encoder = encoder_of(bin);
     encoder.imp().recordings.lock().retain(|(caps, _)| {
         let own = caps.structure(0).unwrap();
         let length = |name| own.get::<i32>(name).unwrap().unsigned_abs();

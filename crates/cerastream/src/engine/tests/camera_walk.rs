@@ -24,10 +24,10 @@ const WITH_RESTARTS: u64 = 2_000_000;
 const PARTS: u64 = 8;
 const PORTS: [&str; 7] = ["5-1", "7-1", "8-1", "6-1", "9-1", "4-1", "3-1"];
 
-struct Random(u64);
+pub(in crate::engine::tests) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub(in crate::engine::tests) fn new(seed: u64) -> Self {
         let mut random = Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         // The first numbers of close seeds are close too.
         for _ in 0..4 {
@@ -36,7 +36,7 @@ impl Random {
         random
     }
 
-    fn below(&mut self, limit: usize) -> usize {
+    pub(in crate::engine::tests) fn below(&mut self, limit: usize) -> usize {
         for shift in [13, -7, 17] {
             self.0 ^= if shift > 0 {
                 self.0 << shift
@@ -47,11 +47,11 @@ impl Random {
         (self.0 >> 11) as usize % limit
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub(in crate::engine::tests) fn chance(&mut self, percent: usize) -> bool {
         self.below(100) < percent
     }
 
-    fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
+    pub(in crate::engine::tests) fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
         all[self.below(all.len())]
     }
 }

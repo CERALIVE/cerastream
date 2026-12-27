@@ -196,6 +196,10 @@ pub(crate) fn build_composition_tail_spec(
     output: impl Into<OutputGeometry>,
 ) -> Result<GraphSpec, EngineError> {
     let mut compositor = ElementSpec::new("rgacompositor").prop("layout", layout.as_str());
+    #[cfg(test)]
+    if super::composition::SOFTWARE_COMPOSITOR.load(std::sync::atomic::Ordering::SeqCst) {
+        compositor = ElementSpec::new("compositor");
+    }
     compositor.name = Some(VIDEO_COMPOSITOR_NAME.to_string());
     let program_caps =
         super::composition::composition_caps(output, super::composition::COMPOSITOR_PIXEL_FORMAT);
