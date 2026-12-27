@@ -47,10 +47,21 @@ Before tearing down a layout, test picture or network stream, Apply checks
 the pending Start against the same proof as the supervision tick. It does
 not wait for missing video or restart an unproven program.
 
-If a layout loses its main camera before that check, the stand-in or
-resumed layout can supply the first proof. While that proof is pending,
-the engine refuses a settings change that would tear down the layout or
-its stand-in. A live layout edit needs no teardown.
+If a layout loses its main camera, the stand-in or resumed layout can
+supply the first proof or replace an older one. Only a camera that
+passes the picture check can replace the saved camera, never standby.
+Keep the requested layout in intent, not in a single-camera proof.
+If Apply catches a cut on the stand-in graph, it gives the selected
+camera up to one preflight gate window to prove its pictures. This
+does not restart the window at each cut. Without proof, the engine
+refuses the edit before teardown. A live layout edit needs no teardown.
+
+Only a committed Switch supersedes the layout cut. Clearing a return
+request during Stop does not prove the selected camera. An untargeted
+Stop still queues for lifecycle custody. If it clears the wait while
+the cut lacks proof, Apply refuses before `applying` and Stop retires
+the graph. A matching targeted Stop can decide the verdict under the
+state lock while Apply holds lifecycle custody.
 
 For cameras, the second picture can arrive between
 the check that saves a known-good configuration and Apply's live check.

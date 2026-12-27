@@ -499,6 +499,14 @@ async fn a_format_switch_does_not_need_the_pick_that_is_waited_for() {
             let result = change.await.expect("the Apply runs");
             assert_eq!(result.phase, Applied, "{case}: {result:?}");
             assert_eq!(on_air(&engine), (backup.into(), "7-1".into()), "{case}");
+            {
+                let inner = engine.inner.lock();
+                let legs = &inner.session.as_ref().unwrap().legs;
+                let leg = legs.iter().find(|leg| leg.id == backup).unwrap();
+                let pad = leg.elements[0].static_pad("src").unwrap();
+                let caps = pad.current_caps().unwrap();
+                assert_eq!(caps.structure(0).unwrap().name(), "video/x-h265", "{case}");
+            }
 
             plugged_in(&engine, a_is_back);
             settle(&engine);

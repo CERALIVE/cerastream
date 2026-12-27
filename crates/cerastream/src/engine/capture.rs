@@ -748,7 +748,66 @@ pub(crate) struct CaptureLegBuild<'a> {
     pub(crate) input_mode: Option<CaptureFamily>,
 }
 
+impl super::Inner {
+    /// Keep a cover's family across edits and undo only if it really sent it.
+    pub(super) fn covering_format(&self) -> Option<&'static str> {
+        if self.capture_transition.is_some() || self.intent.unconfirmed {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        let ctx = session.rebind.as_ref()?;
+        let build = ctx.builds.get(&session.active)?.leg_build();
+        let media = super::devices::family_media_type(build.input_mode?);
+        if build.selected == Some(session.active.as_str()) {
+            return None;
+        }
+        let leg = session
+            .legs
+            .iter()
+            .find(|l| l.is_capture && l.id == session.active)?;
+        let caps = leg.elements.first()?.static_pad("src")?.current_caps()?;
+        (caps.structure(0)?.name() == media).then_some(media)
+    }
+}
+
 impl CaptureLegBuild<'_> {
+    /// Limit Auto's family choice for this open, not the camera's size, rate,
+    /// discovery record or the preset that the missing pick will rejoin with.
+    pub(super) fn serving_cover(
+        &self,
+        rebuild: &super::held_devices::Rebuild,
+        devices: &[DiscoveredDevice],
+    ) -> Option<DiscoveredDevice> {
+        let id = rebuild.on_air.as_deref()?;
+        if self.selected == Some(id) || !rebuild.named().is_empty() {
+            return None;
+        }
+        let media = if rebuild.restoring {
+            rebuild.previous_cover_format
+        } else {
+            rebuild.cover_format.or(rebuild.previous_cover_format)
+        }?;
+        if self.input_mode.map(super::devices::family_media_type) != Some(media) {
+            return None;
+        }
+        let previous = rebuild.cameras.place(id)?.camera()?;
+        let device = devices.iter().find(|d| d.id == id)?;
+        let formats = &device.caps_summary.media_types;
+        if previous.usb_attachment != device.usb_attachment
+            || orientation::identity(previous) != orientation::identity(device)
+            || formats.len() < 2
+            || !formats.iter().any(|format| format == media)
+        {
+            return None;
+        }
+        let mut cover = device.clone();
+        cover
+            .caps_summary
+            .media_types
+            .retain(|format| format == media);
+        Some(cover)
+    }
+
     /// The same with other settings.
     pub(crate) fn with<'a>(&'a self, overrides: &'a Overrides) -> CaptureLegBuild<'a> {
         CaptureLegBuild { overrides, ..*self }

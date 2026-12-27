@@ -26,11 +26,9 @@
 //! — the primary-loss latch's own timestamp — rather than a floor-specific
 //! signal.
 //!
-//! The composition primary's identity, for the whole suspended episode, is
-//! `IntentState.intended.input_id` — the operator's explicit primary
-//! selection at composition start. `intended` is untouched by internal
-//! transitions, so it survives the session swap the Suspend/Resume
-//! transitions perform; once the projection has rebuilt into an ordinary
+//! The composition primary is the named input or the first retained
+//! layout place for an automatic choice. Only the resume projection
+//! needs a concrete name. Once the projection has rebuilt into an ordinary
 //! switching session, the primary starts out as one of its lost cameras
 //! (`Engine::split_lost`), even when discovery lists it again already: only an
 //! ordinary rejoin opens it. That moves `intended` to the ID the camera returns
@@ -40,7 +38,7 @@
 
 use std::time::{Duration, Instant};
 
-use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
+use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
@@ -163,7 +161,13 @@ impl Engine {
     /// takes `Engine.lifecycle`.
     pub(crate) fn composition_suspend_tick(&self) {
         let mut inner = self.inner.lock();
-        let notice = composition_suspend_tick_locked(&mut inner, Instant::now());
+        // Measure the dwell on the same clock that recorded the camera commits.
+        let now = inner
+            .session
+            .as_ref()
+            .and_then(|s| s.rebind.as_ref())
+            .map_or_else(Instant::now, |ctx| ctx.now());
+        let notice = composition_suspend_tick_locked(&mut inner, now);
         drop(inner);
         if let Some(notice) = notice {
             self.publish(notice);
@@ -191,8 +195,9 @@ fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
     match plan_composition_suspend(&snapshot, now) {
         Some(SuspendDecision::SuspendToSecondary) => request_suspend_to_secondary(inner),
         Some(SuspendDecision::Resume) => {
-            if let Some(intended) = inner.intent.intended.clone() {
-                Engine::request_internal_transition(inner, TransitionKind::Resume, intended);
+            if let Some(mut projection) = inner.intent.intended.clone() {
+                projection.input_id = inner.layout_main(&projection).map(str::to_owned);
+                Engine::request_internal_transition(inner, TransitionKind::Resume, projection);
             }
         }
         None => {}
@@ -210,13 +215,105 @@ fn request_suspend_to_secondary(inner: &mut Inner) {
     Engine::request_internal_transition(inner, TransitionKind::Suspend, projection);
 }
 
+impl Inner {
+    /// Reuse the second launch for a switching graph only on attributed
+    /// inset loss. Discovery alone cannot rule out a simultaneous main loss.
+    pub(super) fn layout_survivor(
+        &self,
+        intended: &StartParams,
+        failure: &EngineError,
+    ) -> Option<StartParams> {
+        let EngineError::CaptureUnavailable { capture_causes, .. } = failure else {
+            return None;
+        };
+        let main = self.layout_main(intended)?;
+        let inset = &intended.composition.as_ref()?.secondary_input_id;
+        let lost = |id: &str| capture_causes.iter().any(|entry| entry.device == id);
+        (lost(inset) && !lost(main)).then(|| StartParams {
+            input_id: Some(main.to_owned()),
+            composition: None,
+            video_passthrough: Some(cerastream_ipc::messages::VideoPassthrough::Off),
+            ..intended.clone()
+        })
+    }
+
+    /// The serving role is independent of whether the inset is lost,
+    /// newly chosen or already back and waiting for the layout dwell.
+    pub(super) fn serving_layout_main(&self, params: &StartParams) -> Option<&str> {
+        let session = self.session.as_ref()?;
+        let main = self.layout_main(params)?;
+        (session.active == main
+            && session
+                .legs
+                .iter()
+                .any(|leg| leg.is_capture && leg.id == main))
+        .then_some(session.active.as_str())
+    }
+
+    /// Enter the wait only for the existing lost inset. A later inset
+    /// edit still goes through admission but keeps the main-only graph.
+    pub(super) fn project_layout_main(&self, params: &StartParams) -> Option<&str> {
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        let old = self.intent.intended.as_ref()?.composition.as_ref()?;
+        // The explicit inset takes the returned Auto pick's place. Keep the
+        // other layout camera on air, not the first camera in discovery.
+        let session = self.session.as_ref()?;
+        if params.input_id.is_none()
+            && session.active == old.secondary_input_id
+            && session.active != *inset
+            && session
+                .cameras
+                .pick()
+                .is_some_and(|pick| pick.is_open() && pick.id() == inset)
+        {
+            return Some(&session.active);
+        }
+        if self.intent.waiting_for_inset
+            || (old.secondary_input_id == *inset && self.cameras().is_lost(inset))
+        {
+            self.serving_layout_main(params)
+        } else {
+            None
+        }
+    }
+
+    /// Picking the inset without supplying a new layout exchanges the roles.
+    /// Only the proposed settings change here; rollback still owns the old pair.
+    pub(super) fn order_layout_pick(
+        &self,
+        base: &StartParams,
+        next: &mut StartParams,
+    ) -> Result<(), cerastream_ipc::error::EngineError> {
+        if let Some(layout) = &mut next.composition {
+            if next.input_id.as_ref() == Some(&layout.secondary_input_id) {
+                let main = self.layout_main(base).ok_or_else(|| {
+                    super::composition::secondary_unavailable(&layout.secondary_input_id)
+                })?;
+                main.clone_into(&mut layout.secondary_input_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Automatic is a preference, not permission to choose a different
+    /// camera from discovery when the layout comes back.
+    pub(super) fn layout_main<'a>(&'a self, params: &'a StartParams) -> Option<&'a str> {
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        let main = params
+            .input_id
+            .as_deref()
+            .or_else(|| self.cameras().pick().map(|place| place.id()))?;
+        (main != inset).then_some(main)
+    }
+}
+
 fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
     let composition_intended = inner
         .intent
         .intended
         .as_ref()
         .is_some_and(|params| params.composition.is_some());
-    let suspension_kind = inner.intent.suspension.map(|suspension| suspension.kind);
+    let suspension_kind = inner.intent.projection_kind();
     let resume_attempts = inner.intent.resume_attempts;
     let pending_present = inner.intent.pending.is_some();
     let change_in_flight = inner.change_in_flight;
@@ -239,23 +336,17 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .as_ref()
         .and_then(super::composition::CompositionSession::down_since);
     // Without its secondary the layout cannot be built, and an attempt would be wasted.
-    let secondary_lost = |params: &&StartParams| {
-        let secondary = params.composition.as_ref().map(|c| &c.secondary_input_id);
-        secondary.is_some_and(|id| session.cameras.is_lost(id))
-    };
-    let primary_id = inner
-        .intent
-        .intended
-        .as_ref()
-        .filter(|params| !secondary_lost(params))
-        .and_then(|params| params.input_id.as_deref())
-        // One that lacks what is set would be refused, and the stream interrupted for nothing.
-        .filter(|id| !session.cameras.stands_in(id));
-    let primary_committed_at = primary_id.and_then(|id| {
-        session
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.committed_at.get(id).copied())
+    let primary_committed_at = inner.intent.intended.as_ref().and_then(|params| {
+        let main = inner.layout_main(params)?;
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        if session.cameras.is_lost(inset) || session.cameras.stands_in(main) {
+            return None;
+        }
+        let times = &session.rebind.as_ref()?.committed_at;
+        let since = *times.get(main)?;
+        // An inset opened with the graph shares its clock. One rejoining
+        // later must earn its own dwell before the layout can resume.
+        Some(times.get(inset).map_or(since, |&at| since.max(at)))
     });
     SuspendSnapshot {
         composition_intended,

@@ -13,9 +13,15 @@ impl Engine {
         error: EngineError,
         cancelled: bool,
     ) -> EngineError {
-        if cancelled || !self.inner.lock().rebuild.restoring {
+        if cancelled {
             return error;
         }
+        let inner = self.inner.lock();
+        let resuming = inner.capture_transition.is_some() && session.composition.is_some();
+        if !(inner.rebuild.restoring || resuming) {
+            return error;
+        }
+        drop(inner);
         session
             .rollback_camera_error()
             .or_else(|| blocking_launch_work(true, || session.moved_passthrough()))

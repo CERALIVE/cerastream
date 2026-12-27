@@ -1113,6 +1113,45 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
     result.map_err(|wrong| format!("{number}: {}\n    {wrong}", world.log.join(" ")))
 }
 
+/// Seed 5639: a change while C covers proves the encoded graph. Undo the next
+/// change after A opens again but before the stable-return tick can resume it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_during_rejoin_preserves_passthrough() {
+    if !in_own_process(module_path!(), "undo_during_rejoin_preserves_passthrough") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut world = Bench::start(&fixture, &mut Random::new(5639)).await;
+    world.unplug(0);
+    world.notice().await;
+    world.list();
+    let engine = Arc::clone(&world.engine);
+    let resize =
+        |size: &str| serde_json::from_value(serde_json::json!({"resolution": size})).unwrap();
+    let applied = engine.change_config(resize("1920x1080")).await.unwrap();
+    assert_eq!(applied.phase, ConfigChangePhase::Applied);
+    assert_eq!(super::number_taken::on_air(&engine).1, "7-1");
+
+    world.plug_in(0, "4-1", 5);
+    world.pass(1).await;
+    assert!(world.open().iter().any(|(_, camera)| *camera == Some(0)));
+    assert_eq!(super::number_taken::on_air(&engine).1, "7-1");
+    world.list();
+    let undone = engine.change_config(resize("1280x720")).await.unwrap();
+    assert_eq!(undone.phase, ConfigChangePhase::Reverted);
+
+    world.now = world.now.max(Instant::now());
+    world.pass(5).await;
+    let port = super::number_taken::on_air(&engine).1;
+    let status = {
+        let inner = engine.inner.lock();
+        inner.session.as_ref().unwrap().active_encode()
+    };
+    engine.stop(None).await.unwrap();
+    assert_eq!(port, "4-1");
+    assert_eq!(status.passthrough, Some(true));
+}
+
 async fn walks(part: u64) {
     let asked = std::env::var("CERASTREAM_CAMERA_WALKS").ok();
     let count = asked.map_or(WALKS, |count| count.parse().expect("a number"));

@@ -156,8 +156,7 @@ pub(crate) fn held_for(
 /// flight only.
 #[derive(Default)]
 pub(super) struct Rebuild {
-    /// The stream's cameras as they were before the change. Every graph the change tries is
-    /// built from these, so one that fails leaves nothing behind.
+    /// Every graph the change tries starts with the same pre-change cameras.
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
@@ -170,6 +169,7 @@ pub(super) struct Rebuild {
     pub(super) adapted: bool,
     /// It stands in for passthrough, which lost its camera.
     pub(super) suspends_passthrough: bool,
+    pub(super) passthrough_return: Option<(UsbAttachment, Instant)>,
     /// The first camera of the suspended layout this stream stands in for. Only a rejoin
     /// opens it: that times its return and moves the layout to the number it returns under.
     pub(super) layout_primary: Option<String>,
@@ -185,6 +185,9 @@ pub(super) struct Rebuild {
     /// The change asks for another frame rate than the operator had set. A stream that adapted to a backup can
     /// run at yet another one.
     pub(super) rerated: bool,
+    /// Only this Apply's explicit format, never the absent camera's inherited preset.
+    pub(super) cover_format: Option<&'static str>,
+    pub(super) previous_cover_format: Option<&'static str>,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
     /// All rollback graphs, their handoffs and picture proof share one start budget.
@@ -225,13 +228,13 @@ impl Rebuild {
         cameras.restore_picked_name();
         let mut held = session.held_devices();
         held.extend(session.reopening_devices());
+        let running = inner.current_params.as_ref();
         Self {
             cameras,
             on_air: Some(session.active.clone()),
-            ran_with: inner
-                .current_params
-                .as_ref()
-                .and_then(|own| resolve_overrides(own).ok()),
+            previous_cover_format: inner.covering_format(),
+            passthrough_return: inner.passthrough_return(),
+            ran_with: running.and_then(|own| resolve_overrides(own).ok()),
             held,
             adapted: inner.adapted_backup().is_some(),
             picked: inner.rebuild.picked.clone(),
@@ -429,6 +432,8 @@ impl Inner {
         session.mark_stand_in(self.resizing() || for_layout, rebuild.adapted, named);
         if for_layout {
             session.ask_as_the_layout();
+        } else if waits && self.suspended_pick().is_some() {
+            return rebuild.join_passthrough_pick(session);
         }
         // A stream that adapted to a backup can have opened the pick again, and so can one that stands
         // in for a layout, which waits for that camera also while it is on air alone.

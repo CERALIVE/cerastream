@@ -3,16 +3,23 @@
 
 use std::time::{Duration, Instant};
 
+use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_ipc::error::{CaptureCause, EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState, VideoPassthrough};
 
-use super::held_devices::{attachment_moved, camera_unavailable};
+use super::held_devices::{attachment_moved, camera_unavailable, Rebuild};
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const RESUME_STABLE_DWELL_MS: u64 =
     super::capture_resilience::recovery_lanes::REPROMOTE_DWELL_MS;
 pub(super) const MAX_RESUME_ATTEMPTS: u32 = 3;
+
+/// The operator named the suspended primary, not just a node it used to own.
+pub(super) struct NamedPrimary {
+    pub(super) id: String,
+    pub(super) unit: UsbAttachment,
+}
 
 pub(super) fn request_passthrough_suspend(inner: &mut Inner, input_id: &str) -> bool {
     if inner.intent.pending.is_some() || inner.change_in_flight {
@@ -39,6 +46,63 @@ fn without_passthrough(params: &StartParams) -> StartParams {
     StartParams {
         video_passthrough: Some(VideoPassthrough::Off),
         ..params.clone()
+    }
+}
+
+impl Inner {
+    /// Snapshot before the rebuild gives a renumbered pick its original name.
+    pub(super) fn passthrough_return(&self) -> Option<(UsbAttachment, Instant)> {
+        let pick = self.suspended_pick().filter(|pick| pick.is_back())?;
+        let ctx = self.session.as_ref()?.rebind.as_ref()?;
+        let since = *ctx.committed_at.get(pick.id())?;
+        Some((pick.camera()?.usb_attachment.clone()?, since))
+    }
+
+    pub(super) fn restores_passthrough_cover(&self, proven: &StartParams) -> bool {
+        self.suspended_pick().is_some() && proven.video_passthrough == Some(VideoPassthrough::Off)
+    }
+
+    pub(super) fn still_owes_passthrough(&mut self) -> bool {
+        if self.suspended_pick().is_none() {
+            return false;
+        }
+        // A queued Resume belongs to the retired graph. Let the new clock decide.
+        let pending = self.intent.pending.as_ref();
+        if pending.is_some_and(|r| r.kind == TransitionKind::Resume) {
+            self.intent.pending = None;
+        }
+        !self.session.as_ref().is_some_and(Session::is_passthrough)
+    }
+}
+
+impl Rebuild {
+    /// The encoded shot can be the backup. Only the pick can earn the return.
+    pub(super) fn join_passthrough_pick(&self, session: &mut Session) {
+        let Some(pick) = session.cameras.pick() else {
+            return;
+        };
+        let id = pick.id().to_owned();
+        let back = pick.is_back();
+        session.cameras.set_home(Some(&id));
+        if !back {
+            return;
+        }
+        let held = session
+            .legs
+            .iter()
+            .find(|leg| leg.is_capture && leg.id == id)
+            .and_then(|leg| leg.held_device.as_ref());
+        let Some(camera) = held else {
+            return;
+        };
+        let continued = self
+            .passthrough_return
+            .as_ref()
+            .filter(|(unit, _)| camera.usb_attachment.as_ref() == Some(unit));
+        if let Some(ctx) = session.rebind.as_mut() {
+            let since = continued.map_or_else(Instant::now, |(_, since)| *since);
+            ctx.committed_at.insert(id, since);
+        }
     }
 }
 

@@ -1237,48 +1237,81 @@ already lists again: only a rejoin records when the primary came back and moves 
 stored layout to the ID it came back under. The camera record keeps the primary across a
 failed resume, also while the safe harbor has no camera.
 
-Changing the encoder or frame rate does not pick the second camera permanently,
-even if it has the set resolution. Rolling back to a proven single-camera
-stream also keeps the layout waiting. If the operator changes the resolution
-to one the second camera has, that change is for the second camera and ends
-the wait. See `Engine::waits_through` in `small_backup.rs`.
+Changing the encoder, frame rate or resolution does not pick the second
+camera permanently. `Engine::waits_through` keeps the layout waiting
+independently of the cover's size. Rolling back to a proven single-camera
+stream also keeps the wait. Picking the inset as main during suspension
+without a new layout exchanges the two roles before projection. A failed
+edit leaves the previous order intact.
+
+If the main camera was automatic and has reopened while the inset still
+covers, choosing that returning camera as the new inset keeps the cover
+as main. Apply uses the reopened camera's current place, even after a
+device number change. Only a proven change replaces the queued pair.
+The saved main preference stays null. An explicitly named main cannot
+also be the inset, even if the edit only changes the inset.
 
 Moving or resizing the inset, changing its opacity or choosing another
 inset camera keeps the wait for the main camera. The engine checks the
 layout even though the temporary graph has no compositor. A newly
 chosen inset must be listed and distinct from the main camera. An
 unchanged inset can still be away during a layout edit. Resume uses
-the latest accepted layout. Removing the layout or switching the main camera
+the latest accepted layout. Removing the layout or using `switch-input`
 cancels that return.
 
 If rollback cannot find one camera in discovery, it uses the other one.
 A missing main camera takes the same path as a failed main camera probe.
 When only the inset is missing, the main camera stays eligible to open
-and carries the picture until the inset returns. If that main camera
+and carries the picture until the inset returns. A settings rebuild can
+also run the main camera alone if the live layout has already lost its
+unchanged inset. New inset choices and geometry still need validation.
+The accepted layout stays in intent. If Apply builds a graph without
+the requested compositor, it owes the entire latest ordered pair, even
+when neither camera keeps its old role. An input pick in settings is
+not `switch-input`. Confirming the camera Auto already
+put on air by name keeps the same return. `waiting_for_inset` keeps the
+resume path active while the inset is missing or settling, including
+after choosing a different available inset. A working main is not absent.
+The later camera commitment starts the pair's three-second dwell. Capture
+status lists the lost inset as degraded, preserving any specific cause
+and otherwise using `secondary-unavailable`. Only the camera actually
+on air supplies the new rollback proof. If that main camera
 drops later, `StreamCameras::lose` waits for the inset. If the main
 camera returns first, `StreamCameras::opened` follows it instead.
-A third camera covers until the first returning layout camera has been
-stable for three seconds. A manual switch replaces the pair and cancels
-that return.
+A third camera covers until either eligible layout camera has been
+stable for three seconds. A main camera that reopened only at a backup
+size does not block the inset. Neither return replaces a working layout
+member with another single shot. A manual switch cancels that return.
+While a switching graph covers the pair, keep the selector stamps and
+program picture count active. After each cut, supervision or Apply checks
+the new selection against its own cut before saving the single shot.
+Refresh the missing role without changing the queued order or dwell.
 
 If the main camera comes back first, a rollback records its return even
 while it streams alone. That lets the layout resume once the second camera
-returns. After a successful resume, the engine puts both camera choices and
-the layout back into the saved settings if they held only the stand-in.
-It also saves the main camera's USB identity when available. If a later
+returns. Both the stand-in and the resumed layout go through the same
+picture check as Start before replacing the rollback target. An explicit
+format change during the wait must match the active source before decode,
+even if the change also removes the layout. A mismatch rolls back without
+changing the requested layout. Black keeps the last proven camera.
+Resume saves the main camera's USB identity when available. If a later
 format change fails after the camera gets a new device number, rollback
 can follow the same camera to that number.
 The next rollback then restores the layout with the settings applied during
 the wait.
 
-The primary's identity for resume purposes is `IntentState.intended.input_id`, the
-operator's explicit primary at composition start. When that device is committed
-and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not
-lost, `Resume` requests the original composition. A resume that fails takes the safe harbor and is
+Resume uses the named main camera or, for an automatic choice, the first
+retained layout place. Only the resume request needs its current device ID.
+The operator's automatic setting remains null. Resume waits for the main
+camera and any rejoined inset to be stable for 3000 ms each. If the inset
+fails during that launch, a front-only picture does not prove the layout.
+After retirement the same second attempt normally reserved for black runs
+a switching graph with the main camera instead. It keeps the layout in
+intent and can prove only the camera on air. Other resume failures take
+the safe harbor and are
 followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
-published and the session stays suspended on the secondary. A primary the operator
-never named (auto-resolved) can be suspended but not resumed; that is recorded as
-a limit, not hidden. Losing only the SECONDARY still degrades it alone and now
+published and the session stays suspended on the secondary.
+Losing only the SECONDARY still degrades it alone and now
 reports `degraded`, not `normal` (a matrix finding).
 
 ### Passthrough: suspend to transcode standby, resume the same input
@@ -1299,8 +1332,16 @@ before the outcome gate: an Auto request that resolves to transcode is a
 successful start but a failed resume, exactly like a force-mode GOP refusal.
 Three failed resumes end in one notice with the transcode session left suspended.
 
-A settings change while the backup is on air is applied, and the wait goes on, whatever
-sizes the backup has. Passthrough then resumes with the new settings. That holds only if
+Undo restores the proven picture, which can be an encoded backup. Opening the
+picked camera beside it does not prove passthrough. If the rebuild opens that
+camera itself, its return counts from the open graph's installation. Only the
+same verified USB attachment keeps time already earned, even if its video
+number changes. A replacement on the same number starts a new three-second
+wait. Once passthrough proves itself, a later undo restores that mode.
+
+A settings change can keep the backup on air and preserve the wait. An explicit
+capture format must match the backup on air or the change rolls back.
+Passthrough can resume with the new settings only if
 the change leaves the camera, the layout and the passthrough choice alone, and if the lost
 camera lists the size and still passes the static gates; a resume that must fail would only
 interrupt the stream.
@@ -1510,6 +1551,11 @@ real mode. The backup still chooses its format automatically, just as it did
 before the rebuild. The picked camera's pipeline and input mode belong to
 the return, not to the backup. Repeating the selected pipeline in Apply
 does not change the backup's format, whether adaptation is queued or live.
+An explicit `input_mode` edit is different. With either rate policy, an
+automatic cover must actually send that format before Apply can succeed.
+The engine checks its source pad before decode, even after layout removal
+or a loss during a previous change. A mismatch rolls back. The check
+does not bind idle spares or carry the failed request into the next edit.
 Switch ends the automatic return. The next Apply keeps the camera on air
 in its working mode unless the operator changes it.
 A changed actuation instant or class restarts the dwell. Operator intent

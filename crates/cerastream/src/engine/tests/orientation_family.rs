@@ -208,6 +208,7 @@ async fn only_the_picked_camera_has_the_size_and_format_set_together() {
     }
     check_output(&engine, "front", (1920, 1080), "1920x1080").await;
     assert_eq!(pad(&engine, "front").unwrap().0, AVC);
+    assert_eq!(pad(&engine, "rear").unwrap().0, JPEG);
     engine.stop(None).await.unwrap();
 }
 

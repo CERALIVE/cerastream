@@ -52,7 +52,9 @@ impl Session {
             let mut s = graph.state.lock();
             if !s.provisional && s.crossing.is_some() {
                 s.settling = false;
-                graph.finish();
+                if s.layout_revision.is_none() {
+                    graph.finish();
+                }
             }
             return notices;
         }
@@ -238,11 +240,18 @@ impl Engine {
                     let need_route = attempt.is_none()
                         && session.camera_switch()
                         && self.known_good.lock().confirmed_target().is_none();
-                    if !state.settling && !need_route {
+                    let finish = !state.settling && !need_route;
+                    let switching = session.camera_switch();
+                    drop(state);
+                    let result = decide(&mut inner, outcome);
+                    // Keep stamping and counting through every cut while the pair is owed.
+                    if switching && outcome == Outcome::Proven && inner.covering_layout() {
+                        let mut state = graph.state.lock();
+                        state.layout_revision = Some(state.revision);
+                    } else if finish {
                         graph.finish();
                     }
-                    drop(state);
-                    return Ok(decide(&mut inner, outcome));
+                    return Ok(result);
                 }
             }
             tokio::time::sleep_until((Instant::now() + SLICE).min(deadline).into()).await;

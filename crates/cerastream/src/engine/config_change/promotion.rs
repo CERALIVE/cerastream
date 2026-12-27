@@ -33,6 +33,57 @@ impl Session {
     }
 }
 
+/// Apply holds lifecycle throughout the launch, so no fresh Start can own picks.
+pub(super) struct PrimaryPin<'a>(&'a Engine);
+
+impl Drop for PrimaryPin<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lock().start_picks.clear();
+    }
+}
+
+impl Engine {
+    /// Undo the setting, not the verified return of the camera it was for.
+    /// Change only this launch recipe. The cover stays proven until the gate.
+    pub(super) fn restore_named_primary(
+        &self,
+        inner: &mut Inner,
+        good: &mut KnownGoodTarget,
+        named: Option<DiscoveredDevice>,
+    ) -> Option<PrimaryPin<'_>> {
+        let camera = named?;
+        let intended = inner.intent.intended.as_ref()?;
+        if inner.intent.unconfirmed
+            || !inner.restores_passthrough_cover(&good.params)
+            || !inner.rebuild.cameras.is_pick(&camera.id)
+            || !inner.start_picks.is_empty()
+            || !inner
+                .rebuild_cameras
+                .iter()
+                .any(|row| row.id == camera.id && row.usb_attachment == camera.usb_attachment)
+            || intended.video_passthrough != Some(VideoPassthrough::On)
+            || intended
+                .input_id
+                .as_ref()
+                .is_some_and(|id| *id != camera.id)
+        {
+            return None;
+        }
+        good.params.input_id = Some(camera.id.clone());
+        good.params.video_passthrough = intended.video_passthrough;
+        good.mode_owner.clone_from(&good.params.input_id);
+        good.input_identity = usb_identity_of(&camera);
+        // Exclude a new occupant during handoff. Unlike a fresh Start, loss
+        // must still reach the live fallback, not fail admission.
+        inner.start_picks.push(crate::engine::lifecycle::Pick {
+            row: camera,
+            listed: false,
+            closed: false,
+        });
+        Some(PrimaryPin(self))
+    }
+}
+
 impl KnownGoodTarget {
     pub(super) fn witness(&mut self, session: &Session) {
         if session.goes_back_to(&self.params) != session.active {
@@ -42,6 +93,8 @@ impl KnownGoodTarget {
             && session.switch.is_some()
             && session.active != crate::engine::STANDBY_LEG_ID
         {
+            // A switching graph can prove a survivor, not a two-camera layout.
+            self.params.composition = None;
             self.mode_owner = session.preset_owner().or_else(|| self.mode_owner.clone());
             if self.params.input_id.as_ref() != Some(&session.active) {
                 self.input_identity = session
@@ -56,44 +109,91 @@ impl KnownGoodTarget {
 }
 
 impl Engine {
-    /// Suspension can retire Start before its first proof. Give the replacement
-    /// the same chance to prove itself, also if it starts on black and a camera
-    /// joins later. Never displace a proven target with a temporary graph.
-    pub(in crate::engine) fn propose_layout_recovery(&self, inner: &Inner) {
+    /// Recheck the attachment after the refused graph has released its cameras.
+    pub(super) fn returning_primary(&self, pick: &NamedPrimary) -> Option<DiscoveredDevice> {
+        self.start_cameras(None).into_iter().find(|row| {
+            row.id == pick.id
+                && row.usb_attachment.as_ref() == Some(&pick.unit)
+                && !crate::engine::held_devices::attachment_moved(row)
+        })
+    }
+
+    pub(super) fn confirm_restored_picture(&self, inner: &Inner, good: &KnownGoodTarget) {
+        let mut restored = good.clone();
+        if let Some(session) = inner.session.as_ref() {
+            if session.active == crate::engine::STANDBY_LEG_ID {
+                return;
+            }
+            if !session.is_passthrough()
+                && (inner.rebuild.suspends_passthrough || inner.suspended_pick().is_some())
+            {
+                restored.params.video_passthrough = Some(VideoPassthrough::Off);
+            }
+            restored.witness(session);
+        }
+        self.known_good.lock().confirm(restored);
+    }
+
+    /// Prove the working camera, not the layout or passthrough it covers.
+    pub(in crate::engine) fn propose_camera_recovery(&self, inner: &Inner) {
         let Some(params) = inner.current_params.as_ref() else {
             return;
         };
-        if params.composition.is_none() && !inner.restores_layout_stand_in(params) {
+        if params.composition.is_none()
+            && !inner.restores_layout_stand_in(params)
+            && !inner.restores_passthrough_cover(params)
+            && !inner.session.as_ref().is_some_and(Session::is_passthrough)
+        {
             return;
         }
         let mut good = self.known_good.lock();
-        if good.confirmed_target().is_none() {
-            good.propose_target(KnownGoodTarget {
-                mode_owner: inner.session.as_ref().and_then(Session::preset_owner),
-                params: params.clone(),
-                input_identity: None,
-                bound_audio: inner.intent.bound_audio.clone(),
-            });
+        if !inner.session.as_ref().is_some_and(Session::eligible)
+            && good.confirmed_target().is_some()
+        {
+            return;
         }
+        good.propose_target(KnownGoodTarget {
+            mode_owner: inner.session.as_ref().and_then(Session::preset_owner),
+            params: params.clone(),
+            input_identity: None,
+            bound_audio: inner.intent.bound_audio.clone(),
+        });
     }
 
-    pub(super) fn require_layout_rollback(&self) -> Result<(), EngineError> {
-        self.confirm_live_candidate();
-        // Only a pending Start or its replacement needs this proof before teardown.
-        if self.known_good.lock().has_candidate() {
-            return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
-        }
-        Ok(())
-    }
-
-    /// A change during the wait for a layout is saved with the camera that stood in, or with none. Once
-    /// the layout runs again, a refused change must find its main camera also under another number.
-    pub(in crate::engine) fn identify_saved_layout(&self) {
-        let saved = self.known_good.lock().confirmed_target();
-        let layout = saved.filter(|own| own.params.composition.is_some());
-        let identity = layout.and_then(|own| self.capture_input_identity(&own.params));
-        if identity.is_some() {
-            self.known_good.lock().identify_confirmed(identity);
+    pub(super) async fn require_layout_rollback(
+        &self,
+        deadlines: ChangeDeadlines,
+    ) -> Result<(), EngineError> {
+        // A camera can leave standby just before Apply. Its pad has caps
+        // before its pictures reach the mux. Keep the graph until they do.
+        let due = Instant::now() + deadlines.gate();
+        let order = self.inner.lock().intent.camera_order;
+        loop {
+            self.confirm_live_candidate();
+            {
+                let inner = self.inner.lock();
+                if inner.stop_cuts_in(super::super::authority::CutIn::Apply)
+                    || inner.intent.camera_order != order
+                {
+                    return Err(EngineError::NotStreaming);
+                }
+                let cut = inner.session.as_ref().is_some_and(|s| {
+                    let state = s.picture.graph.state.lock();
+                    state.layout_revision.is_some_and(|r| r != state.revision)
+                });
+                let good = self.known_good.lock();
+                if !cut && !good.has_candidate() && good.confirmed_target().is_some() {
+                    return Ok(());
+                }
+                if !cut
+                    || !inner.covering_layout()
+                    || !inner.session.as_ref().is_some_and(Session::eligible)
+                    || Instant::now() >= due
+                {
+                    return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
+                }
+            }
+            tokio::time::sleep_until(due.min(Instant::now() + GATE_POLL)).await;
         }
     }
 
@@ -149,13 +249,23 @@ impl Engine {
     }
 
     pub(in crate::engine) fn confirm_live_candidate(&self) {
-        let (owner, active, order, bus, mut selected) = {
+        let (owner, active, order, revision, bus, mut selected) = {
             let inner = self.inner.lock();
             let Some(s) = inner.session.as_ref() else {
                 return;
             };
-            if !s.eligible() || inner.operator_stop_matched() {
+            if inner.operator_stop_matched() {
                 return;
+            }
+            let (revision, layout) = {
+                let state = s.picture.graph.state.lock();
+                (state.revision, state.layout_revision)
+            };
+            if !s.eligible() || layout.is_some() && !inner.covering_layout() {
+                return;
+            }
+            if layout.is_some_and(|saved| saved != revision) {
+                self.propose_camera_recovery(&inner);
             }
             let Some(candidate) = self.known_good.lock().candidate() else {
                 return;
@@ -164,6 +274,7 @@ impl Engine {
                 s.picture.graph.clone(),
                 s.active.clone(),
                 inner.intent.camera_order,
+                revision,
                 s.pipeline.bus(),
                 candidate.params,
             )
@@ -180,7 +291,9 @@ impl Engine {
                 self.publish(notice);
             }
         }
-        selected.input_id = Some(active.clone());
+        if selected.composition.is_none() {
+            selected.input_id = Some(active.clone());
+        }
         let identity = self.capture_input_identity(&selected);
         let inner = self.inner.lock();
         let Some(s) = inner.session.as_ref() else {
@@ -205,11 +318,15 @@ impl Engine {
         }
         s.remember_running_cameras(&mut candidate.params);
         {
-            let proof = owner.state.lock();
-            if !s.picture.proved(&proof) {
+            let mut proof = owner.state.lock();
+            if proof.revision != revision || !s.picture.proved(&proof) {
                 return;
             }
-            owner.finish();
+            if proof.layout_revision.is_some() {
+                proof.layout_revision = Some(revision);
+            } else {
+                owner.finish();
+            }
         }
         self.known_good.lock().confirm(candidate);
     }

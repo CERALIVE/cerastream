@@ -76,6 +76,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
         return None;
     }
     if inner.state != StreamState::Streaming
+        || inner.intent.waiting_for_inset
         || inner.change_in_flight
         || inner.intent.pending.is_some()
         || inner.transition_scheduled
@@ -326,7 +327,7 @@ mod picture_shape_tests {
         ] {
             let next = project(
                 &params,
-                suspension_after_success(kind, 0, Some(&params)),
+                suspension_after_success(kind, 0, Some(&params)).map(|s| s.kind),
                 Some(Resolution::P720),
             );
             assert_eq!(output(&next), (1080, 1440), "{kind:?}");

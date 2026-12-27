@@ -1,4 +1,4 @@
-# cerastream — streaming engine
+# cerastream: streaming engine
 
 Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENTS.md)
 
@@ -23,19 +23,24 @@ quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Keep the [inset wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 interruptible and separate from recovery.
 Preserve the [latest layout](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
-through inset, encoder and rate changes and rollback. Require picture proof
-before saving a replacement. Either layout camera beats a spare.
+through inset, encoder and rate edits and rollback. Keep order on shared resizes.
+Require fresh proof per cut. Either eligible member beats a spare after dwell.
+Main alone never proves both. Separate proof from intent. Stop and black
+prove nothing. Check formats on air even after layout removal, not on idle spares.
+Prove passthrough; time each USB attachment. Auto tracks place. Picking the
+inset while suspended swaps roles; Switch cancels return. Keep a lost inset
+rejoinable on Apply. Report it degraded, not main absent.
 Persist applied live controls for Apply, rollback and recovery, never
 echoed requests or standby clamps.
 
 ## STRUCTURE
-- `crates/` — engine, core, HAL, IPC, transport and shared types
+- `crates/`: engine, core, HAL, IPC, transport and shared types
 - `crates/cerastream-ipc/tests/fixtures/ipc/` (IPC corpus)
-- `ci/` — suite pins and cross-build tooling
-- `packaging/` — device package contracts
-- `scripts/` — ownership, LOC and template gates
-- `tests/` — integration, boot and hardware drills
-- `docs/` — ADRs, engineering notes and preserved contracts
+- `ci/`: suite pins and cross-build tooling
+- `packaging/`: device package contracts
+- `scripts/`: ownership, LOC and template gates
+- `tests/`: integration, boot and hardware drills
+- `docs/`: ADRs, engineering notes and preserved contracts
 
 ## COMMANDS
 [Gates, CI and soaks](docs/agents/commands.md).
@@ -77,7 +82,7 @@ See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
 - Consumers import producer types and never shadow wire types; a CeraUI consumer of a new field merges only after the producer commit is on main.
 - Keep IPC additive within its major; update Rust and schema.md together and regenerate fixtures, never hand-edit them; CeraUI mirrors the schemas in Zod.
 - CeraUI owns its client in-repo (packages/cerastream); never reintroduce an npm bindings package.
-- Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager` (CeraUI's own pin), because it installs and tests CeraUI's lockfile.
+- Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager`, because it installs and tests CeraUI's lockfile.
 - No path above this checkout in tracked code, tests or docs; no sibling fixture symlinks.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.

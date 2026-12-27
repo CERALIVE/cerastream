@@ -3,7 +3,7 @@ use super::change_presence::{discovery_lists, run_queued};
 use super::number_taken::{on_air, open_cameras, same_serial};
 use super::*;
 use crate::engine::SessionMode;
-use cerastream_ipc::messages::ConfigChangePhase;
+use cerastream_ipc::messages::{ConfigChangePhase, VideoPassthrough};
 
 async fn stream(fixture: &Fixture, passthrough: Option<&str>) -> Arc<Engine> {
     let a = bench(fixture.root());
@@ -18,7 +18,7 @@ async fn stream(fixture: &Fixture, passthrough: Option<&str>) -> Arc<Engine> {
     engine
 }
 
-async fn undo(engine: &Engine) {
+async fn refused_size(engine: &Engine) {
     let change = serde_json::json!({ "resolution": "3840x2160" });
     let reply = engine
         .change_config(serde_json::from_value(change).unwrap())
@@ -29,13 +29,17 @@ async fn undo(engine: &Engine) {
         (ConfigChangePhase::Reverted, StreamState::Streaming),
         "{reply:?}"
     );
+}
+
+async fn undo(engine: &Engine) {
+    refused_size(engine).await;
     assert_eq!(on_air(engine).1, "7-1");
     assert_eq!(waiting(engine).0, [A]);
     let inner = engine.inner.lock();
     assert!(inner.session.as_ref().unwrap().switch.is_some());
 }
 
-fn at_open(engine: &Arc<Engine>, loss: fn()) {
+fn at_open(engine: &Arc<Engine>, loss: impl FnOnce() + Send + 'static) {
     let engine = Arc::clone(engine);
     BUS.lock().as_mut().unwrap().on_connect = Some(Box::new(move || {
         assert!(engine.inner.lock().rebuild.restoring);
@@ -43,6 +47,239 @@ fn at_open(engine: &Arc<Engine>, loss: fn()) {
         let bus = bus.as_mut().unwrap();
         bus.on_ready = Some((bus.ready, Box::new(loss)));
     }));
+}
+
+fn return_a(engine: &Engine, id: &str) {
+    plug("5-1", "5", "8", SERIAL, false);
+    discovery_lists(engine, vec![same_serial(id, "5-1"), same_serial(C, "7-1")]);
+}
+
+fn return_time(engine: &Engine) -> Instant {
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    let pick = inner.suspended_pick().expect("still owed passthrough");
+    assert!(pick.is_back());
+    assert_eq!(session.active_encode().passthrough, Some(false));
+    let clocks = &session.rebind.as_ref().unwrap().committed_at;
+    *clocks.get(pick.id()).expect("the open pick has a clock")
+}
+
+fn queue_return(engine: &Engine, since: Instant) {
+    discovery_lists(engine, vec![]);
+    engine.passthrough_suspend_tick_at(since + Duration::from_millis(2999));
+    assert!(engine.inner.lock().intent.pending.is_none());
+    assert_eq!(return_time(engine), since);
+    engine.passthrough_suspend_tick_at(since + Duration::from_millis(3000));
+    let inner = engine.inner.lock();
+    let request = inner.intent.pending.as_ref().expect("stable return");
+    assert_eq!(request.kind, TransitionKind::Resume);
+    assert_eq!(request.projection.input_id.as_deref(), Some(A));
+}
+
+async fn check_return_and_undo(engine: &Arc<Engine>) {
+    let passed = || {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(session.active_encode().passthrough, Some(true));
+        assert!(inner.intent.suspension.is_none());
+        assert!(session.capture_suspension.is_none());
+        assert!(inner.intent.pending.is_none());
+        drop(inner);
+        assert_eq!(on_air(engine), (A.into(), "5-1".into()));
+        let bus = BUS.lock();
+        assert!(matches!(&bus.as_ref().unwrap().held[..], [(_, "5-1", "8")]));
+    };
+    run_queued(engine).await;
+    passed();
+    discovery_lists(engine, vec![same_serial(C, "7-1")]);
+    refused_size(engine).await;
+    passed();
+    engine.stop(None).await.unwrap();
+    assert_eq!(engine.inner.lock().state, StreamState::Idle);
+    assert!(BUS.lock().as_ref().unwrap().held.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_replug_at_rollback_ready_or_after_reply() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_replug_at_rollback_ready_or_after_reply",
+    ) {
+        return;
+    }
+    for (ready, id) in [
+        (false, A),
+        (false, "/dev/video5"),
+        (true, "/dev/video5"),
+        (true, A),
+    ] {
+        eprintln!("return at READY={ready}, {id}");
+        let fixture = Fixture::new();
+        let engine = stream(&fixture, Some("on")).await;
+        let observer = Arc::clone(&engine);
+        at_open(&engine, move || {
+            unplug_a();
+            if ready {
+                return_a(&observer, id);
+            }
+        });
+        let before = Instant::now();
+        refused_size(&engine).await;
+        assert!(BUS.lock().as_ref().unwrap().on_ready.is_none());
+        if ready && id == A {
+            assert_eq!(on_air(&engine).1, "5-1");
+        } else {
+            assert_eq!(on_air(&engine).1, "7-1");
+            assert_eq!(waiting(&engine).0, [A]);
+            if !ready {
+                return_a(&engine, id);
+            }
+            recovery_pass(&engine);
+        }
+        assert_eq!(open_cameras(&engine).len(), 2);
+        let since = return_time(&engine);
+        assert!(since >= before && since <= Instant::now());
+        queue_return(&engine, since);
+        check_return_and_undo(&engine).await;
+    }
+}
+
+async fn covering(fixture: &Fixture, apply: bool, id: &str) -> Arc<Engine> {
+    let engine = stream(fixture, Some("on")).await;
+    unplug_a();
+    lost_together::passthrough_fails(&engine).await;
+    discovery_lists(&engine, vec![]);
+    if apply {
+        let change = serde_json::json!({"resolution": "1920x1080"});
+        let reply = engine
+            .change_config(serde_json::from_value(change).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reply.phase, ConfigChangePhase::Applied);
+    }
+    return_a(&engine, id);
+    recovery_pass(&engine);
+    assert_eq!(on_air(&engine).1, "7-1");
+    discovery_lists(&engine, vec![]);
+    engine
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_keeps_the_encoded_cover_and_the_same_attachment_clock() {
+    if !in_own_process(
+        module_path!(),
+        "undo_keeps_the_encoded_cover_and_the_same_attachment_clock",
+    ) {
+        return;
+    }
+    for apply in [true, false] {
+        for id in [A, "/dev/video5"] {
+            let fixture = Fixture::new();
+            let engine = covering(&fixture, apply, id).await;
+            let since = return_time(&engine);
+            engine.passthrough_suspend_tick_at(since + Duration::from_secs(1));
+            refused_size(&engine).await;
+            assert_eq!(on_air(&engine).1, "7-1");
+            assert_eq!(open_cameras(&engine).len(), 2);
+            let good = engine.known_good_confirmed().unwrap();
+            assert_eq!(good.input_id.as_deref(), Some(C));
+            assert_eq!(good.video_passthrough, Some(VideoPassthrough::Off));
+            queue_return(&engine, since);
+            check_return_and_undo(&engine).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn naming_the_open_primary_undoes_the_size_without_waiting_for_resume() {
+    if !in_own_process(
+        module_path!(),
+        "naming_the_open_primary_undoes_the_size_without_waiting_for_resume",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let id = "/dev/video5";
+    let engine = covering(&fixture, false, id).await;
+    queue_return(&engine, return_time(&engine));
+    let change = serde_json::json!({"input_id": id, "resolution": "3840x2160"});
+    let reply = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
+    assert_eq!(on_air(&engine), (id.into(), "5-1".into()));
+    let good = engine.known_good_confirmed().unwrap();
+    assert_eq!(good.input_id.as_deref(), Some(id));
+    assert_eq!(good.video_passthrough, Some(VideoPassthrough::On));
+    {
+        let inner = engine.inner.lock();
+        assert!(inner.session.as_ref().unwrap().is_passthrough());
+        assert!(inner.intent.pending.is_none() && inner.intent.suspension.is_none());
+        assert!(inner.start_picks.is_empty());
+    }
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_after_resume_keeps_the_proven_passthrough() {
+    if !in_own_process(
+        module_path!(),
+        "undo_after_resume_keeps_the_proven_passthrough",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = covering(&fixture, true, "/dev/video5").await;
+    queue_return(&engine, return_time(&engine));
+    check_return_and_undo(&engine).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_does_not_inherit_the_queued_return() {
+    if !in_own_process(
+        module_path!(),
+        "a_replacement_does_not_inherit_the_queued_return",
+    ) {
+        return;
+    }
+    for switch in [true, false] {
+        let fixture = Fixture::new();
+        let engine = covering(&fixture, true, A).await;
+        let old = return_time(&engine);
+        queue_return(&engine, old);
+        unplug_a();
+        plug("5-1", "5", "9", SERIAL, false);
+        discovery_lists(&engine, vec![same_serial(A, "5-1")]);
+        let before = Instant::now();
+        refused_size(&engine).await;
+        assert_eq!(on_air(&engine).1, "7-1");
+        let since = return_time(&engine);
+        assert!(since >= before && since > old);
+        assert!(BUS
+            .lock()
+            .as_ref()
+            .unwrap()
+            .held
+            .iter()
+            .any(|&(_, port, address)| (port, address) == ("5-1", "9")));
+        queue_return(&engine, since);
+        if switch {
+            let pick = serde_json::json!({"input_id": A, "mode": "manual"});
+            engine
+                .switch_input(serde_json::from_value(pick).unwrap())
+                .await
+                .unwrap();
+            engine.passthrough_suspend_tick_at(since + Duration::from_secs(60));
+            assert_eq!(on_air(&engine).1, "5-1");
+            let inner = engine.inner.lock();
+            assert!(inner.intent.suspension.is_none() && inner.intent.pending.is_none());
+        }
+        engine.stop(None).await.unwrap();
+        let inner = engine.inner.lock();
+        assert_eq!(inner.state, StreamState::Idle);
+        assert!(inner.intent.suspension.is_none() && inner.intent.pending.is_none());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::engine::capture_resilience::Rejoin;
+use crate::engine::passthrough_suspend::NamedPrimary;
 
 impl Engine {
     /// One rejoin, from its first open to its commit. `list-devices` keeps naming the
@@ -343,12 +344,15 @@ impl Engine {
     /// Whether the camera passthrough lost is back for the change that runs: the stream that stands in
     /// has it open again in the mode that is set, or the change picks it from discovery's rows. It is
     /// known by the number the change picks it by from now on.
-    pub(in crate::engine) fn pick_is_back(&self) -> bool {
+    pub(in crate::engine) fn passthrough_pick(
+        &self,
+        primary: Option<&str>,
+    ) -> (bool, Option<NamedPrimary>) {
         let video = capture_video_devices(&self.device_registry_guard());
-        let (_, returns) = self.returning_cameras(video);
+        let (rows, returns) = self.returning_cameras(video);
         let mut inner = self.inner.lock();
         let Some(pick) = inner.suspended_pick() else {
-            return false;
+            return (false, None);
         };
         let (own, is_open, is_back) = (pick.id().to_owned(), pick.is_open(), pick.is_back());
         let is_own = |id: &&String| is_open && **id == own || returns.place_of(id) == Some(&own);
@@ -358,13 +362,21 @@ impl Engine {
             if !is_open {
                 self.release_taken_name(&mut inner, &returns);
             }
-            return is_back;
+            return (is_back, None);
         };
+        // A changed inset also appears in picked. Only the primary chooses the undo.
+        let camera = if is_open && id == own {
+            pick.camera()
+        } else {
+            rows.iter().find(|row| row.id == id)
+        };
+        let unit = camera.and_then(|row| row.usb_attachment.clone());
         self.end_picked_name(&mut inner, &id);
         if let Some(session) = inner.session.as_mut() {
             session.rename_waiting(&own, &id);
         }
-        true
+        let named = unit.filter(|_| primary == Some(id.as_str()));
+        (true, named.map(|unit| NamedPrimary { id, unit }))
     }
 
     fn release_taken_name(&self, inner: &mut crate::engine::Inner, returns: &Returns) {

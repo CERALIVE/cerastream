@@ -5,6 +5,22 @@ use crate::engine::{
     capture_resilience::StartOrigin, change_policy::REASON_SESSION_VANISHED,
     mic_routes::BoundAudio, teardown::TeardownTimeout,
 };
+use gstreamer::prelude::{ElementExt, PadExt};
+
+impl Session {
+    /// The missing primary owns the preset, so a cover can open in automatic
+    /// mode. Only its actual source caps can confirm a requested format.
+    fn serving_format_is(&self, media: &str) -> bool {
+        let mut legs = self.legs.iter();
+        let source = legs
+            .find(|leg| leg.is_capture && leg.id == self.active)
+            .and_then(|leg| leg.elements.first());
+        source
+            .and_then(|source| source.static_pad("src"))
+            .and_then(|pad| pad.current_caps())
+            .is_some_and(|caps| caps.structure(0).is_some_and(|s| s.name() == media))
+    }
+}
 
 impl Engine {
     /// Release the live session under the teardown deadline. Mirrors `stop`'s
@@ -59,6 +75,21 @@ impl Engine {
         let origin = StartOrigin::Operator;
         let mut decide = Some(decide);
         let mut finish = |inner: &mut Inner, outcome| {
+            if outcome == Outcome::Proven && !inner.rebuild.restoring {
+                if let Some(media) = inner.rebuild.cover_format {
+                    let session = inner.session.as_ref().ok_or(REASON_SESSION_VANISHED)?;
+                    // A loss during launch can put an automatic leg on air even without a suspension.
+                    let cover = inner.restores_layout_stand_in(&params)
+                        || session.rebind.is_some()
+                            && session.preset_owner().as_ref() != Some(&session.active);
+                    if cover && !session.serving_format_is(media) {
+                        return Err(format!(
+                            "input-format-unsupported: '{}' is not sending {media}",
+                            session.active
+                        ));
+                    }
+                }
+            }
             decide
                 .take()
                 .map(|install| install(inner, outcome))

@@ -14,7 +14,6 @@ use cerastream_ipc::messages::StartParams;
 use super::capture::{requested_capture_mode, CaptureLegBuild};
 use super::capture_resilience::StartOrigin;
 use super::held_devices::camera_unavailable;
-use super::intent::Suspension;
 use super::rate_adapt::count_as_back;
 use super::session::{resolve_overrides, resolve_session_encode};
 use super::stream_cameras::Place;
@@ -25,8 +24,9 @@ impl Inner {
     pub(super) fn restores_layout_stand_in(&self, proven: &StartParams) -> bool {
         let waiting = self.intent.suspension;
         proven.composition.is_none()
-            && waiting
-                .is_some_and(|s| s.suspension_kind == SuspensionKind::CompositionPrimaryAbsent)
+            && (self.intent.waiting_for_inset
+                || waiting
+                    .is_some_and(|s| s.suspension_kind == SuspensionKind::CompositionPrimaryAbsent))
     }
 
     /// What the operator had set before the change that runs.
@@ -36,13 +36,31 @@ impl Inner {
 
     /// Records an applied change as what the operator asked for. That ends a suspension, unless
     /// the new graph still stands in for the lost camera ([`Engine::waits_through`]).
-    pub(super) fn settle_change(&mut self, intended: StartParams, running: &StartParams) {
-        let suspension = self.intent.suspension.filter(|_| self.rebuild.stands_in);
+    pub(super) fn settle_change(
+        &mut self,
+        intended: StartParams,
+        running: &StartParams,
+        now_ms: u64,
+    ) {
+        let waiting = self.intent.suspension;
+        let layout = intended.composition.is_some();
+        // A proven main-only projection can resolve Auto differently from
+        // the old layout. Commit its places, not a named preference.
+        if let (None, Some(pair), Some(main), None, Some(session)) = (
+            &intended.input_id,
+            &intended.composition,
+            &running.input_id,
+            &running.composition,
+            &mut self.session,
+        ) {
+            session.cameras.set_picks(&[main, &pair.secondary_input_id]);
+        }
         self.intent.set_intended(intended, running);
-        let Some(waiting) = suspension else {
+        if !self.rebuild.stands_in || (!layout && waiting.is_none()) {
             return self.settle_deviation(None, 0);
-        };
-        self.settle_deviation(Some(waiting.kind), waiting.since_ms);
+        }
+        let kind = waiting.map_or(TransitionKind::Suspend, |s| s.kind);
+        self.settle_deviation(Some(kind), waiting.map_or(now_ms, |s| s.since_ms));
         if let Some(session) = self.session.as_mut() {
             let pick = session.cameras.pick().map(|own| own.id().to_owned());
             if let Some(id) = pick {
@@ -132,37 +150,38 @@ impl Engine {
     /// Whether the stream goes on waiting for the camera it lost once the change from `base` to
     /// `next`, which runs as `projection`, is applied. `suspension` is the one that this change runs
     /// under, so none if that camera is back. It goes on if the camera can send what is set and the
-    /// operator still wants it in its place. In a layout, a change to a size that the camera on air
-    /// has is for that one.
+    /// operator still wants it in its place. A layout waits for its ordered pair,
+    /// independently of the mode the temporary camera can send.
     pub(super) fn waits_through(
         &self,
-        suspension: Option<Suspension>,
+        suspension: Option<TransitionKind>,
         base: &StartParams,
         next: &StartParams,
         projection: &StartParams,
     ) -> bool {
-        // The wait is for the main camera. Resume uses the latest inset, including its camera.
-        let moved = base.input_id != next.input_id
-            || base.composition.is_some() != next.composition.is_some()
-            || base.video_passthrough != next.video_passthrough;
-        if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
+        // A reduced graph owes the accepted pair, even when neither
+        // camera keeps its previous role. Only removal cancels that layout.
+        if next.composition.is_some() {
+            return projection.composition.is_none();
+        }
+        if base.composition.is_some()
+            || suspension != Some(TransitionKind::Suspend)
+            || base.video_passthrough != next.video_passthrough
+            || base.input_id != next.input_id
+        {
             return false;
         }
-        // Only a new size can make the layout's secondary the permanent choice.
-        if next.composition.is_some() && base.resolution == next.resolution {
-            return true;
-        }
-        let (backup, camera, stands_in) = {
+        let (camera, stands_in) = {
             let inner = self.inner.lock();
             let cameras = inner.cameras();
             let on_air = inner.session.as_ref().map(|session| &session.active);
             let backup = on_air.and_then(|id| cameras.place(id)?.camera());
             let camera = cameras.pick().and_then(Place::camera);
-            let Some((backup, camera)) = backup.zip(camera) else {
+            let Some((_, camera)) = backup.zip(camera) else {
                 return false;
             };
             let stands_in = cameras.stands_in(&camera.id);
-            (backup.clone(), camera.clone(), stands_in)
+            (camera.clone(), stands_in)
         };
         // It lacks what is set where it is plugged in now. At its next return it can have that again,
         // so only a change of what is asked from it decides anew.
@@ -191,9 +210,6 @@ impl Engine {
         };
         if build.lacks_the_size(&camera) {
             return false;
-        }
-        if next.composition.is_some() {
-            return build.needs_another_size(&backup);
         }
         let resumed = StartParams {
             input_id: Some(camera.id.clone()),

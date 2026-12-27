@@ -2434,6 +2434,11 @@ publisher sends H.265 is read over SRT and reports, resumes and refuses a change
 `srt` one. Capture causes reuse the existing
 `CaptureCause` vocabulary without adding an error code or enum value.
 
+When Apply or rollback runs the main camera alone because the inset
+is missing, `capture.state` is `degraded`. The missing inset appears
+in `degraded_inputs` with its known cause or `secondary-unavailable`.
+This is not a `composition_primary_absent` suspension.
+
 The three request surfaces gain optional `failover_rate_policy`: absent on `start`
 resolves to `retime`, while absence on `reload-config` or `change-config` leaves the
 selected policy unchanged. `change-config` treats a policy-only delta as nonempty;

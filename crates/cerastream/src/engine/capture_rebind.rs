@@ -575,13 +575,16 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
-        let (launching, resizing) = {
+        let (launching, resizing, cover) = {
             let inner = self.inner.lock();
-            (inner.launching(), inner.resizing())
+            let cover = build.serving_cover(&inner.rebuild, devices);
+            (inner.launching(), inner.resizing(), cover)
         };
         let mut stands_in = None;
         let mut tries: VecDeque<_> = devices.iter().map(|device| (device, false)).collect();
-        while let Some((device, as_backup)) = tries.pop_front() {
+        while let Some((original, as_backup)) = tries.pop_front() {
+            let serving = cover.as_ref().filter(|d| d.id == original.id);
+            let device = serving.unwrap_or(original);
             capture_targets.insert(device.id.clone(), target.clone());
             let build = &CaptureLegBuild {
                 selected: build.selected.filter(|_| !as_backup),
@@ -628,12 +631,16 @@ impl Engine {
             }
             match probed {
                 Ok(ProbedCaptureLeg::Playable(realized)) => {
+                    let mut held_device = track_camera(&mut codecs, &device_build, device);
+                    if let Some(held) = held_device.as_mut().filter(|_| serving.is_some()) {
+                        held.caps_summary.clone_from(&original.caps_summary);
+                    }
                     legs.push(Leg {
                         id: device.id.clone(),
                         sink_pad: realized.sink_pad,
                         elements: realized.elements,
                         is_capture: true,
-                        held_device: track_camera(&mut codecs, &device_build, device),
+                        held_device,
                         source_mode,
                     });
                     outcomes.push(CaptureLegOutcome::playable(device.id.clone()));

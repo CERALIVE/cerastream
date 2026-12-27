@@ -123,6 +123,16 @@ impl CameraEdits {
                     };
                     if let Err(error) = selection.apply() {
                         cerastream_core::jlog!(Error, "capture automatic switch refused: {error}");
+                    } else if let Some((inner, _)) = gate {
+                        let mut inner = inner.lock();
+                        if inner.covering_layout()
+                            && !inner.operator_stop_matched()
+                            && inner.session.as_ref().is_some_and(|s| {
+                                s.pipeline == pipeline && !s.picture.graph.state.lock().provisional
+                            })
+                        {
+                            inner.report_suspension();
+                        }
                     }
                 }
             }
