@@ -75,6 +75,8 @@ A settings change that restarts the stream closes and reopens a USB H.264
 or H.265 camera, and so does each attempt to bring a lost one back. Switching the
 second camera of a live layout opens one and closes the other. The device list
 keeps each camera meanwhile, unless it is unplugged or replaced by another.
+A USB camera's microphone stays on the audio list. Changing resolution
+does not report it as a lost camera.
 The second camera uses a size and rate it offers. For example, a camera
 limited to 20 fps can appear in a 30 fps stream. If you leave the size
 unset, the engine uses the stream's default size to choose the second camera's mode.

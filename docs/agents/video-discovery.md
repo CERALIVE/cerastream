@@ -22,6 +22,11 @@ request. `build_cameras` ignores a row of another unit on the same node and
 puts back a row that libuvc hides. If the picked unit left during audio
 handoff, Start refuses it as `source-changed` before opening any camera.
 Only video rows can be picks: a microphone ID stays `device not found`.
+This also applies while waiting for a node. Start sees the full device
+list, but `Closed` keeps only video rows. When restoring picks and recently
+closed cameras, check the row kind before the USB attachment. A microphone
+can share that attachment without being a video input. It stays available
+for audio and never gets a camera probe or a place to recover after Apply.
 
 A reconnect cannot be told from a twin, so the same camera is refused too:
 

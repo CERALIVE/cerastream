@@ -82,6 +82,7 @@ See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
 - Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and keep them in `StreamCameras`.
+- Only video rows can fill camera picks or enter camera recovery, even on a shared USB unit.
 - When adapting, resolve the backup's own format. Keep the picked camera's settings for its return.
 - After Switch, Apply must keep the working camera preset unless the operator changes it.
 - Device IDs are persisted wire contracts; add aliases rather than rename. Resolve UVC selectors at every open.

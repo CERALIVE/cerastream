@@ -180,7 +180,9 @@ impl Engine {
                 let row = if pick.closed {
                     listed_as(&pick.row, &registry.list())
                 } else {
-                    registry.get(&pick.row.id)
+                    registry
+                        .get(&pick.row.id)
+                        .filter(|row| row.kind == DeviceKind::Video)
                 };
                 if let Some(row) = row {
                     // Still the unit that was picked, whatever discovery found there.

@@ -1,6 +1,6 @@
-//! A USB camera with a microphone takes both along when it is unplugged. In the middle of
-//! a live change that leaves neither the new settings nor the proven ones anything to
-//! open: the stream stays on air, black and silent, until both are back.
+//! A USB camera and its microphone can share an attachment but fail and return
+//! independently. A live change keeps the stream on air, with black for a lost
+//! picture and silence for a lost microphone.
 
 use super::*;
 use cerastream_core::sources::PipeWireNodeIdentity;
@@ -173,6 +173,22 @@ fn register_microphone() {
     .unwrap();
 }
 
+fn program_engine(
+    fixture: &Fixture,
+    params: &mut StartParams,
+    receiver: Option<&Receiver>,
+) -> Engine {
+    let mut engine = fixture.routed_engine(AudioBackend::Pipewire);
+    if let Some(receiver) = receiver {
+        params.srt.port = receiver.port;
+        let srt = engine.make_transport_unconnected().unwrap();
+        fixture.set_transport(&mut engine, Arc::new(Kept(srt)));
+    } else {
+        fixture.set_transport(&mut engine, Arc::new(Connecting));
+    }
+    engine
+}
+
 async fn stream_to(
     fixture: &Fixture,
     passthrough: Option<&str>,
@@ -181,16 +197,9 @@ async fn stream_to(
 ) -> Arc<Engine> {
     register_microphone();
     let a = bench(fixture.root());
-    let mut engine = fixture.routed_engine(AudioBackend::Pipewire);
-    discovery_lists(&engine, vec![a, microphone()]);
     let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough);
-    if let Some(receiver) = receiver {
-        params.srt.port = receiver.port;
-        let srt = engine.make_transport_unconnected().unwrap();
-        fixture.set_transport(&mut engine, Arc::new(Kept(srt)));
-    } else {
-        fixture.set_transport(&mut engine, Arc::new(Connecting));
-    }
+    let engine = program_engine(fixture, &mut params, receiver);
+    discovery_lists(&engine, vec![a, microphone()]);
     params.input_id = Some(A.into());
     params.audio = Some(serde_json::from_value(audio).unwrap());
     let started = engine.start(params.clone()).await;
@@ -251,6 +260,154 @@ fn sound(engine: &Engine) -> Arc<parking_lot::Mutex<ProgramAudioBranch>> {
 
 fn active_audio(engine: &Engine) -> String {
     sound(engine).lock().active_id()
+}
+
+#[test]
+fn dirty_camera_records_never_restore_a_microphone_or_a_replaced_unit() {
+    use crate::engine::held_devices::beside_closed;
+    let name = "dirty_camera_records_never_restore_a_microphone_or_a_replaced_unit";
+    if !in_own_process(module_path!(), name) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let a = bench(fixture.root());
+    let mut mic = a.clone().with_id("/dev/video8");
+    mic.kind = DeviceKind::Audio;
+    let dirty = [mic, a.clone()];
+    for (picks, closed) in [(&dirty[..], &[][..]), (&[][..], &dirty[..])] {
+        let rows = beside_closed(vec![], picks, closed, |_| false);
+        assert_eq!(rows, std::slice::from_ref(&a));
+    }
+    unplug_a();
+    let back = discovered(C, "5-1", &plug("5-1", "5", "9", SERIAL, false));
+    let rows = beside_closed(vec![back.clone()], &[], &dirty, |_| false);
+    assert_eq!(rows, [back]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_audio_row_with_camera_caps_cannot_fill_a_waiting_pick() {
+    let name = "an_audio_row_with_camera_caps_cannot_fill_a_waiting_pick";
+    if !in_own_process(module_path!(), name) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut row = bench(fixture.root());
+    let params = uvc_start(&row, "fixed", Some("off"));
+    row.kind = DeviceKind::Audio;
+    let engine = engine_with(&fixture, vec![row.clone()]);
+    let refused = engine.start(params.clone()).await.unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::CaptureUnavailable { capture_causes, .. }
+            if capture_causes.is_empty()),
+        "{refused:?}"
+    );
+    assert!(opened_ports().is_empty());
+
+    // With a playable spare, Start reaches the check for the missing named camera.
+    let spare = discovered(C, "7-1", &plug("7-1", "7", "3", "SPARE", false));
+    discovery_lists(&engine, vec![row, spare]);
+    let result = engine.start(params).await;
+    assert!(
+        matches!(&result, Err(EngineError::DeviceNotFound(id)) if id == A),
+        "{result:?}"
+    );
+    assert_eq!(opened_ports(), [Some("7-1")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_usb_microphone_stays_out_of_camera_recovery_after_resize() {
+    let name = "a_usb_microphone_stays_out_of_camera_recovery_after_resize";
+    if !in_own_process(module_path!(), name) {
+        return;
+    }
+    register_microphone();
+    // Connecting has no stats, so Apply replaces the link. A healthy SRT link must stay.
+    resize_then_lose_camera(None).await;
+    let receiver = Receiver::listen();
+    resize_then_lose_camera(Some(&receiver)).await;
+}
+
+async fn resize_then_lose_camera(receiver: Option<&Receiver>) {
+    use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
+    let fixture = Fixture::new();
+    let mut a = bench(fixture.root());
+    a.caps_entries.push(
+        CapsEntry::new("video/x-h264")
+            .dims(852, 480)
+            .framerate("30/1"),
+    );
+    a.caps_summary = CapsSummary::from_entries(&a.caps_entries);
+    let mic = DiscoveredDevice {
+        usb_attachment: a.usb_attachment.clone(),
+        physical_group_id: a.physical_group_id.clone(),
+        platform_hints: a.platform_hints.clone(),
+        ..microphone()
+    };
+    let mut params = uvc_start(&a, "fixed", Some("off"));
+    let engine = program_engine(&fixture, &mut params, receiver);
+    discovery_lists(&engine, vec![a, mic.clone()]);
+    params.resolution = Some("852x480".into());
+    params.audio = Some(serde_json::from_value(track()).unwrap());
+    engine.start(params.clone()).await.unwrap();
+    let started = Instant::now();
+    let stream = engine.inner.lock().current_stream().unwrap();
+    engine.force_known_good(params);
+    discovery_lists(&engine, vec![mic]);
+
+    let expect_program = |stage: &str| {
+        if let Some(receiver) = receiver {
+            receiver.expect_program(&engine);
+        }
+        let current = engine.inner.lock().current_stream().unwrap();
+        assert_eq!(current, stream, "{stage}");
+        eprintln!("{stage}: {current:?} at {:?}", started.elapsed());
+    };
+    let inventory = || {
+        assert_eq!(active_audio(&engine), MIC);
+        assert_eq!(active_input(&engine).as_deref(), Some(A));
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let places = session.cameras.places().map(|p| p.id().to_owned());
+        let places: Vec<_> = places.collect();
+        let targets: Vec<_> = session.capture_targets.keys().cloned().collect();
+        let status = session.capture_status().unwrap();
+        assert_eq!(status.live_inputs, [A]);
+        let lost = status.degraded_inputs.into_iter().map(|d| d.input_id);
+        let lost: Vec<_> = lost.collect();
+        let size = session.active_encode().resolution;
+        eprintln!("{size}: places {places:?}, targets {targets:?}, lost {lost:?}, audio {MIC}");
+        (size, places, targets, lost)
+    };
+    let start = inventory();
+    expect_program("Start");
+    let window = Duration::from_millis(SELF_CAUSED_ADD_WINDOW_MS);
+    tokio::time::sleep(window).await;
+    assert!(engine.inner.lock().closed.lock().recent().is_empty());
+    eprintln!("Start record expired at {:?}", started.elapsed());
+    let result = resize(&engine).await;
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+    assert_eq!(result.state, StreamState::Streaming);
+    let resized = inventory();
+    assert_eq!(start.0, "852x480");
+    assert_eq!(resized.0, "1920x1080");
+    assert_ne!(start.0, resized.0);
+    for (_, places, targets, lost) in [start, resized] {
+        assert_eq!(places, [A]);
+        assert_eq!(targets, [A]);
+        assert!(lost.is_empty());
+    }
+    expect_program("Applied");
+
+    lose(&engine, A);
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    assert_eq!(waiting(&engine).0, [A]);
+    assert_eq!(active_audio(&engine), MIC);
+    expect_program("Standby");
+    engine.stop(None).await.unwrap();
+    if let Some(receiver) = receiver {
+        receiver.expect_closed();
+        eprintln!("Stop: sole SRT caller removed at {:?}", started.elapsed());
+    }
 }
 
 /// Runs `back`, then waits until the program's sound comes from the microphone.
