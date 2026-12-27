@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use cerastream_core::sources::{attachment_stands, DiscoveredDevice};
+use cerastream_core::sources::{attachment_stands, DeviceKind, DiscoveredDevice};
 
 use super::{another_camera, beside, renumbered};
 use crate::engine::capture::resolve::sysfs_root;
@@ -28,7 +28,7 @@ pub(in crate::engine) struct Closed {
 pub(in crate::engine) type SharedClosed = Arc<parking_lot::Mutex<Closed>>;
 
 fn has_its_name(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
-    row.id == camera.id && !another_camera(row, camera)
+    row.kind == camera.kind && row.id == camera.id && !another_camera(row, camera)
 }
 
 /// Whether the two are one USB unit, as far as discovery could tell. A camera that was replugged
@@ -67,7 +67,9 @@ impl Closed {
         Self::new(named_once(before, now))
     }
 
-    pub(in crate::engine) fn new(cameras: Vec<DiscoveredDevice>) -> Self {
+    pub(in crate::engine) fn new(mut cameras: Vec<DiscoveredDevice>) -> Self {
+        // Start snapshots include microphones, even on the camera's verified USB unit.
+        cameras.retain(|row| row.kind == DeviceKind::Video);
         Self {
             cameras,
             at: Arc::default(),
@@ -159,7 +161,9 @@ pub(in crate::engine) fn beside_closed(
     // The record can have a camera from before it was replugged too. That unit is gone, and must
     // not pass for the one that is there now.
     let there = |cameras: &[DiscoveredDevice]| -> Vec<_> {
-        let there = |own: &&DiscoveredDevice| attachment_stands(&root, own);
+        let there = |own: &&DiscoveredDevice| {
+            own.kind == DeviceKind::Video && attachment_stands(&root, own)
+        };
         cameras.iter().filter(there).cloned().collect()
     };
     let (picks, closed) = (there(picks), there(closed));
@@ -190,6 +194,20 @@ mod tests {
     use crate::engine::capture_resilience::recovery_lanes::SELF_CAUSED_ADD_WINDOW_MS;
     use cerastream_core::sources::usb_attachment::UsbAttachment;
     use std::time::Duration;
+
+    #[test]
+    fn only_video_survives_a_mixed_close_or_start_snapshot() {
+        let camera = DiscoveredDevice::video("camera", "usb:5-1");
+        let mic = DiscoveredDevice::audio("mic", "hw:4,0").with_id("alsa_input.usb");
+        let mut misleading = camera.clone();
+        misleading.kind = cerastream_core::sources::DeviceKind::Audio;
+        let before = vec![misleading.clone(), mic.clone()];
+        let now = [camera.clone(), mic];
+        let video = std::slice::from_ref(&camera);
+        assert_eq!(Closed::since(before, &now).recent(), video);
+        assert_eq!(Closed::new(now.to_vec()).recent(), video);
+        assert_eq!(listed_as(&camera, &[&misleading, &camera]), Some(&camera));
+    }
 
     /// A camera the kernel never takes back is lost in the end, wherever its unit stands.
     #[test]
