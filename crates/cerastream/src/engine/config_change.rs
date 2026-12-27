@@ -318,7 +318,11 @@ impl Engine {
 
         let mut merged = merge_delta(&base, &delta);
         {
-            let rebuild = &mut self.inner.lock().rebuild;
+            let mut inner = self.inner.lock();
+            if suspension.is_some() && delta.composition.is_none() {
+                inner.order_layout_pick(&base, &mut merged)?;
+            }
+            let rebuild = &mut inner.rebuild;
             rebuild.resized = merged.resolution != base.resolution;
             rebuild.rerated = merged.framerate != base.framerate;
             if suspension.is_some() && base.composition.is_some() {
@@ -335,7 +339,7 @@ impl Engine {
             super::composition::validate_geometry_support(layout)?;
             let inset = &layout.secondary_input_id;
             let old = base.composition.as_ref().map(|c| &c.secondary_input_id);
-            if old != Some(inset) {
+            if old != Some(inset) || merged.input_id.as_ref() == Some(inset) {
                 super::composition::secondary_camera(
                     merged.input_id.as_deref(),
                     inset,

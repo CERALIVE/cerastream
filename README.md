@@ -42,8 +42,11 @@ the replacement. You can still list devices or stop the stream during the wait.
 If the engine is just reopening a lost second camera, your choice goes first: it
 ends that attempt, which can take up to two more seconds.
 If the main camera drops out of a picture-in-picture layout, the second
-camera takes over. Changing the encoder or frame rate, or undoing a failed
-change, still lets the layout return when the main camera is ready.
+camera takes over. Changing the encoder, frame rate or a size both cameras
+support still lets the layout return, even with automatic camera selection.
+If you pick the second camera as main in settings while it covers, it
+stays main. The original camera returns in the inset. Using Switch
+instead leaves the layout and keeps the camera you switched to.
 If you ask for a format the camera covering the layout cannot send,
 the engine undoes the change. If that camera disconnects during the
 change, a working spare takes over. With no spare, the stream stays

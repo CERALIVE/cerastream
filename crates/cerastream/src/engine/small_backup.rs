@@ -132,8 +132,8 @@ impl Engine {
     /// Whether the stream goes on waiting for the camera it lost once the change from `base` to
     /// `next`, which runs as `projection`, is applied. `suspension` is the one that this change runs
     /// under, so none if that camera is back. It goes on if the camera can send what is set and the
-    /// operator still wants it in its place. In a layout, a change to a size that the camera on air
-    /// has is for that one.
+    /// operator still wants it in its place. A layout waits for its ordered pair,
+    /// independently of the mode the temporary camera can send.
     pub(super) fn waits_through(
         &self,
         suspension: Option<Suspension>,
@@ -141,28 +141,31 @@ impl Engine {
         next: &StartParams,
         projection: &StartParams,
     ) -> bool {
-        // The wait is for the main camera. Resume uses the latest inset, including its camera.
-        let moved = base.input_id != next.input_id
-            || base.composition.is_some() != next.composition.is_some()
-            || base.video_passthrough != next.video_passthrough;
-        if moved || suspension.is_none_or(|own| own.kind != TransitionKind::Suspend) {
+        if suspension.is_none_or(|own| own.kind != TransitionKind::Suspend)
+            || base.video_passthrough != next.video_passthrough
+        {
             return false;
         }
-        // Only a new size can make the layout's secondary the permanent choice.
-        if next.composition.is_some() && base.resolution == next.resolution {
-            return true;
+        if let Some(layout) = &base.composition {
+            return next.composition.is_some()
+                && (next.input_id == base.input_id
+                    || next.input_id.is_none()
+                    || next.input_id.as_ref() == Some(&layout.secondary_input_id));
         }
-        let (backup, camera, stands_in) = {
+        if next.composition.is_some() || base.input_id != next.input_id {
+            return false;
+        }
+        let (camera, stands_in) = {
             let inner = self.inner.lock();
             let cameras = inner.cameras();
             let on_air = inner.session.as_ref().map(|session| &session.active);
             let backup = on_air.and_then(|id| cameras.place(id)?.camera());
             let camera = cameras.pick().and_then(Place::camera);
-            let Some((backup, camera)) = backup.zip(camera) else {
+            let Some((_, camera)) = backup.zip(camera) else {
                 return false;
             };
             let stands_in = cameras.stands_in(&camera.id);
-            (backup.clone(), camera.clone(), stands_in)
+            (camera.clone(), stands_in)
         };
         // It lacks what is set where it is plugged in now. At its next return it can have that again,
         // so only a change of what is asked from it decides anew.
@@ -191,9 +194,6 @@ impl Engine {
         };
         if build.lacks_the_size(&camera) {
             return false;
-        }
-        if next.composition.is_some() {
-            return build.needs_another_size(&backup);
         }
         let resumed = StartParams {
             input_id: Some(camera.id.clone()),

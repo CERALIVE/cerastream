@@ -1237,18 +1237,19 @@ already lists again: only a rejoin records when the primary came back and moves 
 stored layout to the ID it came back under. The camera record keeps the primary across a
 failed resume, also while the safe harbor has no camera.
 
-Changing the encoder or frame rate does not pick the second camera permanently,
-even if it has the set resolution. Rolling back to a proven single-camera
-stream also keeps the layout waiting. If the operator changes the resolution
-to one the second camera has, that change is for the second camera and ends
-the wait. See `Engine::waits_through` in `small_backup.rs`.
+Changing the encoder, frame rate or resolution does not pick the second
+camera permanently. `Engine::waits_through` keeps the layout waiting
+independently of the cover's size. Rolling back to a proven single-camera
+stream also keeps the wait. Picking the inset as main during suspension
+without a new layout exchanges the two roles before projection. A failed
+edit leaves the previous order intact.
 
 Moving or resizing the inset, changing its opacity or choosing another
 inset camera keeps the wait for the main camera. The engine checks the
 layout even though the temporary graph has no compositor. A newly
 chosen inset must be listed and distinct from the main camera. An
 unchanged inset can still be away during a layout edit. Resume uses
-the latest accepted layout. Removing the layout or switching the main camera
+the latest accepted layout. Removing the layout or using `switch-input`
 cancels that return.
 
 If rollback cannot find one camera in discovery, it uses the other one.
@@ -1274,14 +1275,14 @@ can follow the same camera to that number.
 The next rollback then restores the layout with the settings applied during
 the wait.
 
-The primary's identity for resume purposes is `IntentState.intended.input_id`, the
-operator's explicit primary at composition start. When that device is committed
+Resume uses the named main camera or, for an automatic choice, the first
+retained layout place. Only the resume request needs its current device ID.
+The operator's automatic setting remains null. When that device is committed
 and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary is not
 lost, `Resume` requests the original composition. A resume that fails takes the safe harbor and is
 followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
-published and the session stays suspended on the secondary. A primary the operator
-never named (auto-resolved) can be suspended but not resumed; that is recorded as
-a limit, not hidden. Losing only the SECONDARY still degrades it alone and now
+published and the session stays suspended on the secondary.
+Losing only the SECONDARY still degrades it alone and now
 reports `degraded`, not `normal` (a matrix finding).
 
 ### Passthrough: suspend to transcode standby, resume the same input

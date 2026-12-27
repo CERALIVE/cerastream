@@ -27,6 +27,8 @@ through inset, encoder and rate changes and rollback. Require picture proof
 before saving a replacement. Either layout camera beats a spare.
 Save a proven layout cover separately from the wanted layout. Check explicit
 format edits against the camera on air. Black is not a camera proof.
+Keep the ordered pair across shared size edits. Auto resumes by physical
+place. Picking the inset during suspension swaps roles; Switch cancels return.
 Persist applied live controls for Apply, rollback and recovery, never
 echoed requests or standby clamps.
 

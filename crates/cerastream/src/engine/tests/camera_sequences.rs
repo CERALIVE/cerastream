@@ -29,15 +29,6 @@ use serde_json::Value;
 // Historical failures behind the steps left out of the walks. Some now have passing short tests below,
 // including the unsupported format while the main camera is away. No test expects a fault.
 
-// What a layout waits for is guessed from the settings. Its main camera is away, and it does not return after
-//   * another layout, or the two cameras swapped,
-//   * a size that the second camera has as well,
-//   * an automatic source, or
-//   * a format that no camera has, which is also reported as applied.
-// If the second camera is picked instead, all later changes are refused. A layout without a named main camera
-// never returns, and one that lost it before it was confirmed ends the stream with the next undone change.
-// Walk 5639 of `camera_walk.rs` can end encoded instead of passed through.
-
 // While the second camera of a layout is away, any other change is refused, although the main camera can do it.
 
 // A change that is undone without the second camera of a layout reports that the main camera is gone.
@@ -113,8 +104,10 @@ impl Set {
 
     /// The cameras viewers are to see, the main one first.
     fn cameras(&self) -> Vec<usize> {
+        // The one of the two that is not the main camera is in the box.
+        let inset = if self.chosen == MAIN { SECOND } else { MAIN };
         let mut cameras = vec![self.chosen];
-        cameras.extend(self.layout.then_some(SECOND));
+        cameras.extend(self.layout.then_some(inset));
         cameras
     }
 }
@@ -439,11 +432,13 @@ impl Stage {
     /// The operator changes a setting. The phase that ended in, or none if it was refused at once.
     async fn change(&mut self, delta: &Value) -> Option<ConfigChangePhase> {
         let before = self.camera_on_air();
+        let stream = self.engine.inner.lock().current_stream().unwrap();
         let asked = serde_json::from_value(delta.clone()).unwrap();
         let answer = self.engine.change_config(asked).await;
         let phase = answer.map(|own| own.phase);
         println!("  {delta}: {phase:?}");
         self.rests().await;
+        assert_eq!(self.engine.inner.lock().current_stream(), Some(stream));
         if phase.is_ok() {
             // It is built again, with every camera that is there.
             for camera in &mut self.cameras {
@@ -601,12 +596,14 @@ impl Stage {
     fn settings_are_right(&self, waits: bool) -> Result<(), String> {
         let Set { size, rate, .. } = self.set;
         let chosen = &self.cameras[self.set.chosen];
+        let cameras = self.set.cameras();
+        let inset = cameras.get(1).map(|at| &self.cameras[*at].id);
         let expected = json!({
             "input_id": chosen.id,
             "resolution": format!("{}x{}", size.0, size.1),
             "framerate": f64::from(rate),
             "pipeline": self.set.encoder,
-            "second": self.set.layout.then_some("rear"),
+            "second": inset,
             "input_mode": null,
         });
         let inner = self.engine.inner.lock();
@@ -1045,6 +1042,159 @@ async fn a_layout_is_on_air_again_after_a_change_without_its_main_camera() {
         stage.applies(encoder(), next).await.unwrap();
         stage.plug_in(MAIN, renumbered);
         returns(stage).await;
+    }
+}
+
+/// Both cameras have both sizes.
+fn set_up_alike() {
+    // Without a size of its own, the second camera has those of the others.
+    OWN.set(&[HD, SD]).unwrap();
+    record_sizes(&[HD, SD]);
+    SOFTWARE_COMPOSITOR.store(true, Ordering::SeqCst);
+    let sizes = [(MAIN, HD), (MAIN, SD), (SECOND, HD), (SECOND, SD)];
+    camera_pictures::watch(&sizes);
+}
+
+/// The main camera of a layout is away. It comes back into the layout, also after a size that both cameras have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_returns_after_a_size_that_both_cameras_have() {
+    if !isolated() {
+        return;
+    }
+    set_up_alike();
+    let mut stage = layout_beside(2).await;
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    let next = Set {
+        size: SD,
+        ..stage.set.clone()
+    };
+    let delta = json!({"resolution":"852x480"});
+    stage.applies(delta, next).await.unwrap();
+    assert_eq!(stage.output(), Some(("852x480".into(), 30.0)));
+    returns(stage).await;
+}
+
+/// The main camera of a layout is away. A format that no camera has is undone, and the layout returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_returns_after_a_format_that_no_camera_has() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    stage.is_undone(impossible()).await.unwrap();
+    returns(stage).await;
+}
+
+/// The main camera of a layout is away, and the operator picks the second one. A pick counts more than what the
+/// layout waits for, so that camera is the main one from now on, and the other one is in the box once it is
+/// back. The change that `delta` makes still works, before that and after.
+async fn the_second_camera_is_picked(delta: Value, next: impl Fn(Set) -> Set) {
+    for is_back in [false, true] {
+        let mut stage = layout_beside(2).await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.unplug(MAIN);
+        stage.settle().await.unwrap();
+        let picked = Set {
+            chosen: SECOND,
+            ..stage.set.clone()
+        };
+        let pick = json!({"input_id":"rear"});
+        stage.applies(pick, picked).await.unwrap();
+        if is_back {
+            stage.plug_in(MAIN, false);
+            stage.settle().await.unwrap();
+        }
+        let next = next(stage.set.clone());
+        stage.applies(delta.clone(), next).await.unwrap();
+        assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+        returns(stage).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_second_camera_is_the_main_one_and_takes_another_encoder() {
+    if isolated() {
+        set_up(HD, 30);
+        the_second_camera_is_picked(encoder(), |set| Set {
+            encoder: "auto",
+            ..set
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_second_camera_is_the_main_one_and_takes_another_size() {
+    if isolated() {
+        set_up_alike();
+        let delta = json!({"resolution":"852x480"});
+        the_second_camera_is_picked(delta, |set| Set { size: SD, ..set }).await;
+    }
+}
+
+/// Both cameras have the new rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_second_camera_is_the_main_one_and_takes_another_rate() {
+    if isolated() {
+        ODD.set((HD.0, HD.1, 25)).unwrap();
+        REAR_RANGE.set((25, 30)).unwrap();
+        set_up(HD, 30);
+        the_second_camera_is_picked(json!({"framerate":25}), |set| Set { rate: 25, ..set }).await;
+    }
+}
+
+/// A layout has no named main camera, from the start or since a change while it was away. The camera comes back
+/// into the layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_with_an_automatic_main_camera_returns() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for from_the_start in [true, false] {
+        let mut stage = layout_beside(2).await;
+        if from_the_start {
+            stage.stop().await.unwrap();
+            let mut choice = layout();
+            choice["input_id"] = Value::Null;
+            camera_pictures::forget();
+            stage.expects();
+            start_at(&stage.engine, "1280x720", choice).await;
+            stage.rests().await;
+        }
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.unplug(MAIN);
+        for _ in 0..4 {
+            stage.half_a_minute().await;
+        }
+        if !from_the_start {
+            let automatic = json!({"input_id":null,"pipeline":"auto"});
+            let phase = stage.change(&automatic).await;
+            assert_eq!(phase, Some(ConfigChangePhase::Applied));
+        }
+        assert_eq!(stage.camera_on_air(), Some(SECOND));
+        assert!(stage.viewers_see().await.unwrap() == Some(Look::one(SECOND)));
+        stage.plug_in(MAIN, false);
+        for _ in 0..8 {
+            stage.half_a_minute().await;
+        }
+        assert_eq!(stage.camera_on_air(), Some(MAIN));
+        stage.has_the_layout(true).unwrap();
+        let expected = Look {
+            main: Some(MAIN),
+            inset: Some(SECOND),
+        };
+        assert!(stage.viewers_see().await.unwrap() == Some(expected));
+        {
+            let inner = stage.engine.inner.lock();
+            assert_eq!(inner.current_stream(), Some(stream));
+            assert_eq!(inner.intent.intended.as_ref().unwrap().input_id, None);
+        }
+        stage.stop().await.unwrap();
     }
 }
 

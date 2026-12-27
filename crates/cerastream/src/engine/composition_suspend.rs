@@ -26,11 +26,9 @@
 //! — the primary-loss latch's own timestamp — rather than a floor-specific
 //! signal.
 //!
-//! The composition primary's identity, for the whole suspended episode, is
-//! `IntentState.intended.input_id` — the operator's explicit primary
-//! selection at composition start. `intended` is untouched by internal
-//! transitions, so it survives the session swap the Suspend/Resume
-//! transitions perform; once the projection has rebuilt into an ordinary
+//! The composition primary is the named input or the first retained
+//! layout place for an automatic choice. Only the resume projection
+//! needs a concrete name. Once the projection has rebuilt into an ordinary
 //! switching session, the primary starts out as one of its lost cameras
 //! (`Engine::split_lost`), even when discovery lists it again already: only an
 //! ordinary rejoin opens it. That moves `intended` to the ID the camera returns
@@ -191,8 +189,9 @@ fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
     match plan_composition_suspend(&snapshot, now) {
         Some(SuspendDecision::SuspendToSecondary) => request_suspend_to_secondary(inner),
         Some(SuspendDecision::Resume) => {
-            if let Some(intended) = inner.intent.intended.clone() {
-                Engine::request_internal_transition(inner, TransitionKind::Resume, intended);
+            if let Some(mut projection) = inner.intent.intended.clone() {
+                projection.input_id = inner.layout_main(&projection).map(str::to_owned);
+                Engine::request_internal_transition(inner, TransitionKind::Resume, projection);
             }
         }
         None => {}
@@ -208,6 +207,37 @@ fn request_suspend_to_secondary(inner: &mut Inner) {
         return;
     };
     Engine::request_internal_transition(inner, TransitionKind::Suspend, projection);
+}
+
+impl Inner {
+    /// Picking the inset without supplying a new layout exchanges the roles.
+    /// Only the proposed settings change here; rollback still owns the old pair.
+    pub(super) fn order_layout_pick(
+        &self,
+        base: &StartParams,
+        next: &mut StartParams,
+    ) -> Result<(), cerastream_ipc::error::EngineError> {
+        if let Some(layout) = &mut next.composition {
+            if next.input_id.as_ref() == Some(&layout.secondary_input_id) {
+                let main = self.layout_main(base).ok_or_else(|| {
+                    super::composition::secondary_unavailable(&layout.secondary_input_id)
+                })?;
+                main.clone_into(&mut layout.secondary_input_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Automatic is a preference, not permission to choose a different
+    /// camera from discovery when the layout comes back.
+    pub(super) fn layout_main<'a>(&'a self, params: &'a StartParams) -> Option<&'a str> {
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        let main = params
+            .input_id
+            .as_deref()
+            .or_else(|| self.cameras().pick().map(|place| place.id()))?;
+        (main != inset).then_some(main)
+    }
 }
 
 fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
@@ -248,7 +278,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .intended
         .as_ref()
         .filter(|params| !secondary_lost(params))
-        .and_then(|params| params.input_id.as_deref())
+        .and_then(|params| inner.layout_main(params))
         // One that lacks what is set would be refused, and the stream interrupted for nothing.
         .filter(|id| !session.cameras.stands_in(id));
     let primary_committed_at = primary_id.and_then(|id| {
