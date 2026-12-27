@@ -47,8 +47,11 @@ Before tearing down a layout, test picture or network stream, Apply checks
 the pending Start against the same proof as the supervision tick. It does
 not wait for missing video or restart an unproven program.
 
-If a layout loses its main camera before that check, the stand-in or
-resumed layout can supply the first proof. While that proof is pending,
+If a layout loses its main camera, the stand-in or resumed layout can
+supply the first proof or replace an older one. Only a camera that
+passes the picture check can replace the saved camera, never standby.
+Keep the requested layout in intent, not in a single-camera proof.
+While that proof is pending,
 the engine refuses a settings change that would tear down the layout or
 its stand-in. A live layout edit needs no teardown.
 

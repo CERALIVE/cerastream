@@ -26,14 +26,8 @@ use crate::engine::STANDBY_LEG_ID;
 use cerastream_core::graph::spec::ElementSpec;
 use serde_json::Value;
 
-// Known to go wrong today. The sequences leave these steps out, and each case gets its test together with its
-// fix. Nothing in this file expects one of the faults.
-
-// An undo that cannot do without a camera that is gone. The stream ends
-//   * if the main camera of a layout is unplugged, and a change is undone after that,
-//   * if the second camera is on air alone, and drops as a change opens it. With a third camera, only if that
-//     happens after the check of the change, and
-//   * if the chosen camera drops during an undo, and then the one that replaces it.
+// Historical failures behind the steps left out of the walks. Some now have passing short tests below,
+// including the unsupported format while the main camera is away. No test expects a fault.
 
 // What a layout waits for is guessed from the settings. Its main camera is away, and it does not return after
 //   * another layout, or the two cameras swapped,
@@ -1023,12 +1017,14 @@ async fn layout_beside(cameras: usize) -> Stage {
 
 /// Both cameras of the layout are back, and it is on air again.
 async fn returns(mut stage: Stage) {
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
     for at in [MAIN, SECOND] {
         if !stage.cameras[at].plugged {
             stage.plug_in(at, false);
         }
     }
     stage.settle().await.unwrap();
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
     stage.stop().await.unwrap();
 }
 
@@ -1070,6 +1066,61 @@ async fn a_layout_goes_on_if_its_main_camera_drops_in_an_undo() {
             assert_eq!(stage.camera_on_air(), Some(SECOND));
             returns(stage).await;
         }
+    }
+}
+
+/// The main camera of a layout is unplugged, and a change that no camera can do is undone. The second one stays
+/// on air.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_without_the_main_camera_of_a_layout_keeps_the_second_one_on_air() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for cameras in [2, 3] {
+        for delta in [impossible_alone(), impossible()] {
+            let mut stage = layout_beside(cameras).await;
+            let stream = stage.engine.inner.lock().current_stream().unwrap();
+            stage.unplug(MAIN);
+            stage.settle().await.unwrap();
+            stage.is_undone(delta).await.unwrap();
+            stage.settle().await.unwrap();
+            assert_eq!(stage.camera_on_air(), Some(SECOND));
+            assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+            let proven = stage.engine.known_good_confirmed().unwrap();
+            assert_eq!(proven.input_id.as_deref(), Some("rear"));
+            assert!(proven.composition.is_none());
+            returns(stage).await;
+        }
+    }
+}
+
+/// The main camera of a layout is away, and the second one drops as a change opens it. The stream goes on, black
+/// or with a third camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layout_goes_on_if_its_last_camera_drops_in_a_change() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for (cameras, time, on_air) in [(2, 1, None), (2, 2, None), (3, 2, Some(THIRD))] {
+        let mut stage = layout_beside(cameras).await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.unplug(MAIN);
+        stage.settle().await.unwrap();
+        stage.unplug_as_it_opens(SECOND, time);
+        let phase = stage.change(&encoder()).await;
+        assert!(stage.dropped(SECOND), "the change opens the second camera");
+        assert_eq!(phase, Some(ConfigChangePhase::Reverted));
+        stage.settle().await.unwrap();
+        assert_eq!(stage.camera_on_air(), on_air);
+        assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+        // Black proves no camera. Only a moving spare can replace rear as the way back.
+        let proven = stage.engine.known_good_confirmed().unwrap();
+        let last = on_air.unwrap_or(SECOND);
+        assert_eq!(proven.input_id.as_ref(), Some(&stage.cameras[last].id));
+        assert!(proven.composition.is_none());
+        returns(stage).await;
     }
 }
 

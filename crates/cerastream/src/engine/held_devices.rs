@@ -185,6 +185,8 @@ pub(super) struct Rebuild {
     /// The change asks for another frame rate than the operator had set. A stream that adapted to a backup can
     /// run at yet another one.
     pub(super) rerated: bool,
+    /// An explicit format edit while a camera covers for a suspended layout.
+    pub(super) cover_format: Option<&'static str>,
     /// The change is restoring its proven settings, which never refuse their camera.
     pub(super) restoring: bool,
     /// All rollback graphs, their handoffs and picture proof share one start budget.

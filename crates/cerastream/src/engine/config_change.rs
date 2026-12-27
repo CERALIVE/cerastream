@@ -321,6 +321,13 @@ impl Engine {
             let rebuild = &mut self.inner.lock().rebuild;
             rebuild.resized = merged.resolution != base.resolution;
             rebuild.rerated = merged.framerate != base.framerate;
+            if suspension.is_some() && base.composition.is_some() {
+                rebuild.cover_format = delta
+                    .input_mode
+                    .flatten()
+                    .and_then(super::devices::family_from_wire_kind)
+                    .map(super::devices::family_media_type);
+            }
         }
         self.apply_size(&delta, &mut merged, picture)?;
         // The stand-in has no compositor to validate the layout that will resume.
@@ -503,8 +510,7 @@ impl Engine {
         result
     }
 
-    /// Keep the last proven program for this Apply. Internal transitions
-    /// deliberately never replace the operator's known-good snapshot.
+    /// Keep the last proven program for this Apply, including a proven layout cover.
     fn rollback_target(
         &self,
         route: Option<&recovery::Route>,
@@ -878,11 +884,7 @@ impl Engine {
                             running.failover_rate_policy = good.params.failover_rate_policy;
                         }
                         inner.intent.unconfirmed = false;
-                        let mut witnessed = good.clone();
-                        if let Some(session) = inner.session.as_ref() {
-                            witnessed.witness(session);
-                        }
-                        self.known_good.lock().confirm(witnessed);
+                        self.confirm_restored_picture(inner, &good);
                         inner.intent.bound_audio.clone_from(&good.bound_audio);
                         if let Some(intended) = inner.intent.intended.as_mut() {
                             // Unless the operator switched it while the restore proved itself.

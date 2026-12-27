@@ -42,6 +42,8 @@ impl KnownGoodTarget {
             && session.switch.is_some()
             && session.active != crate::engine::STANDBY_LEG_ID
         {
+            // A switching graph can prove a survivor, not a two-camera layout.
+            self.params.composition = None;
             self.mode_owner = session.preset_owner().or_else(|| self.mode_owner.clone());
             if self.params.input_id.as_ref() != Some(&session.active) {
                 self.input_identity = session
@@ -56,9 +58,19 @@ impl KnownGoodTarget {
 }
 
 impl Engine {
-    /// Suspension can retire Start before its first proof. Give the replacement
-    /// the same chance to prove itself, also if it starts on black and a camera
-    /// joins later. Never displace a proven target with a temporary graph.
+    pub(super) fn confirm_restored_picture(&self, inner: &Inner, good: &KnownGoodTarget) {
+        let mut restored = good.clone();
+        if let Some(session) = inner.session.as_ref() {
+            if session.active == crate::engine::STANDBY_LEG_ID {
+                return;
+            }
+            restored.witness(session);
+        }
+        self.known_good.lock().confirm(restored);
+    }
+
+    /// Prove the graph that took over, even if the previous layout was proven.
+    /// The wanted layout stays in intent. Black cannot displace the last proof.
     pub(in crate::engine) fn propose_layout_recovery(&self, inner: &Inner) {
         let Some(params) = inner.current_params.as_ref() else {
             return;
@@ -67,34 +79,26 @@ impl Engine {
             return;
         }
         let mut good = self.known_good.lock();
-        if good.confirmed_target().is_none() {
-            good.propose_target(KnownGoodTarget {
-                mode_owner: inner.session.as_ref().and_then(Session::preset_owner),
-                params: params.clone(),
-                input_identity: None,
-                bound_audio: inner.intent.bound_audio.clone(),
-            });
+        if !inner.session.as_ref().is_some_and(Session::eligible)
+            && good.confirmed_target().is_some()
+        {
+            return;
         }
+        good.propose_target(KnownGoodTarget {
+            mode_owner: inner.session.as_ref().and_then(Session::preset_owner),
+            params: params.clone(),
+            input_identity: None,
+            bound_audio: inner.intent.bound_audio.clone(),
+        });
     }
 
     pub(super) fn require_layout_rollback(&self) -> Result<(), EngineError> {
         self.confirm_live_candidate();
-        // Only a pending Start or its replacement needs this proof before teardown.
-        if self.known_good.lock().has_candidate() {
+        let good = self.known_good.lock();
+        if good.has_candidate() || good.confirmed_target().is_none() {
             return Err(EngineError::ParamsInvalid(REASON_NO_KNOWN_GOOD.into()));
         }
         Ok(())
-    }
-
-    /// A change during the wait for a layout is saved with the camera that stood in, or with none. Once
-    /// the layout runs again, a refused change must find its main camera also under another number.
-    pub(in crate::engine) fn identify_saved_layout(&self) {
-        let saved = self.known_good.lock().confirmed_target();
-        let layout = saved.filter(|own| own.params.composition.is_some());
-        let identity = layout.and_then(|own| self.capture_input_identity(&own.params));
-        if identity.is_some() {
-            self.known_good.lock().identify_confirmed(identity);
-        }
     }
 
     /// Let Start return without waiting for the rollback proof. Apply checks
@@ -180,7 +184,9 @@ impl Engine {
                 self.publish(notice);
             }
         }
-        selected.input_id = Some(active.clone());
+        if selected.composition.is_none() {
+            selected.input_id = Some(active.clone());
+        }
         let identity = self.capture_input_identity(&selected);
         let inner = self.inner.lock();
         let Some(s) = inner.session.as_ref() else {

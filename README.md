@@ -44,6 +44,10 @@ ends that attempt, which can take up to two more seconds.
 If the main camera drops out of a picture-in-picture layout, the second
 camera takes over. Changing the encoder or frame rate, or undoing a failed
 change, still lets the layout return when the main camera is ready.
+If you ask for a format the camera covering the layout cannot send,
+the engine undoes the change. If that camera disconnects during the
+change, a working spare takes over. With no spare, the stream stays
+on black until a camera returns.
 If you move the inset or choose a different camera for it while you wait,
 the layout returns with your latest choice.
 Even if the main camera drops just after Start, a failed settings change
