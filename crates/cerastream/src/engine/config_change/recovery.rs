@@ -56,7 +56,7 @@ pub(super) fn select(
     };
     if session.mode != SessionMode::Transcode
         || session.composition.is_some()
-        || inner.intent.suspension.is_some() && !adapted
+        || inner.intent.projection_kind().is_some() && !adapted
     {
         return Ok(None);
     }

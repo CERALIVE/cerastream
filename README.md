@@ -34,6 +34,12 @@ If you switch from picture-in-picture to side by side and the next settings
 change fails, the engine restores side by side.
 If only the second camera is unplugged when the engine restores a layout,
 the main camera stays on air while the engine waits for the second one.
+You can change the encoder while the inset camera is away. The engine
+reports the missing inset and keeps the main picture. Selecting the
+camera Auto already put on air still lets the inset return. If you
+choose another available inset camera, it appears once the pair is stable.
+Choosing a different main camera in settings also keeps the layout.
+The new main stays on air and the selected inset returns when ready.
 If both are unplugged and a backup is on air, the second camera can take
 over after three seconds of stable video when it returns first.
 When you switch the second camera in a live layout, the engine keeps the

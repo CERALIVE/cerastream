@@ -50,6 +50,21 @@ impl Inner {
                 .intent
                 .suspension
                 .map(|s| s.on_wire(self.intent.resume_attempts));
+            // A direct rollback to the same main-only picture keeps the wait
+            // but builds a new capture record. Preserve any actual probe error.
+            let inset = self
+                .intent
+                .intended
+                .as_ref()
+                .filter(|_| self.intent.waiting_for_inset)
+                .and_then(|p| p.composition.as_ref())
+                .map(|layout| &layout.secondary_input_id)
+                .filter(|id| session.cameras.is_lost(id));
+            if let (Some(ctx), Some(id)) = (&mut session.rebind, inset) {
+                ctx.capture_causes
+                    .entry(id.clone())
+                    .or_insert(cerastream_ipc::error::CaptureCause::SecondaryUnavailable);
+            }
         }
     }
 
@@ -59,7 +74,13 @@ impl Inner {
     pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
         let before = self.intent.suspension;
         let intended = self.intent.intended.as_ref();
-        let next = kind.and_then(|kind| suspension_after_success(kind, since_ms, intended));
+        // A main-only graph still owes the layout even when the inset
+        // has opened. Only a lost input belongs in the degraded list.
+        self.intent.waiting_for_inset = kind == Some(TransitionKind::Suspend)
+            && intended.is_some_and(|params| self.serving_layout_main(params).is_some());
+        let next = kind
+            .filter(|_| !self.intent.waiting_for_inset)
+            .and_then(|kind| suspension_after_success(kind, since_ms, intended));
         // Black standby covers for whatever the stream stood in for.
         let harbor = |own: &Suspension| own.kind == TransitionKind::SafeHarbor;
         self.intent.suspension = next.map(|own| Suspension {
@@ -187,9 +208,10 @@ pub(crate) struct IntentState {
     pub(crate) intended: Option<StartParams>,
     /// Current verified capture bindings stay with intent across internal rebuilds.
     pub(super) bound_audio: Option<Arc<BoundAudio>>,
-    /// `Some` while the running session is a REDUCED projection of `intended`
-    /// (e.g. the standby safe harbor), cleared the moment it is fully restored.
+    /// The operator-visible suspension, when the reduced graph has a wire reason.
     pub(crate) suspension: Option<Suspension>,
+    /// The main is on air while the inset is missing or settling.
+    pub(super) waiting_for_inset: bool,
     /// The latest not-yet-executed internal-transition request. Latest-wins:
     /// [`Self::set_pending`] silently replaces whatever was queued.
     pub(crate) pending: Option<InternalRequest>,
@@ -206,13 +228,18 @@ pub(crate) struct IntentState {
 }
 
 impl IntentState {
+    pub(super) fn projection_kind(&self) -> Option<TransitionKind> {
+        self.suspension
+            .map(|s| s.kind)
+            .or(self.waiting_for_inset.then_some(TransitionKind::Suspend))
+    }
+
     /// A fresh Start cannot inherit the previous session's suspension or writes.
     pub(crate) fn on_operator_start(&mut self, params: StartParams) {
         self.intended = Some(params);
         self.live_order = LiveOrder::default();
         self.bound_audio = None;
-        self.pending = None;
-        self.suspension = None;
+        self.clear_transaction();
         self.resume_attempts = 0;
         self.projection_diverged = false;
         self.unconfirmed = false;
@@ -225,6 +252,7 @@ impl IntentState {
     pub(crate) fn clear_transaction(&mut self) {
         self.pending = None;
         self.suspension = None;
+        self.waiting_for_inset = false;
     }
 
     /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any
@@ -254,7 +282,7 @@ impl IntentState {
     /// recorded.
     #[must_use]
     pub(crate) fn merge_base(&self, fallback: &StartParams) -> StartParams {
-        if self.suspension.is_some() || self.projection_diverged || self.unconfirmed {
+        if self.projection_kind().is_some() || self.projection_diverged || self.unconfirmed {
             self.intended.clone().unwrap_or_else(|| fallback.clone())
         } else {
             fallback.clone()
@@ -381,10 +409,10 @@ pub(super) fn copy_live_controls(from: &StartParams, to: &mut StartParams) {
 #[must_use]
 pub(crate) fn project(
     intended: &StartParams,
-    suspension: Option<Suspension>,
+    suspension: Option<TransitionKind>,
     source_default: Option<Resolution>,
 ) -> StartParams {
-    match suspension.map(|s| s.kind) {
+    match suspension {
         None | Some(TransitionKind::Resume | TransitionKind::Restore) => intended.clone(),
         Some(TransitionKind::SafeHarbor) => standby_only_projection(intended, source_default),
         Some(TransitionKind::Suspend) => {

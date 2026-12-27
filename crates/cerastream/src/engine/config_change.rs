@@ -228,7 +228,7 @@ impl Engine {
                         && delta.composition.as_ref().is_none_or(Option::is_none)
                 })
                 .map(|_| inner.intent.camera_order);
-            let suspension = inner.intent.suspension;
+            let suspension = inner.intent.projection_kind();
             let live_composition =
                 suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
             let receipt = inner.stop_ledger.change.receipts.admission(&delta)?;
@@ -317,22 +317,28 @@ impl Engine {
         };
 
         let mut merged = merge_delta(&base, &delta);
-        {
+        let main_alone = {
             let mut inner = self.inner.lock();
             if suspension.is_some() && delta.composition.is_none() {
                 inner.order_layout_pick(&base, &mut merged)?;
             }
+            let main = inner
+                .project_layout_main(&merged)
+                .filter(|_| !live_composition && route.is_none())
+                .map(str::to_owned);
             let rebuild = &mut inner.rebuild;
             rebuild.resized = merged.resolution != base.resolution;
             rebuild.rerated = merged.framerate != base.framerate;
-            if suspension.is_some() && base.composition.is_some() {
+            if (suspension.is_some() || main.is_some()) && base.composition.is_some() {
                 rebuild.cover_format = delta
                     .input_mode
                     .flatten()
                     .and_then(super::devices::family_from_wire_kind)
                     .map(super::devices::family_media_type);
             }
-        }
+            main
+        };
+        let suspension = suspension.or(main_alone.as_ref().map(|_| TransitionKind::Suspend));
         self.apply_size(&delta, &mut merged, picture)?;
         // The stand-in has no compositor to validate the layout that will resume.
         if let Some(Some(layout)) = delta.composition.as_ref().filter(|_| suspension.is_some()) {
@@ -355,6 +361,9 @@ impl Engine {
                 self.source_default_resolution(&merged)?,
             ),
         };
+        if let Some(main) = main_alone {
+            projection.input_id = Some(main);
+        }
         let waits = route.is_none() && self.waits_through(suspension, &base, &merged, &projection);
         self.inner.lock().rebuild.stands_in |= waits;
         // Prevention first (the rollback is only the backstop): an unrealizable
@@ -733,7 +742,7 @@ impl Engine {
                     if let Some(route) = route {
                         route.settle(inner, Some((intended, &projection)));
                     } else {
-                        inner.settle_change(intended, &projection);
+                        inner.settle_change(intended, &projection, self.now_ms());
                     }
 
                     inner.report_suspension();

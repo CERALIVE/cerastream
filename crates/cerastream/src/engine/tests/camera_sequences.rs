@@ -29,10 +29,6 @@ use serde_json::Value;
 // Historical failures behind the steps left out of the walks. Some now have passing short tests below,
 // including the unsupported format while the main camera is away. No test expects a fault.
 
-// While the second camera of a layout is away, any other change is refused, although the main camera can do it.
-
-// A change that is undone without the second camera of a layout reports that the main camera is gone.
-
 // After a second loss, a layout takes too simple a way out. The picture is black for some seconds if the second
 // camera drops as the layout returns. If both cameras were away and only one is back, a third one stays on air.
 
@@ -1293,6 +1289,413 @@ async fn an_undo_without_the_second_camera_of_a_layout_keeps_the_main_one_on_air
             stage.settle().await.unwrap();
             returns(stage).await;
         }
+    }
+}
+
+fn front_without_rear(stage: &Stage) {
+    use cerastream_ipc::error::CaptureCause;
+    use cerastream_ipc::events::{CaptureState, DegradedInput};
+
+    let inner = stage.engine.inner.lock();
+    let encode = inner.session.as_ref().unwrap().active_encode();
+    assert_eq!(encode.active_input.as_deref(), Some("front"));
+    let capture = encode.capture.unwrap();
+    assert_eq!(capture.state, CaptureState::Degraded);
+    assert!(capture.live_inputs.iter().any(|id| id == "front"));
+    assert_eq!(
+        capture.degraded_inputs,
+        [DegradedInput {
+            input_id: "rear".into(),
+            cause: Some(CaptureCause::SecondaryUnavailable),
+        }]
+    );
+    assert_eq!(capture.suspension, None);
+    let proven = stage.engine.known_good_confirmed().unwrap();
+    assert_eq!(proven.input_id.as_deref(), Some("front"));
+    assert!(proven.composition.is_none());
+}
+
+/// The second camera of a layout is away. A change that the main one can do is applied, and the layout returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_without_the_second_camera_of_a_layout_is_applied() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for cameras in [2, 3] {
+        let mut stage = layout_beside(cameras).await;
+        stage.unplug(SECOND);
+        stage.settle().await.unwrap();
+        let next = Set {
+            encoder: "auto",
+            ..stage.set.clone()
+        };
+        stage.applies(encoder(), next).await.unwrap();
+        front_without_rear(&stage);
+        returns(stage).await;
+    }
+}
+
+/// The engine does not report the main camera as gone if it is the second one of the layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_without_the_second_camera_does_not_miss_the_main_one() {
+    use cerastream_ipc::events::SuspensionKind::CompositionPrimaryAbsent;
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.unplug(SECOND);
+    stage.is_undone(impossible_alone()).await.unwrap();
+    let suspension = stage.engine.inner.lock().intent.suspension;
+    let says = suspension.map(|own| own.suspension_kind);
+    assert_ne!(says, Some(CompositionPrimaryAbsent));
+    front_without_rear(&stage);
+    returns(stage).await;
+}
+
+/// Undo goes straight back to a proven single camera after an earlier edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_to_the_proven_main_still_reports_the_missing_inset() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.unplug(SECOND);
+    stage.settle().await.unwrap();
+    let next = Set {
+        encoder: "auto",
+        ..stage.set.clone()
+    };
+    stage.applies(encoder(), next).await.unwrap();
+    front_without_rear(&stage);
+    stage.is_undone(impossible_alone()).await.unwrap();
+    front_without_rear(&stage);
+    returns(stage).await;
+}
+
+/// Keep the running picture separate from the pair saved for return.
+async fn front_picture(stage: &Stage, desired: usize, composed: bool) {
+    ordered_picture(stage, MAIN, desired, composed).await;
+}
+
+async fn ordered_picture(stage: &Stage, main: usize, desired: usize, composed: bool) {
+    use cerastream_ipc::events::SuspensionKind::CompositionPrimaryAbsent;
+
+    let name = stage.cameras[main].id.as_str();
+    {
+        let inner = stage.engine.inner.lock();
+        let intended = inner.intent.intended.as_ref().unwrap();
+        assert_eq!(intended.pipeline, "auto");
+        assert_eq!(intended.input_id.as_deref(), Some(name));
+        assert_eq!(
+            intended.composition.as_ref().unwrap().secondary_input_id,
+            stage.cameras[desired].id
+        );
+        let encode = inner.session.as_ref().unwrap().active_encode();
+        assert_eq!(encode.active_input.as_deref(), Some(name));
+        let capture = encode.capture.unwrap();
+        assert!(capture.live_inputs.iter().any(|id| id == name));
+        assert!(!capture.degraded_inputs.iter().any(|d| d.input_id == name));
+        println!("main={name}, inset={desired}, composed={composed}, capture={capture:?}");
+        assert_ne!(
+            capture.suspension.map(|s| s.kind),
+            Some(CompositionPrimaryAbsent)
+        );
+        if composed {
+            assert!(capture.live_inputs.contains(&stage.cameras[desired].id));
+            assert!(inner.intent.projection_kind().is_none());
+        }
+    }
+    stage.has_the_layout(composed).unwrap();
+    let expected = Look {
+        main: Some(main),
+        inset: composed.then_some(desired),
+    };
+    let actual = stage.viewers_see().await.unwrap().unwrap();
+    assert!(actual == expected, "saw {actual}, wanted {expected}");
+}
+
+/// Exercise the real planner on both sides of the later camera's stability deadline.
+async fn front_layout_returns(stage: &Stage, inset: usize) {
+    ordered_layout_returns(stage, MAIN, inset).await;
+}
+
+async fn ordered_layout_returns(stage: &Stage, main: usize, inset: usize) {
+    let pair = Look {
+        main: Some(main),
+        inset: Some(inset),
+    };
+    camera_pictures::expect(vec![(1, Look::one(main)), (2, pair)]);
+    let since = {
+        let inner = stage.engine.inner.lock();
+        let times = &inner
+            .session
+            .as_ref()
+            .unwrap()
+            .rebind
+            .as_ref()
+            .unwrap()
+            .committed_at;
+        let primary = times[&stage.cameras[main].id];
+        times
+            .get(&stage.cameras[inset].id)
+            .map_or(primary, |at| primary.max(*at))
+    };
+    for ms in [2999, 3000] {
+        if ms == 3000 {
+            ordered_picture(stage, main, inset, false).await;
+        }
+        let mut inner = stage.engine.inner.lock();
+        composition_suspend_tick_at(&mut inner, since + Duration::from_millis(ms));
+        assert_eq!(inner.intent.pending.is_some(), ms == 3000, "at {ms} ms");
+    }
+    assert_queued_pair(stage, main, inset);
+    run_pending(&stage.engine).await;
+    stage.rests().await;
+    ordered_picture(stage, main, inset, true).await;
+}
+
+async fn missing_inset() -> Stage {
+    let mut stage = layout_beside(3).await;
+    stage.unplug(SECOND);
+    stage.settle().await.unwrap();
+    let next = Set {
+        encoder: "auto",
+        ..stage.set.clone()
+    };
+    stage.applies(encoder(), next).await.unwrap();
+    front_without_rear(&stage);
+    stage
+}
+
+async fn new_main(inset: usize, already_back: bool) {
+    let mut stage = missing_inset().await;
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    if already_back {
+        stage.plug_in(SECOND, false);
+        assert_queued_pair(&stage, MAIN, SECOND);
+    }
+    let mut edit = json!({"input_id":"third"});
+    if inset == MAIN {
+        edit["composition"] = json!({"secondary_input_id":"front","layout":"pip-top-right"});
+    }
+    camera_pictures::expect(vec![(1, Look::one(THIRD))]);
+    assert_eq!(stage.change(&edit).await, Some(ConfigChangePhase::Applied));
+    ordered_picture(&stage, THIRD, inset, false).await;
+    let saved = stage.engine.known_good_confirmed().unwrap();
+    assert_eq!(saved.input_id.as_deref(), Some("third"));
+    assert!(saved.composition.is_none());
+    if inset == SECOND && !already_back {
+        stage.plug_in(SECOND, false);
+    }
+    ordered_layout_returns(&stage, THIRD, inset).await;
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
+}
+
+fn assert_queued_pair(stage: &Stage, main: usize, inset: usize) {
+    let mut inner = stage.engine.inner.lock();
+    composition_suspend_tick_at(&mut inner, Instant::now() + Duration::from_secs(60));
+    let pending = inner.intent.pending.as_ref();
+    let next = &pending.expect("the pair was stranded").projection;
+    let layout = next.composition.as_ref().unwrap();
+    assert_eq!(next.input_id.as_ref(), Some(&stage.cameras[main].id));
+    assert_eq!(layout.secondary_input_id, stage.cameras[inset].id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_on_the_new_main_keeps_its_layout() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = missing_inset().await;
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    camera_pictures::expect(vec![(1, Look::one(THIRD))]);
+    let pick = json!({"input_id":"third"});
+    assert_eq!(stage.change(&pick).await, Some(ConfigChangePhase::Applied));
+    ordered_picture(&stage, THIRD, SECOND, false).await;
+    assert_eq!(
+        stage.change(&impossible_alone()).await,
+        Some(ConfigChangePhase::Reverted)
+    );
+    ordered_picture(&stage, THIRD, SECOND, false).await;
+    stage.plug_in(SECOND, false);
+    ordered_layout_returns(&stage, THIRD, SECOND).await;
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_pick_while_waiting_for_the_inset_restores_the_pair() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for back in [false, true] {
+        let mut stage = missing_inset().await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        if back {
+            stage.plug_in(SECOND, false);
+        }
+        let automatic = json!({"input_id":null});
+        assert_eq!(
+            stage.change(&automatic).await,
+            Some(ConfigChangePhase::Applied)
+        );
+        assert!(stage.viewers_see().await.unwrap() == Some(Look::one(MAIN)));
+        if !back {
+            stage.plug_in(SECOND, false);
+        }
+        assert_queued_pair(&stage, MAIN, SECOND);
+        run_pending(&stage.engine).await;
+        stage.rests().await;
+        let pair = Look {
+            main: Some(MAIN),
+            inset: Some(SECOND),
+        };
+        assert!(stage.viewers_see().await.unwrap() == Some(pair));
+        {
+            let inner = stage.engine.inner.lock();
+            assert_eq!(inner.current_stream().as_ref(), Some(&stream));
+            assert_eq!(inner.intent.intended.as_ref().unwrap().input_id, None);
+            assert!(inner.intent.projection_kind().is_none());
+        }
+        stage.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_switch_and_stop_cancel_the_queued_inset() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for action in ["remove", "switch", "stop"] {
+        let mut stage = missing_inset().await;
+        let stream = stage.engine.inner.lock().current_stream().unwrap();
+        stage.plug_in(SECOND, false);
+        assert_queued_pair(&stage, MAIN, SECOND);
+        if action != "stop" {
+            let target = if action == "switch" { THIRD } else { MAIN };
+            camera_pictures::expect(vec![(1, Look::one(target))]);
+            if action == "switch" {
+                switch(&stage.engine, "third").await;
+                stage.rests().await;
+            } else {
+                let off = json!({"composition":null});
+                assert_eq!(stage.change(&off).await, Some(ConfigChangePhase::Applied));
+            }
+            assert!(stage.viewers_see().await.unwrap() == Some(Look::one(target)));
+            let mut inner = stage.engine.inner.lock();
+            composition_suspend_tick_at(&mut inner, Instant::now() + Duration::from_secs(60));
+            assert_eq!(inner.current_stream().as_ref(), Some(&stream));
+            let intended = inner.intent.intended.as_ref().unwrap();
+            assert!(intended.composition.is_none());
+            assert!(inner.intent.pending.is_none());
+            assert!(inner.intent.projection_kind().is_none());
+        }
+        stage.stop().await.unwrap();
+        let inner = stage.engine.inner.lock();
+        assert!(inner.intent.pending.is_none());
+        assert!(inner.intent.projection_kind().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_main_keeps_the_inherited_missing_inset() {
+    if isolated() {
+        set_up(HD, 30);
+        new_main(SECOND, false).await;
+        new_main(SECOND, true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_main_with_an_available_inset_restores_both_roles() {
+    if isolated() {
+        set_up(HD, 30);
+        new_main(MAIN, false).await;
+        new_main(MAIN, true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_the_automatic_main_keeps_the_missing_inset() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.stop().await.unwrap();
+    let mut choice = layout();
+    choice["input_id"] = Value::Null;
+    camera_pictures::forget();
+    stage.expects();
+    start_at(&stage.engine, "1280x720", choice).await;
+    stage.rests().await;
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    assert_eq!(stage.camera_on_air(), Some(MAIN));
+    stage.viewers_see().await.unwrap().unwrap();
+    stage.unplug(SECOND);
+    stage.rests().await;
+    let edit = json!({"input_id":"front","pipeline":"auto"});
+    assert_eq!(stage.change(&edit).await, Some(ConfigChangePhase::Applied));
+    front_picture(&stage, SECOND, false).await;
+    assert!(stage.engine.inner.lock().intent.waiting_for_inset);
+    front_without_rear(&stage);
+    stage.plug_in(SECOND, false);
+    front_layout_returns(&stage, SECOND).await;
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
+}
+
+async fn ready_inset_while_front_plays(inset: usize) {
+    set_up(HD, 30);
+    let mut stage = layout_beside(inset + 1).await;
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    stage.unplug(SECOND);
+    stage.settle().await.unwrap();
+    let next = Set {
+        encoder: "auto",
+        ..stage.set.clone()
+    };
+    stage.applies(encoder(), next).await.unwrap();
+    front_without_rear(&stage);
+    let mut early = false;
+    let edit = if inset == THIRD {
+        json!({"composition":{"layout":"pip-top-right","secondary_input_id":"third"}})
+    } else {
+        stage.plug_in(SECOND, false);
+        let mut inner = stage.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let since = session.rebind.as_ref().unwrap().committed_at["rear"];
+        composition_suspend_tick_at(&mut inner, since + Duration::from_millis(2999));
+        early = inner.intent.pending.is_some();
+        println!("pending before the reopened inset settles: {early}");
+        json!({"codec":"h264"})
+    };
+    assert_eq!(stage.change(&edit).await, Some(ConfigChangePhase::Applied));
+    front_picture(&stage, inset, false).await;
+    assert!(!early, "the reopened inset has not settled yet");
+    front_layout_returns(&stage, inset).await;
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn choosing_a_ready_third_inset_does_not_lose_front() {
+    if isolated() {
+        ready_inset_while_front_plays(THIRD).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuilding_before_the_reopened_inset_settles_does_not_lose_front() {
+    if isolated() {
+        ready_inset_while_front_plays(SECOND).await;
     }
 }
 

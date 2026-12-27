@@ -161,7 +161,13 @@ impl Engine {
     /// takes `Engine.lifecycle`.
     pub(crate) fn composition_suspend_tick(&self) {
         let mut inner = self.inner.lock();
-        let notice = composition_suspend_tick_locked(&mut inner, Instant::now());
+        // Measure the dwell on the same clock that recorded the camera commits.
+        let now = inner
+            .session
+            .as_ref()
+            .and_then(|s| s.rebind.as_ref())
+            .map_or_else(Instant::now, |ctx| ctx.now());
+        let notice = composition_suspend_tick_locked(&mut inner, now);
         drop(inner);
         if let Some(notice) = notice {
             self.publish(notice);
@@ -210,6 +216,33 @@ fn request_suspend_to_secondary(inner: &mut Inner) {
 }
 
 impl Inner {
+    /// The serving role is independent of whether the inset is lost,
+    /// newly chosen or already back and waiting for the layout dwell.
+    pub(super) fn serving_layout_main(&self, params: &StartParams) -> Option<&str> {
+        let session = self.session.as_ref()?;
+        let main = self.layout_main(params)?;
+        (session.active == main
+            && session
+                .legs
+                .iter()
+                .any(|leg| leg.is_capture && leg.id == main))
+        .then_some(session.active.as_str())
+    }
+
+    /// Enter the wait only for the existing lost inset. A later inset
+    /// edit still goes through admission but keeps the main-only graph.
+    pub(super) fn project_layout_main(&self, params: &StartParams) -> Option<&str> {
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        let old = self.intent.intended.as_ref()?.composition.as_ref()?;
+        if self.intent.waiting_for_inset
+            || (old.secondary_input_id == *inset && self.cameras().is_lost(inset))
+        {
+            self.serving_layout_main(params)
+        } else {
+            None
+        }
+    }
+
     /// Picking the inset without supplying a new layout exchanges the roles.
     /// Only the proposed settings change here; rollback still owns the old pair.
     pub(super) fn order_layout_pick(
@@ -246,7 +279,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .intended
         .as_ref()
         .is_some_and(|params| params.composition.is_some());
-    let suspension_kind = inner.intent.suspension.map(|suspension| suspension.kind);
+    let suspension_kind = inner.intent.projection_kind();
     let resume_attempts = inner.intent.resume_attempts;
     let pending_present = inner.intent.pending.is_some();
     let change_in_flight = inner.change_in_flight;
@@ -269,23 +302,17 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .as_ref()
         .and_then(super::composition::CompositionSession::down_since);
     // Without its secondary the layout cannot be built, and an attempt would be wasted.
-    let secondary_lost = |params: &&StartParams| {
-        let secondary = params.composition.as_ref().map(|c| &c.secondary_input_id);
-        secondary.is_some_and(|id| session.cameras.is_lost(id))
-    };
-    let primary_id = inner
-        .intent
-        .intended
-        .as_ref()
-        .filter(|params| !secondary_lost(params))
-        .and_then(|params| inner.layout_main(params))
-        // One that lacks what is set would be refused, and the stream interrupted for nothing.
-        .filter(|id| !session.cameras.stands_in(id));
-    let primary_committed_at = primary_id.and_then(|id| {
-        session
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.committed_at.get(id).copied())
+    let primary_committed_at = inner.intent.intended.as_ref().and_then(|params| {
+        let main = inner.layout_main(params)?;
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        if session.cameras.is_lost(inset) || session.cameras.stands_in(main) {
+            return None;
+        }
+        let times = &session.rebind.as_ref()?.committed_at;
+        let since = *times.get(main)?;
+        // An inset opened with the graph shares its clock. One rejoining
+        // later must earn its own dwell before the layout can resume.
+        Some(times.get(inset).map_or(since, |&at| since.max(at)))
     });
     SuspendSnapshot {
         composition_intended,

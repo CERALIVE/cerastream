@@ -14,7 +14,6 @@ use cerastream_ipc::messages::StartParams;
 use super::capture::{requested_capture_mode, CaptureLegBuild};
 use super::capture_resilience::StartOrigin;
 use super::held_devices::camera_unavailable;
-use super::intent::Suspension;
 use super::rate_adapt::count_as_back;
 use super::session::{resolve_overrides, resolve_session_encode};
 use super::stream_cameras::Place;
@@ -25,8 +24,9 @@ impl Inner {
     pub(super) fn restores_layout_stand_in(&self, proven: &StartParams) -> bool {
         let waiting = self.intent.suspension;
         proven.composition.is_none()
-            && waiting
-                .is_some_and(|s| s.suspension_kind == SuspensionKind::CompositionPrimaryAbsent)
+            && (self.intent.waiting_for_inset
+                || waiting
+                    .is_some_and(|s| s.suspension_kind == SuspensionKind::CompositionPrimaryAbsent))
     }
 
     /// What the operator had set before the change that runs.
@@ -36,13 +36,20 @@ impl Inner {
 
     /// Records an applied change as what the operator asked for. That ends a suspension, unless
     /// the new graph still stands in for the lost camera ([`Engine::waits_through`]).
-    pub(super) fn settle_change(&mut self, intended: StartParams, running: &StartParams) {
-        let suspension = self.intent.suspension.filter(|_| self.rebuild.stands_in);
+    pub(super) fn settle_change(
+        &mut self,
+        intended: StartParams,
+        running: &StartParams,
+        now_ms: u64,
+    ) {
+        let waiting = self.intent.suspension;
+        let layout = intended.composition.is_some();
         self.intent.set_intended(intended, running);
-        let Some(waiting) = suspension else {
+        if !self.rebuild.stands_in || (!layout && waiting.is_none()) {
             return self.settle_deviation(None, 0);
-        };
-        self.settle_deviation(Some(waiting.kind), waiting.since_ms);
+        }
+        let kind = waiting.map_or(TransitionKind::Suspend, |s| s.kind);
+        self.settle_deviation(Some(kind), waiting.map_or(now_ms, |s| s.since_ms));
         if let Some(session) = self.session.as_mut() {
             let pick = session.cameras.pick().map(|own| own.id().to_owned());
             if let Some(id) = pick {
@@ -136,23 +143,21 @@ impl Engine {
     /// independently of the mode the temporary camera can send.
     pub(super) fn waits_through(
         &self,
-        suspension: Option<Suspension>,
+        suspension: Option<TransitionKind>,
         base: &StartParams,
         next: &StartParams,
         projection: &StartParams,
     ) -> bool {
-        if suspension.is_none_or(|own| own.kind != TransitionKind::Suspend)
+        // A reduced graph owes the accepted pair, even when neither
+        // camera keeps its previous role. Only removal cancels that layout.
+        if next.composition.is_some() {
+            return projection.composition.is_none();
+        }
+        if base.composition.is_some()
+            || suspension != Some(TransitionKind::Suspend)
             || base.video_passthrough != next.video_passthrough
+            || base.input_id != next.input_id
         {
-            return false;
-        }
-        if let Some(layout) = &base.composition {
-            return next.composition.is_some()
-                && (next.input_id == base.input_id
-                    || next.input_id.is_none()
-                    || next.input_id.as_ref() == Some(&layout.secondary_input_id));
-        }
-        if next.composition.is_some() || base.input_id != next.input_id {
             return false;
         }
         let (camera, stands_in) = {

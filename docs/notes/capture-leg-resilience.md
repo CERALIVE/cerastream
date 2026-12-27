@@ -1255,7 +1255,20 @@ cancels that return.
 If rollback cannot find one camera in discovery, it uses the other one.
 A missing main camera takes the same path as a failed main camera probe.
 When only the inset is missing, the main camera stays eligible to open
-and carries the picture until the inset returns. If that main camera
+and carries the picture until the inset returns. A settings rebuild can
+also run the main camera alone if the live layout has already lost its
+unchanged inset. New inset choices and geometry still need validation.
+The accepted layout stays in intent. If Apply builds a graph without
+the requested compositor, it owes the entire latest ordered pair, even
+when neither camera keeps its old role. An input pick in settings is
+not `switch-input`. Confirming the camera Auto already
+put on air by name keeps the same return. `waiting_for_inset` keeps the
+resume path active while the inset is missing or settling, including
+after choosing a different available inset. A working main is not absent.
+The later camera commitment starts the pair's three-second dwell. Capture
+status lists the lost inset as degraded, preserving any specific cause
+and otherwise using `secondary-unavailable`. Only the camera actually
+on air supplies the new rollback proof. If that main camera
 drops later, `StreamCameras::lose` waits for the inset. If the main
 camera returns first, `StreamCameras::opened` follows it instead.
 A third camera covers until the first returning layout camera has been
