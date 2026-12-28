@@ -1199,24 +1199,33 @@ async fn goes_back_from_a_smaller_backup(adapts: bool, unconfirmed: bool) {
     assert_eq!(mode(), Transcode);
     recorded_camera::check_program(&engine, "852x480", 30);
 
+    bring_back_the_pick(&engine, adapts, later).await;
+    assert_eq!(engine.inner.lock().current_stream(), Some(stream));
+    engine.stop(None).await.expect("the stream stops");
+}
+
+async fn bring_back_the_pick(engine: &Arc<Engine>, adapts: bool, later: Instant) {
+    use crate::engine::SessionMode::{Passthrough, Transcode};
+
+    let mode = || engine.inner.lock().session.as_ref().unwrap().mode;
     let back_as = "/dev/video5";
     plug("5-1", "5", "9", SERIAL, false);
     BUS.lock().as_mut().unwrap().sizes_of_a = Some(&[(1920, 1080)]);
-    discovery_lists(&engine, vec![same_serial(back_as, "5-1")]);
-    settle(&engine);
+    discovery_lists(engine, vec![same_serial(back_as, "5-1")]);
+    settle(engine);
     if adapts {
         engine.rate_adapt_tick_at(later + Duration::from_secs(600));
         let restores = engine.inner.lock().intent.pending.is_some();
         assert!(restores, "the pick is back");
-        run_queued(&engine).await;
+        run_queued(engine).await;
     } else {
         // A can open at 1080, but cannot displace a healthy native 480 cover.
-        assert_eq!(open_cameras(&engine).len(), 2);
-        assert_eq!(camera_size(&engine, back_as).await, (1920, 1080));
-        assert_eq!(on_air(&engine).1, T);
+        assert_eq!(open_cameras(engine).len(), 2);
+        assert_eq!(camera_size(engine, back_as).await, (1920, 1080));
+        assert_eq!(on_air(engine).1, T);
         assert_eq!(mode(), Transcode);
         unplug_a();
-        stops_sending(&engine, back_as);
+        stops_sending(engine, back_as);
         plug("5-1", "5", "10", SERIAL, false);
         BUS.lock().as_mut().unwrap().sizes_of_a = Some(&[(1920, 1080), (852, 480)]);
         let mut returning = same_serial(back_as, "5-1");
@@ -1226,24 +1235,22 @@ async fn goes_back_from_a_smaller_backup(adapts: bool, unconfirmed: bool) {
                 .framerate("30/1"),
         );
         returning.caps_summary = CapsSummary::from_entries(&returning.caps_entries);
-        discovery_lists(&engine, vec![returning]);
-        settle(&engine);
+        discovery_lists(engine, vec![returning]);
+        settle(engine);
         assert_eq!(mode(), Transcode);
-        assert_eq!(camera_size(&engine, back_as).await, (852, 480));
-        recorded_camera::check_program(&engine, "852x480", 30);
+        assert_eq!(camera_size(engine, back_as).await, (852, 480));
+        recorded_camera::check_program(engine, "852x480", 30);
     }
-    assert_eq!(on_air(&engine).1, "5-1", "the pick is on air");
+    assert_eq!(on_air(engine).1, "5-1", "the pick is on air");
     if adapts {
         assert_eq!(mode(), Passthrough);
-        assert_eq!(open_cameras(&engine).len(), 1, "it is passed through");
+        assert_eq!(open_cameras(engine).len(), 1, "it is passed through");
         unplug_a();
-        super::lost_together::passthrough_fails(&engine).await;
-        settle(&engine);
-        assert_eq!(on_air(&engine).1, T, "the pick is lost again");
+        super::lost_together::passthrough_fails(engine).await;
+        settle(engine);
+        assert_eq!(on_air(engine).1, T, "the pick is lost again");
         assert_eq!(mode(), Transcode);
     }
-    assert_eq!(engine.inner.lock().current_stream(), Some(stream));
-    engine.stop(None).await.expect("the stream stops");
 }
 
 /// A camera of its own at T that sends 852x480.
