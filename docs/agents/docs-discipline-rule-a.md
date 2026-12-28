@@ -15,9 +15,11 @@ event acceptance, not a synchronous assertion about encoded NALs. The host tests
 observe the encoder-entry boundary and refusal; OPi endpoint-toggle evidence and
 proof limits are in [`docs/notes/keyframe-routing.md`](../notes/keyframe-routing.md).
 
-Any behavior/structure change updates this `AGENTS.md`, the `README.md`, and the
-affected `docs/` files in the SAME PR. The ADRs and `docs/ARCHITECTURE.md` are the
-canonical decision record — keep them current.
+For every behavior or structure change, update the affected authoritative docs
+in the same PR. Review [AGENTS.md](../../AGENTS.md#where-to-look) and [README.md](../../README.md#documentation).
+Edit only affected claims, routes or instructions. Keep affected ADRs and
+[architecture](../ARCHITECTURE.md) current as the canonical decision record.
+
 # UVC canonical naming
 
 `gstlibuvcsrc` supplies portable H.264/H.265 capture through canonical `libuvcsrc`.

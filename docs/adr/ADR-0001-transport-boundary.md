@@ -399,6 +399,6 @@ no send or stats caller has ever seen that socket.
 - The `rist-support` openspec change implements `Rist` (the `Err → Ok` flip) — DONE:
   a librist simple-profile sender (hand-rolled `bindgen` FFI, SONAME `librist.so.4`)
   behind the non-default `rist` feature, in-process (no MITM). See
-  `crates/cerastream-transport/src/rist.rs` + `README.md`.
+  [sender source](../../crates/cerastream-transport/src/rist.rs) and [transport crate RIST contract](../../crates/cerastream-transport/README.md#rist-simple-profile-egress-librist-ffi-behind-the-rist-feature).
 - Re-run the 20 ms jitter probe on target Jetson hardware (Task 35/36); a loaded device
   showing tail drift gets `SCHED_FIFO`/thread-pinning per PoC B's caveat.

@@ -352,7 +352,7 @@ the process dies with `status=11/SEGV`. The RPC never answers; systemd restarts
 the unit.
 
 The engine now runs an out-of-process preflight before building a transcode
-session (`AGENTS.md` → "HARDWARE-ENCODER PREFLIGHT"), so the crash becomes
+session ([hardware encoder preflight](../agents/hardware-encoder-preflight-an-encoder-that-segfaults-must-no.md#hardware-encoder-preflight-an-encoder-that-segfaults-must-not-take-the-engine-2026-08-14-exists)), so the crash becomes
 `EngineError::ParamsInvalid` naming the codec and geometry. This conversion is
 now proven against the real SIGSEGV on real boards — see §3.6.
 
@@ -519,14 +519,13 @@ the mainline/edge kernel track — that only happened here, in this campaign, on
   dated evidence, not a re-run.
 - It does **not** touch Jetson, which remains **DEFERRED — not currently planned**
   (§1, §3.1).
-- The **H.265 kernel fix is merged to `rk3588-kernel-patches` `main` but is NOT yet in
-  a deployed/pinned production image.** cerastream's own H.265 code path is validated
-  end to end (the crash-survival typed error, confirmed on real hardware). A device
-  flashed with today's production image pin (which ships the prebuilt
-  `linux-image-vendor-rk35xx`, per the root `AGENTS.md` D3 decision — the edge/mainline
-  kernel is not on the production path at all) will still see an H.265 `start` at
-  4K59.94 gracefully fail via the PR #116 typed-error path, not encode, until the kernel
-  fix is rolled into a new image build on the `--variant edge` family.
+- **Historical deployment limit (2026-08-14).** The H.265 fix had merged to
+  `rk3588-kernel-patches` main, not a production image. The campaign expected
+  typed refusal at 4K59.94 until an edge build included it. The
+  [workspace D3 decision](https://github.com/CERALIVE/ceralive/blob/b7b2a1ff5274a8817fbf2a2217b5fbd6b13371bb/AGENTS.md)
+  then used prebuilt `linux-image-vendor-rk35xx`, not edge. That was not a
+  vendor test or a current pin. The real-camera result here proves crash
+  survival only. See [the subsequent media-island campaign](#37-media-island-campaign-2026-09-14--2026-09-20--the-rga2rga3-verdict-is-retired).
 
 ### 3.7 Media-island campaign (2026-09-14 → 2026-09-20) — the RGA2/RGA3 verdict is retired
 
@@ -591,5 +590,5 @@ item is checked on the real board, with:
 - [ ] If a property mapping in `profiles.rs` proves wrong on hardware, fix the HAL
       (and its golden-fixture expectations) in the SAME change — do not "validate"
       around a drift.
-- [ ] Update §1 matrix + the cerastream `README.md`/`AGENTS.md` status line, and
-      record the encoder element in the Task 37 per-board `.deb Depends`.
+- [ ] Update the §1 matrix and record the encoder element in the Task 37 per-board `.deb Depends`.
+      Review [hardware status](../../README.md#hardware-status) and [evidence rules](../../AGENTS.md#hard-rules); update affected guidance in the same PR.

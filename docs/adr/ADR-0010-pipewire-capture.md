@@ -509,8 +509,7 @@ version argument does not even apply: trixie's 1.4.2 is current. There is also a
 concrete precedent for why the base userspace matters here at all: the release
 `.deb` moved into a `debian:${TARGET_SUITE}-slim` container specifically because
 building on the runner's Ubuntu produced an engine importing glibc symbols the
-board could not resolve (`AGENTS.md`, "THE RELEASE `.deb` IS BUILT IN THE TARGET
-SUITE").
+board could not resolve (see [target-suite packaging](../agents/the-release-deb-is-built-in-the-target-suite.md#the-release-deb-is-built-in-the-target-suite-exists)).
 
 ## Compatibility contract
 
@@ -621,7 +620,7 @@ The rule for this project:
 
 **This is an image-level packaging constraint, and the engine cannot enforce it.**
 The engine has, deliberately, no Bluetooth vocabulary at all: it receives an opaque
-PCM or node address and nothing more (`AGENTS.md`, "OPAQUE ALSA PCM SPECS"). Adding
+PCM or node address and nothing more ([opaque ALSA addresses](../agents/opaque-alsa-pcm-specs-2026-08-21.md#opaque-alsa-pcm-specs-2026-08-21-exists--alsa-arm-only)). Adding
 a BlueZ dependency to the engine to police this would duplicate a registry that
 already lives a layer up. `image-building-pipeline` enforces the package-set
 exclusivity and the shipped PipeWire image does not carry `bluealsad`.

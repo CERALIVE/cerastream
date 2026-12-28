@@ -120,8 +120,8 @@ with `fallbackswitch`, and that drill is still owed. See
 
 **Same-codec passthrough (Todo 16).** A compressed UVC capture whose codec matches
 the requested output can be muxed straight through with **no decoder and no encoder**
-(`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue →
-mpegtsmux → appsink`). The engine picks the capture codec matching the output codec
+(`graph::build_passthrough`: `source → h26xparse(config-interval=-1) → queue → mpegtsmux → appsink`).
+The engine picks the capture codec matching the output codec
 for the dual-codec `libuvch264src` device (eliminating cross-codec transcode), then a
 per-stream `video_passthrough: "auto"|"force"|"off"` policy plus a measured
 keyframe-cadence preflight decides passthrough vs transcode. Passthrough removes
@@ -129,5 +129,4 @@ encoder bitrate control, so `set-bitrate`/`switch-input` are typed no-ops/errors
 adaptive bonded bitrate keeps re-encoding under `auto`. Losing the passthrough
 camera mid-stream no longer ends the session: the engine switches to a black
 transcode session and resumes passthrough once the same camera has been stable
-for three seconds (host-verified, 2026-09-23). See `AGENTS.md §SAME-CODEC
-PASSTHROUGH`.
+for three seconds (host-verified, 2026-09-23). See [same-codec passthrough](agents/same-codec-passthrough-todo-16.md#same-codec-passthrough-todo-16-exists).

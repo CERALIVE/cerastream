@@ -67,12 +67,12 @@ through the same pad-plus-FSM admission every automatic selection uses, record
 `standby_since`, publish exactly ONE `capture_video_error` notice. Status reports
 `capture.state = standby`, `standby_since_ms`, no `active_source`.
 
-A black frame encodes to nothing, so `bitrate_bounds.rs` saves the live pair on
-standby entry and clamps the ceiling to `STANDBY_BITRATE_FLOOR_KBPS` (300); a
-`reload-config` in standby updates the SAVED pair; exit restores whichever pair
-is current. A `switch-input` out of standby restores it too. Standby exit is IMMEDIATE on any rejoin. There is no other real
-camera whose picture a premature switch could disturb, so §2's dwell does not
-apply.
+On standby entry, `bitrate_bounds.rs` saves the live pair and sets both controller
+bounds to the greater of the session minimum and `STANDBY_BITRATE_FLOOR_KBPS`
+(300 kbps). A 500 to 3,000 kbps session uses 500 for both, not a measured network rate.
+`reload-config` updates the saved pair. Leaving standby, including via `switch-input`,
+restores the latest pair. A rejoining camera replaces black immediately: there is
+no other real picture to disturb, so the dwell in §2 does not apply.
 
 An SRT network input uses the same standby leg and floor, but is judged by its decoded
 frames and rebuilt in place: [When an SRT publisher leaves](../notes/rtmp-srt-pull.md#when-an-srt-publisher-leaves-exists-host-verified-not-yet-run-on-a-board).
@@ -302,4 +302,3 @@ stand-in); a real USB camera in the passthrough rows (the source is
 host-encoded H.264); the retime/adapt/restore rows on a 59.94 HDMI session with
 a 30 fps BRIO (R-D/R-E); operator stop during standby (R-G); and a flapping
 `authorized` toggle (R-H).
-

@@ -228,7 +228,7 @@ for a full observation window, and skips libuvc-held devices (whose node absence
 normal). Recovery is a bounded **one-shot** device-level `authorized` 0→1 toggle
 behind a stable-identity re-enumeration barrier, and ships **disabled by default**
 (`[recovery] usb_reprobe_enabled`) until it is proven against the real state on
-hardware. See `AGENTS.md §CAPTURE NODE LOSS`.
+hardware. See [node loss and disabled recovery](agents/capture-node-loss-driver-bound-node-gone-task-41.md#capture-node-loss-driver-bound-node-gone--task-41-partial--detection-ships-recovery-ships-disabled).
 
 When `start.pipeline` requests an explicit capture family, that family applies
 only to the selected device. Other discovered devices remain fallback legs and
