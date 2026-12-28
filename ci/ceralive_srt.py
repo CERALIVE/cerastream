@@ -1,6 +1,7 @@
 """Run the default transport and SRT engine tests against the pinned Debian runtime."""
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -89,27 +90,112 @@ class Command:
     decoder: str | None = None
 
 
+SD_FIELDS = {
+    "format": r'\(gchararray\) "(I420|NV12)"',
+    "width": r"\(gint\) ([1-9][0-9]{0,4})",
+    "height": r"\(gint\) ([1-9][0-9]{0,4})",
+    "framerate": r"\(GstFraction\) ([0-9]{1,6}/[1-9][0-9]{0,5})",
+    "pixel-aspect-ratio": r"\(GstFraction\) ([0-9]{1,6}/[1-9][0-9]{0,5})",
+    "interlace-mode": r'\(gchararray\) "(progressive|interleaved)"',
+    "colorimetry": r'\(gchararray\) "(bt601|bt709)"',
+    "chroma-site": r'\(gchararray\) "(jpeg|mpeg2|dv|cosited|none)"',
+    "multiview-mode": r'\(gchararray\) "(mono|left|right)"',
+    "multiview-flags": r"\(GstVideoMultiviewFlagsSet\) (0:ffffffff)(?::[/a-z-]+)?",
+}
+SD_ENCODER = {
+    "format": "I420",
+    "width": "640",
+    "height": "480",
+    "framerate": "30/1",
+    "pixel-aspect-ratio": "1/1",
+    "interlace-mode": "progressive",
+    "colorimetry": "bt601",
+    "chroma-site": "jpeg",
+}
+
+
+def sd_caps(text: str) -> dict[str, str] | None:
+    """Parse only typed values, never forward flag descriptions or arbitrary keys."""
+    caps = re.fullmatch(r"Caps\(video/x-raw\(memory:SystemMemory\) \{ (.+) \}\)", text)
+    if not caps:
+        return None
+    fields = {}
+    for part in caps[1].split(", "):
+        key, _, value = part.partition(": ")
+        if key in fields or key not in SD_FIELDS or not (match := re.fullmatch(SD_FIELDS[key], value)):
+            return None
+        fields[key] = match[1]
+    return fields
+
+
+def report_sd_failure(stderr: str) -> None:
+    panic = re.compile(
+        rf"thread '{re.escape(SD_PORTRAIT)}'(?: \([0-9]{{1,10}}\))? panicked at "
+        r"(crates/cerastream/src/engine/tests/srt_(?:ingest_standby|decoder)\.rs:[1-9][0-9]{0,5}:[1-9][0-9]{0,3}):"
+    )
+    lines = (raw[:-1] if len(raw) <= 4096 and raw.endswith("\n") else "" for raw in io.StringIO(stderr))
+    for line in lines:
+        if not (match := panic.fullmatch(line)):
+            continue
+        print(f"SD panic {match[1]}", file=sys.stderr)
+        message = next(lines, "")
+        if message == "assertion `left == right` failed":
+            left, right = next(lines, ""), next(lines, "")
+            if not left.startswith("  left: ") or not right.startswith(" right: "):
+                return
+            actual, expected = sd_caps(left[8:]), sd_caps(right[8:])
+            if actual and expected:
+                report_caps_diff("left/right", actual, expected)
+        elif message.startswith("encoder changed format: [Caps(") and message.endswith("]"):
+            events = message.removeprefix("encoder changed format: [Caps(")[:-1].split(", Caps(", 2)
+            for index, event in enumerate(events[:2], 1):
+                if actual := sd_caps("Caps(" + event):
+                    report_caps_diff(f"event {index}", actual, SD_ENCODER)
+        return
+
+
+def report_caps_diff(label: str, actual: dict[str, str], expected: dict[str, str]) -> None:
+    differences = [
+        f"{key}={actual.get(key, 'absent')}/{expected.get(key, 'absent')}"
+        for key in SD_FIELDS
+        if actual.get(key) != expected.get(key)
+    ]
+    if differences:
+        print(f"SD caps {label}", *differences, file=sys.stderr)
+
+
 def report_sd(stderr: str) -> bool:
-    # With libtest capture off, forward only the two typed reader records.
-    field = (
-        r'(?:format: \(gchararray\) "I420"|(?:width|height): \(gint\) [0-9]+|'
-        r"(?:framerate|pixel-aspect-ratio): \(GstFraction\) [0-9]+/[0-9]+|"
-        r'interlace-mode: \(gchararray\) "progressive"|colorimetry: \(gchararray\) "(?:bt601|bt709)"|'
-        r'chroma-site: \(gchararray\) "(?:jpeg|mpeg2|dv|cosited|none)")'
-    )
     record = re.compile(
-        r'SRT (Wide|PortraitSd) Decoded \{ unit: "cerastreamsrtunit[0-9]+", stream: Seqnum\([0-9]+\), '
-        r'factory: "avdec_h264", caps: Caps\(video/x-raw\(memory:SystemMemory\) \{ '
-        rf"{field}(?:, {field})*" + r" \}\) \}"
+        r'SRT (Wide|PortraitSd) Decoded \{ unit: "cerastreamsrtunit(0|[1-9][0-9]{0,9})", '
+        r'stream: Seqnum\(([1-9][0-9]{0,9})\), factory: "avdec_h264", caps: (.+) \}\n'
     )
-    seen = []
-    for line in stderr.splitlines():
-        if len(line) <= 1024 and (match := record.fullmatch(line)):
-            if len(seen) == 2:
+    expected = iter([("Wide", "320", "180"), ("PortraitSd", "180", "320")])
+    units, streams = set(), set()
+    for line in io.StringIO(stderr):
+        if "panicked at " in line:
+            return False
+        # A write can stop inside the feed name. Match the whole fragment,
+        # not the start of unrelated messages such as "SRT Warning".
+        if line.startswith("SRT "):
+            fragment = line.rstrip("\r\n")
+            if "SRT Wide".startswith(fragment) or "SRT PortraitSd".startswith(fragment):
                 return False
-            print(line, file=sys.stderr, flush=True)
-            seen.append(match[1])
-    return seen == ["Wide", "PortraitSd"]
+        if "SRT Wide" not in line and "SRT Portrait" not in line and "Decoded {" not in line:
+            continue
+        if len(line) > 1025 or not (match := record.fullmatch(line)):
+            return False
+        feed, unit, stream, caps = match.groups()
+        target = next(expected, None)
+        if not target or feed != target[0] or unit in units or stream in streams:
+            return False
+        if max(int(unit), int(stream)) > 0xFFFFFFFF:
+            return False
+        if sd_caps(caps) != dict(SD_ENCODER, width=target[1], height=target[2]):
+            return False
+        units.add(unit)
+        streams.add(stream)
+        print(line, end="", file=sys.stderr, flush=True)
+    return len(units) == 2
 
 
 def traced(command: Command, runtime: Runtime) -> str:
@@ -155,14 +241,18 @@ def traced(command: Command, runtime: Runtime) -> str:
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
-                text=True,
+                text=not sd,
             ) as process:
                 if diagnose:
                     output = srt_decoder.capture(process)
                 else:
                     output, errors = process.communicate()
                     if sd:
-                        receipts_ok = report_sd(errors)
+                        output = output.decode(errors="replace")
+                        stderr_text = errors.decode(errors="replace")
+                        receipts_ok = report_sd(stderr_text)
+                        if process.returncode:
+                            report_sd_failure(stderr_text)
             pid, status = process.pid, process.returncode
         parent = Path(f"{prefix}.{pid}")
         if not parent.is_file():
@@ -182,6 +272,8 @@ def traced(command: Command, runtime: Runtime) -> str:
             if verify_loads(trace, runtime, required):
                 print(f"{log.name} {executable} libsrt={runtime.path} sha256={runtime.sha256}", flush=True)
         if status != 0:
+            if sd:
+                raise Failure(f"{SD_PORTRAIT} exited {status}, expected 0")
             print(output, file=sys.stderr)
             raise Failure(f"{command.args} exited {status}, expected 0")
         if not receipts_ok:
@@ -236,7 +328,8 @@ def verify_result(output: str, name: str) -> None:
         if events[index - 1 : index + 2] == [start, notice, f"{case} ok"]:
             del events[index]
     if events not in (passed, [start, *passed, f"{case} ok", None], [start, case, *passed, "ok", None]):
-        raise Failure(f"expected one completed test named {name}: {output}")
+        detail = "" if name == SD_PORTRAIT else f": {output}"
+        raise Failure(f"expected one completed test named {name}{detail}")
 
 
 def binaries(package: str) -> dict[str, Path]:

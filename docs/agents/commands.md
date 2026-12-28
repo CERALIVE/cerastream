@@ -53,8 +53,15 @@ The normal run keeps Trixie's installed libav and uses the default ranks.
 It runs the same-colour SD portrait case once before either HD case so an
 HD failure cannot hide the SD result. Only this natural SD run uses
 `--no-capture`. The runner reports the `Wide` and `PortraitSd` decoder
-records from stderr even on success. They do not replace the exact test
-result on stdout. The other cases keep their relative order.
+records from stderr even on success. It requires exactly that order,
+distinct units and streams, and complete BT.601 JPEG profiles at 320x180
+and 180x320. A partial receipt, even one cut inside the feed name after
+`SRT `, invalidates the pair. Unrelated warnings stay private.
+The records do not replace the exact test result on stdout.
+On failure the runner reports the test's panic location when available.
+It compares recognized caps fields from the assertion (left/right) or
+the first two format changes (event/expected 640x480 encoder profile).
+It does not dump the panic message. The other cases keep their relative order.
 After the original roster, each of these cases runs in a fresh process
 with `GST_PLUGIN_FEATURE_RANK=avdec_h264:0`. Only those extra processes
 disable libav H.264. `CERASTREAM_TEST_EXPECT_H264_DECODER` tells the Rust

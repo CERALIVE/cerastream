@@ -419,7 +419,6 @@ sys.exit(int(sys.argv[1]))
             .replace("unit0", "unit1")
             .replace("316", "763")
             .replace("320, height: (gint) 180", "180, height: (gint) 320")
-            .replace("jpeg", "mpeg2")
         )
         passed = (
             f"running 1 test\ntest {name} ... ok\n"
@@ -455,13 +454,91 @@ sys.exit(int(sys.argv[1]))
             [wide],
             [portrait, wide],
             [wide, portrait, portrait],
-            [wide, portrait.replace("mpeg2", "srt://secret")],
+            [wide, portrait.replace("jpeg", "srt://secret")],
             [wide, portrait + "x" * 1024],
         ):
             with contextlib.redirect_stderr(io.StringIO()) as log:
-                self.assertFalse(gate.report_sd("\n".join(records)))
+                self.assertFalse(gate.report_sd("\n".join(records) + "\n"))
                 self.assertNotIn("secret", log.getvalue())
                 self.assertLessEqual(len(log.getvalue().splitlines()), 2)
+
+        pair = f"{wide}\n{portrait}\n"
+        for tail in ("SRT Wid", "SRT Portr"):
+            script = f"import sys; sys.stderr.write({(pair + tail)!r}); print({passed!r})"
+            args = [sys.executable, "-c", script, "--no-capture", "--include-ignored", "--exact", name]
+            command = gate.Command(args, required=False, decoder="avdec_h264")
+            with self.subTest(tail=tail), contextlib.redirect_stderr(io.StringIO()) as log:
+                with self.assertRaisesRegex(gate.Failure, "missing or ambiguous SD reader receipts"):
+                    gate.verify_result(gate.traced(command, runtime), name)
+                self.assertEqual(log.getvalue(), pair)
+
+        for record in (wide, portrait):
+            for cut in range(len("SRT "), len(record) + 1):
+                with (
+                    self.subTest(cut=cut, feed=record[:14]),
+                    contextlib.redirect_stderr(io.StringIO()) as log,
+                ):
+                    self.assertFalse(gate.report_sd(pair + record[:cut]))
+                    self.assertEqual(log.getvalue(), pair)
+        for noise in ("SRT Warning: secret", "SRT Port unavailable\n", "unrelated SRT Wid"):
+            with self.subTest(noise=noise), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertTrue(gate.report_sd(pair + noise))
+                self.assertEqual(log.getvalue(), pair)
+        width = "width: (gint) 180, "
+        for bad in (
+            f"{wide}\nSRT Portr\n{portrait}\n",
+            pair[:-1],
+            pair.replace(width, ""),
+            pair.replace(width, width * 2),
+            pair.replace("unit1", "unit0"),
+            pair.replace("763", "316"),
+            pair.replace("763", "0"),
+            wide + "\n" + portrait.replace("jpeg", "mpeg2") + "\n",
+            pair.replace("30/1", "30/0"),
+            pair.replace("bt601", "bt709"),
+            pair.replace(width, "width: (gint) 320, "),
+            pair.replace("avdec_h264", "openh264dec"),
+            pair + "SRT PortraitSd Decoded { secret",
+            f"{wide}\nsecret {portrait}\n{portrait}\n",
+            f"{wide}\nSRT PortraitHd Decoded {{ secret }}\n{portrait}\n",
+            f"{wide}\nsecret\r{portrait}\n",
+            pair + pair,
+            pair + "thread 'other' panicked at secret\n",
+        ):
+            with self.subTest(bad=bad[-60:]), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertFalse(gate.report_sd(bad))
+                self.assertNotIn("secret", log.getvalue())
+
+    def test_sd_failure_reports_only_the_matching_panic_and_caps_difference(self) -> None:
+        name = DECODER_CASES[2]
+        source = "crates/cerastream/src/engine/tests/srt_ingest_standby.rs:795:21"
+        panic = f"thread '{name}' (42) panicked at {source}:"
+        caps = (
+            'Caps(video/x-raw(memory:SystemMemory) { format: (gchararray) "I420", '
+            'width: (gint) 640, height: (gint) 480, interlace-mode: (gchararray) "progressive", '
+            'pixel-aspect-ratio: (GstFraction) 1/1, chroma-site: (gchararray) "jpeg", '
+            'colorimetry: (gchararray) "bt601", framerate: (GstFraction) 30/1 })'
+        )
+        other = caps.replace("bt601", "bt709")
+        noise = "srt://secret\n" + panic.replace(name, name + "_other") + "\n"
+        for details, expected in (
+            (
+                f"assertion `left == right` failed\n  left: {other}\n right: {caps}\n",
+                ["SD caps left/right colorimetry=bt709/bt601"],
+            ),
+            (f"encoder changed format: [{other}, {caps}]\n", ["SD caps event 1 colorimetry=bt709/bt601"]),
+            ("assertion `left == right` failed\n  left: secret\n right: secret\n", []),
+            (f"secret\n  left: {other}\n right: {caps}\n", []),
+        ):
+            text = noise + panic + "\n" + details + noise * 100
+            script = f"import sys; print('secret'); print({text!r}, file=sys.stderr); sys.exit(101)"
+            args = [sys.executable, "-c", script, "--no-capture", "--include-ignored", "--exact", name]
+            command = gate.Command(args, required=False, decoder="avdec_h264")
+            with self.subTest(details=details), contextlib.redirect_stderr(io.StringIO()) as log:
+                with self.assertRaisesRegex(gate.Failure, "exited 101, expected 0") as failure:
+                    gate.traced(command, gate.Runtime(Path(), ""))
+                self.assertEqual(log.getvalue().splitlines(), [f"SD panic {source}", *expected])
+                self.assertNotIn("secret", str(failure.exception))
 
     def test_decoder_environment_is_per_process(self) -> None:
         key = "CERASTREAM_TEST_EXPECT_H264_DECODER"
