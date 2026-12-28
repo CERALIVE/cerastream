@@ -50,7 +50,7 @@ fi
 
 [[ "$(dpkg-query -W -f='${Version}' libsrt1.5-ceralive)" == "${CERALIVE_SRT_VERSION}" ]]
 [[ "$(dpkg-query -W -f='${Architecture}' libsrt1.5-ceralive)" == "${arch}" ]]
-[[ "$(srt_pkg_config --modversion srt)" == "1.5.5" ]]
+[[ "$(srt_pkg_config --modversion srt)" == "1.5.7" ]]
 test -f /usr/include/srt/srt.h
 runtime="$(readlink -f "$(srt_pkg_config --variable=libdir srt)/libsrt.so.1.5")"
 dpkg-query -S "${runtime}" | grep -Fq 'libsrt1.5-ceralive:'
