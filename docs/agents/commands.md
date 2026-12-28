@@ -43,6 +43,16 @@ listening, as the pinned library requires. The job traces the held-reader
 case on its first execution with GDB, without extra container privileges.
 Missing debugger evidence or a failing test fails the job.
 
+For `first_returning_frame_has_the_new_colour_before_switch_selection` only,
+`ci/srt_decoder.py` reads GStreamer diagnostics from a private stderr pipe.
+It reports up to 16 distinct `srt-video` observations from the first 8 MiB.
+`negotiated` means the decoder reached allocation after setting its output
+format. `event` is a CAPS event arriving at a numbered switch input, not
+proof that the switch selected it. `current` is the format read from a pad.
+Only the test process counts, not its publishers. Missing observations are
+not evidence of a decoder choice. The test still runs once: if its initial
+frame assertion fails, the return sequence is not reached.
+
 `ci/ceralive_srt.py` checks a second download against the same package checksum.
 It compares the resolved path and SHA-256 of each loaded SRT library with that
 package, first during tool, plugin and test discovery, then during execution.

@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import srt_decoder
 import srt_reader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,7 @@ LIB = Path("usr/lib/x86_64-linux-gnu")
 RETRY = "engine::srt_ingest_retry_tests::"
 HELD_READER = RETRY + "held_reader_does_not_dial_until_released"
 STANDBY = "engine::srt_ingest_standby_tests::"
+FIRST_COLOUR = STANDBY + "first_returning_frame_has_the_new_colour_before_switch_selection"
 PUBLISHER_RETURN = STANDBY + "a_publisher_that_leaves_is_covered_by_black_and_comes_back"
 ENGINE_CASES = (
     HELD_READER,
@@ -94,15 +96,24 @@ def traced(command: Command, runtime: Runtime) -> str:
         if command.args[-2:] == ["--exact", HELD_READER]:
             pid, status, output = srt_reader.observe(command.args, command.cwd, env)
         else:
+            stderr = subprocess.STDOUT if command.merge_stderr else None
+            diagnose = command.args[-2:] == ["--exact", FIRST_COLOUR]
+            if diagnose:
+                env.pop("GST_DEBUG_FILE", None)
+                env.update(GST_DEBUG=srt_decoder.DEBUG, GST_DEBUG_NO_COLOR="1")
+                stderr = subprocess.PIPE
             with subprocess.Popen(
                 command.args,
                 cwd=command.cwd,
                 env=env,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT if command.merge_stderr else None,
+                stderr=stderr,
                 text=True,
             ) as process:
-                output, _ = process.communicate()
+                if diagnose:
+                    output = srt_decoder.capture(process)
+                else:
+                    output, _ = process.communicate()
             pid, status = process.pid, process.returncode
         parent = Path(f"{prefix}.{pid}")
         if not parent.is_file():
