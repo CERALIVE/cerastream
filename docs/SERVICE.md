@@ -1,6 +1,9 @@
 ## Service & supervision
 
-This section moved from the former README. Where it says "the top of this file", see the [engine behavior summaries](notes/engine-behavior.md); the old `AGENTS.md §` headings it cites are indexed in the [engine subsystem index](agents/README.md).
+These notes moved from the former README. For current policy, see
+[systemd supervision](systemd-interplay.md), [engine behavior](notes/engine-behavior.md)
+and the [task map](agents/README.md#where-to-look). Package and test claims
+below describe the dated changes, not the installed engine.
 
 A timed-out live configuration change no longer abandons its old session's
 cleanup. Until release completes, a new stream is refused as already streaming,
@@ -59,8 +62,8 @@ it, so a real hardware fault on a shipped board was recovered from and left no
 trace anywhere in the product. `status.active_encode` now carries
 `encoder_restarts` and `kernel_faults`, polled from the live element on the
 existing 2 s liveness heartbeat (the properties emit no `g_object_notify`, so a
-poll is the only way to see them), and every rise logs a greppable `WARN
-encoder-restart:` line naming the exact new count and the delta. Only an increase
+poll is the only way to see them), and every rise logs a greppable
+`WARN encoder-restart:` line naming the exact new count and the delta. Only an increase
 is reported: the absolute value starts at `0` and says nothing alone. Absence is
 an answer rather than a zero — a passthrough session, a software encoder and a
 plugin predating the counter all report the field ABSENT, while `Some(0)` is the
@@ -69,7 +72,7 @@ evidence on purpose: the plugin's fault bridge is opt-in
 (`GST_MPP_FAULT_BRIDGE=1`) and ships OFF, and this change does not alter that.
 Schema `0.20.0`, published in bindings `2026.9.10` (2026-09-20). Host-verified only — no RK3588
 is present in this environment, so the real `mpph265enc` has not executed this
-code. See `AGENTS.md §THE ENCODER RESTART COUNTERS ARE READ NOW` and
+code. See [restart counters](agents/the-encoder-restart-counters-are-read-now-2026-09-19.md#the-encoder-restart-counters-are-read-now-2026-09-19-exists--host-verified-no-board-has-run-it) and
 [`docs/notes/encoder-restart-observability.md`](notes/encoder-restart-observability.md).
 
 **Stop tail (2026-09-19):** a stopped stream ended mid-access-unit, so the final
@@ -91,7 +94,7 @@ ended mid-AU before the change and 0 of 20 after, across both codecs; the cost i
 previously discarded (delivered media per stop rose 82–107 ms), and the
 `change-config` transaction stayed at 47 % of the 1.991 s live-switch reference.
 Each teardown logs one `teardown: stop tail eos=…/ring=…/sndbuf=…` line. See
-`AGENTS.md §THE STOP TAIL`.
+[Stop tail](agents/the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-202.md#the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-2026-09-19-exists--rock-5b-ab).
 
 **Robustness fixes (2026-06-19):** the transport layer and engine received five hardening
 changes. Transport lifecycle: both the RIST (`rist.rs`) and SRT (`srt_transport.rs`)
@@ -104,7 +107,7 @@ supervision tick so the backoff never starves the watchdog ping or SIGTERM) befo
 back to the watchdog/systemd path; pipeline EOS now publishes
 `Event::Status { state: Idle, streaming: false }` instead of being silently swallowed;
 and the encoder bitrate is clamped to `max(target, min_kbps, 1)` at all three write
-sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
+sites so it can never be set to 0. See [transport safeguards](agents/robustness-fixes-2026-06-19.md#robustness-fixes-2026-06-19) and
 `docs/adr/ADR-0001-transport-boundary.md §Transport lifecycle` for details.
 
 **Egress recovery (2026-12-23):** measured on a workstation and a
@@ -136,7 +139,7 @@ srtla path could not make the default: `srtla_rec` creates the downstream SRT so
 a measured 2.6–2.7 s after registration begins, leaving the real handshake ~300 ms
 and failing roughly half of all stream starts with `SRT_REJ_TIMEOUT` (reason 16).
 `Direct` keeps the short budget because it waits on no registration step. See
-`AGENTS.md §SRT CONNECT TIMEOUT` and
+[SRT timeout budgets](agents/srt-connect-timeout-per-role-srto-conntimeo.md#srt-connect-timeout-per-role-srto_conntimeo-exists) and
 [`crates/cerastream-transport/README.md`](../crates/cerastream-transport/README.md).
 
 **libuvc-held devices (2026-07-27):** a UVC-H.264/H.265 capture leg drives its
@@ -149,7 +152,7 @@ stream is live. A capture leg now records the device it holds, and both presence
 decisions union that set over the registry. It is keyed on the leg's resolved
 `InputKind` and bound to the leg, never to a model or a device kind, so a
 v4l2-driven leg still degrades on a real unplug and a camera with no live leg is
-still reported lost. See `AGENTS.md §LIBUVC-HELD DEVICES` and
+still reported lost. See [held cameras](agents/libuvc-held-devices-the-engine-s-own-open-is-not-an-unplug-2.md#libuvc-held-devices-the-engines-own-open-is-not-an-unplug-2026-07-27-exists) and
 [`docs/notes/capture-leg-resilience.md`](notes/capture-leg-resilience.md) §7.
 
 **Local preview: warm rejoins and the idle preview's own device (2026-07-27):**
@@ -166,8 +169,7 @@ config. Second, the IDLE preview opens a capture device through libuvc exactly a
 a streaming leg does, but it is not a session leg, so `list-devices` reported the
 engine's own preview open as an unplug and the camera vanished from the operator's
 source list while its preview was on screen. The idle pipeline now records the
-device it holds and `list-devices` unions it. See `AGENTS.md §PREVIEW LATE
-JOINERS + THE IDLE PREVIEW'S OWN DEVICE`.
+device it holds and `list-devices` unions it. See [idle preview ownership](agents/preview-late-joiners-the-idle-preview-s-own-device-2026-07-2.md#preview-late-joiners--the-idle-previews-own-device-2026-07-27-exists).
 
 **Mid-stream preview: the active-session publisher (2026-07-31):** the warm-rejoin
 config cache above did not reach the case that matters most during a broadcast. A
@@ -180,7 +182,7 @@ config from the next keyframe. The init now rides the activation itself
 (`PreviewActivation::Resumed`), whose lifetime is provably the publisher's, so it can
 never describe a muxer that no longer exists. Separately, a tier whose init never
 arrives is now told so with a typed `preview-error` instead of being left silent.
-See `AGENTS.md §PREVIEW LATE JOINERS + THE IDLE PREVIEW'S OWN DEVICE`.
+See [late joiners](agents/preview-late-joiners-the-idle-preview-s-own-device-2026-07-2.md#preview-late-joiners--the-idle-previews-own-device-2026-07-27-exists).
 
 **Capture-leg bus errors (2026-07-27):** a capture leg that fails AFTER passing its
 pre-flight probe now degrades through the same machinery a hotplug vanish uses,
@@ -190,12 +192,12 @@ element is named `capleg:<leg-id>:<n>`), torn out of the graph, and recorded
 as lost (`degraded_inputs` in the status) — which is what hands it to the existing rejoin loop.
 Without that record the leg was unrecoverable: the onboard HDMI-RX never leaves the
 device registry, so the hotplug teardown that used to be the list's only writer could
-never fire for it, and every `switch-input` to the crashed leg answered `device not
-found`. Any error not scoped to a leg still surfaces unchanged. A leg that is the
+never fire for it, and every `switch-input` to the crashed leg answered
+`device not found`. Any error not scoped to a leg still surfaces unchanged. A leg that is the
 ONLY live capture source used to surface too; since 2026-09-23 it enters black
-standby instead (see the top of this file and
+standby instead (see
 [capture-leg resilience §9](notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture)).
-See `AGENTS.md §CAPTURE-LEG BUS ERRORS` and
+See [capture-leg failures](agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md#capture-leg-bus-errors-post-splice-degrade-2026-07-27-exists) and
 [`docs/notes/capture-leg-resilience.md`](notes/capture-leg-resilience.md) §6.
 
 **Typed capture-probe failures (schema 0.12.0):** a bounded pre-flight distinguishes
@@ -206,7 +208,7 @@ device. Degraded runtime notices remain `capture_video_error` with additive opti
 and exposes `CerastreamRpcError.captureCauses()`. Older bindings strip the additions
 without dropping the event or RPC error. `no_signal` is what the former single
 `SignalLess` readiness meant; the other two were previously reported under that same
-word. See `AGENTS.md §CAPTURE-CAUSE TAXONOMY`.
+word. See [capture error taxonomy](agents/capture-leg-bus-errors-post-splice-degrade-2026-07-27.md#capture-cause-taxonomy-schema-0120-exists).
 
 **HDMI source-change watch: the empty event queue answers `-ENOENT` (2026-09-19):**
 the `V4L2_EVENT_SOURCE_CHANGE` watch that wakes HDMI recovery on cable return was
@@ -221,7 +223,7 @@ already owns, so a real fault (`ENODEV` and friends) still retires the watch. Th
 restores "wait for the real signal-return event, then retry immediately" instead of
 burning the 5-attempt rejoin budget in 1-3.5 s of cable-out time; it does **not** make
 the stream keep producing output during a swap, which is a separate change. See
-`AGENTS.md §HDMI source-change` and
+[HDMI source-change watch](notes/capture-leg-resilience.md#the-empty-event-queue-answers--enoent-not-ewouldblock-2026-09-19) and
 [capture-leg resilience](notes/capture-leg-resilience.md).
 
 **Idle-meter delivery confirmation is rolling (2026-08-31):** ADR-0007 §10's two-second
@@ -232,7 +234,7 @@ later delivery window — it metered nothing for the rest of the process, emitte
 now records its timestamp and the window is measured from the later of that sample and
 the current ownership window, so an initially unscheduled proxy and a once-working proxy
 get the same decision. No lease state, timer constant, or unavailable reason changed.
-See `AGENTS.md §THE IDLE METER'S DELIVERY CONFIRMATION IS ROLLING, NOT STICKY`.
+See [rolling delivery check](agents/the-idle-meter-s-delivery-confirmation-is-rolling-not-sticky.md#the-idle-meters-delivery-confirmation-is-rolling-not-sticky-2026-08-31-exists).
 
 ### CLI
 

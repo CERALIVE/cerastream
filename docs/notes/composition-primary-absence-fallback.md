@@ -195,21 +195,19 @@ its own schema field.
 
 - PR #182, fault attribution and primary tracking:
   <https://github.com/CERALIVE/cerastream/pull/182>, merged as `21f6173`. Its
-  documentation adds an AGENTS.md section and `capture-leg-resilience.md` §8
-  that this note does not restate.
+  documentation added the [primary tracking and fault attribution](../agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md#a-composition-primary-loss-is-one-fault-not-one-per-leg-2026-09-19-exists--host-verified-physical-cable-test-still-owed)
+  contract and [resilience §8](capture-leg-resilience.md#8--a-composition-primary-loss-is-one-fault-2026-09-19).
 - The `ENOENT`/`WouldBlock` wake-up fix is PR #183
   (<https://github.com/CERALIVE/cerastream/pull/183>), merged as `e0f0914`. Its
   scope is `engine/capture/hdmirx/node.rs::take_changed` and nothing in this
   note.
-- The resolution itself: `capture-leg-resilience.md` §11 and the AGENTS.md
-  section "CAPTURE LOSS NEVER STOPS THE PICTURE".
+- The resolution: [resilience §11](capture-leg-resilience.md#11-internal-transitions-and-suspensions) and [capture-loss transitions](../agents/capture-loss-never-stops-the-picture-standby-suspensions-int.md#capture-loss-never-stops-the-picture-standby-suspensions-internal-transitions-exists--host-verified-board-rows-per-todo-17-all-16-owed-no-board-access-this-execution).
 - [`composition-lifecycle.md`](composition-lifecycle.md) for the transactional
   teardown/rebuild pattern any live graph change here would follow.
 - [`capture-leg-resilience.md`](capture-leg-resilience.md) for the degrade and
   rejoin policy the fallback would extend, and its explicit "no new mixer
   features" non-goal, which this work would consciously revisit.
-- The composition mode contract itself: AGENTS.md, "RK3588 COMPOSITION IS A
-  DISTINCT SESSION MODE".
+- The [RK3588 composition mode contract](../agents/rk3588-composition-is-a-distinct-session-mode.md#rk3588-composition-is-a-distinct-session-mode-exists).
 
 ## Not claimed
 

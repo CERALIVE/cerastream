@@ -166,4 +166,4 @@ previous profile without persisting anything when it does not. The refreshed
 `list-devices` projection is returned on the result and is re-read only after HPD
 relock or a bounded wait, so a client never receives the pre-switch mode list. A
 corrupt, oversized or absent persisted document degrades to `full` rather than
-failing a boot. See `AGENTS.md §HDMI-RX EDID PROFILES ARE A TRANSACTION`.
+failing a boot. See [EDID transaction](agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md#hdmi-rx-edid-profiles-are-a-transaction-2026-09-05-exists--code-only-unrun-on-a-board).

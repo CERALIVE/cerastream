@@ -14,6 +14,8 @@ Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENT
 - Full canon: https://github.com/CERALIVE/ceralive/blob/master/AGENTS.md
 <!-- workspace-hard-rules:end -->
 
+Start with [local setup](README.md#build-and-test) or the [task map](docs/agents/README.md#where-to-look).
+
 ## ROLE
 Typed capture graphs, encode, bonded egress, IPC, preview and audio meter.
 Hardware evidence is tuple-specific.
@@ -43,14 +45,14 @@ echoed requests or standby clamps.
 - `docs/`: ADRs, engineering notes and preserved contracts
 
 ## COMMANDS
-[Gates, CI and soaks](docs/agents/commands.md).
+Keep full gates in isolated CI.
 Never let tests run real `sudo` or load/unload modules on a developer host.
-Run the full gate in isolation: `sources_hotplug` tries `modprobe` directly,
-then `sudo -n`. Keep the privileged loopback check in disposable CI.
+Only disposable CI may opt `sources_hotplug` into `modprobe` and `sudo -n`.
 
 ## WHERE TO LOOK
-Read the [contracts](docs/agents/README.md) and [first map, picture, standby and preset rules](docs/agents/picture.md)
-before editing. While the switch is guarded, admit only frames stamped by the
+Before editing, read [picture rules](docs/agents/picture.md) and your task's
+full contract from the [task map](docs/agents/README.md#where-to-look).
+While the switch is guarded, admit only frames stamped by the
 selected camera open. Previously admitted
 frames can finish but cannot prove a new choice. Never report an unconfirmed
 picture change as applied or reverted. Keep any program that passes Apply's
@@ -58,19 +60,14 @@ live check available for rollback even before the first supervision tick.
 Treat each camera loss through rollback confirmation as live loss, including
 a backup lost at open. Keep every handoff inside the same rollback deadline.
 
-See the [task map](docs/agents/README.md#where-to-look) for paths and limits.
-
-- Build and release: [prerequisites](docs/agents/build.md), [target-suite packaging](docs/agents/the-release-deb-is-built-in-the-target-suite.md), [CI caches](docs/agents/ci-cache-contract.md), [soaks](docs/agents/soak-gating-pr-fast-vs-release-full.md).
-- Review: [LOC and golden fixtures](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md), [journal severity and storage](docs/agents/journal-severity.md), [safety and wire rules](docs/agents/anti-patterns.md), [docs and UVC naming](docs/agents/docs-discipline-rule-a.md).
-- Platform and capture: [identity and HAL](docs/adding-a-platform.md), [V4L2 inventory, Start wait and camera handoff](docs/agents/video-discovery.md), [camera open](docs/SOURCES.md), [UVC modes](docs/agents/deliverable-modes-uvc-cameras.md).
+- [Build](docs/agents/build.md), [checks](docs/agents/commands.md), [journal contract](docs/agents/journal-severity.md).
+- [Camera open](docs/SOURCES.md), [live loss and recovery](docs/notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 - [Camera modes](docs/notes/source-mode-ceiling.md): rates per size; lists differ from ranges. Reopen insets against resolved stream size.
 - MJPEG capture and measurement use listed rates. H.26x uses plugin names or exact intervals.
-- Start and live changes: [capabilities](docs/agents/capability-contract.md), [IPC](docs/adr/schema.md), [readiness retry, failover and recovery](docs/notes/capture-leg-resilience.md), [switch targets](docs/notes/session-switch-targets.md).
+- [Capabilities](docs/agents/capability-contract.md), [Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel), [private client](README.md#control-ipc).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
-- Video: [which camera opened](docs/agents/picture.md), [RK3588 normalization](docs/agents/rk3588-capture-normalization-requires-the-island.md), [composition](docs/agents/rk3588-composition-is-a-distinct-session-mode.md), [geometry](docs/notes/composition-geometry.md), [keyframes](docs/notes/keyframe-routing.md).
-- Preview: [plugin visibility](docs/systemd-interplay.md), [admission and errors](docs/PREVIEW.md), [camera presence during and after open](docs/PREVIEW.md#camera-presence-during-open), [idle geometry](docs/agents/idle-preview-geometry-2026-07-31.md).
-- Audio: [mixing and controls](docs/agents/audio-switching-phase-1-5.md), [PipeWire](docs/adr/ADR-0010-pipewire-capture.md), [ALSA drift](docs/notes/alsa-drift.md).
 - Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect).
+- [Rule A](docs/agents/docs-discipline-rule-a.md): update affected authoritative docs in the same PR for every behavior or structure change. Review both entries; edit only affected claims, routes or instructions.
 
 ## HARD RULES
 - Journal payload bytes stay unchanged; compare storage with an unprefixed baseline. Only forced whitespace cuts and native omission of whole whitespace-only records are storage exceptions; see the journal contract above.

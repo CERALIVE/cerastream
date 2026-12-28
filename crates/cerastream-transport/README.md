@@ -83,12 +83,11 @@ on the streaming/send thread. The payload buffer is safe to reuse on return:
 against librist source — `rist_sender_data_write → rist_sender_enqueue → rist_new_buffer`
 `memcpy`).
 
-This is a NON-DEFAULT feature (`rist`), mirroring `cerastream-core`'s `webrtc`: librist
-is absent from the default dev/CI image, so it is opt-in. With the feature OFF, `Rist`
-is an uninhabited enum and `make_transport(Rist)` returns `NotImplemented`; with it ON,
-the one `make_transport` arm flips to `Ok` — the additive `Err → Ok` landing ADR-0001
-designed. The `cerastream` bin forwards it as its own `rist` feature; the device `.deb`
-builds `--features rist`.
+Like `webrtc`, `rist` is opt-in. The default dev/CI image lacks librist.
+With the feature off, `Rist` is uninhabited and `make_transport(Rist)` returns
+`NotImplemented`. The binary forwards `rist` to this crate; enabling it changes
+that result to `Ok` (ADR-0001). The [device package](../../.github/workflows/publish-release.yml)
+enables `webrtc` only.
 
 **Codec limitation (honest):** RTMP carries an FLV stream, whose standardised codecs are
 **H.264 + AAC**. There is no portable way to carry **H.265/HEVC** over plain RTMP (the

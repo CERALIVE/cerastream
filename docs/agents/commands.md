@@ -1,7 +1,12 @@
 <!-- Moved verbatim from AGENTS.md on 2026-12-07 to keep it within its 10 KiB budget -->
 
 ## COMMANDS
-CI definition: `.github/workflows/ci.yml` (read all jobs for platform prerequisites).
+Use [local setup](../../README.md#build-and-test) for focused checks. The full
+suite and Clippy below belong in isolated CI, not on a developer host. Never
+let tests use real sudo or load or unload modules locally. The IPC package
+test regenerates tracked fixtures. For exact job dependencies see the
+[workflow](../../.github/workflows/ci.yml).
+
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings

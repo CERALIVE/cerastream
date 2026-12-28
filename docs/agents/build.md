@@ -2,6 +2,16 @@
 
 ## BUILD
 
+For a local Linux build use Rust 1.92+, Cargo, a C toolchain, pkg-config and
+libclang for bindgen. Install development headers for GLib, GStreamer 1.22+
+(core and base plugins) and libsrt 1.5+. Match the GStreamer plugins' TLS
+library: Debian-family CI uses `libsrt-gnutls-dev` and `libgnutls28-dev`, not a mix
+with OpenSSL libsrt. See [local commands](../../README.md#build-and-test).
+
+Keep full suites and Clippy on isolated CI. Never run real sudo or change
+kernel modules from developer tests. Missing plugins can leave local checks
+unexercised. See [test dependencies](#build--test) and [CI gates](commands.md).
+
 **Idle-preview cleanup owns its worker (C3).** `IdlePreviewPipeline` retains one
 NULL worker and its completion receiver across timeout retries. The worker drops
 its pipeline clone before acknowledgement and a completed stop joins it; an
@@ -173,12 +183,12 @@ property-level host evidence, not board validation or measured network throughpu
 The [feedback verification note](../notes/transport-bitrate-feedback.md) records
 the existing wiring, ACK limitation, and mutation-RED evidence.
 
-The primary test runner is [cargo-nextest](https://nexte.st) (`cargo install
-cargo-nextest --locked`): it runs test binaries in parallel and is configured in
+The primary test runner is [cargo-nextest](https://nexte.st)
+(`cargo install cargo-nextest --locked`): it runs test binaries in parallel and is configured in
 [`.config/nextest.toml`](../../.config/nextest.toml). Timing-sensitive engine soaks and
 tests that enumerate or open real host ALSA capture PCMs share a single-threaded
 group; only the timing-sensitive soaks retry. `cargo test --all` is the documented
-fallback and the doctest path. Same run set in both — see `AGENTS.md` "BUILD".
+fallback and the doctest path. See [runner and platform requirements](#build).
 
 **Missing test dependencies.** A test that lacks a GStreamer element, a tool or a
 kernel module calls `cerastream_testkit::skip!` before it returns or runs without that
@@ -206,9 +216,9 @@ policy to link the idle meter to the source, START gets no reply within 10 s and
 engine does not exit within 10 s of SIGTERM.
 
 The two long lifecycle soaks (`tests/e2e_stream.rs`, `tests/store_and_forward.rs`)
-honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate, release
-CI leaves it unset for the full 60 s soak. The env var only shortens deliberate soak
-sleeps — every assertion runs in both modes (see `AGENTS.md` "Soak gating").
+honor `CERASTREAM_E2E_SECS`: PR CI sets a short value (`5`) for a fast gate. On main,
+CI uses the full 60 s default. The release package job does not run the soaks. The env var only shortens deliberate soak
+sleeps. Every assertion runs in both modes (see [soak gating](soak-gating-pr-fast-vs-release-full.md#soak-gating-pr-fast-vs-release-full)).
 
 The release `.deb` is built **inside `debian:${TARGET_SUITE}-slim`** on a native-arch
 runner, not on the runner's own Ubuntu: the device rootfs is trixie (glibc 2.41) and

@@ -23,7 +23,7 @@
 
 **Checklist**
 
-- [ ] Docs updated if behavior or structure changed (Rule A: AGENTS.md, README, docs/, ARCHITECTURE.md)
+- [ ] Rule A: for every behavior or structure change, update affected authoritative docs (including architecture and ADRs) in this PR. Review [AGENTS.md](../AGENTS.md#where-to-look) and [README.md](../README.md#documentation); edit only affected claims, routes or instructions.
 - [ ] User docs (Rule G): no user-visible change, OR ceralive-docs PR <link> updates English and Spanish, plus ceralive-website PR <link> if a landing claim changed
 - [ ] Started from updated main; branch rebased on latest `main` (Rule B)
 - [ ] Local orchestration scratch dir is referenced in no tracked file but `.gitignore` (Rule D); no `../`-escaping paths

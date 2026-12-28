@@ -2276,7 +2276,9 @@ does not guarantee an Idle snapshot.
 | `cerastream.state.attempt_capacity` | -32009 | No pending reservation slots are free |
 
 This is additive within `cerastream-ipc/1`. The original v1 method inventory
-and event topics stay unchanged. The proposed binding is `2026.11.3`.
+and event topics stay unchanged. The proposed binding for this revision was
+`2026.11.3`. Binding versions here record history, not the installed engine.
+CeraUI now owns the [private client](#cross-language-conformance-fixtures).
 
 ### 0.24.0 — capture selection clears
 
@@ -2643,7 +2645,7 @@ by hand. CI regenerates them with `cargo test -p cerastream-ipc` and runs
 `git diff --exit-code crates/cerastream-ipc/tests/fixtures/ipc/` to catch drift.
 
 CeraUI's `packages/cerastream/scripts/sync-fixtures.ts` copies the corpus from
-a pinned producer commit. `tests/ipc-conformance.test.ts` in that package checks
+a 40-character producer SHA on cerastream `main`. `tests/ipc-conformance.test.ts` in that package checks
 the Zod mirror against those bytes. Engine CI runs CeraUI's live client against
 the new server without requiring a consumer pin change for additive fields.
 
