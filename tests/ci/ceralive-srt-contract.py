@@ -123,7 +123,8 @@ class DeviceSrt(unittest.TestCase):
 
             def invoke(action: str, *, required: bool = False) -> str:
                 script = f'echo "$$" >> visits; echo child; {action}'
-                args = ["/bin/sh", "-c", script, "--include-ignored", "--exact", name]
+                (Path(directory) / "fixture.sh").write_text(script)
+                args = ["/bin/sh", "./fixture.sh", "--include-ignored", "--exact", name]
                 return gate.traced(gate.Command(args, Path(directory), required), runtime)
 
             diagnostics = io.StringIO()
