@@ -80,7 +80,8 @@ pub use live::MeterSidecarPipeline;
 
 #[cfg(feature = "gst")]
 mod live {
-    use std::time::Duration;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -136,8 +137,8 @@ mod live {
         Closed,
         /// The pipeline confirmed PLAYING and holds the device.
         Open,
-        /// A release overran [`RELEASE_TIMEOUT`] and its worker is still running;
-        /// the retained receiver is the only way to learn the outcome.
+        /// A release is outstanding, possibly waiting for a late PLAYING to return
+        /// before it can start NULL. Only this receiver can confirm completion.
         ReleaseInFlight(std::sync::mpsc::Receiver<bool>),
         /// A release ended without reaching NULL: it failed, or its worker was lost.
         /// Nothing is in flight, and nothing says the device was let go either.
@@ -246,13 +247,11 @@ mod live {
         /// [`GraphError::NotPlaying`] naming the device.
         fn confirm_initial_open(mut self) -> Result<Self, GraphError> {
             if !self.play_bounded() {
-                self.release_failed_play();
                 return Err(GraphError::NotPlaying(format!(
                     "meter sidecar on '{}'",
                     self.device
                 )));
             }
-            self.state = SidecarState::Open;
             Ok(self)
         }
 
@@ -260,27 +259,50 @@ mod live {
         /// `true` only if it confirmed PLAYING with no `Busy`/error posted — the
         /// device is held. A slow async preroll with no error also counts as held.
         fn play_bounded(&mut self) -> bool {
+            let deadline = Instant::now() + REACQUIRE_TIMEOUT;
             let pipeline = self.realized.pipeline().clone();
-            if pipeline.set_state(gst::State::Playing).is_err() {
-                return false;
+            let release = self.release;
+            // A rendezvous transfers ownership only if the caller accepts the
+            // result. After timeout the opener alone can safely start NULL.
+            let (started, receipt) = mpsc::sync_channel(0);
+            let (released, cleanup) = mpsc::channel();
+            std::thread::spawn(move || {
+                let ok = pipeline.set_state(gst::State::Playing).is_ok();
+                let Err(mpsc::SendError((_, pipeline))) = started.send((ok, pipeline)) else {
+                    return;
+                };
+                let result = release(&pipeline);
+                drop(pipeline);
+                if let Ok(reached) = result.recv() {
+                    let _ = released.send(reached);
+                }
+            });
+            let remaining = || deadline.saturating_duration_since(Instant::now());
+            let started = match receipt.recv_timeout(remaining()) {
+                Ok((ok, _)) => ok,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.state = SidecarState::ReleaseInFlight(cleanup);
+                    return false;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => false,
+            };
+            // Even a refused PLAYING may have acquired the device at READY.
+            self.state = SidecarState::Open;
+            if started && self.check_preroll(remaining()) {
+                return true;
             }
-            let clock = gst::ClockTime::from_nseconds(
-                u64::try_from(REACQUIRE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
-            );
-            let (res, current, _) = pipeline.state(clock);
+            let _ = self.release_bounded();
+            false
+        }
+
+        fn check_preroll(&mut self, budget: Duration) -> bool {
+            let clock =
+                gst::ClockTime::from_nseconds(u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX));
+            let (res, current, _) = self.realized.pipeline().state(clock);
             if res.is_ok() && current == gst::State::Playing {
                 return true;
             }
             !self.take_error()
-        }
-
-        /// GstBin undoes a failed transition only to the state that step began in,
-        /// so a failed PLAYING attempt can leave every element at READY, still
-        /// holding what its open acquired. Drive it to NULL like any release; one
-        /// that overruns the bound stays in flight for the caller to retain.
-        fn release_failed_play(&mut self) {
-            self.state = SidecarState::Open;
-            let _ = self.release_bounded();
         }
 
         /// Pop EVERY queued bus message exactly once and file it under
@@ -374,6 +396,7 @@ mod live {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let reached = pipeline.set_state(gst::State::Null).is_ok() && at_null(&pipeline);
+                drop(pipeline);
                 let _ = tx.send(reached);
             });
             rx
@@ -447,13 +470,7 @@ mod live {
             // disappeared would otherwise still be queued and `take_device_error`
             // would tear the fresh handle straight back down.
             self.flush_bus();
-            if self.play_bounded() {
-                self.state = SidecarState::Open;
-                true
-            } else {
-                self.release_failed_play();
-                false
-            }
+            self.play_bounded()
         }
 
         fn close(&mut self) -> bool {
@@ -613,6 +630,55 @@ mod live {
                 }
             }
             assert!(raised.is_empty(), "elements left above NULL: {raised:?}");
+        }
+
+        #[test]
+        fn blocked_initial_play_keeps_the_meter_fenced_until_late_null() {
+            let Some(mut sidecar) = sidecar_with(
+                ElementSpec::new("audiotestsrc").prop("is-live", "true"),
+                "tone",
+            ) else {
+                return;
+            };
+            let bus = sidecar.pipeline().bus().expect("meter bus");
+            let (entered, parked) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let gate = parking_lot::Mutex::new(Some(wait));
+            bus.set_sync_handler(move |_, message| {
+                if matches!(message.view(), gst::MessageView::StateChanged(s)
+                    if s.old() == gst::State::Null && s.current() == gst::State::Ready)
+                {
+                    let wait = gate.lock().take();
+                    if let Some(wait) = wait {
+                        let _ = entered.send(());
+                        let _ = wait.recv_timeout(DRAIN_BUDGET * 2);
+                    }
+                }
+                gst::BusSyncReply::Pass
+            });
+
+            let (returned, result) = mpsc::channel();
+            let caller = std::thread::spawn(move || {
+                let opened = sidecar.open();
+                returned.send((opened, sidecar)).expect("open result");
+            });
+            parked.recv_timeout(DRAIN_BUDGET).expect("inside PLAYING");
+            let (opened, mut sidecar) = result
+                .recv_timeout(REACQUIRE_TIMEOUT + Duration::from_secs(1))
+                .expect("open must return before PLAYING finishes");
+            caller.join().expect("meter caller");
+            assert!(!opened && !sidecar.is_open() && sidecar.may_hold_device());
+            assert!(!sidecar.poll_release());
+            assert!(!sidecar.open(), "no competing reopen while PLAYING is held");
+            assert!(matches!(sidecar.state, SidecarState::ReleaseInFlight(_)));
+
+            resume.send(()).expect("allow late PLAYING to finish");
+            assert!(sidecar.close(), "the outstanding worker must confirm NULL");
+            assert!(at_null(sidecar.pipeline()));
+            assert!(!sidecar.may_hold_device());
+            bus.unset_sync_handler();
+            assert!(sidecar.open(), "a released meter can open normally");
+            assert!(sidecar.close());
         }
 
         /// The regression this file exists for. `AudioMeterHost::tick` asks for the

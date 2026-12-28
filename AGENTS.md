@@ -64,6 +64,7 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 
 - [Build](docs/agents/build.md), [checks](docs/agents/commands.md), [journal contract](docs/agents/journal-severity.md).
 - [Camera open](docs/SOURCES.md), [live loss and recovery](docs/notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
+- [Camera timing](docs/notes/capture-leg-resilience.md#same-rate-camera-timing), [switch targets](docs/notes/session-switch-targets.md).
 - [Camera modes](docs/notes/source-mode-ceiling.md): rates per size; lists differ from ranges. Reopen insets against resolved stream size.
 - MJPEG capture and measurement use listed rates. H.26x uses plugin names or exact intervals.
 - [Capabilities](docs/agents/capability-contract.md), [Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel), [private client](README.md#control-ipc).
@@ -98,7 +99,7 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 - Before releasing idle preview, retain the selected camera's discovery row through Start. Verify the same attachment, never a twin reusing its node. Never open the camera or stream graph before preview's bounded NULL acknowledgement; timeout is `preview-encoder-busy`.
 - Reader shutdown must not crash the engine. Use `rtmp2src`, never `rtmpsrc`; cancel redials before graph teardown.
 - Quarantine unresolved GStreamer teardown; never abandon still-owned pipelines or race replacement ownership.
-- Ordinary PipeWire [preflight](docs/agents/audio-switching-phase-1-5.md) waits for audio only to protect close. Require PLAYING and confirmed release, not delivery. Keep ALSA independent of buffer arrival.
+- [Preflight](docs/agents/audio-switching-phase-1-5.md) requires PLAYING and confirmed release. Only PipeWire waits for audio to protect close. Bound monitor replacement.
 - Only a live settings rollback may replace a failed single unbound PipeWire microphone open after preflight with silence. Require confirmed close and honor cancellation. Never extend this to automatic transitions.
 - Admit live camera-swap steps separately; same-node inventory DV reads get bounded grace before NULL and never claim capture.
 - No engine await in IPC inbound select!; no engine mutex held across bounded GStreamer probes.

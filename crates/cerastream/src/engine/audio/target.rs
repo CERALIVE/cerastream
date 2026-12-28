@@ -40,15 +40,13 @@ impl AudioSafety {
     }
 
     /// Whether silence may stand in for a microphone that does not open: never on an
-    /// operator's launch, nor while a PipeWire open that failed has yet to close.
+    /// operator's launch, nor while a failed open has yet to close.
     pub(in crate::engine) fn allows_silence(
         &self,
         origin: StartOrigin,
-        backend: AudioBackend,
+        _backend: AudioBackend,
     ) -> bool {
-        origin == StartOrigin::Internal
-            && !(backend == AudioBackend::Pipewire
-                && self.kept.as_ref().is_some_and(|kept| !kept.can_open()))
+        origin == StartOrigin::Internal && self.kept.as_ref().is_none_or(|kept| kept.can_open())
     }
 
     pub(in crate::engine) fn close(&self, element: &gstreamer::Element) -> bool {

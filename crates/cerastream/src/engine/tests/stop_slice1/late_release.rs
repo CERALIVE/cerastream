@@ -228,6 +228,8 @@ async fn slot_past_its_limit(engine: &Engine) {
     timeout(BOUND, async {
         loop {
             let changed = engine.runner.changed.notified();
+            // A completion wakes us before the runner has applied the result.
+            engine.runner.quiet().await;
             let slot = engine.inner.lock().retiring.as_ref().map(|s| s.failed());
             if slot.expect("the change holds its slot") {
                 return;
@@ -259,6 +261,212 @@ async fn a_late_audio_backend_restore_that_fails_keeps_start_fenced() {
 
     resume.send(false).unwrap();
     assert_release_refused(&engine, &server, &mut operator, &id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_restore_waits_for_a_busy_meter_after_enumeration() {
+    let (engine, _, server) = setup();
+    budget(&engine, 30_000);
+    let mut operator = Peer::connect(&server).await;
+    let id = start_legacy(&server, &mut operator).await;
+    let (switching, resume) = hold_alsa(&engine);
+    engine.cfg.lock().audio.backend = AudioBackend::Alsa;
+    let (mut observer, _) = observe(&server).await;
+    let mut stopper = stop_accepted(&server, &mut observer, &id).await;
+    reached(switching).await;
+
+    // Handback already completed. Only the meter commit after listing is held.
+    let meter = Arc::clone(&engine.audio_meter);
+    let (release, held) = mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let guard = meter.lock();
+        resume.send(true).unwrap();
+        held.recv_timeout(BOUND).unwrap();
+        assert_eq!(guard.configured_backend(), AudioBackend::Pipewire);
+    });
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "operator");
+    assert_view(&end, "stopping", Some(&id), false);
+    assert_eq!(stopper.next().await["result"]["outcome"], "quarantined");
+    assert_start_fenced(&mut operator).await;
+
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "operator");
+    assert_eq!(engine.monitor_backend(), Some(AudioBackend::Alsa));
+    assert_eq!(
+        engine.audio_meter.lock().configured_backend(),
+        AudioBackend::Alsa
+    );
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+struct DelayedRelease {
+    expired: Option<mpsc::Sender<()>>,
+    receipt: mpsc::Receiver<()>,
+}
+
+impl AudioMonitorHandle for DelayedRelease {
+    fn wait_initial_enumeration(&self, _: Duration) -> bool {
+        true
+    }
+
+    fn stop(&mut self) {
+        panic!("monitor release must have a deadline");
+    }
+
+    fn stop_until(&mut self, deadline: std::time::Instant) -> Result<(), mpsc::RecvTimeoutError> {
+        let result = self
+            .receipt
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+        if result == Err(mpsc::RecvTimeoutError::Timeout) {
+            if let Some(expired) = self.expired.take() {
+                expired.send(()).unwrap();
+            }
+        }
+        result
+    }
+}
+
+struct DelayedFactory {
+    first: parking_lot::Mutex<Option<DelayedRelease>>,
+    refusals: parking_lot::Mutex<std::collections::VecDeque<AudioBackend>>,
+}
+
+impl AudioMonitorFactory for DelayedFactory {
+    fn start(
+        &self,
+        _: Arc<std::sync::Mutex<DeviceRegistry>>,
+        backend: AudioBackend,
+    ) -> Result<Box<dyn AudioMonitorHandle>, String> {
+        if let Some(handle) = self.first.lock().take() {
+            return Ok(Box::new(handle));
+        }
+        if let Some(expected) = self.refusals.lock().pop_front() {
+            assert_eq!(backend, expected);
+            return Err(format!("refused {backend}"));
+        }
+        Ok(Box::new(Listed))
+    }
+}
+
+fn delay_monitor_release(
+    engine: &Engine,
+    refusals: impl IntoIterator<Item = AudioBackend>,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (expired, timed_out) = mpsc::channel();
+    let (release, receipt) = mpsc::channel();
+    let handle = DelayedRelease {
+        expired: Some(expired),
+        receipt,
+    };
+    let factory = DelayedFactory {
+        first: parking_lot::Mutex::new(Some(handle)),
+        refusals: parking_lot::Mutex::new(refusals.into_iter().collect()),
+    };
+    engine
+        .install_test_audio_monitor(Arc::new(factory))
+        .unwrap();
+    assert_eq!(engine.monitor_backend(), Some(AudioBackend::Pipewire));
+    (timed_out, release)
+}
+
+/// Unlike a parked factory, this handle actually returns a timeout to the
+/// controller. Only its original receipt can prove that replacement is safe.
+async fn stop_past_monitor_release(
+    engine: &Engine,
+    server: &Server,
+) -> (Value, Peer, Peer, mpsc::Sender<()>) {
+    budget(engine, 30_000);
+    let mut operator = Peer::connect(server).await;
+    let id = start_legacy(server, &mut operator).await;
+    let (timed_out, release) = delay_monitor_release(engine, []);
+    engine.cfg.lock().audio.backend = AudioBackend::Alsa;
+    let (mut observer, _) = observe(server).await;
+    let mut stopper = stop_accepted(server, &mut observer, &id).await;
+    reached(timed_out).await;
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "operator");
+    assert_view(&end, "stopping", Some(&id), false);
+    assert_eq!(stopper.next().await["result"]["outcome"], "quarantined");
+    assert_start_fenced(&mut operator).await;
+    assert_eq!(
+        engine.audio_meter.lock().configured_backend(),
+        AudioBackend::Pipewire
+    );
+    (id, observer, operator, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_monitor_release_restores_backend_and_admits_start() {
+    let (engine, _, server) = setup();
+    let (id, mut observer, mut operator, release) =
+        stop_past_monitor_release(&engine, &server).await;
+    release.send(()).unwrap();
+    let vacant = until(&mut observer, |f| f["vacant"] == true).await;
+    assert_view(&vacant, "idle", None, true);
+    assert_end(&vacant, &id, "quarantined", "operator");
+    assert_eq!(engine.monitor_backend(), Some(AudioBackend::Alsa));
+    assert_eq!(
+        engine.audio_meter.lock().configured_backend(),
+        AudioBackend::Alsa
+    );
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_monitor_release_receipt_keeps_start_fenced() {
+    let (engine, _, server) = setup();
+    let (id, _observer, mut operator, release) = stop_past_monitor_release(&engine, &server).await;
+    drop(release);
+    assert_release_refused(&engine, &server, &mut operator, &id).await;
+    assert_eq!(engine.monitor_backend(), None);
+}
+
+async fn idle_reload_past_monitor_release(refuse: bool) {
+    use AudioBackend::{Alsa, Pipewire};
+
+    let (engine, _, server) = setup();
+    budget(&engine, 30_000);
+    let refusals = if refuse { vec![Alsa, Pipewire] } else { vec![] };
+    let (timed_out, release) = delay_monitor_release(&engine, refusals);
+    let mut reload = Peer::connect(&server).await;
+    let mut operator = Peer::connect(&server).await;
+    let request = json!({"audio":{"backend":"alsa"}});
+    reload.send("reload-config", request.clone()).await;
+    reached(timed_out).await;
+    slot_past_its_limit(&engine).await;
+    assert_start_fenced(&mut operator).await;
+    assert_eq!(engine.cfg.lock().audio.backend, Pipewire);
+    assert_eq!(engine.audio_meter.lock().configured_backend(), Pipewire);
+    release.send(()).unwrap();
+    let mut reply = reload.next().await;
+    if refuse {
+        assert_eq!(reply["error"]["data"]["code"], "cerastream.internal");
+        assert!(reply.get("result").is_none());
+        assert_eq!(engine.cfg.lock().audio.backend, Pipewire);
+        assert_eq!(engine.monitor_backend(), None);
+        assert_eq!(engine.audio_meter.lock().configured_backend(), Pipewire);
+        assert_start_fenced(&mut operator).await;
+        reply = reload.call("reload-config", request).await;
+    }
+    assert_eq!(reply["result"]["applies"], "next-session", "{reply}");
+    assert_eq!(engine.cfg.lock().audio.backend, Alsa);
+    assert_eq!(engine.monitor_backend(), Some(Alsa));
+    assert_eq!(engine.audio_meter.lock().configured_backend(), Alsa);
+    assert_next_stream(&engine, &server, &mut operator).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_reload_commits_after_late_monitor_release_and_admits_start() {
+    idle_reload_past_monitor_release(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_idle_reload_after_late_release_requires_explicit_retry() {
+    idle_reload_past_monitor_release(true).await;
 }
 
 /// No stream is involved: an idle change of the audio backend fences Start while

@@ -1,9 +1,10 @@
 //! Effective audio-backend selection and restartable device-monitor ownership.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc::RecvTimeoutError, Arc};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::sources::{
@@ -12,15 +13,29 @@ use cerastream_core::sources::{
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{AudioBackendWire, AudioConfig};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) trait AudioMonitorHandle: Send {
+    fn initialize_until(&mut self, _deadline: Instant) -> Result<(), String> {
+        Ok(())
+    }
     fn wait_initial_enumeration(&self, bound: Duration) -> bool;
     fn initial_enumeration_settled(&self) -> bool {
         false
     }
     fn stop(&mut self);
+    fn stop_until(&mut self, _deadline: Instant) -> Result<(), RecvTimeoutError> {
+        self.stop();
+        Ok(())
+    }
 }
 
 impl AudioMonitorHandle for DeviceMonitor {
+    fn initialize_until(&mut self, deadline: Instant) -> Result<(), String> {
+        Self::initialize_until(self, deadline)
+    }
+
     fn wait_initial_enumeration(&self, bound: Duration) -> bool {
         Self::wait_initial_enumeration(self, bound)
     }
@@ -31,6 +46,10 @@ impl AudioMonitorHandle for DeviceMonitor {
 
     fn stop(&mut self) {
         Self::stop(self);
+    }
+
+    fn stop_until(&mut self, deadline: Instant) -> Result<(), RecvTimeoutError> {
+        Self::stop_until(self, deadline)
     }
 }
 
@@ -50,7 +69,7 @@ impl AudioMonitorFactory for GstAudioMonitorFactory {
         registry: Arc<std::sync::Mutex<DeviceRegistry>>,
         backend: AudioBackend,
     ) -> Result<Box<dyn AudioMonitorHandle>, String> {
-        DeviceMonitor::start(
+        DeviceMonitor::spawn(
             registry,
             MonitorConfig {
                 audio_backend: backend,
@@ -72,6 +91,7 @@ pub(crate) struct AudioMonitorController {
     registry: Arc<std::sync::Mutex<DeviceRegistry>>,
     factory: Arc<dyn AudioMonitorFactory>,
     running: Option<RunningMonitor>,
+    retiring: Option<Box<dyn AudioMonitorHandle>>,
     initialized: bool,
     generation: u64,
 }
@@ -89,6 +109,7 @@ impl AudioMonitorController {
             registry,
             factory,
             running: None,
+            retiring: None,
             initialized: false,
             generation: 0,
         }
@@ -96,41 +117,89 @@ impl AudioMonitorController {
 
     pub(crate) fn start_initial(&mut self, backend: AudioBackend) -> Result<bool, String> {
         self.initialized = true;
-        self.restart(backend)
+        let mut deadline = Instant::now() + INITIAL_ENUMERATION_BOUND;
+        self.restart(backend, &mut deadline, &mut None)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, backend: AudioBackend) -> Result<bool, String> {
+        let mut deadline = Instant::now() + INITIAL_ENUMERATION_BOUND;
+        self.apply_until(backend, &mut deadline, &mut None)
+    }
+
+    fn apply_until(
+        &mut self,
+        backend: AudioBackend,
+        deadline: &mut Instant,
+        overdue: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<bool, String> {
+        if Instant::now() >= *deadline {
+            return Err("device-monitor deadline expired".into());
+        }
         if !self.initialized || self.active_backend() == Some(backend) {
             return Ok(true);
         }
-        self.restart(backend)
+        self.restart(backend, deadline, overdue)
     }
 
-    fn restart(&mut self, backend: AudioBackend) -> Result<bool, String> {
+    fn restart(
+        &mut self,
+        backend: AudioBackend,
+        deadline: &mut Instant,
+        overdue: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<bool, String> {
         self.generation = self.generation.wrapping_add(1);
         let previous_backend = self.active_backend();
-        if let Some(mut running) = self.running.take() {
-            running.handle.stop();
-        }
-        DeviceRegistry::clear_shared_audio(&self.registry);
-        let handle = match self.factory.start(Arc::clone(&self.registry), backend) {
-            Ok(handle) => handle,
-            Err(error) => {
-                if let Some(previous) = previous_backend {
-                    DeviceRegistry::clear_shared_audio(&self.registry);
-                    if let Ok(handle) = self.factory.start(Arc::clone(&self.registry), previous) {
-                        let enumerated = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
-                        self.running = Some(RunningMonitor {
-                            backend: previous,
-                            handle,
-                            enumerated,
-                        });
-                    }
-                }
-                return Err(error);
+        let mut release = self.finish_release(*deadline);
+        if release == Err(RecvTimeoutError::Timeout) && overdue.is_some() {
+            // Only the retirement slot owns work beyond its deadline. Resume
+            // the same receipt, never a failed open or a disconnected worker.
+            notify_overdue(overdue);
+            while release == Err(RecvTimeoutError::Timeout) {
+                release = self.finish_release(Instant::now() + INITIAL_ENUMERATION_BOUND);
             }
-        };
-        let enumerated = handle.wait_initial_enumeration(INITIAL_ENUMERATION_BOUND);
+            *deadline = Instant::now() + INITIAL_ENUMERATION_BOUND;
+        }
+        release.map_err(|error| format!("device-monitor release unconfirmed: {error}"))?;
+        let deadline = *deadline;
+        let result = self.install(backend, deadline);
+        if result.is_err() && self.retiring.is_none() && Instant::now() < deadline {
+            if let Some(previous) = previous_backend {
+                let _ = self.install(previous, deadline);
+            }
+        }
+        result
+    }
+
+    // Never clear or reseed through a worker that may still be in a native probe.
+    fn finish_release(&mut self, deadline: Instant) -> Result<(), RecvTimeoutError> {
+        if let Some(running) = self.running.take() {
+            self.retiring = Some(running.handle);
+        }
+        if let Some(handle) = &mut self.retiring {
+            handle.stop_until(deadline)?;
+            self.retiring = None;
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, backend: AudioBackend, deadline: Instant) -> Result<bool, String> {
+        DeviceRegistry::clear_shared_audio(&self.registry);
+        if Instant::now() >= deadline {
+            return Err("device-monitor deadline expired".into());
+        }
+        let mut handle = self.factory.start(Arc::clone(&self.registry), backend)?;
+        if let Err(error) = handle.initialize_until(deadline) {
+            self.retiring = Some(handle);
+            if let Err(release) = self.finish_release(deadline) {
+                return Err(format!(
+                    "{error}; device-monitor release unconfirmed: {release}"
+                ));
+            }
+            return Err(error);
+        }
+        let enumerated =
+            handle.wait_initial_enumeration(deadline.saturating_duration_since(Instant::now()));
         self.running = Some(RunningMonitor {
             backend,
             handle,
@@ -188,11 +257,19 @@ impl super::Engine {
             bound.unwrap_or_else(|| effective_audio_backend(self.cfg.lock().audio.backend, audio));
         let monitor = Arc::clone(&self.audio_monitor);
         let meter = Arc::clone(&self.audio_meter);
+        let deadline = Instant::now() + INITIAL_ENUMERATION_BOUND;
+        let rollback = self.inner.lock().rebuild.rollback_until;
+        let deadline = rollback.map_or(deadline, |until| until.min(deadline));
         // Keep matching control requests while the old monitor stops and the
         // replacement lists devices. The launch still owns the lifecycle turn.
-        tokio::task::spawn_blocking(move || apply_audio_backend(&monitor, &meter, backend))
-            .await
-            .map_err(|error| EngineError::Internal(format!("audio monitor worker: {error}")))??;
+        let result =
+            tokio::task::spawn_blocking(move || apply_until(&monitor, &meter, backend, deadline))
+                .await
+                .map_err(|error| EngineError::Internal(format!("audio monitor worker: {error}")))?;
+        if rollback.is_some_and(|until| Instant::now() >= until) {
+            return Err(EngineError::StartCancelled);
+        }
+        result?;
         Ok(backend)
     }
 
@@ -231,9 +308,46 @@ pub(super) fn apply_audio_backend(
     meter: &Mutex<super::audio_meter::AudioMeter>,
     backend: AudioBackend,
 ) -> Result<(), EngineError> {
-    let enumerated = monitor
-        .lock()
-        .apply(backend)
+    apply_until(
+        monitor,
+        meter,
+        backend,
+        Instant::now() + INITIAL_ENUMERATION_BOUND,
+    )
+}
+
+fn apply_until(
+    monitor: &Mutex<AudioMonitorController>,
+    meter: &Mutex<super::audio_meter::AudioMeter>,
+    backend: AudioBackend,
+    deadline: Instant,
+) -> Result<(), EngineError> {
+    apply_with_owner(monitor, meter, backend, deadline, None)
+}
+
+fn notify_overdue(overdue: &mut Option<oneshot::Sender<()>>) {
+    if let Some(signal) = overdue.take() {
+        let _ = signal.send(());
+    }
+}
+
+pub(super) fn apply_with_owner(
+    monitor: &Mutex<AudioMonitorController>,
+    meter: &Mutex<super::audio_meter::AudioMeter>,
+    backend: AudioBackend,
+    mut deadline: Instant,
+    mut overdue: Option<oneshot::Sender<()>>,
+) -> Result<(), EngineError> {
+    // Keep backend changes serialized through the meter commit, but never
+    // hold the meter during native startup or teardown.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut controller = monitor.try_lock_for(remaining).ok_or_else(|| {
+        EngineError::Internal("device monitor reconfigure: controller busy".into())
+    })?;
+    let previous = controller.active_backend();
+    let owned = overdue.is_some();
+    let enumerated = controller
+        .apply_until(backend, &mut deadline, &mut overdue)
         .map_err(|error| EngineError::Internal(format!("device monitor reconfigure: {error}")))?;
     if !enumerated {
         cerastream_core::jlog!(Info,
@@ -241,6 +355,26 @@ pub(super) fn apply_audio_backend(
             INITIAL_ENUMERATION_BOUND.as_millis()
         );
     }
-    meter.lock().reconfigure_backend(backend);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let mut meter = match meter.try_lock_for(remaining) {
+        Some(meter) => meter,
+        // The slot's native job still owns this commit even if release
+        // already consumed its one overdue notification.
+        None if owned => {
+            notify_overdue(&mut overdue);
+            meter.lock()
+        }
+        None => {
+            if previous != controller.active_backend()
+                && controller.finish_release(deadline).is_ok()
+            {
+                DeviceRegistry::clear_shared_audio(&controller.registry);
+            }
+            return Err(EngineError::Internal(
+                "audio meter reconfigure: meter busy".into(),
+            ));
+        }
+    };
+    meter.reconfigure_backend(backend);
     Ok(())
 }

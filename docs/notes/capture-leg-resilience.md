@@ -1,5 +1,33 @@
 # Note: capture-leg resilience — signal-less legs degrade, hotplug rebinds
 
+## Same-rate camera timing
+
+`engine/capture/cadence.rs` adjusts presentation timestamps immediately
+before `videorate` on prepared raw camera legs. Only matching fixed input
+and target rates qualify. When camera timing straddles a frame boundary,
+small variations can otherwise cause repeated drop and repeat decisions
+even with a continuous input.
+
+Each camera open has its own reference timestamp. The allowed correction
+is the smaller of 0.5 ms and one sixteenth of a frame. Larger changes
+start a new reference instead of accumulating error. A new stream, segment,
+format, gap, discontinuity, resync or missing timestamp resets the reference.
+Compare formats at picture boundaries because `videorate` can replay
+old and new caps between pictures during renegotiation.
+Gap buffers pass through without becoming a reference. If a correction
+would put a burst's next picture behind the previous one, reuse the previous
+timestamp within the same limit. Larger jumps still start a new reference.
+For HDMI, the closest matching preset wins, so 30 fps stays distinct from 29.97.
+`videorate` still handles real gaps and conversion between different rates.
+Direct legs without a rate element and compressed passthrough are unchanged.
+No audio clock, sender or network timing change is involved.
+
+The local harness exercises the real rate element, not a physical camera.
+This reduces unnecessary corrections; it cannot recover a missing picture
+or establish end-to-end A/V sync.
+
+## Capture and recovery contract
+
 The [program picture contract](../agents/picture.md) supersedes the earlier
 name-only routing and production-counter checks for switched inputs. A late
 error belongs to the old open even when its replacement has the same name.

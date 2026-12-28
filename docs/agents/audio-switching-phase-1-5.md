@@ -12,7 +12,9 @@ Only the program bridge requires delivery, on its own three-second clock.
 The engine waits at most 250 ms for close and retains unfinished native
 work until NULL. A pending close refuses Start, including an internal
 restart that could otherwise substitute silence for a missing device.
-ALSA still checks PLAYING without requiring a buffer.
+ALSA checks PLAYING without requiring a buffer. A busy retry requires a
+confirmed return to NULL within the probe deadline. Until native release
+is confirmed, do not reopen the device or replace it with silence.
 
 The program opens the microphone again after the check. For a single
 unbound PipeWire microphone, only rollback of a live settings change can

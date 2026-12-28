@@ -1,4 +1,4 @@
-//! Force the live source's first unlock_stop to race both shutdown unlocks.
+//! Force blocked state changes and a late first unlock_stop during preflight.
 
 use super::*;
 use gst::glib;
@@ -24,6 +24,13 @@ struct State {
 pub struct LateClear {
     state: Mutex<State>,
     changed: Condvar,
+    alsa_gate: Mutex<Option<TransitionGate>>,
+}
+
+struct TransitionGate {
+    step: gst::StateChange,
+    entered: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
 }
 
 impl LateClear {
@@ -63,6 +70,17 @@ impl ElementImpl for LateClear {
         &self,
         transition: gst::StateChange,
     ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+        let gate = self.alsa_gate.lock();
+        if let Some(gate) = gate.as_ref() {
+            if transition == gate.step {
+                gate.entered.send(()).map_err(|_| gst::StateChangeError)?;
+                gate.resume
+                    .recv_timeout(LIMIT)
+                    .map_err(|_| gst::StateChangeError)?;
+            }
+            return self.parent_change_state(transition);
+        }
+        drop(gate);
         let starting = transition == gst::StateChange::PausedToPlaying;
         if starting {
             self.state.lock().playing = true;
@@ -118,6 +136,89 @@ impl BaseSrcImpl for LateClear {
 glib::wrapper! {
     pub struct Source(ObjectSubclass<LateClear>)
         @extends gstreamer_base::BaseSrc, gst::Element, gst::Object;
+}
+
+fn blocked_alsa_probe(step: gst::StateChange, stop: bool) {
+    use crate::engine::capture_resilience::StartOrigin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    gst::init().unwrap();
+    let source: Source = glib::Object::new();
+    source.set_live(true);
+    // Only the state transition should block, never the synthetic read.
+    source.imp().state.lock().rescue = true;
+    let (entered, parked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *source.imp().alsa_gate.lock() = Some(TransitionGate {
+        step,
+        entered,
+        resume,
+    });
+    let owner = Arc::new(CaptureRelease::default());
+    let cancel = Arc::new(cerastream_transport::ReconnectCancel::default());
+    let safety = super::super::AudioSafety {
+        kept: Some(Arc::clone(&owner)),
+        cancel: Some(Arc::clone(&cancel)),
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let input = source.clone();
+    let factory: Arc<AudioSourceFactory> = Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(input.clone().upcast())
+    });
+    let probe = |safety: &super::super::AudioSafety| {
+        probe_with_safety(
+            AudioBackend::Alsa,
+            "held",
+            Duration::from_secs(1),
+            Arc::clone(&factory),
+            safety,
+        )
+    };
+    let (tx, rx) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| tx.send(probe(&safety)).unwrap());
+        parked.recv_timeout(LIMIT).unwrap();
+        if stop {
+            cancel.cancel();
+        }
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        let next = super::super::AudioSafety {
+            kept: Some(Arc::clone(&owner)),
+            cancel: None,
+        };
+        assert!(!owner.can_open());
+        assert!(!next.allows_silence(StartOrigin::Internal, AudioBackend::Alsa));
+        assert!(matches!(probe(&next), Err(EngineError::ParamsInvalid(_))));
+        release.send(()).unwrap();
+        result
+    });
+    assert!(owner.release_all());
+    assert!(owner.can_open());
+    assert_eq!(source.current_state(), gst::State::Null);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    if stop {
+        assert!(matches!(result, Ok(Err(EngineError::StartCancelled))));
+    } else {
+        assert!(matches!(result, Ok(Err(EngineError::ParamsInvalid(reason)))
+            if reason.starts_with("audio-device-unavailable: ALSA")));
+    }
+}
+
+#[test]
+fn blocked_alsa_playing_refuses_reopen_until_null() {
+    blocked_alsa_probe(gst::StateChange::PausedToPlaying, false);
+}
+
+#[test]
+fn blocked_alsa_close_refuses_success_and_retry() {
+    blocked_alsa_probe(gst::StateChange::ReadyToNull, false);
+}
+
+#[test]
+fn stop_during_alsa_close_preserves_the_release_fence() {
+    blocked_alsa_probe(gst::StateChange::ReadyToNull, true);
 }
 
 #[test]
