@@ -118,6 +118,7 @@ fn select(seen: &[Option<Decoded>], sample: Option<gst::Seqnum>, feed: Feed) -> 
 
 const MONO: &str = "multiview-mode=mono,multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff";
 const JPEG: &str = "chroma-site=jpeg";
+const MPEG2: &str = "chroma-site=mpeg2";
 
 fn caps(metadata: &str, (width, height): (u32, u32), color: &str) -> gst::Caps {
     format!("video/x-raw,format=I420,width={width},height={height},framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive,colorimetry={color},{metadata}")
@@ -128,7 +129,13 @@ fn caps(metadata: &str, (width, height): (u32, u32), color: &str) -> gst::Caps {
 fn profile(reader: &Decoded, feed: Feed, required: Option<&str>) -> Option<&'static str> {
     let metadata = match reader.factory.as_str() {
         "openh264dec" => MONO,
-        "avdec_h264" => JPEG,
+        "avdec_h264" => match feed {
+            Feed::Wide => JPEG,
+            Feed::PortraitHd => MPEG2,
+            // Provisional: retain the strict SD assertion until the hosted
+            // 180x320 return supplies its own decoder observation.
+            Feed::PortraitSd => JPEG,
+        },
         _ => return None,
     };
     let size = match feed {
@@ -190,6 +197,33 @@ fn decoder_requires_its_own_exact_negotiated_profile() {
 }
 
 #[test]
+fn libav_chroma_site_must_match_the_publisher_feed() {
+    gst::init().unwrap();
+    let raw =
+        "video/x-raw,format=I420,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive";
+    let wide = "width=320,height=180,colorimetry=bt601";
+    let hd = "width=1080,height=1920,colorimetry=bt709";
+    let jpeg = "chroma-site=jpeg";
+    let mpeg2 = "chroma-site=mpeg2";
+    for (feed, source, expected, swapped) in [
+        (Feed::Wide, wide, jpeg, mpeg2),
+        (Feed::PortraitHd, hd, mpeg2, jpeg),
+    ] {
+        let check = |site| {
+            let reader = Decoded {
+                unit: "publisher".into(),
+                stream: gst::Seqnum::next(),
+                factory: "avdec_h264".into(),
+                caps: format!("{raw},{source},{site}").parse().unwrap(),
+            };
+            profile(&reader, feed, Some("avdec_h264"))
+        };
+        assert_eq!(check(expected), Some(expected));
+        assert_eq!(check(swapped), None);
+    }
+}
+
+#[test]
 fn portrait_requires_a_unique_new_reader_and_matching_stream() {
     gst::init().unwrap();
     let old = gst::Seqnum::next();
@@ -199,7 +233,7 @@ fn portrait_requires_a_unique_new_reader_and_matching_stream() {
             unit: unit.into(),
             stream,
             factory: "avdec_h264".into(),
-            caps: caps(JPEG, (1080, 1920), "bt709"),
+            caps: caps(MPEG2, (1080, 1920), "bt709"),
         })
     };
     let feed = Feed::PortraitHd;

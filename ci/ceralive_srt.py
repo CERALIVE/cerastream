@@ -19,10 +19,11 @@ RETRY = "engine::srt_ingest_retry_tests::"
 HELD_READER = RETRY + "held_reader_does_not_dial_until_released"
 STANDBY = "engine::srt_ingest_standby_tests::"
 FIRST_COLOUR = STANDBY + "first_returning_frame_has_the_new_colour_before_switch_selection"
+SD_PORTRAIT = STANDBY + "same_colour_portrait_return_never_changes_encoder_format"
 DECODER_CASES = (
     FIRST_COLOUR,
     STANDBY + "picture_shape_survives_a_portrait_publisher_return",
-    STANDBY + "same_colour_portrait_return_never_changes_encoder_format",
+    SD_PORTRAIT,
 )
 PUBLISHER_RETURN = STANDBY + "a_publisher_that_leaves_is_covered_by_black_and_comes_back"
 ENGINE_CASES = (
@@ -88,6 +89,29 @@ class Command:
     decoder: str | None = None
 
 
+def report_sd(stderr: str) -> bool:
+    # With libtest capture off, forward only the two typed reader records.
+    field = (
+        r'(?:format: \(gchararray\) "I420"|(?:width|height): \(gint\) [0-9]+|'
+        r"(?:framerate|pixel-aspect-ratio): \(GstFraction\) [0-9]+/[0-9]+|"
+        r'interlace-mode: \(gchararray\) "progressive"|colorimetry: \(gchararray\) "(?:bt601|bt709)"|'
+        r'chroma-site: \(gchararray\) "(?:jpeg|mpeg2|dv|cosited|none)")'
+    )
+    record = re.compile(
+        r'SRT (Wide|PortraitSd) Decoded \{ unit: "cerastreamsrtunit[0-9]+", stream: Seqnum\([0-9]+\), '
+        r'factory: "avdec_h264", caps: Caps\(video/x-raw\(memory:SystemMemory\) \{ '
+        rf"{field}(?:, {field})*" + r" \}\) \}"
+    )
+    seen = []
+    for line in stderr.splitlines():
+        if len(line) <= 1024 and (match := record.fullmatch(line)):
+            if len(seen) == 2:
+                return False
+            print(line, file=sys.stderr, flush=True)
+            seen.append(match[1])
+    return seen == ["Wide", "PortraitSd"]
+
+
 def traced(command: Command, runtime: Runtime) -> str:
     """Use fresh, per-PID loader logs, separate from libtest and child output."""
     with tempfile.TemporaryDirectory() as directory:
@@ -112,6 +136,8 @@ def traced(command: Command, runtime: Runtime) -> str:
                 env["GST_PLUGIN_FEATURE_RANK"] = "avdec_h264:0"
             elif command.decoder != "avdec_h264":
                 raise Failure("unknown H.264 decoder expectation")
+        receipts_ok = True
+        sd = command.decoder == "avdec_h264" and command.args[-1] == SD_PORTRAIT
         if command.args[-2:] == ["--exact", HELD_READER]:
             pid, status, output = srt_reader.observe(command.args, command.cwd, env)
         else:
@@ -120,6 +146,8 @@ def traced(command: Command, runtime: Runtime) -> str:
             if diagnose:
                 env.pop("GST_DEBUG_FILE", None)
                 env.update(GST_DEBUG=srt_decoder.DEBUG, GST_DEBUG_NO_COLOR="1")
+                stderr = subprocess.PIPE
+            elif sd:
                 stderr = subprocess.PIPE
             with subprocess.Popen(
                 command.args,
@@ -132,7 +160,9 @@ def traced(command: Command, runtime: Runtime) -> str:
                 if diagnose:
                     output = srt_decoder.capture(process)
                 else:
-                    output, _ = process.communicate()
+                    output, errors = process.communicate()
+                    if sd:
+                        receipts_ok = report_sd(errors)
             pid, status = process.pid, process.returncode
         parent = Path(f"{prefix}.{pid}")
         if not parent.is_file():
@@ -154,6 +184,8 @@ def traced(command: Command, runtime: Runtime) -> str:
         if status != 0:
             print(output, file=sys.stderr)
             raise Failure(f"{command.args} exited {status}, expected 0")
+        if not receipts_ok:
+            raise Failure("missing or ambiguous SD reader receipts")
         if LOOPBACK in command.args and not receiver:
             raise Failure("missing srt-live-transmit receiver trace")
         # Gateway starts the same test executable for the original and returning publisher.
@@ -287,8 +319,14 @@ def run(deb: Path) -> None:
             for name in select(target, names):
                 args = [str(binary), "--include-ignored", "--exact", name]
                 if target == "cerastream" and name in DECODER_CASES:
-                    commands.append(Command(args, cwd, required, decoder="avdec_h264"))
                     openh264.append(Command(args, cwd, required, decoder="openh264dec"))
+                    if name == SD_PORTRAIT:
+                        # Observe SD before either HD assertion can stop the run.
+                        index = next((i for i, cmd in enumerate(commands) if cmd.decoder), len(commands))
+                        sd_args = [str(binary), "--no-capture", *args[1:]]
+                        commands.insert(index, Command(sd_args, cwd, required, decoder="avdec_h264"))
+                    else:
+                        commands.append(Command(args, cwd, required, decoder="avdec_h264"))
                 else:
                     commands.append(Command(args, cwd, required))
     for command in commands + openh264:

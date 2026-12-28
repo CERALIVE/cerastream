@@ -783,29 +783,29 @@ async fn same_colour_portrait_return_never_changes_encoder_format() {
         let _ = tx.send(([image[y], image[center]], chroma, caps, stream(pad)));
         gst::PadProbeReturn::Ok
     });
-    let next = |target| {
+    let next = |target, feed| {
         let deadline = std::time::Instant::now() + BOUND;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let (pixels, chroma, caps, seq) = frames.recv_timeout(left).unwrap();
             if pixels == target {
+                // Report each matched reader once, before checking the sample
+                // or stopping the graph. Black has no decoder of its own.
+                if let Some(feed) = feed {
+                    assert_eq!(caps, readers.expected(seq, feed, (640, 480)));
+                }
                 assert_eq!(chroma, [128; 2]);
-                return (caps, seq);
+                return caps;
             }
         }
     };
-    let (wide, seq) = next([235, 235]);
-    assert_eq!(initial, readers.expected(seq, Feed::Wide, (640, 480)));
-    gateway.leave();
-    let (black, _) = next([16, 16]);
-    assert!(gateway.publish_size(H264_WITH_SOUND, (180, 320)));
-    let (portrait, seq) = next([16, 235]);
-    program.stop().await;
-    assert_eq!(
-        portrait,
-        readers.expected(seq, Feed::PortraitSd, (640, 480))
-    );
+    let wide = next([235, 235], Some(Feed::Wide));
     assert_eq!(wide, initial);
+    gateway.leave();
+    let black = next([16, 16], None);
+    assert!(gateway.publish_size(H264_WITH_SOUND, (180, 320)));
+    let portrait = next([16, 235], Some(Feed::PortraitSd));
+    program.stop().await;
     assert_eq!(portrait, initial);
     let mut last = initial.clone();
     let mut changes = Vec::new();

@@ -345,7 +345,10 @@ sys.exit(int(sys.argv[1]))
                 gate.select("cerastream", [*cases, case])
 
     def test_dual_decoder_roster_and_failures(self) -> None:
-        engine = [*gate.ENGINE_CASES, DECODER_CASES[0] + "_other"]
+        first, hd, sd = DECODER_CASES
+        other = first + "_other"
+        engine = [*gate.ENGINE_CASES, other]
+        engine.insert(engine.index(hd), sd + "_other")
         transport = "tests::in_process_loopback_send_and_stats_are_live"
         inventory = {"cerastream": engine, "cerastream-transport": [transport]}
         runs = []
@@ -361,7 +364,10 @@ sys.exit(int(sys.argv[1]))
                 self.assertFalse(runs)
                 names = inventory[binary]
                 return "".join(f"{name}: test\n" for name in names) + f"\n{len(names)} tests, 0 benchmarks\n"
-            self.assertEqual(args[:-1], ["--include-ignored", "--exact"])
+            flags = ["--include-ignored", "--exact"]
+            if args[-1] == sd and command.decoder == "avdec_h264":
+                flags.insert(0, "--no-capture")
+            self.assertEqual(args[:-1], flags)
             self.assertTrue(command.required)
             name = args[-1]
             runs.append((name, command.decoder))
@@ -375,7 +381,8 @@ sys.exit(int(sys.argv[1]))
             )
 
         expected = [(transport, None)]
-        expected.extend((name, "avdec_h264" if name in DECODER_CASES else None) for name in engine)
+        natural = [*engine[: engine.index(first)], sd, first, sd + "_other", hd, other]
+        expected.extend((name, "avdec_h264" if name in DECODER_CASES else None) for name in natural)
         expected.extend((name, "openh264dec") for name in DECODER_CASES)
         with (
             mock.patch.object(gate, "probe"),
@@ -386,8 +393,7 @@ sys.exit(int(sys.argv[1]))
             failure = None
             gate.run(Path("unused"))
             self.assertEqual(runs, expected)
-            for decoder in ("avdec_h264", "openh264dec"):
-                failure = (DECODER_CASES[1], decoder)
+            for failure in ((sd, "avdec_h264"), (hd, "avdec_h264"), (hd, "openh264dec")):
                 for malformed in (False, True):
                     runs.clear()
                     reason = "expected one completed test" if malformed else "reader factory mismatch"
@@ -397,6 +403,65 @@ sys.exit(int(sys.argv[1]))
                     ):
                         gate.run(Path("unused"))
                     self.assertEqual(runs, expected[: expected.index(failure) + 1])
+
+    def test_sd_receipts_do_not_replace_a_completed_test(self) -> None:
+        name = DECODER_CASES[2]
+        runtime = gate.Runtime(Path("/unused/libsrt.so"), "unused")
+        wide = (
+            'SRT Wide Decoded { unit: "cerastreamsrtunit0", stream: Seqnum(316), factory: "avdec_h264", '
+            'caps: Caps(video/x-raw(memory:SystemMemory) { format: (gchararray) "I420", '
+            'width: (gint) 320, height: (gint) 180, interlace-mode: (gchararray) "progressive", '
+            'pixel-aspect-ratio: (GstFraction) 1/1, chroma-site: (gchararray) "jpeg", '
+            'colorimetry: (gchararray) "bt601", framerate: (GstFraction) 30/1 }) }'
+        )
+        portrait = (
+            wide.replace("Wide", "PortraitSd")
+            .replace("unit0", "unit1")
+            .replace("316", "763")
+            .replace("320, height: (gint) 180", "180, height: (gint) 320")
+            .replace("jpeg", "mpeg2")
+        )
+        passed = (
+            f"running 1 test\ntest {name} ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2756 filtered out; finished in 5.00s"
+        )
+        for status, result in ((0, passed), (101, passed), (0, "running 0 tests")):
+            with self.subTest(status=status, result=result), contextlib.redirect_stderr(io.StringIO()) as log:
+                script = (
+                    "import sys\n"
+                    "assert sys.argv[1] == '--no-capture'\n"
+                    f"print({wide!r}, file=sys.stderr)\n"
+                    "print('srt://private/?token=secret', file=sys.stderr)\n"
+                    f"print({portrait!r}, file=sys.stderr)\n"
+                    f"print({result!r})\n"
+                    f"sys.exit({status})"
+                )
+                args = [sys.executable, "-c", script, "--no-capture", "--include-ignored", "--exact", name]
+                command = gate.Command(args, required=False, decoder="avdec_h264")
+                if status:
+                    with self.assertRaisesRegex(gate.Failure, "exited 101, expected 0"):
+                        gate.traced(command, runtime)
+                else:
+                    output = gate.traced(command, runtime)
+                    self.assertEqual(output, result + "\n")
+                    if result == passed:
+                        gate.verify_result(output, name)
+                    else:
+                        with self.assertRaisesRegex(gate.Failure, "expected one completed test"):
+                            gate.verify_result(output, name)
+                self.assertEqual(log.getvalue().splitlines()[:2], [wide, portrait])
+                self.assertNotIn("secret", log.getvalue())
+        for records in (
+            [wide],
+            [portrait, wide],
+            [wide, portrait, portrait],
+            [wide, portrait.replace("mpeg2", "srt://secret")],
+            [wide, portrait + "x" * 1024],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertFalse(gate.report_sd("\n".join(records)))
+                self.assertNotIn("secret", log.getvalue())
+                self.assertLessEqual(len(log.getvalue().splitlines()), 2)
 
     def test_decoder_environment_is_per_process(self) -> None:
         key = "CERASTREAM_TEST_EXPECT_H264_DECODER"
