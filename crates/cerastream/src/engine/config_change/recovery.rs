@@ -85,9 +85,15 @@ pub(super) fn select(
     if session.composition.as_ref().is_some_and(|c| c.is_down())
         && !session.legs.iter().any(|leg| leg.is_capture)
     {
-        return Err(EngineError::ParamsInvalid(
-            "no camera is available; try again when video returns".into(),
-        ));
+        // A live inset pick must reach the input slot to displace a queued rejoin.
+        let live_composition = delta.is_composition_only()
+            && inner.intent.projection_kind().is_none()
+            && inner.intent.merge_base(running).composition.is_some();
+        if !live_composition {
+            return Err(EngineError::ParamsInvalid(
+                "no camera is available; try again when video returns".into(),
+            ));
+        }
     }
     if session.active == STANDBY_LEG_ID
         && (adapted || session.rebind.is_some() || inner.intent.suspension.is_some())

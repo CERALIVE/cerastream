@@ -42,7 +42,7 @@ use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::{
     network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
-use super::capture_rebind::CaptureRebindCtx;
+use super::capture_rebind::{CaptureRebindCtx, SplicedCapture};
 use super::capture_resilience::capture_start_policy::{plan_initial_active, InitialActive};
 use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSelection;
@@ -518,6 +518,36 @@ impl Engine {
             .or_else(|| params.input_id.clone())
     }
 
+    fn rebind_after_splice(
+        &self,
+        params: &StartParams,
+        build: &CaptureLegBuild<'_>,
+        cameras: &[cerastream_core::sources::DiscoveredDevice],
+        lost: &[(String, Option<String>)],
+        spliced: SplicedCapture,
+    ) -> (CaptureRebindCtx, StreamCameras) {
+        let degraded: Vec<_> = spliced
+            .causes
+            .iter()
+            .map(|entry| entry.device.clone())
+            .chain(lost.iter().map(|(id, _)| id.clone()))
+            .collect();
+        CaptureRebindCtx::for_start(
+            build.out_caps.to_owned(),
+            build.intent,
+            build.selected.map(str::to_string),
+            build.overrides.clone(),
+            build.plan,
+            build.video,
+            build.input_mode,
+            cameras,
+            lost,
+            self.on_air_request(params.input_id.as_deref()).as_deref(),
+            &degraded,
+            spliced,
+        )
+    }
+
     pub(super) fn build_transcode_session(
         &self,
         params: &StartParams,
@@ -554,11 +584,8 @@ impl Engine {
         let audio_delay_ms = Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref())));
 
         let mut tail = resolved.program_tail(params)?;
-        // Splice the on-demand preview tap ONLY when a preview server is bound
-        // (`run.rs` set the publisher). The tap is an H.264 downscale
-        // off the raw video feeding the program encoder — independent of the egress
-        // `video` codec (Gap 12). Splice can only fail without a program encoder,
-        // which the tail always has, so a failure is a real internal error.
+        // A bound preview server taps raw video before the program encoder,
+        // so its H.264 downscale is independent of the egress codec.
         let size = super::preview_encode::preview_size(params.picture_shape.map(|_| output.size));
         let (preview_publisher, preview_encode) = self.prepare_preview_tail(&mut tail, size)?;
         let bitrate_unit = encoder_bitrate_unit(base);
@@ -688,29 +715,11 @@ impl Engine {
                 if params.orientation_owner.is_some() && !self.inner.lock().rebuild.restoring {
                     check_selected_capture(selected, origin, &spliced.causes)?;
                 }
-                let mut degraded: Vec<String> = spliced
-                    .causes
-                    .iter()
-                    .map(|entry| entry.device.clone())
-                    .collect();
                 for (id, _) in &lost {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
-                    degraded.push(id.clone());
                 }
-                let (context, built) = CaptureRebindCtx::for_start(
-                    out_caps.clone(),
-                    intent,
-                    selected.map(str::to_string),
-                    requested.clone(),
-                    self.plan,
-                    video,
-                    input_mode,
-                    &cameras,
-                    &lost,
-                    self.on_air_request(params.input_id.as_deref()).as_deref(),
-                    &degraded,
-                    spliced,
-                );
+                let (context, built) =
+                    self.rebind_after_splice(params, &build, &cameras, &lost, spliced);
                 rebind = Some(context);
                 record = built;
             }
@@ -770,11 +779,8 @@ impl Engine {
             self.origin,
         )?;
 
-        // Recover the spliced preview leg (if the tee splice ran), pump its appsink
-        // onto the preview bus (and its sidecar MSE muxer, so an MSE-tier client is
-        // served fMP4 mid-stream too — not only while idle), and install it into
-        // the shared activation handle. It stays idle (encoder below PLAYING, zero
-        // cost) until a WS consumer connects — the server flips `LegControl` then.
+        // Connect the preview bus and MSE muxer. The leg stays idle until
+        // a WebSocket consumer activates it through LegControl.
         self.attach_built_preview(&pipeline, preview_publisher);
 
         let audio = self.attach_program_audio(&pipeline, &mux, params, &resolved, origin)?;

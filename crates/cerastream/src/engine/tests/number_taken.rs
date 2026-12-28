@@ -146,8 +146,8 @@ async fn a_rebuild_reopens_the_live_camera_when_another_has_its_number() {
     }
 }
 
-/// Naming A's number in the change is naming the camera on air, and undoing a change the
-/// camera cannot take puts that one back. The camera that has the number now is a backup.
+/// Naming A's number, resizing and undoing a failed resize all keep A on air.
+/// The camera that has the number now is a backup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_and_its_rollback_keep_the_live_camera() {
     use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
@@ -165,20 +165,19 @@ async fn an_apply_and_its_rollback_keep_the_live_camera() {
             4,
         ),
         (serde_json::json!({"resolution": "1280x720"}), Reverted, 5),
+        (serde_json::json!({"resolution": "1280x720"}), Applied, 4),
     ] {
         let fixture = Fixture::new();
         let engine = streaming(&fixture, None, false).await;
         discovery_lists(&engine, vec![taker(&["video/x-h264", "video/x-h265"])]);
-        let change = engine.change_config(serde_json::from_value(apply.clone()).unwrap());
-        let result = change.await.expect("the Apply runs");
-        let (mut own, others): (Vec<_>, Vec<_>) = opened_ports()
+        change_on_a(&engine, apply.clone(), phase).await;
+        let (own, others): (Vec<_>, Vec<_>) = opened_ports()
             .into_iter()
             .partition(|port| *port == Some("5-1"));
-        own.truncate(opens + 1);
         assert_eq!(
-            (result.phase, on_air(&engine), own),
-            (phase, (A.into(), "5-1".into()), vec![Some("5-1"); opens]),
-            "{apply}: {result:?}"
+            (on_air(&engine), own),
+            ((A.into(), "5-1".into()), vec![Some("5-1"); opens]),
+            "{apply}: {phase:?}"
         );
         assert!(others.contains(&Some(T)), "{apply}: {others:?}");
         assert_eq!(open_cameras(&engine).len(), 2, "{apply}");
@@ -1150,6 +1149,11 @@ async fn a_backup_is_not_passed_through_in_place_of_the_pick() {
 
 /// `unconfirmed` is a stream whose picture no change could confirm.
 async fn goes_back_from_a_smaller_backup(adapts: bool, unconfirmed: bool) {
+    use super::lost_together::{assert_route, check_apply};
+    use crate::engine::SessionMode::{Passthrough, Transcode};
+    use cerastream_ipc::messages::ConfigChangePhase::Applied;
+    use serde_json::json;
+
     let fixture = Fixture::new();
     let first = bench(fixture.root());
     let engine = Arc::new(engine_with(&fixture, vec![first, smaller_backup()]));
@@ -1161,44 +1165,84 @@ async fn goes_back_from_a_smaller_backup(adapts: bool, unconfirmed: bool) {
     let started = engine.start(params.clone()).await;
     started.expect("the Start passes the pick through");
     engine.force_known_good(params);
-    let smaller = || {
-        let smaller = serde_json::json!({"resolution": "852x480"});
-        engine.change_config(serde_json::from_value(smaller).unwrap())
-    };
-    // The pick is encoded in another size, so the backup is open too.
-    smaller().await.expect("the Apply runs");
+    let stream = engine.inner.lock().current_stream().unwrap();
+    let mode = || engine.inner.lock().session.as_ref().unwrap().mode;
+    let pick = (A, "5-1");
+    assert_route(&engine, Passthrough, pick);
+    // A direct resize cannot start the encoder. Vertical explicitly requires it.
+    check_apply(&engine, json!({"picture_shape":"vertical"}), Applied).await;
+    assert_route(&engine, Transcode, pick);
+    let small = json!({"picture_shape":"widescreen","resolution":"852x480"});
+    check_apply(&engine, small, Applied).await;
+    assert_route(&engine, Transcode, pick);
+    assert_eq!(camera_size(&engine, A).await, (1920, 1080));
+    recorded_camera::check_program(&engine, "852x480", 30);
+    assert_eq!(open_cameras(&engine).len(), 2);
     unplug_a();
     stops_sending(&engine, A);
     settle(&engine);
     assert_eq!(on_air(&engine).1, T, "the backup");
+    assert_eq!(mode(), Transcode);
     let later = Instant::now() + Duration::from_secs(600);
     if adapts {
-        rebuild(&engine, Change::Apply).await;
+        check_apply(&engine, json!({"resolution":"1920x1080"}), Applied).await;
+        assert_eq!(on_air(&engine).1, T);
+        assert_eq!(mode(), Transcode);
+        recorded_camera::check_program(&engine, "1920x1080", 30);
         engine.rate_adapt_tick_at(later);
         run_queued(&engine).await;
     } else {
         engine.inner.lock().intent.unconfirmed = unconfirmed;
-        smaller().await.expect("the Apply runs");
+        check_apply(&engine, json!({"resolution":"852x480"}), Applied).await;
     }
     assert_eq!(on_air(&engine).1, T, "still the backup");
+    assert_eq!(mode(), Transcode);
+    recorded_camera::check_program(&engine, "852x480", 30);
 
+    let back_as = "/dev/video5";
     plug("5-1", "5", "9", SERIAL, false);
-    discovery_lists(&engine, vec![same_serial("/dev/video5", "5-1")]);
+    BUS.lock().as_mut().unwrap().sizes_of_a = Some(&[(1920, 1080)]);
+    discovery_lists(&engine, vec![same_serial(back_as, "5-1")]);
     settle(&engine);
     if adapts {
         engine.rate_adapt_tick_at(later + Duration::from_secs(600));
         let restores = engine.inner.lock().intent.pending.is_some();
         assert!(restores, "the pick is back");
         run_queued(&engine).await;
+    } else {
+        // A can open at 1080, but cannot displace a healthy native 480 cover.
+        assert_eq!(open_cameras(&engine).len(), 2);
+        assert_eq!(camera_size(&engine, back_as).await, (1920, 1080));
+        assert_eq!(on_air(&engine).1, T);
+        assert_eq!(mode(), Transcode);
+        unplug_a();
+        stops_sending(&engine, back_as);
+        plug("5-1", "5", "10", SERIAL, false);
+        BUS.lock().as_mut().unwrap().sizes_of_a = Some(&[(1920, 1080), (852, 480)]);
+        let mut returning = same_serial(back_as, "5-1");
+        returning.caps_entries.push(
+            CapsEntry::new("video/x-h264")
+                .dims(852, 480)
+                .framerate("30/1"),
+        );
+        returning.caps_summary = CapsSummary::from_entries(&returning.caps_entries);
+        discovery_lists(&engine, vec![returning]);
+        settle(&engine);
+        assert_eq!(mode(), Transcode);
+        assert_eq!(camera_size(&engine, back_as).await, (852, 480));
+        recorded_camera::check_program(&engine, "852x480", 30);
     }
     assert_eq!(on_air(&engine).1, "5-1", "the pick is on air");
     if adapts {
+        assert_eq!(mode(), Passthrough);
         assert_eq!(open_cameras(&engine).len(), 1, "it is passed through");
         unplug_a();
         super::lost_together::passthrough_fails(&engine).await;
         settle(&engine);
         assert_eq!(on_air(&engine).1, T, "the pick is lost again");
+        assert_eq!(mode(), Transcode);
     }
+    assert_eq!(engine.inner.lock().current_stream(), Some(stream));
     engine.stop(None).await.expect("the stream stops");
 }
 

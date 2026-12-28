@@ -51,6 +51,7 @@ pub(crate) fn apply_camera_delta(
     if delta.input_id.is_none()
         && delta.input_mode.is_none()
         && delta.pipeline.is_none()
+        && delta.picture_shape != Some(cerastream_ipc::messages::PictureShape::MatchFeed)
         && (delta.resolution.is_some() || delta.framerate.is_some())
     {
         let mode = session::resolve_overrides(params)?;

@@ -9,6 +9,8 @@ use super::number_taken::{
 use super::rejoin_presence::beside_a;
 use super::*;
 use crate::engine::devices::capture_video_devices;
+use crate::engine::SessionMode;
+use cerastream_ipc::messages::ConfigChangePhase;
 
 /// Where a camera is plugged in, and the number discovery lists it under, if it does yet.
 type Place = (Option<&'static str>, &'static str);
@@ -1728,11 +1730,42 @@ async fn a_backup_whose_number_another_camera_has_keeps_its_place() {
     }
 }
 
+pub(super) fn assert_route(engine: &Engine, mode: SessionMode, (id, port): (&str, &str)) {
+    assert_eq!(on_air(engine), (id.into(), port.into()));
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    assert_eq!(session.mode, mode);
+    let direct = session
+        .passthrough_camera
+        .as_ref()
+        .map(|camera| camera.id.as_str());
+    assert_eq!(direct, (mode == SessionMode::Passthrough).then_some(id));
+}
+
+pub(super) async fn check_apply(
+    engine: &Engine,
+    change: serde_json::Value,
+    phase: ConfigChangePhase,
+) {
+    let reply = engine
+        .change_config(serde_json::from_value(change).unwrap())
+        .await
+        .expect("the change runs");
+    assert_eq!(
+        (reply.phase, reply.state),
+        (phase, StreamState::Streaming),
+        "{reply:?}"
+    );
+}
+
 /// The backup is open beside the picked camera. A hub drops both, and both are back under other
 /// numbers before the engine has noticed. A change then passes the picked one through. The backup
 /// has one place beside it, not a second one for the unit that is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_replugged_before_passthrough_is_back_has_one_place() {
+    use ConfigChangePhase::{Applied, Reverted};
+    use SessionMode::{Passthrough, Transcode};
+
     if !in_own_process(
         module_path!(),
         "a_backup_replugged_before_passthrough_is_back_has_one_place",
@@ -1741,12 +1774,19 @@ async fn a_backup_replugged_before_passthrough_is_back_has_one_place() {
     }
     let fixture = Fixture::new();
     let engine = passing_through_with_a_twin(&fixture).await;
-    let resize = |size: &str| {
-        let change = serde_json::json!({ "resolution": size });
-        engine.change_config(serde_json::from_value(change).unwrap())
-    };
     discovery_lists(&engine, vec![same_serial(C, "7-1")]);
-    resize("852x480").await.expect("the change runs");
+    let a = (A, "5-1");
+    assert_route(&engine, Passthrough, a);
+    let direct = serde_json::json!({ "resolution": "852x480" });
+    check_apply(&engine, direct, Reverted).await;
+    assert_route(&engine, Passthrough, a);
+    // A resize cannot silently start an encoder. Vertical explicitly needs one.
+    let vertical = serde_json::json!({ "picture_shape": "vertical" });
+    check_apply(&engine, vertical, Applied).await;
+    assert_route(&engine, Transcode, a);
+    let small = serde_json::json!({ "picture_shape": "widescreen", "resolution": "852x480" });
+    check_apply(&engine, small, Applied).await;
+    assert_route(&engine, Transcode, a);
     assert_eq!(open_cameras(&engine).len(), 2, "both are encoded");
     discovery_lists(&engine, vec![]);
     unplug_a();
@@ -1756,7 +1796,9 @@ async fn a_backup_replugged_before_passthrough_is_back_has_one_place() {
     let rows = [(A, "5-1"), ("/dev/video7", "7-1")];
     let rows = rows.map(|(id, port)| same_serial(id, port));
     discovery_lists(&engine, rows.to_vec());
-    resize("1920x1080").await.expect("the change runs");
+    let native = serde_json::json!({ "resolution": "1920x1080" });
+    check_apply(&engine, native, Applied).await;
+    assert_route(&engine, Passthrough, a);
     assert_eq!(open_cameras(&engine).len(), 1, "A is passed through");
     let places = {
         let inner = engine.inner.lock();
@@ -1765,6 +1807,7 @@ async fn a_backup_replugged_before_passthrough_is_back_has_one_place() {
         ids
     };
     assert_eq!(places.len(), 2, "{places:?}");
+    assert_ne!(places[0], places[1], "{places:?}");
     engine.stop(None).await.expect("the stream stops");
 }
 
@@ -1917,6 +1960,9 @@ async fn a_backup_dropped_with_a_camera_that_was_back_at_once_is_a_backup() {
 /// three are open in the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_unplugged_while_another_model_is_passed_through_keeps_its_place() {
+    use ConfigChangePhase::Applied;
+    use SessionMode::{Passthrough, Transcode};
+
     if !in_own_process(
         module_path!(),
         "a_backup_unplugged_while_another_model_is_passed_through_keeps_its_place",
@@ -1932,16 +1978,21 @@ async fn a_backup_unplugged_while_another_model_is_passed_through_keeps_its_plac
     let pick = serde_json::json!({"input_id": A_NOW, "mode": "manual"});
     let picked = engine.switch_input(serde_json::from_value(pick).unwrap());
     picked.await.expect("the third one is picked");
-    let resize = |size: &str| {
-        let change = serde_json::json!({ "resolution": size });
-        engine.change_config(serde_json::from_value(change).unwrap())
-    };
-    resize("852x480").await.expect("the change runs");
+    let picked = (A_NOW, "8-1");
+    assert_route(&engine, Transcode, picked);
+    let native = serde_json::json!({ "resolution": "852x480" });
+    check_apply(&engine, native, Applied).await;
+    assert_route(&engine, Passthrough, picked);
     assert_eq!(open_cameras(&engine).len(), 1, "it is passed through");
     unplug_c();
     discovery_lists(&engine, vec![]);
     recovery_pass(&engine);
-    resize("1920x1080").await.expect("the change runs");
+    let vertical = serde_json::json!({ "picture_shape": "vertical" });
+    check_apply(&engine, vertical, Applied).await;
+    assert_route(&engine, Transcode, picked);
+    let large = serde_json::json!({ "picture_shape": "widescreen", "resolution": "1920x1080" });
+    check_apply(&engine, large, Applied).await;
+    assert_route(&engine, Transcode, picked);
     settle(&engine);
     assert_eq!(on_air(&engine).1, "8-1");
     assert_eq!(waiting(&engine).0.len(), 2);

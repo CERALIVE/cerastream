@@ -60,7 +60,7 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::{
     ChangeConfigParams, ChangeConfigResult, ConfigChangePhase, StartParams, StreamState,
-    REASON_TEARDOWN_TIMEOUT,
+    VideoPassthrough, REASON_TEARDOWN_TIMEOUT,
 };
 
 use cerastream_core::sources::mode_barrier::{
@@ -363,11 +363,10 @@ impl Engine {
         }
         let mut projection = match &mut route {
             Some(route) => route.candidate(&delta, &mut merged)?,
-            None => super::intent::project(
-                &merged,
-                suspension,
-                self.source_default_resolution(&merged)?,
-            ),
+            None => {
+                let default = self.source_default_resolution(&merged)?;
+                super::intent::project(&merged, suspension, default)
+            }
         };
         if let Some(main) = main_alone {
             projection.input_id = Some(main);
@@ -380,10 +379,11 @@ impl Engine {
             let cover =
                 delta.input_id.is_none() && inner.projects_cover(route.as_ref(), &projection);
             inner.rebuild.stands_in |= waits || cover;
+            if cover {
+                projection.video_passthrough = Some(VideoPassthrough::Off);
+            }
         }
-        // Prevention first (the rollback is only the backstop): an unrealizable
-        // request is refused with the stream STILL RUNNING and no `config-change`
-        // event published at all, so a typo never costs a restart.
+        // Reject invalid settings before interrupting the stream or publishing a change.
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
         }
