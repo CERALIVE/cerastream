@@ -1,10 +1,8 @@
 # cerastream
 
-cerastream is the sole CeraLive streaming engine, written in Rust. It builds
-typed capture graphs for HDMI and UVC cameras, encodes with the board's hardware
-encoder, and ships the stream off the device over bonded SRT/SRTLA links. It also
-serves the control IPC, the local preview and the audio meter. cerastream is part
-of CeraLive; the user documentation lives at https://docs.ceralive.tv.
+cerastream is CeraLive’s Rust streaming engine. It captures HDMI or USB video, uses the board’s hardware encoder and sends the stream over bonded SRT/SRTLA links.
+
+CeraUI controls the engine through a local socket. The engine also supplies the local preview and audio meter. For device setup, see the [user guides](https://docs.ceralive.tv).
 
 [Build and test](#build-and-test) · [Hardware status](#hardware-status) · [Control IPC](#control-ipc) · [Get help](CONTRIBUTING.md#questions)
 
@@ -54,23 +52,23 @@ See [service and CLI](docs/SERVICE.md) and [systemd readiness, watchdog and shut
 
 ## Architecture
 
+### From camera to receiver
+
+1. [Discovery](docs/SOURCES.md) identifies cameras and input modes. [Idle preview](docs/agents/idle-preview-geometry-2026-07-31.md) checks the saved size against what the camera can deliver.
+2. The [graph builder](docs/PIPELINE-GRAPH-BUILDER.md) assembles a typed pipeline. See the [pipeline catalog](docs/PIPELINES.md) for supported combinations.
+3. The encoder produces the program stream. [Egress](docs/EGRESS.md) buffers it for delivery. The [local preview](docs/PREVIEW.md) uses a separate loopback WebSocket with a 16-connection limit across tiers.
+
+### What viewers see
+
 [Test pictures](docs/notes/synthetic-fallback-timing.md) [EXISTS, host tests only].
 The moving ball (`a`) and colour bars (`b`) are drawn only while they are picked.
 The program holds its picture until the new one can take over. Switching graphs keep black standby running.
 [Composition and passthrough](docs/notes/capture-leg-resilience.md#11-internal-transitions-and-suspensions) use separate recovery transitions.
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): crate map, threading model and data flow.
-- [docs/CRATES.md](docs/CRATES.md): the approved crate set and the add-a-crate policy.
-- [docs/PIPELINES.md](docs/PIPELINES.md): the generated pipeline catalog.
-- [docs/PIPELINE-GRAPH-BUILDER.md](docs/PIPELINE-GRAPH-BUILDER.md): how the typed graph builder assembles pipelines.
-- [docs/SOURCES.md](docs/SOURCES.md): capture sources and device discovery.
 - [Test pattern timing](docs/notes/synthetic-fallback-timing.md): how the moving ball scales to UHD without changing the program rate.
-- [Capture and output sizes](docs/agents/idle-preview-geometry-2026-07-31.md): how idle preview checks the saved mode against the camera's deliverable modes.
 - [Picture shape](docs/agents/rk3588-capture-normalization-requires-the-island.md): black borders preserve input proportions on software scalers and on RK3588 with a fit-capable converter. Older plugins keep their previous behavior.
 - [Joining after an encoder reset](docs/notes/keyframe-routing.md): RK3588 program encoders request fresh H.264 or H.265 headers at every IDR, independently of standby.
 - [docs/PREVIEW.md](docs/PREVIEW.md): live and idle preview sizes, Annex-B decoding, continuous MSE playback and the loopback WebSocket (16 connections across all tiers).
-- [docs/EGRESS.md](docs/EGRESS.md): the egress spool ring.
-- [docs/adr/](docs/adr/): architecture decision records.
 - [Preview signaling](docs/adr/ADR-0006-webrtc-preview.md): the engine offers; the browser answers. Host ICE only by default, no shipped STUN or TURN.
 
 ## Control IPC
@@ -83,6 +81,8 @@ CeraLive's TypeScript client lives in [CeraUI](https://github.com/CERALIVE/CeraU
 To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 [crates/cerastream-ipc/tests/fixtures/ipc](crates/cerastream-ipc/tests/fixtures/ipc) is the conformance corpus.
 
+### Starting and cancelling safely
+
 Check the running engine's [capabilities](docs/agents/capability-contract.md).
 [Scoped Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel)
 require `attempt-scoped-start`. Check, prepare and Start on one socket. Never
@@ -93,6 +93,8 @@ If the engine offers `prepare-start-fence`, save the socket's handle and the
 engine instance before sending a keyed `prepare-start`. A fresh connection
 can [fence that preparation](docs/adr/schema.md#prepare-fence) even if its
 reply never arrives. This releases a pending reservation, not a live stream.
+
+### Updating a client
 
 The private `@ceraui/cerastream` client is not an npm release. Update Rust,
 schema and [generated fixtures](docs/adr/schema.md#cross-language-conformance-fixtures)
@@ -131,37 +133,56 @@ For behavior or structure changes, update affected authoritative docs in the sam
 Review both entries and edit only affected guidance. The [pure LOC gate](docs/agents/pure-loc-gate-legacy-debt-register-todo-6.md)
 warns above 750 and fails above 1000 on touched files, subject to legacy ceilings.
 
-| Doc | What |
-|-----|------|
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate map, threading model, data flow, transition plan (4 diagrams) |
-| [`docs/CRATES.md`](docs/CRATES.md) | The approved seven-crate set + the add-a-crate policy |
-| [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
+See also the [architecture decisions](docs/adr/).
+
+### Code and control
+
+| Guide | What it covers |
+| --- | --- |
+| [System architecture](docs/ARCHITECTURE.md) | Crate map, threading model, data flow, transition plan (4 diagrams) |
+| [Crate ownership](docs/CRATES.md) | The approved seven-crate set + the add-a-crate policy |
+| [Graph builder](docs/PIPELINE-GRAPH-BUILDER.md) | Pipeline graph builder |
+| [Control protocol](docs/adr/ADR-0002-control-ipc.md) | control-IPC wire format (JSON-RPC 2.0 / NDJSON over UDS) |
+| [IPC schema](docs/adr/schema.md) | v1 IPC message inventory |
+| [Engine service](docs/SERVICE.md) | Service and supervision: the systemd unit, readiness, watchdog, shutdown and the CLI |
+| [Engine behavior](docs/notes/engine-behavior.md) | Engine behavior summaries carried over from the former README |
+| [Contributing](CONTRIBUTING.md) | How to build, test and send changes |
+
+### Cameras and hardware
+
+| Guide | What it covers |
+| --- | --- |
+| [Discovery](docs/SOURCES.md) | Sources and device discovery |
 | [Camera recovery](docs/notes/capture-leg-resilience.md) | Explicit Start refusals, live settings changes on the backup or standby, and the first picture required for a live return |
-| [`docs/adding-a-platform.md`](docs/adding-a-platform.md) | Platform layers and identity detection: RK3588/RK3588S require the `rk3588` chip substring; other Rockchip chips resolve to Generic |
-| [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
-| [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) | control-IPC wire format (JSON-RPC 2.0 / NDJSON over UDS) |
-| [`docs/adr/ADR-0009-transport-survivability.md`](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |
-| [`docs/adr/schema.md`](docs/adr/schema.md) | v1 IPC message inventory |
-| [`docs/boot-parity-gate.md`](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
-| [`docs/notes/cloud-obs-compat.md`](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
-| [`docs/notes/rtmp-srt-pull.md`](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, H.265 published over RTMP, black matching the last compatible SRT picture and the returning publisher's own color labels |
-| [`docs/notes/camlink.md`](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
-| [`docs/notes/uvc-h264.md`](docs/notes/uvc-h264.md) | UVC/DJI H.264 and H.265: `libuvcsrc` from `gstlibuvcsrc`, including the `libuvch264src` alias |
-| [`docs/notes/source-id-vocabulary.md`](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |
-| [`docs/notes/hdmirx-negotiation.md`](docs/notes/hdmirx-negotiation.md) | RK3588 HDMI-RX capture negotiation: the receiver's per-chroma offering, the 8-bit capture limit, why the FX30/FX3 line offers no 4:2:0 workaround, and the historical RGA2/RGA3 verdict (the island now requires `rgaconvert`) |
-| [`docs/notes/hardware-validation.md`](docs/notes/hardware-validation.md) | Per-platform encoder validation matrix + aarch64 cross-compile + hardware-gated runbooks |
-| [`docs/notes/rk3588-mpp-tee-allocation.md`](docs/notes/rk3588-mpp-tee-allocation.md) | Orange Pi preview-tee allocator loss: disproven stride-env workaround and plugin follow-up contract |
-| [`docs/notes/store-and-forward.md`](docs/notes/store-and-forward.md) | Store-and-forward design: attach point, discontinuity handling, `/data` bounds, config flag, replay validation |
-| [`docs/notes/gst-plugins-packaging.md`](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
-| [`docs/notes/ci-cache-contract.md`](docs/notes/ci-cache-contract.md) | CI dependency-store and build-cache contract |
-| [`ci/cross/README.md`](ci/cross/README.md) | aarch64 cross-compile sysroot (Docker-reproducible: gcc-aarch64 + GStreamer + libsrt) |
-| [`docs/SERVICE.md`](docs/SERVICE.md) | Service and supervision: the systemd unit, readiness, watchdog, shutdown and the CLI |
-| [`docs/PIPELINE-GRAPH-BUILDER.md`](docs/PIPELINE-GRAPH-BUILDER.md) | Pipeline graph builder |
-| [`docs/SOURCES.md`](docs/SOURCES.md) | Sources and device discovery |
-| [`docs/PREVIEW.md`](docs/PREVIEW.md) | Local preview over WebCodecs and WebRTC |
-| [`docs/EGRESS.md`](docs/EGRESS.md) | RAM catch-up window, live bitrate changes and disk spooling |
-| [`docs/notes/engine-behavior.md`](docs/notes/engine-behavior.md) | Engine behavior summaries carried over from the former README |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to build, test and send changes |
+| [Source IDs](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |
+| [Cam Link 4K](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
+| [UVC capture](docs/notes/uvc-h264.md) | UVC/DJI H.264 and H.265: `libuvcsrc` from `gstlibuvcsrc`, including the `libuvch264src` alias |
+| [HDMI negotiation](docs/notes/hdmirx-negotiation.md) | RK3588 HDMI-RX capture negotiation: the receiver's per-chroma offering, the 8-bit capture limit, why the FX30/FX3 line offers no 4:2:0 workaround, and the historical RGA2/RGA3 verdict (the island now requires `rgaconvert`) |
+| [Add a platform](docs/adding-a-platform.md) | Platform layers and identity detection: RK3588/RK3588S require the `rk3588` chip substring; other Rockchip chips resolve to Generic |
+| [Hardware validation](docs/notes/hardware-validation.md) | Per-platform encoder validation matrix + aarch64 cross-compile + hardware-gated runbooks |
+| [Preview allocation](docs/notes/rk3588-mpp-tee-allocation.md) | Orange Pi preview-tee allocator loss: disproven stride-env workaround and plugin follow-up contract |
+
+### Preview, delivery and recovery
+
+| Guide | What it covers |
+| --- | --- |
+| [Preview](docs/PREVIEW.md) | Local preview over WebCodecs and WebRTC |
+| [Egress](docs/EGRESS.md) | RAM catch-up window, live bitrate changes and disk spooling |
+| [Transport boundary](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
+| [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
+| [Transport recovery](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |
+| [Cloud OBS](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
+| [Network inputs](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, H.265 published over RTMP, black matching the last compatible SRT picture and the returning publisher's own color labels |
+| [Store and forward](docs/notes/store-and-forward.md) | Store-and-forward design: attach point, discontinuity handling, `/data` bounds, config flag, replay validation |
+
+### Building and packaging
+
+| Guide | What it covers |
+| --- | --- |
+| [Boot parity](docs/boot-parity-gate.md) | the cutover gate (`tests/boot-parity.sh`) |
+| [Plugin packaging](docs/notes/gst-plugins-packaging.md) | `fallbackswitch`/gst-plugins-rs packaging decision (ship the `.so` in the cerastream `.deb`) |
+| [CI cache](docs/notes/ci-cache-contract.md) | CI dependency-store and build-cache contract |
+| [Cross-compilation](ci/cross/README.md) | aarch64 cross-compile sysroot (Docker-reproducible: gcc-aarch64 + GStreamer + libsrt) |
 
 ## Contributing
 

@@ -16,6 +16,8 @@ Parent: [Workspace rules](https://github.com/CERALIVE/ceralive/blob/master/AGENT
 
 Start with [local setup](README.md#build-and-test) or the [task map](docs/agents/README.md#where-to-look).
 
+For crate ownership, use the [code map](README.md#code-and-control).
+
 ## ROLE
 Typed capture graphs, encode, bonded egress, IPC, preview and audio meter.
 Hardware evidence is tuple-specific.
