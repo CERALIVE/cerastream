@@ -1,9 +1,16 @@
 """Offline checks for the device SRT job. No package installation or sockets."""
 
+import contextlib
+import io
+import os
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -11,7 +18,128 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci"))
 import ceralive_srt as gate
 
 
+FAKE_GDB = """#!/usr/bin/python3
+import os, select, signal, sys
+from pathlib import Path
+
+signal.alarm(4)
+mode = os.environ["MODE"]
+runner = os.getppid()
+read, write = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(read)
+    os.setsid()
+    if mode != "pipe":
+        os.close(1)
+    signal.alarm(3)
+    os.write(write, b"R")
+    if mode != "finite":
+        select.select([], [], [], 2)
+    os._exit(0)
+os.close(write)
+assert os.read(read, 1) == b"R"
+with open("visits", "a") as log:
+    print(os.getpid(), pid, file=log)
+Path("ready").touch()
+if mode in ("SIGINT", "SIGTERM", "SIGHUP"):
+    os.kill(runner, getattr(signal, mode))
+if mode not in ("orphan", "pipe"):
+    os.waitpid(pid, 0)
+report = next(s.removeprefix("set logging file ") for s in sys.argv if s.startswith("set logging file "))
+Path(report).write_text(f"* 1 process {pid} (native)\\nreader-exit 0\\n")
+"""
+
+
 class DeviceSrt(unittest.TestCase):
+    def test_debugger_deadline_and_interrupt_reap_both_processes(self) -> None:
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        for mode, reason in (
+            ("timeout", "deadline"),
+            ("pipe", "deadline"),
+            ("SIGINT", "interrupted"),
+            ("SIGTERM", "interrupted"),
+            ("SIGHUP", "interrupted"),
+            ("orphan", "left.*child"),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                debugger = root / "gdb"
+                debugger.write_text(FAKE_GDB)
+                debugger.chmod(0o700)
+                visits = root / "visits"
+                env = dict(
+                    os.environ,
+                    MODE=mode,
+                    PATH=directory,
+                    LD_DEBUG="libs",
+                    LD_DEBUG_OUTPUT=str(root / "loader"),
+                )
+
+                def clock() -> float:
+                    # Advance only after both processes exist, without waiting out a real deadline.
+                    expired = mode in ("timeout", "pipe") and (root / "ready").exists()
+                    return time.monotonic() + (181 if expired else 0)
+
+                with mock.patch.object(gate.srt_reader, "monotonic", clock):
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        gate.srt_reader.observe(["fixture"], root, env)
+                debugger_pid, inferior_pid = visits.read_text().split()
+                for pid in (debugger_pid, inferior_pid):
+                    self.assertFalse(Path("/proc", pid).exists(), f"{mode}: unreaped PID {pid}")
+                for sig, previous in handlers.items():
+                    self.assertEqual(signal.getsignal(sig), previous)
+
+    def test_debugger_refuses_shared_child_custody(self) -> None:
+        # A separate bounded child belongs to this test, not the debugger.
+        script = "import select; select.select([0], [], [], 3)"
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE) as other:
+            with self.assertRaisesRegex(RuntimeError, "exclusive child ownership"):
+                gate.srt_reader.run_debugger(["/usr/bin/true"], Path.cwd(), {})
+            self.assertIsNone(other.poll())
+            other.communicate(timeout=2)
+            self.assertEqual(other.returncode, 0)
+
+    def test_fault_offset_is_reported_without_paths_arguments_or_locals(self) -> None:
+        report = (
+            "reader-pc 0x4234\n"
+            "  0x4000 0x5000 0x1000 0x2000 r-xp /private/path/libgstsrt.so\n"
+            "#0  0x00004234 in ?? (token=secret) from /private/path/libgstsrt.so\n"
+            "private_local = sensitive\n"
+        )
+        diagnostics = io.StringIO()
+        with contextlib.redirect_stderr(diagnostics):
+            gate.srt_reader.frames(report)
+        self.assertEqual(
+            diagnostics.getvalue().splitlines(),
+            ["fault-pc=libgstsrt.so+0x2234", "thread=fault frame=0 libgstsrt.so+0x2234 ??"],
+        )
+
+    def test_reader_diagnostic_observes_first_execution_and_preserves_status(self) -> None:
+        name = "engine::srt_ingest_retry_tests::held_reader_does_not_dial_until_released"
+        runtime = gate.Runtime(Path("/unused/libsrt.so"), "unused")
+        with tempfile.TemporaryDirectory() as directory:
+            visits = Path(directory) / "visits"
+
+            def invoke(action: str, *, required: bool = False) -> str:
+                script = f'echo "$$" >> visits; echo child; {action}'
+                args = ["/bin/sh", "-c", script, "--include-ignored", "--exact", name]
+                return gate.traced(gate.Command(args, Path(directory), required), runtime)
+
+            diagnostics = io.StringIO()
+            with contextlib.redirect_stderr(diagnostics):
+                self.assertEqual(invoke("exit 0"), "child\n")
+                self.assertIn(f"inferior={visits.read_text().strip()}", diagnostics.getvalue())
+                with self.assertRaisesRegex(gate.Failure, "exited 7"):
+                    invoke("exit 7")
+                with self.assertRaisesRegex(gate.Failure, "exited -15"):
+                    invoke("kill -TERM $$")
+                with self.assertRaisesRegex(gate.Failure, "expected one loaded libsrt"):
+                    invoke("exit 0", required=True)
+            self.assertIn("signal=15", diagnostics.getvalue())
+            self.assertIn("frame=0", diagnostics.getvalue())
+            self.assertEqual(len(visits.read_text().splitlines()), 4)
+
     def test_version_requires_success_and_matching_build_and_runtime(self) -> None:
         version = "1.5.7"
         report = (
@@ -71,6 +199,7 @@ class DeviceSrt(unittest.TestCase):
         with self.assertRaises(gate.Failure):
             gate.select("loopback", ["another_test"])
         cases = [
+            "engine::srt_ingest_retry_tests::held_reader_does_not_dial_until_released",
             "engine::srt_ingest_retry_tests::refused_reader_waits_before_every_redial",
             "engine::srt_ingest_standby_tests::a_publisher_that_leaves_is_covered_by_black_and_comes_back",
             "engine::srt_ingest_standby_tests::return_output::decoded_sound_and_picture_return_together",

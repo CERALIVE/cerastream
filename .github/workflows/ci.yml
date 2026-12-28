@@ -297,7 +297,7 @@ jobs:
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
             gstreamer1.0-pipewire gstreamer1.0-x \
-            gstreamer1.0-alsa ffmpeg python3-yaml \
+            gstreamer1.0-alsa ffmpeg python3-yaml gdb \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
       - name: Check SRT contracts
@@ -307,6 +307,16 @@ jobs:
 
       - name: Install pinned CeraLive SRT
         run: ci/cross/install-ceralive-srt.sh amd64
+
+      - name: Identify reader runtime for native stack offsets
+        run: |
+          set -euo pipefail
+          dpkg-query -W libgstreamer1.0-0 gstreamer1.0-plugins-bad libsrt1.5-ceralive gdb
+          lib=/usr/lib/x86_64-linux-gnu
+          for file in "$lib/gstreamer-1.0/libgstsrt.so" "$lib/libsrt.so.1.5"; do
+            sha256sum "$file"
+            readelf -n "$file" | awk '/Build ID:/ {print}'
+          done
 
       - name: Fetch the reference package for runtime comparison
         run: |

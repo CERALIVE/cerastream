@@ -10,12 +10,16 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import srt_reader
+
 ROOT = Path(__file__).resolve().parents[1]
 LIB = Path("usr/lib/x86_64-linux-gnu")
 RETRY = "engine::srt_ingest_retry_tests::"
+HELD_READER = RETRY + "held_reader_does_not_dial_until_released"
 STANDBY = "engine::srt_ingest_standby_tests::"
 PUBLISHER_RETURN = STANDBY + "a_publisher_that_leaves_is_covered_by_black_and_comes_back"
 ENGINE_CASES = (
+    HELD_READER,
     RETRY + "refused_reader_waits_before_every_redial",
     PUBLISHER_RETURN,
     STANDBY + "return_output::decoded_sound_and_picture_return_together",
@@ -87,16 +91,20 @@ def traced(command: Command, runtime: Runtime) -> str:
             CARGO_MANIFEST_DIR=str(command.cwd),
             LC_ALL="C",
         )
-        with subprocess.Popen(
-            command.args,
-            cwd=command.cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if command.merge_stderr else None,
-            text=True,
-        ) as process:
-            output, _ = process.communicate()
-        parent = Path(f"{prefix}.{process.pid}")
+        if command.args[-2:] == ["--exact", HELD_READER]:
+            pid, status, output = srt_reader.observe(command.args, command.cwd, env)
+        else:
+            with subprocess.Popen(
+                command.args,
+                cwd=command.cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if command.merge_stderr else None,
+                text=True,
+            ) as process:
+                output, _ = process.communicate()
+            pid, status = process.pid, process.returncode
+        parent = Path(f"{prefix}.{pid}")
         if not parent.is_file():
             raise Failure(f"missing loader trace for {command.args}")
         receiver = False
@@ -113,9 +121,9 @@ def traced(command: Command, runtime: Runtime) -> str:
             required = (log == parent and command.required) or tool or bool(engine)
             if verify_loads(trace, runtime, required):
                 print(f"{log.name} {executable} libsrt={runtime.path} sha256={runtime.sha256}", flush=True)
-        if process.returncode != 0:
+        if status != 0:
             print(output, file=sys.stderr)
-            raise Failure(f"{command.args} exited {process.returncode}, expected 0")
+            raise Failure(f"{command.args} exited {status}, expected 0")
         if LOOPBACK in command.args and not receiver:
             raise Failure("missing srt-live-transmit receiver trace")
         # Gateway starts the same test executable for the original and returning publisher.
