@@ -341,10 +341,12 @@ impl AudioMonitorFactory for DelayedFactory {
         _: Arc<std::sync::Mutex<DeviceRegistry>>,
         backend: AudioBackend,
     ) -> Result<Box<dyn AudioMonitorHandle>, String> {
-        if let Some(handle) = self.first.lock().take() {
+        let first = self.first.lock().take();
+        if let Some(handle) = first {
             return Ok(Box::new(handle));
         }
-        if let Some(expected) = self.refusals.lock().pop_front() {
+        let refusal = self.refusals.lock().pop_front();
+        if let Some(expected) = refusal {
             assert_eq!(backend, expected);
             return Err(format!("refused {backend}"));
         }
