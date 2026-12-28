@@ -18,6 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ci"))
 import ceralive_srt as gate
 
 
+DECODER_CASES = [
+    "engine::srt_ingest_standby_tests::first_returning_frame_has_the_new_colour_before_switch_selection",
+    "engine::srt_ingest_standby_tests::picture_shape_survives_a_portrait_publisher_return",
+    "engine::srt_ingest_standby_tests::same_colour_portrait_return_never_changes_encoder_format",
+]
+
+
 FAKE_GDB = """#!/usr/bin/python3
 import os, select, signal, sys
 from pathlib import Path
@@ -325,11 +332,95 @@ sys.exit(int(sys.argv[1]))
             "engine::srt_ingest_standby_tests::a_publisher_that_leaves_is_covered_by_black_and_comes_back",
             "engine::srt_ingest_standby_tests::return_output::decoded_sound_and_picture_return_together",
             "engine::srt_ingest_standby_tests::stop_tail::stop_ends_the_picture_and_the_sound_in_time",
+            *DECODER_CASES,
         ]
         self.assertEqual(gate.select("cerastream", cases), cases)
         for case in cases:
             with self.assertRaises(gate.Failure):
                 gate.select("cerastream", [name for name in cases if name != case])
+        for case in DECODER_CASES:
+            with self.assertRaises(gate.Failure):
+                gate.select("cerastream", [name if name != case else name + "_other" for name in cases])
+            with self.assertRaises(gate.Failure):
+                gate.select("cerastream", [*cases, case])
+
+    def test_dual_decoder_roster_and_failures(self) -> None:
+        engine = [*gate.ENGINE_CASES, DECODER_CASES[0] + "_other"]
+        transport = "tests::in_process_loopback_send_and_stats_are_live"
+        inventory = {"cerastream": engine, "cerastream-transport": [transport]}
+        runs = []
+
+        def binaries(package):
+            return {"cerastream" if package == "cerastream" else "cerastream_transport": Path(package)}
+
+        def execute(command, runtime):
+            binary, *args = command.args
+            if binary == "gst-inspect-1.0":
+                return ""
+            if args == ["--list"]:
+                self.assertFalse(runs)
+                names = inventory[binary]
+                return "".join(f"{name}: test\n" for name in names) + f"\n{len(names)} tests, 0 benchmarks\n"
+            self.assertEqual(args[:-1], ["--include-ignored", "--exact"])
+            self.assertTrue(command.required)
+            name = args[-1]
+            runs.append((name, command.decoder))
+            if runs[-1] == failure:
+                if malformed:
+                    return "running 0 tests\n"
+                raise gate.Failure("reader factory mismatch")
+            return (
+                f"running 1 test\ntest {name} ... ok\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+            )
+
+        expected = [(transport, None)]
+        expected.extend((name, "avdec_h264" if name in DECODER_CASES else None) for name in engine)
+        expected.extend((name, "openh264dec") for name in DECODER_CASES)
+        with (
+            mock.patch.object(gate, "probe"),
+            mock.patch.object(gate, "binaries", binaries),
+            mock.patch.object(gate, "traced", execute),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            failure = None
+            gate.run(Path("unused"))
+            self.assertEqual(runs, expected)
+            for decoder in ("avdec_h264", "openh264dec"):
+                failure = (DECODER_CASES[1], decoder)
+                for malformed in (False, True):
+                    runs.clear()
+                    reason = "expected one completed test" if malformed else "reader factory mismatch"
+                    with (
+                        self.subTest(failure=failure, malformed=malformed),
+                        self.assertRaisesRegex(gate.Failure, reason),
+                    ):
+                        gate.run(Path("unused"))
+                    self.assertEqual(runs, expected[: expected.index(failure) + 1])
+
+    def test_decoder_environment_is_per_process(self) -> None:
+        key = "CERASTREAM_TEST_EXPECT_H264_DECODER"
+        rank = "GST_PLUGIN_FEATURE_RANK"
+        script = f"import os; print(os.getenv('{key}'), os.getenv('{rank}'))"
+        runtime = gate.Runtime(Path("/unused/libsrt.so"), "unused")
+        with mock.patch.dict(os.environ, {key: "stale", rank: "stale"}):
+            for decoder, expected in (
+                ("avdec_h264", "avdec_h264 None\n"),
+                ("openh264dec", "openh264dec avdec_h264:0\n"),
+                (None, "None stale\n"),
+                ("avdec_h264", "avdec_h264 None\n"),
+            ):
+                name = DECODER_CASES[1] if decoder else DECODER_CASES[1] + "_other"
+                args = [sys.executable, "-c", script, "--include-ignored", "--exact", name]
+                command = gate.Command(args, required=False, decoder=decoder)
+                self.assertEqual(gate.traced(command, runtime), expected)
+                self.assertEqual((os.environ[key], os.environ[rank]), ("stale", "stale"))
+            name = DECODER_CASES[1]
+            with self.assertRaisesRegex(gate.Failure, "unknown H.264 decoder"):
+                gate.traced(gate.Command(["unused", "--exact", name], decoder="other"), runtime)
+            for tail in (["--list"], ["--exact", name + "_other"], ["--skip", name]):
+                with self.assertRaisesRegex(gate.Failure, "outside the three SRT cases"):
+                    gate.traced(gate.Command(["unused", *tail], decoder="openh264dec"), runtime)
 
     def test_discovery_rejects_partial_output(self) -> None:
         self.assertEqual(gate.discover("example: test\n\n1 test, 0 benchmarks\n"), ["example"])

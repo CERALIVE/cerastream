@@ -29,6 +29,17 @@ use super::platform_plan::PlatformPlan;
 use super::srt_ingest_retry_tests::Gone;
 use super::{Engine, LEG_B, STANDBY_LEG_ID};
 
+#[path = "srt_decoder.rs"]
+mod decoder;
+use decoder::{stream, Feed, Readers};
+
+type Sample = (gst::Caps, [u8; 3], Option<gst::Seqnum>);
+
+struct Observe {
+    readers: Readers,
+    frames: Option<mpsc::Sender<Sample>>,
+}
+
 #[path = "srt_return_output.rs"]
 mod return_output;
 
@@ -87,7 +98,7 @@ impl Gateway {
 
     fn publishing_media(media: Media) -> Self {
         gst::init().unwrap();
-        // The same software decoder here and in CI.
+        // Excluding these devices does not select a particular software decoder.
         for factory in ["nvh264dec", "vulkanh264dec", "vah264dec"] {
             if let Some(factory) = gst::ElementFactory::find(factory) {
                 factory.set_rank(gst::Rank::NONE);
@@ -351,7 +362,7 @@ impl Program {
     async fn start_with(
         port: u16,
         params: StartParams,
-        samples: Option<mpsc::Sender<(gst::Caps, [u8; 3])>>,
+        samples: Option<Observe>,
     ) -> Result<Self, EngineError> {
         Self::start_transport(port, params, samples, Arc::new(NullTransport)).await
     }
@@ -359,7 +370,7 @@ impl Program {
     async fn start_transport(
         port: u16,
         params: StartParams,
-        samples: Option<mpsc::Sender<(gst::Caps, [u8; 3])>>,
+        samples: Option<Observe>,
         transport: Arc<dyn Transport>,
     ) -> Result<Self, EngineError> {
         let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
@@ -374,7 +385,10 @@ impl Program {
             session.transport = Arc::clone(&transport);
             session.srt.as_mut().expect("an SRT input").retarget(port);
             let (picture, delay) = (picture.clone(), delay.clone());
-            let samples = samples.clone();
+            let samples = samples.as_ref().and_then(|observe| {
+                observe.readers.watch(&session.srt.as_ref().unwrap().unit());
+                observe.frames.clone()
+            });
             session
                 .pipeline
                 .by_name(VIDEO_SWITCH_NAME)
@@ -399,7 +413,8 @@ impl Program {
                     if let Some(samples) = &samples {
                         let width = video.width() as usize;
                         let row = &frame[middle..middle + width];
-                        let _ = samples.send((caps, [row[0], row[width / 2], row[width - 1]]));
+                        let pixels = [row[0], row[width / 2], row[width - 1]];
+                        let _ = samples.send((caps, pixels, stream(pad)));
                     }
                     let luma = &frame[middle..middle + 4096];
                     let mean = luma.iter().map(|y| u32::from(*y)).sum::<u32>() / 4096;
@@ -588,17 +603,18 @@ async fn first_returning_frame_has_the_new_colour_before_switch_selection() {
     let mut request = params("srt");
     request.resolution = Some("1280x720".into());
     let (send, frames) = mpsc::channel();
-    let program = Program::start_with(gateway.port, request, Some(send))
+    let readers = Readers::default();
+    let observe = Observe {
+        readers: readers.clone(),
+        frames: Some(send),
+    };
+    let program = Program::start_with(gateway.port, request, Some(observe))
         .await
         .unwrap();
-    let publisher = |color| {
-        format!("video/x-raw,format=I420,width=1280,height=720,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive,multiview-mode=mono,colorimetry={color},multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff")
-            .parse::<gst::Caps>()
-            .unwrap()
-    };
+    let (caps, pixels, seq) = frames.recv_timeout(BOUND).unwrap();
     assert_eq!(
-        frames.recv_timeout(BOUND).unwrap(),
-        (publisher("bt601"), [235; 3])
+        (caps, pixels),
+        (readers.expected(seq, Feed::Wide, (1280, 720)), [235; 3])
     );
     gateway.leave();
     program.wait_for(Picture::Black, "standby after the SD publisher");
@@ -612,16 +628,20 @@ async fn first_returning_frame_has_the_new_colour_before_switch_selection() {
             let buffer = info.buffer().unwrap();
             let image = buffer.map_readable().unwrap();
             let row = &image[360 * 1280..361 * 1280];
-            let _ = tx.send((pad.current_caps(), [row[0], row[640], row[1279]]));
+            let pixels = [row[0], row[640], row[1279]];
+            let _ = tx.send((pad.current_caps(), pixels, stream(pad)));
             gst::PadProbeReturn::Remove
         })
         .unwrap();
     assert!(gateway.publish_size(H264_WITH_SOUND, (1080, 1920)));
     let observed = first.recv_timeout(BOUND);
     program.stop().await;
-    let (caps, luma) = observed.unwrap();
+    let (caps, luma, seq) = observed.unwrap();
     assert_eq!(luma, [16, 235, 16]);
-    assert_eq!(caps, Some(publisher("bt709")));
+    assert_eq!(
+        caps,
+        Some(readers.expected(seq, Feed::PortraitHd, (1280, 720)))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -727,7 +747,15 @@ async fn refused_return(rate: gst::Element, cleanup: impl FnOnce(gst::Element)) 
 #[tokio::test(flavor = "multi_thread")]
 async fn same_colour_portrait_return_never_changes_encoder_format() {
     let mut gateway = Gateway::publishing();
-    let program = Program::start(&gateway).await;
+    let readers = Readers::default();
+    let observe = Observe {
+        readers: readers.clone(),
+        frames: None,
+    };
+    let program = Program::start_with(gateway.port, params("srt"), Some(observe))
+        .await
+        .expect("SRT starts on a publisher");
+    program.wait_for(Picture::Publisher, "the publisher is live");
     let sink = program.in_session(|session| {
         session
             .encoder
@@ -752,26 +780,31 @@ async fn same_colour_portrait_return_never_changes_encoder_format() {
         let y = video.height() as usize / 2 * video.stride()[0] as usize;
         let center = y + video.width() as usize / 2;
         let chroma = [image[video.offset()[1]], image[video.offset()[2]]];
-        let _ = tx.send(([image[y], image[center]], chroma, caps));
+        let _ = tx.send(([image[y], image[center]], chroma, caps, stream(pad)));
         gst::PadProbeReturn::Ok
     });
     let next = |target| {
         let deadline = std::time::Instant::now() + BOUND;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let (pixels, chroma, caps) = frames.recv_timeout(left).unwrap();
+            let (pixels, chroma, caps, seq) = frames.recv_timeout(left).unwrap();
             if pixels == target {
                 assert_eq!(chroma, [128; 2]);
-                return caps;
+                return (caps, seq);
             }
         }
     };
-    let wide = next([235, 235]);
+    let (wide, seq) = next([235, 235]);
+    assert_eq!(initial, readers.expected(seq, Feed::Wide, (640, 480)));
     gateway.leave();
-    let black = next([16, 16]);
+    let (black, _) = next([16, 16]);
     assert!(gateway.publish_size(H264_WITH_SOUND, (180, 320)));
-    let portrait = next([16, 235]);
+    let (portrait, seq) = next([16, 235]);
     program.stop().await;
+    assert_eq!(
+        portrait,
+        readers.expected(seq, Feed::PortraitSd, (640, 480))
+    );
     assert_eq!(wide, initial);
     assert_eq!(portrait, initial);
     let mut last = initial.clone();
@@ -792,43 +825,43 @@ async fn picture_shape_survives_a_portrait_publisher_return() {
     let mut request = params("srt");
     request.resolution = Some("1280x720".into());
     let (send, frames) = mpsc::channel();
-    let program = Program::start_with(gateway.port, request, Some(send))
+    let readers = Readers::default();
+    let observe = Observe {
+        readers: readers.clone(),
+        frames: Some(send),
+    };
+    let program = Program::start_with(gateway.port, request, Some(observe))
         .await
         .unwrap();
     // Program fields stay fixed. Source metadata is not interchangeable:
     // black matches the SD publisher (BT.601), then HD returns as BT.709.
-    let output = "video/x-raw,format=I420,pixel-aspect-ratio=1/1,width=1280,height=720,framerate=30/1,interlace-mode=progressive,multiview-mode=mono";
-    let publisher = |color| {
-        format!(
-            "{output},colorimetry={color},multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff"
-        )
-        .parse::<gst::Caps>()
-        .unwrap()
-    };
-    let standby = publisher("bt601");
-    let (initial, picture) = frames.recv_timeout(BOUND).unwrap();
+    let (initial, picture, seq) = frames.recv_timeout(BOUND).unwrap();
+    let standby = readers.expected(seq, Feed::Wide, (1280, 720));
     assert_eq!(picture, [235; 3]);
-    assert_eq!(initial, publisher("bt601"));
-    let until =
-        |target: [u8; 3], previous: [u8; 3], previous_caps: &gst::Caps, next_caps: &gst::Caps| {
-            let deadline = std::time::Instant::now() + BOUND;
-            loop {
-                let (caps, pixels) = frames
-                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                    .unwrap();
-                if pixels == target {
-                    assert_eq!(&caps, next_caps);
-                    break;
-                }
-                assert_eq!(&caps, previous_caps);
-                assert_eq!(pixels, previous);
+    assert_eq!(initial, standby);
+    let until = |target: [u8; 3], previous: [u8; 3], previous_caps: &gst::Caps| {
+        let deadline = std::time::Instant::now() + BOUND;
+        loop {
+            let (caps, pixels, seq) = frames
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            if pixels == target {
+                break (caps, seq);
             }
-        };
+            assert_eq!(&caps, previous_caps);
+            assert_eq!(pixels, previous);
+        }
+    };
     gateway.leave();
-    until([16; 3], [235; 3], &initial, &standby);
+    let (black, _) = until([16; 3], [235; 3], &initial);
+    assert_eq!(black, standby);
     assert_eq!(program.active().0, STANDBY_LEG_ID);
     assert!(gateway.publish_size(H264_WITH_SOUND, (1080, 1920)));
-    until([16, 235, 16], [16; 3], &standby, &publisher("bt709"));
+    let (portrait, seq) = until([16, 235, 16], [16; 3], &standby);
+    assert_eq!(
+        portrait,
+        readers.expected(seq, Feed::PortraitHd, (1280, 720))
+    );
     assert_eq!(program.active().0, SRT_LEG);
     program.stop().await;
 }

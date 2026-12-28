@@ -19,6 +19,11 @@ RETRY = "engine::srt_ingest_retry_tests::"
 HELD_READER = RETRY + "held_reader_does_not_dial_until_released"
 STANDBY = "engine::srt_ingest_standby_tests::"
 FIRST_COLOUR = STANDBY + "first_returning_frame_has_the_new_colour_before_switch_selection"
+DECODER_CASES = (
+    FIRST_COLOUR,
+    STANDBY + "picture_shape_survives_a_portrait_publisher_return",
+    STANDBY + "same_colour_portrait_return_never_changes_encoder_format",
+)
 PUBLISHER_RETURN = STANDBY + "a_publisher_that_leaves_is_covered_by_black_and_comes_back"
 ENGINE_CASES = (
     HELD_READER,
@@ -26,6 +31,7 @@ ENGINE_CASES = (
     PUBLISHER_RETURN,
     STANDBY + "return_output::decoded_sound_and_picture_return_together",
     STANDBY + "stop_tail::stop_ends_the_picture_and_the_sound_in_time",
+    *DECODER_CASES,
 )
 LOOPBACK = "srt_live_transmit_60s_ffprobe_clean_and_cadence"
 
@@ -79,6 +85,7 @@ class Command:
     cwd: Path = ROOT
     required: bool = True
     merge_stderr: bool = False
+    decoder: str | None = None
 
 
 def traced(command: Command, runtime: Runtime) -> str:
@@ -93,6 +100,18 @@ def traced(command: Command, runtime: Runtime) -> str:
             CARGO_MANIFEST_DIR=str(command.cwd),
             LC_ALL="C",
         )
+        env.pop("CERASTREAM_TEST_EXPECT_H264_DECODER", None)
+        if command.decoder is not None:
+            if command.args[-2:-1] != ["--exact"] or command.args[-1] not in DECODER_CASES:
+                raise Failure("decoder expectation outside the three SRT cases")
+            # Rank selects a candidate. Only the Rust reader assertions prove
+            # which decoder supplied the initial and returning pictures.
+            env["CERASTREAM_TEST_EXPECT_H264_DECODER"] = command.decoder
+            env.pop("GST_PLUGIN_FEATURE_RANK", None)
+            if command.decoder == "openh264dec":
+                env["GST_PLUGIN_FEATURE_RANK"] = "avdec_h264:0"
+            elif command.decoder != "avdec_h264":
+                raise Failure("unknown H.264 decoder expectation")
         if command.args[-2:] == ["--exact", HELD_READER]:
             pid, status, output = srt_reader.observe(command.args, command.cwd, env)
         else:
@@ -255,6 +274,7 @@ def run(deb: Path) -> None:
     # Only execute artifacts reported by this build. List every group before
     # starting any test, then isolate each case as the normal nextest gate does.
     commands = []
+    openh264 = []
     for package in ("cerastream-transport", "cerastream"):
         cwd = ROOT / "crates" / package
         for target, binary in binaries(package).items():
@@ -266,9 +286,14 @@ def run(deb: Path) -> None:
                 continue
             for name in select(target, names):
                 args = [str(binary), "--include-ignored", "--exact", name]
-                commands.append(Command(args, cwd, required))
-    for command in commands:
-        print(f"running {command.args[-1]}", flush=True)
+                if target == "cerastream" and name in DECODER_CASES:
+                    commands.append(Command(args, cwd, required, decoder="avdec_h264"))
+                    openh264.append(Command(args, cwd, required, decoder="openh264dec"))
+                else:
+                    commands.append(Command(args, cwd, required))
+    for command in commands + openh264:
+        expectation = f" expected-decoder={command.decoder}" if command.decoder else ""
+        print(f"running {command.args[-1]}{expectation}", flush=True)
         output = traced(command, runtime)
         verify_result(output, command.args[-1])
         print(output.rstrip(), flush=True)
