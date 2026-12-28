@@ -200,6 +200,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rk3588_audit_accepts_the_alsa_drift_source() {
+        gst::init().expect("GStreamer init");
+        let pipeline = gst::Pipeline::new();
+        let audit = cerastream_core::graph::Rk3588PipelineAudit::install(&pipeline);
+        let drift = source(make("alsasrc").expect("ALSA source")).expect("drift bin");
+        pipeline.add(&drift).expect("attach program audio");
+        audit
+            .violation()
+            .expect("audio graph must pass the pixel audit");
+    }
+
+    #[test]
     fn fixed_packet_delivery_offset_does_not_change_the_clock_rate() {
         let [early, late] = [1, 500].map(|first_delivery_ms| {
             let mut drift = Drift::default();

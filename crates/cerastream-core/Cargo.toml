@@ -13,7 +13,7 @@ authors.workspace = true
 # Gated so the spec/signature/builder layer and the 126-fixture equivalence
 # corpus compile and run hermetically with no GStreamer present.
 default = ["gst", "preview"]
-gst = ["dep:gstreamer", "dep:gstreamer-app"]
+gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:serde_json"]
 # On-demand H.264 preview leg: WS media server + JSON metadata + audio levels
 # (Task 27, ADR-0002). The gst preview leg additionally requires `gst`.
 preview = [

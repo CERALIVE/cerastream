@@ -200,8 +200,10 @@ a recommended package on Debian and Ubuntu.
 These tests stay outside this rule and still pass in CI:
 
 - `meter_sidecar_live` needs a real sound card. Without one it does nothing.
-- `real_pipewire` is opt-in through `CERASTREAM_RUN_REAL_PIPEWIRE=required`. Without it,
-  six of its eight tests do nothing.
+- In `real_pipewire`, the private daemon cases, including audio discovery,
+  require `CERASTREAM_RUN_REAL_PIPEWIRE=required`. Without it, those cases
+  print `SKIP` and return. The `pw-top` parser and synthetic preroll checks
+  still run.
 - `restart_completeness` uses the same opt-in session. Without it, the restart, START,
   STOP and READY order checks run, but
   `kill9_restart_exposes_a_complete_device_list_and_accepts_a_start` compares empty

@@ -7,9 +7,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 use cerastream_core::config::AudioBackend;
-use cerastream_core::sources::{
-    DeviceMonitor, DeviceRegistry, MonitorConfig, INITIAL_ENUMERATION_BOUND,
-};
+use cerastream_core::sources::monitor::AudioDiscovery;
+use cerastream_core::sources::{DeviceMonitor, DeviceRegistry, INITIAL_ENUMERATION_BOUND};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::messages::{AudioBackendWire, AudioConfig};
 
@@ -61,23 +60,14 @@ pub(crate) trait AudioMonitorFactory: Send + Sync {
     ) -> Result<Box<dyn AudioMonitorHandle>, String>;
 }
 
-struct GstAudioMonitorFactory;
-
-impl AudioMonitorFactory for GstAudioMonitorFactory {
+impl AudioMonitorFactory for AudioDiscovery {
     fn start(
         &self,
         registry: Arc<std::sync::Mutex<DeviceRegistry>>,
         backend: AudioBackend,
     ) -> Result<Box<dyn AudioMonitorHandle>, String> {
-        DeviceMonitor::spawn(
-            registry,
-            MonitorConfig {
-                audio_backend: backend,
-                video: false,
-                ..MonitorConfig::default()
-            },
-        )
-        .map(|monitor| Box::new(monitor) as Box<dyn AudioMonitorHandle>)
+        self.spawn(registry, backend)
+            .map(|monitor| Box::new(monitor) as Box<dyn AudioMonitorHandle>)
     }
 }
 
@@ -89,16 +79,17 @@ struct RunningMonitor {
 
 pub(crate) struct AudioMonitorController {
     registry: Arc<std::sync::Mutex<DeviceRegistry>>,
-    factory: Arc<dyn AudioMonitorFactory>,
     running: Option<RunningMonitor>,
     retiring: Option<Box<dyn AudioMonitorHandle>>,
+    // Drop both handles before shutting down the shared native owner.
+    factory: Arc<dyn AudioMonitorFactory>,
     initialized: bool,
     generation: u64,
 }
 
 impl AudioMonitorController {
     pub(crate) fn production(registry: Arc<std::sync::Mutex<DeviceRegistry>>) -> Self {
-        Self::new(registry, Arc::new(GstAudioMonitorFactory))
+        Self::new(registry, Arc::new(AudioDiscovery::default()))
     }
 
     pub(crate) fn new(

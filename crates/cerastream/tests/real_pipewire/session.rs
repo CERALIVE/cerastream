@@ -147,6 +147,30 @@ fn await_line(events: &Receiver<String>, label: &str, matches: impl Fn(&str) -> 
 
 impl Session {
     fn start(fixture: Fixture) -> Self {
+        Self::start_with_source(fixture, fixture.source())
+    }
+
+    pub fn replace_clock_daemon(&mut self, source: Option<&str>) {
+        self.finish();
+        let config = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+        if let Some(name) = source {
+            configure_clock(config.parent().unwrap(), false, name);
+        } else {
+            fs::write(
+                config.join("pipewire/pipewire.conf.d/90-test-source.conf"),
+                "",
+            )
+            .unwrap();
+        }
+        *self = Self::start_with_source(
+            Fixture::Clock {
+                source_group: false,
+            },
+            source.unwrap_or("Dummy-Driver"),
+        );
+    }
+
+    fn start_with_source(fixture: Fixture, source: &str) -> Self {
         let runtime = std::env::var("PIPEWIRE_RUNTIME_DIR").unwrap();
         let mut watch = Process::new(
             "socket watcher",
@@ -185,7 +209,7 @@ impl Session {
             &["--profile", "cerastream-test"],
         ));
         let mut session = Self { graph, processes };
-        session.graph.wait_ready(fixture.source());
+        session.graph.wait_ready(source);
         session
     }
 
@@ -205,7 +229,7 @@ impl Session {
         command
     }
 
-    fn finish(&mut self) {
+    pub fn finish(&mut self) {
         while let Some(process) = self.processes.pop() {
             process.stop();
         }
@@ -254,7 +278,7 @@ pub fn run(name: &str, fixture: Fixture, body: impl FnOnce(&mut Session)) {
         fs::create_dir_all(root.0.join(path)).unwrap();
     }
     match fixture {
-        Fixture::Clock { source_group } => configure_clock(&root.0, source_group),
+        Fixture::Clock { source_group } => configure_clock(&root.0, source_group, fixture.source()),
         Fixture::Restart => fs::write(
             root.0.join("config/pipewire/pipewire.conf"),
             include_str!("../../../../tests/fixtures/pipewire-sidecar.conf"),
@@ -306,7 +330,7 @@ pub fn run(name: &str, fixture: Fixture, body: impl FnOnce(&mut Session)) {
     );
 }
 
-fn configure_clock(root: &Path, source_group: bool) {
+fn configure_clock(root: &Path, source_group: bool, source: &str) {
     fs::copy(
         "/usr/share/pipewire/pipewire.conf",
         root.join("config/pipewire/pipewire.conf"),
@@ -325,7 +349,7 @@ context.objects = [
   {{ factory = adapter
      args = {{
        factory.name = support.null-audio-sink
-       node.name = cerastream-test-source
+       node.name = {source}
        media.class = Audio/Source/Virtual
        audio.position = [ FL FR ]
        node.driver = true

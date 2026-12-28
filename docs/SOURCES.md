@@ -162,6 +162,10 @@ and close. A failed close prevents a second open, including a busy retry.
 Backend replacement also has a deadline. If the previous device monitor
 has not stopped, the engine keeps its handle and refuses to start a second
 monitor. A late initialization cannot publish a stale device list.
+During [audio backend changes](agents/audio-switching-phase-1-5.md), the
+native worker can keep PipeWire discovery running without holding capture.
+It checks the daemon cookie before reuse and matches cached nodes to live
+serials before reseeding, including when a default microphone was unplugged.
 
 An explicit selection that has no live node still fails within the same bound with
 the existing `audio-device-unavailable:` prefix; it never opens another microphone.

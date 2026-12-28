@@ -103,6 +103,48 @@ type MonitorLoop<T> = fn(
 #[cfg(test)]
 mod lifecycle_tests;
 
+mod audio;
+pub use audio::AudioDiscovery;
+
+struct MonitorRequest {
+    config: MonitorConfig,
+    stop: Arc<AtomicBool>,
+    startup: mpsc::SyncSender<Result<(), String>>,
+    done: mpsc::Sender<()>,
+    registry: Arc<Mutex<DeviceRegistry>>,
+    initial: InitialEnumeration,
+}
+
+impl MonitorRequest {
+    fn run<T>(
+        self,
+        build: impl FnOnce(&MonitorConfig) -> Result<T, String>,
+        run: MonitorLoop<T>,
+        release: impl FnOnce(T),
+    ) {
+        match build(&self.config) {
+            Ok(monitor) => {
+                if self.startup.send(Ok(())).is_ok() && !self.stop.load(Ordering::Acquire) {
+                    let sink = lock_recover(&self.registry).sink_handle();
+                    run(
+                        &monitor,
+                        &self.registry,
+                        sink.as_ref(),
+                        &self.config,
+                        &self.stop,
+                        &self.initial,
+                    );
+                }
+                release(monitor);
+            }
+            Err(error) => {
+                let _ = self.startup.send(Err(error));
+            }
+        }
+        let _ = self.done.send(());
+    }
+}
+
 /// The worker owns the native monitor through final release.
 pub struct DeviceMonitor {
     stop: Arc<AtomicBool>,
@@ -143,7 +185,7 @@ impl DeviceMonitor {
         config: MonitorConfig,
     ) -> Result<Self, String> {
         Self::spawn_with(registry, config, build_monitor, run_loop, |monitor| {
-            monitor.stop();
+            monitor.native.stop();
         })
     }
 
@@ -154,47 +196,40 @@ impl DeviceMonitor {
         run: MonitorLoop<T>,
         release: impl FnOnce(T) + Send + 'static,
     ) -> Result<Self, String> {
+        let (handle, request) = Self::request(registry, config);
+        thread::Builder::new()
+            .name("cerastream-devmon".to_string())
+            .spawn(move || request.run(build, run, release))
+            .map_err(|e| format!("spawn device-monitor thread: {e}"))?;
+        Ok(handle)
+    }
+
+    fn request(
+        registry: Arc<Mutex<DeviceRegistry>>,
+        config: MonitorConfig,
+    ) -> (Self, MonitorRequest) {
         let stop = Arc::new(AtomicBool::new(false));
         // Rendezvous: a worker arriving after timeout cannot enter run_loop.
         let (init_tx, startup) = mpsc::sync_channel(0);
         let (done, released) = mpsc::channel();
         let initial = InitialEnumeration::new();
 
-        let worker_reg = Arc::clone(&registry);
-        let worker_stop = Arc::clone(&stop);
-        let worker_initial = initial.clone();
-        thread::Builder::new()
-            .name("cerastream-devmon".to_string())
-            .spawn(move || {
-                match build(&config) {
-                    Ok(monitor) => {
-                        if init_tx.send(Ok(())).is_ok() && !worker_stop.load(Ordering::Acquire) {
-                            let sink = lock_recover(&worker_reg).sink_handle();
-                            run(
-                                &monitor,
-                                &worker_reg,
-                                sink.as_ref(),
-                                &config,
-                                &worker_stop,
-                                &worker_initial,
-                            );
-                        }
-                        release(monitor);
-                    }
-                    Err(error) => {
-                        let _ = init_tx.send(Err(error));
-                    }
-                }
-                let _ = done.send(());
-            })
-            .map_err(|e| format!("spawn device-monitor thread: {e}"))?;
-        Ok(Self {
+        let request = MonitorRequest {
+            config,
+            stop: Arc::clone(&stop),
+            startup: init_tx,
+            done,
+            registry: Arc::clone(&registry),
+            initial: initial.clone(),
+        };
+        let handle = Self {
             stop,
             startup: Some(Mutex::new(startup)),
             released: Some(Mutex::new(released)),
             registry,
             initial,
-        })
+        };
+        (handle, request)
     }
 
     /// Authorize discovery once, within the caller's remaining launch budget.
@@ -267,7 +302,12 @@ impl Drop for DeviceMonitor {
     }
 }
 
-fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
+struct NativeMonitor {
+    native: gst::DeviceMonitor,
+    live: Option<audio::Snapshot>,
+}
+
+fn build_monitor(config: &MonitorConfig) -> Result<NativeMonitor, String> {
     gst::init().map_err(|e| format!("gst init: {e}"))?;
     let monitor = gst::DeviceMonitor::new();
     monitor.set_show_all_devices(true);
@@ -284,7 +324,10 @@ fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
     monitor
         .start()
         .map_err(|e| format!("device monitor start: {e}"))?;
-    Ok(monitor)
+    Ok(NativeMonitor {
+        native: monitor,
+        live: None,
+    })
 }
 
 /// Lock the registry, recovering the guard if the mutex was poisoned by a panic
@@ -314,20 +357,25 @@ pub(super) fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T
 }
 
 fn run_loop(
-    monitor: &gst::DeviceMonitor,
+    monitor: &NativeMonitor,
     registry: &Mutex<DeviceRegistry>,
     sink: &dyn EventSink,
     config: &MonitorConfig,
     stop: &AtomicBool,
     initial: &InitialEnumeration,
 ) {
-    for device in monitor.devices() {
+    for device in monitor.native.devices() {
         if stop.load(Ordering::Acquire) {
             return;
         }
         if let Some(discovered) =
             convert_guarded("to_discovered", || to_discovered(&device, config))
         {
+            if let Some(live) = &monitor.live {
+                if !live.contains(&discovered) {
+                    continue;
+                }
+            }
             let mut registry = lock_recover(registry);
             if stop.load(Ordering::Acquire) {
                 return;
@@ -337,7 +385,7 @@ fn run_loop(
     }
     let seed_settles_at = initial.seed_settles_at(lock_recover(registry).debounce());
 
-    let bus = monitor.bus();
+    let bus = monitor.native.bus();
     let timeout = gst::ClockTime::from_mseconds(config.poll_interval.as_millis() as u64);
     let mut alsa = AlsaHotplug::new();
 

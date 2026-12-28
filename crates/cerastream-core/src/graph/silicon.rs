@@ -15,7 +15,9 @@ pub const RK3588_PIXEL_FACTORIES: &[&str] = &[
     "mpph265enc",
     "tee",
     "queue",
+    "bin",
     "capsfilter",
+    "capssetter",
     "identity",
     "videorate",
     "fallbackswitch",
@@ -225,6 +227,28 @@ mod tests {
             banned.is_locked_state(),
             "rejected dynamic element cannot stream"
         );
+    }
+
+    #[test]
+    fn a_bin_cannot_hide_a_software_pixel_converter() {
+        use gstreamer::prelude::*;
+
+        gstreamer::init().expect("GStreamer init");
+        let pipeline = gstreamer::Pipeline::new();
+        let audit = Rk3588PipelineAudit::install(&pipeline);
+        let bin = gstreamer::Bin::new();
+        let converter = gstreamer::ElementFactory::make("videoconvert")
+            .build()
+            .expect("videoconvert fixture");
+        bin.add(&converter).expect("nest converter");
+        pipeline.add(&bin).expect("attach bin");
+
+        assert!(!bin.is_locked_state());
+        assert!(converter.is_locked_state());
+        assert!(matches!(
+            audit.violation(),
+            Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "videoconvert"
+        ));
     }
 
     #[test]

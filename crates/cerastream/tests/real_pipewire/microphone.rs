@@ -12,7 +12,7 @@ use super::child::OwnedChild;
 use super::session::{self, Fixture};
 use super::{engine_capture, Pipeline};
 
-const MICROPHONE: &str = "alsa_input.usb-microphone";
+pub(super) const MICROPHONE: &str = "alsa_input.usb-microphone";
 
 /// The session's own source is the other microphone, and the default input.
 #[test]
@@ -84,7 +84,7 @@ fn next(outcomes: &Receiver<Outcome>) -> Outcome {
 }
 
 /// The microphone lives as long as the client that owns it.
-fn plug_in() -> (OwnedChild, UnixStream) {
+pub(super) fn plug_in() -> (OwnedChild, UnixStream) {
     let (mut commands, input) = UnixStream::pair().expect("microphone command stream");
     let microphone = OwnedChild::spawn(
         "microphone",
