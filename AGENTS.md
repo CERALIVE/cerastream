@@ -36,7 +36,7 @@ echoed requests or standby clamps.
 ## STRUCTURE
 - `crates/`: engine, core, HAL, IPC, transport and shared types
 - `crates/cerastream-ipc/tests/fixtures/ipc/` (IPC corpus)
-- `ci/`: suite pins and cross-build tooling
+- `ci/`: suite pins, cross-builds, device SRT tests
 - `packaging/`: device package contracts
 - `scripts/`: ownership, LOC and template gates
 - `tests/`: integration, boot and hardware drills

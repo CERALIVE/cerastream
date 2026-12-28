@@ -26,3 +26,24 @@ Use `CERASTREAM_E2E_SECS=5` for PR-fast soaks; unset it for release-full.
 Only the disposable Rust test slices set `CERASTREAM_CI_HOTPLUG=1` with `CI=true`.
 They install v4l2loopback and configure udev before the test loads the camera
 and unloads it to verify removal. Missing prerequisites fail the CI run.
+
+### Device SRT
+
+The `ceralive-srt` job uses a separate runner and Cargo cache. It installs
+the [pinned package](../../ci/cross/README.md), which replaces the distribution
+runtime and supplies its own tools. Do not install it on a development host.
+
+`ci/ceralive_srt.py` checks a second download against the same package checksum.
+It compares the resolved path and SHA-256 of each loaded SRT library with that
+package, first during tool, plugin and test discovery, then during execution.
+It runs the default transport tests, including the ignored cadence and loopback
+cases, and the engine's retry, standby, return-output and stop-tail tests.
+
+Offline checks without installation:
+
+```bash
+bash tests/ci/srt-installer-entrypoint.sh
+bash tests/ci/srt-provenance-contract.sh
+python3 tests/ci/ceralive-srt-contract.py
+python3 tests/ci/ci-summary-contract.py
+```
