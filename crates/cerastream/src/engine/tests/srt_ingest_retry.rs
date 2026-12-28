@@ -3,6 +3,7 @@
 //! The on-device gateway refuses a reader at once while nobody publishes. The
 //! listener here refuses the same way, over a real SRT handshake.
 
+use std::io::Write;
 use std::net::UdpSocket;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -23,6 +24,13 @@ const BOUND: Duration = Duration::from_secs(30);
 /// Outlasts `BOUND`, so only a release can end it inside a test.
 const HELD: Duration = Duration::from_secs(120);
 
+// Write through libtest's capture so a native crash cannot erase the last phase.
+fn phase(label: &str) {
+    if std::env::var_os("CERASTREAM_READER_DIAGNOSTIC").is_some() {
+        let _ = writeln!(std::io::stderr().lock(), "reader-phase: {label}");
+    }
+}
+
 fn element(factory: &str) -> gst::Element {
     gst::ElementFactory::make(factory).build().unwrap()
 }
@@ -32,19 +40,22 @@ fn element(factory: &str) -> gst::Element {
 struct Stopped {
     graph: gst::Pipeline,
     _gone: Gone,
+    role: &'static str,
 }
 
 impl Stopped {
-    fn new() -> Self {
+    fn new(role: &'static str) -> Self {
         let graph = gst::Pipeline::new();
         let _gone = Gone::watch(&graph);
-        Self { graph, _gone }
+        Self { graph, _gone, role }
     }
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
+        phase(self.role);
         let _ = self.graph.set_state(gst::State::Null);
+        phase("NULL request returned");
     }
 }
 
@@ -66,6 +77,7 @@ impl Drop for Gone {
         let released = self.0.recv_timeout(BOUND);
         if !std::thread::panicking() {
             released.expect("the graph was never released");
+            phase("graph released");
         }
     }
 }
@@ -87,6 +99,7 @@ impl Listener {
     }
 
     fn try_refusing(refuse: usize) -> Option<Self> {
+        phase("listener setup");
         let port = UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -98,6 +111,7 @@ impl Listener {
         let (caller, callers) = mpsc::channel();
         let seen = Mutex::new(Vec::new());
         source.connect("caller-connecting", false, move |args| {
+            phase("listener caller-connecting");
             assert_eq!(args[2].get::<&str>().unwrap(), "read:publish/live");
             // SRT can ask twice about one attempt. Each attempt has its own port.
             let port = args[1]
@@ -119,11 +133,13 @@ impl Listener {
             None
         });
         let sink = element("fakesink");
-        let pipeline = Stopped::new();
+        let pipeline = Stopped::new("listener NULL request");
         pipeline.graph.add_many([&source, &sink]).unwrap();
         source.link(&sink).unwrap();
         // READY to PAUSED binds the port before this returns.
+        phase("listener PLAYING request");
         pipeline.graph.set_state(gst::State::Playing).ok()?;
+        phase("listener PLAYING request returned");
         Some(Self {
             port,
             callers,
@@ -140,7 +156,7 @@ impl Listener {
 }
 
 fn production_leg(kind: &InputKind) -> Stopped {
-    let pipeline = Stopped::new();
+    let pipeline = Stopped::new("network leg NULL request");
     let (switch, mux, sink) = (
         element("fallbackswitch"),
         element("mpegtsmux"),
@@ -169,22 +185,27 @@ fn production_leg(kind: &InputKind) -> Stopped {
 }
 
 fn held_reader(listener: &Listener) -> (Stopped, PacedReader, gst::Element) {
+    phase("caller setup");
     let source = srt_source(listener.port).unwrap();
     let reader = PacedReader::wrap(&source, HELD).unwrap();
     let sink = element("appsink");
     sink.set_property("async", false);
-    let pipeline = Stopped::new();
+    let pipeline = Stopped::new("caller NULL request");
     pipeline
         .graph
         .add_many([reader.upcast_ref::<gst::Element>(), &sink])
         .unwrap();
     reader.link(&sink).unwrap();
+    phase("caller PLAYING request");
     pipeline.graph.set_state(gst::State::Playing).unwrap();
+    phase("caller PLAYING request returned");
     listener.next_caller();
+    phase("first dial observed");
     assert!(
         reader.wait_parked(BOUND),
         "the reader never reached its wait"
     );
+    phase("caller parked");
     (pipeline, reader, sink)
 }
 
@@ -237,14 +258,17 @@ fn refused_reader_attaches_by_itself_once_admitted() {
 
 #[test]
 fn held_reader_does_not_dial_until_released() {
+    phase("test entered");
     let listener = Listener::refusing(usize::MAX);
     let (_pipeline, reader, _) = held_reader(&listener);
     assert!(
         listener.callers.try_recv().is_err(),
         "the reader dialed again before its wait"
     );
+    phase("release caller");
     reader.release();
     listener.next_caller();
+    phase("redial observed");
 }
 
 #[test]

@@ -179,6 +179,8 @@ scripts/check_unwrap_audit.sh  # cfg(test)-aware production unwrap gate
 Platform prerequisites, test runners, soak settings and release packaging are in
 [docs/agents/build.md](docs/agents/build.md). The full gate list that CI runs is in
 [docs/agents/commands.md](docs/agents/commands.md).
+The [device SRT job](docs/agents/commands.md#device-srt) checks transport and
+engine tests against the release package alongside the distribution library job.
 
 ## Run
 

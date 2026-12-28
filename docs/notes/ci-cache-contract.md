@@ -8,13 +8,14 @@ can make a restored artifact unsafe or stale.
 | Workflow surface | Cache | Key inputs | Required paths or mode |
 |---|---|---|---|
 | `ci.yml` `ceraui-client-live` | Bun install store | runner OS + `.ceraui-src/bun.lock` | `~/.bun/install/cache` |
-| `ci.yml` Rust jobs | Cargo and compiled targets | runner OS + job role + `Cargo.lock` | `~/.cargo/registry`, `~/.cargo/git`, `target/` |
+| `ci.yml` Ubuntu Rust jobs | Cargo and compiled targets | runner OS + job role + `Cargo.lock` | `~/.cargo/registry`, `~/.cargo/git`, `target/` |
+| `ci.yml` `ceralive-srt` | Separate Debian Cargo and fallbackswitch caches | runner OS, job role, device suite, architecture, compiler fingerprint and `target-suite.env`; Cargo also includes `Cargo.lock` and the SRT pin and installer | `~/.cargo/registry`, `~/.cargo/git`, `target/`; plugin target `/tmp/gst-plugins-rs-target` |
 | `ci.yml` aarch64 cross-build | Docker layers | BuildKit GHA backend | `--cache-from type=gha`, `--cache-to type=gha,mode=max` |
-| `ci.yml` fallbackswitch plugin | Plugin build target | runner OS + hash of `ci/cross/target-suite.env` | `/tmp/gst-plugins-rs-target` |
+| `ci.yml` Ubuntu fallbackswitch plugin | Plugin build target | runner OS + hash of `ci/cross/target-suite.env` | `/tmp/gst-plugins-rs-target` |
 | `publish-release.yml` build matrix | Compressed Cargo dependency stores and reusable release targets | runner OS + **target suite** + arch + Rust compiler fingerprint + `Cargo.lock` + CeraLive SRT pin/installer inputs + gst-plugins-rs tag and immutable commit | `~/.cargo/registry/cache`, `~/.cargo/git/db`; selected workspace/plugin release dependency subdirectories |
 
 The CI plugin cache speeds up compilation but does not cache the source checkout.
-The Rust and generic boot jobs still clone from the authoritative upstream. The
+The Rust, device SRT and generic boot jobs clone from the authoritative upstream. The
 shared build script retries an HTTP 500, 502, 503 or 504 twice (after 2 and 4
 seconds); exhausted retries, other clone errors (including every 4xx), a mismatched
 pin, and an unloadable plugin all fail the job. `bash tests/ci/fallbackswitch-fetch-contract.sh` exercises the clone
@@ -129,3 +130,6 @@ dependency is red. A skipped one is red when `changes` reported code and green o
 documentation-only change. It also pins `if: always()`, a `needs:` list naming every
 other job, and the step's two inputs. It needs PyYAML, runs through
 `workflow-cache-contract.sh`, and the mutation harness copies it into every case.
+It also checks the device job independently of that job's own steps. It runs
+the suite resolver on valid and malformed inputs, exercises the GStreamer
+version guard with mixed package versions, and rejects host cache fallbacks.

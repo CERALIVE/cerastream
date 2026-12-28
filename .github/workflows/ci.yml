@@ -45,6 +45,7 @@ jobs:
       # The filter runs on pull requests only. On a push the step is skipped and
       # the fallback keeps `code` true, so `main` keeps its full coverage.
       code: ${{ steps.filter.outputs.code || 'true' }}
+      suite: ${{ steps.suite.outputs.suite }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,6 +65,25 @@ jobs:
               - '!LICENSE*'
               - '!.github/ISSUE_TEMPLATE/**'
               - '!.github/PULL_REQUEST_TEMPLATE.md'
+
+      # GitHub selects the job image before its first step. Read the pin as
+      # data here, without sourcing pull-request code in change detection.
+      - name: Resolve the device suite
+        id: suite
+        run: |
+          set -euo pipefail
+          LC_ALL=C awk -F= '
+            /^[[:space:]]*(#|$)/ { next }
+            !/^[A-Z][A-Z0-9_]*=[A-Za-z0-9._+-]+$/ || seen[$1]++ { bad = 1 }
+            $1 == "TARGET_SUITE" { suite = $2 }
+            END {
+              if (bad || suite !~ /^[a-z][a-z0-9]*$/) {
+                print "Expected one Debian codename in ci/cross/target-suite.env" > "/dev/stderr"
+                exit 1
+              }
+              print "suite=" suite
+            }
+          ' ci/cross/target-suite.env >> "$GITHUB_OUTPUT"
 
   contracts:
     name: Workflow and package contracts
@@ -273,6 +293,125 @@ jobs:
           cargo clippy -p cerastream-core --features webrtc --all-targets -- -D warnings
           cargo nextest run -p cerastream-core --features webrtc --profile ci \
             -E 'binary(webrtc_live) | binary(webrtc_ws_lifecycle) | binary(webrtc_ws_apply) | binary(webrtc_ws_omitted_preview) | binary(webrtc_signaling) | binary(preview_ws) | test(preview::server::webrtc_tests)'
+
+  ceralive-srt:
+    name: Transport and engine with device SRT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    container:
+      image: debian:${{ needs.changes.outputs.suite }}-slim
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_WARNINGS: deny
+      RUST_BACKTRACE: short
+    steps:
+      # Install Git before checkout so it cannot fall back to a source tarball.
+      - name: Bootstrap the native Debian container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git tar gzip xz-utils zstd
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify checkout and device suite
+        run: |
+          set -euo pipefail
+          GIT_MASTER=1 git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(GIT_MASTER=1 git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          source ci/cross/target-suite-lib.sh
+          suite="$(target_suite_declared TARGET_SUITE)"
+          grep -Fxq ID=debian /etc/os-release
+          grep -Fxq "VERSION_CODENAME=$suite" /etc/os-release
+          test "$(dpkg --print-architecture)" = amd64
+
+      - name: Check installer entry point
+        run: bash tests/ci/srt-installer-entrypoint.sh
+
+      # The device package owns the SRT headers, tools and GnuTLS runtime.
+      - name: Install GStreamer and test dependencies
+        run: |
+          apt-get install -y --no-install-recommends \
+            build-essential binutils clang libclang-dev pkg-config libssl-dev \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev libgnutls28-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
+            gstreamer1.0-pipewire gstreamer1.0-x gstreamer1.0-alsa gstreamer1.0-libav \
+            ffmpeg python3 python3-yaml gdb
+
+      - name: Check SRT contracts
+        run: |
+          bash tests/ci/srt-provenance-contract.sh
+          python3 tests/ci/ceralive-srt-contract.py
+
+      - name: Install pinned CeraLive SRT
+        run: ci/cross/install-ceralive-srt.sh amd64
+
+      - name: Identify reader runtime for native stack offsets
+        run: |
+          set -euo pipefail
+          source ci/cross/target-suite-lib.sh
+          minor="$(target_suite_declared GST_RUNTIME_MINOR)"
+          [[ "$minor" =~ ^[0-9]+\.[0-9]+$ ]]
+          for package in libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-plugins-bad; do
+            version="$(dpkg-query -W -f='${Version}' "$package")"
+            [[ "$version" == "$minor".* ]] || { echo "$package $version: expected $minor.x" >&2; exit 1; }
+          done
+          dpkg-query -W libgstreamer1.0-0 gstreamer1.0-plugins-bad libsrt1.5-ceralive gdb
+          lib=/usr/lib/x86_64-linux-gnu
+          for file in "$lib/gstreamer-1.0/libgstsrt.so" "$lib/libsrt.so.1.5"; do
+            sha256sum "$file"
+            readelf -n "$file" | awk '/Build ID:/ {print}'
+          done
+
+      - name: Fetch the reference package for runtime comparison
+        run: |
+          source ci/cross/ceralive-srt.env
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/srt.deb" \
+            "${CERALIVE_SRT_REPOSITORY%.git}/releases/download/${CERALIVE_SRT_TAG//+/%2B}/libsrt1.5-ceralive_${CERALIVE_SRT_VERSION//+/%2B}_amd64.deb"
+
+      - name: Install Rust toolchain
+        id: rust_toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cargo --version
+          rustc -Vv
+          fingerprint="$(rustc -Vv | sha256sum | cut -d' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-ceralive-srt-debian-${{ needs.changes.outputs.suite }}-${{ runner.arch }}-${{ steps.rust_toolchain.outputs.fingerprint }}-${{ hashFiles('**/Cargo.lock', 'ci/cross/target-suite.env', 'ci/cross/ceralive-srt.env', 'ci/cross/install-ceralive-srt.sh') }}
+
+      - name: Cache fallbackswitch plugin build
+        uses: actions/cache@v6
+        with:
+          path: /tmp/gst-plugins-rs-target
+          key: gst-plugins-rs-${{ runner.os }}-ceralive-srt-debian-${{ needs.changes.outputs.suite }}-${{ runner.arch }}-${{ steps.rust_toolchain.outputs.fingerprint }}-${{ hashFiles('ci/cross/target-suite.env') }}
+
+      - name: Build fallbackswitch plugin
+        run: ci/build-fallbackswitch.sh
+
+      - name: Verify loaded SRT and run transport and engine tests
+        run: python3 ci/ceralive_srt.py "$RUNNER_TEMP/srt.deb"
 
   loc-gate:
     name: Pure-LOC gate + debt register + counter fixtures
@@ -570,6 +709,7 @@ jobs:
       - changes
       - contracts
       - rust
+      - ceralive-srt
       - loc-gate
       - ceraui-client-live
       - cross-aarch64

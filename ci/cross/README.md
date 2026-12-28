@@ -38,6 +38,10 @@ ARG, and that script is the only supported way to build the image.
 and per-architecture package checksums. [`install-ceralive-srt.sh`](install-ceralive-srt.sh)
 verifies the tag target and package digest before installation. The release workflow
 uses the same installer, so native release and cross builds share one provenance source.
+When updating the pin, check both packages. `dpkg-query` must report the full
+package version (`1.5.7+ceralive.2`), while `pkg-config --modversion srt` must
+report the library version (`1.5.7`) from each package's `srt.pc`.
+
 Run `bash tests/ci/srt-provenance-contract.sh` from the repository root with
 `python3-yaml` installed. The verifier parses the release workflow and checks that
 the single SRT install command uses quoted `"${ARCH}"` and binds `ARCH` to
