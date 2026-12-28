@@ -29,9 +29,19 @@ and unloads it to verify removal. Missing prerequisites fail the CI run.
 
 ### Device SRT
 
-The `ceralive-srt` job uses a separate runner and Cargo cache. It installs
-the [pinned package](../../ci/cross/README.md), which replaces the distribution
+The required `ceralive-srt` job builds and runs the tests on native amd64 in
+the device's Debian suite. `changes` reads `TARGET_SUITE` from
+[`target-suite.env`](../../ci/cross/target-suite.env) before GitHub selects
+the container. The job checks the checkout SHA, Debian codename, architecture
+and GStreamer core, base and plugin versions. The ordinary Rust jobs still
+exercise the Ubuntu distribution packages.
+
+The [pinned SRT package](../../ci/cross/README.md) replaces the distribution
 runtime and supplies its own tools. Do not install it on a development host.
+The suite matters: the device plugin registers the listener callback before
+listening, as the pinned library requires. The job traces the held-reader
+case on its first execution with GDB, without extra container privileges.
+Missing debugger evidence or a failing test fails the job.
 
 `ci/ceralive_srt.py` checks a second download against the same package checksum.
 It compares the resolved path and SHA-256 of each loaded SRT library with that
