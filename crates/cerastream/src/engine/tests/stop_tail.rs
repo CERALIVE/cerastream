@@ -1,5 +1,5 @@
-//! The stop tail — the three bounded drains that make a teardown end on an
-//! access-unit boundary instead of wherever the unwind happened to land.
+//! The three bounded drains aim to end on an access-unit boundary when
+//! send admission stays open.
 //!
 //! What is provable WITHOUT hardware, and is proven here: that EOS actually
 //! travels the graph and reaches the program sink before anything is torn down,
@@ -206,6 +206,37 @@ fn the_ring_drain_waits_for_the_queued_tail_and_returns_when_it_is_gone() {
         "the drain must have actually waited for the tail (took {elapsed:?})"
     );
     assert!(elapsed < Duration::from_millis(DRAIN_RING_MS));
+}
+
+#[test]
+fn a_finished_worker_with_backlog_cannot_complete_the_drain() {
+    let handles = EgressHandles::for_session(2_000, 6_000_000);
+    handles.ring.push(&[0; 512], 0);
+    handles.finished.store(true, Ordering::Release);
+
+    assert_eq!(
+        drain_egress_ring(&handles, Duration::ZERO),
+        DrainOutcome::Skipped("worker exited with backlog")
+    );
+    assert_eq!(handles.ring.stats().backlog_chunks, 1);
+}
+
+#[test]
+fn a_finished_worker_with_no_unsent_chunks_completes_the_drain() {
+    let handles = EgressHandles::for_session(2_000, 6_000_000);
+    handles.ring.push(&[0; 512], 0);
+    let pending = handles
+        .ring
+        .next_unsent(&mut Vec::new(), Duration::ZERO)
+        .unwrap();
+    handles.ring.commit_sent(pending.seq);
+    handles.finished.store(true, Ordering::Release);
+
+    assert_eq!(handles.ring.stats().retained_chunks, 1);
+    assert_eq!(
+        drain_egress_ring(&handles, Duration::ZERO),
+        DrainOutcome::Complete
+    );
 }
 
 #[test]

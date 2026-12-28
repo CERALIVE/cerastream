@@ -93,7 +93,11 @@ ended mid-AU before the change and 0 of 20 after, across both codecs; the cost i
 136–304 ms of EOS flush, which is the encoder handing back frames that were
 previously discarded (delivered media per stop rose 82–107 ms), and the
 `change-config` transaction stayed at 47 % of the 1.991 s live-switch reference.
-Each teardown logs one `teardown: stop tail eos=…/ring=…/sndbuf=…` line. See
+In the `teardown: stop tail` log, `ring=worker exited with backlog` means
+teardown found unsent chunks in RAM when it checked the ring after the worker
+finished. The mux can queue the tail after worker exit. `ring=complete` means only
+that no unsent chunks remained there. Neither result proves that a recording
+ends on a complete picture or audio frame. See
 [Stop tail](agents/the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-202.md#the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-2026-09-19-exists--rock-5b-ab).
 
 **Robustness fixes (2026-06-19):** the transport layer and engine received five hardening
@@ -127,8 +131,9 @@ The board was restored after validation. See the
 [recovery policy and regression evidence](notes/egress-reconnect-recovery.md).
 
 **Stop during reconnect:** retiring a stream cancels pending SRT/SRTLA retries
-without waiting for an unanswered handshake. A healthy connection can still send
-the final media, and Start still waits for capture release.
+without waiting for an unanswered handshake. A client Stop can still drain
+on a healthy link. An accepted operator Stop lets an admitted send finish
+but blocks the next one. Start still waits for capture release.
 See [session retirement](notes/session-retirement.md#retiring-during-reconnect)
 for the remaining reasons Stop can wait.
 

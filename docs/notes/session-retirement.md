@@ -205,7 +205,7 @@ never held across native calls. Already-published sockets still use the existing
 reaper. The initial Start handshake and the healthy EOS, ring and send-buffer
 drains are unchanged.
 
-If a replacement is already usable when Stop takes the session, its own egress
+If sends are still allowed and a replacement is usable when Stop takes the session, its egress
 worker keeps the success for the final send. It cannot write back live state or
 announce a resumed stream. The existing 150 ms ring drain does not skip a down
 link while that result is in flight. The publish-wins regression holds this
@@ -225,7 +225,10 @@ only once the egress worker has finished applying its reconnect result:
 | Cancellation or failure not yet applied | Wait for the worker to settle the result, within the same budget. |
 | Link reported down, original socket still sending without a disk spool | Keep the usual 150 ms ring drain. The worker holds `reconnect_in_flight` while waiting for peer feedback. |
 | Cancellation or failure applied, link down with no send or recovery in flight, or retry window spent | Stop waiting. No usable sender or unresolved rewind remains. |
-| Egress worker already exited, or ring-drain deadline elapsed | Stop waiting regardless of the backlog. The existing release fence still applies. |
+| Egress worker already exited | Return immediately. Log `ring=complete` with no unsent chunks, otherwise `ring=worker exited with backlog`. |
+| Ring-drain deadline elapsed while still waiting | Log `ring=TIMEOUT`. |
+
+These results describe the ring only. Release still requires the worker to join.
 
 Without a disk spool, each SRT send waits at most 250 ms on a full buffer.
 The worker stops retrying without requesting reconnect when Stop ends
