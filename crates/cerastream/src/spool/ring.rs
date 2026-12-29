@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const LEN_PREFIX: u64 = 4;
@@ -47,6 +47,8 @@ pub(super) struct Ring {
     read_offset: u64,
     reader: Option<(u64, File)>,
     boundary: DrainBoundary,
+    /// Loss after all readable records, including any pending retry.
+    pub(super) tail_gap: bool,
     /// The exclusive worker can have at most one partially sent record.
     /// Keep it independent of segment eviction while the link is down.
     pub(super) retry: Option<Vec<u8>>,
@@ -89,12 +91,19 @@ impl Ring {
             read_offset: 0,
             reader: None,
             boundary: DrainBoundary::BeforeFirst,
+            tail_gap: false,
             retry: None,
         })
     }
 
     pub(super) fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    pub(super) fn gap_at_handover(&self) -> bool {
+        // Only the front segment has a consumed prefix. The active file
+        // still counts against the disk budget even after its last read.
+        self.tail_gap || self.retry.is_some() || self.total_bytes > self.read_offset
     }
 
     pub(super) fn record_len(payload: &[u8]) -> u64 {
@@ -110,13 +119,21 @@ impl Ring {
         })?;
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "spool chunk too large"))?;
-        writer.write_all(&len.to_le_bytes())?;
-        writer.write_all(payload)?;
-        writer.flush()?;
-        let added = Self::record_len(payload);
         let segment = self.segments.back_mut().ok_or_else(|| {
             io::Error::other("active spool segment missing after writer initialization")
         })?;
+        // A partial write advances the file cursor without committing the
+        // record. Always restart at the indexed end, even if truncation fails.
+        let offset = segment.bytes;
+        let result = writer
+            .write_all_at(&len.to_le_bytes(), offset)
+            .and_then(|()| writer.write_all_at(payload, offset + LEN_PREFIX))
+            .and_then(|()| writer.flush());
+        if let Err(error) = result {
+            writer.set_len(offset)?;
+            return Err(error);
+        }
+        let added = Self::record_len(payload);
         if gap {
             segment.gaps.push_back(segment.bytes);
         }
@@ -184,6 +201,9 @@ impl Ring {
     }
 
     pub(super) fn discard(&mut self) {
+        // A failed read abandons unread media. Preserve the boundary even
+        // after the last segment is gone, until the worker hands it to RAM.
+        self.tail_gap = true;
         self.retry = None;
         self.boundary = DrainBoundary::BeforeFirst;
         self.writer = None;
@@ -243,4 +263,21 @@ impl Ring {
     pub(super) fn segment_count(&self) -> usize {
         self.segments.len()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_append_cannot_splice_the_next_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ring = Ring::open(dir.path().into(), 4096).unwrap();
+    ring.append(b"older", false).unwrap();
+    // State after a short write of a length and only part of its payload.
+    let writer = ring.writer.as_mut().unwrap();
+    writer.seek(SeekFrom::End(0)).unwrap();
+    writer.write_all(&5u32.to_le_bytes()).unwrap();
+    writer.write_all(b"bad").unwrap();
+    ring.append(b"later", true).unwrap();
+    assert_eq!(ring.drain().unwrap(), Some((b"older".to_vec(), false)));
+    assert_eq!(ring.drain().unwrap(), Some((b"later".to_vec(), true)));
+    assert_eq!(ring.drain().unwrap(), None);
 }

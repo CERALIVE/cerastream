@@ -86,7 +86,7 @@ impl EgressCtx {
     pub(super) fn send_media(
         &self,
         transport: &dyn Transport,
-        liveness: &FrameLiveness,
+        delivery: (&FrameLiveness, &Mutex<super::mux_continuity::Accepted>),
         payload: &[u8],
         payload_size: usize,
         open: impl Fn() -> bool,
@@ -112,6 +112,8 @@ impl EgressCtx {
         for part in payload.chunks(payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)) {
             let accepted = offer(part)?;
             if accepted > 0 {
+                let (liveness, counters) = delivery;
+                counters.lock().record(&payload[sent..], accepted);
                 liveness.record(self.now_ms());
                 sent += accepted;
             }
@@ -161,6 +163,8 @@ impl EgressCtx {
 /// `Session` invite exactly one of them being forgotten at a construction site.
 #[derive(Clone)]
 pub(crate) struct EgressHandles {
+    pub(super) timeline: super::mux_timeline::Timeline,
+    pub(super) accepted: Arc<Mutex<super::mux_continuity::Accepted>>,
     #[cfg(test)]
     pub(crate) ring_drain_checkpoint: RingDrainCheckpoint,
     #[cfg(test)]
@@ -207,6 +211,8 @@ impl EgressHandles {
     /// Sized for one session from its SRT latency and configured ceiling bitrate.
     pub(crate) fn for_session(srt_latency_ms: u32, max_bitrate_bps: u64) -> Self {
         Self {
+            timeline: Default::default(),
+            accepted: Arc::default(),
             #[cfg(test)]
             ring_drain_checkpoint: Arc::default(),
             #[cfg(test)]
@@ -267,6 +273,7 @@ pub(super) enum Resume {
 
 impl EgressWorker {
     pub(super) fn rewind_after_replacement(&self) {
+        *self.handles.accepted.lock() = Default::default();
         let rewind = resume_rewind_chunks(
             self.handles.snd_buf_pkts.load(Ordering::Relaxed),
             self.latency_ms,
@@ -292,7 +299,7 @@ impl EgressWorker {
             || {
                 let sent = self.ctx.send_media(
                     self.transport.as_ref(),
-                    &self.liveness,
+                    (&self.liveness, &self.handles.accepted),
                     payload,
                     self.payload_size,
                     || {

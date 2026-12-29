@@ -119,6 +119,15 @@ impl DiskSpool {
         self.engaged.load(Ordering::Acquire)
     }
 
+    pub(crate) fn gap_at_handover(&self) -> bool {
+        self.ring.lock().gap_at_handover()
+    }
+
+    /// Called by the sole egress worker when replay returns to live.
+    pub(crate) fn take_tail_gap(&self) -> bool {
+        std::mem::take(&mut self.ring.lock().tail_gap)
+    }
+
     /// Engage (all links down) or disengage (online). [`Self::drain_next`] flips
     /// this back to disengaged itself once the ring catches up.
     pub fn set_engaged(&self, engaged: bool) {
@@ -196,10 +205,12 @@ impl DiskSpool {
         admit: impl Fn() -> bool,
     ) -> io::Result<Option<WriteOutcome>> {
         if budget == 0 {
+            ring.tail_gap = true;
             return Ok(Some(WriteOutcome::DroppedLowSpace));
         }
         let need = Ring::record_len(chunk);
         if need > budget {
+            ring.tail_gap = true;
             return Ok(Some(WriteOutcome::DroppedTooLarge));
         }
         while ring.total_bytes() + need > budget {
@@ -213,7 +224,11 @@ impl DiskSpool {
         if !admit() {
             return Ok(None);
         }
-        ring.append(chunk, gap)?;
+        // Once stored, the record's own offset carries the gap through
+        // replay. A failed append leaves it for the next record instead.
+        let stored = ring.append(chunk, gap || ring.tail_gap);
+        ring.tail_gap = stored.is_err();
+        stored?;
         Ok(Some(WriteOutcome::Accepted))
     }
 }

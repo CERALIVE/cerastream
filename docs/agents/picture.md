@@ -6,7 +6,10 @@ before PLAYING. Until the choice is proved, the switch source admits only
 buffers stamped on that open, not whatever the active property says later.
 This boundary precedes metrics, encoding and the preview split. A previously
 admitted picture can finish after a switch. Neither that picture nor a
-buffer waiting inside the selector can prove the next choice.
+buffer waiting inside the selector can prove the next choice. When a
+camera returns, a queued raw frame at or before the last admitted running
+time cannot replace black at that same instant. Wait for an advancing
+frame before counting it. Do not fill gaps or retime the other tracks.
 
 **Cameras opened through a node [EXISTS, host tests only].** `/dev/videoN`
 names whichever camera has it at that moment. After the transport connects,

@@ -574,6 +574,7 @@ impl Engine {
                 ));
             }
             let selection = session.arm_picture(strict)?;
+            session.egress.timeline.install(&session.pipeline)?;
             if let Some(verified) = &session.mic_release {
                 verified.retain(&session.pipeline);
             }

@@ -4,6 +4,41 @@ Supply a DNS hostname, IPv4 address or IPv6 address. The RIST transport
 adds brackets around IPv6 if needed. Supply the port separately. SRT
 continues to use its own address resolver.
 
+## Retained connection
+
+[EXISTS, host only] A live change can replace the MPEG-TS mux while the
+receiver keeps reading the same connection. `engine/kept_link.rs` hands
+over the last complete packet accepted by the transport for each PID,
+after the old worker joins. This is not an acknowledgement from the player.
+A fresh connection does not inherit this history.
+
+`engine/mux_continuity.rs` gives each continuing PID one fixed counter
+offset on its first packet from the new mux. Payload advances by one,
+wrapping from 15 to 0. Adaptation-only packets hold the previous value.
+New PIDs and null packets keep their counters. Only the low four counter
+bits change in each packet, before the program tap and RAM ring. If the
+first group already contains a PAT and PMT behind early audio, the pair
+goes first without waiting for another group. Media order stays intact.
+Retries and disk replay
+use the adjusted bytes directly.
+
+`engine/mux_timeline.rs` keeps the first playing base on the shared clock.
+Each replacement adds the elapsed base difference to audio and video TIME
+segments at the mux, including late audio. The mux writes PTS, DTS and PCR
+on that timeline. A failed trial and its rollback follow the same rule.
+Source timing, audio delay and preview stay local. Nothing fills a capture
+gap or guarantees regular PCR spacing. A new Start or incompatible graph
+gets a fresh epoch. Reconnecting a running graph replays its original bytes;
+it does not restart that graph's clock.
+
+Later jumps remain jumps. A pending gap or unsent tail at retirement
+passes to the next ring for normal discontinuity marking, even if a whole
+cycle of counters was lost. A short send counts a split packet only once
+its remaining bytes are accepted. A separate replay marker is not media.
+For disk replay, count unread records and any unsent retry suffix, not
+allocated bytes. A fully consumed active file still uses disk space but
+does not signal loss on a retained connection.
+
 ## RAM catch-up window
 
 The RAM ring keeps 2 to 8 seconds of media, based on the configured SRT
@@ -43,6 +78,15 @@ leaves the unaccepted suffix in RAM or starts the configured disk queue
 with that suffix. Overflow evicts the oldest segment. At zero budget the
 spool drops incoming chunks but can still drain.
 
+A refused write leaves one gap at the tail, after older queued media and
+retries. Consecutive refusals share that gap. The next stored record carries
+it in the segment index. If the queue drains first, the live ring takes
+over the announcement. A retained handover also carries a pending gap
+when no record was stored. A failed marker offer does not count as delivery.
+An interrupted append cannot move the next record past the last committed
+byte. A refused RAM push also marks the next accepted chunk, not an older
+one still waiting to be sent.
+
 Trimming an accepted prefix does not move the RAM rewind floor. A replacement
 connection can still replay earlier retained records, then the marked suffix.
 Records already handed to disk stay outside the RAM replay window.
@@ -69,7 +113,9 @@ between records, not during a blocking send. There is no chunk quota.
 `drain_tick` is test-only. The spool disengages under lock when caught up.
 On a failed or short write, the worker retains one unsent record suffix in
 memory and retries it before reading the next record. A disk read error
-instead discards the entire queue before live output resumes.
+instead discards the entire queue and marks the first subsequent live
+payload, even if a new graph takes the connection before that payload.
+The marker at the start of replay cannot announce this later loss.
 Once replay starts, eviction of unread records marks the first surviving
 disk record, even if the worker yields after a retry or an ordinary send.
 Retiring a fully consumed segment does not introduce a gap.

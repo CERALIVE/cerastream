@@ -124,6 +124,8 @@ mod memory_cycles;
 mod meter_bridge;
 mod meter_select;
 mod mic_routes;
+mod mux_continuity;
+mod mux_timeline;
 mod network;
 mod passthrough_suspend;
 #[cfg(test)]

@@ -22,6 +22,9 @@ use super::{Engine, Session};
 /// A graph's connection, with what the next graph must share to go on with it.
 pub(super) struct Link {
     transport: Arc<dyn Transport>,
+    timeline: super::mux_timeline::Timeline,
+    accepted: Arc<Mutex<super::mux_continuity::Accepted>>,
+    gap: bool,
     cfg: TransportConfig,
     protocol: RelayProtocol,
     codec: String,
@@ -32,6 +35,10 @@ impl Link {
     pub(super) fn of(session: &Session) -> Self {
         Self {
             transport: Arc::clone(&session.transport),
+            timeline: session.egress.timeline.clone(),
+            accepted: Arc::clone(&session.egress.accepted),
+            gap: session.egress.ring.gap_at_handover()
+                || session.spool.as_ref().is_some_and(|s| s.gap_at_handover()),
             cfg: session.transport_cfg.clone(),
             protocol: session.relay_protocol,
             codec: session.encode_codec.clone(),
@@ -84,6 +91,13 @@ impl KeptLink {
             return false;
         }
         session.transport = link.transport;
+        session.egress.timeline = link.timeline;
+        session.egress.accepted = link.accepted;
+        let phase = session.egress.accepted.lock().handover();
+        phase.install(&session.program_sink);
+        if link.gap {
+            session.egress.ring.inherit_gap();
+        }
         if session.encoder.is_none() {
             // Passthrough paces at what libsrt measures of the camera, not at a rate from before.
             session.transport.set_input_rate_floor(0);

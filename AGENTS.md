@@ -84,6 +84,7 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 - Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager`, because it installs and tests CeraUI's lockfile.
 - No path above this checkout in tracked code, tests or docs; no sibling fixture symlinks.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
+- Keep [program time and counters](docs/EGRESS.md#retained-connection) across retained graph changes. Preserve real gaps.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
 - Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and keep them in `StreamCameras`.
 - Only video rows can fill camera picks or enter camera recovery, even on a shared USB unit.

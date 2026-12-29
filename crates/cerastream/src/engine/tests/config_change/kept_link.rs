@@ -13,6 +13,11 @@ use gstreamer::prelude::*;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::AtomicBool;
 
+#[path = "kept_link/continuity.rs"]
+mod continuity;
+#[path = "kept_link/timeline.rs"]
+mod timeline;
+
 const BOUND: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
