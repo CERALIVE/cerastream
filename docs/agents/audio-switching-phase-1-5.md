@@ -16,9 +16,10 @@ ALSA checks PLAYING without requiring a buffer. A busy retry requires a
 confirmed return to NULL within the probe deadline. Until native release
 is confirmed, do not reopen the device or replace it with silence.
 
-The RK3588 graph audit admits the ALSA clock correction bin and its
-`capssetter`, which adjusts the audio rate before resampling. The audit
-still checks each element inside the bin and rejects software video conversion.
+The RK3588 graph audit admits the ALSA clock correction bin, its `capssetter`,
+which relabels the audio rate, and the in-process `cerastreamdriftresample`
+element, which converts it back. The audit still checks each element inside
+the bin and rejects software video conversion.
 
 **Audio discovery during backend changes [EXISTS].** Both audio backends
 use GStreamer's audio source filter. Once PipeWire has reported devices,

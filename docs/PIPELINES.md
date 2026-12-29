@@ -28,8 +28,9 @@ drift qualification remains separate. Signed pad-offset delay stays unchanged.
 
 The runtime ALSA program leg disables source clock provision and native skew slaving.
 It normalizes to F32LE/48 kHz/stereo, relabels the input rate in integer Hz through
-capssetter, then resamples back to the fixed format before the device/silence switch.
-The program keeps its system clock. Capture PTS is removed before rate adaptation;
+capssetter, then resamples back to the fixed format in the in-process element
+cerastreamdriftresample, before the device/silence switch.
+The program keeps its system clock. Local frame time replaces capture PTS at the new rate;
 output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)
 for the controller, measured limits and separate hardware qualification.
 

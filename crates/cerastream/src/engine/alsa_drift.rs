@@ -8,6 +8,12 @@ use parking_lot::Mutex;
 
 use super::encode::{link, make, property_error};
 
+// Explicit paths: the integration test includes this file from another directory.
+#[path = "alsa_drift/adapter.rs"]
+mod adapter;
+#[path = "alsa_drift/resampler.rs"]
+mod resampler;
+
 struct Drift {
     first_delivery: Option<(gst::ClockTime, gst::ClockTime)>,
     delivered: gst::ClockTime,
@@ -61,6 +67,48 @@ impl Drift {
     }
 }
 
+// Local time of the compensation input: normalized frames at the negotiated
+// rate, not capture time. The compensator ignores it; the continuity test
+// checks it.
+#[derive(Default)]
+struct InputTimeline {
+    next_ns: u64,
+    rate: u64,
+    remainder: u64,
+}
+
+impl InputTimeline {
+    fn stamp(&mut self, pad: &gst::Pad, buffer: &mut gst::BufferRef) -> Option<()> {
+        let caps = pad.current_caps()?;
+        let rate = caps.structure(0)?.get::<i32>("rate").ok()?;
+        let rate = u64::try_from(rate).ok().filter(|r| *r > 0)?;
+        if self.rate != rate {
+            // Carry the fractional nanosecond into the new denominator.
+            self.remainder = (self.remainder * rate).checked_div(self.rate).unwrap_or(0);
+            self.rate = rate;
+        }
+        let frames = u64::try_from(buffer.size() / 8).ok()?;
+        let scaled = frames
+            .checked_mul(1_000_000_000)?
+            .checked_add(self.remainder)?;
+        let duration = scaled / rate;
+        let pts = self.next_ns;
+        self.next_ns = pts.checked_add(duration)?;
+        self.remainder = scaled % rate;
+        buffer.set_pts(gst::ClockTime::from_nseconds(pts));
+        buffer.set_duration(gst::ClockTime::from_nseconds(duration));
+        buffer.set_dts(gst::ClockTime::NONE);
+        Some(())
+    }
+}
+
+/// The element that follows the relabelled rate without resetting its filter.
+pub(super) fn compensator() -> Result<gst::Element, EngineError> {
+    adapter::register()
+        .map_err(|error| EngineError::Internal(format!("register ALSA compensation: {error}")))?;
+    make(adapter::FACTORY)
+}
+
 pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> {
     let bin = gst::Bin::new();
     let convert = make("audioconvert")?;
@@ -80,7 +128,7 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
             .build(),
     )
     .map_err(property_error)?;
-    let compensation = make("audioresample")?;
+    let compensation = compensator()?;
     let output_caps = make("capsfilter")?;
     output_caps
         .set_property_checked("caps", &caps)
@@ -102,15 +150,22 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
+    let timeline = Mutex::new(InputTimeline::default());
+    let weak_adapter = rate.downgrade();
     rate.static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
-        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             if let Some(buffer) = info.buffer_mut() {
-                // Capture-clock PTS is invalid after rate relabelling. The output
-                // owns time; retaining this PTS would trigger resampler flushes.
-                let buffer = buffer.make_mut();
-                buffer.set_pts(gst::ClockTime::NONE);
-                buffer.set_dts(gst::ClockTime::NONE);
+                if timeline.lock().stamp(pad, buffer.make_mut()).is_none() {
+                    if let Some(adapter) = weak_adapter.upgrade() {
+                        gst::element_error!(
+                            adapter,
+                            gst::StreamError::Failed,
+                            ("invalid ALSA compensation input timing")
+                        );
+                    }
+                    return gst::PadProbeReturn::Drop;
+                }
             }
             gst::PadProbeReturn::Ok
         });
@@ -160,8 +215,8 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
         state.1 += frames;
         buffer.set_offset_end(state.1);
         drop(state);
-        // Rate CAPS reset audioresample's timestamp origin. The program timeline
-        // instead follows every frame it actually delivered, including drains.
+        // The compensator sets no timestamps. The program timeline follows every
+        // frame it actually delivered, including the final drain.
         if let Some(adjustment) = adjustment {
             let wanted = (48000.0 * f64::from(adjustment)).round().to_value();
             let wanted = match wanted.transform::<i32>().and_then(|value| {
@@ -209,6 +264,15 @@ mod tests {
         audit
             .violation()
             .expect("audio graph must pass the pixel audit");
+    }
+
+    #[test]
+    fn the_compensator_is_audited_by_its_own_factory() {
+        gst::init().expect("GStreamer init");
+        let compensation = compensator().expect("compensator");
+        let factory = compensation.factory().expect("registered factory");
+        assert_eq!(factory.name(), adapter::FACTORY);
+        cerastream_core::graph::audit_rk3588_factory(&factory.name()).expect("allowed factory");
     }
 
     #[test]

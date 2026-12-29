@@ -47,6 +47,9 @@ signal-hook = "0.4"
 gstreamer = { version = "0.25", features = ["v1_22"] }
 gstreamer-app = { version = "0.25", features = ["v1_22"] }
 gstreamer-base = { version = "0.25", features = ["v1_22"] }
+# The ALSA drift adapter owns a native `GstAudioResampler`. It ships in the same
+# runtime package as the app and video libraries above.
+gstreamer-audio = { version = "0.25", features = ["v1_22"] }
 # `glib` links GIO already. `engine/network/rtmp_line.rs` watches its connections.
 gio-sys = "0.22"
 gstreamer-video = { version = "0.25", features = ["v1_22"] }
@@ -77,7 +80,6 @@ base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = "0.30"
 tokio = { version = "1", features = ["test-util"] }
-gstreamer-audio = { version = "0.25", features = ["v1_22"] }
 gstreamer-check = { version = "0.25", features = ["v1_22"] }
 gstreamer-allocators = { version = "0.25", features = ["v1_22"] }
 # E2E lifecycle test drives the real binary over control.sock with a small blocking

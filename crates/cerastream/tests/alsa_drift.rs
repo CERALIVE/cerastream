@@ -1,7 +1,11 @@
 //! Finite, accelerated four-hour clock-domain test; no wall-clock soak.
 
+#[path = "alsa_drift/adapter.rs"]
+mod adapter;
 #[path = "../src/engine/alsa_drift.rs"]
 mod alsa_drift;
+#[path = "alsa_drift/continuity.rs"]
+mod continuity;
 #[path = "../src/engine/encode/elements.rs"]
 mod encode;
 #[path = "alsa_drift/native_source.rs"]

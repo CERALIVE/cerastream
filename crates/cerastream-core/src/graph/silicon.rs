@@ -44,6 +44,7 @@ pub const RK3588_PIXEL_FACTORIES: &[&str] = &[
     "audioconvert",
     "audiomixer",
     "audioresample",
+    "cerastreamdriftresample",
     "audiorate",
     "audiochannelmix",
     "volume",
