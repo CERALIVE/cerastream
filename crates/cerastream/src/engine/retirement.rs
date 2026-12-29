@@ -420,7 +420,9 @@ impl SessionRetirement {
 
     pub(super) fn cut_in_media(&self) {
         if let Some(media) = &self.media {
-            media.close();
+            // A repeat can cut into a client drain, but cannot revoke or
+            // restart a picture finish already authorized before handoff.
+            media.close_admission();
         }
     }
 
@@ -476,7 +478,9 @@ impl SessionRetirement {
     }
 
     fn fail(&mut self, failure: RetirementFailure) {
-        self.cut_in_media();
+        if let Some(media) = &self.media {
+            media.close();
+        }
         if let Some(native) = &self.native_released {
             native.get_or_init(|| false);
         }

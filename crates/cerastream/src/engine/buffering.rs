@@ -126,7 +126,7 @@ pub(crate) fn drain_step(
                     None
                 };
                 first_packet = false;
-                let Some(sent) = ctx.send_media(
+                let Ok(sent) = ctx.send_media(
                     transport.as_ref(),
                     (&liveness, &egress.accepted),
                     &chunk,

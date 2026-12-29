@@ -68,7 +68,7 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 - MJPEG capture and measurement use listed rates. H.26x uses plugin names or exact intervals.
 - [Capabilities](docs/agents/capability-contract.md), [Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel), [private client](README.md#control-ipc).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
-- Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect).
+- Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect), [operator Stop tail](docs/agents/the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-202.md).
 - [Rule A](docs/agents/docs-discipline-rule-a.md): update affected authoritative docs in the same PR for every behavior or structure change. Review both entries; edit only affected claims, routes or instructions.
 
 ## HARD RULES

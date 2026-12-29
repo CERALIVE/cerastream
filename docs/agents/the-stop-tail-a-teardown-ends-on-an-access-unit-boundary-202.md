@@ -22,9 +22,18 @@ nothing is discarded. See
 [the connection during a live change](../notes/session-retirement.md#the-connection-during-a-live-change).
 
 The drains aim for an access-unit boundary while sends are allowed. A client
-Stop can drain the tail. An accepted operator Stop blocks the next transport
-piece even on a healthy link. The piece already admitted can finish mid-picture
-or mid-audio frame, even if the mux later flushes the rest.
+Stop can drain the tail. An operator Stop closes normal admission immediately.
+An admitted piece may finish. On a settled, healthy SRT or SRTLA graph without
+a disk spool, `engine/egress/picture_tail.rs` may finish only the video unit
+already started on that socket [EXISTS, host tests only]. The local mux takes
+one access unit per video buffer. Follow its video PES start, PID and packet
+counters through the declared length or, for a zero length, up to but never
+including the next start. Filter out other tracks even within one group.
+Never count a marker, failed send or replay as a picture start.
+
+The 100 ms admission window runs from operator acceptance, not from EOS.
+No retry, new socket or new drain stage. An admitted call retains the 250 ms
+socket timeout. Quarantine revokes the exception. See the [IPC contract](../adr/schema.md).
 
 - **The configured tail waits share the teardown budget with the egress join.**
   `the_configured_tail_waits_and_egress_join_fit_the_teardown_budget` verifies

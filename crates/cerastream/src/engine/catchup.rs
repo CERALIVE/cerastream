@@ -358,6 +358,17 @@ impl CatchUpRing {
         }
     }
 
+    /// Operator Stop skipped non-video packets to reach a continuation.
+    /// Do not report this mixed group as fully delivered or replay it.
+    pub(super) fn discard_mixed_tail(&self, seq: u64) {
+        let mut inner = self.inner.lock();
+        if inner.sent_seq == seq {
+            inner.sent_seq += 1;
+            inner.resume_floor_seq = inner.sent_seq;
+            inner.dropped_unsent += 1;
+        }
+    }
+
     /// Trim only this record, not the rewind window. Earlier records may
     /// still be queued on the socket that is about to be replaced.
     pub(crate) fn commit_prefix(&self, seq: u64, accepted: usize) {

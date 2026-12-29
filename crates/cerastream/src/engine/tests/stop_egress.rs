@@ -12,6 +12,35 @@ use crate::engine::start_attempt::LegacyStream;
 
 const BOUND: Duration = Duration::from_secs(5);
 
+#[test]
+fn operator_tail_checks_the_original_deadline_before_each_offer() {
+    gst::init().unwrap();
+    let h = Harness::new(true, None, None);
+    let handles = h.worker().handles;
+    let mut first = ts_chunk(0);
+    first[1] = 0x40;
+    first[4..13].copy_from_slice(&[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0]);
+    h.ring.push(&first, 0);
+    h.ring.push(&ts_chunk(7), 0);
+    h.ring.push(&ts_chunk(14), 0);
+    let link = Arc::downgrade(&h.link);
+    *h.link.on_send.lock() = Some(Box::new(move || {
+        if !handles.sends_closed.load(Ordering::Acquire) {
+            // The second offer succeeds after the original 100 ms window.
+            link.upgrade()
+                .unwrap()
+                .block_sends_for(Duration::from_millis(110));
+            *handles.operator_stop.lock() = Some(Instant::now());
+            handles.sends_closed.store(true, Ordering::Release);
+        }
+        true
+    }));
+    let worker = h.spawn_worker();
+    assert!(join_bounded(worker, &h.finished, BOUND));
+    assert_eq!(h.link.sent(), [first, ts_chunk(7)]);
+    assert!(!h.reconnect_request.load(Ordering::Acquire));
+}
+
 async fn failure_after_match(replay: bool) {
     gst::init().unwrap();
     let dir = tempfile::tempdir().unwrap();
