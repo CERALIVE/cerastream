@@ -28,7 +28,7 @@ libc = "0.2"
 # parking_lot's guard has no poisoning and no Result to unwrap, so the send/stats
 # hot paths (incl. the 20 ms stats loop) stay panic-free. Already resolved
 # transitively in Cargo.lock, so no new transitive cost.
-parking_lot = "0.12"
+parking_lot = "0.13"
 # RTMP(S) egress (Task 26): remux MPEG-TS -> FLV via flvmux + rtmp2sink
 # (gst-plugins-bad); the appsrc feed uses gstreamer-app. Keep gstreamer-rs on
 # 0.25.x, but expose only GStreamer 1.22 APIs to match the device ABI and bundled
@@ -44,7 +44,7 @@ gstreamer-app = { version = "0.25", features = ["v1_22"] }
 # system .so (SONAME libsrt.so.1.5). Explicitly NOT a published SRT crate.
 # Defer 0.73.2: its syn 3 AST is incompatible with prettyplease's syn 2 AST
 # (PR #162). Keep the known-compatible 0.72 line until upstream fixes the pair.
-bindgen = "0.72"
+bindgen = "0.73"
 pkg-config = "0.3"
 
 [dev-dependencies]
