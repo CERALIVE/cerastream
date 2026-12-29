@@ -383,8 +383,8 @@ open budget, meter ownership and recovery cadence remain in place.
 
 The slow controller compares actual delivered frame time with elapsed program
 clock time, filters packet jitter and bounds rate correction to 2000 ppm.
-Nominal capture PTS is invalid after relabelling. The adapter replaces it with
-local time based on the negotiated rate and normalized frame count. Output PTS,
+Capture timestamps no longer match the new rate. The adapter clears PTS and
+DTS before the samples reach `cerastreamdriftresample`. Output PTS,
 duration and offsets follow delivered PCM, including the resampler tail. The
 filter always runs, so the leg reports 0.667 ms of latency. This is not a new
 program clock or a fallback to native skew slaving.

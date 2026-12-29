@@ -182,10 +182,9 @@ latency queries. On the test host it used about 15 microseconds of CPU time per
 10 ms of audio at 48000 Hz. Stock bypass used 0.5, and stock needs the same 15 at
 any other rate. Cost on the boards has not been measured.
 
-The adapter still gives its input a local timestamp and duration based on the
-normalized frame count and the rate in effect. The new element does not use them,
-but the `continuity` test checks them. Program time and offsets follow the
-frames actually delivered, including the tail.
+After `capssetter` changes the rate, the adapter clears capture PTS and DTS.
+The resampler uses the samples and the negotiated rate, not timestamps.
+Program time and offsets follow the frames actually delivered, including the tail.
 
 The four-hour results above predate this element and do not cover it. None of
 these results establish what happens on a physical input.

@@ -67,41 +67,6 @@ impl Drift {
     }
 }
 
-// Local time of the compensation input: normalized frames at the negotiated
-// rate, not capture time. The compensator ignores it; the continuity test
-// checks it.
-#[derive(Default)]
-struct InputTimeline {
-    next_ns: u64,
-    rate: u64,
-    remainder: u64,
-}
-
-impl InputTimeline {
-    fn stamp(&mut self, pad: &gst::Pad, buffer: &mut gst::BufferRef) -> Option<()> {
-        let caps = pad.current_caps()?;
-        let rate = caps.structure(0)?.get::<i32>("rate").ok()?;
-        let rate = u64::try_from(rate).ok().filter(|r| *r > 0)?;
-        if self.rate != rate {
-            // Carry the fractional nanosecond into the new denominator.
-            self.remainder = (self.remainder * rate).checked_div(self.rate).unwrap_or(0);
-            self.rate = rate;
-        }
-        let frames = u64::try_from(buffer.size() / 8).ok()?;
-        let scaled = frames
-            .checked_mul(1_000_000_000)?
-            .checked_add(self.remainder)?;
-        let duration = scaled / rate;
-        let pts = self.next_ns;
-        self.next_ns = pts.checked_add(duration)?;
-        self.remainder = scaled % rate;
-        buffer.set_pts(gst::ClockTime::from_nseconds(pts));
-        buffer.set_duration(gst::ClockTime::from_nseconds(duration));
-        buffer.set_dts(gst::ClockTime::NONE);
-        Some(())
-    }
-}
-
 /// The element that follows the relabelled rate without resetting its filter.
 pub(super) fn compensator() -> Result<gst::Element, EngineError> {
     adapter::register()
@@ -150,22 +115,15 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
-    let timeline = Mutex::new(InputTimeline::default());
-    let weak_adapter = rate.downgrade();
     rate.static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
-        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
             if let Some(buffer) = info.buffer_mut() {
-                if timeline.lock().stamp(pad, buffer.make_mut()).is_none() {
-                    if let Some(adapter) = weak_adapter.upgrade() {
-                        gst::element_error!(
-                            adapter,
-                            gst::StreamError::Failed,
-                            ("invalid ALSA compensation input timing")
-                        );
-                    }
-                    return gst::PadProbeReturn::Drop;
-                }
+                // Capture-clock PTS is invalid after rate relabelling. The output
+                // owns time; the compensator needs only samples and the rate.
+                let buffer = buffer.make_mut();
+                buffer.set_pts(gst::ClockTime::NONE);
+                buffer.set_dts(gst::ClockTime::NONE);
             }
             gst::PadProbeReturn::Ok
         });

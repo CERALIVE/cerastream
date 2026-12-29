@@ -14,7 +14,6 @@ struct Trace {
     output: Measurements,
     expected_phase: f64,
     max_excess: f64,
-    pts_error_ns: f64,
 }
 
 impl Trace {
@@ -28,9 +27,6 @@ impl Trace {
             );
             self.rates.push(rate);
         }
-        let pts = buffer.pts().map_or(f64::INFINITY, |t| t.nseconds() as f64);
-        let expected = self.expected_frames * 1e9 / f64::from(PROGRAM);
-        self.pts_error_ns = self.pts_error_ns.max((pts - expected).abs());
         self.expected_frames += (buffer.size() / 8) as f64 * f64::from(PROGRAM) / f64::from(rate);
 
         let map = buffer.map_readable().unwrap();
@@ -57,16 +53,12 @@ impl Trace {
             (cycles - cycles.round()) * f64::from(WRAP) * f64::from(PROGRAM) / f64::from(RATE);
         let residual = self.expected_frames - self.output.frames as f64;
         println!(
-            "rates={:?} jump={jump:.5} excess={:.5} tail={tail:.5} residual={residual:.5} pts_ns={:.3}",
-            self.rates, self.max_excess, self.pts_error_ns
+            "rates={:?} jump={jump:.5} excess={:.5} tail={tail:.5} residual={residual:.5}",
+            self.rates, self.max_excess
         );
         // Allow fractional resampling phase and finite-signal edge ringing,
         // not a missing filter tail at any change or at EOS.
-        jump < 2.0
-            && self.max_excess < 6.0
-            && tail.abs() < 3.0
-            && residual.abs() < 3.0
-            && self.pts_error_ns < 10.0
+        jump < 2.0 && self.max_excess < 6.0 && tail.abs() < 3.0 && residual.abs() < 3.0
     }
 }
 
@@ -80,7 +72,7 @@ fn measure(ppm: i32, reverse: bool) -> Trace {
     raw.set_property("num-buffers", if reverse { 200i32 } else { 106i32 });
     if reverse {
         // Let the oscillator fall behind after five seconds. Only the
-        // controller can decide when to return to equal-rate bypass.
+        // controller can decide when to return to 48 kHz.
         let program = gstreamer_check::TestClock::with_start_time(gst::ClockTime::ZERO);
         pipeline.use_clock(Some(&program));
         let capture = clock.clone();

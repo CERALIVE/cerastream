@@ -30,8 +30,8 @@ The runtime ALSA program leg disables source clock provision and native skew sla
 It normalizes to F32LE/48 kHz/stereo, relabels the input rate in integer Hz through
 capssetter, then resamples back to the fixed format in the in-process element
 cerastreamdriftresample, before the device/silence switch.
-The program keeps its system clock. Local frame time replaces capture PTS at the new rate;
-output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)
+The program keeps its system clock. The adapter clears capture PTS and DTS after
+capssetter. Output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)
 for the controller, measured limits and separate hardware qualification.
 
 ## Runtime hooks

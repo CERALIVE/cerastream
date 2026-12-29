@@ -252,6 +252,15 @@ fn only_a_real_break_forgets_the_waveform() {
         "DISCONT must deliver the old tail, then start fresh"
     );
 
+    let mut marked = started();
+    marked
+        .harness
+        .push(buffer(&after, gst::BufferFlags::DISCONT))
+        .unwrap();
+    let _tail = marked.harness.try_pull().expect("old filter tail");
+    let first = marked.harness.try_pull().expect("first fresh buffer");
+    assert!(first.flags().contains(gst::BufferFlags::DISCONT));
+
     let mut segment = started();
     segment.new_segment();
     let mut output = segment.push(&after, gst::BufferFlags::empty());
