@@ -167,7 +167,7 @@ See also the [architecture decisions](docs/adr/).
 | Guide | What it covers |
 | --- | --- |
 | [Preview](docs/PREVIEW.md) | Local preview over WebCodecs and WebRTC |
-| [Egress](docs/EGRESS.md) | RAM catch-up window, live bitrate changes and disk spooling |
+| [Egress](docs/EGRESS.md) | Program timing across live changes, RAM catch-up, bitrate changes and disk spooling |
 | [Transport boundary](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
 | [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
 | [Transport recovery](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |

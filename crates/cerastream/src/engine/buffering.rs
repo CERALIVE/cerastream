@@ -82,7 +82,7 @@ pub(crate) fn drain_step(
     slice: Option<Duration>,
     ring: Option<&Arc<super::catchup::CatchUpRing>>,
 ) -> bool {
-    let (transport, liveness, spool, mut first_packet, generation, closed, payload_size) = {
+    let (transport, liveness, egress, spool, mut first_packet, generation, payload_size) = {
         let inner = ctx.inner.lock();
         let Some(session) = inner.session.as_ref() else {
             return false;
@@ -96,14 +96,15 @@ pub(crate) fn drain_step(
         (
             Arc::clone(&session.transport),
             Arc::clone(&session.liveness),
+            session.egress.clone(),
             spool,
             session.drain_first_packet,
             inner.counter,
-            Arc::clone(&session.egress.sends_closed),
             session.transport_cfg.effective_payload_size(),
         )
     };
 
+    let closed = &egress.sends_closed;
     let now = || {
         #[cfg(test)]
         if ctx.clock.is_some() {
@@ -127,7 +128,7 @@ pub(crate) fn drain_step(
                 first_packet = false;
                 let Some(sent) = ctx.send_media(
                     transport.as_ref(),
-                    &liveness,
+                    (&liveness, &egress.accepted),
                     &chunk,
                     payload_size,
                     || !closed.load(Ordering::Acquire),
@@ -154,6 +155,12 @@ pub(crate) fn drain_step(
                 break;
             }
         }
+    }
+
+    // A refused tail or discarded queue has no record to carry its marker. Move it
+    // only after older records and retries, before this worker sends live.
+    if matches!(result, DrainBatch::Done | DrainBatch::ReadFailed) && spool.take_tail_gap() {
+        egress.ring.inherit_gap();
     }
 
     {

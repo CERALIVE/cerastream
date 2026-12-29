@@ -80,13 +80,25 @@ impl Picture {
         let src = switch
             .static_pad("src")
             .ok_or_else(|| invalid("no switch output"))?;
-        src.add_probe(DATA, move |_, info| {
+        // A returning camera can have a frame queued for a time already
+        // covered by black. Reject stale raw frames before proof and encode,
+        // never retimestamp a cut or drop compressed reference pictures.
+        let last = Mutex::new(None);
+        src.add_probe(DATA, move |pad, info| {
+            let position = super::super::build::buffer_time(pad, info);
+            let mut previous = last.lock();
+            if let (Some(old), Some(new)) = (*previous, position) {
+                if new <= old {
+                    return gst::PadProbeReturn::Drop;
+                }
+            }
             // The open travels with the buffer, not the active-pad property. A push
             // already in flight at a cut has to meet the new grant here.
             if !graph.tagging.load(Ordering::Acquire)
                 && !info.buffer().is_some_and(|b| marked(b))
                 && !info.buffer_list().is_some_and(|l| l.iter().any(marked))
             {
+                *previous = position.or(*previous);
                 return gst::PadProbeReturn::Ok;
             }
             let mut open = None;
@@ -113,6 +125,7 @@ impl Picture {
                 s.ended = true;
                 return gst::PadProbeReturn::Drop;
             };
+            *previous = position.or(*previous);
             s.raw = next;
             s.crossing = Some(Instant::now());
             gst::PadProbeReturn::Ok
