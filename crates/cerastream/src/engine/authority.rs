@@ -236,10 +236,11 @@ impl Engine {
             // An unwound end with no slot to hold it: the Stop returns through it.
             return inner.stop_ledger.pending_record(target).map(Found::Ending);
         };
+        let accepted_at = std::time::Instant::now();
         let found = inner.stop_ledger.accept(&record, cause);
         if let Found::Held { first, .. } = &found {
             let retained = matches!(held, Held::Retained);
-            inner.cut_in_media(retained);
+            inner.cut_in_media(retained, accepted_at);
             if *first {
                 match held {
                     Held::Owner(owner) => {
@@ -407,7 +408,7 @@ impl Inner {
     /// is its slot's; a current one's is its rebuild, session and old graph. The
     /// rebuild is cut by its launch's rule; the media (egress, audio actuators,
     /// the mix fence) are camera paths, closed by an operator Stop alone.
-    fn cut_in_media(&self, retained: bool) {
+    fn cut_in_media(&self, retained: bool, accepted_at: std::time::Instant) {
         if !retained {
             if let Some((token, path)) = &self.rebuild_cancel {
                 if self.stop_cuts_in(*path) {
@@ -420,7 +421,25 @@ impl Inner {
         }
         if !retained {
             if let Some(session) = &self.session {
-                StopMedia::from_session(session).close();
+                use cerastream_core::config::RelayProtocol;
+                let media = StopMedia::from_session(session);
+                if !media.egress.sends_closed.load(Ordering::Acquire)
+                    && self.state == StreamState::Streaming
+                    && !self.launching()
+                    && !self.change_in_flight
+                    && self.settled_encode_generation == self.counter
+                    && self.retiring.is_none()
+                    && session.spool.is_none()
+                    && session.transport_cfg.limit_send_wait
+                    && matches!(
+                        session.relay_protocol,
+                        RelayProtocol::Srt | RelayProtocol::Srtla
+                    )
+                    && session.egress.healthy_for_tail(&session.reconnect_request)
+                {
+                    *media.egress.operator_stop.lock() = Some(accepted_at);
+                }
+                media.close_admission();
             }
         }
         if let Some(slot) = &self.retiring {
@@ -448,6 +467,12 @@ impl StopMedia {
     }
 
     pub(super) fn close(&self) {
+        // Quarantine also revokes an operator finish already in progress.
+        *self.egress.operator_stop.lock() = None;
+        self.close_admission();
+    }
+
+    pub(super) fn close_admission(&self) {
         self.egress.sends_closed.store(true, Ordering::Release);
         self.egress.reconnect_cancel.cancel();
         self.audio_stop.store(true, Ordering::Release);

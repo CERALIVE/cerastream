@@ -2,6 +2,13 @@
 
 ## AUDIO SWITCHING (Phase 1.5)
 
+**Audio health checks during a live resize [EXISTS; host only].**
+The single-device and mix workers check audio health every 250 ms.
+After program EOS, teardown signals the worker to stop and wakes it
+before joining it. A resize need not wait for the next poll. A check
+already in progress still has to finish before the pipeline closes.
+This does not keep the microphone or camera open across a rebuild.
+
 **Ordinary PipeWire microphone preflight [EXISTS; host tests only].**
 For both single and mixed inputs, a probe must reach PLAYING and close
 at NULL. It waits for a normalized buffer only to let the source task

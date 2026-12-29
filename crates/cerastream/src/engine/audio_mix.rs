@@ -1,8 +1,7 @@
 //! Opt-in program audio: one resilient source per input, one encoder per track.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
@@ -872,11 +871,7 @@ pub(super) fn mix_actuator_loop(
     let started = Instant::now();
     // Keyed by capture serial: a re-bind opens and releases captures while this runs.
     let mut actuators: BTreeMap<u64, AudioActuator> = BTreeMap::new();
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(std::time::Duration::from_millis(250));
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+    while super::audio::audio_poll_due(&stop, Duration::from_millis(250)) {
         let branches = mix.device_branches();
         actuators.retain(|serial, _| branches.iter().any(|(live, _)| live == serial));
         for (serial, branch) in &branches {

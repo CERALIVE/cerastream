@@ -69,7 +69,7 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 - MJPEG capture and measurement use listed rates. H.26x uses plugin names or exact intervals.
 - [Capabilities](docs/agents/capability-contract.md), [Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel), [private client](README.md#control-ipc).
 - [Test pictures](docs/notes/synthetic-fallback-timing.md#on-demand-test-pictures-exists-host-tests-only): `a` and `b` run only while picked; black always runs.
-- Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect).
+- Transport: [bitrate](docs/notes/transport-bitrate-feedback.md), [spool](docs/EGRESS.md), [SRT and RTMP inputs](docs/notes/rtmp-srt-pull.md), [Stop during reconnect](docs/notes/session-retirement.md#retiring-during-reconnect), [operator Stop tail](docs/agents/the-stop-tail-a-teardown-ends-on-an-access-unit-boundary-202.md).
 - [Rule A](docs/agents/docs-discipline-rule-a.md): update affected authoritative docs in the same PR for every behavior or structure change. Review both entries; edit only affected claims, routes or instructions.
 
 ## HARD RULES
@@ -85,6 +85,7 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 - Bun: only the `ceraui-client-live` job uses Bun, at the exact version in the checked-out CeraUI `package.json` `packageManager`, because it installs and tests CeraUI's lockfile.
 - No path above this checkout in tracked code, tests or docs; no sibling fixture symlinks.
 - RK3588 uses our MPP/RGA island path; no software pixel or generic capture fallback.
+- Keep [program time and counters](docs/EGRESS.md#retained-connection) across retained graph changes. Preserve real gaps.
 - Live all-camera loss enters black standby with audio/egress alive; no bars, silent stop or supervisor restart to Idle.
 - Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and keep them in `StreamCameras`.
 - Only video rows can fill camera picks or enter camera recovery, even on a shared USB unit.

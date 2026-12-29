@@ -13,6 +13,11 @@ use gstreamer::prelude::*;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::AtomicBool;
 
+#[path = "kept_link/continuity.rs"]
+mod continuity;
+#[path = "kept_link/timeline.rs"]
+mod timeline;
+
 const BOUND: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
@@ -273,6 +278,40 @@ async fn stream(graphs: Vec<Graph>) -> (Arc<Engine>, Log) {
     engine.known_good_tick();
     assert_eq!(*log.lock(), ["dial 0"]);
     (engine, log)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resize_wakes_the_retiring_audio_worker_before_joining_it() {
+    let (engine, _) = stream(vec![plain(), plain()]).await;
+    let (ready, waiting) = std::sync::mpsc::channel();
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        assert!(session.audio_thread.is_none());
+        let stop = Arc::clone(&session.audio_stop);
+        session.audio_thread = Some(std::thread::spawn(move || {
+            // Make one idle poll longer than the fixture's teardown budget.
+            ready.send(()).unwrap();
+            assert!(!crate::engine::audio::audio_poll_due(
+                &stop,
+                Duration::from_secs(2)
+            ));
+        }));
+    }
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let change = engine.change_config(delta_720p()).await.unwrap();
+    assert_eq!(change.phase, ConfigChangePhase::Applied, "{change:?}");
+    engine.stop(None).await.unwrap();
+}
+
+#[test]
+fn audio_poll_ignores_a_wake_without_retirement() {
+    let stop = AtomicBool::new(false);
+    let interval = Duration::from_millis(20);
+    let start = Instant::now();
+    std::thread::current().unpark();
+    assert!(crate::engine::audio::audio_poll_due(&stop, interval));
+    assert!(start.elapsed() >= interval);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1318,10 +1318,20 @@ block in its driver and ordinary camera replug is unchanged. Once an operator
 Stop is accepted for the stream, camera recovery on it starts no further native
 step (one already admitted finishes), and a camera lost from its graph, or a
 capture or compositor error on that graph's bus, is left to the stream's
-retirement and publishes no degrade. An operator Stop
-also closes new video-piece and microphone-retry admission even on a settled
-graph. A video piece
-already handed to the transport can finish all its native sends. A legacy
+retirement and publishes no degrade. An operator Stop closes normal media
+sends and microphone retries at acceptance. A piece already admitted can
+finish. On a settled live SRT or SRTLA stream without disk spooling, the
+sender may also finish the one video access unit whose transmission already
+started. This includes a successful offer in flight at acceptance. Only
+continuous video packets for that same unit may follow, even if the mux
+flushes them later. No new picture, audio, replay or reconnect is admitted.
+
+The sender checks one 100 ms window from operator acceptance before every
+continuation offer. Repeating Stop with any cause neither shortens nor
+extends that window, including during retirement. A full buffer, short write,
+link failure, uncertain boundary or quarantine ends the attempt. The last
+admitted SRT call can still spend its existing 250 ms send timeout. These
+limits do not change release deadlines or prove delivery. A legacy
 unscoped Stop keeps its existing drain behavior. If native release is still
 pending, it returns `cerastream.state.stop_retiring` with the held stream's
 `attempt_id`; successful Idle is not returned for an unconfirmed release.
@@ -2025,7 +2035,8 @@ and replies `{state, attempt_id, outcome}`:
 
 A repeated Stop for the same identity keeps the first recorded cause. An
 operator repeat after a client Stop still cuts in like an operator Stop: it
-closes session media admission and cuts into capture recovery. While its stream
+closes normal media admission and cuts into capture recovery. The same
+single-picture limit applies only while the graph is still settled. While its stream
 is still held a repeat can return its current outcome without repeating
 teardown, once it can match the owner.
 

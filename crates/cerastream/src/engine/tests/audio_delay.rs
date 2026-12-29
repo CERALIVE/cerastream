@@ -331,6 +331,8 @@ async fn audio_delay_change_config_rebuild_keeps_the_live_reload() {
     let _original_stop = PipelineStop(original.clone());
     let before = Observer::new(&original, &audio_mux_pad(&original));
     let initial_delay = before.next_delay(Duration::from_secs(5));
+    let original_base = original.base_time().unwrap();
+    let original_clock = original.clock().unwrap();
     engine.reload_config_impl(reload(800)).await.unwrap();
     // The baseline must reach the rebuild even while the old setter moves nothing.
     let result = engine
@@ -353,9 +355,17 @@ async fn audio_delay_change_config_rebuild_keeps_the_live_reload() {
     assert_ne!(original, rebuilt);
     let observer = Observer::new(&rebuilt, &audio_mux_pad(&rebuilt));
     // Stop the actual engine even if the timing assertion below fails.
-    let measured = observer.next_delay(Duration::from_secs(5));
-    eprintln!("audio_delay rebuild initial={initial_delay}ns rebuilt={measured}ns");
+    let mux_shift = observer.next_delay(Duration::from_secs(5));
+    let rebuilt_base = rebuilt.base_time().unwrap();
+    let rebuilt_clock = rebuilt.clock().unwrap();
     engine.stop(None).await.unwrap();
+    // The input is graph-local, but the mux keeps the original program clock.
+    // Measure elapsed time independently of the audio segment under test.
+    assert_eq!(rebuilt_clock, original_clock);
+    assert!(rebuilt_base > original_base);
+    let elapsed = i64::try_from((rebuilt_base - original_base).nseconds()).unwrap();
+    let measured = mux_shift - elapsed;
+    eprintln!("audio_delay rebuild initial={initial_delay}ns mux={mux_shift}ns elapsed={elapsed}ns rebuilt={measured}ns");
     assert_delay(measured, 800);
     assert_delay(initial_delay, 300);
     let inner = engine.inner.lock();

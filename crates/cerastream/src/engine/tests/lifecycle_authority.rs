@@ -14,6 +14,8 @@ use super::*;
 
 #[path = "authority_reader.rs"]
 mod authority_reader;
+#[path = "operator_tail.rs"]
+mod operator_tail;
 #[path = "authority_recovery_unlock.rs"]
 mod recovery_unlock;
 #[path = "authority_snapshot_encode.rs"]

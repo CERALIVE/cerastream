@@ -68,8 +68,8 @@ struct Retained {
     produced_ms: u64,
     ceiling_bps: u64,
     bytes: Vec<u8>,
-    /// A rewind may cross the missing prefix even after the first retry.
-    prefix_removed: bool,
+    /// A rewind can cross a missing prefix or a previously refused chunk.
+    gap_before: bool,
 }
 
 /// What the egress worker was handed by [`CatchUpRing::next_unsent`].
@@ -116,7 +116,9 @@ struct RingInner {
     /// the deeper tier already replayed, and announce a second discontinuity for
     /// one outage.
     resume_floor_seq: u64,
-    /// Set by any discard or rewind; cleared when the chunk that carried the mark
+    /// A refused push belongs after every chunk already queued.
+    tail_gap: bool,
+    /// Set by a head discard or rewind; cleared when the chunk that carried the mark
     /// is committed — so one gap is marked exactly once however many chunks it
     /// swallowed.
     discontinuity_pending: bool,
@@ -206,6 +208,7 @@ impl CatchUpRing {
                 next_seq: 0,
                 sent_seq: 0,
                 resume_floor_seq: 0,
+                tail_gap: false,
                 discontinuity_pending: false,
                 closed: false,
                 dropped_unsent: 0,
@@ -295,7 +298,7 @@ impl CatchUpRing {
         // wiping the ring for one record (the disk spool makes the same call).
         if need > inner.capacity_bytes {
             inner.dropped_unsent += 1;
-            inner.discontinuity_pending = true;
+            inner.tail_gap = true;
             return;
         }
         while inner.bytes + need > inner.capacity_bytes && inner.evict_front() {}
@@ -308,12 +311,13 @@ impl CatchUpRing {
             inner.high_water = inner.bytes;
         }
         let ceiling_bps = inner.max_bitrate_bps;
+        let gap_before = std::mem::take(&mut inner.tail_gap);
         inner.chunks.push_back(Retained {
             seq,
             ceiling_bps,
             produced_ms: now_ms,
             bytes: buf,
-            prefix_removed: false,
+            gap_before,
         });
         drop(inner);
         self.ready.notify_one();
@@ -335,7 +339,7 @@ impl CatchUpRing {
                 out.extend_from_slice(&chunk.bytes);
                 return Some(Pending {
                     seq: chunk.seq,
-                    discontinuous: inner.discontinuity_pending || chunk.prefix_removed,
+                    discontinuous: inner.discontinuity_pending || chunk.gap_before,
                 });
             }
             if self.ready.wait_for(&mut inner, timeout).timed_out() {
@@ -354,6 +358,17 @@ impl CatchUpRing {
         }
     }
 
+    /// Operator Stop skipped non-video packets to reach a continuation.
+    /// Do not report this mixed group as fully delivered or replay it.
+    pub(super) fn discard_mixed_tail(&self, seq: u64) {
+        let mut inner = self.inner.lock();
+        if inner.sent_seq == seq {
+            inner.sent_seq += 1;
+            inner.resume_floor_seq = inner.sent_seq;
+            inner.dropped_unsent += 1;
+        }
+    }
+
     /// Trim only this record, not the rewind window. Earlier records may
     /// still be queued on the socket that is about to be replaced.
     pub(crate) fn commit_prefix(&self, seq: u64, accepted: usize) {
@@ -361,7 +376,7 @@ impl CatchUpRing {
         if inner.sent_seq == seq {
             let index = (seq - inner.head_seq) as usize;
             inner.chunks[index].bytes.drain(..accepted);
-            inner.chunks[index].prefix_removed = true;
+            inner.chunks[index].gap_before = true;
             inner.bytes -= accepted as u64;
         }
     }
@@ -442,6 +457,17 @@ impl CatchUpRing {
     pub(crate) fn close(&self) {
         self.inner.lock().closed = true;
         self.ready.notify_all();
+    }
+
+    /// After the retiring worker joined, an unsent tail or pending gap
+    /// still needs an announcement on the retained connection.
+    pub(super) fn gap_at_handover(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.tail_gap || inner.discontinuity_pending || inner.sent_seq < inner.next_seq
+    }
+
+    pub(super) fn inherit_gap(&self) {
+        self.inner.lock().discontinuity_pending = true;
     }
 
     pub(crate) fn stats(&self) -> RingStats {

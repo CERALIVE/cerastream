@@ -970,6 +970,20 @@ pub(super) fn build_device_audio_source(
     })
 }
 
+/// Retirement wakes the worker before joining it. An unrelated wake must
+/// neither advance the next health check nor start another full interval.
+pub(super) fn audio_poll_due(stop: &AtomicBool, interval: Duration) -> bool {
+    let deadline = Instant::now() + interval;
+    while !stop.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::park_timeout(remaining);
+    }
+    false
+}
+
 /// The session-owned actuator loop: poll the device leg's health every 250 ms and
 /// drive the device⇄silence switch (failover to silence on starve, re-select the
 /// device on recovery, rebuild the selected backend source while failed). Torn down with the
@@ -981,11 +995,7 @@ pub(crate) fn audio_actuator_loop(
 ) {
     let started = Instant::now();
     let mut actuator = AudioActuator::new();
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(250));
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+    while audio_poll_due(&stop, Duration::from_millis(250)) {
         let now_ms = started.elapsed().as_millis() as u64;
         let healthy = {
             let registry = registry

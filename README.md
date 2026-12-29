@@ -4,7 +4,7 @@ cerastream is CeraLive’s Rust streaming engine. It captures HDMI or USB video,
 
 CeraUI controls the engine through a local socket. The engine also supplies the local preview and audio meter. For device setup, see the [user guides](https://docs.ceralive.tv).
 
-[Build and test](#build-and-test) · [Hardware status](#hardware-status) · [Control IPC](#control-ipc) · [Get help](CONTRIBUTING.md#questions)
+[Build and test](#build-and-test) · [Hardware status](#hardware-status) · [Control IPC](#control-ipc) · [Get help](CONTRIBUTING.md#questions) · [Support CeraLive](#support-the-project)
 
 ## Build and test
 
@@ -171,7 +171,7 @@ See also the [architecture decisions](docs/adr/).
 | Guide | What it covers |
 | --- | --- |
 | [Preview](docs/PREVIEW.md) | Local preview over WebCodecs and WebRTC |
-| [Egress](docs/EGRESS.md) | RAM catch-up window, live bitrate changes and disk spooling |
+| [Egress](docs/EGRESS.md) | Program timing across live changes, RAM catch-up, bitrate changes and disk spooling |
 | [Transport boundary](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
 | [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
 | [Transport recovery](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |
@@ -192,6 +192,14 @@ See also the [architecture decisions](docs/adr/).
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open
 a pull request.
+
+## Support the Project
+
+If cerastream powers your streams, you can support independent development and testing with different cameras and capture devices.
+
+**[Buy me a coffee on Ko-fi](https://ko-fi.com/andrescera)** · [Donate with PayPal](https://www.paypal.com/donate/?business=7KKQS9KBSAMNE&no_recurring=0&item_name=CERALIVE+Development+Support&currency_code=USD)
+
+Having trouble with a camera? Share the model and capture mode [on Discord](https://discord.gg/Q2bvU49yx2) to help us investigate.
 
 ## Security
 
