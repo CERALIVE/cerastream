@@ -205,6 +205,17 @@ fn mapped_time(h: &Harness, seconds: u64) -> gst::ClockTime {
     segment.set_base(gst::ClockTime::from_seconds(1));
     assert!(pad.send_event(gst::event::Segment::new(&segment)));
     let mapped = rx.try_recv().unwrap();
+    assert_eq!(
+        pipeline.base_time(),
+        Some(gst::ClockTime::from_seconds(seconds))
+    );
+    if mapped > gst::ClockTime::SECOND {
+        let age = mapped.checked_sub(gst::ClockTime::SECOND).unwrap();
+        assert_eq!(
+            mux.base_time(),
+            pipeline.base_time().unwrap().checked_sub(age)
+        );
+    }
     pad.set_active(false).unwrap();
     mapped
 }

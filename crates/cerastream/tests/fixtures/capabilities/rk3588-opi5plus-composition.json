@@ -52,7 +52,8 @@
     "lifecycle-authority",
     "change-receipt",
     "video-passthrough-on",
-    "prepare-start-fence"
+    "prepare-start-fence",
+    "live-program-output"
   ],
   "fec_capable": true,
   "latency_range": {

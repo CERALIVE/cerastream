@@ -80,12 +80,32 @@ outcome window. Verified audio keeps its outer request deadline. Polling
 does not extend these windows for each camera. Blocking native operations
 are not wall-clock promises.
 
+Refuse an output edit before teardown on black standby or when a layout
+has already lost both cameras. A frozen main picture is not a live input.
+If only the inset survives, rebuild on it and keep the ordered pair for
+return. Check again before publishing Applying and before retiring the graph.
+If both cameras disappear between those checks, report Reverted with
+`no_camera` for a confirmed original, without trying the new settings.
+An unconfirmed original stays unconfirmed. The normal layout suspension
+still switches to standby after its grace period and restores the layout
+when both cameras return. A live inset pick can still take the slot from
+a queued rejoin. Loss after retirement follows rollback rules.
+
 After a confirmed loss, a real input can still be open behind black.
 Keep it eligible. Do not infer an empty roster or confirm the replacement
 from black. A spare must advance and meet the send check in the original
 window. At timeout keep a viable stream unconfirmed and keep watching for
-the spare. With no real input left, a camera Apply can revert once and
-restore the previous settings on black. Every camera cut to black starts
+the spare. A trial that starts without a camera can revert once and
+restore the previous settings on black. If the selected camera drops,
+keep the trial that carries standby even if the last warming spare then
+fails. Losing a spare behind black does not start a new cut. A spare
+lost before the first send cannot claim later sends as prior delivery.
+For camera EOS use the moment it enters the leg's queue, not when the
+queue posts the error. A flush or new segment clears that observation.
+If the original program enters standby during preflight, leave it on air.
+Check pictures after a trial cut and report `picture_unconfirmed_live`,
+not Applied. A rollback already sending the previous settings can prove that program
+on standby and report Reverted. Every camera cut to black starts
 standby accounting. Restore the saved bitrate bounds on a successful exit.
 
 A camera can fail after its probe, even after playback starts but before
@@ -94,6 +114,13 @@ while the kernel still lists it. Release the failed graph before building
 its replacement. If the backup also fails at open, select again from the
 remaining cameras or use black standby. Keep the original pick. All graphs,
 their handoffs and the program check share one rollback deadline.
+
+If a camera rollback fails, the engine can use the remaining time for one
+black producer after verified retirement. It opens no camera or microphone.
+The original places and microphone factories remain available for rejoin.
+The audio worker starts only after the outcome gate. Only proven standby
+can report Reverted. Stop, quarantine and expired deadlines prevent this
+launch. A delivering trial is still protected before rollback starts.
 
 Start processes pending losses before it commits. Losing an unused input
 does not revoke the chosen camera or start a shorter wait. Only a cut to
@@ -117,8 +144,9 @@ next tick. Only retirement can flush the program queue.
 installs no settings. The actual graph remains observable. Keep accepted
 intent, the proved rollback recipe and its mode owner separate. A later
 partial edit starts from accepted fields, not the live trial. An explicit
-input format (including a clear), pipeline or capture size binds to the
-new selection, not the previous camera's preset. A retained
+input format (including a clear) or pipeline binds to the new selection,
+not the previous camera's preset. A [program output](capability-contract.md#live-program-output)
+edit alone does not select a camera. A retained
 backup can limit its own projection, never the primary intent. See the
 [protocol contract](../adr/schema.md#11-change-config--client--server-requestresponse).
 Ship compatible client handling before enabling this result in a release.

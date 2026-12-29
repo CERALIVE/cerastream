@@ -122,6 +122,7 @@ struct RingInner {
     /// is committed — so one gap is marked exactly once however many chunks it
     /// swallowed.
     discontinuity_pending: bool,
+    inherited_gap: bool,
     closed: bool,
     dropped_unsent: u64,
     high_water: u64,
@@ -210,6 +211,7 @@ impl CatchUpRing {
                 resume_floor_seq: 0,
                 tail_gap: false,
                 discontinuity_pending: false,
+                inherited_gap: false,
                 closed: false,
                 dropped_unsent: 0,
                 high_water: 0,
@@ -467,7 +469,23 @@ impl CatchUpRing {
     }
 
     pub(super) fn inherit_gap(&self) {
-        self.inner.lock().discontinuity_pending = true;
+        let mut inner = self.inner.lock();
+        inner.inherited_gap = true;
+        inner.discontinuity_pending = true;
+    }
+
+    /// A failed launch never installed a sender. Refuse further pushes
+    /// before EOS can flush unpublished audio into the retained handoff.
+    pub(super) fn discard_preroll(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.chunks.clear();
+        inner.bytes = 0;
+        inner.head_seq = inner.next_seq;
+        inner.sent_seq = inner.next_seq;
+        inner.resume_floor_seq = inner.next_seq;
+        inner.tail_gap = false;
+        inner.discontinuity_pending = inner.inherited_gap;
     }
 
     pub(crate) fn stats(&self) -> RingStats {

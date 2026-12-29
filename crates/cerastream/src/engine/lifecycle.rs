@@ -195,6 +195,40 @@ async fn open_node_cameras(
     graph_step(pipeline, verified, until, open).await.map(drop)
 }
 
+impl Session {
+    async fn arm_and_play(
+        &mut self,
+        strict: bool,
+        until: Option<Instant>,
+        cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
+    ) -> Result<Instant, EngineError> {
+        let selection = self.arm_picture(strict);
+        self.launch_stage(
+            "armed",
+            if selection.is_ok() { "ok" } else { "failed" },
+            until,
+        );
+        let selection = selection?;
+        self.egress.timeline.install(&self.pipeline)?;
+        if let Some(verified) = &self.mic_release {
+            verified.retain(&self.pipeline);
+        }
+        let due = graph_step(
+            self.pipeline.clone(),
+            self.mic_release.clone(),
+            until,
+            move |pipeline| super::play_state::request(pipeline, selection, cancel.as_deref()),
+        )
+        .await;
+        self.launch_stage(
+            "play_requested",
+            if due.is_ok() { "ok" } else { "failed" },
+            due.as_ref().ok().copied(),
+        );
+        due
+    }
+}
+
 impl Engine {
     pub(crate) async fn start_impl(
         &self,
@@ -470,16 +504,18 @@ impl Engine {
         });
         let release = capture.as_ref().and_then(|plan| plan.capture_owner());
         let build = |params: &StartParams| {
-            self.make_session(
-                params,
-                inputs.audio_backend,
-                origin,
-                capture.clone(),
-                super::audio::AudioSafety {
-                    cancel: cancel.clone(),
-                    kept: Some(Arc::clone(&self.kept_capture)),
-                },
-            )
+            self.traced_build(params, || {
+                self.make_session(
+                    params,
+                    inputs.audio_backend,
+                    origin,
+                    capture.clone(),
+                    super::audio::AudioSafety {
+                        cancel: cancel.clone(),
+                        kept: Some(Arc::clone(&self.kept_capture)),
+                    },
+                )
+            })
         };
         let result = blocking_launch_work(rebuilding, || self.build_or_replace(&mut params, build));
         let mut session = match result {
@@ -533,6 +569,8 @@ impl Engine {
         let connected = self
             .connect_graph(&params, &mut session, cancel.clone().filter(|_| rebuilding))
             .await;
+        let result = if connected.is_ok() { "ok" } else { "failed" };
+        session.launch_stage("handover", result, until);
         if let Err(e) = connected {
             return Err(self.fail_built(e, session, launch).await);
         }
@@ -573,19 +611,7 @@ impl Engine {
                     "primary unavailable during restore".into(),
                 ));
             }
-            let selection = session.arm_picture(strict)?;
-            session.egress.timeline.install(&session.pipeline)?;
-            if let Some(verified) = &session.mic_release {
-                verified.retain(&session.pipeline);
-            }
-            let cancel = cancel.clone();
-            let due = graph_step(
-                session.pipeline.clone(),
-                session.mic_release.clone(),
-                until,
-                move |pipeline| super::play_state::request(pipeline, selection, cancel.as_deref()),
-            )
-            .await?;
+            let due = session.arm_and_play(strict, until, cancel.clone()).await?;
             let refusable = launch == Launch::Apply && !self.inner.lock().rebuild.restoring;
             pattern_notice = session.start_pattern(refusable, &cancelled).await?;
             self.wait_for_publisher(&mut session, launch, due, requested, &cancelled)
@@ -729,7 +755,7 @@ impl Engine {
                 session_audio.clone(),
             )
             .with_attempt(attempt_id);
-            self.spawn_threads(&mut session, algo);
+            self.spawn_workers(&mut session, algo, inner.rebuild.device_free);
             inner.assembling = None;
             inner.session = Some(session);
             self.project(
@@ -804,6 +830,11 @@ impl Engine {
             .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
             .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
     }
+    #[cfg(test)]
+    pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
+        self.spawn_workers(session, algo, false);
+    }
+
     /// Start the per-session control threads. The BUS watch (error propagation +
     /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a
     /// transcode session — a passthrough graph has no encoder to drive, so the loop
@@ -812,7 +843,7 @@ impl Engine {
         clippy::expect_used,
         reason = "the wire BalancerAlgorithm enum maps exhaustively to supported runner algorithms"
     )]
-    pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
+    fn spawn_workers(&self, session: &mut Session, algo: BalancerAlgorithm, defer_audio: bool) {
         if let Some(encoder) = session.encoder.clone() {
             let cfg = self.cfg.lock().clone();
             let live = session.bounds.get();
@@ -864,19 +895,8 @@ impl Engine {
             }));
         }
 
-        if let Some(branch) = session.audio.clone() {
-            let stop = Arc::clone(&session.audio_stop);
-            let registry = self.device_registry();
-            session.audio_thread = Some(thread::spawn(move || {
-                audio_actuator_loop(branch, registry, stop);
-            }));
-        }
-        if let Some(mix) = session.audio_mix.clone() {
-            let stop = Arc::clone(&session.audio_stop);
-            let registry = self.device_registry();
-            session.audio_thread = Some(thread::spawn(move || {
-                super::audio_mix::mix_actuator_loop(mix, registry, stop);
-            }));
+        if !defer_audio {
+            self.spawn_audio(session);
         }
 
         // The ONE exclusive egress worker (ADR-0009 §7.2). Everything that touches
@@ -894,9 +914,30 @@ impl Engine {
             latency_ms: u32::try_from(session.transport_cfg.resolve_latency().applied)
                 .unwrap_or_default(),
             payload_size: session.transport_cfg.effective_payload_size(),
-            ctx: self.egress_ctx(),
+            ctx: super::egress::EgressCtx {
+                trace: session.picture.graph.state.lock().trace.clone(),
+                ..self.egress_ctx()
+            },
         };
         session.egress_thread = Some(thread::spawn(move || egress_loop(worker)));
+        session.trace_delivery("spawn_threads", "started");
+    }
+
+    pub(super) fn spawn_audio(&self, session: &mut Session) {
+        if let Some(branch) = session.audio.clone() {
+            let stop = Arc::clone(&session.audio_stop);
+            let registry = self.device_registry();
+            session.audio_thread = Some(thread::spawn(move || {
+                audio_actuator_loop(branch, registry, stop);
+            }));
+        }
+        if let Some(mix) = session.audio_mix.clone() {
+            let stop = Arc::clone(&session.audio_stop);
+            let registry = self.device_registry();
+            session.audio_thread = Some(thread::spawn(move || {
+                super::audio_mix::mix_actuator_loop(mix, registry, stop);
+            }));
+        }
     }
 
     pub(super) fn recovery_enabled(&self, session: &Session) -> bool {

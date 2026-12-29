@@ -111,6 +111,12 @@ pub(super) fn release_change(
 /// The reply a final verdict gives, with the state the engine projects: a Stop
 /// that retired the stream after `applied` or `reverted` reads stopping or idle.
 fn change_result(attempt: &str, terminal: Terminal, inner: &Inner) -> ChangeConfigResult {
+    inner.rebuild.stage(
+        "terminal",
+        &format!("{:?}", terminal.phase),
+        terminal.reason.as_deref().unwrap_or(""),
+        "",
+    );
     ChangeConfigResult {
         attempt_id: attempt.to_string(),
         phase: terminal.phase,
@@ -121,6 +127,28 @@ fn change_result(attempt: &str, terminal: Terminal, inner: &Inner) -> ChangeConf
 }
 
 impl Engine {
+    pub(super) fn keep_original(
+        &self,
+        inner: &mut Inner,
+        attempt: &str,
+        route: Option<&super::recovery::Route>,
+    ) -> ChangeConfigResult {
+        let reason = crate::engine::change_policy::REASON_NO_CAMERA;
+        if inner.intent.unconfirmed {
+            return self.unconfirmed_live(inner, attempt, route, reason);
+        }
+        let original = Terminal {
+            phase: ConfigChangePhase::Reverted,
+            reason: Some(reason.into()),
+            locked_size: inner
+                .current_params
+                .as_ref()
+                .and_then(|p| p.locked_size.clone()),
+        };
+        let result = inner.stop_ledger.change.decide(attempt, original);
+        self.finish_change(inner, attempt, result)
+    }
+
     pub(super) fn unconfirmed_live(
         &self,
         inner: &mut Inner,
@@ -226,6 +254,9 @@ impl Engine {
         let mut inner = self.inner.lock();
         self.announce_owed_locked(&mut inner);
         let state = self.publish_terminal(&mut inner);
+        inner
+            .rebuild
+            .stage("terminal", "rollback_failed", reason, reason);
         ChangeConfigResult {
             attempt_id: attempt_id.to_string(),
             phase: terminal.phase,

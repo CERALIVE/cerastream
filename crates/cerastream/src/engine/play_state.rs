@@ -110,9 +110,14 @@ fn prepare(element: &gst::Element, wanted: gst::State) -> Result<(), EngineError
     }
 }
 
+pub(super) struct LaunchPads {
+    pub(super) video: Option<(gst::Element, gst::Pad)>,
+    pub(super) audio: Vec<(gst::Element, gst::Pad)>,
+}
+
 pub(super) fn request(
     pipeline: &gst::Element,
-    selection: Option<(gst::Element, gst::Pad)>,
+    selection: Option<LaunchPads>,
     cancel: Option<&cerastream_transport::ReconnectCancel>,
 ) -> Result<(), EngineError> {
     let check = || {
@@ -124,9 +129,22 @@ pub(super) fn request(
     };
     check()?;
     let play = || {
-        if let Some((switch, pad)) = &selection {
+        if let Some(pads) = &selection {
             prepare(pipeline, gst::State::Ready)?;
             check()?;
+            // Only selectors cross their reset before any producer can push.
+            // Mix switches live one bin deeper than the single microphone.
+            for (switch, pad) in &pads.audio {
+                if !switch.has_as_ancestor(pipeline) {
+                    return Err(EngineError::Internal("detached sound switch".into()));
+                }
+                let selection = super::launch_watch::Selection::audio(switch, pad)?;
+                prepare(switch, gst::State::Paused)?;
+                selection.apply()?;
+                check()?;
+            }
+        }
+        if let Some((switch, pad)) = selection.as_ref().and_then(|pads| pads.video.as_ref()) {
             if switch.parent().as_ref() != Some(pipeline.upcast_ref::<gst::Object>()) {
                 return Err(EngineError::Internal(
                     "selected switch is not in the program".into(),

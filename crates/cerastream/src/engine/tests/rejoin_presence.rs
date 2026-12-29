@@ -378,13 +378,50 @@ async fn a_smaller_backup_is_used_at_any_resolution() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A change to a size that A does not have, and that its backup can only play at another one, is
-/// undone, whichever is on air, also in a stream that adapted to the backup. Applied, it would
-/// leave the stream on the backup, and A closed. A larger size of the backup makes no difference:
-/// it opens at the one below.
+fn check_open_camera(engine: &Engine, id: &str, backup_width: i32) {
+    let (media, width, height, port) = match id {
+        A => ("video/x-h264", 1920, 1080, "5-1"),
+        C => ("video/x-h265", backup_width, 480, "7-1"),
+        _ => panic!("unexpected input {id}"),
+    };
+    let caps = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let leg = session
+            .legs
+            .iter()
+            .find(|l| l.id == id && l.is_capture)
+            .unwrap();
+        let device = leg.held_device.as_ref().unwrap();
+        assert_eq!(device.id, id);
+        assert_eq!(device.physical_group_id, Some(format!("usb:{port}")));
+        leg.elements[0]
+            .static_pad("src")
+            .unwrap()
+            .current_caps()
+            .unwrap()
+    };
+    assert!(caps.is_fixed());
+    let row = caps.structure(0).unwrap();
+    assert_eq!(row.name().as_str(), media);
+    assert_eq!(row.get::<i32>("width").unwrap(), width);
+    assert_eq!(row.get::<i32>("height").unwrap(), height);
+    assert_eq!(
+        row.get::<gst::Fraction>("framerate").unwrap(),
+        gst::Fraction::new(30, 1)
+    );
+}
+
+fn check_scaled(engine: &Engine, id: &str, output: &str, backup_width: i32) {
+    assert_eq!(on_air(engine).0, id);
+    check_open_camera(engine, id, backup_width);
+    super::super::recorded_camera::check_program(engine, output, 30);
+}
+
+/// A reopens beside working C and takes over immediately if C stops sending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_size_that_no_camera_has_is_undone() {
-    if !in_own_process(module_path!(), "a_size_that_no_camera_has_is_undone") {
+async fn a_size_that_no_camera_has_is_applied() {
+    if !in_own_process(module_path!(), "a_size_that_no_camera_has_is_applied") {
         return;
     }
     const SMALL: &[(u32, u32)] = &[(852, 480)];
@@ -408,20 +445,62 @@ async fn a_size_that_no_camera_has_is_undone() {
             let started = engine.start(params.clone()).await;
             started.expect("the Start streams A");
             engine.force_known_good(params);
+            assert_eq!(on_air(&engine), (A.into(), "5-1".into()), "{case}");
+            assert!(engine.inner.lock().adapted_backup().is_none(), "{case}");
             if a_is_lost {
                 route_loss(&engine, A, "read failed");
+                assert_eq!(on_air(&engine), (C.into(), "7-1".into()), "{case}");
+                assert_eq!(waiting(&engine).0, [A], "{case}");
+                assert!(engine.inner.lock().adapted_backup().is_none(), "{case}");
             }
             if adapted {
+                // A read error alone leaves A available to the automatic rebuild.
+                let c = engine.device_registry_guard().get(C).unwrap().clone();
+                unplug_a();
+                discovery_lists(&engine, vec![c.clone()]);
                 rebuild(&engine, Change::Automatic).await;
+                assert_eq!(waiting(&engine).0, [A], "{case}");
+                // Both cameras must be discoverable again for the live edit.
+                let interface = plug("5-1", "5", "4", SERIAL, false);
+                discovery_lists(&engine, vec![discovered(A, "5-1", &interface), c]);
             }
-            let before = on_air(&engine).0;
+            let expected = if a_is_lost { (C, "7-1") } else { (A, "5-1") };
+            let (before, port) = on_air(&engine);
+            assert_eq!((before.as_str(), port.as_str()), expected, "{case}");
+            {
+                let inner = engine.inner.lock();
+                assert_eq!(inner.adapted_backup().is_some(), adapted, "{case}");
+                assert_eq!(
+                    inner.intent.projection_kind(),
+                    adapted.then_some(TransitionKind::Adapt),
+                    "{case}"
+                );
+            }
+            let stream = engine.inner.lock().current_stream().unwrap();
+            let backup_width = if sizes == SMALL { 852 } else { 640 };
             let apply = serde_json::json!({"resolution": size});
             let apply = engine.change_config(serde_json::from_value(apply).unwrap());
             let result = apply.await.expect("the Apply runs");
-            assert_eq!(result.phase, ConfigChangePhase::Reverted, "{case}");
+            assert_eq!(result.phase, ConfigChangePhase::Applied, "{case}");
             assert_eq!(on_air(&engine).0, before, "{case}");
+            check_scaled(&engine, &before, size, backup_width);
             settle(&engine);
+            if a_is_lost {
+                assert_eq!(on_air(&engine).0, C, "{case}: after A rejoined");
+                check_scaled(&engine, C, size, backup_width);
+                check_open_camera(&engine, A, backup_width);
+                assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
+
+                route_loss(&engine, C, "read failed");
+                assert_eq!(on_air(&engine).0, A, "{case}: immediately after C loss");
+                check_scaled(&engine, A, size, backup_width);
+                assert_eq!(waiting(&engine).0, [C], "{case}");
+                settle(&engine);
+                check_open_camera(&engine, C, backup_width);
+            }
             assert_eq!(on_air(&engine).0, A, "{case}");
+            check_scaled(&engine, A, size, backup_width);
+            assert_eq!(engine.inner.lock().current_stream(), Some(stream), "{case}");
             assert_eq!(waiting(&engine), (vec![], vec![]), "{case}");
             engine.stop(None).await.expect("the stream stops");
         }

@@ -817,6 +817,19 @@ impl CaptureLegBuild<'_> {
         CaptureLegBuild { overrides, ..*self }
     }
 
+    /// For this open only, use the same tuple ranking as an inset. Keep the
+    /// selected family's pipeline and mode, and the original route for rejoin.
+    pub(in crate::engine) fn for_output(&self, device: &DiscoveredDevice, live: bool) -> Self {
+        if live && self.selected == Some(&device.id) && self.overrides.camera.is_none() {
+            Self {
+                selected: None,
+                ..*self
+            }
+        } else {
+            *self
+        }
+    }
+
     pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
         let mut overrides = self.overrides.clone();
         if self
@@ -938,13 +951,24 @@ impl CaptureLegBuild<'_> {
         asked.is_some_and(|(media, size)| lacks_mode(device, media, size, rate, bars))
     }
 
-    /// The mode override that applies to `device`: the operator's pick when this
-    /// IS the selected device, else none.
+    /// A shared build scopes the format to the selected camera. A per-camera
+    /// build without a size pin can still have an explicit family.
     pub(crate) fn mode_for(&self, device: &DiscoveredDevice) -> Option<CaptureFamily> {
         match self.selected {
-            Some(id) if id == device.id => self.input_mode,
-            _ => None,
+            Some(id) if id != device.id => None,
+            Some(_) | None => self.input_mode,
         }
+    }
+
+    pub(in crate::engine) fn own_mode(
+        &self,
+        device: &DiscoveredDevice,
+        kind: &InputKind,
+    ) -> Option<orientation::ExactMode> {
+        let media = orientation::media(kind).filter(|_| self.selected != Some(&device.id));
+        media
+            .and_then(|m| best_own_mode(device, m, self.overrides, self.adds_bars()))
+            .or_else(|| source_mode::listed_mode(device, kind))
     }
 }
 
@@ -964,12 +988,7 @@ pub(crate) fn capture_leg_spec(
     } else {
         orientation::own_mode(build.plan.kind, device, &kind, build.overrides)
     };
-    // The camera the operator chose is asked for the session's mode, whether it has that or not.
-    let media = orientation::media(&kind).filter(|_| !chosen);
-    let own = || best_own_mode(device, media?, build.overrides, build.adds_bars());
-    let exact = exact
-        .or_else(own)
-        .or_else(|| source_mode::listed_mode(device, &kind));
+    let exact = exact.or_else(|| build.own_mode(device, &kind));
     if let Some(mut mode) = exact {
         // Translate only the request, never the mode retained for settings and recovery.
         if matches!(kind, InputKind::UvcH264 { .. } | InputKind::UvcH265 { .. }) {

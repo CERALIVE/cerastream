@@ -68,7 +68,11 @@ impl Read {
                 notice.retired = true;
             }
             if changed || notice.retired {
-                self.graph.state.lock().changed.insert(id, notice);
+                let mut state = self.graph.state.lock();
+                if changed {
+                    state.note_camera_loss(notice.open, "source_change", false);
+                }
+                state.changed.insert(id, notice);
             }
         }
         self.graph.state.lock().readers -= 1;

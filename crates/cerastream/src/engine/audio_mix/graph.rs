@@ -274,7 +274,7 @@ impl CaptureOpen<'_> {
         self.open(key, serial, registry, program_eos, true)
     }
 
-    fn open(
+    pub(super) fn open(
         &self,
         key: &str,
         serial: u64,
@@ -364,7 +364,7 @@ impl CaptureOpen<'_> {
         self.safety.admit()?;
         if let Some(bound) = self.bound {
             let (resolved, source, initially_lost) =
-                bound.source(self.backend, device, self.origin)?;
+                bound.source(self.backend, device, self.origin, lost)?;
             return build_device_audio_source(
                 bin,
                 device,

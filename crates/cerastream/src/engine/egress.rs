@@ -68,6 +68,7 @@ const DRAIN_SLICE_MS: u64 = 50;
 /// engine lifecycle.
 #[derive(Clone)]
 pub(crate) struct EgressCtx {
+    pub(super) trace: Option<super::launch_watch::diagnostics::Trace>,
     pub(crate) inner: Arc<Mutex<Inner>>,
     pub(crate) bus: Option<EventBus>,
     pub(crate) origin: Instant,
@@ -127,6 +128,7 @@ impl EgressCtx {
                 let (liveness, counters) = delivery;
                 counters.lock().record(&payload[sent..], accepted);
                 liveness.record(self.now_ms());
+                self.trace_first_send(liveness);
                 sent += accepted;
             }
             if accepted != part.len() {
@@ -134,6 +136,14 @@ impl EgressCtx {
             }
         }
         Ok(sent)
+    }
+
+    pub(super) fn trace_first_send(&self, liveness: &FrameLiveness) {
+        if let Some(t) = &self.trace {
+            if liveness.count() == 1 {
+                cerastream_core::jlog!(Info, "change.delivery {t} stage=first_send worker_started=true sends=1 result=accepted");
+            }
+        }
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -258,6 +268,7 @@ impl Engine {
     /// `drain_tick` shims reach the live session through.
     pub(crate) fn egress_ctx(&self) -> EgressCtx {
         EgressCtx {
+            trace: None,
             inner: Arc::clone(&self.inner),
             bus: self.bus.get().cloned(),
             origin: self.origin,

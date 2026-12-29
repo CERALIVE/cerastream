@@ -709,13 +709,16 @@ impl Engine {
     // change projects Stopping, with its edge, in this section; an ordinary
     // change's replacement stays Idle and unpublished (I5).
     pub(super) fn retire_session(&self) {
-        let mut inner = self.inner.lock();
+        self.retire_session_locked(&mut self.inner.lock());
+    }
+
+    pub(super) fn retire_session_locked(&self, inner: &mut Inner) {
         inner.current_params = None;
         if let Some(session) = inner.session.take() {
-            self.install_retirement(&mut inner, session, ReleaseAudio::KeepBackend);
+            self.install_retirement(inner, session, ReleaseAudio::KeepBackend);
         }
         let step = inner.holding_step();
-        self.project(&mut inner, StreamState::Idle, step);
+        self.project(inner, StreamState::Idle, step);
     }
 
     /// Transfer a graph even if it never reached `Inner.session`.

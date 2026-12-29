@@ -122,6 +122,24 @@ fn truncated_replay_marks_retained_handover_once() {
 }
 
 #[test]
+fn unpublished_preroll_only_passes_on_an_inherited_gap() {
+    for inherited in [false, true] {
+        let ring = CatchUpRing::new(2000, 3 * TS_PACKET_LEN as u64);
+        if inherited {
+            ring.inherit_gap();
+        }
+        for cc in 0..5 {
+            ring.push(&packet(cc), 0);
+        }
+        assert!(ring.stats().dropped_unsent > 0);
+        ring.discard_preroll();
+        ring.push(&packet(5), 1);
+        assert_eq!(ring.stats().backlog_chunks, 0);
+        assert_eq!(ring.gap_at_handover(), inherited);
+    }
+}
+
+#[test]
 fn oversized_ram_drop_follows_the_older_backlog() {
     let ring = CatchUpRing::new(2000, 3 * TS_PACKET_LEN as u64);
     ring.push(&packet(0), 0);

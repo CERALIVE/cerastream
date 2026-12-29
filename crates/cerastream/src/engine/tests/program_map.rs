@@ -14,6 +14,10 @@ enum Opening {
 // Hold back raw input until the other encoder has actually reached the mux.
 // Delaying just the encoded payload would let its caps announce the track.
 fn staged(f: &Fixture, order: Opening) -> (Arc<Engine>, Arc<Recorder>, StartParams) {
+    staged_at(f, order, 0)
+}
+
+fn staged_at(f: &Fixture, order: Opening, age: u64) -> (Arc<Engine>, Arc<Recorder>, StartParams) {
     let (engine, record) = setup_cameras(f, &["rear"], false);
     *record.scene.lock() = Scene::Open;
     let mut request = params(if order == Opening::VideoOnly {
@@ -35,6 +39,9 @@ fn staged(f: &Fixture, order: Opening) -> (Arc<Engine>, Arc<Recorder>, StartPara
     let recorder = record.clone();
     engine.set_test_session_factory(Arc::new(move || {
         let session = owner.upgrade().unwrap().build_session(&build)?;
+        if age != 0 {
+            session.egress.timeline.seed_age(&session.pipeline, age);
+        }
         let film = recorder.last();
         let tap = film.clone();
         session
@@ -249,6 +256,27 @@ async fn no_audio_uses_the_video_clock() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_requested_audio_does_not_hold_video() {
     opening(Opening::MissingAudio).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_audio_never_waits_for_thirty_seconds_of_program_age() {
+    for age in [0, 30] {
+        let fixture = Fixture::new();
+        let (engine, record, request) = staged_at(&fixture, Opening::MissingAudio, age);
+        let result = timeout(Duration::from_secs(7), engine.start(request)).await;
+        let film = record.last();
+        let video = film.mux_video.load(Ordering::Acquire);
+        let audio = film.audio.load(Ordering::Acquire);
+        assert!(video > 0, "age={age}: no video reached the mux");
+        assert_eq!(audio, 0, "age={age}: audio was not withheld");
+        result
+            .expect("bounded launch")
+            .unwrap_or_else(|error| panic!("age={age}s, video={video}, audio={audio}: {error}"));
+        record.confirm(&engine).await;
+        assert!(!film.bytes.lock().is_empty(), "age={age}: no worker output");
+        engine.stop(None).await.unwrap();
+        first_tables(&film.bytes.lock(), 1, false);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

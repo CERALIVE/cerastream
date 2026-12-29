@@ -183,7 +183,7 @@ impl Engine {
                 });
                 let good = self.known_good.lock();
                 if !cut && !good.has_candidate() && good.confirmed_target().is_some() {
-                    return Ok(());
+                    break;
                 }
                 if !cut
                     || !inner.covering_layout()
@@ -195,6 +195,9 @@ impl Engine {
             }
             tokio::time::sleep_until(due.min(Instant::now() + GATE_POLL)).await;
         }
+        #[cfg(test)]
+        self.pause_at_rollback_proof().await;
+        Ok(())
     }
 
     /// Let Start return without waiting for the rollback proof. Apply checks
@@ -206,6 +209,15 @@ impl Engine {
         self.confirm_live_candidate();
     }
 
+    #[cfg(test)]
+    async fn pause_at_rollback_proof(&self) {
+        let barrier = self.rollback_proof_barrier.lock().take();
+        if let Some((entered, resume)) = barrier {
+            entered.send(()).expect("rollback proof observer");
+            resume.await.expect("resume rollback proof");
+        }
+    }
+
     pub(super) async fn require_camera_rollback(
         &self,
         deadlines: ChangeDeadlines,
@@ -214,13 +226,7 @@ impl Engine {
         loop {
             self.confirm_live_candidate();
             #[cfg(test)]
-            {
-                let barrier = self.rollback_proof_barrier.lock().take();
-                if let Some((entered, resume)) = barrier {
-                    entered.send(()).expect("rollback proof observer");
-                    resume.await.expect("resume rollback proof");
-                }
-            }
+            self.pause_at_rollback_proof().await;
             if self.known_good.lock().confirmed_target().is_some() {
                 return Ok(());
             }

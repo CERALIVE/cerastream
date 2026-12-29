@@ -8,8 +8,8 @@
 //! 2. A camera that works is on air, and what leaves the engine is what that one sends now. The picture is
 //!    never black and never an old one while a camera works, also not for a moment. `camera_pictures.rs` reads
 //!    every single one that goes out, from the event on that changes what viewers should see.
-//! 3. The chosen camera is on air if it is there, in the mode that is set. A layout has both of its cameras.
-//! 4. A change that no camera can do is undone. It is not reported as applied, and all settings are as before.
+//! 3. Each visible camera sends a native mode. The encoder scales and retimes to the requested output.
+//! 4. A format that no camera can send is undone. It is not reported as applied, and all settings are as before.
 //!    With no camera at all, a change is refused.
 //! 5. A change leaves the camera on air where it is, unless it names another one.
 //!
@@ -25,17 +25,6 @@ use crate::engine::tests::live_apply_camera_return::run_pending;
 use crate::engine::STANDBY_LEG_ID;
 use cerastream_core::graph::spec::ElementSpec;
 use serde_json::Value;
-
-// Historical failures behind the steps left out of the walks. Some now have passing short tests below,
-// including the unsupported format while the main camera is away. No test expects a fault.
-
-// Without any camera, a change is to be refused. One that turns the layout off is applied, if it comes in the
-// two seconds in which the layout waits for its main camera.
-
-// A size or a rate that the camera on air cannot send. A live change to one is to be rescaled and applied on
-// that camera. It is not to be undone, and never to put another camera on air. Passthrough cannot rescale, so
-// it refuses. Today such a change is undone, or another camera goes on air, or it is applied in a mode that no
-// camera sends. The second camera of a layout is also asked for a size and a rate that it lacks.
 
 /// The sequences each test runs.
 const SEQUENCES: u64 = 2;
@@ -76,6 +65,9 @@ struct Set {
     size: (u32, u32),
     rate: u32,
     chosen: usize,
+    manual: bool,
+    /// A returning pick can be open without taking this camera off air.
+    cover: Option<usize>,
     layout: bool,
     encoder: &'static str,
 }
@@ -86,6 +78,8 @@ impl Set {
             size: HD,
             rate: 30,
             chosen: MAIN,
+            manual: false,
+            cover: None,
             layout,
             encoder: "v4l_mjpeg",
         }
@@ -144,12 +138,18 @@ fn sizes(at: usize) -> &'static [(u32, u32)] {
 fn can(at: usize, set: &Set) -> bool {
     let odd = ODD.get().filter(|_| at != SECOND);
     odd == Some(&(set.size.0, set.size.1, set.rate))
-        || (set.rate == rate_of(CAMERAS[at].0) && sizes(at).contains(&set.size))
+        || (sizes(at).contains(&set.size)
+            && (set.rate == rate_of(CAMERAS[at].0)
+                || at == SECOND
+                    && REAR_RANGE
+                        .get()
+                        .is_some_and(|&(min, max)| (min..=max).contains(&set.rate))))
 }
 
 /// A stream, and the cameras as they are, whatever the engine makes of it.
 struct Stage {
     engine: Arc<Engine>,
+    trace: String,
     cameras: Vec<Camera>,
     set: Set,
     /// The stream follows a backup in its size and rate.
@@ -165,6 +165,10 @@ struct Stage {
 
 impl Stage {
     async fn start(cameras: usize, layouts: bool, adapts: bool) -> Self {
+        Self::start_with(cameras, Set::new(layouts), adapts).await
+    }
+
+    async fn start_with(cameras: usize, set: Set, adapts: bool) -> Self {
         GONE.lock().clear();
         AT_OPEN.lock().clear();
         let fixture = Fixture::new();
@@ -185,10 +189,11 @@ impl Stage {
         });
         let mut stage = Self {
             engine,
+            trace: String::new(),
             cameras: cameras.collect(),
-            set: Set::new(layouts),
+            layouts: set.layout,
+            set,
             adapts,
-            layouts,
             ahead: Duration::ZERO,
             settled: false,
             _fixture: fixture,
@@ -208,7 +213,10 @@ impl Stage {
         if self.set.layout {
             choice["composition"] = layout()["composition"].clone();
         }
-        println!("  start {choice}");
+        println!(
+            "  {} start {}x{} {choice}",
+            self.trace, self.set.size.0, self.set.size.1
+        );
         for camera in &mut self.cameras {
             camera.joined = camera.plugged;
             camera.works = camera.plugged;
@@ -245,8 +253,11 @@ impl Stage {
 
     /// The camera is unplugged, and discovery knows, but the engine has not looked yet.
     fn pull(&mut self, at: usize) {
-        println!("  -{}", self.cameras[at].id);
+        println!("  {} -{}", self.trace, self.cameras[at].id);
         self.cameras[at].plugged = false;
+        if self.set.cover == Some(at) {
+            self.set.cover = None;
+        }
         self.settled = false;
         self.expects();
         GONE.lock().push(self.cameras[at].id.clone());
@@ -261,6 +272,18 @@ impl Stage {
     /// The camera is back, `renumbered` or as it was. The second one keeps its number: the simulated camera
     /// knows its one mode by that.
     fn plug_in(&mut self, at: usize, renumbered: bool) {
+        if at == self.set.chosen && !self.set.layout && !self.set.manual && !can(at, &self.set) {
+            // Decide before rebind, from the fixture, never from the resulting active pad.
+            // At 7.08 third was open before rear joined. Equal HD30 spares break
+            // ties in open order. At 14.13 layout-off already kept rear instead.
+            self.set.cover = match self.plugged().as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                [SECOND, THIRD] => self.set.cover.or(Some(THIRD)),
+                others => panic!("unexpected cover roster {others:?}"),
+            };
+            assert_eq!(self.camera_on_air(), self.set.cover, "before replug");
+        }
         let camera = &mut self.cameras[at];
         if renumbered && camera.id == camera.name {
             camera.id = format!("{}-2", camera.name);
@@ -271,17 +294,20 @@ impl Stage {
         GONE.lock().retain(|id| *id != camera.id);
         camera.plugged = true;
         camera.works = false;
-        println!("  +{}", camera.id);
+        println!("  {} +{}", self.trace, camera.id);
         self.settled = false;
         self.expects();
         self.list();
         self.engine.settled_rebind_tick();
+        if let Some(cover) = self.set.cover {
+            assert_eq!(self.camera_on_air(), Some(cover), "after replug");
+        }
     }
 
     /// The camera is unplugged as the engine opens it for that `time` from now on.
     fn unplug_as_it_opens(&self, at: usize, time: usize) {
         let id = self.cameras[at].id.clone();
-        println!("  -{id} as it opens, time {time}");
+        println!("  {} -{id} as it opens, time {time}", self.trace);
         let (gone, rows) = (id.clone(), self.rows());
         let engine = Arc::downgrade(&self.engine);
         let without = self.allowed(&self.set, Some(at));
@@ -315,6 +341,9 @@ impl Stage {
             .iter()
             .all(|(id, ..)| *id != self.cameras[at].id);
         self.cameras[at].plugged &= !reached;
+        if reached && self.set.cover == Some(at) {
+            self.set.cover = None;
+        }
         reached
     }
 
@@ -383,6 +412,9 @@ impl Stage {
             let look = self.viewers_see().await?;
             if waits && !self.is_best(look) {
                 self.settings_are_right(true)?;
+                if let Some(visible) = look {
+                    self.check_modes(visible)?;
+                }
                 continue;
             }
             self.check(look)?;
@@ -415,7 +447,7 @@ impl Stage {
         let asked = serde_json::from_value(delta.clone()).unwrap();
         let answer = self.engine.change_config(asked).await;
         let phase = answer.map(|own| own.phase);
-        println!("  {delta}: {phase:?}");
+        println!("  {} {delta}: {phase:?}", self.trace);
         self.rests().await;
         assert_eq!(self.engine.inner.lock().current_stream(), Some(stream));
         if phase.is_ok() {
@@ -430,6 +462,7 @@ impl Stage {
     /// A change that a camera can do is applied, and everything is right at once.
     async fn applies(&mut self, delta: Value, next: Set) -> Result<(), String> {
         let before = self.on_air();
+        let (old_size, old_rate) = self.checked_output();
         camera_pictures::expect(self.allowed(&next, None));
         let phase = self.change(&delta).await;
         if phase != Some(ConfigChangePhase::Applied) {
@@ -438,6 +471,11 @@ impl Stage {
         let names_a_camera = next.chosen != self.set.chosen;
         self.set = next;
         self.is_right().await?;
+        if delta.get("resolution").is_some() || delta.get("framerate").is_some() {
+            let size = delta["resolution"].as_str().unwrap_or(&old_size);
+            let rate = delta["framerate"].as_f64().unwrap_or(old_rate);
+            assert_eq!(self.output(), Some((size.to_owned(), rate)), "{delta}");
+        }
         self.kept(before.filter(|_| !names_a_camera))
     }
 
@@ -458,11 +496,13 @@ impl Stage {
         ends: Option<ConfigChangePhase>,
     ) -> Result<(), String> {
         let before = self.on_air();
+        let (size, rate) = self.checked_output();
         let phase = self.change(&delta).await;
         if phase != ends {
             return Err(format!("{delta} ends as {phase:?}, not {ends:?}"));
         }
         self.is_right().await?;
+        check_program(&self.engine, &size, rate as i32);
         self.kept(before)
     }
 
@@ -492,8 +532,12 @@ impl Stage {
         all.filter(|at| self.cameras[*at].plugged).collect()
     }
 
-    /// What viewers get from the cameras that are `there`, and how good that is. All backups are equally good.
+    /// An ineligible return cannot displace a working cover. Losing that cover
+    /// puts the open pick first again, including during an Apply or undo.
     fn best(set: &Set, there: &[usize]) -> Vec<(u8, Look)> {
+        if let Some(cover) = set.cover.filter(|at| there.contains(at)) {
+            return vec![(1, Look::one(cover))];
+        }
         let mut own = set.cameras();
         own.retain(|at| there.contains(at));
         match (own.first(), own.get(1)) {
@@ -646,28 +690,62 @@ impl Stage {
             .iter()
             .all(|at| self.cameras[*at].plugged);
         self.has_the_layout(self.set.layout && both)?;
-        let id = &self.cameras[self.set.chosen].id;
-        // A stream can follow a backup in its size and rate.
-        if look.and_then(|own| own.main) != Some(self.set.chosen) {
-            return Ok(());
-        }
+        self.check_modes(look.ok_or("no picture")?)
+    }
+
+    fn check_modes(&self, look: Look) -> Result<(), String> {
         let Set { size, rate, .. } = self.set;
-        let sent =
-            matrix::pad(&self.engine, id).map(|(_, width, height, rate)| (width, height, rate));
-        let mode = (
-            size.0 as i32,
-            size.1 as i32,
-            gst::Fraction::new(rate as i32, 1),
+        let adapted = self.adapts && look.main != Some(self.set.chosen) && is_adapted(&self.engine);
+        // Only rear can lower a walk's program. A larger or faster backup
+        // cannot raise it, even while another leg carries the adapted graph.
+        let ((width, height), fps) = if adapted {
+            (size.min(sizes(SECOND)[0]), rate.min(rate_of("rear")))
+        } else {
+            (size, rate)
+        };
+        check_program(
+            &self.engine,
+            &format!("{width}x{height}"),
+            fps.try_into().unwrap(),
         );
-        if sent != Some(mode) {
-            return Err(format!("{id} sends {sent:?}, not {mode:?}"));
-        }
-        let output = self.output();
-        let set = (format!("{}x{}", size.0, size.1), f64::from(rate));
-        if output.as_ref() != Some(&set) {
-            return Err(format!("the stream has {output:?}, not {set:?}"));
+        self.check_inputs(look)
+    }
+
+    fn check_inputs(&self, look: Look) -> Result<(), String> {
+        let Set { size, rate, .. } = self.set;
+        let reopened = self.set.cover.and_then(|cover| {
+            assert_eq!(look.main, Some(cover), "working cover");
+            self.cameras[self.set.chosen]
+                .plugged
+                .then_some(self.set.chosen)
+        });
+        for at in look.main.into_iter().chain(look.inset).chain(reopened) {
+            let id = &self.cameras[at].id;
+            let (media, w, h, fraction) =
+                matrix::pad(&self.engine, id).ok_or_else(|| format!("missing pad for {id}"))?;
+            let sent = Set {
+                size: (w.try_into().unwrap(), h.try_into().unwrap()),
+                rate: fraction.numer().try_into().unwrap(),
+                ..self.set.clone()
+            };
+            if media != "image/jpeg"
+                || fraction.denom() != 1
+                || !can(at, &sent)
+                || can(at, &self.set) && (sent.size != size || sent.rate != rate)
+            {
+                return Err(format!(
+                    "{id} sends {media} {w}x{h} at {fraction}, set {size:?} at {rate}"
+                ));
+            }
         }
         Ok(())
+    }
+
+    // Bind the snapshot to the actual encoder pad before a graph can be replaced.
+    fn checked_output(&self) -> (String, f64) {
+        let (size, rate) = self.output().unwrap();
+        check_program(&self.engine, &size, rate as i32);
+        (size, rate)
     }
 
     /// The size and the rate of the stream, whatever its camera sends.
@@ -699,16 +777,21 @@ impl Stage {
     ) -> Result<(), String> {
         self.settle().await?;
         for step in steps {
-            // Each step has numbers of its own, so one that is left out does not change the others.
+            // Keep each decision reproducible independently of earlier random draws.
             let random = &mut Random::new(number * 1_000 + step as u64);
+            self.trace = format!("{number}.{step:02}");
             match random.below(100) {
                 0..=49 => self.a_cable_moves(random).await?,
-                50..=74 => self.a_setting_changes(random).await?,
-                75..=84 => self.another_picture_is_chosen(random).await?,
+                50..=74 => self.a_setting_changes(random, (number, step)).await?,
+                75..=84 => {
+                    self.another_picture_is_chosen(random, (number, step))
+                        .await?
+                }
                 85..=94 => self.a_camera_drops_in_a_change(random).await?,
                 _ => self.starts_again(random).await?,
             }
         }
+        self.trace.clear();
         Ok(())
     }
 
@@ -724,6 +807,7 @@ impl Stage {
     }
 
     async fn a_cable_moves(&mut self, random: &mut Random) -> Result<(), String> {
+        let (size, rate) = self.checked_output();
         // The third camera of a stream with layouts stays, as a stand-in for the other two.
         let last = if self.layouts { SECOND } else { THIRD };
         let (there, away): (Vec<_>, Vec<_>) = (0..=last).partition(|at| self.cameras[*at].plugged);
@@ -737,7 +821,9 @@ impl Stage {
         // to come back, and sends nothing for that long.
         if !self.set.layout && random.chance(30) {
             self.goes_on()?;
-            return self.viewers_see().await.map(|_| ());
+            let visible = self.viewers_see().await?.ok_or("no picture")?;
+            check_program(&self.engine, &size, rate as i32);
+            return self.check_inputs(visible);
         }
         self.settle().await
     }
@@ -748,17 +834,15 @@ impl Stage {
         (away(MAIN), away(SECOND))
     }
 
-    /// The step is known to go wrong. See the list at the top.
-    fn left_out(step: &str) -> Result<(), String> {
-        println!("  left out: {step}");
-        Ok(())
-    }
-
-    async fn a_setting_changes(&mut self, random: &mut Random) -> Result<(), String> {
+    async fn a_setting_changes(
+        &mut self,
+        random: &mut Random,
+        slot: (u64, usize),
+    ) -> Result<(), String> {
         self.settle_first().await?;
-        let Some(on_air) = self.camera_on_air() else {
+        if self.camera_on_air().is_none() {
             return self.is_refused(encoder()).await;
-        };
+        }
         let (no_main, no_second) = self.lacks();
         let no_second = no_second && !no_main;
         match random.below(3) {
@@ -783,26 +867,48 @@ impl Stage {
                     options.push((json!({"framerate":rate}), Set { rate, ..next }));
                 }
                 options.retain(|(_, next)| *next != self.set);
-                let (delta, next) = options.swap_remove(random.below(options.len()));
-                let mut cameras = next.cameras();
-                cameras.push(on_air);
-                if cameras.iter().any(|at| !can(*at, &next)) {
-                    return Self::left_out("a size or a rate that one of the cameras lacks");
+                let (delta, mut next) = options.swap_remove(random.below(options.len()));
+                if can(next.chosen, &next) {
+                    next.cover = None;
                 }
+                // Earlier edits used to be omitted. Keep the new toggle and also exercise
+                // the original request from a different value on the same live cover.
+                let original = match slot {
+                    (5, 16) | (14, 16) => json!({"framerate":25}),
+                    (14, 6) => json!({"resolution":"852x480"}),
+                    _ => return self.applies(delta, next).await,
+                };
+                let before = self.set.clone();
+                let label = self.trace.clone();
+                self.trace = format!("{label} control");
+                self.applies(delta.clone(), next.clone()).await?;
+                self.trace.clone_from(&label);
+                self.applies(original, before).await?;
+                self.trace = format!("{label} restore");
                 self.applies(delta, next).await
             }
         }
     }
 
     /// The operator picks another camera, or turns a layout on or off.
-    async fn another_picture_is_chosen(&mut self, random: &mut Random) -> Result<(), String> {
+    async fn another_picture_is_chosen(
+        &mut self,
+        random: &mut Random,
+        slot: (u64, usize),
+    ) -> Result<(), String> {
         self.settle_first().await?;
         let there = self.plugged();
         let mut next = self.set.clone();
         if self.layouts {
             next.layout = !self.set.layout;
+            // Turning off the layout keeps its surviving inset, not the spare.
+            next.cover = (!next.layout
+                && !there.contains(&next.chosen)
+                && there.contains(&SECOND)
+                && !can(next.chosen, &next))
+            .then_some(SECOND);
             let mut cameras = next.cameras().into_iter();
-            return if next.layout && cameras.all(|at| there.contains(&at) && can(at, &next)) {
+            return if next.layout && cameras.all(|at| there.contains(&at)) {
                 self.applies(layout(), next).await
             } else if !next.layout && !there.is_empty() {
                 self.applies(json!({"composition":null}), next).await
@@ -810,20 +916,44 @@ impl Stage {
                 self.a_cable_moves(random).await
             };
         }
-        // A stream that adapted to its backup keeps that one's size if a camera is named in it.
-        let adapted = self.adapts && !there.contains(&self.set.chosen);
-        let mut others = there;
-        others.retain(|at| *at != self.set.chosen && can(*at, &self.set));
-        if others.is_empty() || adapted {
-            return self.a_cable_moves(random).await;
-        }
-        next.chosen = random.one_of(&others);
+        // The original draws indexed a native-only list. Keep the actual operator
+        // actions, not those indices into a different list after an output edit.
+        let (target, named) = match slot {
+            (0, 23) | (1, 3) | (8, 0) | (9, 0) => ("third", true),
+            (8, 1) => ("rear", true),
+            (2, 20) | (8, 14) => ("front-2", true),
+            (11, 20) => ("third-2", true),
+            (0, 7) => ("rear", false),
+            (1, 13) | (3, 1) | (8, 3) | (9, 3) => ("front", false),
+            (2, 22) => ("front-2", false),
+            (3, 0) | (9, 6) | (11, 1) => ("third", false),
+            (2, 21) | (8, 8) | (8, 21) => ("third-2", false),
+            // Rear alone was not an alternative to third here. Front comes back.
+            (9, 9) => return self.a_cable_moves(random).await,
+            _ => {
+                let adapted = self.adapts && !there.contains(&self.set.chosen);
+                let mut others = there;
+                others.retain(|at| *at != self.set.chosen);
+                if others.is_empty() || adapted {
+                    return self.a_cable_moves(random).await;
+                }
+                let camera = &self.cameras[random.one_of(&others)];
+                (camera.id.as_str(), !camera.joined || random.chance(50))
+            }
+        };
+        next.chosen = self
+            .cameras
+            .iter()
+            .position(|camera| camera.plugged && camera.id == target)
+            .ok_or_else(|| format!("{}: missing {target}", self.trace))?;
+        next.manual = true;
+        next.cover = None;
         let id = self.cameras[next.chosen].id.clone();
-        // A switch only goes to a camera that the stream has open.
-        if !self.cameras[next.chosen].joined || random.chance(50) {
+        if named {
             return self.applies(json!({"input_id":id}), next).await;
         }
-        println!("  switch to {id}");
+        assert!(self.cameras[next.chosen].joined, "switch to unopened {id}");
+        println!("  {} switch to {id}", self.trace);
         camera_pictures::expect(self.allowed(&next, None));
         switch(&self.engine, &id).await;
         self.set = next;
@@ -851,6 +981,7 @@ impl Stage {
         }
         self.unplug_as_it_opens(at, time);
         let phase = self.change(&delta).await;
+        let lost_cover = self.set.cover == Some(at);
         if !self.dropped(at) {
             let name = self.cameras[at].name;
             return Err(format!(
@@ -861,6 +992,9 @@ impl Stage {
             Some(ConfigChangePhase::Applied) if can_be_done => self.set.encoder = "auto",
             Some(ConfigChangePhase::Reverted) => {}
             _ => return Err(format!("{delta} ends as {phase:?} after the loss")),
+        }
+        if lost_cover {
+            self.is_right().await?;
         }
         self.settle().await
     }
@@ -942,6 +1076,7 @@ async fn a_backup_back_from_standby_undoes_an_impossible_format() {
     }
     set_up((1920, 1080), 30);
     let mut stage = Stage::start(3, false, true).await;
+    println!("standby control, not a walk");
     stage.decisions(10, (0..6).chain([7, 6])).await.unwrap();
     assert_eq!(stage.camera_on_air(), None);
     stage.is_refused(impossible()).await.unwrap();
@@ -955,6 +1090,410 @@ async fn a_slower_backup_keeps_the_stream_right() {
         ODD.set((HD.0, HD.1, 25)).unwrap();
         sequences(3, HD, 25, false).await;
     }
+}
+
+async fn edit_on_rear(delta: Value, after_return: bool) {
+    let mut stage = Stage::start(2, false, false).await;
+    stage.settle().await.unwrap();
+    if after_return {
+        stage.unplug(MAIN);
+        stage.settle().await.unwrap();
+        stage.plug_in(MAIN, false);
+        stage.settle().await.unwrap();
+    }
+    stage.set.chosen = SECOND;
+    stage.expects();
+    switch(&stage.engine, "rear").await;
+    stage.is_right().await.unwrap();
+    let mut next = stage.set.clone();
+    if let Some(rate) = delta["framerate"].as_u64() {
+        next.rate = rate.try_into().unwrap();
+    } else {
+        assert_eq!(delta["resolution"], "852x480");
+        next.size = SD;
+    }
+    stage.applies(delta, next).await.unwrap();
+    stage.settle().await.unwrap();
+    stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_only_the_original_camera_has_is_rescaled_on_the_switched_camera() {
+    if isolated() {
+        ODD.set((HD.0, HD.1, 25)).unwrap();
+        set_up(HD, 30);
+        edit_on_rear(json!({"framerate":25}), false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_change_does_not_leave_the_switched_camera_after_a_return() {
+    if isolated() {
+        set_up(SD, 30);
+        edit_on_rear(json!({"framerate":25}), true).await;
+    }
+}
+
+fn split_pair(rear_rate: u32) {
+    OWN.set(&[HD]).unwrap();
+    REAR.set((1920, 1080)).unwrap();
+    REAR_RATE.set(rear_rate).unwrap();
+    record_sizes(&[HD, (1920, 1080)]);
+    camera_pictures::watch(&[(MAIN, HD), (SECOND, (1920, 1080))]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_change_that_neither_camera_sends_keeps_the_switched_camera() {
+    if isolated() {
+        split_pair(30);
+        edit_on_rear(json!({"framerate":60}), false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rate_change_keeps_the_smaller_camera_switched_to() {
+    if isolated() {
+        ODD.set((HD.0, HD.1, 25)).unwrap();
+        set_up(SD, 30);
+        edit_on_rear(json!({"framerate":25}), false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_change_keeps_the_camera_switched_to() {
+    if isolated() {
+        set_up((640, 360), 30);
+        edit_on_rear(json!({"resolution":"852x480"}), false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_and_rate_split_between_two_cameras_keep_the_chosen_one() {
+    if !isolated() {
+        return;
+    }
+    split_pair(25);
+    let mut stage = Stage::start(2, false, false).await;
+    stage.settle().await.unwrap();
+    let next = Set {
+        size: (1920, 1080),
+        ..stage.set.clone()
+    };
+    stage
+        .applies(json!({"resolution":"1920x1080"}), next)
+        .await
+        .unwrap();
+    stage.settle().await.unwrap();
+    stage.stop().await.unwrap();
+}
+
+// Rear offers the requested size, but only at 25. The program keeps front at 30.
+async fn resize_on_front(mut stage: Stage, source: (u32, u32), size: (u32, u32)) {
+    stage.settle().await.unwrap();
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    let rear = (
+        "image/jpeg".to_owned(),
+        i32::try_from(size.0).unwrap(),
+        i32::try_from(size.1).unwrap(),
+        gst::Fraction::new(25, 1),
+    );
+    assert_eq!(matrix::pad(&stage.engine, "rear").unwrap(), rear);
+    let output = format!("{}x{}", size.0, size.1);
+    let next = Set {
+        size,
+        ..stage.set.clone()
+    };
+    stage
+        .applies(json!({"resolution":output}), next)
+        .await
+        .unwrap();
+    check_jpeg(&stage.engine, "front", source, &output, 30).await;
+    stage.settle().await.unwrap();
+    check_jpeg(&stage.engine, "front", source, &output, 30).await;
+    assert_eq!(matrix::pad(&stage.engine, "rear").unwrap(), rear);
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn front_keeps_720p_over_sd_when_only_rear_offers_1080p25() {
+    if isolated() {
+        set_up((1920, 1080), 25);
+        resize_on_front(Stage::start(2, false, false).await, HD, (1920, 1080)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn front_keeps_1080p30_when_only_rear_offers_720p25() {
+    if !isolated() {
+        return;
+    }
+    let front = (1920, 1080);
+    OWN.set(ONLY_1080P).unwrap();
+    REAR.set(HD).unwrap();
+    REAR_RATE.set(25).unwrap();
+    record_sizes(&[front, HD]);
+    camera_pictures::watch(&[(MAIN, front), (SECOND, HD)]);
+    let initial = Set {
+        size: front,
+        ..Set::new(false)
+    };
+    resize_on_front(Stage::start_with(2, initial, false).await, front, HD).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_1440x1080_only_camera_stays_native_when_the_program_changes_to_4k() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = rig(&fixture, &[(1440, 1080)]);
+    start_at(
+        &engine,
+        "1920x1080",
+        json!({"failover_rate_policy":"retime"}),
+    )
+    .await;
+    let stream = engine.inner.lock().current_stream().unwrap();
+    check_jpeg(&engine, "front", (1440, 1080), "1920x1080", 30).await;
+    let phase = change(&engine, json!({"resolution":"3840x2160"})).await;
+    assert_eq!(phase, ConfigChangePhase::Applied);
+    check_jpeg(&engine, "front", (1440, 1080), "3840x2160", 30).await;
+    after_a_while(&engine);
+    check_jpeg(&engine, "front", (1440, 1080), "3840x2160", 30).await;
+    assert_eq!(engine.inner.lock().current_stream(), Some(stream));
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_or_a_rate_that_the_camera_on_air_lacks_is_rescaled() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for chosen in [MAIN, SECOND] {
+        let mut stage = Stage::start(2, false, false).await;
+        stage.settle().await.unwrap();
+        if chosen == SECOND {
+            let next = Set {
+                chosen,
+                ..stage.set.clone()
+            };
+            stage
+                .applies(json!({"input_id":"rear"}), next)
+                .await
+                .unwrap();
+        }
+        for size in [SD, (1920, 1080), HD] {
+            let next = Set {
+                size,
+                ..stage.set.clone()
+            };
+            let delta = json!({"resolution":format!("{}x{}", size.0, size.1)});
+            stage.applies(delta, next).await.unwrap();
+        }
+        for rate in [25, 60] {
+            let next = Set {
+                rate,
+                ..stage.set.clone()
+            };
+            stage
+                .applies(json!({"framerate":rate}), next)
+                .await
+                .unwrap();
+        }
+        stage.settle().await.unwrap();
+        stage.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_size_or_a_rate_that_a_camera_of_a_layout_lacks_is_rescaled() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    for early_loss in [false, true] {
+        let mut stage = layout_beside(2).await;
+        if early_loss {
+            stage.unplug(MAIN);
+        }
+        let next = Set {
+            size: SD,
+            ..stage.set.clone()
+        };
+        let resize = json!({"resolution":"852x480"});
+        if early_loss {
+            // The broken layout has not yet selected its cover.
+            assert_eq!(
+                stage.change(&resize).await,
+                Some(ConfigChangePhase::Applied)
+            );
+            stage.set = next;
+            stage.is_right().await.unwrap();
+            assert_eq!(stage.camera_on_air(), Some(SECOND));
+        } else {
+            stage.applies(resize, next).await.unwrap();
+        }
+        let next = Set {
+            rate: 25,
+            ..stage.set.clone()
+        };
+        stage.applies(json!({"framerate":25}), next).await.unwrap();
+        returns(stage).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_is_refused_as_soon_as_no_camera_is_left() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    stage.unplug(SECOND);
+    stage.unplug(MAIN);
+    let generation = stage.engine.inner.lock().counter;
+    assert_eq!(stage.change(&json!({"composition":null})).await, None);
+    assert_eq!(stage.engine.inner.lock().counter, generation);
+    stage.settings_are_right(false).unwrap();
+    stage.settle().await.unwrap();
+    // Suspension itself can replace the graph. Neither retry may do so.
+    let (generation, graph, settings) = {
+        let inner = stage.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (
+            inner.counter,
+            session.picture.graph.clone(),
+            inner.intent.intended.clone(),
+        )
+    };
+    for delta in [json!({"composition":null}), json!({"framerate":25})] {
+        stage.is_refused(delta).await.unwrap();
+        let inner = stage.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(inner.counter, generation);
+        assert!(Arc::ptr_eq(&graph, &session.picture.graph));
+        assert_eq!(inner.intent.intended, settings);
+    }
+    returns(stage).await;
+}
+
+fn lose_layout_during_apply(stage: &mut Stage) {
+    use crate::engine::capture_rebind::bus_error::CaptureErrorRouter;
+    use gstreamer::prelude::Cast;
+
+    let router = CaptureErrorRouter::live(Arc::clone(&stage.engine.inner));
+    for at in [SECOND, MAIN] {
+        let source = {
+            let inner = stage.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let leg = session
+                .legs
+                .iter()
+                .find(|leg| leg.id == stage.cameras[at].id)
+                .unwrap();
+            leg.elements[0].clone()
+        };
+        stage.pull(at);
+        router.route(Some(source.upcast_ref()), "read failed");
+    }
+    let inner = stage.engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    assert!(session.composition.as_ref().unwrap().is_down());
+    assert!(!session.legs.iter().any(|leg| leg.is_capture));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_layout_before_applying_refuses_without_rebuilding() {
+    if isolated() {
+        empty_layout_during_change(false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_layout_after_applying_reverts_without_rebuilding() {
+    if isolated() {
+        empty_layout_during_change(true).await;
+    }
+}
+
+async fn empty_layout_during_change(applying: bool) {
+    use cerastream_ipc::messages::ChangeReceipt;
+
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    let engine = stage.engine.clone();
+    let stream = engine.inner.lock().current_stream().unwrap().0;
+    let graph = engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .picture
+        .graph
+        .clone();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    let barrier = if applying {
+        &engine.applying_barrier
+    } else {
+        &engine.rollback_proof_barrier
+    };
+    *barrier.lock() = Some((entered, held));
+    let edit = serde_json::from_value(json!({
+        "framerate":25,"attempt_id":"layout","stream_id":stream,"receipt":true
+    }))
+    .unwrap();
+    let worker = engine.clone();
+    let change = tokio::spawn(async move { worker.change_config(edit).await });
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    lose_layout_during_apply(&mut stage);
+    resume.send(()).unwrap();
+    let result = change.await.unwrap();
+    let receipt = engine
+        .inner
+        .lock()
+        .stop_ledger
+        .change
+        .receipts
+        .lookup(&stream, "layout");
+    if applying {
+        let reply = result.unwrap();
+        assert_eq!(reply.state, StreamState::Streaming);
+        assert_eq!(reply.phase, ConfigChangePhase::Reverted);
+        assert_eq!(reply.reason.as_deref(), Some("no_camera"));
+        assert_eq!(
+            receipt,
+            ChangeReceipt::Settled {
+                phase: ConfigChangePhase::Reverted,
+                reason: Some("no_camera".into()),
+                locked_size: None,
+            }
+        );
+    } else {
+        assert!(
+            matches!(result, Err(EngineError::ParamsInvalid(_))),
+            "{result:?}"
+        );
+        assert_eq!(receipt, ChangeReceipt::NotFound);
+    }
+    {
+        let inner = engine.inner.lock();
+        assert!(Arc::ptr_eq(
+            &graph,
+            &inner.session.as_ref().unwrap().picture.graph
+        ));
+    }
+    stage.settings_are_right(false).unwrap();
+    stage.settle().await.unwrap();
+    assert_eq!(stage.on_air().as_deref(), Some(STANDBY_LEG_ID));
+    assert_eq!(engine.inner.lock().current_stream().unwrap().0, stream);
+    returns(stage).await;
 }
 
 async fn undo_on_rear(stage: &mut Stage) {
@@ -1120,6 +1659,49 @@ async fn a_layout_returns_after_a_format_that_no_camera_has() {
     stage.settle().await.unwrap();
     stage.is_undone(impossible()).await.unwrap();
     returns(stage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_role_swap_while_waiting_returns_rear_with_front_in_the_inset() {
+    if !isolated() {
+        return;
+    }
+    let full = (1920, 1080);
+    OWN.set(&[(1920, 1080), HD]).unwrap();
+    REAR.set(full).unwrap();
+    record_sizes(&[full, HD]);
+    SOFTWARE_COMPOSITOR.store(true, Ordering::SeqCst);
+    camera_pictures::watch(&[(MAIN, full), (MAIN, HD), (SECOND, full)]);
+    let initial = Set {
+        size: full,
+        ..Set::new(true)
+    };
+    let mut stage = Stage::start_with(2, initial, false).await;
+    stage.settle().await.unwrap();
+    let stream = stage.engine.inner.lock().current_stream().unwrap();
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    // The new inset must be listed. Reopen front without advancing the return clock.
+    stage.plug_in(MAIN, false);
+    assert!(matrix::pad(&stage.engine, "front").is_some());
+    assert!(stage.engine.inner.lock().covering_layout());
+    stage.settings_are_right(false).unwrap();
+    assert!(stage.viewers_see().await.unwrap() == Some(Look::one(SECOND)));
+    stage.check_modes(Look::one(SECOND)).unwrap();
+    camera_pictures::expect(vec![(1, Look::one(SECOND))]);
+    let swap = json!({
+        "input_id":"rear",
+        "composition":{"secondary_input_id":"front","layout":"pip-top-right"}
+    });
+    assert_eq!(stage.change(&swap).await, Some(ConfigChangePhase::Applied));
+    stage.set.chosen = SECOND;
+    stage.settings_are_right(false).unwrap();
+    assert!(stage.viewers_see().await.unwrap() == Some(Look::one(SECOND)));
+    stage.check_modes(Look::one(SECOND)).unwrap();
+    stage.expects();
+    stage.settle().await.unwrap();
+    assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
+    stage.stop().await.unwrap();
 }
 
 /// The main camera of a layout is away, and the operator picks the second one. A pick counts more than what the

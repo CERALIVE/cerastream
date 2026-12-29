@@ -124,6 +124,11 @@ impl Engine {
     ) -> (Vec<(String, Option<String>)>, Vec<DiscoveredDevice>) {
         let (suspended, carried, primary, places, picked) = {
             let inner = self.inner.lock();
+            if inner.rebuild.device_free {
+                cameras.clear();
+                let lost = inner.rebuild.cameras.places().map(Place::stored).collect();
+                return (lost, Vec::new());
+            }
             let cameras = inner.cameras();
             let suspended = inner.suspended_pick();
             let suspended = suspended.filter(|_| origin == StartOrigin::Internal);

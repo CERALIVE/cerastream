@@ -1165,6 +1165,19 @@ worst possible outcome. `input_id` is part of the delta, so a **source change
 rides this transaction** rather than the live `switch-input` path (which switches
 a pad and cannot renegotiate caps).
 
+**Live program output.** Require `live-program-output` in the running engine's
+`get-capabilities.features` on this connection after `hello`. If the call is
+unsupported, the array is absent or the token is missing, keep the native
+mode checks. Neither a version nor a previous connection proves support.
+
+For a live camera transcode, send `resolution`, `framerate` or both without
+changing the pipeline, input or capture mode. An omitted axis keeps its live
+program value. The engine can scale or retime the same serving camera rather
+than switch cameras to match the output. The camera still opens in a mode it
+offers. Platform and pipeline limits and the normal Apply checks still apply.
+Refuse this nonnative output change during passthrough or without a live camera,
+including black standby. It adds no camera mode to idle selection or Start.
+
 A non-null composition-only delta on an already-composed session is the narrow live
 exception. Repeating `secondary_input_id` writes `layout` on the running
 `rgacompositor` and `alpha` on `sink_1` without rebuilding the pipeline. A changed
@@ -1239,7 +1252,10 @@ Black during a rebuild does not necessarily mean `no_camera`. If the
 selected input failed and another real input is still open, Apply and
 rollback wait for that input's advancing video and the same send check.
 Black alone cannot confirm that input. If no camera remains, a camera
-Apply can revert to the old settings on standby.
+Apply can revert to the old settings on standby. If the selected camera
+drops and the trial delivers standby, losing a warming spare does not
+end the program. The trial stays live but unconfirmed. Its actual output
+size can differ from the saved size.
 
 **Live but unconfirmed.** A viable replacement that misses confirmation stays
 on air. The reply, `config-change` event and keyed receipt agree on

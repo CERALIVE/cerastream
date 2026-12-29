@@ -1,8 +1,9 @@
 //! Random sequences of what can happen to the cameras of a stream: plugged in, unplugged, moved to
 //! another USB port, dropped by a hub or hung, with settings changes and the engine's own rebuilds
 //! in between. After each of them the stream must have one place for each camera, wait for none
-//! that is there, and have the operator's pick on air. In half of them the operator also stops the
-//! stream and starts it again. In between, cameras are plugged in and out, the preview opens them,
+//! that is there, and keep a working cover if the automatic return lacks the program mode.
+//! In half of them the operator also stops the stream and starts it again.
+//! In between, cameras are plugged in and out, the preview opens them,
 //! and discovery has them back one by one or knows nothing of it yet. No camera may be listed twice
 //! then, and the Start must put the listed camera it names on air, with the others as its backups.
 //!
@@ -15,13 +16,15 @@ use super::number_taken::stops_sending;
 use super::*;
 use crate::engine::held_devices::Closed;
 use crate::engine::stream_cameras::Place;
-use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
+use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase, VideoPassthrough};
+use cerastream_ipc::start_attempt::StartAttemptId;
 
 /// The sequences each test runs. A sequence depends on its number alone.
 const WALKS: u64 = 6;
 /// The sequences from this number on also stop and start the stream.
 const WITH_RESTARTS: u64 = 2_000_000;
 const PARTS: u64 = 8;
+const START_SIZE: &str = "1920x1080";
 const PORTS: [&str; 7] = ["5-1", "7-1", "8-1", "6-1", "9-1", "4-1", "3-1"];
 
 pub(in crate::engine::tests) struct Random(u64);
@@ -96,6 +99,24 @@ impl Camera {
     fn is_twin(&self) -> bool {
         self.name != 'D'
     }
+
+    // Every listed mode is 30 fps. The replay source can also negotiate unlisted sizes.
+    fn listed_size(&self) -> &'static str {
+        if self.is_twin() {
+            START_SIZE
+        } else {
+            "852x480"
+        }
+    }
+}
+
+// Start and an edit during suspension try the requested mode first.
+// A subsequent encoded Apply ranks the returning camera's listed modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReturnRoute {
+    Converted,
+    Suspended,
+    Strict,
 }
 
 /// The cameras as they are, whatever the engine makes of it.
@@ -104,6 +125,14 @@ struct Bench {
     cameras: Vec<Camera>,
     /// The operator's.
     pick: usize,
+    manual: bool,
+    route: ReturnRoute,
+    reopened: Option<Instant>,
+    output: &'static str,
+    passthrough: Option<VideoPassthrough>,
+    /// Physical camera, not a reusable video number or the graph's active input.
+    cover: Option<usize>,
+    owner: Option<StartAttemptId>,
     /// The USB ports cannot tell any more which of the twins is the pick, or a camera that is new
     /// to the stream took over from it.
     undecidable: bool,
@@ -124,6 +153,12 @@ struct Bench {
 
 impl Bench {
     async fn start(fixture: &Fixture, random: &mut Random) -> Self {
+        let world = Self::prepare(fixture, random.chance(60), random.chance(25));
+        let (params, mode) = request(random, A);
+        world.launch(params, mode).await
+    }
+
+    fn prepare(fixture: &Fixture, with_d: bool, with_e: bool) -> Self {
         let first = bench(fixture.root());
         let camera = |name, home, number| Camera {
             name,
@@ -142,12 +177,19 @@ impl Bench {
             row: first.clone(),
         };
         let mut cameras = vec![camera('A', "5-1", 2), camera('C', "7-1", 3)];
-        cameras.extend(random.chance(60).then(|| camera('D', "8-1", 6)));
-        cameras.extend(random.chance(25).then(|| camera('E', "6-1", 4)));
+        cameras.extend(with_d.then(|| camera('D', "8-1", 6)));
+        cameras.extend(with_e.then(|| camera('E', "6-1", 4)));
         let mut world = Self {
             engine: Arc::new(engine_with(fixture, Vec::new())),
             cameras,
             pick: 0,
+            manual: false,
+            route: ReturnRoute::Strict,
+            reopened: None,
+            output: START_SIZE,
+            passthrough: None,
+            cover: None,
+            owner: None,
             undecidable: false,
             taken_over: false,
             restarts: false,
@@ -164,9 +206,15 @@ impl Bench {
             world.plug_in(at, home, number);
         }
         world.list();
-        let (params, mode) = request(random, A);
+        world
+    }
+
+    async fn launch(self, params: StartParams, mode: &str) -> Self {
+        let mut world = self;
         let started = world.engine.start(params.clone()).await;
         started.expect("the Start streams A");
+        world.owner = Some(world.engine.inner.lock().current_stream().unwrap().0);
+        world.passthrough = params.video_passthrough;
         world.engine.force_known_good(params);
         let names: String = world.cameras.iter().map(|camera| camera.name).collect();
         world.log.push(format!("{names} {mode}:"));
@@ -197,6 +245,16 @@ impl Bench {
         };
         let replaced = self.stream != stream;
         let open = self.open();
+        if replaced {
+            // A rebuild (including rollback) can reopen the pick before the next
+            // simulated tick. Keep that attachment's actual construction or carried time.
+            let pick = open.iter().find(|(_, at)| *at == Some(self.pick));
+            self.reopened = pick.and_then(|(id, _)| {
+                let inner = self.engine.inner.lock();
+                let ctx = inner.session.as_ref()?.rebind.as_ref()?;
+                ctx.committed_at.get(id).copied()
+            });
+        }
         let is_open = open.iter().any(|(_, own)| own.is_some());
         // Passthrough gives its own camera and the twins beside it a place. The others keep theirs.
         let own = open.iter().find_map(|(_, own)| *own).unwrap_or(self.pick);
@@ -274,6 +332,12 @@ impl Bench {
     }
 
     fn leaves_the_bus(&mut self, at: usize) {
+        if at == self.pick || self.cover == Some(at) {
+            self.reopened = None;
+        }
+        if self.cover == Some(at) {
+            self.cover = None;
+        }
         let port = self.cameras[at].port;
         a_on_the_bus(|units| units.retain(|unit| unit.port != port));
     }
@@ -454,14 +518,14 @@ impl Bench {
             self.unplug(at);
         }
         self.notice().await;
-        self.pass(1).await;
+        self.pass(1).await?;
         self.change(random, "1280x720").await;
         self.has_one_place_each()?;
         if self.cameras[at].plugged {
             self.unplug(at);
         }
         self.plug_in(at, self.cameras[at].port, 2 + random.below(6));
-        self.settle().await;
+        self.settle().await?;
         self.is_right()?;
         if !is_passed_through(self) {
             return Err("passthrough did not come back".into());
@@ -471,6 +535,7 @@ impl Bench {
 
     /// The engine notices every open camera that sends no more.
     async fn notice(&mut self) {
+        self.choose_cover();
         for (id, own) in self.open() {
             if own.is_some_and(|at| self.cameras[at].works()) {
                 continue;
@@ -483,6 +548,7 @@ impl Bench {
             if passed_through {
                 self.list();
                 super::lost_together::passthrough_fails(&self.engine).await;
+                self.route = ReturnRoute::Suspended;
                 self.join();
                 return;
             }
@@ -491,8 +557,9 @@ impl Bench {
     }
 
     /// A recovery pass, and what the engine does by itself `seconds` later.
-    async fn pass(&mut self, seconds: u64) {
+    async fn pass(&mut self, seconds: u64) -> Result<(), String> {
         self.list();
+        self.choose_cover();
         {
             let mut inner = self.engine.inner.lock();
             let session = inner.session.as_mut().expect("a stream");
@@ -501,28 +568,163 @@ impl Bench {
                 ctx.test_clock = Some(Arc::new(move || now));
             }
         }
+        // Even a listed match can finish dwell between edits, before settle().
+        // A suspended graph instead owes a separate Resume or Restore.
+        let returning = self.cover.filter(|&cover| {
+            !self.manual
+                && !self.undecidable
+                && self.cameras[self.pick].works()
+                && (self.cameras[self.pick].listed_size() != self.output
+                    || (self.open().iter().any(|(_, at)| *at == Some(cover))
+                        && self.engine.inner.lock().intent.projection_kind().is_none()))
+        });
+        if let Some(cover) = returning {
+            self.check_encoded(cover)?;
+        }
+        let was_open = self.open().iter().any(|(_, at)| *at == Some(self.pick));
         recovery_pass(&self.engine);
         self.join();
+        if let Some(cover) = returning {
+            self.check_return(cover, was_open)?;
+        }
         self.now += Duration::from_secs(seconds);
         self.engine.passthrough_suspend_tick_at(self.now);
         self.engine.rate_adapt_tick_at(self.now);
-        if self.engine.inner.lock().intent.pending.is_some() {
+        let pending = {
+            let inner = self.engine.inner.lock();
+            inner.intent.pending.as_ref().map(|request| request.kind)
+        };
+        if let Some(kind) = pending {
             self.list();
+            let before = self.stream.clone();
             self.log.push("rebuilt".into());
             run_queued(&self.engine).await;
             self.join();
+            if self.stream != before && !self.undecidable {
+                self.check_rebuild(kind)?;
+            }
         }
+        Ok(())
     }
 
-    async fn settle(&mut self) {
+    fn check_rebuild(&mut self, kind: TransitionKind) -> Result<(), String> {
+        let projection = self.engine.inner.lock().intent.projection_kind();
+        match (kind, projection, self.cover) {
+            (TransitionKind::Adapt, Some(TransitionKind::Adapt), Some(cover)) => {
+                self.check_encoded_at(cover, self.cameras[cover].listed_size())?;
+            }
+            (TransitionKind::Restore, None, _) => {
+                if self.returning_behind_cover().is_some() && !self.strict_replay() {
+                    return Err("restore displaced a working cover without the set mode".into());
+                }
+                self.check_encoded(self.pick)?;
+                self.cover = None;
+                self.reopened = None;
+            }
+            (TransitionKind::Resume, None, _) => {
+                let camera = &self.cameras[self.pick];
+                let id = self.listed_as(self.pick).expect("resumed camera");
+                super::lost_together::assert_route(
+                    &self.engine,
+                    crate::engine::SessionMode::Passthrough,
+                    (&id, camera.port),
+                );
+                self.route = ReturnRoute::Strict;
+                self.cover = None;
+                self.reopened = None;
+            }
+            _ => {} // A queued attempt or fallback does not prove a return.
+        }
+        Ok(())
+    }
+
+    async fn settle(&mut self) -> Result<(), String> {
         self.notice().await;
         // The engine tries a camera that hung again after half a minute at the latest.
         for seconds in [5, 5, 5, 40, 40, 40, 5, 5] {
-            self.pass(seconds).await;
+            self.pass(seconds).await?;
+        }
+        if self.cameras[self.pick].works() && self.returning_behind_cover().is_none() {
+            self.cover = None;
+        }
+        Ok(())
+    }
+
+    /// Loss favors a native camera, then discovery order. A later arrival or
+    /// resize does not displace the camera that already took the picture.
+    fn choose_cover(&mut self) {
+        if self.cover.is_none() && !self.cameras[self.pick].works() {
+            self.cover = self
+                .cameras_that(Camera::works)
+                .into_iter()
+                .min_by_key(|&at| self.cameras[at].listed_size() != self.output);
         }
     }
 
-    async fn change(&mut self, random: &mut Random, change: &str) {
+    // Only the physical open starts dwell. Neither the winner nor its negotiated
+    // size decides whether this fixture can supply the strict request.
+    fn check_return(&mut self, cover: usize, was_open: bool) -> Result<(), String> {
+        let open = self.open().iter().any(|(_, at)| *at == Some(self.pick));
+        if open && (self.strict_replay() || self.cameras[self.pick].listed_size() == self.output) {
+            {
+                let inner = self.engine.inner.lock();
+                let session = inner.session.as_ref().unwrap();
+                let id = self.check_source(session, self.pick);
+                assert_eq!(session.cameras.pick().unwrap().id(), id);
+                for camera in self.cameras.iter().filter(|c| c.hangs && c.joined) {
+                    assert!(session.cameras.places().any(|place| {
+                        place.is_lost()
+                            && place
+                                .camera()
+                                .is_some_and(|row| row.usb_attachment == camera.row.usb_attachment)
+                    }));
+                }
+            }
+            if !was_open {
+                self.reopened = Some(self.now);
+            }
+            let since = self.reopened.ok_or("open pick has no dwell origin")?;
+            if self.now.duration_since(since) >= Duration::from_secs(3) {
+                self.check_encoded(self.pick)?;
+                let inner = self.engine.inner.lock();
+                self.check_source(inner.session.as_ref().unwrap(), cover);
+                self.cover = None;
+                self.reopened = None;
+                return Ok(());
+            }
+        }
+        self.check_encoded(cover)
+    }
+
+    fn strict_replay(&self) -> bool {
+        self.route == ReturnRoute::Strict
+            && MODES.iter().any(|&(media, width, height)| {
+                media == "video/x-h264" && format!("{width}x{height}") == self.output
+            })
+    }
+
+    fn accepted_size(&mut self, size: &'static str) {
+        self.route = match self.route {
+            ReturnRoute::Suspended if size != self.cameras[self.pick].listed_size() => {
+                self.cover = None;
+                ReturnRoute::Strict
+            }
+            ReturnRoute::Suspended => ReturnRoute::Suspended,
+            ReturnRoute::Strict | ReturnRoute::Converted => ReturnRoute::Converted,
+        };
+        self.output = size;
+        self.choose_cover();
+    }
+
+    fn returning_behind_cover(&self) -> Option<usize> {
+        self.cover.filter(|_| {
+            !self.manual
+                && !self.undecidable
+                && self.cameras[self.pick].listed_size() != self.output
+        })
+    }
+
+    async fn change(&mut self, random: &mut Random, change: &'static str) {
         // Discovery can still have to see what happened last.
         if random.chance(25) {
             self.log.push("late".into());
@@ -533,16 +735,54 @@ impl Bench {
         }
         self.log.push(change.into());
         let size = serde_json::json!({ "resolution": change });
-        let change = serde_json::from_value(size).unwrap();
+        let delta = serde_json::from_value(size).unwrap();
         let waited = self.has_passthrough();
+        // Verify the old shot before the new axes can change return eligibility.
+        if !waited
+            && !self.manual
+            && !self.undecidable
+            && self.cover.is_none()
+            && self.cameras[self.pick].works()
+            && self.open().iter().any(|(_, at)| *at == Some(self.pick))
+        {
+            if let Err(reason) = self.check_encoded(self.pick) {
+                self.wrong = Err(reason);
+                return;
+            }
+        }
+        let repeat = self
+            .returning_behind_cover()
+            .filter(|_| self.output == change && !self.cameras[self.pick].works());
         // One that finds no camera is refused.
-        let result = self.engine.change_config(change).await;
+        let result = self.engine.change_config(delta).await;
         let applied = |own: &ChangeConfigResult| own.phase == ConfigChangePhase::Applied;
         let undone = !result.as_ref().is_ok_and(applied);
+        if !undone {
+            self.accepted_size(change);
+        }
         if undone && waited && !self.has_passthrough() {
             self.wrong = Err("an undone change ended the wait for passthrough".into());
         }
         self.join();
+        if let Some(cover) = repeat {
+            assert!(!undone, "repeated cover edit: {result:?}");
+            self.wrong = self.check_encoded(cover);
+            let inner = self.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            assert!(session.cameras.pick().unwrap().is_lost());
+            for at in self.cameras_that(Camera::works) {
+                self.check_source(session, at);
+            }
+        } else if !undone
+            && !self.undecidable
+            && self.output != self.cameras[self.pick].listed_size()
+        {
+            if let Some(cover) = self.returning_behind_cover() {
+                self.wrong = self.check_encoded(cover);
+            } else if self.cameras[self.pick].works() && self.cover.is_none() {
+                self.wrong = self.check_encoded(self.pick);
+            }
+        }
     }
 
     /// The stream passes its camera through, or waits for that.
@@ -598,6 +838,7 @@ impl Bench {
         let mut known = self.cameras_that(|camera| camera.plugged);
         known.retain(|at| is_there(self, at));
         let (params, mode) = request(random, &id);
+        let passthrough = params.video_passthrough;
         let name = self.cameras[pick].name;
         self.log.push(format!("start {name} as {id} {mode}"));
         match self.starts(random, pick, params).await {
@@ -616,6 +857,13 @@ impl Bench {
             camera.mistaken = false;
         }
         (self.pick, self.undecidable, self.taken_over) = (pick, false, false);
+        self.owner = Some(self.engine.inner.lock().current_stream().unwrap().0);
+        self.passthrough = passthrough;
+        self.output = START_SIZE;
+        self.manual = false;
+        self.route = ReturnRoute::Strict;
+        self.reopened = None;
+        self.cover = None;
         self.now = self.now.max(Instant::now());
         self.join();
         self.join_by_the_record();
@@ -795,7 +1043,10 @@ impl Bench {
         self.cameras[at].hangs = true;
         self.notice().await;
         for _ in 0..=random.below(2) {
-            self.pass(1).await;
+            if let Err(reason) = self.pass(1).await {
+                self.wrong = Err(reason);
+                return;
+            }
         }
         let (port, number) = (self.cameras[at].port, 2 + random.below(6));
         self.unplug(at);
@@ -803,7 +1054,10 @@ impl Bench {
         let name = self.cameras[at].name;
         self.log.push(format!("{name} resets itself #{number}"));
         for _ in 0..random.below(3) {
-            self.pass(1).await;
+            if let Err(reason) = self.pass(1).await {
+                self.wrong = Err(reason);
+                return;
+            }
         }
         if random.chance(60) {
             self.restart(random).await;
@@ -888,16 +1142,20 @@ impl Bench {
                     .switch_input(serde_json::from_value(pick).unwrap());
                 if picked.await.is_ok() {
                     self.pick = own.unwrap();
+                    self.manual = true;
+                    self.route = ReturnRoute::Converted;
+                    self.reopened = None;
+                    self.cover = None;
                     self.log
                         .push(format!("pick {}", self.cameras[self.pick].name));
                 }
             }
             73..=82 => {
                 self.log.push("time".into());
-                self.settle().await;
+                self.wrong = self.settle().await;
             }
             83..=89 => self.change(random, "1920x1080").await,
-            // No camera can send that one, so the change is undone. D would be scaled.
+            // The twins cannot capture 720p directly, but encoded output can scale to it.
             90..=93 if self.cameras.iter().all(Camera::is_twin) => {
                 self.change(random, "1280x720").await;
             }
@@ -978,6 +1236,85 @@ impl Bench {
         Ok(())
     }
 
+    /// Check the actual source before scaling, not the advertised ladder or the output.
+    fn check_source<'a>(&self, session: &'a Session, at: usize) -> &'a str {
+        let camera = &self.cameras[at];
+        let leg = session
+            .legs
+            .iter()
+            .find(|leg| {
+                leg.is_capture
+                    && leg.held_device.as_ref().is_some_and(|held| {
+                        held.usb_attachment == camera.row.usb_attachment
+                            && held.physical_group_id == camera.row.physical_group_id
+                            && held.id == leg.id
+                    })
+            })
+            .unwrap_or_else(|| panic!("{} not open at {}", camera.name, camera.port));
+        let caps = leg.elements[0]
+            .static_pad("src")
+            .unwrap()
+            .current_caps()
+            .unwrap();
+        assert!(caps.is_fixed(), "{caps}");
+        let row = caps.structure(0).unwrap();
+        assert_eq!(row.name().as_str(), "video/x-h264");
+        let width = row.get::<i32>("width").unwrap();
+        let height = row.get::<i32>("height").unwrap();
+        let expected = if at == self.pick && self.strict_replay() {
+            self.output
+        } else {
+            camera.listed_size()
+        };
+        assert_eq!(format!("{width}x{height}"), expected);
+        assert_eq!(
+            row.get::<gst::Fraction>("framerate").unwrap(),
+            gst::Fraction::new(30, 1)
+        );
+        assert_eq!(session.switch_target_pad(&leg.id), Some(&leg.sink_pad));
+        &leg.id
+    }
+
+    fn check_encoded(&self, air: usize) -> Result<(), String> {
+        self.check_encoded_at(air, self.output)
+    }
+
+    fn check_encoded_at(&self, air: usize, program: &str) -> Result<(), String> {
+        let inner = self.engine.inner.lock();
+        assert_eq!(
+            inner.current_stream().unwrap().0,
+            *self.owner.as_ref().unwrap()
+        );
+        let session = inner.session.as_ref().unwrap();
+        let intended = inner.intent.intended.as_ref().unwrap();
+        let pick = session.cameras.pick().unwrap();
+        assert_eq!(intended.input_id.as_deref(), Some(pick.id()));
+        assert_eq!(intended.resolution.as_deref(), Some(self.output));
+        assert_eq!(intended.framerate, Some(30.0));
+        assert_eq!(intended.video_passthrough, self.passthrough);
+        let status = session.active_encode();
+        assert_eq!(status.passthrough, Some(false));
+        let id = self.check_source(session, air);
+        if status.active_input.as_deref() != Some(id) {
+            let camera = &self.cameras[air];
+            return Err(format!(
+                "expected {} at {} ({id}) on air at {}, got {:?}",
+                camera.name, camera.port, program, status.active_input
+            ));
+        }
+        if air == self.pick {
+            assert_eq!(pick.id(), id);
+        }
+        let switch = session.switch.as_ref().unwrap();
+        assert_eq!(
+            switch.property::<Option<gst::Pad>>("active-pad"),
+            session.leg_pad(id).cloned()
+        );
+        drop(inner);
+        super::super::recorded_camera::check_program(&self.engine, program, 30);
+        Ok(())
+    }
+
     /// Once the stream has settled.
     fn is_right(&mut self) -> Result<(), String> {
         self.list();
@@ -1010,12 +1347,48 @@ impl Bench {
         if on_air.is_none() && !works.is_empty() {
             return Err(format!("the picture is black: {state}"));
         }
-        if !self.undecidable && works.contains(&self.pick) && on_air != Some(self.pick) {
-            let pick = self.cameras[self.pick].name;
-            return Err(format!(
-                "{pick} is picked and there, but not on air: {state}"
-            ));
+        if !self.undecidable && works.contains(&self.pick) {
+            let cover = self.returning_behind_cover();
+            if self.strict_replay() && cover.is_some() {
+                return Err(format!("strict return did not complete dwell: {state}"));
+            }
+            let expected = cover.unwrap_or(self.pick);
+            if on_air != Some(expected) {
+                return Err(format!(
+                    "expected {} on air: {state}",
+                    self.cameras[expected].name
+                ));
+            }
+            assert_eq!(session.active_encode().active_input.as_ref(), Some(active));
+            if let Some(switch) = &session.switch {
+                let pad = session.switch_target_pad(active).expect("live target");
+                assert_eq!(switch.property::<gst::Pad>("active-pad"), *pad);
+            }
+            if let Some(at) = cover {
+                let id = self.check_source(session, self.pick);
+                assert_eq!(session.cameras.pick().unwrap().id(), id);
+                drop(inner);
+                self.check_encoded(at)?;
+            } else if self.strict_replay() && self.output != self.cameras[self.pick].listed_size() {
+                drop(inner);
+                self.check_encoded(self.pick)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Only after the original walk: lose the cover, then let it reopen as a spare.
+    async fn lose_cover(&mut self, at: usize) -> Result<(), String> {
+        let id = self.listed_as(at).expect("serving camera listed");
+        stops_sending(&self.engine, &id);
+        self.cover = None;
+        self.check_encoded(self.pick)?;
+        assert_eq!(waiting(&self.engine).0, [id]);
+        self.settle().await?;
+        self.is_right()?;
+        self.check_encoded(self.pick)?;
+        let inner = self.engine.inner.lock();
+        self.check_source(inner.session.as_ref().unwrap(), at);
         Ok(())
     }
 }
@@ -1025,7 +1398,7 @@ fn request(random: &mut Random, id: &str) -> (StartParams, &'static str) {
     let passthrough = random.chance(50);
     let mut params = uvc_start(&dual_codec_device(), "fixed", passthrough.then_some("on"));
     params.input_id = Some(id.into());
-    params.resolution = Some("1920x1080".into());
+    params.resolution = Some(START_SIZE.into());
     params.framerate = Some(30.0);
     params.failover_rate_policy = random
         .chance(70)
@@ -1060,16 +1433,18 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
         // Fewer than three seconds between two events, so a camera has not settled yet.
         for _ in 0..random.below(3) {
             world.notice().await;
-            world.pass(1).await;
+            result = world.pass(1).await;
+            if result.is_err() {
+                break;
+            }
         }
-        result = world.has_one_place_each();
+        result = result.and_then(|()| world.has_one_place_each());
         if result.is_err() {
             break;
         }
     }
     if result.is_ok() {
-        world.settle().await;
-        result = world.is_right();
+        result = world.settle().await.and_then(|()| world.is_right());
     }
     if result.is_ok() {
         // Every camera is back, each at its own port if that is free.
@@ -1092,15 +1467,22 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
                 .find(|port| !used(port));
             let number = 2 + random.below(6);
             world.plug_in(at, port.unwrap(), number);
-            world.pass(1).await;
+            result = world.pass(1).await;
+            if result.is_err() {
+                break;
+            }
         }
-        world.settle().await;
-        result = world.is_right();
+        if result.is_ok() {
+            result = world.settle().await.and_then(|()| world.is_right());
+        }
     }
     if result.is_ok() {
         // Its own numbers, so a sequence stays the one it was.
         let mut random = Random::new(!number);
         result = world.is_lost_in_an_undone_change(&mut random).await;
+    }
+    if let Some(at) = world.returning_behind_cover().filter(|_| result.is_ok()) {
+        result = world.lose_cover(at).await;
     }
     let stopped = world.engine.stop(None).await;
     if result.is_ok() {
@@ -1111,6 +1493,111 @@ async fn walk(number: u64, events: &mut Vec<String>) -> Result<(), String> {
     }
     events.extend_from_slice(&world.log);
     result.map_err(|wrong| format!("{number}: {}\n    {wrong}", world.log.join(" ")))
+}
+
+/// A graph that starts on D has no pad switch to remember. Only an explicit
+/// choice of D may turn the next output edit into direct passthrough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_resize_keeps_an_unpicked_cover_encoded() {
+    use super::lost_together::{assert_route, check_apply};
+    use crate::engine::SessionMode::{Passthrough, Transcode};
+    use ConfigChangePhase::{Applied, Reverted};
+
+    if !in_own_process(
+        module_path!(),
+        "repeated_resize_keeps_an_unpicked_cover_encoded",
+    ) {
+        return;
+    }
+    const D: &str = "/dev/video4";
+    for manual in [false, true] {
+        let fixture = Fixture::new();
+        let mut params = uvc_start(&dual_codec_device(), "fixed", Some("on"));
+        params.input_id = Some(A.into());
+        params.resolution = Some(START_SIZE.into());
+        params.framerate = Some(30.0);
+        let mut world = Bench::prepare(&fixture, true, false)
+            .launch(params, "passthrough")
+            .await;
+        let engine = Arc::clone(&world.engine);
+        let small = || serde_json::json!({"resolution":"852x480"});
+        let direct_a = || {
+            assert_route(&engine, Passthrough, (A, "5-1"));
+            let inner = engine.inner.lock();
+            let intended = inner.intent.intended.as_ref().unwrap();
+            assert_eq!(intended.input_id.as_deref(), Some(A));
+            assert_eq!(intended.video_passthrough, Some(VideoPassthrough::On));
+            assert_eq!(intended.resolution.as_deref(), Some(START_SIZE));
+        };
+        direct_a();
+        world.list();
+        check_apply(&engine, small(), Reverted).await;
+        direct_a();
+        world.pass(1).await.unwrap();
+        world.unplug(0);
+        world.notice().await;
+        assert_eq!(engine.inner.lock().suspended_pick().unwrap().id(), A);
+        assert_route(&engine, Transcode, (C, "7-1"));
+        {
+            let inner = engine.inner.lock();
+            assert_eq!(
+                world.check_source(inner.session.as_ref().unwrap(), 2),
+                "/dev/video6"
+            );
+        }
+
+        world.unplug(2);
+        world.notice().await;
+        world.pass(1).await.unwrap();
+        world.pass(1).await.unwrap();
+        world.plug_in(2, "8-1", 4);
+        world.pass(1).await.unwrap();
+        {
+            let inner = engine.inner.lock();
+            assert_eq!(inner.suspended_pick().unwrap().id(), A);
+            assert_eq!(world.check_source(inner.session.as_ref().unwrap(), 2), D);
+        }
+        if manual {
+            let pick = serde_json::json!({"input_id": D, "mode":"manual"});
+            engine
+                .switch_input(serde_json::from_value(pick).unwrap())
+                .await
+                .unwrap();
+            world.list();
+            check_apply(&engine, small(), Applied).await;
+            assert_route(&engine, Passthrough, (D, "8-1"));
+            world.unplug(2);
+            world.notice().await;
+            assert_eq!(engine.inner.lock().suspended_pick().unwrap().id(), D);
+        } else {
+            for _ in 0..2 {
+                world.list();
+                check_apply(&engine, small(), Applied).await;
+                world.accepted_size("852x480");
+                world.check_encoded(2).unwrap();
+                assert_route(&engine, Transcode, (D, "8-1"));
+                assert_eq!(waiting(&engine).0, [A]);
+                {
+                    let inner = engine.inner.lock();
+                    let intended = inner.intent.intended.as_ref().unwrap();
+                    assert_eq!(intended.input_id.as_deref(), Some(A));
+                    assert_eq!(intended.video_passthrough, Some(VideoPassthrough::On));
+                    assert!(inner.suspended_pick().is_none());
+                    let session = inner.session.as_ref().unwrap();
+                    assert_eq!(session.cameras.pick().unwrap().id(), A);
+                    assert_eq!(world.check_source(session, 1), C);
+                }
+                world.pass(1).await.unwrap();
+                world.pass(1).await.unwrap();
+            }
+            world.unplug(2);
+            stops_sending(&engine, D);
+            world.check_encoded(1).unwrap();
+            assert!(engine.inner.lock().intent.pending.is_none());
+        }
+        assert_route(&engine, Transcode, (C, "7-1"));
+        engine.stop(None).await.unwrap();
+    }
 }
 
 /// Seed 5639: a change while C covers proves the encoded graph. Undo the next
@@ -1133,7 +1620,7 @@ async fn undo_during_rejoin_preserves_passthrough() {
     assert_eq!(super::number_taken::on_air(&engine).1, "7-1");
 
     world.plug_in(0, "4-1", 5);
-    world.pass(1).await;
+    world.pass(1).await.unwrap();
     assert!(world.open().iter().any(|(_, camera)| *camera == Some(0)));
     assert_eq!(super::number_taken::on_air(&engine).1, "7-1");
     world.list();
@@ -1141,7 +1628,7 @@ async fn undo_during_rejoin_preserves_passthrough() {
     assert_eq!(undone.phase, ConfigChangePhase::Reverted);
 
     world.now = world.now.max(Instant::now());
-    world.pass(5).await;
+    world.pass(5).await.unwrap();
     let port = super::number_taken::on_air(&engine).1;
     let status = {
         let inner = engine.inner.lock();

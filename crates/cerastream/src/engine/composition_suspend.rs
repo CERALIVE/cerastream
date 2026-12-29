@@ -254,10 +254,23 @@ impl Inner {
     /// edit still goes through admission but keeps the main-only graph.
     pub(super) fn project_layout_main(&self, params: &StartParams) -> Option<&str> {
         let inset = &params.composition.as_ref()?.secondary_input_id;
-        let old = self.intent.intended.as_ref()?.composition.as_ref()?;
+        let intended = self.intent.intended.as_ref()?;
+        let old = intended.composition.as_ref()?;
+        let session = self.session.as_ref()?;
+        // During the grace period active still names the lost main. Rebuild
+        // with the remaining input, keeping the ordered pair in intent.
+        if session.composition.as_ref().is_some_and(|c| c.is_down())
+            && session.cameras.is_lost(&session.active)
+            && session
+                .cameras
+                .place(&old.secondary_input_id)
+                .is_some_and(|p| p.is_open())
+            && params.input_id == intended.input_id
+        {
+            return Some(&old.secondary_input_id);
+        }
         // The explicit inset takes the returned Auto pick's place. Keep the
         // other layout camera on air, not the first camera in discovery.
-        let session = self.session.as_ref()?;
         if params.input_id.is_none()
             && session.active == old.secondary_input_id
             && session.active != *inset
@@ -275,6 +288,29 @@ impl Inner {
         } else {
             None
         }
+    }
+
+    /// An output edit can put the inset on air without giving it the
+    /// main camera's capture preset. Keep that preset for the main's rejoin.
+    pub(super) fn layout_mode_owner(
+        &self,
+        intended: &StartParams,
+        projection: &StartParams,
+    ) -> Option<String> {
+        let previous = self.intent.intended.as_ref()?;
+        let inset = &intended.composition.as_ref()?.secondary_input_id;
+        if self.rebuild.output_edit != Some(super::small_backup::OutputEdit::Encoded)
+            || projection.composition.is_some()
+            || projection.input_id.as_ref() != Some(inset)
+            || !self.rebuild.named().is_empty()
+            || self.rebuild.cover_format.is_some()
+            || intended.input_id != previous.input_id
+            || intended.input_mode != previous.input_mode
+            || intended.pipeline != previous.pipeline
+        {
+            return None;
+        }
+        self.layout_main(intended).map(str::to_owned)
     }
 
     /// Picking the inset without supplying a new layout exchanges the roles.

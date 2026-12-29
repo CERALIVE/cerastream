@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use super::{program_picture::Pictures, Session};
 
 mod admission;
+pub(super) mod diagnostics;
 mod outcome;
 mod posting;
 mod progress;
@@ -39,10 +40,12 @@ struct Input {
     progress: Progress,
     failed: Option<String>,
     joining: bool,
+    eos_before_send: bool,
 }
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) trace: Option<diagnostics::Trace>,
     inputs: BTreeMap<Open, Input>,
     pub(super) ended: bool,
     /// A source outside the selector (notably passthrough) ended this graph.
@@ -65,9 +68,33 @@ pub(super) struct State {
     pub(super) crossing: Option<Instant>,
     pub(super) switched_at: Option<Instant>,
     pub(super) settling: bool,
+    delivery: Option<Arc<cerastream_core::liveness::FrameLiveness>>,
+    pub(super) keep_standby: bool,
 }
 
 impl State {
+    fn sent(&self) -> bool {
+        self.pictures.started(0) && self.delivery.as_ref().is_some_and(|link| link.count() > 0)
+    }
+
+    /// Snapshot sends at loss posting. A blocked send can finish before the
+    /// gate drains the loss, but cannot retroactively protect an empty trial.
+    pub(super) fn note_camera_loss(&mut self, open: Option<Open>, source: &str, early: bool) {
+        let before = self.keep_standby;
+        if self.provisional && !early && self.sent() {
+            self.keep_standby = true;
+        }
+        self.log_loss(open, source, early, before);
+    }
+
+    pub(super) fn mux_group(&mut self, bytes: &[u8]) {
+        let first = self.trace.is_some() && !self.pictures.started(0);
+        self.pictures.group(bytes);
+        if first && self.pictures.started(0) {
+            self.log_picture("first_mux_picture");
+        }
+    }
+
     pub(super) fn has_losses(&self) -> bool {
         !self.changed.is_empty()
             || self
@@ -292,6 +319,7 @@ impl Watch {
             progress: Progress::default(),
             failed: None,
             joining,
+            eos_before_send: false,
         };
         self.state.lock().inputs.insert(open, input);
         {
@@ -333,6 +361,18 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    // Audio shares the manual switch contract but never owns a video token.
+    pub(super) fn audio(switch: &gst::Element, pad: &gst::Pad) -> Result<Self, EngineError> {
+        Ok(Self {
+            switch: switch.clone(),
+            pad: pad.clone(),
+            peer: pad
+                .peer()
+                .ok_or_else(|| invalid("detached sound selection"))?,
+            ticket: None,
+        })
+    }
+
     pub(super) fn begin(switch: &gst::Element, pad: &gst::Pad) -> Result<Self, EngineError> {
         let peer = pad.peer().ok_or_else(|| invalid("detached selection"))?;
         let graph = switch
@@ -386,6 +426,13 @@ impl Selection {
         }
         let result = self.write();
         let mut state = graph.state.lock();
+        if let Some(t) = &state.trace {
+            cerastream_core::jlog!(
+                Info,
+                "launch.stage {t} stage=selection_readback selected={open:?} result={}",
+                result.is_ok()
+            );
+        }
         if !current(&state) {
             return Err(invalid("selection changed during actuation"));
         }
@@ -430,7 +477,22 @@ impl Session {
     pub(super) fn arm_picture(
         &self,
         strict: bool,
-    ) -> Result<Option<(gst::Element, gst::Pad)>, EngineError> {
+    ) -> Result<Option<super::play_state::LaunchPads>, EngineError> {
+        let video = self.arm_video(strict)?;
+        let mut audio = Vec::new();
+        if let Some(branch) = &self.audio {
+            audio.push(branch.lock().launch_pad());
+        }
+        if let Some(mix) = &self.audio_mix {
+            for (_, branch) in mix.device_branches() {
+                audio.push(branch.lock().launch_pad());
+            }
+        }
+        Ok((video.is_some() || !audio.is_empty())
+            .then_some(super::play_state::LaunchPads { video, audio }))
+    }
+
+    fn arm_video(&self, strict: bool) -> Result<Option<(gst::Element, gst::Pad)>, EngineError> {
         if !self.picture.real() && self.legs.is_empty() {
             return Ok(None);
         }
@@ -440,6 +502,7 @@ impl Session {
             let mut s = graph.state.lock();
             s.strict = strict;
             s.provisional = true;
+            s.delivery = Some(Arc::clone(&self.liveness));
             s.settling = self.rebind.is_some()
                 && self.switch.is_some()
                 && self.active == super::STANDBY_LEG_ID;

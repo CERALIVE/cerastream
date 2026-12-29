@@ -612,6 +612,7 @@ impl Session {
         let ring_started = Instant::now();
         let ring = drain_egress_ring(&self.egress, Duration::from_millis(DRAIN_RING_MS));
         let ring_ms = ring_started.elapsed().as_millis();
+        self.trace_delivery("drain", ring.label());
         self.egress.stop.store(true, Ordering::Release);
         self.egress.ring.close();
         #[cfg(test)]

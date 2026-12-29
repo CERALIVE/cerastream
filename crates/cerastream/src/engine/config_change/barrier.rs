@@ -11,6 +11,7 @@ use super::mode_switch::{
     await_mode_switch_node, plan_mode_switch, usb_identity_of, ModeSwitchPlan,
 };
 use super::GATE_POLL;
+use crate::engine::capture::{capture_intent_from_pipeline, network_leg, CaptureIntent};
 use crate::engine::devices::CaptureFamily;
 use crate::engine::Engine;
 
@@ -28,6 +29,47 @@ fn released_camera<'a>(
 }
 
 impl Engine {
+    /// Bind the selected device while its discovery/held record still names it.
+    pub(in crate::engine) fn capture_input_identity(
+        &self,
+        params: &StartParams,
+    ) -> Option<UsbIdentity> {
+        let intent = capture_intent_from_pipeline(&params.pipeline).ok()?;
+        if matches!(intent, CaptureIntent::TestPattern) || network_leg(intent).is_some() {
+            return None;
+        }
+        let (selected, held) = {
+            let inner = self.inner.lock();
+            let selected = params
+                .input_id
+                .clone()
+                .or_else(|| inner.session.as_ref().map(|session| session.active.clone()))?;
+            let held = inner.session.as_ref().and_then(|session| {
+                session
+                    .held_devices()
+                    .into_iter()
+                    .find(|device| device.id == selected)
+            });
+            (selected, held)
+        };
+        #[cfg(test)]
+        {
+            let barrier = self.identity_lookup_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).expect("identity lookup observer");
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("resume lookup");
+            }
+        }
+        let listed = || {
+            let mut cameras = self.present_devices().into_iter();
+            cameras.find(|camera| camera.id == selected)
+        };
+        let device = held.or_else(listed)?;
+        usb_identity_of(&device)
+    }
+
     /// The re-enumeration barrier this change needs, resolved against the LIVE
     /// session, or `None` when the ordinary teardown → rebuild path is safe.
     ///

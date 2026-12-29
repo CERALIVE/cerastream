@@ -60,6 +60,8 @@ See [service and CLI](docs/SERVICE.md) and [systemd readiness, watchdog and shut
 
 ### What viewers see
 
+- [Live program output](docs/agents/capability-contract.md#live-program-output) [PARTIAL]: changing the output size or rate keeps the camera on air. The engine scales or retimes its picture for this stream only.
+
 [Test pictures](docs/notes/synthetic-fallback-timing.md) [EXISTS, host tests only].
 The moving ball (`a`) and colour bars (`b`) are drawn only while they are picked.
 The program holds its picture until the new one can take over. Switching graphs keep black standby running.

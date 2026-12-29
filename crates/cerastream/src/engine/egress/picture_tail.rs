@@ -175,6 +175,7 @@ impl PictureTail {
                 if accepted > 0 {
                     h.accepted.lock().record(part, accepted);
                     worker.liveness.record(worker.ctx.now_ms());
+                    worker.ctx.trace_first_send(&worker.liveness);
                 }
                 if accepted != part.len() {
                     return;

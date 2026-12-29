@@ -30,6 +30,7 @@ use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 #[cfg(test)]
 #[path = "audio/drift_tests.rs"]
 mod drift_tests;
+mod lend;
 mod preflight;
 mod target;
 
@@ -188,6 +189,22 @@ impl AudioDeviceAvailability {
 }
 
 impl ProgramAudioBranch {
+    pub(super) fn launch_pad(&self) -> (gst::Element, gst::Pad) {
+        let pad = match self.active {
+            AudioLeg::Device => &self.device_pad,
+            AudioLeg::Silence => &self.silence_pad,
+        };
+        (self.switch.clone(), pad.clone())
+    }
+
+    pub(super) fn actual_pad(&self) -> &'static str {
+        match self.switch.property::<Option<gst::Pad>>("active-pad") {
+            Some(pad) if pad == self.device_pad => "device",
+            Some(pad) if pad == self.silence_pad => "silence",
+            _ => "unknown",
+        }
+    }
+
     /// The `fallbackswitch` verdict for the device leg — the actuator's health
     /// input.
     fn device_healthy(&self) -> bool {
@@ -387,21 +404,6 @@ impl ProgramAudioBranch {
             .expect("active PipeWire bridge")
             .post_message(gst::message::Eos::builder().build())
             .expect("bridge bus");
-    }
-
-    /// Close the capture for good: neither `select` nor `rebuild` reopens it.
-    pub(super) fn release(&mut self) {
-        self.released = true;
-        let _ = close_capture(&self.source, self.device.release(), &self.device.safety);
-        if let Some(bridge) = self.capture_bridge.take() {
-            let _ = close_capture(&bridge, self.device.release(), &self.device.safety);
-        }
-    }
-}
-
-impl Drop for ProgramAudioBranch {
-    fn drop(&mut self) {
-        self.release();
     }
 }
 

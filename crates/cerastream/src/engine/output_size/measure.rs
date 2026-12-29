@@ -63,13 +63,28 @@ impl Engine {
                     }
                     other => other,
                 })?;
-        let kind = capture::resolve_input_kind_in_mode(
+        let build = capture::CaptureLegBuild {
+            out_caps: "",
             intent,
-            device,
-            &requested,
-            resolve_video_codec(params.codec, platform_profile(self.platform))?,
-            capture::requested_capture_mode(params.input_mode)?,
-        )?;
+            selected: Some(&device.id),
+            overrides: &requested,
+            plan: self.plan,
+            video: resolve_video_codec(params.codec, platform_profile(self.platform))?,
+            input_mode: capture::requested_capture_mode(params.input_mode)?,
+        };
+        let program = needs_picture(params) && self.inner.lock().rebuild.program_output();
+        let source = build.for_output(device, program);
+        let kind = crate::engine::held_devices::leg_input_kind(&source, device)?;
+        if program && exact.is_none() && capture::orientation::media(&kind).is_some() {
+            let (overrides, _) = source.per_device(device);
+            let source = source.with(&overrides);
+            let kind = crate::engine::held_devices::leg_input_kind(&source, device)?;
+            return Ok(Input {
+                exact: source.own_mode(device, &kind),
+                kind,
+                camera: Some(device.clone()),
+            });
+        }
         Ok(Input {
             exact: exact.or_else(|| capture::source_mode::listed_mode(device, &kind)),
             kind,

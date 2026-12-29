@@ -120,6 +120,10 @@ pub(super) enum Picks {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct StreamCameras {
+    /// This stream has accepted output axes independent of its camera presets.
+    pub(super) program_output: bool,
+    /// The place whose saved family a temporary graph replaced with Auto.
+    adapted_from: Option<u32>,
     /// The lost ones are in the order they were lost.
     places: Vec<Place>,
     /// The cameras the operator picked: one, or the main one and the inset of a layout.
@@ -225,6 +229,11 @@ impl StreamCameras {
     pub(super) fn with_graph(&self, graph: Self, picks: &Picks) -> Self {
         let mut next = Self {
             next_key: self.next_key,
+            adapted_from: if matches!(picks, Picks::Keep) {
+                self.picks.first().copied()
+            } else {
+                self.adapted_from
+            },
             ..Self::default()
         };
         // Black standby has no camera, but the stream still has all of them.
@@ -610,7 +619,12 @@ impl StreamCameras {
         self.wants_as_it_is(id);
     }
 
-    /// What the operator switched to counts no more, because a change sets another size.
+    pub(super) fn switched_back(&self, id: &str) -> bool {
+        self.place(id)
+            .is_some_and(|place| place.switched_to && Some(place.key) == self.adapted_from)
+    }
+
+    /// A new switch or layout replaces the previous manual choice.
     pub(super) fn forget_switch(&mut self) {
         for place in &mut self.places {
             place.switched_to = false;

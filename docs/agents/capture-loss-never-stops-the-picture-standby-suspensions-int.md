@@ -31,11 +31,12 @@ explicit pick, even beside a playable twin; that change rolls back, and its roll
 restores the stream it replaced without refusing that stream's camera: the proven
 graph, with the operator's current pick back on the program even after a live switch
 away from the camera the settings were proven on, and that pick kept (while camera
-recovery is pending, the backup on air stays). A change
-whose cameras all fail, so that it would stand by on black where the replaced
-stream showed a camera, fails with `no_camera` and rolls back, since black proves
-nothing about the new settings; the rollback may stand by on black, so neither ends
-the stream. Every live rebuild, a change that picks another camera included, also
+recovery is pending, the backup on air stays). A trial that starts without
+a camera where the old program showed one fails with `no_camera` and rolls
+back. If the last selected camera drops and the trial carries black instead,
+keep that graph [live but unconfirmed](picture.md). Black cannot prove new
+settings. Rollback can restore the old settings on black.
+Every live rebuild, a change that picks another camera included, also
 carries the cameras the replaced stream had lost: one discovery does not list waits
 unopened under its remembered identity and rejoins like any other
 (`Engine::split_lost`). With every camera lost and the program already black, a
@@ -182,12 +183,12 @@ The three producers:
   Either eligible member replaces a spare after 3000 ms. If the main is
   serving, report the missing inset as degraded with its cause or
   `secondary-unavailable`, not `composition_primary_absent`. Keep the pair
-  pending. `Resume` needs the main at the requested size and the inset
-  present. Count `RESUME_STABLE_DWELL_MS` (3000 ms) from the later
+  pending. `Resume` needs both cameras ready for their roles.
+  Count `RESUME_STABLE_DWELL_MS` (3000 ms) from the later
   commitment. A return through black requests another suspension and
   counts toward `MAX_RESUME_ATTEMPTS` (3). At the limit, send one notice
   and stay suspended. Resume uses the named main camera or the retained
-  main place for Auto. A shared size change keeps the ordered pair. Picking the
+  main place for Auto. A program resize keeps the ordered pair. Picking the
   inset as main during the wait swaps roles. Losing only the secondary degrades it
   alone and reports `degraded` (a matrix finding; it reported `normal`).
 - **Passthrough** (`passthrough_suspend.rs`). Source elements carry
@@ -221,15 +222,16 @@ for the composition secondary ("THE SECONDARY'S SESSION RATE IS A CEILING, NOT A
 PIN"), now applied by `CaptureLegBuild::per_device` to EVERY non-selected capture
 leg at start and at rejoin: highest advertised rate at a chosen geometry, highest
 geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
-`RetimedRescaled`/`Unusable`. The SELECTED leg's overrides are never touched, so
-the honest refusal for a camera that cannot do what the operator asked survives.
+`RetimedRescaled`/`Unusable`. Fresh Start retains the selected camera's mode checks.
 A resolution without a rate limits a backup too, and one with none of the preset sizes
 opens at its own, as a picked one does. One with only larger or faster modes opens at the
-nearest (`best_own_mode`): a working camera that can stand in is used. A size or a frame rate that neither the operator's camera nor an open backup
-has is undone. If the backup has it, the backup goes on air and stays there while it works; the
-operator's camera is open beside it like a backup (`StreamCameras::stands_in`) and takes over if
-the backup is lost, or at once if a change names it.
-`Leg.source_mode` is `None` for synthetic, network and composition legs.
+nearest (`best_own_mode`): a working camera that can stand in is used.
+
+For [live program output](capability-contract.md#live-program-output),
+`CaptureLegBuild::for_output` lets the serving camera use its own mode too.
+Recompute it on rejoin from the returning attachment. A size or rate missing
+from every camera is not by itself a reason to roll back. Keep the working
+cover until loss, a manual pick or normal automatic return after dwell.
 
 `Session::select_failover_leg` replaces `legs.first()`: `rank_failover_candidates`
 orders real capture legs by operator intent, then `Native`, then descending
@@ -253,8 +255,8 @@ eligible) of a retimed/rescaled class, within the operator's ceilings, held for
 `ADAPT_DWELL_MS` (5000), requests `Adapt` at its real mode with
 `suspension.kind = rate_adapted`. The adapted session waits for the missing camera,
 which has kept its place in the camera record (`StreamCameras`), so its return
-can be seen. If it has the size and rate that are set, a stable 3 s return requests `Restore` with the ENTIRE original
-request, three bounded attempts. `reload-config` changes the policy at once,
+can be seen. A stable 3 s return of an eligible camera requests `Restore`
+with the accepted settings, three bounded attempts. `reload-config` changes the policy at once,
 including idle. Selecting `retime` withdraws a queued quality `Adapt`, including
 one waiting for teardown admission. An `Adapt` already admitted to teardown runs
 normally. This withdrawal does not remove `Restore`, `SafeHarbor`, or the
@@ -279,7 +281,7 @@ the compositor down; an active passthrough emitted no capture block. `git diff`
 against the pre-effort `tests/config_change.rs` is empty: the operator
 transaction's suite is byte-unchanged.
 
-**Host-verified: all of it.** 869 tests in the crate (871 before todo 17's
+**Host verification of the original matrix only.** 869 tests in the crate (871 before todo 17's
 floor removal — two floor-specific tests were deleted outright, their feature
 no longer existing; one composition-status test was kept and rewritten against
 the primary-down latch instead), workspace clippy `-D warnings` clean, three

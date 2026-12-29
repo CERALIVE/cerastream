@@ -79,17 +79,28 @@ impl Watch {
             if !graph.observing.load(Ordering::Acquire) {
                 return gst::PadProbeReturn::Remove;
             }
-            if info.event().is_some_and(|e| {
-                matches!(
-                    e.type_(),
-                    gst::EventType::Segment
-                        | gst::EventType::FlushStart
-                        | gst::EventType::FlushStop
-                )
-            }) {
-                if let Some(input) = graph.state.lock().inputs.get_mut(&open) {
-                    input.progress = Progress::default();
+            match info.event().map(|e| e.type_()) {
+                Some(gst::EventType::Eos) => {
+                    // Capture EOS becomes a read error on the queue's other
+                    // side. A send while EOS is queued came after this loss.
+                    let mut state = graph.state.lock();
+                    let sent = state.sent();
+                    if let Some(input) = state.inputs.get_mut(&open) {
+                        input.eos_before_send |= !sent;
+                        state.log_loss(Some(open), "eos", !sent, state.keep_standby);
+                    }
                 }
+                Some(
+                    gst::EventType::Segment
+                    | gst::EventType::FlushStart
+                    | gst::EventType::FlushStop,
+                ) => {
+                    if let Some(input) = graph.state.lock().inputs.get_mut(&open) {
+                        input.progress = Progress::default();
+                        input.eos_before_send = false;
+                    }
+                }
+                _ => {}
             }
             for b in info
                 .buffer()

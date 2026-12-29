@@ -16,6 +16,23 @@ pub(super) type Recording = (gst::Caps, Vec<gst::Buffer>);
 /// The modes of one camera, and how many pictures it has sent, over all the times it was opened.
 pub(super) type Marks = (Vec<Recording>, &'static AtomicUsize);
 
+/// Check the negotiated program encoder output, independently of the camera and status.
+pub(super) fn check_program(engine: &Engine, size: &str, rate: i32) {
+    let inner = engine.inner.lock();
+    let session = inner.session.as_ref().unwrap();
+    let encoder = session.encoder.as_ref().expect("transcoded program");
+    let caps = encoder.static_pad("src").unwrap().current_caps().unwrap();
+    assert!(caps.is_fixed(), "{caps}");
+    let row = caps.structure(0).unwrap();
+    let width = row.get::<i32>("width").unwrap();
+    let height = row.get::<i32>("height").unwrap();
+    let fps = row.get::<gst::Fraction>("framerate").unwrap();
+    assert_eq!(format!("{width}x{height}"), size, "{caps}");
+    assert_eq!(fps, gst::Fraction::new(rate, 1), "{caps}");
+    assert_eq!(session.encode_resolution, size);
+    assert_eq!(session.encode_framerate, f64::from(rate));
+}
+
 /// The first `frames` access units of `chain`, from raw caps to encoded caps,
 /// with the caps the encoder sent them with.
 pub(super) fn record(chain: &str, frames: usize) -> Recording {

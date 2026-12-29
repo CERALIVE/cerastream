@@ -64,7 +64,12 @@ impl Watch {
             return false;
         }
         input.failed = Some(reason);
-        !input.joining
+        if input.joining {
+            return false;
+        }
+        let early = input.eos_before_send;
+        state.note_camera_loss(Some(open), "input", early);
+        true
     }
 }
 

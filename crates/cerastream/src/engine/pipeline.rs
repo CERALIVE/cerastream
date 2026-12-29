@@ -262,7 +262,7 @@ pub(crate) fn attach_appsink(
                             ) {
                                 graph.state.lock().pictures.invalidate();
                             } else {
-                                graph.state.lock().pictures.group(map.as_slice());
+                                graph.state.lock().mux_group(map.as_slice());
                             }
                         }
                         produced.fetch_add(1, Ordering::Relaxed);
