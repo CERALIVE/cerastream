@@ -43,7 +43,7 @@ fn capture(engine: &Engine, receiver: &Receiver, size: &str, fps: f64) -> Arc<Mu
         assert_eq!(session.encode_codec, "h264");
         assert_eq!(session.encode_resolution, size);
         assert_eq!(session.encode_framerate, fps);
-        eprintln!("graph {} {size} {fps} fps", session.session_id);
+        eprintln!("graph {size} {fps} fps");
     }
     let sent = tap(engine);
     assert!(receiver.wait(|_| {
