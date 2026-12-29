@@ -42,6 +42,9 @@ use super::pipeline::{egress_chunk_guarded, EgressOutcome};
 use super::transport::EgressReconnectOutcome;
 use super::{mark_chunk_discontinuous, Engine, Inner};
 
+mod picture_tail;
+use picture_tail::PictureTail;
+
 /// Upper bound on the shutdown join of the egress worker. It must clear ONE
 /// blocking `srt_send` — measured at ~2.0 s on a saturated socket (ADR-0009
 /// §3.3) — and still leave room inside the 5 000 ms config-change teardown
@@ -72,6 +75,12 @@ pub(crate) struct EgressCtx {
     pub(crate) clock: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
+#[derive(PartialEq)]
+pub(super) enum Interrupted {
+    BeforePart(usize),
+    Full,
+}
+
 impl EgressCtx {
     pub(crate) fn now_ms(&self) -> u64 {
         #[cfg(test)]
@@ -81,7 +90,7 @@ impl EgressCtx {
         self.origin.elapsed().as_millis() as u64
     }
 
-    /// Return accepted media bytes only, or None if admission closed.
+    /// Distinguish a clean cut between parts from a stopped full-buffer retry.
     /// A marker never contributes to liveness or a retained byte offset.
     pub(super) fn send_media(
         &self,
@@ -91,26 +100,29 @@ impl EgressCtx {
         payload_size: usize,
         open: impl Fn() -> bool,
         marker: Option<&super::types::Marker>,
-    ) -> Option<usize> {
+    ) -> Result<usize, Interrupted> {
         // A full send buffer is not a dead link. Offering the bytes again lets libsrt
         // drop late packets to make room, and lets Stop end the wait.
-        let offer = |bytes: &[u8]| loop {
+        let offer = |bytes: &[u8], prefix| {
             if !open() {
-                return None;
+                return Err(Interrupted::BeforePart(prefix));
             }
-            match transport.send(bytes) {
-                Err(TransportError::SendBufferFull) => {}
-                result => break Some(result.unwrap_or(0)),
+            loop {
+                match transport.send(bytes) {
+                    Err(TransportError::SendBufferFull) if open() => {}
+                    Err(TransportError::SendBufferFull) => return Err(Interrupted::Full),
+                    result => break Ok(result.unwrap_or(0)),
+                }
             }
         };
         if let Some(marker) = marker {
-            if offer(marker)? != marker.len() {
-                return Some(0);
+            if offer(marker, 0)? != marker.len() {
+                return Ok(0);
             }
         }
         let mut sent = 0;
         for part in payload.chunks(payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)) {
-            let accepted = offer(part)?;
+            let accepted = offer(part, sent)?;
             if accepted > 0 {
                 let (liveness, counters) = delivery;
                 counters.lock().record(&payload[sent..], accepted);
@@ -121,7 +133,7 @@ impl EgressCtx {
                 break;
             }
         }
-        Some(sent)
+        Ok(sent)
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -188,6 +200,7 @@ pub(crate) struct EgressHandles {
     pub(crate) reconnect_in_flight: Arc<AtomicBool>,
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) sends_closed: Arc<AtomicBool>,
+    pub(super) operator_stop: Arc<Mutex<Option<Instant>>>,
     /// Flipped by the worker as its LAST act, so shutdown can join it under a
     /// deadline instead of parking on a blocking `srt_send` (§7.5).
     pub(crate) finished: Arc<AtomicBool>,
@@ -225,6 +238,7 @@ impl EgressHandles {
             reconnect_in_flight: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             sends_closed: Arc::new(AtomicBool::new(false)),
+            operator_stop: Arc::default(),
             finished: Arc::new(AtomicBool::new(false)),
             snd_buf_pkts: Arc::new(AtomicI32::new(0)),
         }
@@ -285,10 +299,15 @@ impl EgressWorker {
 
     #[cfg(test)]
     pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
-        self.send_pending(payload, None)
+        self.send_pending(payload, None, &mut PictureTail::default())
     }
 
-    fn send_pending(&self, payload: &[u8], marker: Option<&super::types::Marker>) -> EgressOutcome {
+    fn send_pending(
+        &self,
+        payload: &[u8],
+        marker: Option<&super::types::Marker>,
+        tail: &mut PictureTail,
+    ) -> EgressOutcome {
         let open = || !self.handles.sends_closed.load(Ordering::Acquire);
         egress_chunk_guarded(
             payload,
@@ -308,12 +327,13 @@ impl EgressWorker {
                     },
                     marker,
                 );
-                if sent != Some(payload.len()) {
+                tail.record(payload, &sent);
+                if sent != Ok(payload.len()) {
                     self.handles
                         .recovery_keyframe
                         .store(false, Ordering::Release);
                 }
-                sent
+                sent.ok()
             },
         )
     }
@@ -343,6 +363,10 @@ impl EgressWorker {
 /// tick-bound drain imposed is removed by construction, not retuned (§6.3).
 pub(crate) fn egress_loop(worker: EgressWorker) {
     let mut buf: Vec<u8> = Vec::with_capacity(worker.payload_size.max(1) * 8);
+    let mut tail = PictureTail::default();
+    // A replacement can rewind previously accepted groups. Those are
+    // replay, not a fresh picture eligible for operator completion.
+    let mut sent_through = None;
     let mut detector = SendBufferDetector::default();
     let mut last_answer = None;
     let recovery_keyframe = &worker.handles.recovery_keyframe;
@@ -452,6 +476,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll)
             && worker.handles.reconnect_cancel.check().is_ok()
         {
+            tail = PictureTail::default();
             last_reconnect_poll = Instant::now();
             worker.set_reconnect_in_flight(true);
             match worker.ctx.reconnect_step(
@@ -567,12 +592,22 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             continue;
         };
         let marker = if pending.discontinuous {
+            tail = PictureTail::default();
             mark_chunk_discontinuous(&mut buf)
         } else {
             None
         };
-        match worker.send_pending(&buf, marker.as_ref()) {
+        let outcome = worker.send_pending(&buf, marker.as_ref(), &mut tail);
+        if in_doubt
+            || reconnecting
+            || resume_pending.is_some()
+            || sent_through.is_some_and(|seq| pending.seq <= seq)
+        {
+            tail = PictureTail::default();
+        }
+        match outcome {
             EgressOutcome::Sent => {
+                sent_through = sent_through.max(Some(pending.seq));
                 worker.handles.ring.commit_sent(pending.seq);
                 if in_doubt {
                     continue; // Accepted by a socket whose peer may be gone.
@@ -608,6 +643,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             EgressOutcome::Stopped => break,
         }
     }
+    tail.finish(&worker, &mut buf);
     worker.set_reconnect_in_flight(false);
     worker.handles.finished.store(true, Ordering::Release);
 }

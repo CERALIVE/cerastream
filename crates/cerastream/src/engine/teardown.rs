@@ -4,7 +4,8 @@
 //! # The stop tail
 //!
 //! The unwind aims to end the stream on an access-unit boundary while sends
-//! are allowed. An operator Stop can block the next piece mid-unit. Three
+//! are allowed. Operator Stop gives only the started video unit a bounded
+//! chance to finish on a healthy link (egress/picture_tail.rs). Three
 //! stages of this path used to discard already-encoded bytes at whatever offset
 //! the teardown happened to land on, and a decoder reading the result reports the
 //! final access unit as damaged (`corrupt input packet` under `ffmpeg -xerror`;
@@ -562,6 +563,7 @@ impl Session {
         }
         self.audio_stop.store(true, Ordering::Release);
         if let Some(h) = self.audio_thread.take() {
+            h.thread().unpark();
             released &= h.join().is_ok();
         }
         self.bitrate_stop.store(true, Ordering::Release);

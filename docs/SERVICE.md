@@ -132,8 +132,16 @@ The board was restored after validation. See the
 
 **Stop during reconnect:** retiring a stream cancels pending SRT/SRTLA retries
 without waiting for an unanswered handshake. A client Stop can still drain
-on a healthy link. An accepted operator Stop lets an admitted send finish
-but blocks the next one. Start still waits for capture release.
+on a healthy link. An operator Stop blocks new pictures and audio immediately.
+An admitted send can finish. On a settled SRT or SRTLA stream without a
+disk spool, the worker can send the rest of that one video picture on the
+same healthy socket. It has 100 ms from acceptance to start those sends.
+Repeating Stop during release keeps the original deadline.
+It never retries a full buffer. The last admitted call can still wait up
+to 250 ms for socket space. This window overlaps teardown and does not
+extend the EOS, ring or socket drain budgets. A late mux flush, a gap or
+a failed link can still leave the last picture incomplete. Start still
+waits for capture release.
 See [session retirement](notes/session-retirement.md#retiring-during-reconnect)
 for the remaining reasons Stop can wait.
 
