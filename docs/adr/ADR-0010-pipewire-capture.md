@@ -375,7 +375,7 @@ The alternative ALSA program path keeps the system clock and opens `alsasrc` wit
 capture to F32LE/48 kHz/stereo and steers integer-Hz input-rate metadata through
 `capssetter` into an in-process element, `cerastreamdriftresample`. That element
 owns one native GStreamer resampler, keeps its filter through rate changes and
-drains it at the end of the stream or before a discontinuity. Stock
+drains it at the end of the stream or before a discontinuity or new segment. Stock
 `audioresample` resets at every rate change and loses samples. Output stays at
 the fixed program format.
 The same adapter is rebuilt with the source; the existing switch, silence leg,

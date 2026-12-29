@@ -37,8 +37,8 @@ The runtime ALSA program leg disables source clock provision and native skew sla
 It normalizes to F32LE/48 kHz/stereo, relabels the input rate in integer Hz through\n\
 capssetter, then resamples back to the fixed format in the in-process element\n\
 cerastreamdriftresample, before the device/silence switch.\n\
-The program keeps its system clock. The adapter clears capture PTS and DTS after\n\
-capssetter. Output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)\n\
+The program keeps its system clock. The adapter removes driver PTS and DTS before\n\
+normalization. Output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)\n\
 for the controller, measured limits and separate hardware qualification.\n\n\
 ## Runtime hooks\n\n\
 | BELABOX hook | Builder element name | Typed role |\n\

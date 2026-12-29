@@ -262,7 +262,31 @@ fn only_a_real_break_forgets_the_waveform() {
     assert!(first.flags().contains(gst::BufferFlags::DISCONT));
 
     let mut segment = started();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&order);
+    segment
+        .harness
+        .element()
+        .unwrap()
+        .static_pad("src")
+        .unwrap()
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                if info.buffer().is_some() {
+                    seen.lock().push("buffer");
+                } else if info
+                    .event()
+                    .is_some_and(|e| e.type_() == gst::EventType::Segment)
+                {
+                    seen.lock().push("segment");
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
     segment.new_segment();
+    assert_eq!(*order.lock(), ["buffer", "segment"]);
+    assert_eq!(segment.output(), started().finish());
     let mut output = segment.push(&after, gst::BufferFlags::empty());
     output.extend(segment.finish());
     assert!(output == expected, "segment kept old samples");

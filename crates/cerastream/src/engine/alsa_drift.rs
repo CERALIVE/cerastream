@@ -115,6 +115,31 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
+    // Stock audioresample needs a time origin to drain, but compares later
+    // driver timestamps with sample count and mistakes clock drift for gaps.
+    let needs_origin = Mutex::new(true);
+    convert
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("ALSA converter has no src pad".into()))?
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                if let Some(buffer) = info.buffer_mut() {
+                    let buffer = buffer.make_mut();
+                    let first = std::mem::take(&mut *needs_origin.lock());
+                    let anchor = first || buffer.flags().contains(gst::BufferFlags::DISCONT);
+                    buffer.set_pts(anchor.then_some(gst::ClockTime::ZERO));
+                    buffer.set_dts(gst::ClockTime::NONE);
+                } else if info
+                    .event()
+                    .is_some_and(|event| event.type_() == gst::EventType::Segment)
+                {
+                    *needs_origin.lock() = true;
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+
     rate.static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
         .add_probe(gst::PadProbeType::BUFFER, |_, info| {

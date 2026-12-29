@@ -218,7 +218,8 @@ mod imp {
         fn sink_event(&self, event: gst::Event) -> bool {
             let ready = match event.view() {
                 gst::EventView::Eos(_) => self.drain(),
-                gst::EventView::FlushStop(_) | gst::EventView::Segment(_) => self.restart(),
+                gst::EventView::Segment(_) => self.drain().and_then(|()| self.restart()),
+                gst::EventView::FlushStop(_) => self.restart(),
                 _ => Ok(()),
             };
             if let Err(error) = ready {
@@ -233,9 +234,7 @@ mod imp {
             buffer: gst::Buffer,
         ) -> Result<gst::FlowSuccess, gst::FlowError> {
             // `is_discont` stays set until the first output, so it would restart
-            // the filter again after a short first buffer. The first resampler also
-            // marks DISCONT when driver timestamps wander, without missing input,
-            // so deliver the held samples before starting again.
+            // the filter again after a short first buffer.
             if buffer.flags().contains(gst::BufferFlags::DISCONT) {
                 self.drain()
                     .and_then(|()| self.restart())

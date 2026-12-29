@@ -143,13 +143,13 @@ instead of that second `audioresample`. It runs GStreamer's own resampler with
 the same method and quality, and keeps its filter through every rate change.
 It never bypasses the filter, not even at 48000 Hz. At the end of the stream it
 drains once. A discontinuity, flush, stop or new segment starts with an empty
-filter. Only a discontinuity delivers the held audio first. A rebuilt source gets
-its own resampler.
+filter. A discontinuity or new segment delivers the held audio first. A rebuilt
+source gets its own resampler.
 
-The first `audioresample` also marks a discontinuity when driver timestamps drift
-far enough from the sample count. In the 8 kHz test at 550 ppm that happened about
-every 57 seconds. Delivering the held audio kept the largest jump there at
-0.13 ms. Dropping it gave 0.82 ms.
+The first `audioresample` used to mistake driver clock drift for a discontinuity.
+In the 8 kHz test at 550 ppm that happened about every 57 seconds. The adapter
+now removes driver PTS and DTS before normalization. It gives the filter a zero
+time origin at each segment or discontinuity so it can drain at end of stream.
 
 At exactly equal rates the native code copies samples instead of filtering them,
 which would move the waveform by about 32 frames. The element therefore counts
@@ -182,7 +182,7 @@ latency queries. On the test host it used about 15 microseconds of CPU time per
 10 ms of audio at 48000 Hz. Stock bypass used 0.5, and stock needs the same 15 at
 any other rate. Cost on the boards has not been measured.
 
-After `capssetter` changes the rate, the adapter clears capture PTS and DTS.
+After `capssetter` changes the rate, the adapter clears the normalizer's timestamps.
 The resampler uses the samples and the negotiated rate, not timestamps.
 Program time and offsets follow the frames actually delivered, including the tail.
 

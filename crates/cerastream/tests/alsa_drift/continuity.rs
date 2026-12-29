@@ -141,6 +141,62 @@ fn detects_a_32_frame_gap() {
 }
 
 #[test]
+fn drifting_44100_timestamps_preserve_one_continuous_stream_and_tail() {
+    gst::init().unwrap();
+    // Hold compensation at unity to measure only the 44.1 to 48 kHz conversion.
+    let clock = gstreamer_check::TestClock::with_start_time(gst::ClockTime::ZERO);
+    let pipeline = gst::Pipeline::new();
+    pipeline.use_clock(Some(&clock));
+    let raw = gstreamer_app::AppSrc::builder()
+        .is_live(true)
+        .format(gst::Format::Time)
+        .caps(
+            &"audio/x-raw,format=F32LE,layout=interleaved,rate=44100,channels=2"
+                .parse()
+                .unwrap(),
+        )
+        .build();
+    let graph = alsa_drift::source(raw.clone().upcast()).unwrap();
+    let totals = Arc::new(Mutex::new((0usize, 0usize)));
+    let seen = Arc::clone(&totals);
+    graph
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let buffer = info.buffer().unwrap();
+            let mut totals = seen.lock();
+            if totals.0 > 0 && buffer.flags().contains(gst::BufferFlags::DISCONT) {
+                totals.1 += 1;
+            }
+            totals.0 += buffer.size() / 8;
+            gst::PadProbeReturn::Ok
+        });
+    let sink = encode::make("fakesink").unwrap();
+    sink.set_property("sync", false);
+    pipeline.add_many([&graph, &sink]).unwrap();
+    graph.link(&sink).unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+    let packet = gst::Buffer::from_slice(vec![0u8; 4410 * 8]);
+    for i in 0..600 {
+        let mut packet = packet.clone();
+        let data = packet.make_mut();
+        let time = gst::ClockTime::from_nseconds(i * 99_945_000);
+        data.set_pts(time);
+        data.set_dts(time);
+        data.set_duration(gst::ClockTime::from_mseconds(100));
+        data.set_offset(i * 4410);
+        data.set_offset_end((i + 1) * 4410);
+        raw.push_buffer(packet).unwrap();
+    }
+    raw.end_of_stream().unwrap();
+    let msg = watchdog::finish_capture(&pipeline, &clock, gst::ClockTime::from_seconds(5), 550);
+    assert!(matches!(msg.view(), gst::MessageView::Eos(_)), "{msg:?}");
+    let (frames, breaks) = *totals.lock();
+    assert_eq!(breaks, 0, "{frames} frames delivered");
+    assert!(frames.abs_diff(60 * 48_000) <= 1, "{frames} frames");
+}
+
+#[test]
 fn rate_changes_preserve_pcm_and_drain_at_eos() {
     gst::init().unwrap();
     let mut failed = Vec::new();
