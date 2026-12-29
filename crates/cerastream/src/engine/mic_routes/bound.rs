@@ -116,6 +116,7 @@ impl BoundAudio {
         backend: AudioBackend,
         key: &str,
         origin: StartOrigin,
+        defer: bool,
     ) -> Result<(ResolvedAudioDevice, Arc<AudioSourceFactory>, bool), EngineError> {
         let local = self.local.as_ref().ok_or_else(unavailable)?;
         let (route, proof) = local
@@ -243,6 +244,11 @@ impl BoundAudio {
                 }
             }
         });
+        // Keep the exact proof-checking factory for rejoin. Do not even
+        // probe the microphone while launching device-free standby.
+        if defer {
+            return Ok((resolved, factory, true));
+        }
         let expires = self.release.deadline(VERIFIED_PROBE_MAX);
         #[cfg(test)]
         local.state.timing.note("begin probe");

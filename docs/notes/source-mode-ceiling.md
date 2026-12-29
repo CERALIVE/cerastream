@@ -5,7 +5,21 @@ type** against a session's resolution and frame rate. It chooses the largest
 advertised resolution no wider or taller than the session and then the highest
 supported frame rate no faster than the session. The verdict distinguishes Native,
 Retimed, Rescaled, RetimedRescaled, and Unusable. Unusable means no preset
-fits. A backup or layout inset can still use an exact camera mode.
+fits. A camera can still use an exact mode it offers.
+
+**Fresh Start versus live output.** A fresh Start keeps the selected
+camera's native checks. The size and rate ceilings apply to backups
+and the inset. With [live-program-output](../agents/capability-contract.md#live-program-output)
+on this connection, a live transcode can also use the serving camera's
+own size and rate, including for the main camera in a layout. Resolve
+both from the same capture family. Scale or retime to the valid program
+output without changing the camera's advertised modes.
+
+Switch selects an open camera. A later output edit keeps that camera
+unless the operator picks another one. An omitted axis keeps its live
+value. Rejoin uses the returning camera's offers against the same
+stream's accepted output. A nonnative output is not an idle preset,
+a fresh Start mode or a passthrough option. See [camera recovery](capture-leg-resilience.md#live-program-output-and-camera-choice-partial).
 
 For a backup or inset camera, both the initial choice and the fallback check use the
 presets inside each reported range. If no preset fits, the camera can open
@@ -14,7 +28,8 @@ opens at 20 fps. A camera offering only 852x480 at 5 to 60 fps opens at
 852x480 at 30 fps. A list of 5 and 60 fps does not include 30 fps.
 
 The inset route keeps the resolved stream settings, including the default
-size when none was saved. The primary still gets the original request.
+size when none was saved. The compositor output stays fixed at the
+resolved program size and rate regardless of either input's capture mode.
 Start, a live swap and a rejoin
 choose from the current camera's modes, not the previous camera's choice.
 If every mode is larger or faster, the nearest one can take more capture
@@ -46,11 +61,13 @@ can require `2997/100` or `30000/1001` even though the program uses `7013/234`.
 H.264 and H.265 keep the plugin's preset fractions, not V4L2's shortened ones.
 An explicit MJPEG orientation or fallback already carries its own rate.
 
-Only the composition **secondary** applies both selected axes to its source
-`Overrides`. The primary and `composition_caps` output retain the session's
-exact resolution and rate. A selected camera with none of the preset sizes is
+A selected camera with none of the preset sizes is
 [opened at its own](../adr/schema.md#camera-own-size). The result is calculated without GStreamer or I/O;
-actual source readiness still belongs to the capture probe. Host tests include
+actual source readiness still belongs to the capture probe.
+
+**Historical host results.** In the original composition checks, only the
+secondary applied both axes to its source `Overrides`. The primary and
+`composition_caps` output kept the session's exact size and rate. Tests covered
 all 30 resolution/rate request pairs across three ladders, exact and unusable
-controls, and a strict-inequality mutation. No additional board qualification
-is claimed by this change.
+controls, and a strict-inequality mutation. Those results do not qualify
+live output changes or establish additional board support.

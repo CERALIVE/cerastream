@@ -26,6 +26,10 @@ use the adjusted bytes directly.
 Each replacement adds the elapsed base difference to audio and video TIME
 segments at the mux, including late audio. The mux writes PTS, DTS and PCR
 on that timeline. A failed trial and its rollback follow the same rule.
+Each mapped segment also restores the original base time on the mux alone.
+Otherwise a missing track makes its next wake wait for the age of the
+stream a second time. A manual microphone switch selects its intended
+pad again after the PAUSED reset, before any source can start.
 Source timing, audio delay and preview stay local. Nothing fills a capture
 gap or guarantees regular PCR spacing. A new Start or incompatible graph
 gets a fresh epoch. Reconnecting a running graph replays its original bytes;

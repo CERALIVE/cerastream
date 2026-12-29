@@ -27,7 +27,7 @@ quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).
 Keep the [inset wait](docs/agents/rk3588-composition-is-a-distinct-session-mode.md)
 interruptible and separate from recovery.
 Preserve the [latest layout](docs/notes/capture-leg-resilience.md#composition-down-latch-then-suspend-then-resume)
-through inset, encoder and rate edits and rollback. Keep order on shared resizes.
+through inset, encoder and rate edits and rollback. Keep order on resize.
 Require fresh proof per cut. Either eligible member beats a spare after dwell.
 Main alone never proves both. Separate proof from intent. Stop and black
 prove nothing. Check formats on air even after layout removal, not on idle spares.
@@ -90,9 +90,9 @@ a backup lost at open. Keep every handoff inside the same rollback deadline.
 - Keep lost cameras rejoinable; route live losses through `Session::plan_degrade` and keep them in `StreamCameras`.
 - Only video rows can fill camera picks or enter camera recovery, even on a shared USB unit.
 - When adapting, resolve the backup's own format. Keep the picked camera's settings for its return.
-- After Switch, Apply must keep the working camera preset unless the operator changes it.
+- With `live-program-output`, keep the serving camera after Switch unless explicitly repicked.
 - Device IDs are persisted wire contracts; add aliases rather than rename. Resolve UVC selectors at every open.
-- For a live return from an adapted backup, check the requested format as well as size and rate (`engine/small_backup.rs`).
+- Never invent capture modes for output edits or relax passthrough or fresh Start checks.
 - Set `alsasrc` devices through `graph::properties::set_alsa_device`. Keep [PCM references](docs/SOURCES.md) separate from PipeWire names. Preserve [spool privacy](docs/EGRESS.md) and [preview bounds](docs/PREVIEW.md).
 - Missing capability/counter data means unknown, never zero or inferred support; hardware claims need real-board evidence.
 - Preview WebRTC reuses the shared encode; host ICE only by default, no shipped STUN/TURN.

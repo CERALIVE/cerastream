@@ -127,6 +127,9 @@ impl Picture {
             };
             *previous = position.or(*previous);
             s.raw = next;
+            if s.crossing.is_none() {
+                s.log_picture("selector_crossing");
+            }
             s.crossing = Some(Instant::now());
             gst::PadProbeReturn::Ok
         })

@@ -40,7 +40,7 @@ impl Engine {
     ) -> Result<CompositionInputs, EngineError> {
         let primary_caps = composition_caps(resolved.output, COMPOSITOR_PIXEL_FORMAT);
         let secondary_caps = composition_caps(resolved.output, SECONDARY_PIXEL_FORMAT);
-        let primary_build = CaptureLegBuild {
+        let primary_route = CaptureLegBuild {
             out_caps: &primary_caps,
             intent: resolved.intent,
             selected: Some(&selection.primary.id),
@@ -49,6 +49,10 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
+        let program = self.inner.lock().rebuild.program_output();
+        let source = primary_route.for_output(&selection.primary, program);
+        let (overrides, source_mode) = source.per_device(&selection.primary);
+        let primary_build = source.with(&overrides);
         // The route pins the camera's identity, not its mode. Keep the stream
         // ceilings for future opens, not the current camera's size and rate.
         let route = CaptureLegBuild {
@@ -107,7 +111,7 @@ impl Engine {
             elements: primary.elements,
             is_capture: true,
             held_device: held_for(&primary_build, &selection.primary),
-            source_mode: None,
+            source_mode,
         });
 
         let mut degraded_inputs = Vec::new();
@@ -141,7 +145,7 @@ impl Engine {
             vec![
                 (
                     selection.primary.clone(),
-                    OwnedCaptureLegBuild::from_build(&primary_build),
+                    OwnedCaptureLegBuild::from_build(&primary_route),
                 ),
                 (
                     selection.secondary.clone(),

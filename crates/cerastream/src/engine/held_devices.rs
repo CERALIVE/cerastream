@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use cerastream_core::graph::{GraphSpec, Overrides};
+use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -49,12 +49,13 @@ use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
 use super::kept_link::KeptLink;
 use super::mic_routes::CameraKeys;
-use super::session::resolve_overrides;
+use super::small_backup::RunningGeometry;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
 
 mod apart;
 mod closed;
+mod rebuild;
 mod twins;
 pub(super) use apart::{beside, keep_name};
 use apart::{name_apart, name_of};
@@ -156,13 +157,17 @@ pub(crate) fn held_for(
 /// flight only.
 #[derive(Default)]
 pub(super) struct Rebuild {
+    pub(super) trace: Option<super::launch_watch::diagnostics::Trace>,
+    /// Last projection of a live rollback. Keep routes but open no inputs.
+    pub(super) device_free: bool,
+    pub(super) prior_passthrough: bool,
+    pub(super) prior_size: Option<String>,
     /// Every graph the change tries starts with the same pre-change cameras.
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
-    /// What the stream ran with then. If it adapted to a backup, that is the mode of the backup and not what the
-    /// operator set.
-    pub(super) ran_with: Option<Overrides>,
+    /// Capture constraints and program geometry before either replacement attempt.
+    pub(super) ran_with: Option<RunningGeometry>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -182,9 +187,8 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change asks for another resolution.
     pub(super) resized: bool,
-    /// The change asks for another frame rate than the operator had set. A stream that adapted to a backup can
-    /// run at yet another one.
-    pub(super) rerated: bool,
+    /// Actual route before a live output edit, never inferred from saved policy.
+    pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
     pub(super) cover_format: Option<&'static str>,
     pub(super) previous_cover_format: Option<&'static str>,
@@ -204,43 +208,6 @@ pub(super) struct Rebuild {
     /// The stream's connection, between the graph that had it and the next one. `None` if
     /// every graph of this change connects anew.
     pub(super) link: Option<KeptLink>,
-}
-
-impl Rebuild {
-    pub(super) fn limit(&self, due: Instant) -> Instant {
-        self.rollback_until.map_or(due, |end| end.min(due))
-    }
-
-    /// The cameras that the change names, unless it is being undone.
-    pub(super) fn named(&self) -> &[String] {
-        if self.restoring {
-            return &[];
-        }
-        &self.picked
-    }
-
-    /// For the stream that takes the place of the one `inner` has.
-    pub(super) fn replacing(inner: &Inner) -> Self {
-        let Some(session) = &inner.session else {
-            return Self::default();
-        };
-        let mut cameras = session.cameras.clone();
-        cameras.restore_picked_name();
-        let mut held = session.held_devices();
-        held.extend(session.reopening_devices());
-        let running = inner.current_params.as_ref();
-        Self {
-            cameras,
-            on_air: Some(session.active.clone()),
-            previous_cover_format: inner.covering_format(),
-            passthrough_return: inner.passthrough_return(),
-            ran_with: running.and_then(|own| resolve_overrides(own).ok()),
-            held,
-            adapted: inner.adapted_backup().is_some(),
-            picked: inner.rebuild.picked.clone(),
-            ..Self::default()
-        }
-    }
 }
 
 /// Which camera each ID of a stream means. An ID is the number the camera had first, and
@@ -429,7 +396,8 @@ impl Inner {
         // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
         let for_layout = waits && !self.stands_in_for_one_camera();
         let named = if for_layout { &[] } else { rebuild.named() };
-        session.mark_stand_in(self.resizing() || for_layout, rebuild.adapted, named);
+        session.cameras.program_output = rebuild.program_output();
+        session.mark_stand_in(for_layout, rebuild.adapted, named);
         if for_layout {
             session.ask_as_the_layout();
         } else if waits && self.suspended_pick().is_some() {
@@ -781,6 +749,9 @@ impl Engine {
     /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
     /// one again can tell whether it is still there.
     pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+        if self.inner.lock().rebuild.device_free {
+            return Vec::new();
+        }
         let present = self.build_cameras();
         let suspended = {
             let inner = self.inner.lock();

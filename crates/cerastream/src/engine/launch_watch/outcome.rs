@@ -156,6 +156,14 @@ impl Engine {
             !inner.stop_cuts_in(path) && attempt.is_none_or(|a| inner.stop_ledger.change.is_open(a))
         };
         let end = Instant::now() + deadlines.gate();
+        #[cfg(test)]
+        {
+            let barrier = self.program_delivery_barrier.lock().take();
+            if let Some((entered, resume)) = barrier {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
+        }
         loop {
             let poll = {
                 let inner = self.inner.lock();
@@ -213,12 +221,19 @@ impl Engine {
                 // the result of the cut, under the original proof deadline.
                 let black = session.camera_switch() && session.active == STANDBY_LEG_ID;
                 let warming = black && session.legs.iter().any(|leg| leg.is_capture);
-                if needs_camera && black && !warming && !state.missed {
+                // Starting empty still refuses the trial. A live cut to black
+                // can prove the producer, never the requested camera settings.
+                let standby = needs_camera && black && !warming;
+                if standby && !state.missed && !state.keep_standby {
                     return Err(REASON_NO_CAMERA.into());
                 }
                 let now = Instant::now();
                 let outcome = if !warming && sample.satisfied() && session.picture.proved(&state) {
-                    Some(Outcome::Proven)
+                    Some(if standby {
+                        Outcome::Live
+                    } else {
+                        Outcome::Proven
+                    })
                 } else if now >= deadline || (state.missed && state.started() && sample.satisfied())
                 {
                     let viable = session.picture.real()
@@ -265,9 +280,51 @@ impl Engine {
         due: Instant,
         cancel: &impl Fn() -> bool,
     ) -> Result<(), EngineError> {
+        session.trace_wait("enter", due, due);
+        let mut deadline = due;
+        let result = self
+            .wait_program_loop(session, launch, due, cancel, &mut deadline)
+            .await;
+        let code = match &result {
+            Ok(()) => "admitted",
+            Err(EngineError::StartCancelled) => "cancelled",
+            Err(EngineError::Internal(detail))
+                if detail.ends_with("standby did not cross the selector") =>
+            {
+                "standby_no_crossing"
+            }
+            Err(EngineError::Internal(detail)) if detail.ends_with("with program video") => {
+                "program_timeout"
+            }
+            Err(EngineError::Internal(detail)) if detail.ends_with("or input ended") => "ended",
+            Err(EngineError::Internal(detail)) if detail.ends_with("PLAYING deadline") => {
+                "no_selection"
+            }
+            Err(_) => "playback_error",
+        };
+        session.trace_wait(code, due, deadline);
+        result
+    }
+
+    async fn wait_program_loop(
+        &self,
+        session: &mut Session,
+        launch: Launch,
+        due: Instant,
+        cancel: &impl Fn() -> bool,
+        reported: &mut Instant,
+    ) -> Result<(), EngineError> {
         let window = self.change_deadlines.lock().gate();
         let graph = session.picture.graph.clone();
         let fresh = launch == Launch::Fresh;
+        let standby = launch == Launch::Apply
+            && {
+                let inner = self.inner.lock();
+                inner.rebuild.restoring && !inner.rebuild.device_free
+            }
+            && session.camera_switch()
+            && session.picture.real();
+        let mut empty_since = None;
         loop {
             if cancel() {
                 return Err(EngineError::StartCancelled);
@@ -295,7 +352,7 @@ impl Engine {
                         || (!fresh && crossed && s.clear()))
                 {
                     if !fresh && session.picture.real() {
-                        s.open_window(now.min(due), window);
+                        *reported = s.open_window(now.min(due), window);
                     }
                     drop(s);
                     edits.run(None, None);
@@ -303,6 +360,21 @@ impl Engine {
                         self.publish(notice);
                     }
                     return Ok(());
+                }
+                // Only a selected black leg with no remaining camera has
+                // nothing to warm. A failed cut must leave time for rescue.
+                if standby
+                    && session.active == STANDBY_LEG_ID
+                    && !s.missed
+                    && !session.legs.iter().any(|leg| leg.is_capture)
+                    && s.crossing.is_none()
+                    && s.clear()
+                {
+                    if empty_since.get_or_insert(now).elapsed() >= Duration::from_secs(1) {
+                        return Err(invalid("standby did not cross the selector"));
+                    }
+                } else {
+                    empty_since = None;
                 }
                 if now < due {
                     due
@@ -319,6 +391,10 @@ impl Engine {
                     return Err(invalid("no selected video at the PLAYING deadline"));
                 }
             };
+            if deadline != *reported {
+                *reported = deadline;
+                session.trace_wait("extended", due, deadline);
+            }
             let expired = now >= due && {
                 let s = graph.state.lock();
                 s.crossing.is_none() && !s.missed && !s.strict

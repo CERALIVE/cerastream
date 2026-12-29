@@ -42,7 +42,7 @@ use super::hardware::{platform_profile, resolve_video_codec, source_kind_from_pi
 use super::held_devices::{attachment_moved, camera_unavailable};
 use super::mic_routes::BoundAudio;
 use super::pipeline::attach_appsink;
-use super::probe::probe_gop;
+use super::probe::{probe_gop, ProbeTarget};
 #[cfg(test)]
 use super::SessionFactory;
 use super::{
@@ -92,10 +92,10 @@ pub(crate) struct ResolvedEncode {
     pub(crate) video: VideoCodec,
     pub(crate) overrides: Overrides,
     pub(crate) output: OutputGeometry,
-    /// The request's own geometry, before a default resolution fills it: the
-    /// CONFIGURED geometry the idle preview records, and the one every capture
-    /// leg and the passthrough gate are built from (a default is encode-only).
+    /// Native capture constraints and configured idle preview geometry.
     pub(crate) requested: Overrides,
+    /// Unlike a fresh Start default, this size must also hold on a direct route.
+    inherited_tier: Option<Resolution>,
     pub(crate) base: GraphSpec,
     pub(crate) intent: CaptureIntent,
     pub(crate) audio_backend: AudioBackend,
@@ -142,13 +142,23 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
     audio_backend: AudioBackend,
     capture: Option<&DiscoveredDevice>,
 ) -> Result<ResolvedEncode, EngineError> {
+    resolve_encode(platform, params, audio_backend, capture, None)
+}
+
+fn resolve_encode(
+    platform: HardwareKind,
+    params: &StartParams,
+    audio_backend: AudioBackend,
+    capture: Option<&DiscoveredDevice>,
+    inherited_tier: Option<Resolution>,
+) -> Result<ResolvedEncode, EngineError> {
     let profile = platform_profile(platform);
     let intent = capture_intent_from_pipeline(&params.pipeline)?;
     let video = resolve_video_codec(params.codec, profile)?;
     let mut requested = resolve_overrides(params)?;
     let exact = orientation::configure(platform, params, capture, &mut requested)?;
-    let resolution = match requested.resolution {
-        Some(resolution) => Some(resolution),
+    let resolution = match requested.resolution.or(inherited_tier) {
+        Some(size) => Some(size),
         None => default_resolution(platform, intent, capture, params)?,
     };
     let overrides = Overrides {
@@ -177,6 +187,7 @@ pub(crate) fn resolve_session_encode_with_audio_backend(
         },
         overrides,
         requested,
+        inherited_tier,
         base,
         intent,
         audio_backend,
@@ -324,11 +335,13 @@ impl Engine {
         safety: super::audio::AudioSafety,
     ) -> Result<Session, EngineError> {
         let capture = self.selected_capture_device(params);
-        let mut resolved = resolve_session_encode_with_audio_backend(
+        let program_default = self.inner.lock().rebuild.program_default(params);
+        let mut resolved = resolve_encode(
             self.platform,
             params,
             audio_backend,
             capture.as_ref(),
+            program_default,
         )?;
         resolved.bound_audio = bound_audio;
         resolved.safety = safety;
@@ -401,6 +414,17 @@ impl Engine {
                 gop_probe_ms,
                 log_reason,
             } => {
+                let refuse = {
+                    let inner = self.inner.lock();
+                    inner.rebuild.output_edit == Some(super::small_backup::OutputEdit::Passthrough)
+                        && !inner.rebuild.restoring
+                        && params.video_passthrough == Some(VideoPassthrough::On)
+                };
+                if refuse {
+                    return Err(EngineError::ParamsInvalid(
+                        "passthrough-restart-required: cannot convert the camera stream".into(),
+                    ));
+                }
                 if log_reason != "passthrough-off" {
                     cerastream_core::jlog!(
                         Info,
@@ -444,8 +468,12 @@ impl Engine {
         params: &StartParams,
         resolved: &ResolvedEncode,
     ) -> Result<PassthroughDecision, EngineError> {
-        let match_size =
-            (params.picture_shape == Some(PictureShape::MatchFeed)).then_some(resolved.output.size);
+        let inherited = resolved.inherited_tier.is_some();
+        let target = (inherited || params.picture_shape == Some(PictureShape::MatchFeed))
+            .then_some(ProbeTarget {
+                size: resolved.output.size,
+                framerate: inherited.then_some(resolved.output.framerate),
+            });
         let mut probe_failure = None;
         let decision = self.passthrough_decision(params, resolved, |device, kind| {
             // The probe opens the camera: never one the release owner still
@@ -468,7 +496,7 @@ impl Engine {
                 return GopProbe::Unknown { duration_ms: 0 };
             }
             resolved.probed.get_or_init(|| device.clone());
-            probe_gop(kind, resolved.capture_release(), match_size, resolved.exact).unwrap_or_else(
+            probe_gop(kind, resolved.capture_release(), target, resolved.exact).unwrap_or_else(
                 |error| {
                     probe_failure = Some(error);
                     GopProbe::Unknown { duration_ms: 0 }
@@ -523,12 +551,19 @@ impl Engine {
         // text: only an explicit request has a picture for passthrough to lose.
         let overlay = resolved.overrides.bitrate_overlay.unwrap_or(false);
         let active = self.resolve_active_capture(params, resolved);
+        // A direct route cannot convert. Require one advertised row for
+        // both axes without pinning the camera or inheriting its binding.
+        let program = resolved.inherited_tier.map(|tier| Overrides {
+            resolution: Some(tier),
+            framerate: Some(resolved.output.framerate),
+            ..Default::default()
+        });
         let static_result = static_passthrough_eligibility(
             active.as_ref().map(|(_, k)| k),
             active.as_ref().map(|(d, _)| d),
             resolved.video,
             overlay,
-            &resolved.requested,
+            program.as_ref().unwrap_or(&resolved.requested),
         );
         let adaptive_active = params.bitrate.balancer != BalancerAlgorithm::Fixed;
         // The static gates let nothing through without a camera.

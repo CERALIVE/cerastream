@@ -14,6 +14,9 @@ use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 /// The microphone inside camera A, by the ID a saved setup names it with.
 const MIC: &str = "hw:CARD=CameraA";
 
+#[path = "unplug_after_delivery.rs"]
+mod after_delivery;
+
 mod microphone {
     use super::*;
 

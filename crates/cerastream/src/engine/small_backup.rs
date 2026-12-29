@@ -1,25 +1,91 @@
-//! A settings change of a live stream whose backup does not have the resolution that is set.
-//!
-//! A backup is opened at a size it has, so the change is applied with the backup on air. That
-//! must not cost the operator the camera they picked. A suspended stream goes on waiting for it,
-//! whatever sizes the backup has. And a size that camera does not have either is undone, or it
-//! would stay closed for the rest of the stream.
+//! Keep the program output separate from the camera preset during live rebuilds.
 
-use cerastream_core::graph::Overrides;
+use cerastream_core::graph::{config_mapping, Overrides, Resolution};
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::events::{SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
-use super::capture::{requested_capture_mode, CaptureLegBuild};
+use super::capture::{
+    capture_intent_from_pipeline, orientation, requested_capture_mode, CaptureIntent,
+    CaptureLegBuild,
+};
 use super::capture_resilience::StartOrigin;
-use super::held_devices::camera_unavailable;
+use super::held_devices::{camera_unavailable, Rebuild};
 use super::rate_adapt::count_as_back;
 use super::session::{resolve_overrides, resolve_session_encode};
 use super::stream_cameras::Place;
-use super::{Engine, Inner, Leg, Session};
+use super::{Engine, Inner, Leg, Session, SessionMode};
+
+pub(super) struct RunningGeometry {
+    capture: Overrides,
+    program_default: Option<(CaptureIntent, Resolution)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputEdit {
+    Encoded,
+    Passthrough,
+    // The running graph already encodes. A returning camera must still
+    // prove the requested native mode, even if it cannot pass it through.
+    SuspendedPassthrough,
+}
+
+impl Rebuild {
+    /// Even strict undo needs the previous encoder size, not a new default
+    /// chosen by the camera that happened to be on air after Switch.
+    pub(super) fn program_default(&self, params: &StartParams) -> Option<Resolution> {
+        if params.resolution.is_some()
+            || params.picture_shape.is_some()
+            || params.composition.is_some()
+            || !self.restoring && !self.program_output()
+        {
+            return None;
+        }
+        let (prior, tier) = self.ran_with.as_ref()?.program_default?;
+        let intent = capture_intent_from_pipeline(&params.pipeline).ok()?;
+        (prior == intent || intent == CaptureIntent::Auto).then_some(tier)
+    }
+
+    /// A rollback uses the previous program, not the edit that just failed.
+    pub(super) fn program_output(&self) -> bool {
+        if self.restoring {
+            return self.cameras.program_output;
+        }
+        match self.output_edit {
+            Some(OutputEdit::Encoded) => true,
+            Some(OutputEdit::Passthrough | OutputEdit::SuspendedPassthrough) => false,
+            None => self.cameras.program_output,
+        }
+    }
+}
 
 impl Inner {
+    pub(super) fn running_geometry(&self, session: &Session) -> Option<RunningGeometry> {
+        let params = self.current_params.as_ref()?;
+        let capture = resolve_overrides(params).ok()?;
+        let program_default = if capture.resolution.is_none()
+            && params.picture_shape.is_none()
+            && session.mode == SessionMode::Transcode
+            && !self.intent.unconfirmed
+            && self.suspended_pick().is_none()
+            && session
+                .legs
+                .iter()
+                .any(|leg| leg.is_capture && leg.id == session.active)
+        {
+            capture_intent_from_pipeline(&params.pipeline)
+                .ok()
+                .zip(config_mapping::resolution_from_wire(&session.encode_resolution).ok())
+        } else {
+            None
+        };
+        Some(RunningGeometry {
+            capture,
+            program_default,
+        })
+    }
+
     /// A change during suspension can have proved the stand-in, not the layout.
     pub(super) fn restores_layout_stand_in(&self, proven: &StartParams) -> bool {
         let waiting = self.intent.suspension;
@@ -53,7 +119,9 @@ impl Inner {
             &running.composition,
             &mut self.session,
         ) {
-            session.cameras.set_picks(&[main, &pair.secondary_input_id]);
+            if main != &pair.secondary_input_id {
+                session.cameras.set_picks(&[main, &pair.secondary_input_id]);
+            }
         }
         self.intent.set_intended(intended, running);
         if !self.rebuild.stands_in || (!layout && waiting.is_none()) {
@@ -85,7 +153,10 @@ impl Session {
         // Without the requested format there is no size or rate for lacks_the_mode to check.
         let missing_format = build.input_mode.is_some()
             && super::held_devices::leg_input_kind(&build, camera).is_err();
-        Some(missing_format || build.lacks_the_mode(camera))
+        // The pick may already be serving the adapted output after the cover
+        // dropped. Restoring program size on that leg is not another cut.
+        let serving = self.cameras.program_output && self.active == place.id();
+        Some(missing_format || !serving && build.lacks_the_mode(camera))
     }
 
     /// The pick, if a change to `next` is for that one: it is open beside the camera on air, and only that
@@ -104,15 +175,18 @@ impl Session {
 
     /// The graph runs from now on, and its pick can lack what is set, as after a change that only a backup
     /// can play. Then the pick only stands in, also if it is away: once it is back, the settings can name
-    /// it by an old number, but its place tells. One that opened in exactly what is set has it, whatever
-    /// it lists. What the operator switched to counts until the size changes, or a layout is set, so it
-    /// `counts_no_more`. The `named` cameras are those that the change picks, which counts as much.
+    /// it by an old number, but its place tells. Only a layout replaces a manual switch.
     ///
     /// A stream that `adapted` to a backup runs in that one's mode, which tells nothing about a pick that
     /// is away.
     pub(super) fn mark_stand_in(&mut self, counts_no_more: bool, adapted: bool, named: &[String]) {
         if counts_no_more {
             self.cameras.forget_switch();
+        }
+        // A converted layout still needs both members, not a native main.
+        let program = self.cameras.program_output;
+        if program && (counts_no_more || self.composition.is_some()) {
+            return;
         }
         let pick = self.cameras.pick();
         let Some(pick) = pick.filter(|own| own.is_open() || !adapted) else {
@@ -122,10 +196,29 @@ impl Session {
         let build = self.rebind.as_ref().and_then(|ctx| ctx.builds.get(&id));
         let lacks = pick.camera().zip(build).is_some_and(|(camera, own)| {
             let own = own.leg_build();
-            let has_it = pick.is_open() && own.selected == Some(id.as_str());
+            if program {
+                // The ranker pins this open. A different direction's offer
+                // cannot make the established tuple native to the program.
+                let request = own.overrides;
+                let opened = orientation::bound(request, camera).and_then(|p| p.opened);
+                if let (Some((w, h, n, d)), Some(tier), Some(rate)) =
+                    (opened, request.resolution, request.framerate)
+                {
+                    let mode = orientation::ExactMode {
+                        size: (w, h),
+                        rate: (n, d),
+                    };
+                    let (long, short) = tier.dims();
+                    let size = if h > w { (short, long) } else { (long, short) };
+                    return !orientation::matches_output(mode, size, rate);
+                }
+            }
+            // A program route retains the preset owner even when the open
+            // used another size or rate. Only a strict open proves the pair.
+            let has_it = !program && pick.is_open() && own.selected == Some(id.as_str());
             !has_it && own.lacks_the_mode(camera)
         });
-        if lacks && named.contains(&id) {
+        if (program || lacks) && named.contains(&id) {
             self.cameras.wants_as_it_is(&id);
         } else if lacks {
             self.cameras.set_stands_in(&id);
@@ -249,8 +342,8 @@ impl Engine {
             return false;
         };
         let was = inner.rebuild.cameras.place(&camera.id);
-        before.resolution == build.overrides.resolution
-            && build.with(before).lacks_the_mode(camera)
+        before.capture.resolution == build.overrides.resolution
+            && build.with(&before.capture).lacks_the_mode(camera)
             && was.is_some_and(Place::is_open)
             && (legs.is_empty() || inner.rebuild.on_air.as_ref() == Some(&camera.id))
     }
@@ -271,12 +364,7 @@ impl Engine {
             .is_some_and(|place| known.is_pick(place.id()))
     }
 
-    /// Refuses a change to a size or a frame rate that neither the operator's camera nor an open backup
-    /// has, so that it is undone. Applied, the stream would show a picture in a mode that no camera
-    /// sends, and the operator's camera would lose its place to a backup for nothing. That camera is the
-    /// one the change names, or else the stream's pick, also while a backup is on air. The camera that
-    /// was asked for exactly what is set has it, whatever it lists. Every other one was opened in a mode
-    /// of its own, and so was the operator's camera if it `stands_in`.
+    /// A suspended passthrough source still needs its native mode on return.
     pub(super) fn refuse_what_no_camera_has(
         &self,
         origin: StartOrigin,
@@ -288,7 +376,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let inner = self.inner.lock();
         let rebuild = &inner.rebuild;
-        if !inner.change_in_flight || rebuild.restoring || origin != StartOrigin::Operator {
+        if rebuild.output_edit != Some(OutputEdit::SuspendedPassthrough)
+            || rebuild.restoring
+            || origin != StartOrigin::Operator
+        {
             return Ok(());
         }
         let known = |id: &str| {
@@ -314,7 +405,11 @@ impl Engine {
         };
         // One that lacked what was set before too loses nothing by another rate.
         let had_it = |before: Overrides| !build.with(&before).lacks_the_mode(wanted);
-        let loses_the_rate = rebuild.rerated
+        let loses_the_rate = inner
+            .intent
+            .intended
+            .as_ref()
+            .is_some_and(|p| p.framerate != params.framerate)
             && build.lacks_the_mode(wanted)
             && inner.set_before().is_some_and(had_it);
         let mut backups = backups.into_iter();

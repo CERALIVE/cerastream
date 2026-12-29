@@ -26,7 +26,7 @@ use cerastream_core::sources::DiscoveredDevice;
 pub(crate) use self::capture_geometry::{describe_geometry, CaptureGeometryStore};
 use super::devices::capture_video_devices;
 use super::held_devices::Closed;
-use super::preview_publish::{IdleKey, IdlePlanner};
+use super::preview_publish::{attach_session_preview_publisher, IdleKey, IdlePlanner};
 use super::Engine;
 use cerastream_core::preview::leg_control::PreviewCapture;
 
@@ -485,6 +485,24 @@ impl SharedPreviewLeg {
 }
 
 impl Engine {
+    /// Hand the preview of a graph that was just built to the publisher.
+    pub(super) fn attach_built_preview(
+        &self,
+        pipeline: &gstreamer::Pipeline,
+        publisher: Option<tokio::sync::broadcast::Sender<cerastream_core::preview::PreviewEvent>>,
+    ) {
+        if let Some(publisher) = publisher {
+            if let Some(mut leg) = PreviewLeg::from_pipeline(pipeline) {
+                let init = self.preview_leg.session_mse_init();
+                if let Err(error) = attach_session_preview_publisher(&mut leg, publisher, init)
+                    .and_then(|()| self.preview_leg.install(leg))
+                {
+                    cerastream_core::jlog!(Error, "session preview installation refused: {error}");
+                }
+            }
+        }
+    }
+
     /// Release the idle preview when its capture device has vanished, so the engine
     /// does not sit on a dead `/dev/videoN` while idle.
     ///

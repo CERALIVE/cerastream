@@ -11,7 +11,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use parking_lot::Mutex;
 
-use cerastream_core::graph::{ElementSpec, GraphSpec, RealizedGraph, Role, VideoCodec};
+use cerastream_core::graph::{ElementSpec, Framerate, GraphSpec, RealizedGraph, Role, VideoCodec};
 use cerastream_core::sources::{InputKind, SourceSpec};
 use cerastream_hal::{select_decoder, DecoderClass, DecoderCodec, DetectedDecoder, HardwareKind};
 use cerastream_ipc::error::EngineError;
@@ -30,6 +30,21 @@ use super::GopProbe;
 pub(crate) const GOP_PROBE_MAX: Duration = Duration::from_secs(4);
 pub(crate) const GOP_ELIGIBLE_MAX_INTERVAL_MS: u128 = 2000;
 
+pub(super) struct ProbeTarget {
+    pub size: (u32, u32),
+    /// Match Feed checks pixels only. A live inherited program also owes its cadence.
+    pub framerate: Option<Framerate>,
+}
+
+impl ProbeTarget {
+    fn matches(&self, (width, height, fps): (u32, u32, f64)) -> bool {
+        self.size == (width, height)
+            && self.framerate.is_none_or(|rate| {
+                super::capture::source_mode::rate_value(rate.fraction()) == Some(fps)
+            })
+    }
+}
+
 /// Run the bounded, parse-only GOP preflight probe for a compressed UVC capture:
 /// build `source → h26xparse(config-interval=-1) → appsink`, pull access units for
 /// up to [`GOP_PROBE_MAX`], record keyframe (non-`DELTA_UNIT`) timestamps, and
@@ -39,7 +54,7 @@ pub(crate) const GOP_ELIGIBLE_MAX_INTERVAL_MS: u128 = 2000;
 pub(super) fn probe_gop(
     kind: &InputKind,
     owner: Option<&CaptureRelease>,
-    match_size: Option<(u32, u32)>,
+    target: Option<ProbeTarget>,
     exact: Option<super::capture::orientation::ExactMode>,
 ) -> Result<GopProbe, EngineError> {
     let started = Instant::now();
@@ -84,7 +99,7 @@ pub(super) fn probe_gop(
     let Ok(appsink) = sink_el.dynamic_cast::<gst_app::AppSink>() else {
         return unknown();
     };
-    observe_gop_for_output(&pipeline, appsink, started, owner, match_size)
+    observe_gop_for_output(&pipeline, appsink, started, owner, target)
 }
 
 #[cfg(test)]
@@ -102,7 +117,7 @@ fn observe_gop_for_output(
     appsink: gst_app::AppSink,
     started: Instant,
     owner: Option<&CaptureRelease>,
-    match_size: Option<(u32, u32)>,
+    target: Option<ProbeTarget>,
 ) -> Result<GopProbe, EngineError> {
     let local = started + GOP_PROBE_MAX;
     let until = owner
@@ -127,13 +142,14 @@ fn observe_gop_for_output(
             match appsink.try_pull_sample(timeout) {
                 Some(sample) => {
                     seen_any = true;
-                    mode = mode.or_else(|| sample.caps().and_then(caps_mode));
-                    if let Some(size) = match_size {
+                    let measured = sample.caps().and_then(caps_mode);
+                    mode = mode.or(measured);
+                    if let Some(target) = &target {
                         let caps = sample.caps();
                         let par = caps
                             .and_then(|c| c.structure(0))
                             .and_then(|s| s.get::<gst::Fraction>("pixel-aspect-ratio").ok());
-                        if caps.and_then(caps_mode).map(|(w, h, _)| (w, h)) != Some(size)
+                        if !measured.is_some_and(|mode| target.matches(mode))
                             || par != Some(gst::Fraction::new(1, 1))
                         {
                             caps_change = true;

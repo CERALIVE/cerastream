@@ -828,7 +828,11 @@ pub struct Engine {
     #[cfg(test)]
     start_commit_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
+    program_delivery_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
     rollback_proof_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
+    #[cfg(test)]
+    applying_barrier: Mutex<Option<lifecycle_jobs::TestBarrier>>,
     #[cfg(test)]
     identity_lookup_barrier: Mutex<Option<internal_transition::RecoveryClearBarrier>>,
     #[cfg(test)]
@@ -966,7 +970,11 @@ impl Engine {
             #[cfg(test)]
             start_commit_barrier: Mutex::new(None),
             #[cfg(test)]
+            program_delivery_barrier: Mutex::new(None),
+            #[cfg(test)]
             rollback_proof_barrier: Mutex::new(None),
+            #[cfg(test)]
+            applying_barrier: Mutex::new(None),
             #[cfg(test)]
             identity_lookup_barrier: Mutex::new(None),
             #[cfg(test)]

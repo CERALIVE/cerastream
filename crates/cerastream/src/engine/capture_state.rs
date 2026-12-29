@@ -96,12 +96,13 @@ impl Session {
         if !leg.is_capture {
             return None;
         }
-        if self
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.builds.get(&leg.id))
-            .and_then(|b| b.leg_build().overrides.camera.as_ref())
-            .is_some()
+        if self.cameras.program_output
+            || self
+                .rebind
+                .as_ref()
+                .and_then(|ctx| ctx.builds.get(&leg.id))
+                .and_then(|b| b.leg_build().overrides.camera.as_ref())
+                .is_some()
         {
             let (width, height, framerate) = super::session_switch::negotiated_capture_mode(leg)?;
             return Some(ActiveSourceMode {

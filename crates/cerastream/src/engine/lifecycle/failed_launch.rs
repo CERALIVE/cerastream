@@ -14,19 +14,25 @@ impl Engine {
         error: EngineError,
         cancelled: bool,
     ) -> EngineError {
-        if cancelled {
-            return error;
-        }
+        let original = error.rpc_code();
         let inner = self.inner.lock();
         let resuming = inner.capture_transition.is_some() && session.composition.is_some();
-        if !(inner.rebuild.restoring || resuming) {
-            return error;
-        }
+        let retry = inner.rebuild.restoring && !inner.rebuild.device_free;
         drop(inner);
-        session
-            .rollback_camera_error()
-            .or_else(|| blocking_launch_work(true, || session.moved_passthrough()))
-            .unwrap_or(error)
+        let mapped = if !cancelled && (retry || resuming) {
+            session
+                .rollback_camera_error()
+                .or_else(|| blocking_launch_work(true, || session.moved_passthrough()))
+                .unwrap_or(error)
+        } else {
+            error
+        };
+        if let Some(t) = &session.picture.graph.state.lock().trace {
+            let eligible =
+                retry && !cancelled && matches!(mapped, EngineError::CaptureUnavailable { .. });
+            cerastream_core::jlog!(Info, "launch.stage {t} stage=playback_error original={original:?} remapped={:?} capture_retry={eligible} cancelled={cancelled}", mapped.rpc_code());
+        }
+        mapped
     }
 
     /// A failed launch's graph goes to verified custody. Whether the identity
@@ -37,6 +43,9 @@ impl Engine {
     }
 
     fn retire_failed_start_locked(&self, inner: &mut Inner, session: Session, launch: Launch) {
+        if !launch.owns_identity() && inner.rebuild.link.is_some() {
+            session.egress.ring.discard_preroll();
+        }
         self.install_retirement(inner, session, release_audio(launch));
         self.end_failed_launch(inner, launch);
     }

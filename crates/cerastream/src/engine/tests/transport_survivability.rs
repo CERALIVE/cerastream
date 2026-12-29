@@ -347,6 +347,7 @@ impl Harness {
             latency_ms: 2_000,
             payload_size: PAYLOAD_FULL,
             ctx: EgressCtx {
+                trace: None,
                 inner: Arc::clone(&self.engine.inner),
                 bus: None,
                 origin: session.origin,
