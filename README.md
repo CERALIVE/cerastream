@@ -113,6 +113,9 @@ microphone gets its own chance to deliver audio.
 The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts
 ordinary hardware and plugin names without a fixed list of models.
+If a capture check cannot release its device, Start refuses to open it
+again. A backend change also waits for the previous device monitor to
+stop before starting another one.
 
 For [RIST](crates/cerastream-transport/README.md#rist-simple-profile-egress-librist-ffi-behind-the-rist-feature),
 use a build with `rist` enabled, not the standard release package. Specify the
@@ -154,6 +157,7 @@ See also the [architecture decisions](docs/adr/).
 | --- | --- |
 | [Discovery](docs/SOURCES.md) | Sources and device discovery |
 | [Camera recovery](docs/notes/capture-leg-resilience.md) | Explicit Start refusals, live settings changes on the backup or standby, and the first picture required for a live return |
+| [Camera timing](docs/notes/capture-leg-resilience.md#same-rate-camera-timing) | HDMI rate selection and bounded timestamp correction before frame selection |
 | [Source IDs](docs/notes/source-id-vocabulary.md) | VideoSource-id vocabulary: why the engine rejected its own advertised ids, and the alias table that fixes it |
 | [Cam Link 4K](docs/notes/camlink.md) | Cam Link 4K colorspace fix: in-graph YUY2 caps by USB id |
 | [UVC capture](docs/notes/uvc-h264.md) | UVC/DJI H.264 and H.265: `libuvcsrc` from `gstlibuvcsrc`, including the `libuvch264src` alias |

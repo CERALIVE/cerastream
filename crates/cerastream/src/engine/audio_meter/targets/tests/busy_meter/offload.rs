@@ -301,6 +301,107 @@ fn a_failed_start_waiting_for_the_meter_or_the_monitor_never_parks_the_server_wo
     });
 }
 
+/// Keep the meter until all three IPC replies arrive. The client runtime's
+/// timeout drops the hold even if the server regresses to a blocking lock.
+fn failed_start_past_meter_deadline(during_build: bool) {
+    use crate::engine::change_policy::ChangeDeadlines;
+
+    gst::init().expect("GStreamer");
+    let rig = Rig::new();
+    let engine = Arc::clone(&rig.engine);
+    engine.set_change_deadlines(ChangeDeadlines {
+        teardown_ms: 0,
+        ..ChangeDeadlines::PRODUCTION
+    });
+    engine.cfg.lock().audio.backend = AudioBackend::Pipewire;
+    engine
+        .audio_meter
+        .lock()
+        .reconfigure_backend(AudioBackend::Pipewire);
+    let (send, built) = mpsc::channel();
+    let weak = Arc::downgrade(&engine);
+    engine.set_test_session_factory(Arc::new(move || {
+        assert!(during_build, "a refused backend must not build a graph");
+        let held = hold(&weak.upgrade().unwrap(), Lock::Meter);
+        send.send(held).expect("the client owns the hold");
+        Ok(Session::fake(Arc::new(RefusedConnect)))
+    }));
+    rig.clients(|path| async move {
+        let mut peer = Peer::connect(&path, "the operator connects").await;
+        let held = (!during_build).then(|| hold(&engine, Lock::Meter));
+        let start = peer.send("start", start_request()).await;
+        let failed = peer
+            .reply(start, "Start fails while the meter is held")
+            .await;
+        let reason = if during_build {
+            "transport connect"
+        } else {
+            "audio meter reconfigure: meter busy"
+        };
+        assert!(failed["error"].to_string().contains(reason), "{failed}");
+        let id = {
+            let inner = engine.inner.lock();
+            assert_eq!(inner.state, StreamState::Stopping);
+            assert!(!inner.vacant());
+            let slot = inner.retiring.as_ref().expect("retained handback");
+            slot.retained_id().unwrap().clone()
+        };
+        assert!(engine.preview_leg.session_active());
+        let stop = peer.send("stop", Value::Null).await;
+        let pending = peer.reply(stop, "Stop reports retained custody").await;
+        assert_eq!(
+            pending["error"]["data"],
+            json!({"code":"cerastream.state.stop_retiring","attempt_id":id})
+        );
+        let retry = peer.send("start", start_request()).await;
+        let fenced = peer.reply(retry, "Start is fenced, not queued").await;
+        assert_eq!(
+            fenced["error"]["data"]["code"],
+            "cerastream.state.already_streaming"
+        );
+
+        engine.cfg.lock().audio.backend = AudioBackend::Alsa;
+        drop(held);
+        if during_build {
+            drop(built.try_recv().expect("held since graph construction"));
+        }
+        timeout(WAIT, async {
+            loop {
+                let changed = engine.runner.changed.notified();
+                if engine.inner.lock().vacant() {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the retained handback restores audio and publishes vacancy");
+        assert!(!engine.preview_leg.session_active());
+        assert_eq!(
+            engine.audio_meter.lock().configured_backend(),
+            AudioBackend::Alsa
+        );
+        engine.set_change_deadlines(ChangeDeadlines::PRODUCTION);
+        engine.set_test_session_factory(Arc::new(|| Ok(Session::fake(Arc::new(NullTransport)))));
+        let next = peer.send("start", start_request()).await;
+        let live = peer.reply(next, "the next Start is admitted").await;
+        assert_eq!(live["result"]["state"], "streaming", "{live}");
+        let stop = peer.send("stop", Value::Null).await;
+        let idle = peer.reply(stop, "the replacement stops").await;
+        assert_eq!(idle["result"]["state"], "idle", "{idle}");
+    });
+}
+
+#[test]
+fn a_meter_busy_during_backend_preparation_does_not_strand_start_or_stop() {
+    failed_start_past_meter_deadline(false);
+}
+
+#[test]
+fn a_failed_connect_outlasting_meter_handback_keeps_custody_until_release() {
+    failed_start_past_meter_deadline(true);
+}
+
 /// Witness (9b): the backend restore leaves the worker even as the first wait of its
 /// poll, where no earlier `block_in_place` took the worker from it: a task spawned beside
 /// it runs while a plain thread holds the device monitor.

@@ -19,7 +19,29 @@ Only the program bridge requires delivery, on its own three-second clock.
 The engine waits at most 250 ms for close and retains unfinished native
 work until NULL. A pending close refuses Start, including an internal
 restart that could otherwise substitute silence for a missing device.
-ALSA still checks PLAYING without requiring a buffer.
+ALSA checks PLAYING without requiring a buffer. A busy retry requires a
+confirmed return to NULL within the probe deadline. Until native release
+is confirmed, do not reopen the device or replace it with silence.
+
+The RK3588 graph audit admits the ALSA clock correction bin, its `capssetter`,
+which relabels the audio rate, and the in-process `cerastreamdriftresample`
+element, which converts it back. The audit still checks each element inside
+the bin and rejects software video conversion.
+
+**Audio discovery during backend changes [EXISTS].** Both audio backends
+use GStreamer's audio source filter. Once PipeWire has reported devices,
+the engine keeps one discovery reference across monitor changes. It does
+not keep a microphone stream open. One native worker stops each monitor
+before the controller clears audio rows and authorizes the next writer.
+An empty or unavailable provider gets no extra start. Before reuse the
+worker checks the daemon cookie with a bounded `pw-dump`. A different or
+unknown cookie releases the old start before opening another monitor.
+For the same daemon, the worker subscribes first and checks cached seeds
+against a fresh node name and serial snapshot. A removed former default
+can still be in GStreamer's list. It must not return to the registry.
+If that second observation fails or the daemon changes, the handoff
+fails rather than trusting the cache. Final release stays on the worker,
+even after failed initialization. This is not live daemon failover.
 
 The program opens the microphone again after the check. For a single
 unbound PipeWire microphone, only rollback of a live settings change can

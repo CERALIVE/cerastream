@@ -288,6 +288,9 @@ impl SessionRetirement {
         let inner = Arc::clone(&engine.inner);
         let after_pass = engine.runner.in_pass().then(|| Arc::clone(&engine.runner));
         let deadline = self.native_deadline;
+        // Both terminal restore and idle reload retain their native job.
+        // Only a successful apply can commit a pending idle preference.
+        let (overdue, backend_cutoff) = oneshot::channel();
         #[cfg(test)]
         let waits = after_pass
             .as_ref()
@@ -319,14 +322,19 @@ impl SessionRetirement {
             native::Job::start(RESTORE_STAGE, move || {
                 // Never wait for a holder of the engine lock on a Tokio worker.
                 drop(inner.lock());
-                super::audio_backend::apply_audio_backend(&monitor, &meter, backend).map_err(
-                    |error| {
-                        let active = monitor.lock().active_backend();
-                        let agreement =
-                            active.filter(|backend| meter.lock().configured_backend() == *backend);
-                        RetirementFailure::BackendApply { error, agreement }
-                    },
-                )?;
+                super::audio_backend::apply_with_owner(
+                    &monitor,
+                    &meter,
+                    backend,
+                    std::time::Instant::now() + cerastream_core::sources::INITIAL_ENUMERATION_BOUND,
+                    Some(overdue),
+                )
+                .map_err(|error| {
+                    let active = monitor.lock().active_backend();
+                    let agreement =
+                        active.filter(|backend| meter.lock().configured_backend() == *backend);
+                    RetirementFailure::BackendApply { error, agreement }
+                })?;
                 Ok(Settled::Applied(backend))
             })
             .finish()
@@ -339,14 +347,14 @@ impl SessionRetirement {
         self.task.spawn_on(
             async move {
                 tokio::pin!(apply);
-                let result = match tokio::time::timeout_at(deadline, &mut apply).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        completion.overdue(RESTORE_STAGE);
-                        apply.await
-                    }
-                };
-                completion.finish(result);
+                tokio::select! {
+                    biased;
+                    result = &mut apply => return completion.finish(result),
+                    Ok(()) = backend_cutoff => {}
+                    () = tokio::time::sleep_until(deadline) => {}
+                }
+                completion.overdue(RESTORE_STAGE);
+                completion.finish(apply.await);
             },
             &self.runtime,
         );

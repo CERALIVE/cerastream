@@ -40,6 +40,7 @@ struct Pending {
 
 /// A debounced, de-duplicated registry of discovered devices.
 pub struct DeviceRegistry {
+    audio_generation: u64,
     committed: BTreeMap<String, DiscoveredDevice>,
     pending: BTreeMap<String, Pending>,
     selected: Option<String>,
@@ -58,6 +59,7 @@ impl DeviceRegistry {
     #[must_use]
     pub fn with_debounce(debounce: Duration, sink: Arc<dyn EventSink>) -> Self {
         Self {
+            audio_generation: 0,
             committed: BTreeMap::new(),
             pending: BTreeMap::new(),
             selected: None,
@@ -135,6 +137,7 @@ impl DeviceRegistry {
     /// different backend reseeds the registry. Emits removals for committed rows
     /// so subscribers never retain devices from the retired provider view.
     pub fn clear(&mut self) -> usize {
+        self.audio_generation = self.audio_generation.wrapping_add(1);
         self.pending.clear();
         let selected = self.selected.take();
         let devices = std::mem::take(&mut self.committed);
@@ -152,9 +155,15 @@ impl DeviceRegistry {
         emitted
     }
 
+    /// Even an empty provider view can have an ALSA scan in flight.
+    pub(super) fn audio_generation(&self) -> u64 {
+        self.audio_generation
+    }
+
     /// Retire the audio provider's view without dropping video discovery state.
     /// The caller emits outside the registry lock.
     fn clear_audio(&mut self) -> Vec<DeviceEvent> {
+        self.audio_generation = self.audio_generation.wrapping_add(1);
         self.pending.retain(|id, pending| {
             pending
                 .device

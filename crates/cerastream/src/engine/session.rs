@@ -308,7 +308,10 @@ impl Engine {
             audio_backend,
             origin,
             None,
-            super::audio::AudioSafety::default(),
+            super::audio::AudioSafety {
+                kept: Some(Arc::clone(&self.kept_capture)),
+                cancel: None,
+            },
         )
     }
 

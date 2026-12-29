@@ -373,17 +373,21 @@ pad-offset delay and black-standby contracts remain unchanged.
 The alternative ALSA program path keeps the system clock and opens `alsasrc` with
 `provide-clock=false` and `slave-method=none`. A source-owned adapter normalizes
 capture to F32LE/48 kHz/stereo and steers integer-Hz input-rate metadata through
-`capssetter` into `audioresample`. Its output stays at the fixed program format.
+`capssetter` into an in-process element, `cerastreamdriftresample`. That element
+owns one native GStreamer resampler, keeps its filter through rate changes and
+drains it at the end of the stream or before a discontinuity or new segment. Stock
+`audioresample` resets at every rate change and loses samples. Output stays at
+the fixed program format.
 The same adapter is rebuilt with the source; the existing switch, silence leg,
 open budget, meter ownership and recovery cadence remain in place.
 
 The slow controller compares actual delivered frame time with elapsed program
 clock time, filters packet jitter and bounds rate correction to 2000 ppm.
-Nominal capture PTS is invalid after relabelling and would otherwise make the
-resampler flush periodically. The adapter removes it internally and assigns
-continuous output PTS, duration and offsets from delivered PCM. Resampler drains
-also belong to that output timeline. This is not a new program clock or a
-production fallback to native skew slaving.
+Capture timestamps no longer match the new rate. The adapter clears PTS and
+DTS before the samples reach `cerastreamdriftresample`. Output PTS,
+duration and offsets follow delivered PCM, including the resampler tail. The
+filter always runs, so the leg reports 0.667 ms of latency. This is not a new
+program clock or a fallback to native skew slaving.
 
 The [decision and characterization](../notes/alsa-drift.md) distinguish host
 measurements from physical HDMI/USB capture, listening, transport, hotplug and

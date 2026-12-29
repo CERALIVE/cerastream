@@ -112,8 +112,8 @@ retained. The acceptance driver now uses the platform's appsrc scheduling
 instead of that custom handoff. No deadline or continuity budget is enlarged.
 Board CPU, memory and overrun behavior still require qualification.
 
-M2 is selected. The standard-source run completed four simulated hours for each
-skew with GStreamer 1.28.9:
+M2 was selected. Before the resampler change below, the standard-source
+run completed four simulated hours for each skew with GStreamer 1.28.9:
 
 | Capture error | Jumps over 2 ms | Largest jump (ms) | Largest absolute offset (ms) | Fitted slope (ms/hour) | Delivered-time/clock difference (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -128,13 +128,66 @@ All fixed limits pass. The native source-policy, early-packet, initial/rebuilt
 source-construction and black-video/silence loss regressions also pass. No
 physical or subjective listening result follows from these numbers.
 
-Nominal capture PTS cannot describe the relabelled sample rate. Retaining it
-would eventually cross audioresample's timestamp-discontinuity threshold and
-flush the filter. The adapter removes that internal PTS/DTS and reconstructs
-duration, contiguous offsets and program PTS from actual F32 stereo frame
-counts. Rate-CAPS changes drain and reset audioresample's own timestamp origin;
-the adapter's output timeline includes those drained frames instead of jumping
-back to capture-clock timestamps.
+### Rate changes without lost samples [PARTIAL, host only]
+
+M2 first used a second stock `audioresample`. That element drains and resets its
+filter at every rate change. The reset drops the audio inside the filter and the
+whole-sample position, but keeps the fractional position. Without input
+timestamps the drain could not run, and about 33 frames went missing at a time.
+That is less than the two millisecond limit above. Local timestamps restored the
+drain, but about one frame per change was still lost: 3.02 frames in 10.6 nominal
+seconds at -550 ppm, and 4.42 in 20 when the simulated clock changed direction.
+
+The adapter now uses its own in-process element, `cerastreamdriftresample`,
+instead of that second `audioresample`. It runs GStreamer's own resampler with
+the same method and quality, and keeps its filter through every rate change.
+It never bypasses the filter, not even at 48000 Hz. At the end of the stream it
+drains once. A discontinuity, flush, stop or new segment starts with an empty
+filter. A discontinuity or new segment delivers the held audio first. A rebuilt
+source gets its own resampler.
+
+The first `audioresample` used to mistake driver clock drift for a discontinuity.
+In the 8 kHz test at 550 ppm that happened about every 57 seconds. The adapter
+now removes driver PTS and DTS before normalization. It gives the filter a zero
+time origin at each segment or discontinuity so it can drain at end of stream.
+
+At exactly equal rates the native code copies samples instead of filtering them,
+which would move the waveform by about 32 frames. The element therefore counts
+rates in 1/5000 Hz and runs 48000 one unit slow. Held at 48000 for four hours,
+that adds up to about three frames. The controller corrects it with the rest.
+
+The short `continuity` test checks adjacent samples, accumulated phase and the
+final waveform against the input. It also compares delivered frames with the
+duration implied by each negotiated rate. These are GStreamer 1.28.10 results in
+48 kHz frames, against limits of 2, 6, 3 and 3:
+
+| Capture error | Largest jump | Largest phase error | Final position | Missing frames |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 0.63944 | 1.18674 | -0.05327 | 0.00000 |
+| +550 ppm | 0.63210 | 1.25503 | -0.13420 | 0.18857 |
+| -550 ppm | 0.63210 | 1.19174 | -0.06014 | 0.01665 |
+| +550 ppm, then reversed | 0.63276 | 1.18959 | -0.05859 | 0.01258 |
+
+A second test crosses 48000 Hz in both directions up to 2,000 times, with steps
+of 1 and 96 Hz. After every change the waveform stayed between 32.1 and 33.2
+frames behind the input. That is the audio inside the filter plus less than one
+frame of rounding, and it did not grow with the number of changes.
+
+At a constant rate the output matches stock `audioresample`. It was identical at
+steps of 1 and 3 Hz and differed by less than 0.0000005 at 47904 and 48096 Hz.
+Level and aliasing also matched at 48096 Hz for tones at 20 and 23.99 kHz.
+
+The filter always holds back 32 frames, or 0.667 ms. The element reports this in
+latency queries. On the test host it used about 15 microseconds of CPU time per
+10 ms of audio at 48000 Hz. Stock bypass used 0.5, and stock needs the same 15 at
+any other rate. Cost on the boards has not been measured.
+
+After `capssetter` changes the rate, the adapter clears the normalizer's timestamps.
+The resampler uses the samples and the negotiated rate, not timestamps.
+Program time and offsets follow the frames actually delivered, including the tail.
+
+The four-hour results above predate this element and do not cover it. None of
+these results establish what happens on a physical input.
 
 A separate failing-first unit regression established a startup bug: a fixed
 packet-availability offset changed the requested rate to 1.00003. Clock

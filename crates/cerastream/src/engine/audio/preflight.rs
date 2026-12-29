@@ -119,20 +119,46 @@ fn probe_with_safety(
     safety: &super::AudioSafety,
 ) -> Result<(), EngineError> {
     safety.admit()?;
+    let unavailable = || audio_device_unavailable(backend, device);
+    let owner = safety
+        .kept
+        .as_deref()
+        .filter(|owner| owner.can_open())
+        .ok_or_else(unavailable)?;
+    let deadline = owner.deadline(timeout);
     match backend {
         AudioBackend::Alsa => {
-            retry_while_unavailable(ALSA_BUSY_RETRY_WINDOW, ALSA_BUSY_RETRY_INTERVAL, || {
-                probe_alsa_once(device, timeout, source_factory.as_ref(), safety)
-            })
+            // Only a refused open followed by confirmed NULL is retryable.
+            // Ending the busy loop is not itself proof of a successful probe.
+            let mut confirmed = false;
+            let attempt = || {
+                safety.admit()?;
+                if !owner.can_open() || Instant::now() >= deadline {
+                    return Ok(());
+                }
+                let built = build_audio_probe_pipeline(backend, device, source_factory.as_ref());
+                safety.admit()?;
+                let pipeline = built?;
+                let playing = probe_playing(&pipeline, deadline, deadline, owner, safety);
+                let cutoff = deadline.min(owner.deadline(RELEASE_WAIT));
+                let closed = owner.close_until(&pipeline, cutoff);
+                safety.admit()?;
+                if closed && Instant::now() < cutoff {
+                    if playing == Some(false) {
+                        return Err(unavailable());
+                    }
+                    confirmed = playing == Some(true);
+                }
+                Ok(())
+            };
+            retry_while_unavailable(
+                timeout.min(ALSA_BUSY_RETRY_WINDOW),
+                ALSA_BUSY_RETRY_INTERVAL,
+                attempt,
+            )?;
+            confirmed.then_some(()).ok_or_else(unavailable)
         }
         AudioBackend::Pipewire => {
-            let deadline = Instant::now() + timeout;
-            let unavailable = || audio_device_unavailable(backend, device);
-            let owner = safety
-                .kept
-                .as_deref()
-                .filter(|owner| owner.can_open())
-                .ok_or_else(unavailable)?;
             let pipeline = build_audio_probe_pipeline(backend, device, source_factory.as_ref())?;
             probe_pipewire(&pipeline, deadline, owner, safety)?
                 .then_some(())
@@ -141,31 +167,25 @@ fn probe_with_safety(
     }
 }
 
-fn probe_alsa_once(
-    device: &str,
-    timeout: Duration,
-    source_factory: &AudioSourceFactory,
+fn probe_playing(
+    pipeline: &gst::Pipeline,
+    deadline: Instant,
+    cutoff: Instant,
+    owner: &CaptureRelease,
     safety: &super::AudioSafety,
-) -> Result<(), EngineError> {
-    safety.admit()?;
-    let backend = AudioBackend::Alsa;
-    let pipeline = build_audio_probe_pipeline(backend, device, source_factory)?;
-
-    let outcome = (|| {
-        safety.admit()?;
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|_| audio_device_unavailable(backend, device))?;
-        let (res, cur, _) = pipeline.state(gst::ClockTime::from_mseconds(
-            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        ));
-        if res.is_ok() && cur == gst::State::Playing {
-            return Ok(());
+) -> Option<bool> {
+    owner.retain(pipeline);
+    let admission = safety.clone();
+    owner.transition_until(pipeline, cutoff, move |element| {
+        if admission.admit().is_err() || element.set_state(gst::State::Playing).is_err() {
+            return false;
         }
-        Err(audio_device_unavailable(backend, device))
-    })();
-    safety.close(pipeline.upcast_ref());
-    outcome
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (status, current, _) = element.state(gst::ClockTime::from_nseconds(
+            u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
+        ));
+        status.is_ok() && current == gst::State::Playing
+    })
 }
 
 /// PLAYING can precede GstBaseSrc's first unlock_stop. Closing then can let
@@ -189,22 +209,11 @@ fn probe_pipewire(
         gst::PadProbeReturn::Remove
     });
 
-    owner.retain(pipeline);
-    let admission = safety.clone();
     // A preceding mix input may have consumed the entire wait. Still try
     // PLAYING and check its state immediately, as before. The worker and
     // close share the same outer cutoff; neither extends the buffer wait.
     let cutoff = deadline + RELEASE_WAIT;
-    let playing = owner.transition_until(pipeline, cutoff, move |element| {
-        if admission.admit().is_err() || element.set_state(gst::State::Playing).is_err() {
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let (status, current, _) = element.state(gst::ClockTime::from_nseconds(
-            u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
-        ));
-        status.is_ok() && current == gst::State::Playing
-    }) == Some(true);
+    let playing = probe_playing(pipeline, deadline, cutoff, owner, safety) == Some(true);
     if playing {
         // Only the program bridge decides whether delivery is timely.
         let _ = delivery.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -504,7 +513,7 @@ mod tests {
         let cancel = Arc::new(cerastream_transport::ReconnectCancel::default());
         let safety = super::super::AudioSafety {
             cancel: Some(Arc::clone(&cancel)),
-            kept: None,
+            kept: Some(Arc::default()),
         };
         let attempts = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&attempts);
@@ -514,7 +523,13 @@ mod tests {
             cancel.cancel();
             Err(audio_device_unavailable(AudioBackend::Alsa, "held"))
         });
-        let result = probe_with_safety(AudioBackend::Alsa, "held", Duration::ZERO, source, &safety);
+        let result = probe_with_safety(
+            AudioBackend::Alsa,
+            "held",
+            PROGRAM_AUDIO_PREFLIGHT_TIMEOUT,
+            source,
+            &safety,
+        );
         assert!(matches!(result, Err(EngineError::StartCancelled)));
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }

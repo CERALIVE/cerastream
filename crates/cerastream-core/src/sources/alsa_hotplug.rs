@@ -170,24 +170,23 @@ fn read_capture_cards() -> Option<BTreeMap<String, KernelCaptureCard>> {
     Some(capture_cards(&cards, &pcm))
 }
 
-/// Bring the registry's ALSA audio devices in line with `cards`, the kernel's
-/// current capture-card set.
-///
-/// `probe` is a FRESH `alsadeviceprovider` enumeration and is invoked **only**
-/// when `cards` names a card the registry has not committed — never merely to
-/// refresh one already known.
-fn reconcile_alsa_cards(
-    registry: &mut DeviceRegistry,
-    cards: &BTreeMap<String, KernelCaptureCard>,
-    probe: impl FnOnce() -> Vec<DiscoveredDevice>,
-    now: Instant,
-) {
-    let known: BTreeMap<String, String> = registry
+fn known_cards(registry: &DeviceRegistry) -> BTreeMap<String, String> {
+    registry
         .list()
         .into_iter()
         .filter(|device| device.kind == DeviceKind::Audio)
         .filter_map(|device| Some((device.alsa_card_id.clone()?, device.id.clone())))
-        .collect();
+        .collect()
+}
+
+/// Only apply owned values here. Native enumeration must not hold the registry.
+fn reconcile_alsa_cards(
+    registry: &mut DeviceRegistry,
+    cards: &BTreeMap<String, KernelCaptureCard>,
+    devices: Vec<DiscoveredDevice>,
+    now: Instant,
+) {
+    let known = known_cards(registry);
 
     // Removal is the kernel's call alone: a card the probe could not open is
     // busy, not gone.
@@ -205,7 +204,7 @@ fn reconcile_alsa_cards(
     if unresolved.is_empty() {
         return;
     }
-    for device in probe() {
+    for device in devices {
         if device.kind != DeviceKind::Audio {
             continue;
         }
@@ -287,7 +286,9 @@ mod gst_probe {
     use super::super::device::{DeviceKind, DiscoveredDevice};
     use super::super::monitor::{convert_guarded, lock_recover, to_discovered, MonitorConfig};
     use super::super::registry::DeviceRegistry;
-    use super::{read_capture_cards, reconcile_alsa_cards, AlsaHotplug};
+    use super::{
+        known_cards, read_capture_cards, reconcile_alsa_cards, AlsaHotplug, KernelCaptureCard,
+    };
 
     /// GStreamer's ALSA provider factory name.
     const ALSA_PROVIDER: &str = "alsadeviceprovider";
@@ -313,13 +314,35 @@ mod gst_probe {
                 .collect();
             let card_ids = cards.keys().cloned().collect();
             if self.changed(card_ids, now).is_some() {
-                let mut guard = lock_recover(registry);
-                let debounce = guard.debounce();
-                reconcile_alsa_cards(&mut guard, &cards, || probe_alsa_audio(config), now);
-                drop(guard);
-                self.record_reconciliation(now, debounce);
+                self.reconcile(registry, &cards, || probe_alsa_audio(config), now);
             }
             self.is_settled(now)
+        }
+
+        pub(super) fn reconcile(
+            &mut self,
+            registry: &Mutex<DeviceRegistry>,
+            cards: &BTreeMap<String, KernelCaptureCard>,
+            probe: impl FnOnce() -> Vec<DiscoveredDevice>,
+            now: Instant,
+        ) {
+            let mut guard = lock_recover(registry);
+            let known = known_cards(&guard);
+            let devices = if cards.keys().any(|card| !known.contains_key(card)) {
+                let generation = guard.audio_generation();
+                drop(guard);
+                // Stay on the monitor worker so its release receipt covers the probe.
+                let devices = probe();
+                guard = lock_recover(registry);
+                if guard.audio_generation() != generation {
+                    return;
+                }
+                devices
+            } else {
+                Vec::new()
+            };
+            reconcile_alsa_cards(&mut guard, cards, devices, now);
+            self.record_reconciliation(now, guard.debounce());
         }
     }
 
@@ -398,9 +421,9 @@ mod gst_probe {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc, Mutex};
 
-    use super::super::event::NullSink;
+    use super::super::event::{CollectingSink, NullSink};
     use super::super::monitor::MonitorConfig;
     use super::*;
 
@@ -502,12 +525,14 @@ mod tests {
         let mut registry = registry();
         commit(&mut registry, &[card("usbaudio")], now);
 
-        reconcile_alsa_cards(
-            &mut registry,
+        let registry = Mutex::new(registry);
+        AlsaHotplug::new().reconcile(
+            &registry,
             &kernel_cards(&["usbaudio", "MINI"]),
             || vec![card("usbaudio"), card("MINI")],
             now,
         );
+        let mut registry = registry.into_inner().unwrap();
         registry.flush(now);
 
         assert_eq!(
@@ -525,7 +550,7 @@ mod tests {
         let mut registry = registry();
         commit(&mut registry, &[card("usbaudio"), card("MINI")], now);
 
-        reconcile_alsa_cards(&mut registry, &kernel_cards(&["usbaudio"]), Vec::new, now);
+        reconcile_alsa_cards(&mut registry, &kernel_cards(&["usbaudio"]), Vec::new(), now);
         registry.flush(now);
 
         assert_eq!(committed_cards(&registry), vec!["usbaudio".to_string()]);
@@ -546,7 +571,7 @@ mod tests {
         reconcile_alsa_cards(
             &mut registry,
             &kernel_cards(&["usbaudio", "MINI"]),
-            || vec![card("MINI")],
+            vec![card("MINI")],
             now,
         );
         registry.flush(now);
@@ -568,7 +593,7 @@ mod tests {
             "03-00: USB Audio : USB Audio : playback 1 : capture 1\n",
         );
 
-        reconcile_alsa_cards(&mut registry, &cards, Vec::new, now);
+        reconcile_alsa_cards(&mut registry, &cards, Vec::new(), now);
         registry.flush(now);
 
         let devices = registry.list();
@@ -593,7 +618,7 @@ mod tests {
             .into_iter()
             .filter(|(id, _)| !config.is_excluded_audio(std::slice::from_ref(id)))
             .collect();
-        reconcile_alsa_cards(&mut registry, &accepted, Vec::new, now);
+        reconcile_alsa_cards(&mut registry, &accepted, Vec::new(), now);
         registry.flush(now);
 
         assert!(committed_cards(&registry).is_empty());
@@ -605,14 +630,63 @@ mod tests {
         let mut registry = registry();
         commit(&mut registry, &[card("usbaudio")], now);
 
-        reconcile_alsa_cards(
-            &mut registry,
+        let registry = Mutex::new(registry);
+        AlsaHotplug::new().reconcile(
+            &registry,
             &kernel_cards(&["usbaudio"]),
             || panic!("a card set that matches the registry must not trigger a probe"),
             now,
         );
 
+        let registry = registry.into_inner().unwrap();
         assert_eq!(committed_cards(&registry), vec!["usbaudio".to_string()]);
+    }
+
+    #[test]
+    fn parked_probe_leaves_registry_readable_and_cannot_reseed_retired_audio() {
+        let now = Instant::now();
+        let sink = Arc::new(CollectingSink::default());
+        let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, sink.clone());
+        commit(&mut registry, &[card("old")], now);
+        let registry = Arc::new(Mutex::new(registry));
+        let worker_registry = Arc::clone(&registry);
+        let (entered, parked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut watch = AlsaHotplug::new();
+            watch.reconcile(
+                &worker_registry,
+                &kernel_cards(&["late", "fallback"]),
+                || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    vec![card("late")]
+                },
+                now,
+            );
+            assert!(!watch.is_settled(now));
+        });
+
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let guard = registry
+                .try_lock()
+                .expect("provider blocked registry readers");
+            assert_eq!(committed_cards(&guard), ["old"]);
+            assert_eq!(guard.pipewire_target("hw:CARD=old"), None);
+        }
+        DeviceRegistry::clear_shared_audio(&registry);
+        commit(&mut registry.lock().unwrap(), &[card("replacement")], now);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+
+        let mut guard = registry.lock().unwrap();
+        assert_eq!(guard.flush(now), 0);
+        assert_eq!(committed_cards(&guard), ["replacement"]);
+        assert_eq!(
+            sink.tags(),
+            ["device-added", "device-removed", "device-added"]
+        );
     }
 
     #[test]

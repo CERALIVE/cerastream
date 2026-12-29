@@ -86,15 +86,20 @@ fn apply_setup(
     (engine, server, gate)
 }
 
-/// A non-RK3588 factory joins after the audit: a pixel-path violation.
-fn audit_violation(session: &mut Session) {
-    session.pixel_audit = Some(cerastream_core::graph::Rk3588PipelineAudit::install(
-        &session.pipeline,
-    ));
+/// The bin is allowed, but its software converter must fail the pixel audit.
+pub(super) fn audit_violation(session: &mut Session) {
+    use cerastream_core::graph::{GraphError, Rk3588PipelineAudit};
+
+    let audit = Rk3588PipelineAudit::install(&session.pipeline);
     let nested = gst::Bin::new();
     session.pipeline.add(&nested).unwrap();
-    let software = gst::ElementFactory::make("identity").build().unwrap();
+    let software = gst::ElementFactory::make("videoconvert").build().unwrap();
     nested.add(&software).unwrap();
+    assert!(matches!(
+        audit.violation(),
+        Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "videoconvert"
+    ));
+    session.pixel_audit = Some(audit);
 }
 
 /// Every stream id the observer's frames carried since it subscribed.

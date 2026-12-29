@@ -57,7 +57,7 @@ const CANONICAL_FRAMERATES: [(Framerate, f64); 6] = [
 /// How far a measured signal may sit from a preset and still be called that
 /// preset. Blanking-derived fps is exact rational arithmetic, not an estimate —
 /// 1080p59.94 measures 59.9402 against the preset's 59.9401 — so this only has
-/// to absorb the last digit, and must stay well under the 29.97/30 gap.
+/// to absorb small clock differences. Preset windows overlap at 29.97/30.
 const FPS_SNAP_EPSILON: f64 = 0.05;
 
 /// Above this, a width or height is a driver's declared ceiling rather than a
@@ -219,7 +219,9 @@ pub fn mode_from_bt(bt: &BtTimings) -> Option<DvMode> {
 fn snap_framerate(fps: f64, pixelclock: u64, total: u64) -> String {
     if let Some((preset, _)) = CANONICAL_FRAMERATES
         .into_iter()
-        .find(|(_, value)| (fps - value).abs() < FPS_SNAP_EPSILON)
+        .map(|(preset, value)| (preset, (fps - value).abs()))
+        .filter(|(_, error)| *error < FPS_SNAP_EPSILON)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
     {
         return preset.fraction().to_string();
     }
@@ -418,6 +420,21 @@ mod tests {
             vsync: 5,
             vbackporch: 36,
             ..BtTimings::default()
+        }
+    }
+
+    #[test]
+    fn nearest_rate_distinguishes_integer_and_fractional_hdmi_clocks() {
+        for (pixelclock, expected) in [
+            (74_250_000, "30/1"),
+            (74_248_000, "30/1"),
+            (74_176_000, "7013/234"),
+            (148_352_000, "60000/1001"),
+            (148_500_000, "60/1"),
+        ] {
+            let mut bt = board_1080p5994();
+            bt.pixelclock = pixelclock;
+            assert_eq!(mode_from_bt(&bt).unwrap().framerate, expected);
         }
     }
 

@@ -34,6 +34,7 @@ use super::stop_ledger::StopRecord;
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
 mod allocation_tests;
+mod cadence;
 #[cfg(test)]
 #[path = "capture/tests/audit_tests.rs"]
 mod capture_source_audit_tests;
@@ -378,9 +379,12 @@ pub(super) struct PreparedCaptureLeg {
 
 pub(super) fn prepare_capture_leg(leg: &GraphSpec) -> Result<PreparedCaptureLeg, EngineError> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
-    for spec in &leg.elements {
+    for (index, spec) in leg.elements.iter().enumerate() {
         let element = make_from_spec(spec)?;
         apply_properties(&element, spec).map_err(capture_property_error)?;
+        if spec.factory == "videorate" {
+            cadence::install(&element, leg, index)?;
+        }
         elements.push(element);
     }
     let mut links = Vec::with_capacity(leg.links.len());
