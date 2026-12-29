@@ -19,7 +19,8 @@ impl Transport for Wire {
     }
 
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-        if let Some(first) = self.first.lock().take() {
+        let first = self.first.lock().take();
+        if let Some(first) = first {
             first.send(()).unwrap();
             self.release.lock().recv_timeout(LIMIT).unwrap();
         } else {
@@ -193,7 +194,7 @@ fn assert_picture(wire: &Wire) {
     let bytes = wire.bytes.lock();
     assert_eq!(bytes.len() % 188, 0);
     let mut pes = Vec::new();
-    for ts in bytes[376..].chunks_exact(188) {
+    for ts in bytes[376..].as_chunks::<188>().0 {
         if ts[1] & 31 == 31 && ts[2] == 255 {
             continue;
         }
