@@ -153,6 +153,8 @@ fn can(at: usize, set: &Set) -> bool {
 struct Stage {
     engine: Arc<Engine>,
     trace: String,
+    positions: usize,
+    extra_edits: usize,
     cameras: Vec<Camera>,
     set: Set,
     /// The stream follows a backup in its size and rate.
@@ -198,6 +200,8 @@ impl Stage {
         let mut stage = Self {
             engine,
             trace: String::new(),
+            positions: 0,
+            extra_edits: 0,
             cameras: cameras.collect(),
             layouts: set.layout,
             set,
@@ -805,6 +809,7 @@ impl Stage {
                 85..=94 => self.a_camera_drops_in_a_change(random).await?,
                 _ => self.starts_again(random).await?,
             }
+            self.positions += 1;
         }
         self.trace.clear();
         Ok(())
@@ -897,10 +902,13 @@ impl Stage {
                 let label = self.trace.clone();
                 self.trace = format!("{label} control");
                 self.applies(delta.clone(), next.clone()).await?;
+                self.extra_edits += 1;
                 self.trace.clone_from(&label);
                 self.applies(original, before).await?;
                 self.trace = format!("{label} restore");
-                self.applies(delta, next).await
+                self.applies(delta, next).await?;
+                self.extra_edits += 1;
+                Ok(())
             }
         }
     }
@@ -1031,13 +1039,14 @@ impl Stage {
     }
 }
 
-async fn sequence(number: u64, layouts: bool) -> Result<(), String> {
+async fn sequence(number: u64, layouts: bool) -> Result<(usize, usize), String> {
     let mut random = Random::new(number);
     let cameras = if layouts { 2 + random.below(2) } else { 3 };
     let adapts = !layouts && random.chance(50);
     let mut stage = Stage::start(cameras, layouts, adapts).await;
     let result = stage.runs(number).await;
-    result.and(stage.stop().await)
+    result.and(stage.stop().await)?;
+    Ok((stage.positions, stage.extra_edits))
 }
 
 async fn sequences(part: u64, second: (u32, u32), rate: u32, layouts: bool) {
@@ -1045,12 +1054,29 @@ async fn sequences(part: u64, second: (u32, u32), rate: u32, layouts: bool) {
     let asked = std::env::var("CERASTREAM_CAMERA_SEQUENCES").ok();
     let count = asked.map_or(SEQUENCES, |count| count.parse().expect("a number"));
     let mut wrong = Vec::new();
+    let (mut positions, mut extras) = (0, 0);
     for at in 0..count {
         let number = at * PARTS + part;
         println!("sequence {number}");
-        if let Err(error) = sequence(number, layouts).await {
-            println!("  WRONG: {error}");
-            wrong.push(format!("{number}: {error}"));
+        match sequence(number, layouts).await {
+            Ok((steps, edits)) => {
+                assert_eq!(steps, 24, "sequence {number}");
+                assert_eq!(
+                    edits,
+                    match number {
+                        5 => 2,
+                        14 => 4,
+                        _ => 0,
+                    },
+                    "sequence {number}"
+                );
+                positions += steps;
+                extras += edits;
+            }
+            Err(error) => {
+                println!("  WRONG: {error}");
+                wrong.push(format!("{number}: {error}"));
+            }
         }
     }
     assert!(
@@ -1059,6 +1085,18 @@ async fn sequences(part: u64, second: (u32, u32), rate: u32, layouts: bool) {
         wrong.len(),
         wrong.join("\n")
     );
+    if count == SEQUENCES {
+        assert_eq!(positions, 48);
+        assert_eq!(
+            extras,
+            match part {
+                5 => 2,
+                6 => 4,
+                _ => 0,
+            }
+        );
+    }
+    println!("Camera sequences part {part}: {positions} positions, {extras} extra edits");
 }
 
 macro_rules! sequences {

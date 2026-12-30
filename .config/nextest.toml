@@ -139,6 +139,10 @@ success-output = "final"
 path = "junit.xml"
 
 [[profile.ci.overrides]]
+filter = 'test(camera_sequences::) & test(keeps_the_stream_right)'
+success-output = "final"
+
+[[profile.ci.overrides]]
 filter = 'test(backup_format::receiver::) | test(camera_sequences::receiver_layout::)'
 threads-required = "num-test-threads"
 retries = 0
