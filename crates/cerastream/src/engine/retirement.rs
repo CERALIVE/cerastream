@@ -741,17 +741,21 @@ impl Engine {
         unwound: impl FnOnce() -> bool + Send + 'static,
     ) {
         let media = super::authority::StopMedia::from_session(&session);
+        // The cancel ends it here, but not for the next graph of the stream.
+        let episode = session.reconnect;
         session.cancel_reconnect();
         let kept = Arc::clone(&self.kept_capture);
         let stream_ends = audio != ReleaseAudio::KeepBackend;
         let next = inner.rebuild.link.clone().filter(|_| !stream_ends);
+        let uplink = (!stream_ends).then(|| inner.rebuild.uplink.clone());
         let closed = inner.closing(&session);
         self.install_release(inner, audio, move |overdue| {
             let report = move || {
                 let _slot = overdue.send(());
             };
+            let up = !stream_ends && session.transport.stats().is_ok();
             // A dead connection is not worth keeping: it closes with its graph, as ever.
-            let next = next.filter(|_| session.transport.stats().is_ok());
+            let next = next.filter(|_| up);
             let keep_link = next.is_some();
             if !unwound() || !session.teardown_retained(&kept, stream_ends, keep_link, report) {
                 if keep_link {
@@ -774,6 +778,9 @@ impl Engine {
                 }
             }
             let link = next.map(|next| (next, Link::of(&session)));
+            if let Some(uplink) = uplink {
+                uplink.learn(&session, up, episode);
+            }
             drop(session);
             if let Some((next, link)) = link {
                 next.keep(link);

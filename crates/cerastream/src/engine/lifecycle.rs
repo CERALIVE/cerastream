@@ -786,20 +786,22 @@ impl Engine {
         })
     }
 
-    /// Connect `session`, unless it goes on with the connection of the graph it replaces.
+    /// Connect `session`, unless it goes on with the connection of the graph it replaces, or
+    /// with the reconnect of an uplink that is down. Only a fresh Start always needs its dial.
     async fn connect_graph(
         &self,
         params: &StartParams,
         session: &mut Session,
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Result<(), EngineError> {
-        let (link, until) = {
+        let (link, uplink, until) = {
             let inner = self.inner.lock();
-            (inner.rebuild.link.clone(), inner.rebuild.rollback_until)
+            let own = &inner.rebuild;
+            (own.link.clone(), own.uplink.clone(), own.rollback_until)
         };
         let kept = link.is_some_and(|link| blocking_launch_work(true, || link.hand_over(session)));
         session.pace_from_ceiling();
-        if kept {
+        if kept || uplink.hand_over(session) {
             return Ok(());
         }
         let transport = Arc::clone(&session.transport);
@@ -826,8 +828,10 @@ impl Engine {
             }
             _ => dial.await,
         };
-        result
-            .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
+        let dialled = result
+            .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?;
+        uplink
+            .settle(session, dialled)
             .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
     }
     #[cfg(test)]

@@ -2,7 +2,7 @@
 //! dial counted as bad settings, so the change, its undo and then the stream ended. Now the
 //! stream goes on with the retries it had.
 use super::*;
-use crate::engine::TS_PACKET_LEN;
+use crate::engine::{kept_link::is_outage, TS_PACKET_LEN};
 use cerastream_transport::reconnect::{
     ReconnectEpisode, ReconnectState, ReconnectStep, RECONNECT_DEFAULT_MAX_ATTEMPTS,
 };
@@ -254,4 +254,19 @@ fn the_gate_waives_sending_for_the_whole_outage() {
     session.egress.down.store(true, Ordering::SeqCst);
     assert!(!session.reconnect_request.load(Ordering::SeqCst));
     assert!(session.gate_sample().egress_leg());
+}
+
+/// A receiver that says no, and a dial that the engine called off, are not the uplink.
+#[test]
+fn only_a_dial_that_the_worker_would_repeat_is_an_outage() {
+    const TIMEOUT: i32 = 16;
+    const UNAUTHORIZED: i32 = 1401;
+    for (error, outage) in [
+        (TransportError::Connect(-1), true),
+        (TransportError::Connect(TIMEOUT), true),
+        (TransportError::Connect(UNAUTHORIZED), false),
+        (TransportError::ReconnectCancelled, false),
+    ] {
+        assert_eq!(is_outage(&error), outage, "{error:?}");
+    }
 }

@@ -148,8 +148,10 @@ impl Session {
                 .is_none_or(|srt| !srt.has_no_video(std::time::Instant::now())),
             frames: self.produced.load(Ordering::Relaxed),
             egress_frames: self.liveness.count(),
+            // The worker takes the request at once. `down` lasts as long as the outage.
             links_down: self.spool.as_ref().is_some_and(|s| s.is_engaged())
-                || self.reconnect_request.load(Ordering::Relaxed),
+                || self.reconnect_request.load(Ordering::Relaxed)
+                || self.egress.down.load(Ordering::Acquire),
         }
     }
 }

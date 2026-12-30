@@ -47,7 +47,7 @@ use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
-use super::kept_link::KeptLink;
+use super::kept_link::{KeptLink, KnownUplink};
 use super::mic_routes::CameraKeys;
 use super::small_backup::RunningGeometry;
 use super::stream_cameras::{Picks, Place, StreamCameras};
@@ -208,6 +208,8 @@ pub(super) struct Rebuild {
     /// The stream's connection, between the graph that had it and the next one. `None` if
     /// every graph of this change connects anew.
     pub(super) link: Option<KeptLink>,
+    /// Decides what a graph does without that connection.
+    pub(super) uplink: KnownUplink,
 }
 
 /// Which camera each ID of a stream means. An ID is the number the camera had first, and
