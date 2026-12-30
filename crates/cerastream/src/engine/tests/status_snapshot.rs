@@ -13,7 +13,7 @@ async fn subscribe(peer: &mut Peer, params: Value) {
     assert_eq!(reply["result"]["subscribed"], params["topics"], "{reply}");
 }
 
-async fn statuses(engine: &Engine, peer: &mut Peer) -> Vec<Value> {
+pub(super) async fn statuses(engine: &Engine, peer: &mut Peer) -> Vec<Value> {
     // Identify this marker by sequence: peers also receive earlier peers' markers.
     let marker_seq = engine.bus.get().unwrap().publish(Event::Error {
         seq: 0,

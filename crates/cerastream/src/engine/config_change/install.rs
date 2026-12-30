@@ -83,7 +83,7 @@ impl Engine {
 
         inner.report_suspension();
         inner.settle_claimed();
-        self.announce_owed_locked(inner);
+        self.announce_live_change(inner);
         None
     }
 
