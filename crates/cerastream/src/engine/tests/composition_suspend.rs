@@ -210,6 +210,23 @@ fn a_primary_flapping_inside_the_dwell_does_not_resume() {
 }
 
 #[test]
+fn three_failures_slow_layout_return_without_disabling_it() {
+    let committed = Instant::now();
+    let engine = suspended_engine_with_primary(committed);
+    let mut inner = engine.inner.lock();
+    inner.intent.resume_attempts = 3;
+    assert!(composition_suspend_tick_at(&mut inner, committed + Duration::from_secs(3)).is_none());
+    assert!(inner.intent.pending.is_none());
+    assert!(composition_suspend_tick_at(&mut inner, committed + Duration::from_secs(30)).is_none());
+    assert_eq!(
+        inner.intent.take_pending().unwrap().kind,
+        TransitionKind::Resume
+    );
+    inner.settle_deviation(Some(TransitionKind::Resume), 1);
+    assert_eq!(inner.intent.resume_attempts, 0);
+}
+
+#[test]
 fn three_failed_resumes_stay_suspended_with_one_notice() {
     let (primary, secondary) = ("primary-cam", "secondary-cam");
     let engine = engine_with(

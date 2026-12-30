@@ -1218,11 +1218,29 @@ async fn check_failed_restore_recovery(when: KeepDuring) {
     if matches!(when, KeepDuring::RestoreQueued) {
         matrix.registry(vec![primary, backup]);
         matrix.engine.rate_adapt_tick_at(stable);
+        assert!(matrix.engine.internal_transition_tick(&handle));
+        matrix.await_transition().await;
+        matrix.checkpoint(CaptureState::Normal, "b-cam", &[]);
+        assert_eq!(
+            matrix
+                .engine
+                .inner
+                .lock()
+                .current_params
+                .as_ref()
+                .unwrap()
+                .framerate,
+            Some(25.0)
+        );
+        matrix.registry(vec![camera("a-cam", "image/jpeg")]);
+        matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+        matrix
+            .engine
+            .rate_adapt_tick_at(stable + Duration::from_secs(10));
         assert!(
             !matrix.engine.internal_transition_tick(&handle),
-            "Keep Output must not schedule teardown of safe harbor"
+            "Keep Output must not start another rate change"
         );
-        matrix.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
         matrix.engine.stop(None).await.expect("cleanup");
         return;
     }
@@ -1273,7 +1291,7 @@ async fn check_failed_restore_recovery(when: KeepDuring) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn matrix_keep_output_reload_before_failed_restore_does_not_start_backup_recovery() {
+async fn matrix_keep_output_before_failed_restore_recovers_picture_without_changing_rate() {
     check_failed_restore_recovery(KeepDuring::RestoreQueued).await;
 }
 

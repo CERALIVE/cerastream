@@ -15,6 +15,8 @@ use std::sync::atomic::AtomicBool;
 
 #[path = "kept_link/continuity.rs"]
 mod continuity;
+#[path = "kept_link/outage.rs"]
+mod outage;
 #[path = "kept_link/timeline.rs"]
 mod timeline;
 
@@ -198,6 +200,10 @@ async fn a_size_change_keeps_the_connection_and_loses_nothing() {
 struct Wire {
     id: usize,
     up: AtomicBool,
+    /// The network below every connection. Without it no dial succeeds, and a connection that
+    /// is used is lost for good.
+    uplink: Arc<AtomicBool>,
+    lost: AtomicBool,
     log: Log,
 }
 
@@ -211,15 +217,22 @@ impl Wire {
 
 impl Transport for Wire {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
-        self.up.store(true, Ordering::SeqCst);
         self.note("dial");
+        if !self.uplink.load(Ordering::SeqCst) {
+            return Err(TransportError::Connect(-1));
+        }
+        self.lost.store(false, Ordering::SeqCst);
+        self.up.store(true, Ordering::SeqCst);
         Ok(())
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-        Ok(payload.len())
+        self.stats().map(|_| payload.len())
     }
     fn stats(&self) -> Result<TransportStats, TransportError> {
-        if self.up.load(Ordering::SeqCst) {
+        if !self.uplink.load(Ordering::SeqCst) {
+            self.lost.store(true, Ordering::SeqCst);
+        }
+        if self.up.load(Ordering::SeqCst) && !self.lost.load(Ordering::SeqCst) {
             Ok(TransportStats::default())
         } else {
             Err(TransportError::NotConnected)
@@ -255,8 +268,18 @@ fn frozen() -> Graph {
 
 /// An engine that streams the first of `graphs` and builds the others in turn.
 async fn stream(graphs: Vec<Graph>) -> (Arc<Engine>, Log) {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    stream_on(engine, Arc::new(AtomicBool::new(true)), graphs).await
+}
+
+/// The same over an uplink that the test can take away.
+async fn stream_on(
+    engine: Engine,
+    uplink: Arc<AtomicBool>,
+    graphs: Vec<Graph>,
+) -> (Arc<Engine>, Log) {
     gst::init().unwrap();
-    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let engine = Arc::new(engine);
     engine.set_change_deadlines(fast_deadlines());
     let log = Log::default();
     let (seen, built) = (Arc::clone(&log), AtomicUsize::new(0));
@@ -265,6 +288,8 @@ async fn stream(graphs: Vec<Graph>) -> (Arc<Engine>, Log) {
         let wire = Arc::new(Wire {
             id,
             up: AtomicBool::new(false),
+            uplink: Arc::clone(&uplink),
+            lost: AtomicBool::new(false),
             log: Arc::clone(&seen),
         });
         let produced = Arc::new(AtomicU64::new(GATE_MIN_FRAMES));

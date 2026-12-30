@@ -16,6 +16,8 @@ const MIC: &str = "hw:CARD=CameraA";
 
 #[path = "unplug_after_delivery.rs"]
 mod after_delivery;
+#[path = "encoder_resize.rs"]
+mod encoder_resize;
 
 mod microphone {
     use super::*;

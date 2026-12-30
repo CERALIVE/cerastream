@@ -939,6 +939,58 @@ impl CameraSwap {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_inset_undo_rebuilds_the_proven_pair() {
+    use crate::engine::config_change::TestChangeIo;
+
+    for relink in [true, false] {
+        let swap = CameraSwap::new(true);
+        let engine = &swap.engine;
+        engine
+            .inner
+            .lock()
+            .intent
+            .on_operator_start(swap.params.clone());
+        engine.force_known_good(swap.params.clone());
+        WRITE_REFUSED
+            .lock()
+            .push((swap.sink.clone(), CompositionProperty::Alpha(0.5)));
+        if relink {
+            RELINK_REFUSED.lock().push(swap.sink.clone());
+        } else {
+            WRITE_REFUSED.lock().push((
+                swap.sink.clone(),
+                CompositionProperty::Layout(swap.current.layout),
+            ));
+        }
+        *engine.test_change_io.lock() = Some(Arc::new(TestChangeIo::starting(Box::new(
+            |engine, params| {
+                let mut inner = engine.inner.lock();
+                assert!(inner.session.is_none());
+                let mut session = Session::fake(Arc::new(BuildTransport { fail: false }));
+                session.active = params.input_id.clone().unwrap();
+                inner.session = Some(session);
+                inner.current_params = Some(params.clone());
+                inner.state = StreamState::Streaming;
+                Ok(())
+            },
+        ))));
+        let mut apply = Peer::connect(&swap.server).await;
+        let reply = apply.call("change-config", swap.change("swap")).await;
+        assert_eq!(reply["result"]["phase"], "reverted", "{reply}");
+        assert_eq!(reply["result"]["state"], "streaming");
+        let inner = engine.inner.lock();
+        assert_eq!(
+            inner.current_params.as_ref().unwrap().composition.as_ref(),
+            Some(&swap.current)
+        );
+        assert_eq!(
+            inner.session.as_ref().unwrap().active,
+            swap.params.input_id.as_ref().unwrap().as_str()
+        );
+    }
+}
+
 /// B-P14a (GPT S3 HIGH, restored): a camera swap whose layout fails after it
 /// began relinks the old camera and writes the old layout back; that proven
 /// restore reads `reverted` and the stream keeps streaming.
