@@ -1,6 +1,7 @@
 //! A camera of the running layout is unplugged while the new inset still owes its first
 //! picture, and no error reaches the bus. Discovery knows, or only the USB port.
 use super::*;
+use crate::engine::config_change_tests::kept_link::outage;
 use crate::engine::tests::camera_identity::bench;
 
 const PAIR: Look = Look {
@@ -18,7 +19,10 @@ struct Waiting {
 impl Waiting {
     async fn start(prepare: impl FnOnce(&Stage, &mut Vec<DiscoveredDevice>)) -> Self {
         set_up(HD, 30);
-        let stage = Stage::start(2, true, false).await;
+        Self::on(Stage::start(2, true, false).await, prepare).await
+    }
+
+    async fn on(stage: Stage, prepare: impl FnOnce(&Stage, &mut Vec<DiscoveredDevice>)) -> Self {
         camera_pictures::arrives(PAIR).await.unwrap();
         let engine = Arc::clone(&stage.engine);
         {
@@ -32,8 +36,7 @@ impl Waiting {
         *engine.device_registry_guard() = registry_with_devices(rows.clone());
         let (blocked, allow) = live_tail::withhold(&engine);
         let worker = tokio::spawn(async move {
-            let edit =
-                json!({"composition":{"secondary_input_id":"third","layout":"pip-bottom-left"}});
+            let edit = json!({"attempt_id":"inset","composition":{"secondary_input_id":"third","layout":"pip-bottom-left"}});
             engine
                 .change_config(serde_json::from_value(edit).unwrap())
                 .await
@@ -118,10 +121,79 @@ async fn stays(waiting: &Waiting, port: &std::path::Path, attribute: &str) {
 }
 
 async fn goes_on_with_the_old_inset(mut stage: Stage) {
+    takes_over(&mut stage).await;
+    stage.stop().await.unwrap();
+}
+
+async fn takes_over(stage: &mut Stage) {
     stage.list();
     stage.settle().await.unwrap();
     assert_eq!(stage.viewers_see().await.unwrap(), Some(Look::one(SECOND)));
-    stage.stop().await.unwrap();
+}
+
+/// The uplink goes too while the new inset is held. Neither the undo nor the old inset taking
+/// over spends a retry, starts a new count or dials.
+async fn during_an_outage(replaced: bool) {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut line = None;
+    let stage = Stage::prepared(2, Set::new(true), false, None, |fixture, engine| {
+        let (wire, own) = outage::wire(engine);
+        fixture.set_transport(engine, wire);
+        line = Some(own);
+    })
+    .await;
+    let engine = Arc::clone(&stage.engine);
+    engine.set_bus(cerastream_ipc::EventBus::new());
+    let mut events = engine.bus.get().unwrap().subscribe();
+    let (uplink, log) = line.unwrap();
+    let link = outage::Streaming {
+        engine,
+        uplink,
+        log,
+    };
+    let mut waiting = Waiting::on(stage, |_, _| {}).await;
+    link.cut(outage::waiting(outage::LATER_MS)).await;
+    if replaced {
+        link.reconnect().await;
+        assert_eq!(*link.log.lock(), ["dial 0", "close 0", "dial 0"]);
+    }
+    assert!(!waiting.worker.is_finished(), "the new inset is still held");
+
+    let lost = Instant::now();
+    waiting.unplug(MAIN);
+    let mut stage = waiting.keeps_the_old_inset(lost).await;
+    let told: Vec<_> = (0..events.len())
+        .map(|_| json!(events.try_recv().unwrap().params))
+        .collect();
+    assert_previous_status(&told);
+    takes_over(&mut stage).await;
+    if replaced {
+        let (down, retries) = link.session(|session| {
+            let down = session.egress.down.load(Ordering::SeqCst);
+            (down, session.reconnect)
+        });
+        assert!(!down && !retries.is_active(), "{retries:?}");
+        assert_eq!(retries.attempt_count(), 0);
+        assert_eq!(*link.log.lock(), ["dial 0", "close 0", "dial 0"]);
+        stage.stop().await.unwrap();
+    } else {
+        link.expect_the_same_retry("old inset alone");
+        link.expect_return_on(0).await;
+        camera_pictures::none_was_wrong().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_unplugged_after_the_socket_was_replaced_leaves_the_previous_inset() {
+    during_an_outage(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_unplugged_during_an_outage_leaves_the_previous_inset_and_the_retries() {
+    during_an_outage(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

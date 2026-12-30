@@ -516,7 +516,9 @@ impl CaptureErrorRouter {
         let Some(session) = guard.session.as_mut() else {
             return Some(raw_capture_error(reason));
         };
-        if leg.is_none() && (egress || session.egress.down.load(atomic::Ordering::Acquire)) {
+        // The compositor reports only faults of its own, also while the link is down.
+        let link_down = !composition && session.egress.down.load(atomic::Ordering::Acquire);
+        if leg.is_none() && (egress || link_down) {
             return Some(egress_transport_error(reason));
         }
         // A matched Stop leaves this graph's cameras to its retirement.
