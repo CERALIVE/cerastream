@@ -81,23 +81,17 @@ async fn replacement(installed: bool) {
             Some(serde_json::from_value(next).unwrap())
         );
     } else {
-        // With the new tail blocked until install, lose it after link and writes.
+        // The probe can play. Withhold only the replacement's pictures in the live graph.
         let pad = element.static_pad("sink_1").unwrap();
         let old = pad.peer().unwrap();
-        let (entered, written) = tokio::sync::oneshot::channel();
-        let (resume, wait) = std::sync::mpsc::channel();
-        crate::engine::composition::SWAP_WRITTEN_HELD
-            .lock()
-            .push((element, (entered, wait)));
+        let (withheld, _allow) = live_tail::withhold(&engine);
         let loss = async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                written.await.unwrap();
-                assert_ne!(pad.peer().unwrap(), old);
-            })
-            .await
-            .expect("linked replacement reached the live inset before install");
+            tokio::time::timeout(Duration::from_secs(5), withheld)
+                .await
+                .expect("the replacement opened in the live graph")
+                .unwrap();
+            assert_eq!(pad.peer(), Some(old));
             lose();
-            resume.send(()).unwrap();
         };
         let worker = tokio::spawn(change);
         loss.await;
@@ -114,7 +108,6 @@ async fn replacement(installed: bool) {
             .composition
             .clone();
         let undo = stage.change(&impossible()).await;
-
         assert_eq!(
             reply.phase,
             ConfigChangePhase::Reverted,

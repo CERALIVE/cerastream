@@ -20,7 +20,7 @@ mod outcome;
 mod posting;
 mod progress;
 pub(super) use outcome::Outcome;
-pub(super) use posting::{pipeline, watch, InsetOpen, INPUT_LOST};
+pub(super) use posting::{pipeline, watch, INPUT_LOST};
 pub(super) use progress::{timing, Progress};
 
 fn invalid(detail: &str) -> EngineError {
@@ -135,8 +135,6 @@ impl State {
 
 #[derive(Default)]
 pub(super) struct Watch {
-    inset: Mutex<std::sync::Weak<posting::InsetOpen>>,
-    layout_sources: Mutex<Vec<glib::WeakRef<gst::Element>>>,
     patterns: Mutex<Vec<std::sync::Weak<super::pattern::Pattern>>>,
     /// Until the launch's last check, which reads which cameras they opened.
     pub(super) nodes: Mutex<Vec<super::play_state::NodeCamera>>,
@@ -535,12 +533,6 @@ impl Session {
                 && self.active == super::STANDBY_LEG_ID;
         }
         let Some(switch) = &self.switch else {
-            if let Some(layout) = &self.composition {
-                graph.watch_layout(std::slice::from_ref(&layout.element));
-                for leg in &self.legs {
-                    graph.watch_layout(&leg.elements);
-                }
-            }
             return Ok(None);
         };
         graph.tagging.store(true, Ordering::Release);

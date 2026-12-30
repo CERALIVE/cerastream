@@ -290,7 +290,7 @@ impl CaptureLegTarget {
         }
     }
 
-    fn request_pad(&self, priority: usize) -> Result<gst::Pad, EngineError> {
+    pub(super) fn request_pad(&self, priority: usize) -> Result<gst::Pad, EngineError> {
         match self {
             Self::Switch(element) => {
                 let pad = element.request_pad_simple("sink_%u").ok_or_else(|| {
@@ -412,7 +412,7 @@ impl PreparedCaptureLeg {
         target: &CaptureLegTarget,
         index: usize,
     ) -> Result<RealizedCaptureLeg, EngineError> {
-        self.attach_with(pipeline, |tail| {
+        let (elements, sink_pad) = self.attach_with(pipeline, |tail| {
             let sink = target.request_pad(index)?;
             if let Err(error) = tail.link(&sink) {
                 target.release_pad(&sink);
@@ -421,14 +421,15 @@ impl PreparedCaptureLeg {
                 )));
             }
             Ok(sink)
-        })
+        })?;
+        Ok(RealizedCaptureLeg { sink_pad, elements })
     }
 
-    pub(super) fn attach_with(
+    pub(super) fn attach_with<T>(
         self,
         pipeline: &gst::Pipeline,
-        link_tail: impl FnOnce(&gst::Pad) -> Result<gst::Pad, EngineError>,
-    ) -> Result<RealizedCaptureLeg, EngineError> {
+        link_tail: impl FnOnce(&gst::Pad) -> Result<T, EngineError>,
+    ) -> Result<(Vec<gst::Element>, T), EngineError> {
         let Self { elements, links } = self;
         let tail = elements
             .last()
@@ -449,13 +450,13 @@ impl PreparedCaptureLeg {
             link_tail(&tail_src)
         })();
         match attached {
-            Ok(sink_pad) => {
+            Ok(linked) => {
                 if let Some(source) = elements.first() {
                     negotiated::observe(pipeline, source, |line| {
                         cerastream_core::jlog!(Info, "{line}");
                     });
                 }
-                Ok(RealizedCaptureLeg { sink_pad, elements })
+                Ok((elements, linked))
             }
             Err(error) => {
                 for element in &elements {

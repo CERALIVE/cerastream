@@ -81,9 +81,18 @@ pub(super) struct CompositionSession {
     /// rejoined within `COMPOSITION_SUSPEND_GRACE_MS` triggers an internal
     /// transition to a secondary-only stream (see `engine/composition_suspend.rs`).
     down_since: Option<Instant>,
+    pub(super) incoming: Option<Incoming>,
     config: CompositionConfig,
     #[cfg(test)]
     pub(in crate::engine) property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
+}
+
+/// The new camera of an inset change: open in the graph, but not one of its legs yet.
+pub(super) struct Incoming {
+    pub(super) id: String,
+    pub(super) lost: bool,
+    /// It has the old camera's pad, which that one's own loss must leave alone.
+    pub(super) placed: bool,
 }
 
 pub(super) struct CompositionInputs {
@@ -109,6 +118,7 @@ impl CompositionSession {
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
+            incoming: None,
             config,
             #[cfg(test)]
             property_writes: None,
@@ -152,6 +162,7 @@ impl CompositionSession {
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
+            incoming: None,
             config,
             property_writes: Some(property_writes),
         }

@@ -70,10 +70,16 @@ async fn both_fail_after_link_replacement_first() {
     during_swap(Fault::ThirdFirst).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_new_camera_failing_after_the_swap_is_an_ordinary_loss() {
+    during_swap(Fault::Third).await;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
     None,
     Rear,
+    Third,
     RearFirst,
     ThirdFirst,
 }
@@ -134,7 +140,7 @@ async fn during_swap(fault: Fault) {
         inset: Some(SECOND),
     };
     camera_pictures::arrives(pair).await.unwrap();
-    let previous = engine.known_good_confirmed().unwrap().composition;
+    let closes = rear_closes(&engine);
     let element = {
         let mut inner = engine.inner.lock();
         let layout = inner
@@ -193,14 +199,14 @@ async fn during_swap(fault: Fault) {
             panic!("new inset reached compositor before install");
         }
     }
-    if fault == Fault::ThirdFirst {
-        fail(&third);
+    if matches!(fault, Fault::Third | Fault::ThirdFirst) {
+        fail_incoming(&engine, &third).await;
     }
-    if fault != Fault::None {
+    if !matches!(fault, Fault::None | Fault::Third) {
         fail_rear(&engine).await;
     }
     if fault == Fault::RearFirst {
-        fail(&third);
+        fail_incoming(&engine, &third).await;
     }
     let next = if matches!(fault, Fault::None | Fault::Rear) {
         Look {
@@ -213,13 +219,62 @@ async fn during_swap(fault: Fault) {
     camera_pictures::expect(vec![(1, next)]);
     release.send(()).unwrap();
     let result = worker.await.unwrap();
-    if next.inset.is_some() {
-        assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
-    } else {
-        assert_reverted(&engine, &result, previous);
-    }
+    // It had delivered a picture, so the change stands and a loss is an ordinary one.
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
     camera_pictures::arrives(next).await.unwrap();
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert_eq!(session.cameras.is_lost("third"), next.inset.is_none());
+        assert!(!session.cameras.is_lost("rear") && session.leg_pad("rear").is_none());
+        let intended = inner.intent.intended.as_ref().unwrap();
+        let layout = intended.composition.as_ref().unwrap();
+        assert_eq!(layout.secondary_input_id, "third");
+    }
+    assert_eq!(closes.load(Ordering::Acquire), 1, "rear closed once");
     stage.stop().await.unwrap();
+}
+
+/// How often the previous inset's source leaves the program.
+fn rear_closes(engine: &Engine) -> Arc<std::sync::atomic::AtomicUsize> {
+    let (pipeline, rear) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let leg = session.legs.iter().find(|leg| leg.id == "rear").unwrap();
+        (session.pipeline.clone(), leg.elements[0].downgrade())
+    };
+    let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = closes.clone();
+    pipeline.connect_element_removed(move |_, child| {
+        if rear.upgrade().as_ref() == Some(child) {
+            assert_eq!(child.current_state(), gst::State::Null);
+            count.fetch_add(1, Ordering::AcqRel);
+        }
+    });
+    closes
+}
+
+/// The bus has taken the new camera's error before its change ends.
+async fn fail_incoming(engine: &Engine, element: &gst::Element) {
+    fail(element);
+    let taken = || {
+        let inner = engine.inner.lock();
+        let layout = inner
+            .session
+            .as_ref()
+            .unwrap()
+            .composition
+            .as_ref()
+            .unwrap();
+        layout.incoming.as_ref().unwrap().lost
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !taken() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the change learns of its camera's error");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

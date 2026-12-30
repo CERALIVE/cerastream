@@ -50,39 +50,35 @@ must close before the replacement opens on the live graph. Automatic recovery
 keeps its two 500 ms checks because the supervision loop handles returning
 cameras in sequence.
 
-**Replacing a live inset.** The probe does not prove the picture. Keep the
-previous leg available for undo. Track buffers from the new open from
-activation, but start observing selections only after the last rectangle,
-layout and opacity write succeeds. Require that open's sample and the
-corresponding output frame. A visible target needs nonzero blend opacity;
-an explicitly hidden inset still needs its own sample. This adds at most
-two seconds of picture waiting after the property writes, not a fixed delay.
-On a healthy change the wait ends on the first such frame. This is not a
-deadline on native driver calls, teardown or delivery to a viewer.
+**Replacing a live inset.** Open the new camera in the live graph beside the
+running layout, unlinked, with its first picture held at its own tail. Its
+format may pass, its pictures may not. Until that picture arrives nothing on
+air is touched: the old inset keeps moving, and a refusal only drops the new
+camera. The wait takes at most two seconds and ends at the first picture. It is
+not a deadline on native driver calls or teardown.
 
-If the new camera disappears, fails or never supplies that picture, put the
-previous link and geometry back. Report `reverted` with the cause after a
-successful undo. Keep the previous pair in intent and rollback settings;
-plugging the refused camera in again does not select it. A loss after install
-keeps the new choice and the normal automatic return. If an original camera
-also goes away, ordinary loss handling uses the survivor and waits for the
-missing camera. If neither remains, use standby. A failed undo still needs
-the proven recovery path, never a false `reverted`.
+The wait ends with `reverted` when the new camera fails, disappears, sends a
+format the layout refuses or shows nothing in time, and at once when the main
+camera is lost, because its recovery waits for the change to end. Losing the old
+inset is an ordinary loss: the main carries on and the new camera can still take
+the place. Stop ends the wait within 15 ms. Another Apply is refused meanwhile.
+A refused camera is not selected when it is plugged in again.
 
-If the parked inset disappears during the wait, expire its last picture
-on the shared pad. The main keeps moving while the replacement still has
-its original opportunity to qualify. On undo, retire the lost leg instead
-of relinking its queued pictures. The previous camera remains the return
-target and must open afresh.
+Then swap in one step. Unlink the old camera under `inner`, so its own loss
+either came first or leaves the pad alone. Link the new one, write the layout and
+install it. Release its pictures only after that. A refused link or write gives the
+old camera its pad back. A failed undo still needs the proven recovery path, never
+a false `reverted`.
 
-Another Apply cannot take the change claim during the wait. Stop can cut
-in before install. The wait checks the verdict at most 15 ms apart without
-holding the engine lock across a wait. A stopped edit cannot report Applied.
-For a live undo, the next full status after `reverted` reports the running
-main and live inputs, not the abandoned replacement. After launch, route
-errors from the compositor and its camera legs to camera recovery, including
-after rejoin. They do not by themselves end the program or suppress the
-status after `applied` or `reverted`. Program EOS and terminal errors still do.
+The first picture settles the choice. A camera lost after it, even before it was
+composed, counts as applied and then as an ordinary loss: the change stands and
+the camera is the return target. Viewers can miss that camera for the one or two
+pictures after the swap.
+
+Attribute an error by the camera that raised it, not by the pad it feeds. After
+launch, an error of a layout's camera or compositor goes to camera recovery. It
+does not end the program or suppress the status after `applied` or `reverted`.
+Program EOS and other errors still do.
 
 An accepted live edit updates the whole layout in the pending Start or
 confirmed rollback settings. A later failed change restores that layout,

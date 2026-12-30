@@ -13,6 +13,7 @@ enum During {
     PreviousThenArrival,
     Hub,
     MainHub,
+    MainError,
     Replacement,
     PostedError,
     Return,
@@ -60,6 +61,11 @@ async fn an_installed_inset_returns_after_loss_without_black() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn losing_main_and_replacement_together_keeps_previous_inset() {
     while_waiting(During::MainHub).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_error_during_the_wait_ends_it_for_the_previous_inset() {
+    while_waiting(During::MainError).await;
 }
 
 async fn while_waiting(case: During) {
@@ -179,7 +185,7 @@ async fn check_survivors(
     }
     settled.unwrap();
     let expected = match case {
-        During::Main | During::MainHub => Look::one(SECOND),
+        During::Main | During::MainHub | During::MainError => Look::one(SECOND),
         During::Previous | During::Hub => Look::one(MAIN),
         _ => pair,
     };
@@ -253,8 +259,8 @@ async fn interrupt(case: During, stage: &mut Stage, tail: &gst::Element) {
                 Err(cerastream_ipc::EngineError::AlreadyStreaming)
             ));
         }
-        During::Main | During::MainHub | During::Hub | During::Previous => {
-            let at = if matches!(case, During::Main | During::MainHub) {
+        During::Main | During::MainHub | During::MainError | During::Hub | During::Previous => {
+            let at = if matches!(case, During::Main | During::MainHub | During::MainError) {
                 MAIN
             } else {
                 SECOND
@@ -272,6 +278,15 @@ async fn interrupt(case: During, stage: &mut Stage, tail: &gst::Element) {
     *engine.device_registry_guard() = registry_with_devices(rows);
     if matches!(case, During::Previous | During::Hub) {
         order::fail_rear(engine).await;
+    }
+    if case == During::MainError {
+        let main = {
+            let inner = engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            let mut legs = session.legs.iter();
+            legs.find(|leg| leg.id == "front").unwrap().elements[0].clone()
+        };
+        order::fail(&main);
     }
 }
 
@@ -339,6 +354,13 @@ fn assert_reason(
             assert_eq!(
                 reply.reason.as_deref(),
                 Some("inset camera did not deliver a picture in time")
+            );
+        }
+        During::MainError => {
+            assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+            assert_eq!(
+                reply.reason.as_deref(),
+                Some("inset camera not needed: the main camera was lost")
             );
         }
         During::PostedError => assert_eq!(

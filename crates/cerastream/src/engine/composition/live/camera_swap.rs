@@ -32,10 +32,11 @@ impl Engine {
                 .ok_or(EngineError::NotStreaming)?;
             (secondary.plan(session)?, composition.writer())
         };
-        let mut staged = swap.stage(self)?;
-        // The staged graph's native registration now holds it for teardown.
-        // Let the Stop runner take lifecycle without waiting for the old pad.
+        let live = swap.start(self)?;
+        // The new camera's native registration now holds the graph for teardown.
+        // Let the Stop runner take lifecycle without waiting for its first picture.
         drop(owner.and_then(|(_, lifecycle)| lifecycle.take()));
+        let staged = live.swap(self, attempt)?;
         let applied = Terminal {
             locked_size: install.intended.locked_size.clone(),
             phase: ConfigChangePhase::Applied,
@@ -48,21 +49,12 @@ impl Engine {
         }));
         #[cfg(test)]
         super::layout_only::reach_layout_barrier(&writer, &super::layout_only::SWAP_WRITTEN_HELD);
-        let written = match write {
-            Ok(Ok(())) => staged.wait_for_picture(self, attempt, install.next.alpha != Some(0.0)),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err(REASON_INTERNAL_ERROR.into()),
-        };
-        let failure = match written {
-            Ok(()) => {
+        let failure = match write {
+            Ok(Ok(())) => {
                 let mut inner = self.inner.lock();
-                let live = !inner.quarantined()
-                    && inner.stop_ledger.change.is_open(attempt)
-                    && inner
-                        .session
-                        .as_ref()
-                        .is_some_and(|session| staged.accept(session));
-                if live {
+                let session = inner.session.as_ref();
+                let switch = session.and_then(|session| staged.admit(session));
+                if let Some(switch) = switch.filter(|_| !inner.quarantined()) {
                     match inner
                         .stop_ledger
                         .change
@@ -71,6 +63,7 @@ impl Engine {
                         Ok(()) => {
                             let mut edits = CameraEdits::default();
                             let notices = staged.install(
+                                switch,
                                 inner.session.as_mut().expect("validated graph"),
                                 &mut edits,
                             );
@@ -94,9 +87,10 @@ impl Engine {
                         }
                     }
                 }
-                "inset camera or layout lost before install".to_owned()
+                EngineError::StartCancelled.to_string()
             }
-            Err(reason) => reason,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => REASON_INTERNAL_ERROR.into(),
         };
         let settled = self.inner.lock().stop_ledger.change.settled(attempt);
         if let Some(terminal) = settled {

@@ -43,6 +43,7 @@ use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
 };
+use crate::engine::encode::VIDEO_COMPOSITOR_NAME;
 use crate::engine::{Inner, Session, SessionMode};
 
 /// Element-name prefix every capture-leg element carries so a bus `Error` can be
@@ -106,6 +107,15 @@ pub(crate) fn attribute_bus_error(src: Option<&gst::Object>) -> Option<String> {
         current = object.parent();
     }
     None
+}
+
+/// Whether a running layout outlives this error: it names one of its cameras, or the
+/// compositor, which the router treats as a loss of the main one.
+pub(crate) fn layout_outlives(src: Option<&gst::Object>) -> bool {
+    std::iter::successors(src.cloned(), |object| object.parent()).any(|object| {
+        let name = object.name();
+        name == VIDEO_COMPOSITOR_NAME || capture_leg_id_from_element_name(&name).is_some()
+    })
 }
 
 fn passthrough_input_from_element_name(name: &str) -> Option<&str> {
@@ -510,6 +520,14 @@ impl CaptureErrorRouter {
         // A matched Stop leaves this graph's cameras to its retirement.
         if stopped && (leg.is_some() || composition) {
             return None;
+        }
+        // The change that opened this camera answers for it.
+        let layout = session.composition.as_mut();
+        if let Some(new) = layout.and_then(|layout| layout.incoming.as_mut()) {
+            if leg.as_ref() == Some(&new.id) {
+                new.lost = true;
+                return None;
+            }
         }
         let live = if session.mode == SessionMode::Passthrough {
             vec![session.active.clone()]
