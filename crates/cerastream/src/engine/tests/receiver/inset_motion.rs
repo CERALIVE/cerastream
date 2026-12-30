@@ -102,7 +102,7 @@ impl Motion {
                 marks[0], marks[1]
             );
         }
-        assert!(t.last_input.is_some() && start <= t.withdrawn);
+        assert!(t.last_input.is_some() && start <= t.withdrawn && t.relinked.is_none());
         let limit = camera_pictures::REPEATS;
         assert!(
             during.len() > limit,

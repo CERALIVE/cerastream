@@ -81,23 +81,9 @@ async fn replacement(installed: bool) {
             Some(serde_json::from_value(next).unwrap())
         );
     } else {
-        // The probe can play. Withhold only the replacement's pushes on the live pad.
+        // With the new tail blocked until install, lose it after link and writes.
         let pad = element.static_pad("sink_1").unwrap();
         let old = pad.peer().unwrap();
-        let (frame, withheld) = tokio::sync::oneshot::channel();
-        let frame = parking_lot::Mutex::new(Some(frame));
-        let probe = pad
-            .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
-                if pad.peer().as_ref() == Some(&old) {
-                    return gst::PadProbeReturn::Ok;
-                }
-                let sender = frame.lock().take();
-                if let Some(first) = sender {
-                    let _ = first.send(());
-                }
-                gst::PadProbeReturn::Drop
-            })
-            .unwrap();
         let (entered, written) = tokio::sync::oneshot::channel();
         let (resume, wait) = std::sync::mpsc::channel();
         crate::engine::composition::SWAP_WRITTEN_HELD
@@ -106,7 +92,7 @@ async fn replacement(installed: bool) {
         let loss = async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 written.await.unwrap();
-                withheld.await.unwrap();
+                assert_ne!(pad.peer().unwrap(), old);
             })
             .await
             .expect("linked replacement reached the live inset before install");
@@ -128,7 +114,7 @@ async fn replacement(installed: bool) {
             .composition
             .clone();
         let undo = stage.change(&impossible()).await;
-        pad.remove_probe(probe);
+
         assert_eq!(
             reply.phase,
             ConfigChangePhase::Reverted,

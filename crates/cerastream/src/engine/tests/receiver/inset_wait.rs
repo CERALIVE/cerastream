@@ -99,7 +99,7 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
     } else {
         None
     };
-    let (probe, blocked, allow) = withhold(&pad);
+    let (blocked, allow) = live_tail::withhold(&engine);
     engine.set_bus(cerastream_ipc::EventBus::new());
     let mut events = engine.bus.get().unwrap().subscribe();
     let owner = Arc::clone(&engine);
@@ -111,7 +111,7 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
             .await
             .unwrap()
     });
-    tokio::time::timeout(Duration::from_secs(5), blocked)
+    let tail = tokio::time::timeout(Duration::from_secs(5), blocked)
         .await
         .unwrap()
         .unwrap();
@@ -121,7 +121,7 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         return;
     }
     if case == During::PreviousThenArrival {
-        interrupt(During::Previous, &mut stage, &pad).await;
+        interrupt(During::Previous, &mut stage, &tail).await;
         rows.retain(|row| row.id != "rear");
         camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
         assert!(!worker.is_finished());
@@ -137,11 +137,10 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         let applied = worker.await.unwrap();
         println!("Inset release to Applied: {:?}", released.elapsed());
         assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
-        pad.remove_probe(probe);
         after_install(&mut stage, installed, rows).await;
         return;
     }
-    interrupt(case, &mut stage, &pad).await;
+    interrupt(case, &mut stage, &tail).await;
     if let Some(trace) = &motion {
         trace.withdrawn();
     }
@@ -150,7 +149,6 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         .unwrap()
         .unwrap();
     assert_reason(case, started, &reply);
-    pad.remove_probe(probe);
     assert_reverted(&engine, &reply, previous);
     if case == During::Replacement {
         let frames: Vec<_> = (0..events.len())
@@ -237,7 +235,7 @@ fn assert_reverted(
     assert_eq!(engine.known_good_confirmed().unwrap().composition, previous);
 }
 
-async fn interrupt(case: During, stage: &mut Stage, pad: &gst::Pad) {
+async fn interrupt(case: During, stage: &mut Stage, tail: &gst::Element) {
     let engine = &stage.engine;
     let mut rows = stage.rows();
     rows.push(device("third", "serial-C", sizes(THIRD)));
@@ -246,15 +244,7 @@ async fn interrupt(case: During, stage: &mut Stage, pad: &gst::Pad) {
             unreachable!("handled by the caller")
         }
         During::Timeout => {}
-        During::PostedError => {
-            let tail = pad.peer().unwrap().parent_element().unwrap();
-            tail.post_message(
-                gst::message::Error::builder(gst::ResourceError::Read, "inset cable removed")
-                    .src(&tail)
-                    .build(),
-            )
-            .unwrap();
-        }
+        During::PostedError => order::fail(tail),
         During::Replacement => {
             // Concurrent Apply is refused until the first change settles.
             let edit = serde_json::from_value(encoder()).unwrap();
@@ -280,6 +270,9 @@ async fn interrupt(case: During, stage: &mut Stage, pad: &gst::Pad) {
     // Publish one discovery snapshot, including simultaneous hub removals.
     rows.retain(|row| !GONE.lock().contains(&row.id));
     *engine.device_registry_guard() = registry_with_devices(rows);
+    if matches!(case, During::Previous | During::Hub) {
+        order::fail_rear(engine).await;
+    }
 }
 
 async fn stop_while_waiting(
@@ -305,33 +298,6 @@ async fn stop_while_waiting(
         Some(cerastream_ipc::messages::TargetedStopOutcome::Released)
     );
     engine.close_runner().await;
-}
-
-fn withhold(
-    pad: &gst::Pad,
-) -> (
-    gst::PadProbeId,
-    tokio::sync::oneshot::Receiver<()>,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
-    let old = pad.peer().unwrap();
-    let (seen, blocked) = tokio::sync::oneshot::channel();
-    let seen = parking_lot::Mutex::new(Some(seen));
-    let allow = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pass = allow.clone();
-    let probe = pad
-        .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
-            if pass.load(Ordering::Acquire) || pad.peer().as_ref() == Some(&old) {
-                return gst::PadProbeReturn::Ok;
-            }
-            let first = seen.lock().take();
-            if let Some(sender) = first {
-                let _ = sender.send(());
-            }
-            gst::PadProbeReturn::Drop
-        })
-        .unwrap();
-    (probe, blocked, allow)
 }
 
 fn assert_previous_status(frames: &[Value]) {
@@ -372,7 +338,7 @@ fn assert_reason(
             assert!(started.elapsed() >= Duration::from_secs(2));
             assert_eq!(
                 reply.reason.as_deref(),
-                Some("inset camera did not deliver a composed picture in time")
+                Some("inset camera did not deliver a picture in time")
             );
         }
         During::PostedError => assert_eq!(

@@ -30,7 +30,7 @@ threads-required = "num-test-threads"
 retries = 0
 
 [[profile.default.overrides]]
-filter = 'test(camera_sequences::receiver_inset::)'
+filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::)'
 threads-required = "num-test-threads"
 retries = 0
 
@@ -139,7 +139,7 @@ filter = 'test(an_installed_inset_returns_after_loss_without_black) | test(previ
 success-output = "final"
 
 [[profile.ci.overrides]]
-filter = 'test(camera_sequences::receiver_inset::)'
+filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::)'
 threads-required = "num-test-threads"
 retries = 0
 
