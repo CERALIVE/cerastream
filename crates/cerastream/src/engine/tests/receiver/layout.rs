@@ -12,7 +12,7 @@ async fn failed_inset_undo_then_inset_first_loss_standby_and_rejoin() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn losing_the_linked_inset_before_its_first_picture_keeps_the_previous_pair() {
+async fn losing_the_new_inset_before_its_first_picture_keeps_the_previous_pair() {
     replacement(false).await;
 }
 

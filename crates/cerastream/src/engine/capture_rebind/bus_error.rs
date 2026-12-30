@@ -44,7 +44,7 @@ use crate::engine::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
 };
 use crate::engine::encode::VIDEO_COMPOSITOR_NAME;
-use crate::engine::{Inner, Session, SessionMode};
+use crate::engine::{Inner, Leg, Session, SessionMode};
 
 /// Element-name prefix every capture-leg element carries so a bus `Error` can be
 /// attributed back to its leg. The leg id is embedded VERBATIM, which also makes
@@ -96,26 +96,27 @@ pub(crate) fn capture_leg_id_from_element_name(name: &str) -> Option<&str> {
 /// chain is walked upward until a name carrying the capture-leg convention is
 /// found. Independent of session state by design (see the module note).
 pub(crate) fn attribute_bus_error(src: Option<&gst::Object>) -> Option<String> {
+    attribute(src).0
+}
+
+/// [`attribute_bus_error`], and whether a running layout outlives the error: it names one of
+/// its cameras, or the compositor, which the router treats as a loss of the main one.
+pub(crate) fn attribute(src: Option<&gst::Object>) -> (Option<String>, bool) {
     let mut current = src.cloned();
     while let Some(object) = current {
         let name = object.name();
-        if let Some(id) = capture_leg_id_from_element_name(name.as_str())
-            .or_else(|| passthrough_input_from_element_name(name.as_str()))
-        {
-            return Some(id.to_string());
+        if let Some(id) = capture_leg_id_from_element_name(name.as_str()) {
+            return (Some(id.to_string()), true);
+        }
+        if let Some(id) = passthrough_input_from_element_name(name.as_str()) {
+            return (Some(id.to_string()), false);
+        }
+        if name == VIDEO_COMPOSITOR_NAME {
+            return (None, true);
         }
         current = object.parent();
     }
-    None
-}
-
-/// Whether a running layout outlives this error: it names one of its cameras, or the
-/// compositor, which the router treats as a loss of the main one.
-pub(crate) fn layout_outlives(src: Option<&gst::Object>) -> bool {
-    std::iter::successors(src.cloned(), |object| object.parent()).any(|object| {
-        let name = object.name();
-        name == VIDEO_COMPOSITOR_NAME || capture_leg_id_from_element_name(&name).is_some()
-    })
+    (None, false)
 }
 
 fn passthrough_input_from_element_name(name: &str) -> Option<&str> {
@@ -531,6 +532,13 @@ impl CaptureErrorRouter {
             }
             if layout.closed.raised(src) {
                 return None;
+            }
+            // An ID on air can also name an earlier open of that camera.
+            let mut legs = session.legs.iter();
+            let on_air = legs.find(|own| Some(&own.id) == leg.as_ref());
+            let other = |own: &Leg| !own.elements.iter().any(|e| names_element(src, e));
+            if session.picture.real() && on_air.is_some_and(other) {
+                return Some(raw_capture_error(reason));
             }
         }
         let live = if session.mode == SessionMode::Passthrough {

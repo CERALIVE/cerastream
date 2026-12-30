@@ -61,14 +61,21 @@ The wait ends with `reverted` when the new camera fails, disappears, sends a
 format the layout refuses or shows nothing in time, and at once when the main
 camera is lost, because its recovery waits for the change to end. Losing the old
 inset is an ordinary loss: the main carries on and the new camera can still take
-the place. Stop ends the wait within 15 ms. Another Apply is refused meanwhile.
-A refused camera is not selected when it is plugged in again.
+the place. The wait checks for a Stop every 15 ms. Another Apply is refused
+meanwhile. A refused camera is not selected when it is plugged in again.
+
+The wait looks for all three cameras itself, because the supervision tick stands
+still during a change and an unplugged camera may report nothing for seconds. A
+camera is gone when discovery no longer lists it and it does not stand at its USB
+port either. A libuvc open hides its own node, so there only the port tells. Busy
+discovery tells nothing.
 
 Then swap in one step. Unlink the old camera under `inner`, so its own loss
 either came first or leaves the pad alone. Link the new one, write the layout and
 install it. Release its pictures only after that. A refused link or write gives the
-old camera its pad back. A failed undo still needs the proven recovery path, never
-a false `reverted`.
+old camera its pad back, and from then on its loss frees that pad again, also while
+the refused camera is still closing. A failed undo still needs the proven recovery
+path, never a false `reverted`.
 
 The first picture settles the choice. A camera lost after it, even before it was
 composed, counts as applied and then as an ordinary loss: the change stands and
@@ -78,7 +85,8 @@ pictures after the swap.
 Attribute an error by the open that raised it, not by its pad or ID. A camera can
 come back under the ID of the one it replaced. Every error of a camera in the
 running or restored layout counts. Ignore only a late one from the open that the
-last inset change closed.
+last inset change closed. An error of any other open that is not on air is reported
+and takes no camera off.
 
 Until a launch has proved itself, a camera error ends that graph and a rollback
 hands over to the other camera. After that, an error of a layout's camera or

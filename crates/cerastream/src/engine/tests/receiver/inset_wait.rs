@@ -1,4 +1,6 @@
 use super::*;
+#[path = "inset_gone.rs"]
+mod gone;
 #[path = "inset_motion.rs"]
 mod motion;
 #[path = "inset_order.rs"]
@@ -146,6 +148,7 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         after_install(&mut stage, installed, rows).await;
         return;
     }
+    let lost = Instant::now();
     interrupt(case, &mut stage, &tail).await;
     if let Some(trace) = &motion {
         trace.withdrawn();
@@ -154,7 +157,7 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         .await
         .unwrap()
         .unwrap();
-    assert_reason(case, started, &reply);
+    assert_reason(case, started, lost, &reply);
     assert_reverted(&engine, &reply, previous);
     if matches!(
         case,
@@ -352,6 +355,7 @@ fn assert_previous_status(frames: &[Value]) {
 fn assert_reason(
     case: During,
     started: Instant,
+    lost: Instant,
     reply: &cerastream_ipc::messages::ChangeConfigResult,
 ) {
     match case {
@@ -363,7 +367,7 @@ fn assert_reason(
             );
         }
         During::MainError => {
-            assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+            assert!(lost.elapsed() < Duration::from_secs(1), "{lost:?}");
             assert_eq!(
                 reply.reason.as_deref(),
                 Some("inset camera not needed: the main camera was lost")

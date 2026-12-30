@@ -9,14 +9,15 @@ use crate::engine::composition::{
     op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, CompositionSession,
     Incoming, Opened, Restoration, SECONDARY_PAD_INDEX,
 };
-use crate::engine::held_devices::{another_camera, attachment_moved};
+use crate::engine::held_devices::{another_camera, attachment_moved, held_for};
 use crate::engine::{authority::CutIn, config_change::ChangeClaim, Inner};
+use cerastream_core::sources::DiscoveredDevice;
 use cerastream_core::switching::SwitchEngine;
 use std::sync::{mpsc, Arc};
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, LegReadiness, Opener,
+    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, Leg, LegReadiness, Opener,
     RebindJob, Session, START_PROBE_TIMEOUT,
 };
 
@@ -169,12 +170,26 @@ impl PreparedSecondary {
             .steps()
             .open()
             .ok_or(EngineError::StartCancelled)?;
-        let old = session.legs.iter().find(|leg| leg.id == self.job.route_id);
+        let on_air = |id: &str| session.legs.iter().find(|leg| leg.id == id);
+        let old = on_air(&self.job.route_id);
+        let layout = session.composition.as_ref();
+        let main = layout.and_then(|layout| on_air(&layout.primary_input_id));
+        let plugged = |leg: &Leg| match leg.held_device.as_deref() {
+            Some(held) => Some(Plugged(held.clone(), true)),
+            None => Some(Plugged(
+                session.cameras.place(&leg.id)?.camera()?.clone(),
+                false,
+            )),
+        };
         Ok(SecondarySwap {
             replaces: old.map(|leg| Opened::of(&leg.elements)).unwrap_or_default(),
             prepared: self,
             admitted,
-            main_down: session.composition.as_ref().and_then(|l| l.down_since()),
+            running: Running {
+                main_down: layout.and_then(|layout| layout.down_since()),
+                main: main.and_then(plugged),
+                old: old.and_then(plugged),
+            },
         })
     }
 }
@@ -183,7 +198,33 @@ pub(in crate::engine) struct SecondarySwap {
     prepared: PreparedSecondary,
     replaces: Opened,
     admitted: crate::engine::audio_mix::Opening,
+    running: Running,
+}
+
+/// The layout on air as the change found it.
+struct Running {
     main_down: Option<Instant>,
+    main: Option<Plugged>,
+    old: Option<Plugged>,
+}
+
+/// The record of an open camera, and whether that is a libuvc open. One hides its own node,
+/// so only its USB port tells whether the camera is there.
+struct Plugged(DiscoveredDevice, bool);
+
+impl Plugged {
+    /// Discovery that is busy tells nothing.
+    fn gone(&self, engine: &Engine) -> bool {
+        let Self(camera, hidden) = self;
+        if *hidden {
+            return attachment_moved(camera);
+        }
+        let devices = engine.device_registry.try_lock();
+        devices.is_ok_and(|devices| match devices.get(&camera.id) {
+            Some(row) => another_camera(row, camera),
+            None => camera.usb_attachment.is_none() || attachment_moved(camera),
+        })
+    }
 }
 
 /// The new camera, open in the live graph beside the running layout. Its first picture
@@ -191,7 +232,8 @@ pub(in crate::engine) struct SecondarySwap {
 pub(in crate::engine) struct LiveSecondary {
     job: RebindJob,
     admitted: crate::engine::audio_mix::Opening,
-    main_down: Option<Instant>,
+    running: Running,
+    camera: Plugged,
     elements: Vec<gstreamer::Element>,
     tail: HeldPush,
     picture: mpsc::Receiver<()>,
@@ -225,7 +267,7 @@ impl SecondarySwap {
             prepared: PreparedSecondary { job, leg },
             replaces,
             admitted,
-            main_down,
+            running,
         } = self;
         // The probe's checks ran before this leg was built: a camera that has left
         // its verified attachment since is refused before it opens.
@@ -242,10 +284,12 @@ impl SecondarySwap {
                 placed: false,
             });
         });
+        let hidden = held_for(&job.build.leg_build(), &job.device).is_some();
         let new = LiveSecondary {
+            camera: Plugged(job.device.clone(), hidden),
             job,
             admitted,
-            main_down,
+            running,
             elements,
             tail,
             picture,
@@ -259,6 +303,10 @@ impl SecondarySwap {
         }
         Ok(new)
     }
+}
+
+fn main_lost() -> ChangeFailure {
+    refused("not needed: the main camera was lost")
 }
 
 fn runs(job: &RebindJob, session: &Session) -> bool {
@@ -283,7 +331,7 @@ impl LiveSecondary {
     ) -> Result<StagedSecondary, ChangeFailure> {
         let placed = self.wait_for_place(engine, attempt).and_then(|place| {
             let mut failure = refused("sends a format the layout refuses");
-            if self.fits(&place.sink) {
+            if place.reused || self.fits(&place.sink) {
                 match self.tail.0.link(&place.sink) {
                     Ok(_) => return Ok(place),
                     Err(error) => failure.reason = format!("link replacement secondary: {error}"),
@@ -306,8 +354,15 @@ impl LiveSecondary {
         // A graph still assembled in NULL has no running sources.
         let mut shown = self.job.pipeline.current_state() == gstreamer::State::Null;
         loop {
-            if self.disappeared(engine) {
+            let gone = |camera: &Option<Plugged>| camera.as_ref().is_some_and(|c| c.gone(engine));
+            if self.camera.gone(engine) {
                 return Err(refused("disappeared before install"));
+            }
+            if gone(&self.running.main) {
+                return Err(main_lost());
+            }
+            if gone(&self.running.old) {
+                self.lose_old(engine);
             }
             let freed = self.take_place(&mut engine.inner.lock(), attempt, shown)?;
             if let Some((sink, old)) = freed {
@@ -342,8 +397,8 @@ impl LiveSecondary {
         let layout = session.composition.as_mut();
         let layout = layout.ok_or(EngineError::NotStreaming)?;
         // Its recovery waits for this change to end, and can have a working inset to use.
-        if layout.down_since() != self.main_down {
-            return Err(refused("not needed: the main camera was lost"));
+        if layout.down_since() != self.running.main_down {
+            return Err(main_lost());
         }
         let new = layout.incoming.as_mut();
         let new = new.ok_or(EngineError::NotStreaming)?;
@@ -378,26 +433,45 @@ impl LiveSecondary {
         caps.is_none_or(|caps| sink.query_accept_caps(&caps))
     }
 
-    fn disappeared(&self, engine: &Engine) -> bool {
-        let camera = &self.job.device;
-        // A libuvc open hides its own node: its USB attachment tells whether it is there.
-        // Discovery that is busy tells nothing.
-        engine
-            .device_registry
-            .try_lock()
-            .is_ok_and(|devices| match devices.get(&camera.id) {
-                Some(row) => another_camera(row, camera),
-                None => camera.usb_attachment.is_none() || attachment_moved(camera),
-            })
+    /// The supervision tick, which finds an unplugged camera, stands still during a change.
+    fn lose_old(&self, engine: &Engine) {
+        let id = &self.job.route_id;
+        let mut edits = super::CameraEdits::default();
+        {
+            let mut inner = engine.inner.lock();
+            let stopped = inner.operator_stop_matched();
+            let session = inner.session.as_mut().filter(|s| runs(&self.job, s));
+            let Some(session) = session.filter(|s| !stopped && s.leg_pad(id).is_some()) else {
+                return;
+            };
+            session.plan_degrade(id, &mut edits);
+        }
+        edits.run(
+            Some(&engine.kept_capture),
+            Some((&engine.inner, CutIn::Camera)),
+        );
+        engine.publish(capture_degraded_notice(
+            id,
+            "device vanished mid-stream",
+            None,
+        ));
     }
 
     /// The old camera gets its pad back, unless it was lost meanwhile.
     fn give_back(&self, engine: &Engine, place: &Place) -> Restoration {
         let _ = self.tail.0.unlink(&place.sink);
         if place.reused {
-            let inner = engine.inner.lock();
-            let live = inner.session.as_ref().filter(|s| runs(&self.job, s));
-            if live.is_none_or(|s| s.leg_pad(&self.job.route_id).is_some()) {
+            let mut inner = engine.inner.lock();
+            let live = inner.session.as_mut().filter(|s| runs(&self.job, s));
+            if live
+                .as_ref()
+                .is_none_or(|s| s.leg_pad(&self.job.route_id).is_some())
+            {
+                // From here on its loss frees the pad again.
+                let layout = live.and_then(|s| s.composition.as_mut());
+                if let Some(new) = layout.and_then(|layout| layout.incoming.as_mut()) {
+                    new.placed = false;
+                }
                 return relink(place.old.as_ref().map(|old| &old.0), &place.sink);
             }
         }
@@ -432,7 +506,8 @@ impl StagedSecondary {
     /// The switch engine with the new camera in it, if its session is still live.
     pub(in crate::engine) fn admit(&self, session: &Session) -> Option<SwitchEngine> {
         let live = runs(&self.new.job, session) && session.composition.is_some();
-        prepare_switch(session, &self.new.job).ok().filter(|_| live)
+        live.then(|| prepare_switch(session, &self.new.job).ok())
+            .flatten()
     }
 
     pub(in crate::engine) fn rollback(self, engine: &Engine) -> Restoration {
