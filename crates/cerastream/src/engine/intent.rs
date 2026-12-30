@@ -220,6 +220,7 @@ pub(crate) struct InternalRequest {
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
     backup_recovery: bool,
+    pub(super) loss_since: Option<std::time::Instant>,
     pub(super) restore_input_id: Option<String>,
 }
 
@@ -390,14 +391,15 @@ impl IntentState {
         kind: TransitionKind,
         projection: StartParams,
         generation: u64,
-    ) {
-        self.pending = Some(InternalRequest {
+    ) -> &mut InternalRequest {
+        self.pending.insert(InternalRequest {
             kind,
             projection,
             generation,
             backup_recovery: false,
+            loss_since: None,
             restore_input_id: None,
-        });
+        })
     }
 
     /// Restore camera delivery from safe harbor, not an optional quality change.
@@ -407,6 +409,7 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: true,
+            loss_since: None,
             restore_input_id: None,
         });
     }
@@ -422,6 +425,7 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: false,
+            loss_since: None,
             restore_input_id: Some(input_id),
         });
     }

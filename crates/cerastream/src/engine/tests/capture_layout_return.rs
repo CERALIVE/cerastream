@@ -48,8 +48,29 @@ async fn delayed_adapt_only_rebuilds_while_the_backup_is_on_air() {
     delayed_loss(TransitionKind::Adapt).await;
 }
 
+fn queue_after_dwell(engine: &Engine, composed: bool) {
+    if composed {
+        crate::engine::composition_suspend::composition_suspend_tick_at(
+            &mut engine.inner.lock(),
+            Instant::now() + Duration::from_secs(3),
+        );
+    } else {
+        let since = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .automatic_failover
+            .as_ref()
+            .unwrap()
+            .since;
+        engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    }
+}
+
 async fn delayed_loss(kind: TransitionKind) {
-    for recovered in [false, true] {
+    for (recovered, lost_again) in [(false, false), (true, false), (true, true)] {
         let composed = kind == TransitionKind::Suspend;
         let mut matrix = if composed { layout() } else { slower_backup() };
         let engine = Arc::clone(&matrix.engine);
@@ -64,24 +85,7 @@ async fn delayed_loss(kind: TransitionKind) {
             failover_policy(&matrix, FailoverRatePolicy::Adapt);
         }
         matrix.registry(vec![b.clone()]);
-        if composed {
-            crate::engine::composition_suspend::composition_suspend_tick_at(
-                &mut engine.inner.lock(),
-                Instant::now() + Duration::from_secs(3),
-            );
-        } else {
-            let since = engine
-                .inner
-                .lock()
-                .session
-                .as_ref()
-                .unwrap()
-                .automatic_failover
-                .as_ref()
-                .unwrap()
-                .since;
-            engine.rate_adapt_tick_at(since + Duration::from_secs(5));
-        }
+        queue_after_dwell(&engine, composed);
         let (original, projection) = {
             let inner = engine.inner.lock();
             let pending = inner
@@ -102,7 +106,7 @@ async fn delayed_loss(kind: TransitionKind) {
             matrix.registry(vec![a.clone(), b.clone()]);
             if composed {
                 // The second pass replaces the inset's stale pad.
-                matrix.registry(vec![a, b]);
+                matrix.registry(vec![a, b.clone()]);
                 assert!(!engine
                     .inner
                     .lock()
@@ -118,6 +122,9 @@ async fn delayed_loss(kind: TransitionKind) {
             }
             assert_eq!(legs(&matrix), ["a-cam", "b-cam"]);
             matrix.assert_capture(CaptureState::Normal, "a-cam", &[]);
+        }
+        if lost_again {
+            matrix.registry(vec![b]);
         }
         // Only now let the supervision loop dispatch the queued work.
         engine.internal_transition_tick(&tokio::runtime::Handle::current());
@@ -137,12 +144,27 @@ async fn delayed_loss(kind: TransitionKind) {
                 "stale {kind:?} retired the recovered graph"
             );
             assert_eq!(builds.lock().unwrap().len(), 1);
-            matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
+            if !lost_again {
+                matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
+                continue;
+            }
+            // A second loss must earn its own grace or dwell, even on the same camera.
+            queue_after_dwell(&engine, composed);
+            assert_eq!(
+                engine.inner.lock().intent.pending.as_ref().unwrap().kind,
+                kind
+            );
+            assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+            matrix.await_transition().await;
+            assert_ne!(
+                engine.inner.lock().session.as_ref().unwrap().pipeline,
+                original
+            );
         } else {
             assert_ne!(current, original);
-            assert!(builds.lock().unwrap().is_empty());
-            matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
         }
+        assert!(builds.lock().unwrap().is_empty());
+        matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
     }
 }
 

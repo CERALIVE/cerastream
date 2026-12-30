@@ -179,6 +179,20 @@ impl Drop for InternalClaim<'_> {
     }
 }
 
+// Each new loss or automatic cut earns its own grace or dwell. A rejoin can
+// change either clock without changing the graph or the manual camera order.
+fn loss_since(session: &Session, kind: TransitionKind) -> Option<std::time::Instant> {
+    match kind {
+        TransitionKind::Suspend => session.composition.as_ref()?.down_since(),
+        TransitionKind::Adapt => session
+            .automatic_failover
+            .as_ref()
+            .filter(|cut| cut.input_id == session.active)
+            .map(|cut| cut.since),
+        TransitionKind::Resume | TransitionKind::Restore | TransitionKind::SafeHarbor => None,
+    }
+}
+
 impl Engine {
     /// Store a capture-loss/-recovery signal for the supervision loop to act on.
     /// ONLY stores `pending` (latest-wins) — no execution, no lock ordering
@@ -192,7 +206,14 @@ impl Engine {
         if inner.operator_stop_matched() {
             return;
         }
-        inner.intent.set_pending(kind, projection, inner.counter);
+        let since = inner
+            .session
+            .as_ref()
+            .and_then(|session| loss_since(session, kind));
+        inner
+            .intent
+            .set_pending(kind, projection, inner.counter)
+            .loss_since = since;
     }
 
     /// Supervision-loop tick: promote a queued internal-transition request into
@@ -371,6 +392,13 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let Some(session) = inner.session.as_ref() else {
             return;
         };
+        // A failed Restore queues backup recovery separately, without a dwell.
+        if request
+            .loss_since
+            .is_some_and(|since| loss_since(session, request.kind) != Some(since))
+        {
+            return;
+        }
         if request.restore_input_id.as_deref().is_some_and(|id| {
             // A manual switch clears the suspension even if it selects this camera.
             inner.intent.suspension.is_none()

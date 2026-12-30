@@ -161,6 +161,12 @@ session's. `engine/internal_transition.rs` is a second transaction type beside
 
 The three producers:
 
+Before teardown, a queued layout suspension must still match the same
+primary loss. A queued quality adaptation must still match the same automatic
+cut to the backup. A return cancels old work even if the camera drops again:
+the new loss gets its own grace or dwell. Recovery from a failed Restore
+does not wait for another automatic cut.
+
 - **Composition** (`capture_rebind.rs::fault_composition` + `composition_suspend.rs`).
   A vanish, an attributed primary-leg bus error, and a genuine compositor-origin
   refusal ALL take the SAME handler and latch `CompositionSession::mark_down`
