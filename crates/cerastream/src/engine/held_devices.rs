@@ -189,6 +189,8 @@ pub(super) struct Rebuild {
     pub(super) resized: bool,
     /// It asks for nothing else.
     pub(super) size_only: bool,
+    /// The change asks for another frame rate.
+    pub(super) new_rate: bool,
     /// Actual route before a live output edit, never inferred from saved policy.
     pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
@@ -356,9 +358,11 @@ impl CaptureRebindCtx {
 }
 
 impl Inner {
-    /// Whether the graph being built applies a live size change, not that change's rollback.
-    pub(super) fn resizing(&self) -> bool {
-        self.change_in_flight && self.rebuild.resized && !self.rebuild.restoring
+    /// Whether the graph being built applies a live change of size or rate, not that
+    /// change's rollback.
+    pub(super) fn editing_output(&self) -> bool {
+        let edited = self.rebuild.resized || self.rebuild.new_rate;
+        self.change_in_flight && edited && !self.rebuild.restoring
     }
 
     /// The stream's cameras: those of the graph that runs, or, between the two graphs of a change,
