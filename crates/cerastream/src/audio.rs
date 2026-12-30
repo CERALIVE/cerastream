@@ -140,6 +140,17 @@ impl AudioActuator {
         self.active
     }
 
+    /// Go to silence now. A capture that ended is not late: only a rebuild brings it back,
+    /// and those start from silence, so the starvation budget would just leave a hole.
+    pub fn lose(&mut self, now_ms: u64) -> AudioAction {
+        if self.active == AudioLeg::Silence {
+            return self.poll(false, now_ms);
+        }
+        self.active = AudioLeg::Silence;
+        self.last_rebuild_ms = Some(now_ms);
+        AudioAction::SelectSilence
+    }
+
     /// Advance the state machine one tick from the device leg's health verdict at
     /// `now_ms` (a monotonic millisecond clock) and return the switch effect.
     pub fn poll(&mut self, device_healthy: bool, now_ms: u64) -> AudioAction {
@@ -167,9 +178,7 @@ impl AudioActuator {
             let since = *self.unhealthy_since_ms.get_or_insert(now_ms);
             if self.active == AudioLeg::Device {
                 if now_ms.saturating_sub(since) >= FAILOVER_AFTER_MS {
-                    self.active = AudioLeg::Silence;
-                    self.last_rebuild_ms = Some(now_ms);
-                    AudioAction::SelectSilence
+                    self.lose(now_ms)
                 } else {
                     AudioAction::None
                 }

@@ -381,6 +381,41 @@ fn audio_mix_device_two_loss_keeps_device_one_audible() {
     eprintln!("audio_mix input 2 actuator selected its silence pad");
 }
 
+/// The mixer writes the silence of a lost input itself, also when no other input is left.
+#[test]
+fn audio_mix_that_loses_its_only_microphone_leaves_no_hole() {
+    let h = Harness::new(json!({"inputs": [{"input_id": "hw:CARD=A", "tracks": [1]}]}));
+    let encoder = h.encoder_input(1);
+    h.play();
+    assert!(goertzel(&h.window(1, 200, 1200), 400.0) > -30.0);
+    let _actuator = h.actuator();
+    let now = Instant::now();
+    {
+        let registry = h.engine.device_registry();
+        let mut registry = registry.lock().unwrap();
+        registry.observe_removed("hw:CARD=A", now);
+        registry.flush(now);
+    }
+    h.stop_source("A");
+    let lost = h.running_ns();
+    let mut end = None;
+    loop {
+        let next = encoder.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let Some(end) = end {
+            assert!(
+                next.start_ns.abs_diff(end) <= 25_000,
+                "a hole or an overlap"
+            );
+        }
+        let length = next.samples.len() as u64 * 1_000_000_000 / 48_000;
+        end = Some(next.start_ns + length);
+        if next.start_ns > lost + 2_000_000_000 {
+            assert!(next.samples.iter().all(|sample| *sample == 0.0));
+            break;
+        }
+    }
+}
+
 #[test]
 fn audio_mix_embedded_pad_becomes_audible_after_arrival() {
     let h = Harness::new(json!({"inputs": [

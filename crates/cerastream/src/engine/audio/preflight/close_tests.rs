@@ -377,6 +377,7 @@ fn open_after_quiet_probe(remaining: Duration, bridge_delivers: bool) -> Result<
         &program_audio_source_spec(backend, target),
         factory,
         &input,
+        &Arc::default(),
     )?;
     Ok(())
 }
