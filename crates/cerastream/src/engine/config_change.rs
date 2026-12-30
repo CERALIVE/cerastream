@@ -493,29 +493,9 @@ impl Engine {
                     Some(guard) => guard,
                     None => self.lifecycle.lock().await,
                 };
-                if let Some(stopped) = self.change_stopped(&attempt_id) {
-                    return stopped;
-                }
-                let safe = {
-                    let inner = self.inner.lock();
-                    inner.counter == generation && !inner.quarantined() && !inner.intent.unconfirmed
-                };
-                if safe && target.is_some() {
-                    return self
-                        .rollback(
-                            &attempt_id,
-                            &reason,
-                            deadlines,
-                            Rollback {
-                                target,
-                                primary: None,
-                            },
-                            None,
-                        )
-                        .await;
-                }
-                let terminal = self.end_unrestored(&attempt_id, &reason);
-                return self.finish_change(&mut self.inner.lock(), &attempt_id, terminal);
+                return self
+                    .recover_layout(&attempt_id, &reason, generation, target, deadlines)
+                    .await;
             }
             self.apply_change(
                 &attempt_id,

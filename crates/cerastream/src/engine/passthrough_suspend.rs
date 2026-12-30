@@ -289,7 +289,7 @@ fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
             {
                 return None;
             }
-            let mut intended = inner.recovery_params()?.clone()?;
+            let mut intended = inner.recovery_params()?.clone();
             intended.input_id = Some(input_id);
             Engine::request_internal_transition(inner, TransitionKind::Resume, intended);
             None
