@@ -316,6 +316,7 @@ struct Unit {
     zeros: u8,
     header: u8,
     vcl: bool,
+    key_vcl: bool,
     slice: bool,
     keyframe: bool,
     /// Whether the bytes belong to a sequence header, kept in `header_bytes`.
@@ -340,7 +341,7 @@ impl Unit {
             } else {
                 matches!(kind, 1 | 2 | 5)
             };
-            self.keyframe |= if hevc {
+            self.key_vcl = if hevc {
                 (16..=21).contains(&kind)
             } else {
                 kind == 5
@@ -362,6 +363,7 @@ impl Unit {
                     return None;
                 }
                 self.slice = true;
+                self.keyframe = self.key_vcl;
             }
             self.header = 0;
         } else if b == 1 && self.zeros >= 2 {
