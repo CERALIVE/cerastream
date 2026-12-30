@@ -2,13 +2,13 @@
 use super::*;
 
 #[derive(Default)]
-struct Times {
-    video: Vec<u64>,
-    audio: Vec<u64>,
-    pcr: Vec<u64>,
+pub(super) struct Times {
+    pub(super) video: Vec<u64>,
+    pub(super) audio: Vec<u64>,
+    pub(super) pcr: Vec<u64>,
 }
 
-fn times(bytes: &[u8]) -> Times {
+pub(super) fn times(bytes: &[u8]) -> Times {
     let mut t = Times::default();
     let mut last = std::collections::BTreeMap::new();
     assert!(bytes.len().is_multiple_of(188));

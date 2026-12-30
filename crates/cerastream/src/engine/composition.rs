@@ -83,7 +83,7 @@ pub(super) struct CompositionSession {
     down_since: Option<Instant>,
     config: CompositionConfig,
     #[cfg(test)]
-    property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
+    pub(in crate::engine) property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
 }
 
 pub(super) struct CompositionInputs {
@@ -226,6 +226,9 @@ impl LayoutWriter {
                 .iter()
                 .any(|(at, refused)| at == &self.element && *refused == property);
             if refused {
+                if SOFTWARE_COMPOSITOR.load(std::sync::atomic::Ordering::SeqCst) {
+                    REFUSED_ON_HOST.lock().push(property);
+                }
                 return Err(EngineError::Internal(
                     "injected compositor property refusal".into(),
                 ));
@@ -274,6 +277,10 @@ impl LayoutWriter {
 /// bound, so a red is the test's assertion, never the seam timing out.
 #[cfg(test)]
 pub(crate) const SEAM_RESUME: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(test)]
+pub(in crate::engine) static REFUSED_ON_HOST: Mutex<Vec<CompositionProperty>> =
+    Mutex::new(Vec::new());
 
 /// Test seam: refuse every recorded write of exactly this property value on a
 /// compositor.

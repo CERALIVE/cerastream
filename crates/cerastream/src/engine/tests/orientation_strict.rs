@@ -54,7 +54,7 @@ pub(super) fn opens(id: &str) -> bool {
     !GONE.lock().iter().any(|own| own == id)
 }
 
-fn rate_of(id: &str) -> u32 {
+pub(super) fn rate_of(id: &str) -> u32 {
     let own = REAR_RATE.get().filter(|_| id == "rear");
     own.copied().unwrap_or(30)
 }

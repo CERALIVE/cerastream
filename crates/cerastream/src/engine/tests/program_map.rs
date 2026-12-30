@@ -498,3 +498,7 @@ async fn both_tracks_stay_mapped_on_black_reconnect_and_camera_return() {
     next_tables(&record, &film, back).await;
     engine.stop(None).await.unwrap();
 }
+
+pub(in crate::engine) fn received_aac(bytes: &[u8]) {
+    first_tables(bytes, 1, false);
+}

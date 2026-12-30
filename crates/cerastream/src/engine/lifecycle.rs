@@ -210,6 +210,8 @@ impl Session {
         );
         let selection = selection?;
         self.egress.timeline.install(&self.pipeline)?;
+        #[cfg(test)]
+        super::config_change_tests::kept_link::delivery::observe(self);
         if let Some(verified) = &self.mic_release {
             verified.retain(&self.pipeline);
         }

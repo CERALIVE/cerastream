@@ -22,9 +22,13 @@ mod timeline;
 
 const BOUND: Duration = Duration::from_secs(20);
 
+#[path = "kept_link/delivery.rs"]
+pub(in crate::engine) mod delivery;
 #[derive(Default)]
 struct Got {
     bytes: Vec<u8>,
+    arrivals: Option<Vec<(Instant, usize)>>,
+    events: Vec<Instant>,
     callers: Vec<&'static str>,
 }
 
@@ -57,7 +61,12 @@ impl Receiver {
                 .by_name("srt")
                 .unwrap()
                 .connect(event, false, move |_| {
-                    got.0.lock().callers.push(event);
+                    let time = Instant::now();
+                    {
+                        let mut log = got.0.lock();
+                        log.callers.push(event);
+                        log.events.push(time);
+                    }
                     got.1.notify_all();
                     None
                 });
@@ -71,7 +80,14 @@ impl Receiver {
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buffer = sample.buffer().unwrap().map_readable().unwrap();
-                        heard.0.lock().bytes.extend_from_slice(&buffer);
+                        {
+                            let mut got = heard.0.lock();
+                            got.bytes.extend_from_slice(&buffer);
+                            let end = got.bytes.len();
+                            if let Some(rows) = &mut got.arrivals {
+                                rows.push((Instant::now(), end));
+                            }
+                        }
                         heard.1.notify_all();
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -122,23 +138,31 @@ fn tap(engine: &Engine) -> Arc<Mutex<Vec<u8>>> {
         .unwrap()
         .program_sink
         .clone();
+    attach(&sink, usize::MAX).0
+}
+
+fn attach(sink: &gst::Element, limit: usize) -> (Arc<Mutex<Vec<u8>>>, gst::Pad, gst::PadProbeId) {
     let sent = Arc::<Mutex<Vec<u8>>>::default();
     let tapped = Arc::clone(&sent);
     let media = gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST;
     let pad = sink.static_pad("sink").unwrap();
-    pad.add_probe(media, move |_, info| {
-        let mut sent = tapped.lock();
-        let mut keep = |buffer: &gst::BufferRef| {
-            sent.extend_from_slice(&buffer.map_readable().unwrap());
-        };
-        match &info.data {
-            Some(gst::PadProbeData::Buffer(buffer)) => keep(buffer),
-            Some(gst::PadProbeData::BufferList(list)) => list.iter().for_each(keep),
-            _ => {}
-        }
-        gst::PadProbeReturn::Ok
-    });
-    sent
+    let probe = pad
+        .add_probe(media, move |_, info| {
+            let mut sent = tapped.lock();
+            let mut keep = |buffer: &gst::BufferRef| {
+                let bytes = buffer.map_readable().unwrap();
+                let keep = bytes.len().min(limit - sent.len());
+                sent.extend_from_slice(&bytes[..keep]);
+            };
+            match &info.data {
+                Some(gst::PadProbeData::Buffer(buffer)) => keep(buffer),
+                Some(gst::PadProbeData::BufferList(list)) => list.iter().for_each(keep),
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    (sent, pad, probe)
 }
 
 fn position(bytes: &[u8], part: &[u8]) -> Option<usize> {

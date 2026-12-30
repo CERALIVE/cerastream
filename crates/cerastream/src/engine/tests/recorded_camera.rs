@@ -10,6 +10,9 @@ use gstreamer::subclass::prelude::*;
 /// The camera's pacing frames: tiny, so pacing costs nothing.
 pub(super) const TICK: &str = "video/x-raw,format=I420,width=16,height=16,framerate=30/1";
 
+// The default remains fixed at 30; a tagged 60 Hz source requests 60 explicitly.
+const TICKS: &str = "video/x-raw,format=I420,width=16,height=16,framerate=(fraction){30/1,60/1}";
+
 /// The caps a camera offers for one mode, and that mode's access units.
 pub(super) type Recording = (gst::Caps, Vec<gst::Buffer>);
 
@@ -96,7 +99,7 @@ mod encoder {
                 std::sync::OnceLock::new();
             TEMPLATES.get_or_init(|| {
                 [
-                    ("sink", gst::PadDirection::Sink, TICK.parse().unwrap()),
+                    ("sink", gst::PadDirection::Sink, TICKS.parse().unwrap()),
                     (
                         "src",
                         gst::PadDirection::Src,
@@ -148,7 +151,7 @@ mod encoder {
         ) -> Option<gst::Caps> {
             let other = match direction {
                 gst::PadDirection::Sink => self.offered(),
-                _ => TICK.parse().unwrap(),
+                _ => TICKS.parse().unwrap(),
             };
             Some(filter.map_or(other.clone(), |filter| {
                 filter.intersect_with_mode(&other, gst::CapsIntersectMode::First)

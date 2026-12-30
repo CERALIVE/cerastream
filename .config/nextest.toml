@@ -22,6 +22,13 @@ retries = 0
 # serial-integration override widens it further for the heavy soaks.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Real-time marked JPEG sources and x264 must not compete with another
+# full-frame encode or decode in this shard. Never retry a lost picture.
+[[profile.default.overrides]]
+filter = 'test(backup_format::receiver::) | test(camera_sequences::receiver_layout::)'
+threads-required = "num-test-threads"
+retries = 0
+
 # The engine-lifecycle integration tests each spin up a real `cerastream` binary
 # plus an `srt-live-transmit` receiver and assert on watchdog/liveness *timing*.
 # Real-host-audio tests also share exclusive ALSA PCMs: provider enumeration omits
@@ -130,6 +137,11 @@ success-output = "final"
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[[profile.ci.overrides]]
+filter = 'test(backup_format::receiver::) | test(camera_sequences::receiver_layout::)'
+threads-required = "num-test-threads"
+retries = 0
 
 [[profile.ci.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'
