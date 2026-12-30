@@ -29,6 +29,8 @@ use serde_json::Value;
 /// The sequences each test runs.
 const SEQUENCES: u64 = 2;
 
+#[path = "receiver/inset_wait.rs"]
+mod receiver_inset;
 #[path = "receiver/layout.rs"]
 mod receiver_layout;
 /// What happens in one sequence, before every camera is back.

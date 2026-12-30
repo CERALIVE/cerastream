@@ -1,0 +1,293 @@
+use super::*;
+
+#[derive(Clone, Copy, PartialEq)]
+enum During {
+    Timeout,
+    Stop,
+    Main,
+    Previous,
+    Hub,
+    MainHub,
+    Replacement,
+    PostedError,
+    Return,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_live_inset_times_out_without_black_and_keeps_the_pair() {
+    while_waiting(During::Timeout).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_interrupts_the_live_inset_wait() {
+    while_waiting(During::Stop).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn main_lost_during_inset_wait_recovers_on_previous_inset() {
+    while_waiting(During::Main).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previous_inset_lost_during_wait_leaves_main_on_air() {
+    while_waiting(During::Previous).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_both_insets_on_one_hub_keeps_main() {
+    while_waiting(During::Hub).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_replacement_reports_the_previous_pair_once_and_never_joins() {
+    while_waiting(During::Replacement).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_camera_error_reverts_without_ending_the_program() {
+    while_waiting(During::PostedError).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installed_inset_returns_after_loss_without_black() {
+    while_waiting(During::Return).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_main_and_replacement_together_keeps_previous_inset() {
+    while_waiting(During::MainHub).await;
+}
+
+async fn while_waiting(case: During) {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = Stage::start(2, true, false).await;
+    let engine = Arc::clone(&stage.engine);
+    let pair = Look {
+        main: Some(MAIN),
+        inset: Some(SECOND),
+    };
+    camera_pictures::arrives(pair).await.unwrap();
+    let previous = engine.known_good_confirmed().unwrap().composition;
+    let pad = {
+        let mut inner = engine.inner.lock();
+        let layout = inner
+            .session
+            .as_mut()
+            .unwrap()
+            .composition
+            .as_mut()
+            .unwrap();
+        layout.property_writes = Some(Arc::default());
+        layout.element.static_pad("sink_1").unwrap()
+    };
+    let mut rows = stage.rows();
+    rows.push(device("third", "serial-C", sizes(THIRD)));
+    *engine.device_registry_guard() = registry_with_devices(rows.clone());
+    let old = pad.peer().unwrap();
+    let (seen, blocked) = tokio::sync::oneshot::channel();
+    let seen = parking_lot::Mutex::new(Some(seen));
+    let allow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pass = allow.clone();
+    let probe = pad
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+            if pass.load(Ordering::Acquire) || pad.peer().as_ref() == Some(&old) {
+                return gst::PadProbeReturn::Ok;
+            }
+            let first = seen.lock().take();
+            if let Some(sender) = first {
+                let _ = sender.send(());
+            }
+            gst::PadProbeReturn::Drop
+        })
+        .unwrap();
+    engine.set_bus(cerastream_ipc::EventBus::new());
+    let mut events = engine.bus.get().unwrap().subscribe();
+    let owner = Arc::clone(&engine);
+    let started = Instant::now();
+    let worker = tokio::spawn(async move {
+        let delta = json!({"attempt_id":"inset","composition":{"secondary_input_id":"third","layout":"pip-bottom-left"}});
+        owner
+            .change_config(serde_json::from_value(delta).unwrap())
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!worker.is_finished());
+    match case {
+        During::Stop => {
+            engine.clone().serving();
+            let stream = engine.inner.lock().current_stream().unwrap().0;
+            let request =
+                serde_json::from_value(json!({"attempt_id":stream,"cause":"operator"})).unwrap();
+            let stop = engine.stop(Some(request));
+            let (stopped, result) =
+                tokio::join!(stop, tokio::time::timeout(Duration::from_secs(1), worker));
+            assert_eq!(
+                result
+                    .expect("Stop must not wait for the picture timeout")
+                    .unwrap()
+                    .reason
+                    .as_deref(),
+                Some("stopped")
+            );
+            assert_eq!(
+                stopped.unwrap().outcome,
+                Some(cerastream_ipc::messages::TargetedStopOutcome::Released)
+            );
+            engine.close_runner().await;
+            return;
+        }
+        During::Timeout => {}
+        During::PostedError => {
+            let tail = pad.peer().unwrap().parent_element().unwrap();
+            tail.post_message(
+                gst::message::Error::builder(gst::ResourceError::Read, "inset cable removed")
+                    .src(&tail)
+                    .build(),
+            )
+            .unwrap();
+        }
+        During::Return => {
+            let installed = Look {
+                main: Some(MAIN),
+                inset: Some(THIRD),
+            };
+            camera_pictures::expect(vec![(1, installed)]);
+            let released = Instant::now();
+            allow.store(true, Ordering::Release);
+            let applied = worker.await.unwrap();
+            println!("Inset release to Applied: {:?}", released.elapsed());
+            assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+            pad.remove_probe(probe);
+            camera_pictures::arrives(installed).await.unwrap();
+            camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+            GONE.lock().push("third".into());
+            stage.list();
+            engine.settled_rebind_tick();
+            camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+            GONE.lock().retain(|id| id != "third");
+            camera_pictures::expect(vec![(1, installed)]);
+            *engine.device_registry_guard() = registry_with_devices(rows);
+            stage.half_a_minute().await;
+            camera_pictures::arrives(installed).await.unwrap();
+            stage.stop().await.unwrap();
+            return;
+        }
+        During::Replacement => {
+            // Concurrent Apply is refused until the first change settles.
+            let edit = serde_json::from_value(encoder()).unwrap();
+            assert!(matches!(
+                engine.change_config(edit).await,
+                Err(cerastream_ipc::EngineError::AlreadyStreaming)
+            ));
+        }
+        During::Main | During::MainHub | During::Hub | During::Previous => {
+            let at = if matches!(case, During::Main | During::MainHub) {
+                MAIN
+            } else {
+                SECOND
+            };
+            stage.cameras[at].plugged = false;
+            stage.expects();
+            GONE.lock().push(stage.cameras[at].id.clone());
+        }
+    }
+    if matches!(case, During::Replacement | During::Hub | During::MainHub) {
+        GONE.lock().push("third".into());
+    }
+    // Publish one discovery snapshot, including simultaneous hub removals.
+    rows.retain(|row| !GONE.lock().contains(&row.id));
+    *engine.device_registry_guard() = registry_with_devices(rows);
+    let reply = tokio::time::timeout(Duration::from_secs(4), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    match case {
+        During::Timeout => {
+            assert!(started.elapsed() >= Duration::from_secs(2));
+            assert_eq!(
+                reply.reason.as_deref(),
+                Some("inset camera did not deliver a composed picture in time")
+            );
+        }
+        During::PostedError => assert_eq!(
+            reply.reason.as_deref(),
+            Some("inset camera failed before its first picture")
+        ),
+        During::Replacement | During::Hub | During::MainHub => assert_eq!(
+            reply.reason.as_deref(),
+            Some("inset camera disappeared before install")
+        ),
+        _ => {}
+    }
+    pad.remove_probe(probe);
+    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
+    assert!(
+        reply
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.contains("inset")),
+        "{reply:?}"
+    );
+    assert_eq!(
+        engine
+            .inner
+            .lock()
+            .intent
+            .intended
+            .as_ref()
+            .unwrap()
+            .composition,
+        previous
+    );
+    assert_eq!(engine.known_good_confirmed().unwrap().composition, previous);
+    if case == During::Replacement {
+        let frames: Vec<_> = (0..events.len())
+            .map(|_| json!(events.try_recv().unwrap().params))
+            .collect();
+        let results: Vec<_> = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e["attempt_id"] == "inset"
+                    && e["phase"] != "applying"
+                    && e["type"] == "config-change"
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "{frames:?}");
+        assert_eq!(results[0].1["phase"], "reverted");
+        let after = &frames[results[0].0 + 1..];
+        assert_eq!(
+            after
+                .iter()
+                .filter(|e| e["type"] == "status" && e["active_encode"].is_object())
+                .count(),
+            1,
+            "{after:?}"
+        );
+        let status = &after[0];
+        assert_eq!(status["type"], "status");
+        assert_eq!(status["state"], "streaming");
+        let encode = &status["active_encode"];
+        assert_eq!(encode["route_reason"], "composition");
+        assert_eq!(encode["active_input"], "front");
+        assert_eq!(encode["capture"]["live_inputs"], json!(["front", "rear"]));
+        GONE.lock().retain(|id| id != "third");
+        let mut back = stage.rows();
+        back.push(device("third", "serial-C", sizes(THIRD)));
+        *engine.device_registry_guard() = registry_with_devices(back);
+        stage.half_a_minute().await;
+        assert_eq!(stage.viewers_see().await.unwrap(), Some(pair));
+        stage.is_undone(impossible()).await.unwrap();
+    }
+    stage.list();
+    stage.settle().await.unwrap();
+    let expected = match case {
+        During::Main | During::MainHub => Look::one(SECOND),
+        During::Previous | During::Hub => Look::one(MAIN),
+        _ => pair,
+    };
+    assert_eq!(stage.viewers_see().await.unwrap(), Some(expected));
+    stage.stop().await.unwrap();
+}

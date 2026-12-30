@@ -258,7 +258,9 @@ pub(super) fn isolated() -> bool {
         String::from_utf8_lossy(&result.stderr)
     );
     for line in String::from_utf8_lossy(&result.stdout).lines() {
-        if line.starts_with("Camera sequences part ") {
+        if line.starts_with("Camera sequences part ")
+            || line.starts_with("Inset release to Applied:")
+        {
             println!("{line}");
         }
     }

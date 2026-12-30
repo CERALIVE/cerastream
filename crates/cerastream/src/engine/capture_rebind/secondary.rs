@@ -8,8 +8,10 @@ use crate::engine::composition::{
     op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Restoration,
     SECONDARY_PAD_INDEX,
 };
+use crate::engine::launch_watch::{InsetOpen, Watch};
 use crate::engine::{authority::CutIn, config_change::ChangeClaim};
 use std::sync::Arc;
+mod picture;
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
@@ -175,6 +177,8 @@ impl PreparedSecondary {
             .map(|leg| leg.sink_pad.clone());
         Ok(SecondarySwap {
             prepared: self,
+            graph: session.picture.graph.clone(),
+            real: session.picture.real(),
             admitted,
             switch,
             old_pad,
@@ -184,6 +188,8 @@ impl PreparedSecondary {
 
 pub(in crate::engine) struct SecondarySwap {
     prepared: PreparedSecondary,
+    graph: Arc<Watch>,
+    real: bool,
     admitted: crate::engine::audio_mix::Opening,
     switch: cerastream_core::switching::SwitchEngine,
     old_pad: Option<gstreamer::Pad>,
@@ -197,6 +203,9 @@ pub(in crate::engine) struct StagedSecondary {
     old_stream: Option<HeldPush>,
     old_peer: Option<gstreamer::Pad>,
     reused: bool,
+    open: Arc<InsetOpen>,
+    picture: Option<picture::Picture>,
+    needs_picture: bool,
 }
 
 impl SecondarySwap {
@@ -206,6 +215,8 @@ impl SecondarySwap {
     ) -> Result<StagedSecondary, ChangeFailure> {
         let Self {
             prepared: PreparedSecondary { job, leg },
+            graph,
+            real,
             admitted,
             switch,
             old_pad,
@@ -245,7 +256,15 @@ impl SecondarySwap {
             reason: error.to_string(),
             restoration: relinked,
         })?;
+        let open = graph.stage_inset(&leg.elements);
+        // Unstarted graph fixtures have no streaming task. A real stream
+        // always needs proof, even if it stops during activation.
+        let needs_picture = real || job.pipeline.current_state() != gstreamer::State::Null;
+        let picture = picture::Picture::arm(&leg.sink_pad);
         let staged = StagedSecondary {
+            open,
+            picture,
+            needs_picture,
             job,
             admitted,
             switch,
@@ -269,19 +288,24 @@ impl SecondarySwap {
 }
 
 impl StagedSecondary {
-    pub(in crate::engine) fn matches(&self, session: &Session) -> bool {
+    pub(in crate::engine) fn accept(&self, session: &Session) -> bool {
         session.session_id == self.job.session_id
             && session.pipeline == self.job.pipeline
-            && session.composition.is_some()
+            && session
+                .composition
+                .as_ref()
+                .is_some_and(|layout| !layout.is_down())
             && session
                 .legs
                 .iter()
                 .find(|leg| leg.id == self.job.route_id)
                 .map(|leg| &leg.sink_pad)
                 == self.reused.then_some(&self.leg.sink_pad)
+            && self.open.accept()
     }
 
     pub(in crate::engine) fn rollback(self, engine: &Engine) -> Restoration {
+        drop(self.picture);
         if let Some(peer) = self.leg.sink_pad.peer() {
             let _ = peer.unlink(&self.leg.sink_pad);
         }

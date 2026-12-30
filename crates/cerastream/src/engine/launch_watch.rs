@@ -20,7 +20,7 @@ mod outcome;
 mod posting;
 mod progress;
 pub(super) use outcome::Outcome;
-pub(super) use posting::{pipeline, watch, INPUT_LOST};
+pub(super) use posting::{pipeline, watch, InsetOpen, INPUT_LOST};
 pub(super) use progress::{timing, Progress};
 
 fn invalid(detail: &str) -> EngineError {
@@ -135,6 +135,7 @@ impl State {
 
 #[derive(Default)]
 pub(super) struct Watch {
+    inset: Mutex<std::sync::Weak<posting::InsetOpen>>,
     patterns: Mutex<Vec<std::sync::Weak<super::pattern::Pattern>>>,
     /// Until the launch's last check, which reads which cameras they opened.
     pub(super) nodes: Mutex<Vec<super::play_state::NodeCamera>>,
