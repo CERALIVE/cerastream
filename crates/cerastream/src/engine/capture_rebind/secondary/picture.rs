@@ -13,12 +13,27 @@ struct Selection {
     selected: Option<gst::ClockTime>,
 }
 
+impl Selection {
+    fn owns_picture(&self, buffer: &gst::BufferRef) -> bool {
+        buffer.size() != 0
+            && !buffer.flags().intersects(
+                gst::BufferFlags::GAP | gst::BufferFlags::CORRUPTED | gst::BufferFlags::DECODE_ONLY,
+            )
+            && self
+                .recent
+                .iter()
+                .any(|own| own.as_ptr() == buffer.as_ptr())
+    }
+}
+
 pub(super) struct Picture {
     input: gst::Pad,
     input_probe: Option<gst::PadProbeId>,
     output: gst::Pad,
     output_probe: Option<gst::PadProbeId>,
     compositor: Aggregator,
+    inset: AggregatorPad,
+    selection: Arc<Mutex<Selection>>,
     handler: Option<gst::glib::SignalHandlerId>,
     emitted: bool,
     seen: mpsc::Receiver<()>,
@@ -55,19 +70,6 @@ impl Picture {
             return None;
         };
         let emitted = compositor.emits_signals();
-        let handler = compositor.connect_samples_selected(move |element, _, pts, _, _, _| {
-            let sample = element.peek_next_sample(&inset);
-            let buffer = sample.as_ref().and_then(|s| s.buffer());
-            let mut frame = selection.lock();
-            frame.selected = pts.filter(|_| {
-                buffer.is_some_and(|current| {
-                    frame
-                        .recent
-                        .iter()
-                        .any(|own| own.as_ptr() == current.as_ptr())
-                })
-            });
-        });
         compositor.set_emit_signals(true);
         Some(Self {
             input,
@@ -75,10 +77,35 @@ impl Picture {
             output,
             output_probe: Some(output_probe),
             compositor,
-            handler: Some(handler),
+            inset,
+            selection,
+            handler: None,
             emitted,
             seen,
         })
+    }
+
+    // Connect only after the last setter. Neither an earlier output nor a
+    // selection already in flight can leave a timestamp for this handler.
+    fn layout_written(&mut self, visible: bool) {
+        let inset = self.inset.clone();
+        let selection = self.selection.clone();
+        let handler = self
+            .compositor
+            .connect_samples_selected(move |element, _, pts, _, _, _| {
+                let sample = element.peek_next_sample(&inset);
+                let buffer = sample.as_ref().and_then(|s| s.buffer());
+                // The device blends with eight-bit opacity. An explicitly hidden
+                // inset still needs its own sample, not a nonzero blend.
+                let drawn = !visible
+                    || inset
+                        .find_property("alpha")
+                        .is_some_and(|_| (inset.property::<f64>("alpha") * 255.0).round() > 0.0);
+                let mut frame = selection.lock();
+                frame.selected =
+                    pts.filter(|_| drawn && buffer.is_some_and(|b| frame.owns_picture(b)));
+            });
+        self.handler = Some(handler);
     }
 }
 
@@ -102,15 +129,17 @@ impl StagedSecondary {
         &mut self,
         engine: &Engine,
         attempt: &str,
+        visible: bool,
     ) -> Result<(), String> {
         let picture = self.picture.take();
         if !self.needs_picture {
             return Ok(());
         }
-        let Some(picture) = picture else {
+        let Some(mut picture) = picture else {
             return Err("inset output cannot be observed".into());
         };
         let until = Instant::now() + START_PROBE_TIMEOUT;
+        picture.layout_written(visible);
         loop {
             if !engine.inner.lock().stop_ledger.change.is_open(attempt) {
                 return Err("stopped".into());

@@ -106,8 +106,12 @@ impl Engine {
         // The probe's checks ran before this leg was built: a camera that has left
         // its verified attachment since is refused before it opens.
         let mut refused = moved_leg(&leg.elements, &job.device);
-        let owner = super::super::launch_watch::watch(&job.pipeline)
-            .filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
+        let graph = super::super::launch_watch::watch(&job.pipeline);
+        if let (Some(graph), CaptureLegTarget::Compositor { .. }) = (&graph, &job.target) {
+            graph.watch_layout(&leg.elements);
+        }
+        let owner =
+            graph.filter(|g| g.armed() && matches!(job.target, CaptureLegTarget::Switch(_)));
         let discard = |leg: RealizedCaptureLeg| {
             if let Some(graph) = &owner {
                 graph.forget(&leg.sink_pad);

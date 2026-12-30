@@ -62,11 +62,30 @@ impl InsetOpen {
 }
 
 impl Watch {
+    // Compositor legs have no selector token. Track their actual objects,
+    // including children of camera bins, without retaining closed cameras.
+    pub(in crate::engine) fn watch_layout(&self, elements: &[gst::Element]) {
+        let mut sources = self.layout_sources.lock();
+        sources.retain(|weak| weak.upgrade().is_some());
+        sources.extend(elements.iter().map(|element| element.downgrade()));
+    }
+
+    fn layout_source(&self, src: &gst::Object) -> bool {
+        let sources = self.layout_sources.lock().clone();
+        sources
+            .iter()
+            .filter_map(|weak| weak.upgrade())
+            .any(|element| {
+                src == element.upcast_ref::<gst::Object>() || src.has_as_ancestor(&element)
+            })
+    }
+
     pub(in crate::engine) fn stage_inset(&self, elements: &[gst::Element]) -> Arc<InsetOpen> {
         let open = Arc::new(InsetOpen {
             elements: elements.to_vec(),
             state: Mutex::new(InsetState::Waiting),
         });
+        self.watch_layout(elements);
         *self.inset.lock() = Arc::downgrade(&open);
         open
     }
@@ -193,9 +212,17 @@ mod imp {
                         }
                         return;
                     }
+                    let layout = msg.src().is_some_and(|src| self.graph.layout_source(src));
                     let camera =
                         crate::engine::capture_rebind::bus_error::attribute_bus_error(msg.src());
                     let mut state = self.graph.state.lock();
+                    if layout && !state.provisional {
+                        // Preserve the original message for CaptureErrorRouter. Going
+                        // through GstBin would repost it as a terminal program error.
+                        drop(state);
+                        self.parent_post_message(msg);
+                        return;
+                    }
                     if !state.ended {
                         state.failed_camera = camera;
                     }

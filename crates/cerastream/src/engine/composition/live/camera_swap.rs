@@ -49,7 +49,7 @@ impl Engine {
         #[cfg(test)]
         super::layout_only::reach_layout_barrier(&writer, &super::layout_only::SWAP_WRITTEN_HELD);
         let written = match write {
-            Ok(Ok(())) => staged.wait_for_picture(self, attempt),
+            Ok(Ok(())) => staged.wait_for_picture(self, attempt, install.next.alpha != Some(0.0)),
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err(REASON_INTERNAL_ERROR.into()),
         };

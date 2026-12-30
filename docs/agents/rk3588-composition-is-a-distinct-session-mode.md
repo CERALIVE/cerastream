@@ -51,8 +51,11 @@ keeps its two 500 ms checks because the supervision loop handles returning
 cameras in sequence.
 
 **Replacing a live inset.** The probe does not prove the picture. Keep the
-previous leg available for undo until the compositor selects a buffer from
-the new open and emits the corresponding output frame. This adds at most
+previous leg available for undo. Track buffers from the new open from
+activation, but start observing selections only after the last rectangle,
+layout and opacity write succeeds. Require that open's sample and the
+corresponding output frame. A visible target needs nonzero blend opacity;
+an explicitly hidden inset still needs its own sample. This adds at most
 two seconds of picture waiting after the property writes, not a fixed delay.
 On a healthy change the wait ends on the first such frame. This is not a
 deadline on native driver calls, teardown or delivery to a viewer.
@@ -70,7 +73,10 @@ Another Apply cannot take the change claim during the wait. Stop can cut
 in before install. The wait checks the verdict at most 15 ms apart without
 holding the engine lock across a wait. A stopped edit cannot report Applied.
 For a live undo, the next full status after `reverted` reports the running
-main and live inputs, not the abandoned replacement.
+main and live inputs, not the abandoned replacement. After launch, route
+errors from the compositor and its camera legs to camera recovery, including
+after rejoin. They do not by themselves end the program or suppress the
+status after `applied` or `reverted`. Program EOS and terminal errors still do.
 
 An accepted live edit updates the whole layout in the pending Start or
 confirmed rollback settings. A later failed change restores that layout,
