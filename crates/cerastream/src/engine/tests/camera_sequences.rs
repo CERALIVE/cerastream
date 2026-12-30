@@ -2571,7 +2571,15 @@ async fn delayed_suspend_keeps_both_reopened_pictures_on_the_same_graph() {
         engine.inner.lock().intent.pending.as_ref().unwrap().kind,
         TransitionKind::Suspend
     );
-    stage.plug_in(MAIN, false);
+    // Reopening the primary invalidates the old aggregator inset pad.
+    // Prove the main by itself on that pass, then both cameras on the next.
+    camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+    stage.cameras[MAIN].plugged = true;
+    GONE.lock().retain(|id| id != "front");
+    stage.list();
+    engine.settled_rebind_tick();
+    assert_eq!(stage.viewers_see().await.unwrap(), Some(Look::one(MAIN)));
+    camera_pictures::expect(vec![(1, pair)]);
     engine.settled_rebind_tick();
     camera_pictures::arrives(pair).await.unwrap();
     run_pending(&engine).await;
