@@ -196,6 +196,48 @@ fn a_returned_stable_source_resumes_passthrough() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resume_cannot_spend_the_dwell_of_a_previous_open() {
+    let first = Instant::now();
+    let engine = engine_with(suspended(Some(first)), VideoPassthrough::On);
+    let graph = {
+        let mut inner = engine.inner.lock();
+        inner.intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::PassthroughSourceAbsent,
+            since_ms: 1,
+        });
+        inner.session.as_ref().unwrap().pipeline.clone()
+    };
+    engine.passthrough_suspend_tick_at(first + Duration::from_secs(3));
+    let second = first + Duration::from_secs(4);
+    {
+        let mut inner = engine.inner.lock();
+        assert_eq!(
+            inner.intent.pending.as_ref().unwrap().kind,
+            TransitionKind::Resume
+        );
+        inner
+            .session
+            .as_mut()
+            .unwrap()
+            .rebind
+            .as_mut()
+            .unwrap()
+            .committed_at
+            .insert("camera:one".into(), second);
+    }
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    super::internal_transition_tests::wait_for_recovery_job(&engine).await;
+    for ms in [2999, 3000] {
+        engine.passthrough_suspend_tick_at(second + Duration::from_millis(ms));
+        let inner = engine.inner.lock();
+        assert_eq!(inner.session.as_ref().unwrap().pipeline, graph);
+        assert_eq!(inner.intent.resume_attempts, 0);
+        assert_eq!(inner.intent.pending.is_some(), ms == 3000);
+    }
+}
+
 #[test]
 fn a_resume_that_fails_passthrough_eligibility_three_times_stays_suspended() {
     // The same decision the production builder consumes: `on` answers Transcode

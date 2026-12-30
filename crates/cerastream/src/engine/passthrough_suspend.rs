@@ -230,7 +230,7 @@ impl Engine {
 
 /// When the lost camera rejoined the stand-in stream, possibly on another port or under
 /// another number.
-fn rejoined(session: &Session, input_id: &str) -> Option<Instant> {
+pub(super) fn rejoined(session: &Session, input_id: &str) -> Option<Instant> {
     let ctx = session.rebind.as_ref()?;
     let id = session.cameras.home_id().unwrap_or(input_id);
     // One that lacks what is set would be refused, and the stream interrupted for nothing.

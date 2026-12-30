@@ -317,6 +317,20 @@ async fn opening(order: Opening) {
     let added = added(&native, &bytes);
     match order {
         Opening::LateVideo => {
+            let first = native
+                .as_chunks::<188>()
+                .0
+                .iter()
+                .find(|packet| pid(&packet[1..]) == 32)
+                .expect("mpegtsmux emitted a native program map");
+            assert_ne!(first[1] & 0x40, 0, "first native map starts a section");
+            let map = &first[section(first)..];
+            assert_eq!(map[0], 2, "native PMT");
+            assert_eq!(
+                pid(&map[8..]),
+                65,
+                "first native PMT must use the video clock"
+            );
             assert!(added > 0);
             // Sixteen sounds reached the mux before the first raw picture was let through.
             // At most four can still wait there when that picture arrives.

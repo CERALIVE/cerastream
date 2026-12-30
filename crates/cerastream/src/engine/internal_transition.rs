@@ -179,6 +179,110 @@ impl Drop for InternalClaim<'_> {
     }
 }
 
+// A graph can survive several losses and returns without changing generation.
+// Keep the evidence that earned the request, not just the requested operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trigger {
+    LayoutDown(std::time::Instant),
+    AutomaticCut(std::time::Instant),
+    Return(std::time::Instant, Option<std::time::Instant>),
+    PassthroughLost,
+    Harbor(cerastream_ipc::events::SuspensionKind),
+}
+
+impl Trigger {
+    fn current(inner: &Inner, kind: TransitionKind, projection: &StartParams) -> Option<Self> {
+        use cerastream_ipc::events::SuspensionKind;
+        let session = inner.session.as_ref()?;
+        let suspension = inner.intent.suspension;
+        if let Some(harbor) = suspension.filter(|s| s.kind == TransitionKind::SafeHarbor) {
+            return Some(Self::Harbor(harbor.suspension_kind));
+        }
+        match kind {
+            TransitionKind::Suspend if session.is_passthrough() => {
+                session.passthrough_lost.then_some(Self::PassthroughLost)
+            }
+            TransitionKind::Suspend => session
+                .composition
+                .as_ref()?
+                .down_since()
+                .map(Self::LayoutDown),
+            TransitionKind::Adapt => session
+                .automatic_failover
+                .as_ref()
+                .filter(|cut| cut.input_id == session.active)
+                .map(|cut| Self::AutomaticCut(cut.since)),
+            TransitionKind::Resume => {
+                if inner.intent.projection_kind() != Some(TransitionKind::Suspend) {
+                    return None;
+                }
+                if projection.composition.is_some() {
+                    let (main, inset) = super::composition_suspend::layout_opens(inner)?;
+                    Some(Self::Return(main, inset))
+                } else {
+                    if suspension?.suspension_kind != SuspensionKind::PassthroughSourceAbsent {
+                        return None;
+                    }
+                    let since = super::passthrough_suspend::rejoined(
+                        session,
+                        projection.input_id.as_deref()?,
+                    )?;
+                    Some(Self::Return(since, None))
+                }
+            }
+            TransitionKind::Restore => {
+                if suspension?.kind != TransitionKind::Adapt {
+                    return None;
+                }
+                let id = session.cameras.pick()?.id();
+                Some(Self::Return(
+                    *session.rebind.as_ref()?.committed_at.get(id)?,
+                    None,
+                ))
+            }
+            // Safe harbor is a fallback inside the admitted transaction.
+            TransitionKind::SafeHarbor => None,
+        }
+    }
+}
+
+impl super::intent::InternalRequest {
+    fn still_earned(&self, engine: &Engine, inner: &Inner, session: &Session) -> bool {
+        if Trigger::current(inner, self.kind, &self.projection) != self.trigger {
+            return false;
+        }
+        let available = |id: &str| {
+            let graph = &session.picture.graph;
+            let open = session.leg_pad(id).and_then(|pad| graph.token(pad));
+            let state = graph.state.lock();
+            let lost =
+                state.changed.contains_key(id) || open.is_some_and(|token| state.failed(token));
+            drop(state);
+            !lost && !super::rate_adapt::capture_loss_observed(engine, session, id)
+        };
+        match self.trigger {
+            Some(Trigger::Return(..)) => {
+                if let Some(id) = &self.restore_input_id {
+                    return available(id);
+                }
+                let Some(id) = self.projection.input_id.as_deref() else {
+                    return false;
+                };
+                match &self.projection.composition {
+                    Some(layout) => available(id) && available(&layout.secondary_input_id),
+                    None => available(session.cameras.home_id().unwrap_or(id)),
+                }
+            }
+            Some(Trigger::AutomaticCut(_)) => available(&session.active),
+            // Direct requests with no camera dependency still require the
+            // same graph, operator order and unchanged trigger above.
+            Some(Trigger::LayoutDown(_) | Trigger::PassthroughLost | Trigger::Harbor(_)) | None => {
+                true
+            }
+        }
+    }
+}
+
 impl Engine {
     /// Store a capture-loss/-recovery signal for the supervision loop to act on.
     /// ONLY stores `pending` (latest-wins) — no execution, no lock ordering
@@ -192,7 +296,11 @@ impl Engine {
         if inner.operator_stop_matched() {
             return;
         }
-        inner.intent.set_pending(kind, projection, inner.counter);
+        let trigger = Trigger::current(inner, kind, &projection);
+        inner
+            .intent
+            .set_pending(kind, projection, inner.counter)
+            .trigger = trigger;
     }
 
     /// Supervision-loop tick: promote a queued internal-transition request into
@@ -371,13 +479,11 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let Some(session) = inner.session.as_ref() else {
             return;
         };
-        if request.restore_input_id.as_deref().is_some_and(|id| {
-            // A manual switch clears the suspension even if it selects this camera.
-            inner.intent.suspension.is_none()
-                || super::rate_adapt::capture_loss_observed(&engine, session, id)
-        }) {
-            // Nothing ran. Disarm failure accounting, not rejoin or Restore eligibility.
-            inner.rate_adapt_restore_pending = false;
+        if !request.still_earned(&engine, &inner, session) {
+            // No attempt ran. Leave the return budget and dwell planner alone.
+            if request.restore_input_id.is_some() {
+                inner.rate_adapt_restore_pending = false;
+            }
             return;
         }
         if !inner.intent.unconfirmed {
