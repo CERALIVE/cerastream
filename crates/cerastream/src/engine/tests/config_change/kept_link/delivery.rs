@@ -33,6 +33,9 @@ impl Transport for Mirror {
         ACCEPTED.lock().extend_from_slice(&payload[..n]);
         Ok(n)
     }
+    fn peer_playout_delay(&self) -> Duration {
+        self.0.peer_playout_delay()
+    }
     fn stats(&self) -> Result<TransportStats, TransportError> {
         self.0.stats()
     }

@@ -417,11 +417,17 @@ pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> 
 /// `stats()` means the socket is already gone — both are `Skipped`, never a spent
 /// deadline.
 pub(crate) fn drain_send_buffer(transport: &dyn Transport, deadline: Duration) -> DrainOutcome {
+    // An ACK can precede delivery to the listener by a full playout interval.
+    // Wait in parallel with the existing ACK drain, never beyond its ceiling.
+    let started = Instant::now();
+    let playout = transport.peer_playout_delay();
     wait_until(
         deadline,
         || match transport.stats() {
             Ok(stats) => match stats.send_buf_pkts {
-                Some(depth) => (depth <= 0).then_some(DrainOutcome::Complete),
+                Some(depth) => {
+                    (depth <= 0 && started.elapsed() >= playout).then_some(DrainOutcome::Complete)
+                }
                 None => Some(DrainOutcome::Skipped(
                     "transport reports no send-buffer depth",
                 )),

@@ -15,7 +15,12 @@ landed on, and each now has a BOUNDED drain in front of it
 |---|---|---|---|
 | 1 | `set_state(Null)` sent **no EOS**, so `mpegtsmux` never flushed its final packet | push EOS into the graph, wait for the program appsink to report EOS | `DRAIN_EOS_MS` = 600 |
 | 2 | `ring.close()` made the egress worker leave `next_unsent` at once, abandoning the queue | wait for the ring backlog to reach 0 | `DRAIN_RING_MS` = 150 |
-| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 | `DRAIN_SEND_BUFFER_MS` = 300 |
+| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 and allow negotiated receiver playout within the same budget | `DRAIN_SEND_BUFFER_MS` = 300 |
+
+A peer can acknowledge packets before its timestamp-based delivery queue
+releases them to the listener. Stage 3 allows the negotiated send-side
+playout delay and ACK drain concurrently. A longer holdback still hits the
+same 300 ms ceiling. Neither observation proves the last byte was read.
 
 A live change that goes on with the same connection skips stage 3: nothing is closed, so
 nothing is discarded. See
