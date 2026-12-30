@@ -356,9 +356,10 @@ pre-roll. Setting its buffer/latency/period properties to 100/20/10 ms still
 delivered a 1030 ms old first sample after five seconds of capture. The bounded
 alternative therefore uses appsink/appsrc, with no additional dependency.
 Capture and program use the same system monotonic clock and base time. Forwarded
-buffers keep capture PTS; appsrc is live with time format, a non-blocking 100 ms
-downstream-leaky queue and a source-pad age check that discards samples older
-than 20 ms, including pre-roll and backpressure backlog. The capture sink retains
+buffers keep plausible capture PTS. The bridge [corrects impossibly new stamps](../notes/audio-clock-characterization.md)
+and reports capture latency through the live, time-format appsrc. Its non-blocking
+100 ms downstream-leaky queue discards samples more than 20 ms beyond capture
+latency, including pre-roll and backpressure backlog. The capture sink retains
 at most two buffers. A stopped program returns Flushing without stopping capture.
 Callbacks hold weak receiver references, so teardown cannot retain the program.
 

@@ -189,7 +189,7 @@ most 100 ms past the sound the delayed leg has taken. A busy host that keeps
 one of these threads waiting while the others run therefore cannot make
 generated packets stale. After one second without a packet, time runs on and
 the test fails. Sound the engine drops fails it too, because no clock brings it
-back. The production bridge still drops samples older than 20 ms, the switch
+back. The production bridge drops samples over 20 ms beyond capture latency, the switch
 still fails over after 200 ms, and test deadlines still use wall time.
 
 The companion bridge-reuse unit regression observes final teardown through a

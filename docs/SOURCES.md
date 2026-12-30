@@ -185,8 +185,9 @@ cached `is-healthy` bit alone cannot re-promote a returned-but-not-ready source 
 the shared mux. PipeWire capture runs in an isolated bridge
 (`pipewiresrc → normalize → appsink`); the program graph keeps one stable
 `appsrc` device leg for the session. Capture and program share the system monotonic
-clock and base time, retain capture timestamps, and discard queued audio older
-than 20 ms before forwarding it. The program queue is capped at 100 ms.
+clock and base time. The bridge [corrects impossibly new timestamps](notes/audio-clock-characterization.md)
+and reports capture latency to the program. The 100 ms queue drops audio
+more than 20 ms late relative to that latency.
 Every PipeWire capture stream, including the meter, joins `pipewire.dummy` through
 `stream-properties`; the system driver owns scheduling without device-name rules.
 Hotplug rebuilds only that independent bridge,

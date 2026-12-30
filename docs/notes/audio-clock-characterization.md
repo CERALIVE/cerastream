@@ -110,11 +110,29 @@ modules instead of copying their topology or exporting a test-only API.
 The 100/20/10 ms interaudio buffer/latency/period candidate still delivered a
 1030 ms old first sample in the same harness. Its source applies the smaller
 bound only at start, without clearing already retained pre-roll, and rewrites
-capture PTS. The selected appsink/appsrc alternative preserves capture PTS on a
+capture PTS. The selected appsink/appsrc alternative preserves plausible capture PTS on a
 shared system monotonic clock and base time, caps the program queue at 100 ms,
-and drops samples older than 20 ms at its output. Weak receiver references keep
+and drops samples over 20 ms beyond capture latency at its output. Weak receiver references keep
 capture teardown independent. The ALSA source, open budget, silence recovery
 and signed pad-offset delay are unchanged.
+
+## PipeWire program timestamps [EXISTS, host only]
+
+Before PipeWire fix `718675fc4ed1`, a sample count subtracted from nanoseconds
+could date the start of a whole packet almost at delivery. Only for native
+PipeWire audio less than half a packet old, subtract the capture delay from
+the original timestamp. Never use callback time as the replacement timestamp.
+Read packet length from normalized PCM and delay from the live latency query.
+Allow at least one packet. The program appsrc reports the delay so the switch
+schedules both pads on the same timeline and the mixer can wait for capture.
+
+The query does not say whether an asynchronous cycle is included. On the
+image's matched 1.4.2 stack only, assume `pipewire.dummy` means asynchronous
+and add one packet to the report. Ungrouped synchronous inputs and 1.6.x
+with `4dccddd56439` need no addition. A backport under the same version,
+a mixed plugin and library, or a different link policy cannot be identified
+reliably this way. C2 checks native delivery and program latency. The four
+simulations do not qualify physical inputs.
 
 ## Summary from the former README
 
