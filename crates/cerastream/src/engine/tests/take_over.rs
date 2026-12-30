@@ -96,7 +96,12 @@ fn every_stored_name_follows_a_renumbered_camera() {
         inner.intent.on_operator_start(request("a-cam"));
         let generation = inner.counter;
         let restore = &mut inner.intent;
-        restore.set_pending_rate_restore(request("a-cam"), generation, "a-cam".into());
+        restore.set_pending_rate_restore(
+            request("a-cam"),
+            generation,
+            "a-cam".into(),
+            Instant::now(),
+        );
     }
     matrix.engine.force_known_good(request("a-cam"));
     matrix.registry(vec![second()]);

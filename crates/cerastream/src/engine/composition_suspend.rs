@@ -364,6 +364,20 @@ impl Inner {
     }
 }
 
+// The planner uses the later open for the dwell. Admission compares both
+// opens so a new attachment cannot spend the preceding one's dwell.
+pub(super) fn layout_opens(inner: &Inner) -> Option<(Instant, Option<Instant>)> {
+    let session = inner.session.as_ref()?;
+    let params = inner.recovery_params()?;
+    let main = inner.layout_main(params)?;
+    let inset = &params.composition.as_ref()?.secondary_input_id;
+    if session.cameras.is_lost(inset) || session.cameras.stands_in(main) {
+        return None;
+    }
+    let times = &session.rebind.as_ref()?.committed_at;
+    Some((*times.get(main)?, times.get(inset).copied()))
+}
+
 fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
     let composition_intended = inner
         .recovery_params()
@@ -390,19 +404,9 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .composition
         .as_ref()
         .and_then(super::composition::CompositionSession::down_since);
-    // Without its secondary the layout cannot be built, and an attempt would be wasted.
-    let primary_committed_at = inner.recovery_params().and_then(|params| {
-        let main = inner.layout_main(params)?;
-        let inset = &params.composition.as_ref()?.secondary_input_id;
-        if session.cameras.is_lost(inset) || session.cameras.stands_in(main) {
-            return None;
-        }
-        let times = &session.rebind.as_ref()?.committed_at;
-        let since = *times.get(main)?;
-        // An inset opened with the graph shares its clock. One rejoining
-        // later must earn its own dwell before the layout can resume.
-        Some(times.get(inset).map_or(since, |&at| since.max(at)))
-    });
+    // An inset opened with the graph shares the main camera's clock.
+    let primary_committed_at =
+        layout_opens(inner).map(|(main, inset)| inset.map_or(main, |at| main.max(at)));
     SuspendSnapshot {
         composition_intended,
         in_composition_mode,

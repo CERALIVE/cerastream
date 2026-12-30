@@ -161,11 +161,15 @@ session's. `engine/internal_transition.rs` is a second transaction type beside
 
 The three producers:
 
-Before teardown, a queued layout suspension must still match the same
-primary loss. A queued quality adaptation must still match the same automatic
-cut to the backup. A return cancels old work even if the camera drops again:
-the new loss gets its own grace or dwell. Recovery from a failed Restore
-does not wait for another automatic cut.
+Before teardown, compare the event that earned the queued work with the
+current graph. A layout suspension needs the same primary loss, passthrough
+suspension the same latched source failure, and quality adaptation the
+same automatic cut to a working backup. A layout return needs both original
+opens. Passthrough and rate returns need the same returning open. A second
+loss or a new open invalidates the old wait, even under the same camera ID.
+Discarding a request does not spend a return attempt or start slow retry.
+The new open earns its own dwell. Recovery from safe harbor still requires
+the corresponding suspension, not a new quality cut.
 
 - **Composition** (`capture_rebind.rs::fault_composition` + `composition_suspend.rs`).
   A vanish, an attributed primary-leg bus error, and a genuine compositor-origin

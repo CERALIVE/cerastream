@@ -173,6 +173,29 @@ async fn matrix_stale_restore_can_restore_after_camera_rejoins() {
     matrix.engine.stop(None).await.expect("cleanup");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_cannot_spend_the_dwell_of_a_previous_open() {
+    let (mut matrix, primary, backup) = adapted_backup().await;
+    matrix.registry(vec![primary.clone(), backup.clone()]);
+    queue_restore(&matrix);
+    let original = session_id(&matrix);
+    matrix.registry(vec![backup.clone()]);
+    matrix.registry(vec![primary, backup]);
+    plan_successful_restore(&matrix);
+    let engine = Arc::clone(&matrix.engine);
+    let handle = tokio::runtime::Handle::current();
+    assert!(engine.internal_transition_tick(&handle));
+    matrix.await_transition().await;
+    assert_eq!(session_id(&matrix), original);
+    assert!(!engine.inner.lock().rate_adapt_restore_pending);
+    matrix.checkpoint(CaptureState::Normal, "b-cam", &[]);
+    queue_restore(&matrix);
+    assert!(engine.internal_transition_tick(&handle));
+    matrix.await_transition().await;
+    matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
+    engine.stop(None).await.unwrap();
+}
+
 fn plan_successful_restore(matrix: &Matrix) {
     let intended = matrix.engine.inner.lock().intent.intended.clone().unwrap();
     matrix.internal_factory(Arc::new(Mutex::new(vec![Ok(intended)])));

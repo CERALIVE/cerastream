@@ -220,7 +220,7 @@ pub(crate) struct InternalRequest {
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
     backup_recovery: bool,
-    pub(super) loss_since: Option<std::time::Instant>,
+    pub(super) trigger: Option<super::internal_transition::Trigger>,
     pub(super) restore_input_id: Option<String>,
 }
 
@@ -397,7 +397,7 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: false,
-            loss_since: None,
+            trigger: None,
             restore_input_id: None,
         })
     }
@@ -409,7 +409,9 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: true,
-            loss_since: None,
+            trigger: Some(super::internal_transition::Trigger::Harbor(
+                SuspensionKind::RateAdapted,
+            )),
             restore_input_id: None,
         });
     }
@@ -419,13 +421,14 @@ impl IntentState {
         projection: StartParams,
         generation: u64,
         input_id: String,
+        since: std::time::Instant,
     ) {
         self.pending = Some(InternalRequest {
             kind: TransitionKind::Restore,
             projection,
             generation,
             backup_recovery: false,
-            loss_since: None,
+            trigger: Some(super::internal_transition::Trigger::Return(since, None)),
             restore_input_id: Some(input_id),
         });
     }
