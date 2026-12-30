@@ -27,7 +27,16 @@ const BRIGHT: u8 = 200;
 /// Darker than anything a camera sends.
 const BLACK: u8 = 45;
 /// The box of a layout. GStreamer's own compositor knows no presets, and would draw one camera over the other.
-const INSET: [(&str, i32); 4] = [("xpos", 640), ("ypos", 0), ("width", 160), ("height", 90)];
+fn inset_box() -> [(&'static str, i32); 4] {
+    // Before the inset draws, its background must be outside the main mark.
+    let x = if WIDE.load(Ordering::SeqCst) {
+        960
+    } else {
+        640
+    };
+    [("xpos", x), ("ypos", 0), ("width", 160), ("height", 90)]
+}
+static WIDE: AtomicBool = AtomicBool::new(false);
 /// A picture repeats when a slower camera is on air, but never that often while its camera sends new ones.
 const REPEATS: usize = 10;
 
@@ -372,7 +381,7 @@ fn goes_out(pad: &gst::Pad, buffer: &gst::BufferRef, boxed: &AtomicBool) -> Opti
         .is_some_and(|pad| pad.pad_flags().contains(gst::PadFlags::EOS));
     // Sample the fixture's fixed box, not four live properties of a pad
     // that may still have the compositor's -1 size while it is attaching.
-    let inset = inset.map(|_| read(&frame, INSET.map(|(_, value)| value)));
+    let inset = inset.map(|_| read(&frame, inset_box().map(|(_, value)| value)));
     let inset = inset.filter(|own| !matches!(own, Mark::Plain));
     let is_drawn = inset.is_some() || !is_layout;
     let was_drawn = boxed.fetch_or(is_drawn, Ordering::SeqCst);
@@ -435,7 +444,7 @@ mod tracer {
 
         fn element_add_pad(&self, _: u64, element: &gst::Element, pad: &gst::Pad) {
             if element.type_().name() == "GstCompositor" && pad.name() == "sink_1" {
-                for (name, value) in INSET {
+                for (name, value) in inset_box() {
                     pad.set_property(name, value);
                 }
                 pad.set_property("zorder", 1_u32);
@@ -488,7 +497,7 @@ pub(super) fn regions(caps: &gst::CapsRef, buffer: &gst::BufferRef) -> (Look, [O
         _ => panic!("unreadable region {rect:?}"),
     };
     let (main, a) = region([0, 0, 1280, 720], false);
-    let (inset, b) = region(INSET.map(|(_, v)| v), true);
+    let (inset, b) = region(inset_box().map(|(_, v)| v), true);
     (Look { main, inset }, [a, b])
 }
 
@@ -526,6 +535,10 @@ pub(super) fn picture(caps: &gst::CapsRef, buffer: &gst::BufferRef) -> Option<(u
 
 /// The simulated `cameras` draw their number and their count from now on, each in the sizes it has.
 pub(super) fn watch(cameras: &[(usize, (u32, u32))]) {
+    WIDE.store(
+        cameras.iter().any(|(_, (w, _))| *w == 1920),
+        Ordering::SeqCst,
+    );
     std::thread::scope(|scope| {
         for &(at, size) in cameras {
             scope.spawn(move || {
