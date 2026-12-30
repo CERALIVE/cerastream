@@ -405,6 +405,29 @@ mod tests {
         );
     }
 
+    // Telemetry runs outside the engine lock. It must respect the publication
+    // order too, or it can split a config-change result from its program status.
+    #[test]
+    fn independent_telemetry_uses_the_publication_order() {
+        let bus = EventBus::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let record = Rc::clone(&seen);
+        hook(move |point, bus| {
+            if point == Point::NumberedNotSent {
+                record
+                    .borrow_mut()
+                    .push(bus.inner.lifecycle.try_lock().is_err());
+            }
+        });
+        bus.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: 4000,
+            max_bitrate: 6000,
+        });
+        unhook();
+        assert_eq!(*seen.borrow(), [true]);
+    }
+
     /// Architecture guard, not a delivery proof: a must-deliver frame is numbered and
     /// sent in one step of the publication order, so no join or lag mark can take
     /// that lock between its number and its send.

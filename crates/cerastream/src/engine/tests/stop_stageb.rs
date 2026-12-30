@@ -101,6 +101,22 @@ impl LiveLayout {
         }
     }
 
+    fn playing_program(&self) -> gst::Pipeline {
+        use crate::engine::launch_watch;
+
+        let pipeline = launch_watch::pipeline();
+        {
+            let mut inner = self.engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session.pipeline = pipeline.clone();
+            session.picture.graph = launch_watch::watch(&pipeline).unwrap();
+            session.liveness = Arc::new(FrameLiveness::new(u64::MAX, 0));
+            session.liveness.record(0);
+        }
+        pipeline.set_state(gst::State::Playing).unwrap();
+        pipeline
+    }
+
     fn change(&self, attempt: &str, config: &CompositionConfig) -> Value {
         json!({"stream_id":self.stream,"attempt_id":attempt,"composition":config})
     }
@@ -265,6 +281,108 @@ async fn stageb_a_stop_before_the_install_writes_nothing_more() {
     assert_end(end.last().unwrap(), &live.stream, "released", "client");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_a_live_layout_publishes_the_program_right_after_applied() {
+    let live = LiveLayout::new(2_000);
+    let mut apply = Peer::connect(&live.server).await;
+    let pipeline = live.playing_program();
+    let mut events = live.engine.bus.get().unwrap().subscribe();
+    let reply = apply
+        .call("change-config", live.change("layout", &live.next))
+        .await;
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_terminal(&reply["result"], "applied", None);
+    let frames: Vec<_> = (0..events.len())
+        .map(|_| json!(events.try_recv().unwrap().params))
+        .collect();
+    let ends = terminals(&frames, "layout");
+    assert_eq!(ends.len(), 1, "{frames:?}");
+    assert_terminal(ends[0], "applied", None);
+    let [.., result, status] = frames.as_slice() else {
+        panic!("{frames:?}")
+    };
+    assert_eq!(result, ends[0], "{frames:?}");
+    assert_eq!(status["type"], "status");
+    assert_eq!(status["state"], "streaming");
+    assert!(status.get("attempt_id").is_none());
+    assert_eq!(status["active_encode"]["resolution"], "640x480");
+    assert_eq!(status["active_encode"]["pipeline_playing"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stageb_program_eos_after_layout_install_keeps_applied_without_a_refresh() {
+    use crate::engine::bus_loop;
+    use crate::engine::capture_rebind::bus_error::CaptureErrorRouter;
+
+    let live = LiveLayout::new(2_000);
+    let mut apply = Peer::connect(&live.server).await;
+    let pipeline = live.playing_program();
+    let bus = live.engine.bus.get().unwrap().clone();
+    let mut events = bus.subscribe();
+    let (entered, installed) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    INSTALLED_HELD
+        .lock()
+        .push((live.element.clone(), (entered, wait)));
+    apply
+        .send("change-config", live.change("layout", &live.next))
+        .await;
+    timeout(BOUND, installed).await.unwrap().unwrap();
+
+    // Post through Program, not directly to its bus: EOS ends this exact graph
+    // while its cached state and last send still look healthy.
+    let native = pipeline.bus().unwrap();
+    let router = CaptureErrorRouter::new(Arc::clone(&live.engine.inner), native.clone());
+    pipeline
+        .post_message(gst::message::Eos::builder().src(&pipeline).build())
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = tokio::task::spawn_blocking(move || {
+        bus_loop(
+            native,
+            Some(bus),
+            StreamingLevelTap::default(),
+            router,
+            worker_stop,
+        );
+    });
+    let before = timeout(BOUND, async {
+        let mut frames = Vec::new();
+        loop {
+            let event = events.recv().await.unwrap();
+            frames.push(json!(event.params));
+            if matches!(
+                event.params,
+                Event::Status {
+                    state: StreamState::Idle,
+                    ..
+                }
+            ) {
+                return frames;
+            }
+        }
+    })
+    .await;
+    stop.store(true, Ordering::Release);
+    resume.send(()).unwrap();
+    let reply = apply.next_with_timeout(BOUND).await;
+    worker.await.unwrap();
+    pipeline.set_state(gst::State::Null).unwrap();
+    let mut frames = before.expect("the bus worker published Idle before the layout resumed");
+    while !events.is_empty() {
+        frames.push(json!(events.try_recv().unwrap().params));
+    }
+    assert_terminal(&reply["result"], "applied", None);
+    let [applying, idle, applied] = frames.as_slice() else {
+        panic!("{frames:?}")
+    };
+    assert_eq!(applying["phase"], "applying");
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(applied["attempt_id"], "layout");
+    assert_terminal(applied, "applied", None);
+}
+
 /// B-P5: an Apply installed before the Stop stays applied, and the Stop's
 /// acceptance announces the installed terminal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -275,6 +393,7 @@ async fn stageb_an_installed_layout_outlives_a_later_stop() {
     let mut stop = Peer::connect(&live.server).await;
     let mut changes = Peer::connect(&live.server).await;
     subscribe(&mut changes, json!({"topics":["config-change"]})).await;
+    let mut ordinary = live.engine.bus.get().unwrap().subscribe();
     let (entered, at_install) = oneshot::channel();
     let (resume, wait) = mpsc::channel();
     INSTALLED_HELD
@@ -309,6 +428,16 @@ async fn stageb_an_installed_layout_outlives_a_later_stop() {
     assert!(live.wrote(&live.next) && !live.wrote(&live.current));
     let end = frames_until(&live.engine, &mut observer, vacant).await;
     assert_end(end.last().unwrap(), &live.stream, "released", "operator");
+    let frames: Vec<_> = (0..ordinary.len())
+        .map(|_| json!(ordinary.try_recv().unwrap().params))
+        .collect();
+    let applied = frames.iter().position(|f| f["phase"] == "applied").unwrap();
+    assert!(
+        !frames[applied + 1..]
+            .iter()
+            .any(|f| f["state"] == "streaming"),
+        "{frames:?}"
+    );
 }
 
 /// The watchdog's lifecycle-holder rule through a real change. Held right after
@@ -673,7 +802,7 @@ async fn stageb_an_unwound_announcement_keeps_the_installed_verdict() {
     let mut apply = Peer::connect(&server).await;
     let stream = start_scoped(&mut apply).await;
     let mut changes = Peer::connect(&server).await;
-    subscribe(&mut changes, json!({"topics":["config-change"]})).await;
+    subscribe(&mut changes, json!({"topics":["config-change", "status"]})).await;
     CHANGE_PANIC
         .lock()
         .push((Arc::as_ptr(&engine) as usize, "announce"));
@@ -701,6 +830,13 @@ async fn stageb_an_unwound_announcement_keeps_the_installed_verdict() {
     let published = terminals(&frames, "unwound");
     assert_eq!(published.len(), 1, "{frames:?}");
     assert_terminal(published[0], "applied", None);
+    let [.., result, status, _marker] = frames.as_slice() else {
+        panic!("{frames:?}")
+    };
+    assert_eq!(result, published[0], "{frames:?}");
+    assert_eq!(status["type"], "status");
+    assert_eq!(status["attempt_id"], stream);
+    assert!(status["active_encode"].is_object());
     assert_eq!(marked["result"]["phase"], "applied", "{marked}");
 }
 
