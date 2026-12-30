@@ -501,6 +501,14 @@ impl Engine {
 
     // A temporary on-air backup must not inherit the primary's capture preset.
     fn capture_mode_owner(&self, params: &StartParams) -> Option<String> {
+        let (main, owner) = {
+            let rebuild = &self.inner.lock().rebuild;
+            (rebuild.layout_primary.clone(), rebuild.mode_owner.clone())
+        };
+        // The inset covers for the lost main camera of a layout. What is set stays that one's.
+        if main.is_some() {
+            return main;
+        }
         // The original oriented camera already has its own bound preset.
         // A manual pick followed by Apply must resolve the actual on-air input.
         if params.orientation_owner.is_some() {
@@ -509,12 +517,7 @@ impl Engine {
                 .clone()
                 .or_else(|| self.selected_capture_device(params).map(|d| d.id));
         }
-        self.inner
-            .lock()
-            .rebuild
-            .mode_owner
-            .clone()
-            .or_else(|| params.input_id.clone())
+        owner.or_else(|| params.input_id.clone())
     }
 
     fn rebind_after_splice(

@@ -187,6 +187,17 @@ the corresponding suspension, not a new quality cut.
   primary itself: only a rejoin times its return and moves the stored layout to
   a new number. If a rollback finds only the inset missing, the primary opens
   normally and the inset rejoins.
+  The secondary covers in its own best mode, not in the format of the primary.
+  `StartParams::format_owner` holds the stable identity of the camera that
+  `input_mode` and `pipeline` were chosen for, and `resolve_input_kind_in_mode`
+  ignores them for any other camera. Start and `change-config` set the owner,
+  `switch-input` keeps it. It never crosses the wire. Without one, as with an
+  automatic source, the format applies as before.
+  If the stand-in is refused, the same settings run once more with no camera
+  open (`Rebuild::device_free`). That black graph keeps every place, asks for no
+  other stand-in, and each camera's own rejoin tries it again on the slow lane.
+  A passthrough stand-in does the same. `automatic change refused:` logs each
+  distinct reason once.
   A third camera that gets the lost primary's number takes its place, by design: the
   layout resumes with it, and the old primary, back under another number, stays off air
   ([§10](../notes/capture-leg-resilience.md#dedupe-and-re-promotion-dwell)).
@@ -199,8 +210,10 @@ the corresponding suspension, not a new quality cut.
   counts toward `MAX_RESUME_ATTEMPTS` (3). At the threshold, send one notice
   and require 30 stable seconds before another return. Resume uses the named main camera or the retained
   main place for Auto. A program resize keeps the ordered pair. Picking the
-  inset as main during the wait swaps roles. Losing only the secondary degrades it
-  alone and reports `degraded` (a matrix finding; it reported `normal`).
+  inset as main during the wait swaps roles. After `switch-input` the new main
+  opens like an inset, in its own best mode, because what is set was chosen for
+  the other camera. A pick by `change-config` asks it for exactly what is set.
+  Losing only the secondary degrades it alone and reports `degraded` (a matrix finding; it reported `normal`).
 - **Passthrough** (`passthrough_suspend.rs`). Source elements carry
   `passthrough:<input_id>:<n>` names (mux and appsink do not), so a failure is
   attributable; `bus_error.rs` now routes the non-composition arm with the real

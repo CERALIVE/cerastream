@@ -544,6 +544,50 @@ async fn auto_transcode_on_resume_is_a_failed_internal_attempt_not_a_success() {
     engine.stop(None).await.expect("cleanup");
 }
 
+/// The camera of a passthrough stream is unplugged, and the stream that stands in for it is refused. It
+/// is asked for once: after that one black graph waits for the cameras.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_stand_in_for_passthrough_is_not_built_again_and_again() {
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&builds);
+    engine.set_test_session_factory(Arc::new(move || {
+        // Black works, and a camera is refused each time.
+        let session = match observed.fetch_add(1, Ordering::SeqCst) {
+            0 => passthrough(),
+            at if at % 2 == 1 => {
+                return Err(cerastream_ipc::error::EngineError::ParamsInvalid(
+                    "input-format-unsupported".into(),
+                ))
+            }
+            _ => suspended(None),
+        };
+        session.produced.store(2, Ordering::SeqCst);
+        session.picture.emit(2);
+        session.liveness.record(1);
+        session.liveness.record(2);
+        Ok(session)
+    }));
+    engine.start(params(VideoPassthrough::On)).await.unwrap();
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
+    for error in ["UVC device disconnected", "Internal data stream error."] {
+        assert!(router
+            .route(Some(named_source().upcast_ref()), error)
+            .is_none());
+    }
+    let handle = tokio::runtime::Handle::current();
+    assert!(engine.internal_transition_tick(&handle));
+    wait_for_build(&engine, &builds, 3).await;
+    for seconds in 1..=8 {
+        engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(40 * seconds));
+        assert!(!engine.internal_transition_tick(&handle));
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 3);
+    let intent = engine.inner.lock().intent.projection_kind();
+    assert_eq!(intent, Some(TransitionKind::Suspend));
+    engine.stop(None).await.unwrap();
+}
+
 async fn wait_for_build(engine: &Engine, builds: &AtomicUsize, count: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {

@@ -295,6 +295,10 @@ fn draw_pair(info: &gst_video::VideoInfo, mark: usize, high: Option<usize>) -> g
                 let bit = high >> (y * ROWS / height * COLUMNS + column) & 1;
                 dots.fill(if bit == 1 { BRIGHT } else { DARK });
             }
+            // The box of a layout covers this corner. Until it has a picture it must look empty.
+            if y < 90 {
+                line[width / 2..][..160].fill(DARK.midpoint(BRIGHT));
+            }
         }
     }
     for plane in [1, 2] {

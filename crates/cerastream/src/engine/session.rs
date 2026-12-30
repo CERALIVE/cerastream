@@ -72,6 +72,7 @@ pub(crate) fn resolve_overrides(params: &StartParams) -> Result<Overrides, Engin
     Ok(Overrides {
         resolution,
         framerate,
+        format_owner: params.format_owner.clone(),
         ..Default::default()
     })
 }

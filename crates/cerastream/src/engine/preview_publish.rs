@@ -1009,6 +1009,7 @@ mod tests {
         let params = StartParams {
             source_orientation: None,
             orientation_owner: None,
+            format_owner: None,
             locked_size: None,
             picture_shape: None,
             pipeline: "libuvch264".to_string(),

@@ -39,10 +39,21 @@ async fn moving_the_inset_does_not_cancel_the_return() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_manual_switch_swaps_the_waiting_layout_even_after_a_refusal() {
-    if !isolated() {
-        return;
+async fn a_manual_switch_swaps_the_waiting_layout() {
+    if isolated() {
+        a_switch_swaps_the_waiting_layout(false).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_switch_swaps_the_waiting_layout_even_after_a_refusal() {
+    if isolated() {
+        a_switch_swaps_the_waiting_layout(true).await;
+    }
+}
+
+/// The change that is refused builds the stream again. The switch alone does not.
+async fn a_switch_swaps_the_waiting_layout(is_refused_after: bool) {
     let fixture = Fixture::new();
     let choice = json!({"resolution":"1280x720","failover_rate_policy":"retime"});
     let (engine, both) = lost_beside(&fixture, &[(1280, 720)], (1280, 720), choice).await;
@@ -51,8 +62,10 @@ async fn a_manual_switch_swaps_the_waiting_layout_even_after_a_refusal() {
     let edit = json!({"composition":inset});
     assert_eq!(change(&engine, edit).await, ConfigChangePhase::Applied);
     switch(&engine, "rear").await;
-    let refused = change(&engine, json!({"input_mode":"uvc_h264"})).await;
-    assert_eq!(refused, ConfigChangePhase::Reverted);
+    if is_refused_after {
+        let refused = change(&engine, json!({"input_mode":"uvc_h264"})).await;
+        assert_eq!(refused, ConfigChangePhase::Reverted);
+    }
     assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
     assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
     let pending = engine.inner.lock().intent.pending.clone().unwrap();

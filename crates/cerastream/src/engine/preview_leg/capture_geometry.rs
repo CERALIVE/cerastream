@@ -67,7 +67,7 @@ struct Geometry {
 
 enum Apply {
     Pending,
-    Applied(Overrides, Option<(u32, u32)>),
+    Applied(Box<Overrides>, Option<(u32, u32)>),
     Discarded,
 }
 
@@ -160,7 +160,7 @@ impl CaptureGeometryStore {
             .and_then(crate::engine::output_size::pixels);
         let old_program = std::mem::replace(&mut current.program, program);
         if let Some((_, state @ Apply::Pending)) = current.apply.as_mut() {
-            *state = Apply::Applied(previous, old_program);
+            *state = Apply::Applied(Box::new(previous), old_program);
         }
     }
 
@@ -174,7 +174,7 @@ impl CaptureGeometryStore {
         }
         match std::mem::replace(state, Apply::Discarded) {
             Apply::Applied(previous, program) => {
-                current.value = previous;
+                current.value = *previous;
                 current.program = program;
                 true
             }

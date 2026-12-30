@@ -235,6 +235,8 @@ impl Engine {
         &self,
         params: &mut StartParams,
     ) -> Result<(), EngineError> {
+        let devices = self.present_devices();
+        params.format_owner = super::resolve::format_owner(params, &devices);
         if params.source_orientation.is_none() {
             return Ok(());
         }
@@ -249,7 +251,6 @@ impl Engine {
             params.source_orientation = None;
             return Ok(());
         }
-        let devices = self.present_devices();
         let device = devices
             .iter()
             .filter(|d| d.kind == cerastream_core::sources::DeviceKind::Video)

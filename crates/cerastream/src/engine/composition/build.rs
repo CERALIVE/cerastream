@@ -15,7 +15,7 @@ use super::{
     CompositionSession, COMPOSITOR_PIXEL_FORMAT, PRIMARY_PAD_INDEX, SECONDARY_PAD_INDEX,
     SECONDARY_PIXEL_FORMAT,
 };
-use crate::engine::capture::resolve::active_capture_kind;
+use crate::engine::capture::resolve::{active_capture_kind, is_for_another};
 use crate::engine::capture::source_mode::{at_any_rate, resolve_source_mode};
 use crate::engine::capture::{
     capture_input_codec_token, orientation, resolve_input_kind, CaptureIntent, CaptureLegBuild,
@@ -49,8 +49,10 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
-        let program = self.inner.lock().rebuild.program_output();
-        let source = primary_route.for_output(&selection.primary, program);
+        // One that the operator switched to has no mode chosen for it, so it opens like an inset.
+        let own_mode = self.inner.lock().rebuild.program_output()
+            || is_for_another(&resolved.requested, &selection.primary);
+        let source = primary_route.for_output(&selection.primary, own_mode);
         let (overrides, source_mode) = source.per_device(&selection.primary);
         let primary_build = source.with(&overrides);
         // The route pins the camera's identity, not its mode. Keep the stream

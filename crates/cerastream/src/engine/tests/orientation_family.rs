@@ -153,7 +153,7 @@ glib::wrapper! {
 }
 
 /// A camera that offers both directions in MJPEG and in H.264, its default format.
-fn dual_format(avc: [(u32, u32); 2]) -> DiscoveredDevice {
+pub(super) fn dual_format(avc: [(u32, u32); 2]) -> DiscoveredDevice {
     let rows = [(JPEG, BOTH), (AVC, avc)]
         .into_iter()
         .flat_map(|(media, sizes)| {
