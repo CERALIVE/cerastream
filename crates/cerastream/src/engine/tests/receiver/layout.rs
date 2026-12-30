@@ -91,7 +91,8 @@ async fn replacement(installed: bool) {
                 if pad.peer().as_ref() == Some(&old) {
                     return gst::PadProbeReturn::Ok;
                 }
-                if let Some(first) = frame.lock().take() {
+                let sender = frame.lock().take();
+                if let Some(first) = sender {
                     let _ = first.send(());
                 }
                 gst::PadProbeReturn::Drop
