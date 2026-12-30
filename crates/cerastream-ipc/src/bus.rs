@@ -26,7 +26,7 @@ use crate::start_attempt::StartAttemptId;
 use crate::stream_history::StreamHistoryPublisher;
 
 use lifecycle::Lifecycle;
-pub(crate) use order::{must_deliver, must_deliver_in, Numbering, Ring};
+pub(crate) use order::{must_deliver_in, Numbering, Ring};
 
 /// Default ring-buffer depth for the broadcast channel. Large enough that a
 /// briefly-slow subscriber resyncs instead of stalling; small enough to bound
@@ -56,9 +56,8 @@ struct Inner {
     floors: [AtomicU64; EventTopic::ALL.len()],
     /// Per topic, how many fences have been set.
     fences: [AtomicU64; EventTopic::ALL.len()],
-    /// The lifecycle projection, and the publication order: lifecycle frames and
-    /// must-deliver frames are numbered and sent under it, and a socket joins its
-    /// ring and marks a lag under it.
+    /// The lifecycle projection, and the publication order: all frames are numbered
+    /// and sent under it, and a socket joins its ring and marks a lag under it.
     lifecycle: Mutex<Option<Lifecycle>>,
     history: Mutex<Option<StreamHistoryPublisher>>,
     /// The settled cut a subscriber is given without waiting for the engine, with
@@ -183,18 +182,25 @@ impl EventBus {
     /// Publishing with no subscribers is a no-op success (the engine reports facts
     /// regardless of who is listening).
     pub fn publish(&self, event: Event) -> u64 {
-        if let Some(key) = event.lifecycle_key() {
-            let lifecycle = self.lifecycle();
-            let audience = match lifecycle.as_ref() {
-                Some(current) if (current.state, current.attempt.as_ref()) != key => {
-                    EventAudience::LegacyStatus
-                }
-                _ => EventAudience::Everyone,
-            };
-            return self.send(event, audience, false, false);
-        }
-        let _order = must_deliver(event.topic()).then(|| self.lifecycle());
-        self.send(event, EventAudience::Everyone, false, false)
+        self.publish_locked(&self.lifecycle(), event)
+    }
+
+    /// Two ordinary events in one publication order, without a lifecycle edge.
+    /// Even publishers outside the engine lock cannot send between them.
+    pub fn publish_pair(&self, first: Event, second: Event) {
+        let lifecycle = self.lifecycle();
+        self.publish_locked(&lifecycle, first);
+        self.publish_locked(&lifecycle, second);
+    }
+
+    fn publish_locked(&self, lifecycle: &Option<Lifecycle>, event: Event) -> u64 {
+        let audience = match (lifecycle, event.lifecycle_key()) {
+            (Some(current), Some(key)) if (current.state, current.attempt.as_ref()) != key => {
+                EventAudience::LegacyStatus
+            }
+            _ => EventAudience::Everyone,
+        };
+        self.send(event, audience, false, false)
     }
 }
 

@@ -1,6 +1,5 @@
-//! The publication order: frames are numbered and sent here, lifecycle and
-//! must-deliver ones under the lifecycle lock, and a socket joins its ring and
-//! marks a lag under that same lock.
+//! The publication order: all frames are numbered and sent here under
+//! the lifecycle lock. A socket joins its ring and marks a lag under the same lock.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -43,11 +42,6 @@ pub(crate) struct Joined {
     /// Every must-deliver frame numbered below this was sent before the join;
     /// every later one reaches `receiver`.
     pub(crate) numbering: Numbering,
-}
-
-/// A topic whose frames a client must not silently lose (r17 D6).
-pub(crate) fn must_deliver(topic: EventTopic) -> bool {
-    MUST_DELIVER.contains(&topic)
 }
 
 /// The must-deliver topics among `topics`, once each.

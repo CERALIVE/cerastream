@@ -68,31 +68,54 @@ impl<F: std::future::Future> std::future::Future for Unwinding<F> {
     }
 }
 
-fn publish_change(
-    bus: &std::sync::OnceLock<cerastream_ipc::EventBus>,
-    attempt: &str,
-    terminal: Terminal,
-) {
-    if let Some(bus) = bus.get() {
-        bus.publish(Event::config_change(
-            attempt,
-            terminal.phase,
-            terminal.reason,
-        ));
-    }
+enum Announcement {
+    Live,
+    Ending,
 }
 
 /// The one announcing section (r18 B2.4): publish the terminal the verdict
 /// owes, then mark it, in the caller's `inner` hold. A publish that unwinds
 /// leaves it owed, and nothing goes out twice.
-pub(super) fn announce_owed(
+fn announce_owed(
     bus: &std::sync::OnceLock<cerastream_ipc::EventBus>,
     inner: &mut Inner,
+    mode: Announcement,
 ) {
-    if let Some((attempt, terminal)) = inner.stop_ledger.change.owed() {
-        publish_change(bus, &attempt, terminal);
-        inner.stop_ledger.change.mark_announced();
+    let Some((attempt, terminal)) = inner.stop_ledger.change.owed() else {
+        return;
+    };
+    if let Some(bus) = bus.get() {
+        let result = Event::config_change(attempt, terminal.phase, terminal.reason);
+        let status = match (mode, terminal.phase) {
+            (Announcement::Live, ConfigChangePhase::Applied | ConfigChangePhase::Reverted)
+                if inner.state == StreamState::Streaming =>
+            {
+                inner.program_status()
+            }
+            _ => None,
+        };
+        publish_result(bus, inner, result, status);
     }
+    inner.stop_ledger.change.mark_announced();
+}
+
+fn publish_result(
+    bus: &cerastream_ipc::EventBus,
+    inner: &Inner,
+    result: Event,
+    status: Option<Event>,
+) {
+    if let (Some(session), Some(status)) = (&inner.session, status) {
+        // Program EOS is recorded at posting, even while the session still looks
+        // Playing. Sample native state before this lock, then order both sends
+        // against that post. A lost camera on a running graph is not an end.
+        let state = session.picture.graph.state.lock();
+        if !state.ended && !state.retired {
+            bus.publish_pair(result, status);
+            return;
+        }
+    }
+    bus.publish(result);
 }
 
 /// The last holder of a change's claim is gone: what its verdict owes goes
@@ -102,9 +125,9 @@ pub(super) fn release_change(
     inner: &mut Inner,
     attempt: &str,
 ) {
-    announce_owed(bus, inner);
-    if let Some(owed) = inner.stop_ledger.change.release(attempt) {
-        publish_change(bus, attempt, owed);
+    announce_owed(bus, inner, Announcement::Live);
+    if let (Some(bus), Some(owed)) = (bus.get(), inner.stop_ledger.change.release(attempt)) {
+        bus.publish(Event::config_change(attempt, owed.phase, owed.reason));
     }
 }
 
@@ -219,13 +242,21 @@ impl Engine {
         self.finish_change(inner, attempt, result)
     }
 
-    /// [`announce_owed`] on this engine's bus, in the caller's `inner` hold.
+    /// Stop can announce even an installed layout before it projects Stopping.
     pub(in crate::engine) fn announce_owed_locked(&self, inner: &mut Inner) {
+        self.announce_change(inner, Announcement::Ending);
+    }
+
+    pub(super) fn announce_live_change(&self, inner: &mut Inner) {
+        self.announce_change(inner, Announcement::Live);
+    }
+
+    fn announce_change(&self, inner: &mut Inner, mode: Announcement) {
         #[cfg(test)]
         if inner.stop_ledger.change.owed().is_some() {
             change_panic(self, "announce");
         }
-        announce_owed(&self.bus, inner);
+        announce_owed(&self.bus, inner, mode);
     }
 
     /// The reply for `attempt`'s final verdict, announcing what it still owes
@@ -245,7 +276,7 @@ impl Engine {
         if terminal == Terminal::stopped() {
             return self.stopped_exit(inner, attempt, terminal);
         }
-        self.announce_owed_locked(inner);
+        self.announce_live_change(inner);
         change_result(attempt, terminal, inner)
     }
 

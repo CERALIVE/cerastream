@@ -13,7 +13,7 @@ use crate::spool::{DiskSpool, DrainStep, SpoolBudget};
 
 use super::egress::EgressCtx;
 use super::encode::streaming_status;
-use super::{mark_chunk_discontinuous, Engine};
+use super::{mark_chunk_discontinuous, Engine, Inner};
 
 /// Cadence for the periodic liveness `Status` heartbeat
 /// ([`Engine::liveness_status_tick`]): 2 s, so a consumer observes the
@@ -314,10 +314,9 @@ impl Engine {
     /// resolved `active_encode` (with the monotonic `frames_emitted` counter and
     /// `pipeline_playing`), so a consumer can detect frame advancement across two
     /// consecutive reads without waiting for a reconnect/start edge. A no-op with
-    /// no active session; rate-limited to [`LIVENESS_HEARTBEAT_MS`]. Reads the
-    /// session under `inner` and publishes outside the lock — `active_encode()`'s
-    /// reads (the cached pipeline state and the relaxed liveness counter) are
-    /// non-blocking.
+    /// no active session; rate-limited to [`LIVENESS_HEARTBEAT_MS`].
+    /// Read and publish under the state lock. The pipeline state and liveness
+    /// counter reads are non-blocking.
     ///
     /// It is also where the program encoder's own restart/fault counters are
     /// polled (`engine::encoder_health`). That rides HERE rather than on a loop
@@ -326,7 +325,7 @@ impl Engine {
     /// carries them is built, so a heartbeat can never report a value older than
     /// its own tick. The read happens under `inner` alongside `active_encode()`'s
     /// existing element reads; the resulting warning is emitted after the lock is
-    /// released, the same shape the publish already uses.
+    /// released.
     pub fn liveness_status_tick(&self) {
         let now = self.now_ms();
         if now.saturating_sub(self.liveness_heartbeat_ms.load(Ordering::Relaxed))
@@ -336,13 +335,9 @@ impl Engine {
         }
         let (restart, subject) = {
             let mut inner = self.inner.lock();
-            if inner.quarantined()
-                || (inner.attempt_owner.is_some()
-                    && inner.state != cerastream_ipc::messages::StreamState::Streaming)
-            {
+            if !inner.can_report_program() {
                 return;
             }
-            let attempt_id = inner.attempt_id();
             let Some(session) = inner.session.as_mut() else {
                 return;
             };
@@ -352,16 +347,9 @@ impl Engine {
                 .encoder_health_subject()
                 .unwrap_or_default()
                 .to_string();
-            let active = Some(session.active.clone());
-            let profile = session.active_profile.clone();
-            let encode = session.active_encode();
-            let preview = session.preview_encoder_realized();
-            let audio = session.audio_report();
-            // The proof's template follows the encode this heartbeat publishes.
-            inner.refresh_live_proof(&encode);
-            self.publish(
-                streaming_status(active, profile, encode, preview, audio).with_attempt(attempt_id),
-            );
+            if let Some(status) = inner.program_status() {
+                self.publish(status);
+            }
             (restart, subject)
         };
         self.liveness_heartbeat_ms.store(now, Ordering::Relaxed);
@@ -376,5 +364,32 @@ impl Engine {
                 delta.kernel_faults_report(),
             );
         }
+    }
+}
+
+impl Inner {
+    fn can_report_program(&self) -> bool {
+        !self.quarantined()
+            && (self.attempt_owner.is_none()
+                || self.state == cerastream_ipc::messages::StreamState::Streaming)
+    }
+
+    pub(super) fn program_status(&self) -> Option<Event> {
+        if !self.can_report_program() {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        let encode = session.active_encode();
+        self.refresh_live_proof(&encode);
+        Some(
+            streaming_status(
+                Some(session.active.clone()),
+                session.active_profile.clone(),
+                encode,
+                session.preview_encoder_realized(),
+                session.audio_report(),
+            )
+            .with_attempt(self.attempt_id()),
+        )
     }
 }

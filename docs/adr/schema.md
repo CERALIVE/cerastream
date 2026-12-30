@@ -1615,6 +1615,8 @@ export const configChangeEventSchema = z.object({
                                           // a change whose own work unwound
 ```
 
+If the stream stays live, the engine publishes one full `status` with the current `active_encode` immediately after `applied` or `reverted` for ordinary subscribers.
+
 A level event carries `source`/`channels`/`rms_db`/`peak_db`/`floor_db` and omits
 `unavailable`; an `unavailable` event carries `unavailable: true` + `reason` and
 omits the level fields. The lease ownership FSM behind the topic — the acknowledged
