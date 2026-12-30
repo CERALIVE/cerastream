@@ -1324,7 +1324,9 @@ camera returns first, `StreamCameras::opened` follows it instead.
 A third camera covers until either eligible layout camera has been
 stable for three seconds. A main camera that reopened only at a backup
 size does not block the inset. Neither return replaces a working layout
-member with another single shot. A manual switch cancels that return.
+member with another single shot. Switch to the inset makes it main and keeps the
+previous main as the returning inset, just like Apply. Picking the main
+keeps the pair. A third camera or test picture cancels the return.
 While a switching graph covers the pair, keep the selector stamps and
 program picture count active. After each cut, supervision or Apply checks
 the new selection against its own cut before saving the single shot.

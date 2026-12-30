@@ -266,6 +266,21 @@ impl super::Inner {
         if self.intent.route_reserved {
             return Err(EngineError::AlreadyStreaming);
         }
+        // Resolve Auto before pick_live replaces the old camera places. A third
+        // camera or a test picture still leaves the layout.
+        let layout = self.intent.intended.as_ref().and_then(|base| {
+            if !self.covering_layout() {
+                return None;
+            }
+            let mut layout = base.composition.clone()?;
+            let main = self.layout_main(base)?;
+            if params.input_id == layout.secondary_input_id {
+                main.clone_into(&mut layout.secondary_input_id);
+            } else if params.input_id != main {
+                return None;
+            }
+            Some(layout)
+        });
         let session = self.session.as_mut().ok_or(EngineError::NotStreaming)?;
         // Passthrough and composition deliberately have no program switch;
         // each refuses this unrelated actuator with its own stable remedy.
@@ -315,13 +330,19 @@ impl super::Inner {
         // Only a committed choice supersedes an unfinished layout cut.
         // Stop can clear the return request without choosing a picture.
         let graph = &session.picture.graph;
-        if graph.state.lock().layout_revision.take().is_some() {
+        if layout.is_none() && graph.state.lock().layout_revision.take().is_some() {
             graph.finish();
             known_good.lock().forget_candidate();
         }
         let metrics = Arc::clone(&session.metrics);
         self.intent.on_switch_input(&params.input_id);
-        self.settle_deviation(None, 0);
+        let waiting = layout.map(|layout| {
+            if let Some(intended) = self.intent.intended.as_mut() {
+                intended.composition = Some(layout);
+            }
+            cerastream_ipc::events::TransitionKind::Suspend
+        });
+        self.settle_deviation(waiting, 0);
         self.report_suspension();
         Ok(metrics)
     }

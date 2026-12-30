@@ -308,9 +308,8 @@ impl IntentState {
         self.waiting_for_inset = false;
     }
 
-    /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any
-    /// composition — a manual source switch is a strictly simpler intent than
-    /// whatever composition the operator had configured.
+    /// Clear the old routing decision. After a switch within a waiting
+    /// pair, the caller restores the layout in its new order.
     pub(crate) fn on_switch_input(&mut self, input_id: &str) {
         self.camera_order = self.camera_order.wrapping_add(1);
         self.clear_transaction();
