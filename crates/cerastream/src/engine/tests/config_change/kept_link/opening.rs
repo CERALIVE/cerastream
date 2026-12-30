@@ -43,8 +43,10 @@ pub(super) fn stage(session: &Session) {
                 {
                     let data = b.map_readable().unwrap();
                     let n = data
-                        .chunks_exact(188)
-                        .filter(|p| pid(p) == first && pes(p))
+                        .as_chunks::<188>()
+                        .0
+                        .iter()
+                        .filter(|p| pid(*p) == first && pes(*p))
                         .count();
                     seen.fetch_add(n, Ordering::Release);
                 }
@@ -113,7 +115,10 @@ pub(super) fn maps(bytes: &[u8]) {
 pub(in crate::engine) fn ordered(bytes: &[u8], first: u16) {
     maps(bytes);
     let mut units = bytes
-        .chunks_exact(188)
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .map(|packet| &packet[..])
         .filter(|p| pes(p) && matches!(pid(p), 65 | 66))
         .map(pid);
     let count = units.by_ref().take_while(|&id| id == first).count();

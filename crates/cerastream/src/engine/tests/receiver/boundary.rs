@@ -43,6 +43,14 @@ fn absolute_clocks_are_converted_before_subtraction() {
     assert_eq!(decoded_ns(324_000_009, 324_000_008), 11_112);
 }
 
+fn picture_clock(b: &[u8], p: &[u8], stamp: u64) -> u64 {
+    assert!(TS - p.len() >= 12 && b[10] & 127 == 126 && b[11] == 0);
+    let pcr =
+        (u64::from(u32::from_be_bytes(b[6..10].try_into().unwrap())) << 1) | u64::from(b[10] >> 7);
+    assert_eq!(stamp.checked_sub(pcr), Some(11_250));
+    pcr
+}
+
 // Only a missing future witness can return None. Reject malformed bytes now;
 // never scan past a broken PES to find an easier keyframe or earlier end.
 pub(super) fn cut(raw: &[u8], floor: usize, fps: u64, size: &str, anchor: usize) -> Option<Cut> {
@@ -66,7 +74,7 @@ pub(super) fn cut(raw: &[u8], floor: usize, fps: u64, size: &str, anchor: usize)
     // An IDR can precede the first PCR in this cut. Keep every stamp until
     // that real epoch is known; never borrow a warmup or witness clock.
     let mut pts: Vec<u64> = Vec::new();
-    for (i, b) in raw.chunks_exact(TS).enumerate() {
+    for (i, b) in raw.as_chunks::<TS>().0.iter().enumerate() {
         let at = i * TS;
         let _context = PacketContext {
             raw,
@@ -86,13 +94,10 @@ pub(super) fn cut(raw: &[u8], floor: usize, fps: u64, size: &str, anchor: usize)
             assert!(first && flags == 0);
             assert!(unit.is_empty() || unit.len() == length);
             if pid == 0 {
-                assert_eq!(p, PAT)
-            } else {
-                map(p)
-            }
-            if pid == 0 {
+                assert_eq!(p, PAT);
                 assert_eq!(*start.get_or_insert(at), anchor);
             } else {
+                map(p);
                 assert!(pending_table || at == 0);
             }
             pending_table = pid == 0;
@@ -128,13 +133,7 @@ pub(super) fn cut(raw: &[u8], floor: usize, fps: u64, size: &str, anchor: usize)
             low = low.min(error);
             high = high.max(error);
             assert!(high.checked_sub(low).unwrap() <= 1, "drifting PTS at {at}");
-            let clock = (flags & 16 != 0).then(|| {
-                assert!(TS - p.len() >= 12 && b[10] & 127 == 126 && b[11] == 0);
-                let pcr = (u64::from(u32::from_be_bytes(b[6..10].try_into().unwrap())) << 1)
-                    | u64::from(b[10] >> 7);
-                assert_eq!(stamp.checked_sub(pcr), Some(11_250));
-                pcr
-            });
+            let clock = (flags & 16 != 0).then(|| picture_clock(b, p, stamp));
             if at < anchor {
                 warmup += 1;
             }

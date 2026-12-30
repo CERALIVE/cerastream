@@ -40,18 +40,12 @@ async fn returned_dual() {
     run(true, 0, false).await;
 }
 
-async fn run(adapted: bool, at: usize, odd: bool) {
-    if !isolated() {
-        return;
-    }
-
-    let fixture = Fixture::new();
+fn cameras(odd: bool, dual: bool) -> (DiscoveredDevice, DiscoveredDevice) {
     OWN.set(&[FULL]).unwrap();
     REAR.set(HD).unwrap();
     if odd {
         ODD.set((1920, 1080, 25)).unwrap();
     }
-    let dual = adapted && at == 0;
     if dual {
         drop(rig(&Fixture::new(), BOTH));
     } else {
@@ -59,9 +53,6 @@ async fn run(adapted: bool, at: usize, odd: bool) {
     }
     camera_pictures::TAGS.set(()).unwrap();
     camera_pictures::watch(&[(0, FULL), (1, HD)]);
-    let epoch = Instant::now();
-    let receiver = Receiver::measured();
-    let engine = Arc::new(fixture.routed_engine(AudioBackend::Alsa));
     let mut front = if dual {
         dual_format(BOTH)
     } else {
@@ -71,6 +62,52 @@ async fn run(adapted: bool, at: usize, odd: bool) {
         front.platform_hints = Default::default();
     }
     let rear = device("rear", "serial-B", &[HD]);
+    (front, rear)
+}
+
+fn check_history(
+    old: &evidence::Window,
+    new: &evidence::Window,
+    graphs: usize,
+    dual: bool,
+    adapted: bool,
+) {
+    assert!(old.range.end <= new.range.start);
+    // This fixture uses x264, not a hardware encoder with mutable dimensions.
+    assert!(old.generation < new.generation);
+    assert_eq!(
+        graphs,
+        if dual {
+            4
+        } else if adapted {
+            3
+        } else {
+            2
+        }
+    );
+    assert!(old.rows.last().unwrap().0 < new.rows[0].0);
+    camera_pictures::none_was_wrong().unwrap();
+    for i in 0..2 {
+        let sent = camera_pictures::sent(i);
+        eprintln!("total {i} {sent}");
+        assert!(
+            sent <= camera_pictures::LIMIT,
+            "INCONCLUSIVE exhausted unique pictures"
+        );
+    }
+}
+
+async fn run(adapted: bool, at: usize, odd: bool) {
+    if !isolated() {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let dual = adapted && at == 0;
+    let (front, rear) = cameras(odd, dual);
+    let epoch = Instant::now();
+    let receiver = Receiver::measured();
+    let engine = Arc::new(fixture.routed_engine(AudioBackend::Alsa));
     *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
     let mut choice = json!({
         "pipeline": if at == 1 { "usb_mjpeg" } else { "v4l_mjpeg" },
@@ -145,29 +182,7 @@ async fn run(adapted: bool, at: usize, odd: bool) {
     same_stream();
     let bytes = receiver.stop_and_finish(&engine, epoch).await;
 
-    assert!(old.range.end <= new.range.start);
-    // This fixture uses x264, not a hardware encoder with mutable dimensions.
-    assert!(old.generation < new.generation);
-    assert_eq!(
-        bytes.graphs(),
-        if dual {
-            4
-        } else if adapted {
-            3
-        } else {
-            2
-        }
-    );
-    assert!(old.rows.last().unwrap().0 < new.rows[0].0);
-    camera_pictures::none_was_wrong().unwrap();
-    for i in 0..2 {
-        let sent = camera_pictures::sent(i);
-        eprintln!("total {i} {sent}");
-        assert!(
-            sent <= camera_pictures::LIMIT,
-            "INCONCLUSIVE exhausted unique pictures"
-        );
-    }
+    check_history(&old, &new, bytes.graphs(), dual, adapted);
     for (window, size, fps) in [(&old, before, 30), (&new, after, rate)] {
         let selected = &bytes[window.range.clone()][window.cut.bytes.clone()];
         inspect(selected, window, (at, size, fps));

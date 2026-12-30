@@ -84,7 +84,7 @@ pub(super) fn packet<'a>(
 pub(in super::super) fn tables(raw: &[u8]) -> Option<usize> {
     assert_eq!(raw.len() % TS, 0);
     let mut continuity = [None; 4];
-    let mut packets = raw.chunks_exact(TS).enumerate();
+    let mut packets = raw.as_chunks::<TS>().0.iter().enumerate();
     while let Some((i, b)) = packets.next() {
         let at = i * TS;
         let _context = PacketContext {

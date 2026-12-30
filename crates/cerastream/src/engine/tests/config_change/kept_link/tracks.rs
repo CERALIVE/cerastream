@@ -109,7 +109,7 @@ pub(super) fn tracks(bytes: &[u8]) -> Vec<usize> {
     // away from encoder priming at each graph opening.
     for channel in [0, 2] {
         let mut tone = Vec::new();
-        for block in pcm.chunks_exact(4096) {
+        for block in pcm.as_chunks::<4096>().0 {
             let sample =
                 |i: usize| i16::from_le_bytes([block[i * 4 + channel], block[i * 4 + channel + 1]]);
             let crossings = (1..1024)
