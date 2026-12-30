@@ -171,7 +171,8 @@ The next graph goes on with it, also when a refused change is rolled back.
 | Another address, port, stream ID, latency, protocol or video codec | Closes first. Then the new graph connects. |
 | To or from an RTMP or SRT input | Closes too: such an input brings its own sound, so the sound in the stream changes. |
 | Lost, with reconnect retries left | None. The new graph runs without one, and its egress worker goes on with the same retries. |
-| Lost, with no retries left | The new graph dials once. If that fails, the reconnect stays spent and the watchdog restarts the engine. |
+| Permanently refused by the receiver during reconnect | The replacement stays disconnected and terminal. Neither Apply nor automatic recovery can restart retries. |
+| Lost, with no transient retries left | The new graph dials once. If that fails, the reconnect stays spent and the watchdog restarts the engine. |
 | Closed or lost between two graphs | The new graph dials. If the uplink fails that dial, the retries begin. |
 | Stop during the change, or a change that ends the stream | Closes in the slot that proves the release, before Stop answers. |
 
@@ -184,8 +185,9 @@ rate. A passthrough graph cannot, so the transport sends without a limit until l
 measured the camera. Otherwise a camera that returns after the black picture queued up for
 over a second.
 
-An ordinary Stop is unchanged. It still closes at once, and the receiver still drops what it
-has not played.
+On ordinary Stop, a peer with 200 ms of playout delay gets that time even if it
+acknowledges immediately. Playout and acknowledgments share the same 300 ms
+ceiling. Closing can still discard unplayed data.
 
 ### An outage during a live change
 

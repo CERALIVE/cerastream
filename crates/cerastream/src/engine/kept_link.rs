@@ -129,6 +129,8 @@ pub(super) fn is_outage(error: &TransportError) -> bool {
 struct Uplink {
     /// The graph had lost its connection. Otherwise a dial may still work.
     lost: bool,
+    /// Unlike exhaustion, a permanent refusal leaves the schedule inactive, not Failed.
+    refused: bool,
     /// The retries so far.
     episode: ReconnectEpisode,
 }
@@ -137,8 +139,12 @@ impl Uplink {
     /// `session` starts without a connection, and its egress worker goes on with the retries.
     fn carry_on(self, session: &mut Session) {
         session.reconnect = self.episode;
-        session.reconnect_request.store(true, Ordering::Release);
         session.egress.down.store(true, Ordering::Release);
+        if self.refused {
+            session.egress.terminal.store(true, Ordering::Release);
+            return;
+        }
+        session.reconnect_request.store(true, Ordering::Release);
         cerastream_core::jlog!(
             Info,
             "live change: the uplink is down; going on with its reconnect"
@@ -158,7 +164,13 @@ impl KnownUplink {
         let lost = !up && session.egress.down.load(Ordering::Acquire);
         // If retries were open but nothing is lost, the last one has just succeeded.
         if up || lost || episode.is_active() {
-            *self.0.lock() = Some(Uplink { lost, episode });
+            let refused = session.egress.terminal.load(Ordering::Acquire)
+                && episode.state() != ReconnectState::Failed;
+            *self.0.lock() = Some(Uplink {
+                lost,
+                refused,
+                episode,
+            });
         }
     }
 
