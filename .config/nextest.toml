@@ -129,6 +129,10 @@ test-group = "serial-integration"
 priority = 50
 retries = 0
 
+[[profile.ci.overrides]]
+filter = 'test(an_installed_inset_returns_after_loss_without_black)'
+success-output = "final"
+
 # This one passes in CI without its device comparison and says so. nextest hides the
 # output of passing tests, so ask for it (docs/agents/build.md, "Missing test dependencies").
 [[profile.ci.overrides]]
@@ -137,10 +141,6 @@ success-output = "final"
 
 [profile.ci.junit]
 path = "junit.xml"
-
-[[profile.ci.overrides]]
-filter = 'test(an_installed_inset_returns_after_loss_without_black)'
-success-output = "final"
 
 [[profile.ci.overrides]]
 filter = 'test(backup_format::receiver::) | test(camera_sequences::receiver_layout::) | test(camera_sequences::receiver_inset::)'

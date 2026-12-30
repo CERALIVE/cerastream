@@ -98,11 +98,101 @@ async fn while_waiting(case: During) {
         .unwrap()
         .unwrap();
     assert!(!worker.is_finished());
+    if case == During::Stop {
+        stop_while_waiting(&engine, worker).await;
+        return;
+    }
+    if case == During::Return {
+        let installed = Look {
+            main: Some(MAIN),
+            inset: Some(THIRD),
+        };
+        camera_pictures::expect(vec![(1, installed)]);
+        let released = Instant::now();
+        allow.store(true, Ordering::Release);
+        let applied = worker.await.unwrap();
+        println!("Inset release to Applied: {:?}", released.elapsed());
+        assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+        pad.remove_probe(probe);
+        camera_pictures::arrives(installed).await.unwrap();
+        camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+        GONE.lock().push("third".into());
+        stage.list();
+        engine.settled_rebind_tick();
+        camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+        GONE.lock().retain(|id| id != "third");
+        camera_pictures::expect(vec![(1, installed)]);
+        *engine.device_registry_guard() = registry_with_devices(rows);
+        stage.half_a_minute().await;
+        camera_pictures::arrives(installed).await.unwrap();
+        stage.stop().await.unwrap();
+        return;
+    }
+    interrupt(case, &mut stage, &pad).await;
+    let reply = tokio::time::timeout(Duration::from_secs(4), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_reason(case, started, &reply);
+    pad.remove_probe(probe);
+    assert_reverted(&engine, &reply, previous);
+    if case == During::Replacement {
+        let frames: Vec<_> = (0..events.len())
+            .map(|_| json!(events.try_recv().unwrap().params))
+            .collect();
+        assert_previous_status(&frames);
+        GONE.lock().retain(|id| id != "third");
+        let mut back = stage.rows();
+        back.push(device("third", "serial-C", sizes(THIRD)));
+        *engine.device_registry_guard() = registry_with_devices(back);
+        stage.half_a_minute().await;
+        assert_eq!(stage.viewers_see().await.unwrap(), Some(pair));
+        stage.is_undone(impossible()).await.unwrap();
+    }
+    stage.list();
+    stage.settle().await.unwrap();
+    let expected = match case {
+        During::Main | During::MainHub => Look::one(SECOND),
+        During::Previous | During::Hub => Look::one(MAIN),
+        _ => pair,
+    };
+    assert_eq!(stage.viewers_see().await.unwrap(), Some(expected));
+    stage.stop().await.unwrap();
+}
+
+fn assert_reverted(
+    engine: &Engine,
+    reply: &cerastream_ipc::messages::ChangeConfigResult,
+    previous: Option<CompositionConfig>,
+) {
+    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
+    assert!(
+        reply
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.contains("inset")),
+        "{reply:?}"
+    );
+    assert_eq!(
+        engine
+            .inner
+            .lock()
+            .intent
+            .intended
+            .as_ref()
+            .unwrap()
+            .composition,
+        previous
+    );
+    assert_eq!(engine.known_good_confirmed().unwrap().composition, previous);
+}
+
+async fn interrupt(case: During, stage: &mut Stage, pad: &gst::Pad) {
+    let engine = &stage.engine;
+    let mut rows = stage.rows();
+    rows.push(device("third", "serial-C", sizes(THIRD)));
     match case {
-        During::Stop => {
-            stop_while_waiting(&engine, worker).await;
-            return;
-        }
+        During::Stop | During::Return => unreachable!("handled by the caller"),
         During::Timeout => {}
         During::PostedError => {
             let tail = pad.peer().unwrap().parent_element().unwrap();
@@ -112,32 +202,6 @@ async fn while_waiting(case: During) {
                     .build(),
             )
             .unwrap();
-        }
-        During::Return => {
-            let installed = Look {
-                main: Some(MAIN),
-                inset: Some(THIRD),
-            };
-            camera_pictures::expect(vec![(1, installed)]);
-            let released = Instant::now();
-            allow.store(true, Ordering::Release);
-            let applied = worker.await.unwrap();
-            println!("Inset release to Applied: {:?}", released.elapsed());
-            assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
-            pad.remove_probe(probe);
-            camera_pictures::arrives(installed).await.unwrap();
-            camera_pictures::expect(vec![(1, Look::one(MAIN))]);
-            GONE.lock().push("third".into());
-            stage.list();
-            engine.settled_rebind_tick();
-            camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
-            GONE.lock().retain(|id| id != "third");
-            camera_pictures::expect(vec![(1, installed)]);
-            *engine.device_registry_guard() = registry_with_devices(rows);
-            stage.half_a_minute().await;
-            camera_pictures::arrives(installed).await.unwrap();
-            stage.stop().await.unwrap();
-            return;
         }
         During::Replacement => {
             // Concurrent Apply is refused until the first change settles.
@@ -164,54 +228,6 @@ async fn while_waiting(case: During) {
     // Publish one discovery snapshot, including simultaneous hub removals.
     rows.retain(|row| !GONE.lock().contains(&row.id));
     *engine.device_registry_guard() = registry_with_devices(rows);
-    let reply = tokio::time::timeout(Duration::from_secs(4), worker)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_reason(case, started, &reply);
-    pad.remove_probe(probe);
-    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
-    assert!(
-        reply
-            .reason
-            .as_deref()
-            .is_some_and(|why| why.contains("inset")),
-        "{reply:?}"
-    );
-    assert_eq!(
-        engine
-            .inner
-            .lock()
-            .intent
-            .intended
-            .as_ref()
-            .unwrap()
-            .composition,
-        previous
-    );
-    assert_eq!(engine.known_good_confirmed().unwrap().composition, previous);
-    if case == During::Replacement {
-        let frames: Vec<_> = (0..events.len())
-            .map(|_| json!(events.try_recv().unwrap().params))
-            .collect();
-        assert_previous_status(&frames);
-        GONE.lock().retain(|id| id != "third");
-        let mut back = stage.rows();
-        back.push(device("third", "serial-C", sizes(THIRD)));
-        *engine.device_registry_guard() = registry_with_devices(back);
-        stage.half_a_minute().await;
-        assert_eq!(stage.viewers_see().await.unwrap(), Some(pair));
-        stage.is_undone(impossible()).await.unwrap();
-    }
-    stage.list();
-    stage.settle().await.unwrap();
-    let expected = match case {
-        During::Main | During::MainHub => Look::one(SECOND),
-        During::Previous | During::Hub => Look::one(MAIN),
-        _ => pair,
-    };
-    assert_eq!(stage.viewers_see().await.unwrap(), Some(expected));
-    stage.stop().await.unwrap();
 }
 
 async fn stop_while_waiting(
