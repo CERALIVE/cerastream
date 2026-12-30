@@ -156,6 +156,12 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         .unwrap();
     assert_reason(case, started, &reply);
     assert_reverted(&engine, &reply, previous);
+    if matches!(
+        case,
+        During::Timeout | During::PostedError | During::Replacement
+    ) {
+        order::raises_no_alarm(&engine, &tail);
+    }
     if case == During::Replacement {
         let frames: Vec<_> = (0..events.len())
             .map(|_| json!(events.try_recv().unwrap().params))

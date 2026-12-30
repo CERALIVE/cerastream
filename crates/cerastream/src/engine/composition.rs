@@ -82,6 +82,8 @@ pub(super) struct CompositionSession {
     /// transition to a secondary-only stream (see `engine/composition_suspend.rs`).
     down_since: Option<Instant>,
     pub(super) incoming: Option<Incoming>,
+    /// The camera an inset change closed last. Its late errors concern nothing on air.
+    pub(super) closed: Option<String>,
     config: CompositionConfig,
     #[cfg(test)]
     pub(in crate::engine) property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
@@ -119,6 +121,7 @@ impl CompositionSession {
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
             incoming: None,
+            closed: None,
             config,
             #[cfg(test)]
             property_writes: None,
@@ -163,6 +166,7 @@ impl CompositionSession {
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
             incoming: None,
+            closed: None,
             config,
             property_writes: Some(property_writes),
         }

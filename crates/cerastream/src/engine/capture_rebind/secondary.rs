@@ -6,8 +6,8 @@ use crate::engine::capture::{
 };
 use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::composition::{
-    op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Incoming, Restoration,
-    SECONDARY_PAD_INDEX,
+    op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, CompositionSession,
+    Incoming, Restoration, SECONDARY_PAD_INDEX,
 };
 use crate::engine::held_devices::{another_camera, attachment_moved};
 use crate::engine::{authority::CutIn, config_change::ChangeClaim, Inner};
@@ -161,7 +161,7 @@ impl Engine {
 
 impl PreparedSecondary {
     pub(in crate::engine) fn plan(self, session: &Session) -> Result<SecondarySwap, ChangeFailure> {
-        if session.session_id != self.job.session_id || session.pipeline != self.job.pipeline {
+        if !runs(&self.job, session) {
             return Err(EngineError::NotStreaming.into());
         }
         let admitted = session
@@ -230,7 +230,13 @@ impl SecondarySwap {
         }
         let (elements, (tail, picture)) =
             leg.attach_with(&job.pipeline, |tail| Ok(HeldPush::first_picture(tail)))?;
-        expect_incoming(engine, Some(&job.device.id));
+        update_layout(engine, &job, |layout| {
+            layout.incoming = Some(Incoming {
+                id: job.device.id.clone(),
+                lost: false,
+                placed: false,
+            });
+        });
         let new = LiveSecondary {
             job,
             admitted,
@@ -250,15 +256,15 @@ impl SecondarySwap {
     }
 }
 
-fn expect_incoming(engine: &Engine, id: Option<&str>) {
+fn runs(job: &RebindJob, session: &Session) -> bool {
+    session.session_id == job.session_id && session.pipeline == job.pipeline
+}
+
+fn update_layout(engine: &Engine, job: &RebindJob, write: impl FnOnce(&mut CompositionSession)) {
     let mut inner = engine.inner.lock();
-    let layout = inner.session.as_mut().and_then(|s| s.composition.as_mut());
-    if let Some(layout) = layout {
-        layout.incoming = id.map(|id| Incoming {
-            id: id.to_owned(),
-            lost: false,
-            placed: false,
-        });
+    let session = inner.session.as_mut().filter(|s| runs(job, s));
+    if let Some(layout) = session.and_then(|s| s.composition.as_mut()) {
+        write(layout);
     }
 }
 
@@ -271,15 +277,15 @@ impl LiveSecondary {
         attempt: &str,
     ) -> Result<StagedSecondary, ChangeFailure> {
         let placed = self.wait_for_place(engine, attempt).and_then(|place| {
-            let sink = &place.sink;
-            let linked = self.fits(sink).then(|| self.tail.0.link(sink));
-            match linked {
-                Some(Ok(_)) => Ok(place),
-                other => Err(ChangeFailure {
-                    reason: format!("link replacement secondary: {other:?}"),
-                    restoration: self.give_back(engine, &place),
-                }),
+            let mut failure = refused("sends a format the layout refuses");
+            if self.fits(&place.sink) {
+                match self.tail.0.link(&place.sink) {
+                    Ok(_) => return Ok(place),
+                    Err(error) => failure.reason = format!("link replacement secondary: {error}"),
+                }
             }
+            failure.restoration = self.give_back(engine, &place);
+            Err(failure)
         });
         match placed {
             Ok(place) => Ok(StagedSecondary { new: self, place }),
@@ -325,7 +331,7 @@ impl LiveSecondary {
         if !inner.stop_ledger.change.is_open(attempt) || inner.quarantined() {
             return Err(EngineError::StartCancelled.into());
         }
-        let session = inner.session.as_mut().filter(|s| self.matches(s));
+        let session = inner.session.as_mut().filter(|s| runs(&self.job, s));
         let session = session.ok_or(EngineError::NotStreaming)?;
         let sink = session.leg_pad(&self.job.route_id).cloned();
         let layout = session.composition.as_mut();
@@ -367,10 +373,6 @@ impl LiveSecondary {
         caps.is_none_or(|caps| sink.query_accept_caps(&caps))
     }
 
-    fn matches(&self, session: &Session) -> bool {
-        session.session_id == self.job.session_id && session.pipeline == self.job.pipeline
-    }
-
     fn disappeared(&self, engine: &Engine) -> bool {
         let camera = &self.job.device;
         // A libuvc open hides its own node: its USB attachment tells whether it is there.
@@ -389,7 +391,7 @@ impl LiveSecondary {
         let _ = self.tail.0.unlink(&place.sink);
         if place.reused {
             let inner = engine.inner.lock();
-            let live = inner.session.as_ref().filter(|s| self.matches(s));
+            let live = inner.session.as_ref().filter(|s| runs(&self.job, s));
             if live.is_none_or(|s| s.leg_pad(&self.job.route_id).is_some()) {
                 return relink(place.old.as_ref().map(|old| &old.0), &place.sink);
             }
@@ -399,22 +401,32 @@ impl LiveSecondary {
     }
 
     fn discard(self, engine: &Engine) {
+        let Self {
+            job,
+            admitted,
+            elements,
+            tail,
+            ..
+        } = self;
         let mut edits = super::CameraEdits::default();
-        edits.discard(self.admitted, self.job.pipeline, self.elements);
+        edits.discard(admitted, job.pipeline.clone(), elements);
         edits.run(
             Some(&engine.kept_capture),
             Some((&engine.inner, CutIn::Layout)),
         );
         // A Stop leaves the close to its teardown, which a held push would stall.
-        drop(self.tail);
-        expect_incoming(engine, None);
+        drop(tail);
+        update_layout(engine, &job, |layout| {
+            layout.incoming = None;
+            layout.closed = Some(job.device.id.clone());
+        });
     }
 }
 
 impl StagedSecondary {
     /// The switch engine with the new camera in it, if its session is still live.
     pub(in crate::engine) fn admit(&self, session: &Session) -> Option<SwitchEngine> {
-        let live = self.new.matches(session) && session.composition.is_some();
+        let live = runs(&self.new.job, session) && session.composition.is_some();
         prepare_switch(session, &self.new.job).ok().filter(|_| live)
     }
 
@@ -452,7 +464,10 @@ impl StagedSecondary {
             elements,
         };
         record_attached(&mut notices, session, &job, leg, edits);
-        let new = session.composition.as_mut().and_then(|l| l.incoming.take());
+        let new = session.composition.as_mut().and_then(|layout| {
+            layout.closed = Some(job.route_id.clone());
+            layout.incoming.take()
+        });
         if new.is_some_and(|new| new.lost) {
             // It delivered a picture, so this is a loss like any other.
             tail.until_closed();

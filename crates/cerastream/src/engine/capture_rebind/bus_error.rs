@@ -522,10 +522,12 @@ impl CaptureErrorRouter {
             return None;
         }
         // The change that opened this camera answers for it.
-        let layout = session.composition.as_mut();
-        if let Some(new) = layout.and_then(|layout| layout.incoming.as_mut()) {
-            if leg.as_ref() == Some(&new.id) {
+        if let (Some(id), Some(layout)) = (&leg, session.composition.as_mut()) {
+            if let Some(new) = layout.incoming.as_mut().filter(|new| new.id == *id) {
                 new.lost = true;
+                return None;
+            }
+            if layout.closed.as_ref() == Some(id) {
                 return None;
             }
         }

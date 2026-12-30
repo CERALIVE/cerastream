@@ -141,6 +141,11 @@ async fn during_swap(fault: Fault) {
     };
     camera_pictures::arrives(pair).await.unwrap();
     let closes = rear_closes(&engine);
+    let rear = {
+        let inner = engine.inner.lock();
+        let mut legs = inner.session.as_ref().unwrap().legs.iter();
+        legs.find(|leg| leg.id == "rear").unwrap().elements[0].clone()
+    };
     let element = {
         let mut inner = engine.inner.lock();
         let layout = inner
@@ -232,7 +237,22 @@ async fn during_swap(fault: Fault) {
         assert_eq!(layout.secondary_input_id, "third");
     }
     assert_eq!(closes.load(Ordering::Acquire), 1, "rear closed once");
+    raises_no_alarm(&engine, &rear);
     stage.stop().await.unwrap();
+}
+
+/// The bus can read an error after the change closed the camera that raised it.
+pub(super) fn raises_no_alarm(engine: &Engine, closed: &gst::Element) {
+    let graph = {
+        let inner = engine.inner.lock();
+        inner.session.as_ref().unwrap().pipeline.bus().unwrap()
+    };
+    let router = crate::engine::capture_rebind::bus_error::CaptureErrorRouter::new(
+        Arc::clone(&engine.inner),
+        graph,
+    );
+    let events = router.route_events(Some(closed.upcast_ref()), "late camera error");
+    assert!(events.is_empty(), "{events:?}");
 }
 
 /// How often the previous inset's source leaves the program.

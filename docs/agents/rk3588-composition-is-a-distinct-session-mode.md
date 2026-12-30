@@ -78,6 +78,7 @@ pictures after the swap.
 Attribute an error by the camera that raised it, not by the pad it feeds. After
 launch, an error of a layout's camera or compositor goes to camera recovery. It
 does not end the program or suppress the status after `applied` or `reverted`.
+Ignore a late error from the camera an inset change closed last.
 Program EOS and other errors still do.
 
 An accepted live edit updates the whole layout in the pending Start or
