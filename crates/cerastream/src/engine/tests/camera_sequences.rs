@@ -2537,6 +2537,49 @@ async fn a_change_that_finds_no_camera_is_undone_and_either_one_comes_back() {
     }
 }
 
+/// The real compositor must show both fresh camera marks, not just two open legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_suspend_keeps_both_reopened_pictures_on_the_same_graph() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = Stage::start(2, true, false).await;
+    let pair = Look {
+        main: Some(MAIN),
+        inset: Some(SECOND),
+    };
+    camera_pictures::arrives(pair).await.unwrap();
+    let engine = Arc::clone(&stage.engine);
+    let pipeline = || {
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .pipeline
+            .clone()
+    };
+    let original = pipeline();
+    stage.unplug(MAIN);
+    composition_suspend_tick_at(
+        &mut engine.inner.lock(),
+        Instant::now() + Duration::from_secs(3),
+    );
+    assert_eq!(
+        engine.inner.lock().intent.pending.as_ref().unwrap().kind,
+        TransitionKind::Suspend
+    );
+    stage.plug_in(MAIN, false);
+    engine.settled_rebind_tick();
+    camera_pictures::arrives(pair).await.unwrap();
+    run_pending(&engine).await;
+    assert_eq!(pipeline(), original);
+    camera_pictures::arrives(pair).await.unwrap();
+    stage.stop().await.unwrap();
+}
+
 /// Both cameras of a layout are unplugged, and a third one covers for them until they are back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_third_camera_covers_for_both_cameras_of_a_layout() {

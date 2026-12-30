@@ -107,21 +107,30 @@ async fn delayed_loss(kind: TransitionKind) {
             if composed {
                 // The second pass replaces the inset's stale pad.
                 matrix.registry(vec![a, b.clone()]);
-                assert!(!engine
-                    .inner
-                    .lock()
-                    .session
-                    .as_ref()
-                    .unwrap()
-                    .composition
-                    .as_ref()
-                    .unwrap()
-                    .is_down());
+                // Matrix::composition pins a fallbackswitch to the primary
+                // pad. Unlike a compositor it cannot follow a new sink_0.
+                let inner = engine.inner.lock();
+                let session = inner.session.as_ref().unwrap();
+                let layout = session.composition.as_ref().unwrap();
+                assert!(!layout.is_down());
+                let primary = session
+                    .legs
+                    .iter()
+                    .find(|leg| leg.id == layout.primary_input_id)
+                    .unwrap();
+                assert_ne!(
+                    Some(&primary.sink_pad),
+                    matrix.compositor_primary_pad.as_ref()
+                );
+                layout
+                    .element
+                    .set_property("active-pad", Some(&primary.sink_pad));
             } else {
                 matrix.tick_at(start, &clock, 3000);
             }
             assert_eq!(legs(&matrix), ["a-cam", "b-cam"]);
             matrix.assert_capture(CaptureState::Normal, "a-cam", &[]);
+            matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
         }
         if lost_again {
             matrix.registry(vec![b]);
