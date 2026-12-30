@@ -396,6 +396,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                 request.kind == TransitionKind::Resume
                     && !layout
                     && session.active != super::STANDBY_LEG_ID
+                    // The returning camera cannot cover its own loss.
+                    && !session.cameras.is_pick(&session.active)
                     && session.rebind.is_some()
             })
             .cloned();

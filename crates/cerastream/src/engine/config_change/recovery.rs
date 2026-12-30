@@ -8,6 +8,45 @@ use crate::engine::{
 use cerastream_ipc::events::{FailoverRatePolicy, TransitionKind};
 use cerastream_ipc::messages::VideoPassthrough;
 
+impl super::Engine {
+    pub(super) fn validate_layout_change(
+        &self,
+        attempt_id: &str,
+        projection: &StartParams,
+        live_composition: bool,
+    ) -> Result<(), EngineError> {
+        let primary_input_id = if live_composition {
+            self.inner
+                .lock()
+                .session
+                .as_ref()
+                .and_then(|session| session.composition.as_ref())
+                .map(|composition| composition.primary_input_id.clone())
+        } else {
+            projection.input_id.clone()
+        };
+        if live_composition {
+            if let Some(config) = projection.composition.as_ref() {
+                crate::engine::composition::validate_request_with(
+                    self.plan,
+                    primary_input_id.as_deref(),
+                    config,
+                    &self.build_cameras(),
+                    true, // the existing live compositor already passed READY
+                )?;
+            }
+        } else {
+            let _trial = self.lifecycle.trial();
+            self.resolve_composition(
+                primary_input_id.as_deref(),
+                projection.composition.as_ref(),
+                |_| self.admit_change_trial(attempt_id),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Route {
     previous: StartParams,
     /// The camera of `previous` once a refused change is undone.
