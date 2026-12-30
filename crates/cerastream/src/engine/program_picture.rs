@@ -14,6 +14,19 @@ pub(super) fn pad_pid(pad: &gst::Pad) -> Option<u16> {
         .filter(|p| (0x10..0x1fff).contains(p))
 }
 
+/// The only picture the program mux takes, by its stream type in the map.
+pub(super) fn units(kind: u8) -> gst::Caps {
+    let codec = if kind == 0x24 {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    };
+    gst::Caps::builder(codec.info().media_type)
+        .field("stream-format", "byte-stream")
+        .field("alignment", "au")
+        .build()
+}
+
 pub(super) fn bind(
     pipeline: &gst::Pipeline,
     codec: VideoCodec,
@@ -26,13 +39,11 @@ pub(super) fn bind(
         return Err(missing());
     };
     let pid = pad_pid(video).ok_or_else(missing)?;
-    graph.state.lock().pictures = Pictures::new(pid, codec == VideoCodec::H265);
+    let pictures = Pictures::new(pid, codec == VideoCodec::H265);
     // Keep the frozen parser -> mux edge. Narrow the mux's actual response,
     // including the caller's filter, rather than manufacturing supported caps.
-    let units = gst::Caps::builder(codec.info().media_type)
-        .field("stream-format", "byte-stream")
-        .field("alignment", "au")
-        .build();
+    let units = units(pictures.video().1);
+    graph.state.lock().pictures = pictures;
     video
         .add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
             if info.mask.contains(gst::PadProbeType::PULL) {
@@ -170,7 +181,7 @@ impl Pictures {
         if (u16::from_be_bytes([ts[1], ts[2]]) & 0x1fff) != self.pid {
             return Some(());
         }
-        if !self.ready || ts[1] & 0x80 != 0 || ts[3] & 0xc0 != 0 || ts[3] & 0x30 == 0 {
+        if ts[1] & 0x80 != 0 || ts[3] & 0xc0 != 0 || ts[3] & 0x30 == 0 {
             return None;
         }
         let mut data = &ts[4..];
@@ -181,7 +192,11 @@ impl Pictures {
             data = data.get(1 + usize::from(data[0])..)?;
         }
         if ts[3] & 0x10 == 0 {
+            // Early sound needs the clock before there is any picture.
             return data.is_empty().then_some(());
+        }
+        if !self.ready {
+            return None;
         }
         let cc = ts[3] & 15;
         if self.continuity.is_some_and(|last| cc != (last + 1) & 15) || data.is_empty() {
@@ -359,6 +374,27 @@ mod tests {
             p.group(&unit(1, &body, true));
             assert!(p.advanced(1));
         }
+    }
+    #[test]
+    fn a_clock_can_come_before_the_caps_but_never_a_picture() {
+        let image = [0, 0, 1, 0x65, 0x80];
+        let mut clock = packet(0, false, &[]);
+        clock[3..6].copy_from_slice(&[0x20, 183, 0x10]);
+        let mut p = Pictures::new(65, false);
+        p.group(&clock);
+        p.negotiate(true);
+        assert!(!p.started(0));
+        p.group(&unit(1, &image, true));
+        assert!(p.started(0));
+        assert_eq!(p.count(), 1);
+
+        let mut early = Pictures::new(65, false);
+        early.group(&clock);
+        early.group(&unit(1, &image, true));
+        early.negotiate(true);
+        early.group(&unit(2, &image, true));
+        assert!(!early.started(0));
+        assert_eq!(early.count(), 0);
     }
     #[test]
     fn aac_headers_continuations_and_gaps_never_finish_a_picture() {

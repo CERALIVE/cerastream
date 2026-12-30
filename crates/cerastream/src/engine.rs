@@ -139,6 +139,7 @@ mod platform_plan_tests;
 mod play_state;
 mod preview_encode;
 mod probe;
+mod program_clock;
 mod program_map;
 mod program_picture;
 mod rate_adapt;

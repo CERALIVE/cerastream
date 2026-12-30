@@ -498,6 +498,7 @@ impl Session {
         }
         let graph = &self.picture.graph;
         super::program_map::install(self);
+        super::program_clock::install(self);
         {
             let mut s = graph.state.lock();
             s.strict = strict;

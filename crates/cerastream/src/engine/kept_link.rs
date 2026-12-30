@@ -98,8 +98,6 @@ impl KeptLink {
         session.transport = link.transport;
         session.egress.timeline = link.timeline;
         session.egress.accepted = link.accepted;
-        let phase = session.egress.accepted.lock().handover();
-        phase.install(&session.program_sink);
         if link.gap {
             session.egress.ring.inherit_gap();
         }

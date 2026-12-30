@@ -27,8 +27,9 @@ in that last step still fails the Start.
 
 `engine/program_map.rs` completes the local mux's opening PMTs before
 the appsink callback. Use the bound video PID and codec and the linked
-AAC or stereo Opus pads. Do not wait for sound or change the mux clock:
-an attached track can stay silent. Optional network audio with no pad
+AAC or stereo Opus pads. Do not wait for sound: an attached track can stay
+silent. Early sound gets its maps and clock from `engine/program_clock.rs`,
+always [on the picture's track](../EGRESS.md#program-clock). Optional network audio with no pad
 at the first map joins later. Keep each table in its original packet.
 Standby and transport replacement do not restart program discovery.
 
