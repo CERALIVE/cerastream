@@ -130,6 +130,12 @@ It builds `--workspace --release --locked` and then **fails closed** unless
 
 ## Boot smoke (emulation only — NOT hardware validation)
 
+After the GNU check, CI runs `build-rock.sh` in a fresh container with ARM64
+WebRTC headers, Rust 1.100.0, Clang, LLD and GCC 14. Only this separate release
+build goes into `cerastream-arm64`. Its `SHA256SUMS` covers the executable,
+the checked-out commit and the requested Cargo features. The artifact expires
+after three days and is not a release package or proof of camera operation.
+
 The cross artifact can be smoke-booted under `qemu-aarch64-static` to prove the ELF
 starts and its arm64 syscalls resolve. This is an **emulated boot smoke test only**
 — it proves the binary is a runnable aarch64 ELF, NOT that hardware encode works.

@@ -421,13 +421,15 @@ jobs:
           docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 \
             qemu-aarch64-static target/aarch64-unknown-linux-gnu/release/cerastream --version
 
-      - name: Record the smoke-tested binary and checkout
+      - name: Build and smoke-test a separate ROCK engine with WebRTC
         run: |
           mkdir "$RUNNER_TEMP/cerastream-arm64"
-          cp target/aarch64-unknown-linux-gnu/release/cerastream "$RUNNER_TEMP/cerastream-arm64/"
+          docker run --rm -v "$PWD":/src:ro -w /src \
+            -v "$RUNNER_TEMP/cerastream-arm64":/out \
+            cerastream-cross-aarch64 bash ci/cross/build-rock.sh
           GIT_MASTER=1 git rev-parse --verify HEAD > "$RUNNER_TEMP/cerastream-arm64/COMMIT"
           cd "$RUNNER_TEMP/cerastream-arm64"
-          sha256sum cerastream COMMIT > SHA256SUMS
+          sha256sum cerastream COMMIT FEATURES > SHA256SUMS
 
       - name: Upload the smoke-tested ARM64 engine
         uses: actions/upload-artifact@v7
