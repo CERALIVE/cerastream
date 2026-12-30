@@ -536,6 +536,7 @@ impl CaptureErrorRouter {
                 let Some(id) = leg else {
                     return Some(raw_capture_error(reason));
                 };
+                session.passthrough_lost = true;
                 if guard.intent.pending.is_some()
                     || guard.change_in_flight
                     || super::super::passthrough_suspend::request_passthrough_suspend(guard, &id)

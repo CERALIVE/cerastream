@@ -170,8 +170,12 @@ impl Engine {
         );
         if result != Terminal::stopped() {
             self.known_good.lock().forget_candidate();
-            inner.intent.unconfirmed = true;
-            inner.intent.projection_diverged = true;
+            // Keeping the original graph must not replace its full layout with
+            // a temporary stand-in. Only a new graph owns a new trial.
+            if cause != crate::engine::change_policy::REASON_NO_CAMERA || !inner.intent.unconfirmed
+            {
+                inner.remember_trial();
+            }
             if let Some(route) = route {
                 route.settle(inner, None);
             }

@@ -385,6 +385,8 @@ pub(crate) struct Session {
     capture_suspension: Option<cerastream_ipc::events::CaptureSuspension>,
     failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
     automatic_failover: Option<rate_adapt::AutomaticFailover>,
+    // Bus loss belongs to this open, never to a replacement with the same ID.
+    passthrough_lost: bool,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -558,6 +560,7 @@ impl Session {
             capture_suspension: None,
             failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
             automatic_failover: None,
+            passthrough_lost: false,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming

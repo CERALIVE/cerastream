@@ -136,6 +136,9 @@ impl Engine {
 
     /// Prove the working camera, not the layout or passthrough it covers.
     pub(in crate::engine) fn propose_camera_recovery(&self, inner: &Inner) {
+        if inner.intent.unconfirmed {
+            return;
+        }
         let Some(params) = inner.current_params.as_ref() else {
             return;
         };

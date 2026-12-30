@@ -56,8 +56,7 @@ pub(super) const COMPOSITION_SUSPEND_GRACE_MS: u64 = 2_000;
 pub(super) const RESUME_STABLE_DWELL_MS: u64 =
     super::capture_resilience::recovery_lanes::REPROMOTE_DWELL_MS;
 
-/// How many consecutive resume attempts may fail before the session gives up
-/// requesting one and stays suspended, streaming the secondary alone.
+/// After this many failures, require a longer stable interval between rebuilds.
 pub(super) const MAX_RESUME_ATTEMPTS: u32 = 3;
 
 /// What one tick should request about a composition's suspend/resume state.
@@ -107,12 +106,14 @@ fn plan_composition_suspend(snapshot: &SuspendSnapshot, now: Instant) -> Option<
     if snapshot.suspension_kind != Some(TransitionKind::Suspend) {
         return None;
     }
-    if snapshot.resume_attempts >= MAX_RESUME_ATTEMPTS {
-        return None;
-    }
     let committed = snapshot.primary_committed_at?;
     let elapsed = now.saturating_duration_since(committed);
-    (elapsed >= Duration::from_millis(RESUME_STABLE_DWELL_MS)).then_some(SuspendDecision::Resume)
+    let dwell = if snapshot.resume_attempts >= MAX_RESUME_ATTEMPTS {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(RESUME_STABLE_DWELL_MS)
+    };
+    (elapsed >= dwell).then_some(SuspendDecision::Resume)
 }
 
 /// Whether the session just fell to the generic internal-transition safe
@@ -186,16 +187,15 @@ fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
     let snapshot = build_snapshot(inner);
 
     if failed_resume_recovery(&snapshot) {
-        inner.intent.resume_attempts += 1;
-        let notify = inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS;
+        let notice = inner.note_layout_failure();
         request_suspend_to_secondary(inner);
-        return notify.then(max_resume_attempts_notice);
+        return notice;
     }
 
     match plan_composition_suspend(&snapshot, now) {
         Some(SuspendDecision::SuspendToSecondary) => request_suspend_to_secondary(inner),
         Some(SuspendDecision::Resume) => {
-            if let Some(mut projection) = inner.intent.intended.clone() {
+            if let Some(mut projection) = inner.recovery_params().cloned() {
                 projection.input_id = inner.layout_main(&projection).map(str::to_owned);
                 Engine::request_internal_transition(inner, TransitionKind::Resume, projection);
             }
@@ -206,7 +206,7 @@ fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
 }
 
 fn request_suspend_to_secondary(inner: &mut Inner) {
-    let Some(intended) = inner.intent.intended.as_ref() else {
+    let Some(intended) = inner.recovery_params() else {
         return;
     };
     let Some(projection) = suspend_to_secondary_projection(intended) else {
@@ -216,8 +216,13 @@ fn request_suspend_to_secondary(inner: &mut Inner) {
 }
 
 impl Inner {
-    /// Reuse the second launch for a switching graph only on attributed
-    /// inset loss. Discovery alone cannot rule out a simultaneous main loss.
+    pub(super) fn note_layout_failure(&mut self) -> Option<Event> {
+        self.intent.resume_attempts = self.intent.resume_attempts.saturating_add(1);
+        (self.intent.resume_attempts == MAX_RESUME_ATTEMPTS).then(max_resume_attempts_notice)
+    }
+
+    /// Prefer the other member on attributed loss. The selector can also run
+    /// on standby if neither camera survives the launch.
     pub(super) fn layout_survivor(
         &self,
         intended: &StartParams,
@@ -229,7 +234,10 @@ impl Inner {
         let main = self.layout_main(intended)?;
         let inset = &intended.composition.as_ref()?.secondary_input_id;
         let lost = |id: &str| capture_causes.iter().any(|entry| entry.device == id);
-        (lost(inset) && !lost(main)).then(|| StartParams {
+        if lost(main) {
+            return suspend_to_secondary_projection(intended);
+        }
+        lost(inset).then(|| StartParams {
             input_id: Some(main.to_owned()),
             composition: None,
             video_passthrough: Some(cerastream_ipc::messages::VideoPassthrough::Off),
@@ -345,9 +353,7 @@ impl Inner {
 
 fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
     let composition_intended = inner
-        .intent
-        .intended
-        .as_ref()
+        .recovery_params()
         .is_some_and(|params| params.composition.is_some());
     let suspension_kind = inner.intent.projection_kind();
     let resume_attempts = inner.intent.resume_attempts;
@@ -372,7 +378,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .as_ref()
         .and_then(super::composition::CompositionSession::down_since);
     // Without its secondary the layout cannot be built, and an attempt would be wasted.
-    let primary_committed_at = inner.intent.intended.as_ref().and_then(|params| {
+    let primary_committed_at = inner.recovery_params().and_then(|params| {
         let main = inner.layout_main(params)?;
         let inset = &params.composition.as_ref()?.secondary_input_id;
         if session.cameras.is_lost(inset) || session.cameras.stands_in(main) {

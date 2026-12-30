@@ -711,6 +711,7 @@ impl Engine {
             picture,
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
+            passthrough_lost: false,
             allocation_router: None,
             pipeline,
             program_sink: appsink,

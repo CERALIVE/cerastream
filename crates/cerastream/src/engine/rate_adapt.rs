@@ -71,7 +71,10 @@ impl Engine {
 }
 
 fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> Option<Event> {
-    if inner.failover_rate_policy != FailoverRatePolicy::Adapt {
+    // Recovering the last output is not permission to change its rate.
+    let recovering = inner.rate_adapt_restore_pending
+        && inner.intent.projection_kind() == Some(TransitionKind::SafeHarbor);
+    if inner.failover_rate_policy != FailoverRatePolicy::Adapt && !recovering {
         inner.rate_adapt_dwell = None;
         return None;
     }

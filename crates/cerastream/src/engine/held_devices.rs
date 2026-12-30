@@ -377,7 +377,7 @@ impl Inner {
 
     /// The graph being built has one camera on air in place of another one, not of a layout.
     pub(super) fn stands_in_for_one_camera(&self) -> bool {
-        let intended = self.intent.intended.as_ref();
+        let intended = self.recovery_params();
         self.rebuild.stands_in && intended.is_none_or(|own| own.composition.is_none())
     }
 

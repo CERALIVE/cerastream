@@ -1348,12 +1348,10 @@ retained layout place. Only the resume request needs its current device ID.
 The operator's automatic setting remains null. Resume waits for the main
 camera and any rejoined inset to be stable for 3000 ms each. If the inset
 fails during that launch, a front-only picture does not prove the layout.
-After retirement the same second attempt normally reserved for black runs
-a switching graph with the main camera instead. It keeps the layout in
-intent and can prove only the camera on air. Other resume failures take
-the safe harbor and are
-followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
-published and the session stays suspended on the secondary.
+After retirement, try the surviving camera on its own. If that fails, use
+only the remaining fallback time for black with both camera routes retained.
+After three failed returns, send one notice and wait for 30 stable seconds
+before trying again. A successful return resets the count.
 Losing only the SECONDARY still degrades it alone and now
 reports `degraded`, not `normal` (a matrix finding).
 
@@ -1660,10 +1658,8 @@ Keep Output no longer cancels that rebuild. If it succeeds, the lower mode can
 still take effect. The reload does not discard a queued restore or safe-harbor
 transition, or the one-shot backup recovery already queued after a failed
 restore. A Restore that fails after teardown admission still follows the
-existing fallback. If Keep Output takes effect before the backup recovery is
-queued and Restore fails into camera-free safe harbor, the stream can remain
-on black standby until the operator switches back to Adapt or stops and
-starts the stream.
+existing fallback. Keep Output permits recovery of the last working backup
+at its existing rate even if the policy changed before recovery was queued.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.
@@ -1701,9 +1697,9 @@ during that window), then streams the second camera full-frame. The main
 source reclaims PiP after it is back and stable. A same-codec
 passthrough session that loses its camera switches to a black transcode session
 and returns to passthrough once the same camera has been stable for three
-seconds. Both are bounded (three attempts, then the fallback stays with a single
-notice), both leave your saved configuration untouched, and neither is reported
-as a config change. A backup camera that cannot match the session's resolution
+seconds. Passthrough stops after three failed returns. A layout instead
+waits for 30 stable seconds. Neither changes saved settings or reports a
+config change. A backup camera that cannot match the session's resolution
 or frame rate now opens at the best mode it really has and is retimed into the
 stream, and status tells you so (`active_source`, `retime`). If you would rather
 the stream follow the backup's real mode, set `failover_rate_policy: "adapt"`;

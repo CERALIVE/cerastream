@@ -111,7 +111,8 @@ pub(super) fn select(
         .current_params
         .as_ref()
         .ok_or(EngineError::NotStreaming)?;
-    let live_composition = delta.is_composition_only()
+    let live_composition = !inner.intent.unconfirmed
+        && delta.is_composition_only()
         && inner.intent.projection_kind().is_none()
         && inner.intent.merge_base(running).composition.is_some();
     check_source(inner, live_composition)?;

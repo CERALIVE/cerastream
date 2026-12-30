@@ -25,7 +25,7 @@ pub(super) fn request_passthrough_suspend(inner: &mut Inner, input_id: &str) -> 
     if inner.intent.pending.is_some() || inner.change_in_flight {
         return false;
     }
-    let Some(intended) = inner.intent.intended.as_ref() else {
+    let Some(intended) = inner.recovery_params() else {
         return false;
     };
     if intended
@@ -246,11 +246,16 @@ fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
     {
         return None;
     }
+    let session = inner.session.as_ref()?;
+    if session.is_passthrough() && session.passthrough_lost {
+        let id = session.active.clone();
+        request_passthrough_suspend(inner, &id);
+        return None;
+    }
     let suspension = inner.intent.suspension?;
     if suspension.suspension_kind != SuspensionKind::PassthroughSourceAbsent {
         return None;
     }
-    let session = inner.session.as_ref()?;
     if session.mode != SessionMode::Transcode {
         return None;
     }
@@ -258,7 +263,7 @@ fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
     let input_id = session
         .cameras
         .picked_name()
-        .or_else(|| inner.intent.intended.as_ref()?.input_id.as_deref())?
+        .or_else(|| inner.recovery_params()?.input_id.as_deref())?
         .to_owned();
     match suspension.kind {
         TransitionKind::SafeHarbor => {
@@ -284,7 +289,7 @@ fn passthrough_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
             {
                 return None;
             }
-            let mut intended = inner.intent.intended.clone()?;
+            let mut intended = inner.recovery_params()?.clone()?;
             intended.input_id = Some(input_id);
             Engine::request_internal_transition(inner, TransitionKind::Resume, intended);
             None

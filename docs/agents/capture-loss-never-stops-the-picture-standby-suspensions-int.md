@@ -142,11 +142,11 @@ session's. `engine/internal_transition.rs` is a second transaction type beside
   A single shot never proves the pair.
 - **One attempt and one fallback.** Retire the outgoing session and await
   `start_locked` and its outcome gate without racing a half-built graph
-  against a timeout. On failure, retire the candidate first. If a layout
-  Resume reports inset loss and no main loss, use the second launch for
-  the main alone. Otherwise use `intent.rs::standby_only_projection`:
-  black with the operator's codec, rate, audio and transport, never `a` or
-  `b`. There is no third launch. If the fallback fails, retire it, restore
+  against a timeout. On failure, retire the candidate first. Prefer the surviving layout member, prior transcode cover or original
+  output after a failed adaptation. If that fails, retire it before using
+  the remaining time for a device-free selector with rejoin routes. A
+  failed inset undo may rebuild only a proven matching pair. Keep a live
+  unconfirmed trial for recovery, never as the base of the next edit. If the fallback fails, retire it, restore
   the audio backend and publish one Idle and a typed `capture_video_error`.
 - **Cancellation is a phase-boundary check.** `stop`/`shutdown` set
   `transition_cancel` BEFORE waiting on `lifecycle`; the task reads it only
@@ -186,8 +186,8 @@ The three producers:
   pending. `Resume` needs both cameras ready for their roles.
   Count `RESUME_STABLE_DWELL_MS` (3000 ms) from the later
   commitment. A return through black requests another suspension and
-  counts toward `MAX_RESUME_ATTEMPTS` (3). At the limit, send one notice
-  and stay suspended. Resume uses the named main camera or the retained
+  counts toward `MAX_RESUME_ATTEMPTS` (3). At the threshold, send one notice
+  and require 30 stable seconds before another return. Resume uses the named main camera or the retained
   main place for Auto. A program resize keeps the ordered pair. Picking the
   inset as main during the wait swaps roles. Losing only the secondary degrades it
   alone and reports `degraded` (a matrix finding; it reported `normal`).
@@ -261,7 +261,7 @@ including idle. Selecting `retime` withdraws a queued quality `Adapt`, including
 one waiting for teardown admission. An `Adapt` already admitted to teardown runs
 normally. This withdrawal does not remove `Restore`, `SafeHarbor`, or the
 one-shot backup recovery already queued after a failed `Restore`. Keep Output
-does not schedule that recovery if it was already effective when the tick ran.
+allows that recovery even before the tick, without a new rate change.
 `change-config` merges onto intent. Composition reports the
 policy and never adapts. Both `capture-standby` and `failover-rate-policy` are
 now emitted by `advertised_features`.

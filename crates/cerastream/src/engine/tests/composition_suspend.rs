@@ -227,6 +227,32 @@ fn three_failures_slow_layout_return_without_disabling_it() {
 }
 
 #[test]
+fn unconfirmed_layout_recovers_without_becoming_the_next_edit_base() {
+    let trial = composition_params("main", "inset");
+    let mut accepted = trial.clone();
+    accepted.composition = None;
+    let engine = engine_with(
+        StreamState::Streaming,
+        accepted.clone(),
+        composition_session("main", "inset", ago(2_100)),
+    );
+    let mut inner = engine.inner.lock();
+    inner.current_params = Some(trial.clone());
+    inner.remember_trial();
+    assert!(composition_suspend_tick_at(&mut inner, Instant::now()).is_none());
+    let request = inner.intent.take_pending().unwrap();
+    assert_eq!(request.kind, TransitionKind::Suspend);
+    assert_eq!(request.projection.input_id.as_deref(), Some("inset"));
+    inner.current_params = Some(request.projection);
+    let committed = Instant::now();
+    inner.session = Some(suspended_session("main", Some(committed)));
+    inner.settle_deviation(Some(TransitionKind::Suspend), 1);
+    assert!(composition_suspend_tick_at(&mut inner, committed + Duration::from_secs(3)).is_none());
+    assert_eq!(inner.intent.take_pending().unwrap().projection, trial);
+    assert_eq!(inner.intent.merge_base(&trial), accepted);
+}
+
+#[test]
 fn three_failed_resumes_stay_suspended_with_one_notice() {
     let (primary, secondary) = ("primary-cam", "secondary-cam");
     let engine = engine_with(

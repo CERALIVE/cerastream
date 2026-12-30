@@ -236,8 +236,10 @@ impl Engine {
                 })
                 .map(|_| inner.intent.camera_order);
             let suspension = inner.intent.projection_kind();
-            let live_composition =
-                suspension.is_none() && delta.is_composition_only() && base.composition.is_some();
+            let live_composition = !inner.intent.unconfirmed
+                && suspension.is_none()
+                && delta.is_composition_only()
+                && base.composition.is_some();
             let receipt = inner.stop_ledger.change.receipts.admission(&delta)?;
             inner.change_counter += 1;
             let attempt = delta
@@ -454,6 +456,17 @@ impl Engine {
         let live = delta.composition.filter(|_| live_composition).flatten();
         let work = async {
             if let Some(composition) = live {
+                let swapping = base
+                    .composition
+                    .as_ref()
+                    .is_some_and(|old| old.secondary_input_id != composition.secondary_input_id);
+                let target = swapping
+                    .then(|| self.rollback_target(None))
+                    .flatten()
+                    .filter(|good| {
+                        good.params.composition == base.composition
+                            && good.params.input_id == base.input_id
+                    });
                 let live = || {
                     self.live_change(
                         &attempt_id,
@@ -463,13 +476,46 @@ impl Engine {
                         Some((&claim, &mut lifecycle)),
                     )
                 };
-                return if tokio::runtime::Handle::current().runtime_flavor()
+                let result = if tokio::runtime::Handle::current().runtime_flavor()
                     == tokio::runtime::RuntimeFlavor::MultiThread
                 {
                     tokio::task::block_in_place(live)
                 } else {
                     live()
                 };
+                let reason = match result {
+                    Ok(result) => return result,
+                    Err(reason) => reason,
+                };
+                // A staged swap drops lifecycle custody before property writes.
+                // Reacquire it before retiring anything, and let an accepted Stop win.
+                let _guard = match lifecycle.take() {
+                    Some(guard) => guard,
+                    None => self.lifecycle.lock().await,
+                };
+                if let Some(stopped) = self.change_stopped(&attempt_id) {
+                    return stopped;
+                }
+                let safe = {
+                    let inner = self.inner.lock();
+                    inner.counter == generation && !inner.quarantined() && !inner.intent.unconfirmed
+                };
+                if safe && target.is_some() {
+                    return self
+                        .rollback(
+                            &attempt_id,
+                            &reason,
+                            deadlines,
+                            Rollback {
+                                target,
+                                primary: None,
+                            },
+                            None,
+                        )
+                        .await;
+                }
+                let terminal = self.end_unrestored(&attempt_id, &reason);
+                return self.finish_change(&mut self.inner.lock(), &attempt_id, terminal);
             }
             self.apply_change(
                 &attempt_id,
@@ -713,6 +759,7 @@ impl Engine {
                         .and_then(usb_identity_of)
                         .or(target.input_identity);
                     self.known_good.lock().confirm(target);
+                    inner.intent.trial = None;
                     inner.intent.unconfirmed = false;
                     if let Ok(mut geometry) = geometry {
                         geometry.resolution = intended.resolution.as_ref().and(geometry.resolution);
@@ -901,6 +948,7 @@ impl Engine {
                         if let Some(running) = inner.current_params.as_mut() {
                             running.failover_rate_policy = good.params.failover_rate_policy;
                         }
+                        inner.intent.trial = None;
                         inner.intent.unconfirmed = false;
                         self.confirm_restored_picture(inner, &good);
                         inner.intent.bound_audio.clone_from(&good.bound_audio);
