@@ -187,6 +187,8 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change asks for another resolution.
     pub(super) resized: bool,
+    /// It asks for nothing else.
+    pub(super) size_only: bool,
     /// Actual route before a live output edit, never inferred from saved policy.
     pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.

@@ -5,6 +5,8 @@ use cerastream_ipc::EngineError;
 use gstreamer::{self as gst, prelude::*};
 use std::sync::{atomic::Ordering, Arc};
 
+mod sps;
+
 const TS: usize = 188;
 
 pub(super) fn pad_pid(pad: &gst::Pad) -> Option<u16> {
@@ -120,6 +122,14 @@ pub(super) struct Pictures {
     continuity: Option<u8>,
     pes: Option<Unit>,
     complete: u64,
+    wanted: Option<Wanted>,
+}
+
+/// A keyframe of one size, and the chunks of the send ring that hold it.
+struct Wanted {
+    size: (u32, u32),
+    chunk: u64,
+    found: Option<(u64, u64)>,
 }
 
 impl Pictures {
@@ -134,6 +144,38 @@ impl Pictures {
             ..Default::default()
         }
     }
+
+    /// Looks for a keyframe of `size` in a program that already runs.
+    pub(super) fn of_size((pid, kind): (u16, u8), size: (u32, u32)) -> Self {
+        Self {
+            ready: true,
+            wanted: Some(Wanted {
+                size,
+                chunk: 0,
+                found: None,
+            }),
+            ..Self::new(pid, kind == 0x24)
+        }
+    }
+
+    /// The mux wrote `bytes`, which went into the send ring as `chunk`. Without one the
+    /// ring refused them, and the picture they belong to is not whole.
+    pub(super) fn queued(&mut self, chunk: Option<u64>, bytes: &[u8]) {
+        if let Some((wanted, chunk)) = self.wanted.as_mut().zip(chunk) {
+            wanted.chunk = chunk;
+            self.group(bytes);
+        } else {
+            self.invalidate();
+        }
+        if std::mem::take(&mut self.broken) {
+            self.continuity = None;
+        }
+    }
+
+    pub(super) fn found(&self) -> Option<(u64, u64)> {
+        self.wanted.as_ref()?.found
+    }
+
     fn negotiate(&mut self, valid: bool) {
         if !valid {
             self.invalidate();
@@ -171,6 +213,14 @@ impl Pictures {
         if unit.slice {
             self.complete = self.complete.checked_add(1)?;
         }
+        if let Some(wanted) = &mut self.wanted {
+            if wanted.found.is_none()
+                && unit.keyframe
+                && sps::size(&unit.header_bytes, self.hevc) == Some(wanted.size)
+            {
+                wanted.found = Some((unit.chunk, wanted.chunk));
+            }
+        }
         Some(())
     }
 
@@ -179,6 +229,11 @@ impl Pictures {
             return None;
         }
         if (u16::from_be_bytes([ts[1], ts[2]]) & 0x1fff) != self.pid {
+            return Some(());
+        }
+        // It joined in the middle of a picture.
+        if self.wanted.is_some() && self.pes.is_none() && ts[1] & 0x40 == 0 {
+            self.continuity = None;
             return Some(());
         }
         if ts[1] & 0x80 != 0 || ts[3] & 0xc0 != 0 || ts[3] & 0x30 == 0 {
@@ -237,6 +292,7 @@ impl Pictures {
             }
             self.pes = Some(Unit {
                 left,
+                chunk: self.wanted.as_ref().map_or(0, |wanted| wanted.chunk),
                 ..Default::default()
             });
         }
@@ -261,19 +317,38 @@ struct Unit {
     header: u8,
     vcl: bool,
     slice: bool,
+    keyframe: bool,
+    /// Whether the bytes belong to a sequence header, kept in `header_bytes`.
+    in_header: bool,
+    header_bytes: Vec<u8>,
+    /// Where in the send ring the unit begins.
+    chunk: u64,
 }
 
 impl Unit {
     fn scan(&mut self, b: u8, hevc: bool) -> Option<()> {
+        if self.in_header && self.header_bytes.len() < sps::LONGEST {
+            self.header_bytes.push(b);
+        }
         if self.header == 1 {
             if b & 0x80 != 0 {
                 return None;
             }
+            let kind = if hevc { (b >> 1) & 63 } else { b & 31 };
             self.vcl = if hevc {
-                (b >> 1) & 63 <= 31
+                kind <= 31
             } else {
-                matches!(b & 31, 1 | 2 | 5)
+                matches!(kind, 1 | 2 | 5)
             };
+            self.keyframe |= if hevc {
+                (16..=21).contains(&kind)
+            } else {
+                kind == 5
+            };
+            self.in_header = kind == if hevc { 33 } else { 7 };
+            if self.in_header {
+                self.header_bytes.clear();
+            }
             self.header = if hevc { 2 } else { 3 };
         } else if self.header == 2 {
             if b & 7 == 0 {
@@ -374,6 +449,38 @@ mod tests {
             p.group(&unit(1, &body, true));
             assert!(p.advanced(1));
         }
+    }
+    #[test]
+    fn a_new_size_counts_from_a_whole_keyframe_the_ring_kept() {
+        let picture = |n, size: &[u8], slice: u8, bounded| {
+            let nals = [&[0, 0, 1, 0x67][..], size, &[0, 0, 1, slice, 0x80]].concat();
+            unit(n, &nals, bounded)
+        };
+        let mut p = Pictures::of_size((65, 0x1b), (1280, 720));
+        // It joins inside a picture. The old size and a picture that needs an earlier one
+        // do not count.
+        p.queued(Some(4), &packet(7, false, &[1, 2]));
+        p.queued(Some(5), &picture(8, &sps::MPP_1080P, 0x65, true));
+        p.queued(Some(6), &picture(9, &sps::MPP_720P, 0x41, true));
+        assert_eq!(p.found(), None);
+        // The ring refused the middle of this keyframe.
+        p.queued(Some(7), &picture(10, &sps::MPP_720P, 0x65, false));
+        p.queued(None, &packet(11, false, &[1, 2]));
+        p.queued(Some(8), &unit(12, &[0, 0, 1, 0x41, 0x80], false));
+        assert_eq!(p.found(), None);
+        // Only the start of the next picture shows that this one is complete.
+        p.queued(Some(9), &picture(13, &sps::MPP_720P, 0x65, false));
+        p.queued(Some(10), &packet(14, false, &[1, 2]));
+        assert_eq!(p.found(), None);
+        p.queued(Some(11), &unit(15, &[0, 0, 1, 0x41, 0x80], false));
+        assert_eq!(p.found(), Some((9, 11)));
+    }
+    #[test]
+    fn a_new_h265_size_counts_too() {
+        let mut p = Pictures::of_size((65, 0x24), (1280, 720));
+        let nals = [&[0, 0, 1, 0x42][..], &sps::X265_720P, &[0x26, 1, 0x80]].concat();
+        p.queued(Some(3), &unit(0, &nals, true));
+        assert_eq!(p.found(), Some((3, 3)));
     }
     #[test]
     fn a_clock_can_come_before_the_caps_but_never_a_picture() {

@@ -32,6 +32,43 @@ fn capacity_eviction_does_not_report_an_age_based_skip() {
 }
 
 #[test]
+fn chunks_count_as_taken_only_whole_and_together() {
+    let ring = CatchUpRing::new(2_000, 3 * PAYLOAD_FULL as u64);
+    let queue = |n: u8| {
+        ring.push(&ts_chunk(n), u64::from(n))
+            .expect("the ring is open")
+    };
+    let (first, last) = (queue(1), queue(2));
+    ring.commit_sent(first);
+    assert_eq!(ring.took(first, last), None);
+    ring.commit_sent(last);
+    assert_eq!(ring.took(first, last), Some(true));
+    // A new connection gets the last one again.
+    ring.rewind(1);
+    assert_eq!(ring.took(first, last), None);
+    ring.commit_sent(last);
+    assert_eq!(ring.took(first, last), Some(true));
+
+    let cut_short = queue(3);
+    ring.commit_prefix(cut_short, 188);
+    ring.commit_sent(cut_short);
+    assert_eq!(ring.took(cut_short, cut_short), Some(false));
+    let on_disk = queue(4);
+    ring.commit_absorbed(on_disk);
+    assert_eq!(ring.took(on_disk, on_disk), Some(false));
+    let dropped = queue(5);
+    assert_eq!(ring.took(dropped, dropped), None);
+    let newest = [6, 7, 8].map(queue);
+    assert_eq!(ring.took(dropped, dropped), Some(false));
+    for chunk in newest {
+        ring.commit_sent(chunk);
+    }
+    assert_eq!(ring.took(newest[0], newest[2]), Some(true));
+    ring.close();
+    assert_eq!(ring.push(&ts_chunk(9), 9), None);
+}
+
+#[test]
 fn passthrough_reports_skips_without_encoder_health_and_replacement_resets() {
     // Given a passthrough session with no encoder-property instrumentation.
     gst::init().unwrap();

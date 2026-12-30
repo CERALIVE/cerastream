@@ -123,6 +123,35 @@ The audio worker starts only after the outcome gate. Only proven standby
 can report Reverted. Stop, quarantine and expired deadlines prevent this
 launch. A delivering trial is still protected before rollback starts.
 
+**A new size from the running encoder [PARTIAL: host tests only, no board proof].**
+A `change-config` that asks for a resolution and nothing else keeps the graph when the
+running encoder can make that size. `config_change/encoder_size.rs` decides it under the
+state lock, right before the point where a graph would be retired. All of this must hold:
+
+- A confirmed camera transcode, with its own camera on air. No layout, suspension, backup
+  in place of the pick or unconfirmed trial.
+- The new size has the shape of `Session::canvas`, the size every input was built for, and
+  is not larger. The canvas is at most 1080p and the preview keeps its size.
+- The encoder lists `width` and `height` as changeable while it plays. `x264enc` does not.
+- The connection is up and nothing plays from the spool.
+
+Every other change still replaces the graph, and so does a size beyond the canvas. After
+a Start at 720p, the first change to 1080p opens the camera again.
+
+A probe in front of the encoder writes both sides before one picture. Nothing asks for a
+keyframe then, as the change makes its own. A request goes out halfway through the
+window if none came. `applied` needs a whole keyframe that declares the new size in its
+own sequence header, in chunks of the send ring that the transport accepted. The caps
+after the encoder do not count: they repeat what it says about itself. A chunk that was
+dropped, cut short or put on disk does not count either, so the next keyframe has to.
+
+Without that proof in one outcome window, the encoder gets its old size back the same way
+and the reply is `reverted` with `gate_timeout`. If the encoder fails, or cannot prove the
+old size either, the ordinary rollback replaces the graph. Losing the camera meanwhile is
+an ordinary live loss: black has the new size too, so the size can still be `applied`,
+and the camera rejoins at the canvas. A camera already lost before the change refuses it
+with `no_camera`.
+
 Start processes pending losses before it commits. Losing an unused input
 does not revoke the chosen camera or start a shorter wait. Only a cut to
 a different open starts the spare's first-frame check. If a primary error

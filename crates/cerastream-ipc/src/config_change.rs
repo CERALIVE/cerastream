@@ -235,6 +235,21 @@ impl ChangeConfigParams {
             && self.failover_rate_policy.is_none()
             && self.picture_shape.is_none()
     }
+
+    /// Whether the delta asks for another resolution and nothing else. The running
+    /// encoder can make that one without a new session, if it supports it.
+    #[must_use]
+    pub const fn is_resolution_only(&self) -> bool {
+        self.resolution.is_some()
+            && self.pipeline.is_none()
+            && self.framerate.is_none()
+            && self.codec.is_none()
+            && self.input_id.is_none()
+            && self.input_mode.is_none()
+            && self.composition.is_none()
+            && self.failover_rate_policy.is_none()
+            && self.picture_shape.is_none()
+    }
 }
 
 /// `change-config` result (`changeConfigResultSchema`).
@@ -352,6 +367,28 @@ mod tests {
             serde_json::to_value(delta).unwrap(),
             serde_json::json!({"failover_rate_policy": "adapt"})
         );
+    }
+
+    #[test]
+    fn a_resolution_with_any_other_field_is_not_a_resolution_only_delta() {
+        let parse = |delta| serde_json::from_value::<ChangeConfigParams>(delta).unwrap();
+        let alone = serde_json::json!({"resolution": "1280x720", "attempt_id": "one"});
+        assert!(parse(alone).is_resolution_only());
+        assert!(!parse(serde_json::json!({"framerate": 30.0})).is_resolution_only());
+        for (field, value) in [
+            ("framerate", serde_json::json!(30.0)),
+            ("codec", serde_json::json!("h264")),
+            ("pipeline", serde_json::json!("auto")),
+            ("input_id", serde_json::json!(null)),
+            ("input_mode", serde_json::json!(null)),
+            ("composition", serde_json::json!(null)),
+            ("failover_rate_policy", serde_json::json!("adapt")),
+            ("picture_shape", serde_json::json!("vertical")),
+        ] {
+            let mut delta = serde_json::json!({"resolution": "1280x720"});
+            delta[field] = value;
+            assert!(!parse(delta).is_resolution_only(), "{field}");
+        }
     }
 
     #[test]

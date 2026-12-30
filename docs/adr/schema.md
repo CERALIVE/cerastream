@@ -1149,8 +1149,8 @@ subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
 
 ### 11. `change-config` — client → server (request/response)
 
-Change the live capture/encode configuration. Resolution, framerate, codec,
-pipeline profile and primary input device are baked into the graph at build time,
+Change the live capture/encode configuration. Framerate, codec, pipeline profile,
+primary input device and the size of the inputs are baked into the graph at build time,
 so changing any of them means REPLACING the session — this method makes that
 replacement recoverable instead of leaving a dead stream when the new settings
 turn out to be unrealizable on the actual hardware. **Additive**
@@ -1177,6 +1177,16 @@ than switch cameras to match the output. The camera still opens in a mode it
 offers. Platform and pipeline limits and the normal Apply checks still apply.
 Refuse this nonnative output change during passthrough or without a live camera,
 including black standby. It adds no camera mode to idle selection or Start.
+
+**A resolution alone.** Send `resolution` without any other field to let the running
+encoder make the new size. The camera, the microphone and the connection then stay, and
+the picture does not stop for them. This needs a live camera transcode, an encoder that
+can change its size while it plays, and a size of the same shape no larger than the one
+the stream was built at. The engine decides; a client cannot see or ask for it. The
+phases and the bound are the same. `applied` means that the connection accepted a whole
+keyframe of the new size. `reverted` with `gate_timeout` can mean that the encoder is back
+at the old size without a rebuild. Any other change follows the full transaction below.
+[PARTIAL: host tests only. See [the conditions](../agents/picture.md).]
 
 A non-null composition-only delta on an already-composed session is the narrow live
 exception. Repeating `secondary_input_id` writes `layout` on the running

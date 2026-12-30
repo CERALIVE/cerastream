@@ -166,8 +166,8 @@ impl Engine {
         inner: &mut Inner,
         attempt: &str,
         route: Option<&super::recovery::Route>,
+        reason: &str,
     ) -> ChangeConfigResult {
-        let reason = crate::engine::change_policy::REASON_NO_CAMERA;
         if inner.intent.unconfirmed {
             return self.unconfirmed_live(inner, attempt, route, reason);
         }

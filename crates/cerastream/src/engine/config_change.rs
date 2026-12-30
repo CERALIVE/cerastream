@@ -1,10 +1,11 @@
 //! Transactional live config change (Todo 9) — `change-config`.
 //!
-//! There is no live-mutation path for capture geometry: resolution, framerate,
-//! codec, pipeline profile and input device are all baked into the graph at build
-//! time. Changing any of them therefore means REPLACING the session, and a naive
-//! stop-then-start leaves the operator with a dead stream whenever the new
-//! settings turn out to be unrealizable on the actual hardware.
+//! Framerate, codec, pipeline profile, input device and the size of the inputs are all
+//! baked into the graph at build time. Changing any of them therefore means REPLACING
+//! the session, and a naive stop-then-start leaves the operator with a dead stream
+//! whenever the new settings turn out to be unrealizable on the actual hardware. Only a
+//! size that the running encoder can make from the inputs as they are needs no new
+//! graph, see `encoder_size`.
 //!
 //! This module makes that replacement a TRANSACTION with exactly three possible
 //! endings, each published as a typed `config-change` event:
@@ -71,7 +72,10 @@ use cerastream_core::sources::UsbIdentity;
 use cerastream_core::sources::{BarrierOutcome, DeviceKind, DiscoveredDevice};
 
 mod barrier;
+/// A new size from the encoder that runs, without a new graph.
+mod encoder_size;
 mod handoff;
+mod install;
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
@@ -91,6 +95,7 @@ use super::passthrough_suspend::NamedPrimary;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
 use super::{Engine, Inner, Session};
+use install::Proven;
 use mode_switch::usb_identity_of;
 
 #[cfg(test)]
@@ -341,6 +346,7 @@ impl Engine {
             let output_edit = inner.output_edit(&delta);
             let rebuild = &mut inner.rebuild;
             rebuild.resized = merged.resolution != base.resolution;
+            rebuild.size_only = delta.is_resolution_only();
             rebuild.output_edit = output_edit;
             rebuild.cover_format = delta
                 .input_mode
@@ -548,7 +554,7 @@ impl Engine {
                 resume.await.unwrap();
             }
         }
-        let (had_camera, deadline) = {
+        let begun = {
             let mut inner = self.inner.lock();
             if let Some(stopped) = self.change_stopped_locked(&mut inner, attempt_id) {
                 return stopped;
@@ -556,11 +562,30 @@ impl Engine {
             // A capture error can still empty the layout or cut to black.
             // Decide before retirement so normal loss recovery owns the graph.
             if recovery::check_source(&inner, false).is_err() {
-                return self.keep_original(&mut inner, attempt_id, route);
+                let reason = super::change_policy::REASON_NO_CAMERA;
+                return self.keep_original(&mut inner, attempt_id, route, reason);
             }
-            let camera = inner.session.as_ref().is_some_and(shows_camera);
             inner.rebuild.begin_trace(attempt_id, &projection);
-            (camera, self.begin_teardown(&mut inner, deadlines))
+            match inner.encoder_resize(&projection, route) {
+                Some(resize) => Err(resize),
+                None => {
+                    let camera = inner.session.as_ref().is_some_and(shows_camera);
+                    Ok((camera, self.begin_teardown(&mut inner, deadlines)))
+                }
+            }
+        };
+        let (had_camera, deadline) = match begun {
+            Ok(begun) => begun,
+            Err(resize) => {
+                let change = PreparedChange {
+                    intended,
+                    projection,
+                    claimed,
+                };
+                return self
+                    .resize_encoder(attempt_id, change, resize, previous, deadlines, route)
+                    .await;
+            }
         };
         if self.teardown_until(deadline).await.is_err() {
             return self
@@ -672,8 +697,6 @@ impl Engine {
             phase: ConfigChangePhase::Applied,
             reason: None,
         };
-        let preview = self.preview_leg.capture_geometry();
-        let geometry = super::session::resolve_overrides(&projection);
         match self
             .start_and_gate(
                 attempt_id,
@@ -685,69 +708,22 @@ impl Engine {
                     if outcome == Outcome::Live {
                         return Some(self.unconfirmed_live(inner, attempt_id, route, "candidate"));
                     }
-                    // The irrevocable point: only infallible swaps follow it.
-                    if let Err(decided) = inner
-                        .stop_ledger
-                        .change
-                        .reserve_install(attempt_id, applied.clone())
-                    {
-                        return Some(self.finish_change(inner, attempt_id, decided));
-                    }
-                    // What the operator changed on the candidate while it was proving itself.
-                    inner.intent.carry_live(retired.as_ref(), &mut intended);
-                    super::intent::copy_live_controls(&intended, &mut projection);
-                    let mut target = super::change_policy::KnownGoodTarget {
-                        mode_owner: inner.session.as_ref().and_then(Session::preset_owner),
-                        params: projection.clone(),
-                        input_identity: None,
-                        bound_audio: binding,
+                    let proven = Proven {
+                        attempt: attempt_id,
+                        applied: applied.clone(),
+                        before: retired,
+                        intended,
+                        projection,
+                        binding,
+                        route,
                     };
-                    if let Some(session) = inner.session.as_ref() {
-                        target.witness(session);
-                    }
-                    target.input_identity = inner
-                        .rebuild_cameras
-                        .iter()
-                        .find(|d| Some(&d.id) == target.params.input_id.as_ref())
-                        .and_then(usb_identity_of)
-                        .or(target.input_identity);
-                    self.known_good.lock().confirm(target);
-                    inner.intent.trial = None;
-                    inner.intent.unconfirmed = false;
-                    if let Ok(mut geometry) = geometry {
-                        geometry.resolution = intended.resolution.as_ref().and(geometry.resolution);
-                        preview.apply(&geometry, &intended);
-                    }
-                    let policy = intended.failover_rate_policy.unwrap_or_default();
-                    inner.failover_rate_policy = policy;
-                    if let Some(session) = inner.session.as_mut() {
-                        session.failover_rate_policy = policy;
-                    }
-                    if let Some(running) = inner.current_params.as_mut() {
-                        running.failover_rate_policy = intended.failover_rate_policy;
-                    }
-                    if let Some(route) = route {
-                        route.settle(inner, Some((intended, &projection)));
-                        inner.restore_cover_home(route);
-                    } else {
-                        inner.settle_change(intended, &projection, self.now_ms());
-                    }
-
-                    inner.report_suspension();
-                    inner.settle_claimed();
-                    self.announce_owed_locked(inner);
-                    None
+                    self.install_change(inner, proven)
                 },
             )
             .await
         {
             Ok(Some(result)) => result,
-            Ok(None) => {
-                if let Err(error) = tokio::task::spawn_blocking(move || preview.persist()).await {
-                    cerastream_core::jlog!(Error, "preview persistence worker: {error}");
-                }
-                self.finish_change(&mut self.inner.lock(), attempt_id, applied)
-            }
+            Ok(None) => self.finish_applied(attempt_id, applied).await,
             Err(reason) => {
                 self.rollback(attempt_id, &reason, deadlines, previous, route)
                     .await

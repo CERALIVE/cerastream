@@ -191,9 +191,9 @@ on its first open after a replug. With a verified attachment, Start checks
 that camera once more after a confirmed close, using only the time left
 in the same two-second probe window. Busy, moved and silent cameras do not
 get this retry. Neither do Auto, backup probes or live rebuilds.
-A live size change has a retry of its own (`CaptureProbe::Resize`): a USB camera
-now and then opens and never sends a picture, and the next open works. When the
-camera the change puts on air stayed silent for its whole two-second window, the
+A live size change that the [running encoder](../agents/picture.md) cannot make has a
+retry of its own (`CaptureProbe::Resize`): a USB camera now and then opens and never
+sends a picture, and the next open works. When the camera the change puts on air stayed silent for its whole two-second window, the
 change opens it once more, for up to two more seconds, before it rolls back. The
 main camera of a picture-in-picture layout gets it too. Any Stop, or the camera
 leaving its USB port, ends that wait at once. No other refusal gets it, nor do

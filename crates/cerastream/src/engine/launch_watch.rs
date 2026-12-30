@@ -143,6 +143,8 @@ pub(super) struct Watch {
     actuator: Mutex<()>,
     tagging: AtomicBool,
     pub(super) observing: AtomicBool,
+    /// The new size of the running encoder, until the connection has it.
+    resized: Mutex<Option<Pictures>>,
 }
 
 pub(super) struct Picture {
@@ -239,6 +241,28 @@ impl Watch {
     pub(super) fn finish(&self) {
         self.tagging.store(false, Ordering::Release);
         self.observing.store(false, Ordering::Release);
+    }
+
+    /// Look for a whole keyframe of `size` in what the mux writes from now on.
+    pub(super) fn follow(&self, size: (u32, u32)) {
+        let video = self.state.lock().pictures.video();
+        *self.resized.lock() = Some(Pictures::of_size(video, size));
+    }
+
+    pub(super) fn unfollow(&self) {
+        *self.resized.lock() = None;
+    }
+
+    /// The chunks of the send ring that hold that keyframe, once it is complete.
+    pub(super) fn followed(&self) -> Option<(u64, u64)> {
+        self.resized.lock().as_ref()?.found()
+    }
+
+    /// The mux wrote `bytes`, and the send ring kept them as `chunk`.
+    pub(super) fn queued(&self, chunk: Option<u64>, bytes: &[u8]) {
+        if let Some(pictures) = self.resized.lock().as_mut() {
+            pictures.queued(chunk, bytes);
+        }
     }
 
     pub(super) fn token(&self, pad: &gst::Pad) -> Option<Open> {

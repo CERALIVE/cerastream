@@ -847,6 +847,7 @@ impl Engine {
             encode_codec,
             picture_shape: params.picture_shape,
             encode_resolution,
+            canvas: output.size,
             encode_framerate,
             encode_decoder: None,
             spool,

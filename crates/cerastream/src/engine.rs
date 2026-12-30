@@ -470,6 +470,8 @@ pub(crate) struct Session {
     /// Realized resolution as wire `"WxH"` pixels (the [`leg_output_caps`] value,
     /// default `640x480` when unset) — `active_encode.resolution`.
     encode_resolution: String,
+    /// The size every input is built for. The encoder can go below it live.
+    canvas: (u32, u32),
     picture_shape: Option<cerastream_ipc::messages::PictureShape>,
     /// Realized framerate in fps (the leg caps, default `30.0`) —
     /// `active_encode.framerate`.
@@ -604,6 +606,7 @@ impl Session {
             encode_codec: "h264".to_string(),
             picture_shape: None,
             encode_resolution: "640x480".to_string(),
+            canvas: (640, 480),
             encode_framerate: 30.0,
             encode_decoder: None,
             spool: None,
