@@ -325,9 +325,14 @@ impl Program {
     fn graph(&self) -> Graph {
         let inner = self.engine.inner.lock();
         let session = inner.session.as_ref().expect("a live session");
+        let (cameras, camera_opens) = {
+            let bus = BUS.lock();
+            let bus = bus.as_ref().unwrap();
+            (bus.held.clone(), bus.opens.len())
+        };
         Graph {
-            cameras: BUS.lock().as_ref().unwrap().held.clone(),
-            camera_opens: opened_ports().len(),
+            cameras,
+            camera_opens,
             microphone_opens: microphone::STATE.lock().1,
             pipeline: session.pipeline.clone(),
             ring: Arc::as_ptr(&session.egress.ring) as usize,
@@ -391,7 +396,13 @@ impl Program {
         let encoded = self.encoded(size);
         self.link.hold(true);
         let change = self.change(serde_json::json!({ "resolution": size }));
-        tokio::time::timeout(BOUND, encoded).await.unwrap().unwrap();
+        let result = tokio::time::timeout(BOUND, encoded).await;
+        if !matches!(result, Ok(Ok(()))) {
+            // A replacement drops the old mux probe. Release any blocked sender
+            // before reporting the missed in-place cut, even on timeout.
+            self.link.hold(false);
+            panic!("the original mux did not encode {size}: {result:?}");
+        }
         change
     }
 
