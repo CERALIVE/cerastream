@@ -68,7 +68,9 @@ mod tests {
         let pipeline = crate::engine::launch_watch::pipeline();
         let (tx, rx) = mpsc::channel();
         let camera = |id: &str| {
-            let source = gst::ElementFactory::make("fakesrc")
+            // Activating an unlinked fakesrc starts a producer that can post EOS
+            // before the fixture stores its caps. This pad has no producer.
+            let source = gst::ElementFactory::make("identity")
                 .name(format!("capleg:{id}:0"))
                 .build()
                 .unwrap();
