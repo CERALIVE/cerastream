@@ -255,10 +255,12 @@ fn unconfirmed_layout_recovers_without_becoming_the_next_edit_base() {
 #[test]
 fn three_failed_resumes_stay_suspended_with_one_notice() {
     let (primary, secondary) = ("primary-cam", "secondary-cam");
+    let mut survivor = suspended_session(primary, None);
+    survivor.active = secondary.into();
     let engine = engine_with(
         StreamState::Streaming,
         composition_params(primary, secondary),
-        suspended_session(primary, None),
+        survivor,
     );
     let bus = EventBus::new();
     let mut rx = bus.subscribe();

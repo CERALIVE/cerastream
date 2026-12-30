@@ -627,7 +627,9 @@ async fn three_failed_inset_launches_back_off_on_the_surviving_main() {
                 CaptureCause::SourceChanged,
             ))
         } else {
-            healthy()
+            let mut survivor = healthy()?;
+            survivor.active = "primary".into();
+            Ok(survivor)
         }
     }));
     let mut counts = Vec::new();

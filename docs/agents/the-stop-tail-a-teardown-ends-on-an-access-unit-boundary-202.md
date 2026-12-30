@@ -86,9 +86,10 @@ socket timeout. Quarantine revokes the exception. See the [IPC contract](../adr/
   it would tell the queues in front of it, and `queue` then drops a query without
   answering it. A decoder that asked would wait for good, and hold up its close and
   NULL. Events are therefore dropped like data: GStreamer sends a refused one again
-  ahead of the next buffer, before any buffer probe. Every other Stop, and every live
-  change, keeps the EOS at the sources. A change goes on with the same stream, so its
-  viewers still get the pictures that wait; on SRT its drain still runs to the ceiling.
+  ahead of the next buffer, before any buffer probe. A live layout replacement
+  also cuts at the program outputs, even for a healthy rate change. Waiting
+  upstream pictures and audio can be lost. Work already downstream still drains.
+  Other live changes keep EOS at the sources.
 - **Video and audio failures are alternatives of ONE defect.** The cut lands in
   whichever elementary stream owned the final partial packet, so a run shows
   either a video `corrupt input packet` or an AAC `Input buffer exhausted`, never

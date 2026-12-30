@@ -143,12 +143,12 @@ pub(super) fn suspend_to_secondary_projection(intended: &StartParams) -> Option<
     Some(projection)
 }
 
-fn max_resume_attempts_notice() -> Event {
+fn max_resume_attempts_notice(output: &str) -> Event {
     Event::Error {
         seq: 0,
         code: ProcessErrorCode::CaptureVideoError,
         source: ProcessErrorSource::Engine,
-        reason: Some("composition resume failed; streaming the secondary camera".to_string()),
+        reason: Some(format!("composition resume failed; streaming {output}")),
         selected: false,
         capture_cause: None,
     }
@@ -217,8 +217,21 @@ fn request_suspend_to_secondary(inner: &mut Inner) {
 
 impl Inner {
     pub(super) fn note_layout_failure(&mut self) -> Option<Event> {
+        let params = self.recovery_params()?;
+        let inset = &params.composition.as_ref()?.secondary_input_id;
+        let active = self.session.as_ref()?.active.as_str();
+        let output = if active == super::STANDBY_LEG_ID {
+            "standby"
+        } else if active == inset {
+            "the secondary camera"
+        } else if Some(active) == self.layout_main(params) {
+            "the main camera"
+        } else {
+            "a backup camera"
+        };
         self.intent.resume_attempts = self.intent.resume_attempts.saturating_add(1);
-        (self.intent.resume_attempts == MAX_RESUME_ATTEMPTS).then(max_resume_attempts_notice)
+        (self.intent.resume_attempts == MAX_RESUME_ATTEMPTS)
+            .then(|| max_resume_attempts_notice(output))
     }
 
     /// Prefer the other member on attributed loss. The selector can also run

@@ -1354,7 +1354,9 @@ camera and any rejoined inset to be stable for 3000 ms each. If the inset
 fails during that launch, a front-only picture does not prove the layout.
 After retirement, try the surviving camera on its own. If that fails, use
 only the remaining fallback time for black with both camera routes retained.
-After three failed returns, send one notice and wait for 30 stable seconds
+Count a failed return once whether the main or inset survives, including a
+fallback to standby. After three failures, name the on-air source in one
+notice and wait for 30 stable seconds
 before trying again. A successful return resets the count.
 Losing only the SECONDARY still degrades it alone and now
 reports `degraded`, not `normal` (a matrix finding).

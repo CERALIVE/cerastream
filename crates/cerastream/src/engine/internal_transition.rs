@@ -559,10 +559,6 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let mut inner = engine.inner.lock();
         if camera.input_id.as_deref() != inner.layout_main(&intended) {
             inner.rebuild.layout_primary = inner.layout_main(&intended).map(str::to_owned);
-            if let Some(notice) = inner.note_layout_failure() {
-                drop(inner);
-                engine.publish(notice);
-            }
         }
         (TransitionKind::Suspend, camera)
     } else if let Some(mut cover) = passthrough_cover {
@@ -625,6 +621,7 @@ async fn run_fallback(
         );
     }
     loop {
+        let mut notice = None;
         let result = attempt_and_gate(
             engine,
             fallback_params.clone(),
@@ -633,6 +630,11 @@ async fn run_fallback(
             |inner, outcome| {
                 inner.settle_claimed();
                 inner.settle_deviation(Some(fallback), since_ms);
+                // Count once, after either survivor or its device-free retry settles.
+                // Safe harbor is counted on the next composition tick instead.
+                if fallback == TransitionKind::Suspend && !inner.rebuild.suspends_passthrough {
+                    notice = inner.note_layout_failure();
+                }
                 if outcome == Outcome::Live {
                     inner.intent.projection_diverged = true;
                     inner.report_suspension();
@@ -659,6 +661,9 @@ async fn run_fallback(
             return;
         }
         if result.is_ok() {
+            if let Some(notice) = notice {
+                engine.publish(notice);
+            }
             if fallback == TransitionKind::Suspend {
                 engine.confirm_live_candidate();
             }
