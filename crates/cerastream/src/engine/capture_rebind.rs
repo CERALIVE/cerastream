@@ -253,7 +253,12 @@ impl Session {
     /// refusals are recorded by the build and [`Self::refuse_moved_cameras`], in one
     /// order; live losses keep the order they happen in.
     pub(in crate::engine) fn plan_degrade(&mut self, id: &str, edits: &mut CameraEdits) {
-        edits.remove(self, id, true);
+        let layout = self.composition.as_ref();
+        let replaced = layout.is_some_and(|layout| {
+            layout.secondary_input_id == id
+                && layout.incoming.as_ref().is_some_and(|new| new.placed)
+        });
+        edits.remove(self, id, !replaced);
         self.cameras.lose(id);
     }
 
@@ -279,7 +284,12 @@ impl Session {
         edits: &mut CameraEdits,
     ) -> Event {
         self.plan_degrade(id, edits);
-        self.set_active_leg(STANDBY_LEG_ID, edits);
+        // Losing an off-air spare must not reset the running black cut.
+        // A whole batch can disappear before the first failover is selected.
+        if self.active != STANDBY_LEG_ID {
+            // Only loss ingress knows if this producer had delivered yet.
+            self.set_active_leg(STANDBY_LEG_ID, edits);
+        }
         if let Some(cause) = cause {
             if let Some(ctx) = self.rebind.as_mut() {
                 ctx.capture_causes.insert(id.to_string(), cause);
@@ -575,10 +585,15 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
-        let (launching, resizing, cover) = {
+        let (launching, resizing, program, cover) = {
             let inner = self.inner.lock();
             let cover = build.serving_cover(&inner.rebuild, devices);
-            (inner.launching(), inner.resizing(), cover)
+            (
+                inner.launching(),
+                inner.resizing(),
+                inner.rebuild.program_output(),
+                cover,
+            )
         };
         let mut stands_in = None;
         let mut tries: VecDeque<_> = devices.iter().map(|device| (device, false)).collect();
@@ -586,14 +601,11 @@ impl Engine {
             let serving = cover.as_ref().filter(|d| d.id == original.id);
             let device = serving.unwrap_or(original);
             capture_targets.insert(device.id.clone(), target.clone());
-            let build = &CaptureLegBuild {
-                selected: build.selected.filter(|_| !as_backup),
-                ..*build
-            };
-            let (overrides, source_mode) = build.per_device(device);
+            let source = build.for_output(device, program || as_backup);
+            let (overrides, source_mode) = source.per_device(device);
             let device_build = CaptureLegBuild {
                 overrides: &overrides,
-                ..*build
+                ..source
             };
             let id = Some(device.id.as_str());
             let probe = if device.usb_attachment.is_none() {
@@ -679,7 +691,7 @@ impl Engine {
                     device.id
                 ),
             }
-            if tries.is_empty() && !as_backup {
+            if tries.is_empty() && !as_backup && !program {
                 if let Some(own) = self.opens_in_its_own_mode(build, devices, legs) {
                     outcomes.retain(|outcome| outcome.id != own.id);
                     tries.push_back((own, true));

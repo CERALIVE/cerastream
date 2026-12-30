@@ -32,10 +32,11 @@ impl Engine {
                 .ok_or(EngineError::NotStreaming)?;
             (secondary.plan(session)?, composition.writer())
         };
-        let staged = swap.stage(self)?;
-        // The staged graph's native registration now holds it for teardown.
-        // Let the Stop runner take lifecycle without waiting for the old pad.
+        let live = swap.start(self)?;
+        // The new camera's native registration now holds the graph for teardown.
+        // Let the Stop runner take lifecycle without waiting for its first picture.
         drop(owner.and_then(|(_, lifecycle)| lifecycle.take()));
+        let staged = live.swap(self, attempt)?;
         let applied = Terminal {
             locked_size: install.intended.locked_size.clone(),
             phase: ConfigChangePhase::Applied,
@@ -51,11 +52,9 @@ impl Engine {
         let failure = match write {
             Ok(Ok(())) => {
                 let mut inner = self.inner.lock();
-                let live = inner
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| staged.matches(session));
-                if live && !inner.quarantined() {
+                let session = inner.session.as_ref();
+                let switch = session.and_then(|session| staged.admit(session));
+                if let Some(switch) = switch.filter(|_| !inner.quarantined()) {
                     match inner
                         .stop_ledger
                         .change
@@ -64,6 +63,7 @@ impl Engine {
                         Ok(()) => {
                             let mut edits = CameraEdits::default();
                             let notices = staged.install(
+                                switch,
                                 inner.session.as_mut().expect("validated graph"),
                                 &mut edits,
                             );

@@ -153,10 +153,20 @@ CeraUI can relate a device it already knows to the node the engine lists. Engine
 `pipewire-capture` feature token, which is emitted only when the engine is
 configured for PipeWire and the image installs `pipewiresrc`.
 The live program-audio branch uses that same backend source for initial attach and
-three-second preflight through the PipeWire daemon. Unlike ALSA's unchanged direct
+three-second preflight through the PipeWire daemon. Unlike ALSA's direct
 source→sink probe, the PipeWire probe negotiates through `audioconvert`,
 `audioresample`, and the program's fixed S16LE/48 kHz/stereo caps before `fakesink`;
 this avoids the real-hardware PAUSED stall of a bare `pipewiresrc → fakesink` graph.
+The ALSA check shares one deadline across retries, playback-state changes
+and close. A failed close prevents a second open, including a busy retry.
+Backend replacement also has a deadline. If the previous device monitor
+has not stopped, the engine keeps its handle and refuses to start a second
+monitor. A late initialization cannot publish a stale device list.
+During [audio backend changes](agents/audio-switching-phase-1-5.md), the
+native worker can keep PipeWire discovery running without holding capture.
+It checks the daemon cookie before reuse and matches cached nodes to live
+serials before reseeding, including when a default microphone was unplugged.
+
 An explicit selection that has no live node still fails within the same bound with
 the existing `audio-device-unavailable:` prefix; it never opens another microphone.
 Neither does one that is gone while the registry still lists it: the program's streams set
@@ -228,7 +238,7 @@ for a full observation window, and skips libuvc-held devices (whose node absence
 normal). Recovery is a bounded **one-shot** device-level `authorized` 0→1 toggle
 behind a stable-identity re-enumeration barrier, and ships **disabled by default**
 (`[recovery] usb_reprobe_enabled`) until it is proven against the real state on
-hardware. See `AGENTS.md §CAPTURE NODE LOSS`.
+hardware. See [node loss and disabled recovery](agents/capture-node-loss-driver-bound-node-gone-task-41.md#capture-node-loss-driver-bound-node-gone--task-41-partial--detection-ships-recovery-ships-disabled).
 
 When `start.pipeline` requests an explicit capture family, that family applies
 only to the selected device. Other discovered devices remain fallback legs and

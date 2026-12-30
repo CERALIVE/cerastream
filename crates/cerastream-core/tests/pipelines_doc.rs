@@ -35,9 +35,10 @@ start and <=50 ms throughout sixty seconds of steady delivery. Physical-device\n
 drift qualification remains separate. Signed pad-offset delay stays unchanged.\n\n\
 The runtime ALSA program leg disables source clock provision and native skew slaving.\n\
 It normalizes to F32LE/48 kHz/stereo, relabels the input rate in integer Hz through\n\
-capssetter, then resamples back to the fixed format before the device/silence switch.\n\
-The program keeps its system clock. Capture PTS is removed before rate adaptation;\n\
-output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)\n\
+capssetter, then resamples back to the fixed format in the in-process element\n\
+cerastreamdriftresample, before the device/silence switch.\n\
+The program keeps its system clock. The adapter removes driver PTS and DTS before\n\
+normalization. Output time follows delivered PCM frames. See [ALSA clock notes](notes/alsa-drift.md)\n\
 for the controller, measured limits and separate hardware qualification.\n\n\
 ## Runtime hooks\n\n\
 | BELABOX hook | Builder element name | Typed role |\n\

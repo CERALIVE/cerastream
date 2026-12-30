@@ -42,7 +42,7 @@ pub(super) fn install(session: &Session) {
 }
 
 // Read the linked parser, not its negotiated caps. All program audio is stereo.
-fn streams(mux: &gst::Element, (video, codec): (u16, u8)) -> Option<Vec<u8>> {
+pub(super) fn streams(mux: &gst::Element, (video, codec): (u16, u8)) -> Option<Vec<u8>> {
     let mut entries = Vec::new();
     for pad in mux.sink_pads() {
         let pid = pad_pid(&pad)?;
@@ -67,8 +67,38 @@ fn streams(mux: &gst::Element, (video, codec): (u16, u8)) -> Option<Vec<u8>> {
     Some(entries)
 }
 
+/// Both tables as the mux first writes them, with the whole map and the picture's clock.
+/// Whoever sends them numbers them.
+pub(super) fn tables(video: u16, entries: &[u8]) -> [[u8; 188]; 2] {
+    let [hi, lo] = (0xe000 | video).to_be_bytes();
+    let pat: [u8; 12] = [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe0, 32];
+    let len = entries.len() as u8 + 13;
+    let head: [u8; 12] = [2, 0xb0, len, 0, 1, 0xc1, 0, 0, hi, lo, 0xf0, 0];
+    let pmt = [&head[..], entries].concat();
+    [(0, &pat[..]), (32, &pmt[..])].map(|(pid, section)| {
+        let at = 184 - section.len();
+        let mut ts = [0xff; 188];
+        ts[..6].copy_from_slice(&[0x47, 0x40, pid, 0x30, (at - 6) as u8, 0]);
+        ts[at - 1] = 0;
+        ts[at..184].copy_from_slice(section);
+        ts[184..].copy_from_slice(&crc(section));
+        ts
+    })
+}
+
+fn crc(section: &[u8]) -> [u8; 4] {
+    let mut crc = u32::MAX;
+    for &byte in section {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 };
+        }
+    }
+    crc.to_be_bytes()
+}
+
 // True only once the mux itself supplies the whole map. Preserve the TS
-// header, continuity, section version and PCR PID, including an audio clock.
+// header, continuity, section version and PCR PID.
 fn complete(ts: &mut [u8; 188], entries: &[u8]) -> bool {
     let start = 6 + usize::from(ts[4]);
     if ts[3] & 0x30 != 0x30
@@ -101,14 +131,8 @@ fn complete(ts: &mut [u8; 188], entries: &[u8]) -> bool {
     ts[4] = (at - 6) as u8;
     ts[at + 2] = (185 - at) as u8;
     ts[at + 12..184].copy_from_slice(entries);
-    let mut crc = u32::MAX;
-    for &byte in &ts[at..184] {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
-            crc = (crc << 1) ^ if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 };
-        }
-    }
-    ts[184..].copy_from_slice(&crc.to_be_bytes());
+    let check = crc(&ts[at..184]);
+    ts[184..].copy_from_slice(&check);
     false
 }
 

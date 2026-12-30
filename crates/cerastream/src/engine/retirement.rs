@@ -288,6 +288,9 @@ impl SessionRetirement {
         let inner = Arc::clone(&engine.inner);
         let after_pass = engine.runner.in_pass().then(|| Arc::clone(&engine.runner));
         let deadline = self.native_deadline;
+        // Both terminal restore and idle reload retain their native job.
+        // Only a successful apply can commit a pending idle preference.
+        let (overdue, backend_cutoff) = oneshot::channel();
         #[cfg(test)]
         let waits = after_pass
             .as_ref()
@@ -319,14 +322,19 @@ impl SessionRetirement {
             native::Job::start(RESTORE_STAGE, move || {
                 // Never wait for a holder of the engine lock on a Tokio worker.
                 drop(inner.lock());
-                super::audio_backend::apply_audio_backend(&monitor, &meter, backend).map_err(
-                    |error| {
-                        let active = monitor.lock().active_backend();
-                        let agreement =
-                            active.filter(|backend| meter.lock().configured_backend() == *backend);
-                        RetirementFailure::BackendApply { error, agreement }
-                    },
-                )?;
+                super::audio_backend::apply_with_owner(
+                    &monitor,
+                    &meter,
+                    backend,
+                    std::time::Instant::now() + cerastream_core::sources::INITIAL_ENUMERATION_BOUND,
+                    Some(overdue),
+                )
+                .map_err(|error| {
+                    let active = monitor.lock().active_backend();
+                    let agreement =
+                        active.filter(|backend| meter.lock().configured_backend() == *backend);
+                    RetirementFailure::BackendApply { error, agreement }
+                })?;
                 Ok(Settled::Applied(backend))
             })
             .finish()
@@ -339,14 +347,14 @@ impl SessionRetirement {
         self.task.spawn_on(
             async move {
                 tokio::pin!(apply);
-                let result = match tokio::time::timeout_at(deadline, &mut apply).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        completion.overdue(RESTORE_STAGE);
-                        apply.await
-                    }
-                };
-                completion.finish(result);
+                tokio::select! {
+                    biased;
+                    result = &mut apply => return completion.finish(result),
+                    Ok(()) = backend_cutoff => {}
+                    () = tokio::time::sleep_until(deadline) => {}
+                }
+                completion.overdue(RESTORE_STAGE);
+                completion.finish(apply.await);
             },
             &self.runtime,
         );
@@ -420,7 +428,9 @@ impl SessionRetirement {
 
     pub(super) fn cut_in_media(&self) {
         if let Some(media) = &self.media {
-            media.close();
+            // A repeat can cut into a client drain, but cannot revoke or
+            // restart a picture finish already authorized before handoff.
+            media.close_admission();
         }
     }
 
@@ -476,7 +486,9 @@ impl SessionRetirement {
     }
 
     fn fail(&mut self, failure: RetirementFailure) {
-        self.cut_in_media();
+        if let Some(media) = &self.media {
+            media.close();
+        }
         if let Some(native) = &self.native_released {
             native.get_or_init(|| false);
         }
@@ -697,13 +709,16 @@ impl Engine {
     // change projects Stopping, with its edge, in this section; an ordinary
     // change's replacement stays Idle and unpublished (I5).
     pub(super) fn retire_session(&self) {
-        let mut inner = self.inner.lock();
+        self.retire_session_locked(&mut self.inner.lock());
+    }
+
+    pub(super) fn retire_session_locked(&self, inner: &mut Inner) {
         inner.current_params = None;
         if let Some(session) = inner.session.take() {
-            self.install_retirement(&mut inner, session, ReleaseAudio::KeepBackend);
+            self.install_retirement(inner, session, ReleaseAudio::KeepBackend);
         }
         let step = inner.holding_step();
-        self.project(&mut inner, StreamState::Idle, step);
+        self.project(inner, StreamState::Idle, step);
     }
 
     /// Transfer a graph even if it never reached `Inner.session`.
@@ -726,17 +741,21 @@ impl Engine {
         unwound: impl FnOnce() -> bool + Send + 'static,
     ) {
         let media = super::authority::StopMedia::from_session(&session);
+        // The cancel ends it here, but not for the next graph of the stream.
+        let episode = session.reconnect;
         session.cancel_reconnect();
         let kept = Arc::clone(&self.kept_capture);
         let stream_ends = audio != ReleaseAudio::KeepBackend;
         let next = inner.rebuild.link.clone().filter(|_| !stream_ends);
+        let uplink = (!stream_ends).then(|| inner.rebuild.uplink.clone());
         let closed = inner.closing(&session);
         self.install_release(inner, audio, move |overdue| {
             let report = move || {
                 let _slot = overdue.send(());
             };
+            let up = !stream_ends && session.transport.stats().is_ok();
             // A dead connection is not worth keeping: it closes with its graph, as ever.
-            let next = next.filter(|_| session.transport.stats().is_ok());
+            let next = next.filter(|_| up);
             let keep_link = next.is_some();
             if !unwound() || !session.teardown_retained(&kept, stream_ends, keep_link, report) {
                 if keep_link {
@@ -759,6 +778,9 @@ impl Engine {
                 }
             }
             let link = next.map(|next| (next, Link::of(&session)));
+            if let Some(uplink) = uplink {
+                uplink.learn(&session, up, episode);
+            }
             drop(session);
             if let Some((next, link)) = link {
                 next.keep(link);

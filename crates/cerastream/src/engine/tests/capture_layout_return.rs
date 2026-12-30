@@ -38,6 +38,145 @@ fn legs(matrix: &Matrix) -> Vec<String> {
     ids.iter().map(|leg| leg.id.clone()).collect()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_suspend_only_rebuilds_while_the_layout_is_down() {
+    delayed_loss(TransitionKind::Suspend).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_adapt_only_rebuilds_while_the_backup_is_on_air() {
+    delayed_loss(TransitionKind::Adapt).await;
+}
+
+fn queue_after_dwell(engine: &Engine, composed: bool) {
+    if composed {
+        crate::engine::composition_suspend::composition_suspend_tick_at(
+            &mut engine.inner.lock(),
+            Instant::now() + Duration::from_secs(3),
+        );
+    } else {
+        let since = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .automatic_failover
+            .as_ref()
+            .unwrap()
+            .since;
+        engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    }
+}
+
+async fn delayed_loss(kind: TransitionKind) {
+    for (recovered, lost_again) in [(false, false), (true, false), (true, true)] {
+        let composed = kind == TransitionKind::Suspend;
+        let mut matrix = if composed { layout() } else { slower_backup() };
+        let engine = Arc::clone(&matrix.engine);
+        let (a, b) = {
+            let devices = engine.device_registry_guard();
+            (
+                devices.get("a-cam").unwrap().clone(),
+                devices.get("b-cam").unwrap().clone(),
+            )
+        };
+        if !composed {
+            failover_policy(&matrix, FailoverRatePolicy::Adapt);
+        }
+        matrix.registry(vec![b.clone()]);
+        queue_after_dwell(&engine, composed);
+        let (original, projection) = {
+            let inner = engine.inner.lock();
+            let pending = inner
+                .intent
+                .pending
+                .as_ref()
+                .expect("loss queued a transition");
+            assert_eq!(pending.kind, kind);
+            (
+                inner.session.as_ref().unwrap().pipeline.clone(),
+                pending.projection.clone(),
+            )
+        };
+        let builds = Arc::new(Mutex::new(vec![Ok(projection)]));
+        matrix.internal_factory(Arc::clone(&builds));
+        if recovered {
+            let (start, clock) = matrix.clock();
+            matrix.registry(vec![a.clone(), b.clone()]);
+            if composed {
+                // The second pass replaces the inset's stale pad.
+                matrix.registry(vec![a, b.clone()]);
+                // Matrix::composition pins a fallbackswitch to the primary
+                // pad. Unlike a compositor it cannot follow a new sink_0.
+                let inner = engine.inner.lock();
+                let session = inner.session.as_ref().unwrap();
+                let layout = session.composition.as_ref().unwrap();
+                assert!(!layout.is_down());
+                let primary = session
+                    .legs
+                    .iter()
+                    .find(|leg| leg.id == layout.primary_input_id)
+                    .unwrap();
+                assert_ne!(
+                    Some(&primary.sink_pad),
+                    matrix.compositor_primary_pad.as_ref()
+                );
+                layout
+                    .element
+                    .set_property("active-pad", Some(&primary.sink_pad));
+            } else {
+                matrix.tick_at(start, &clock, 3000);
+            }
+            assert_eq!(legs(&matrix), ["a-cam", "b-cam"]);
+            matrix.assert_capture(CaptureState::Normal, "a-cam", &[]);
+            matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
+        }
+        if lost_again {
+            matrix.registry(vec![b]);
+        }
+        // Only now let the supervision loop dispatch the queued work.
+        engine.internal_transition_tick(&tokio::runtime::Handle::current());
+        matrix.await_transition().await;
+        assert!(engine.inner.lock().intent.pending.is_none());
+        let current = engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .pipeline
+            .clone();
+        if recovered {
+            assert_eq!(
+                current, original,
+                "stale {kind:?} retired the recovered graph"
+            );
+            assert_eq!(builds.lock().unwrap().len(), 1);
+            if !lost_again {
+                matrix.checkpoint(CaptureState::Normal, "a-cam", &[]);
+                continue;
+            }
+            // A second loss must earn its own grace or dwell, even on the same camera.
+            queue_after_dwell(&engine, composed);
+            assert_eq!(
+                engine.inner.lock().intent.pending.as_ref().unwrap().kind,
+                kind
+            );
+            assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+            matrix.await_transition().await;
+            assert_ne!(
+                engine.inner.lock().session.as_ref().unwrap().pipeline,
+                original
+            );
+        } else {
+            assert_ne!(current, original);
+        }
+        assert!(builds.lock().unwrap().is_empty());
+        matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
+    }
+}
+
 #[test]
 fn a_first_camera_back_within_the_grace_resumes_its_layout() {
     for id in IDS {

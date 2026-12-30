@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use cerastream_core::config::AudioBackend;
 use cerastream_core::graph::RealizedGraph;
 use cerastream_core::liveness::{FrameLiveness, DEFAULT_STALL_MS};
-use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewLeg, PreviewSourceFailure};
+use cerastream_core::preview::{splice_preview, PreviewEvent, PreviewSourceFailure};
 use cerastream_core::switching::{SwitchEngine, SwitchPolicy};
 use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::ActiveEncode;
@@ -42,7 +42,7 @@ use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
 use super::capture::{
     network_leg, requested_capture_mode, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
-use super::capture_rebind::CaptureRebindCtx;
+use super::capture_rebind::{CaptureRebindCtx, SplicedCapture};
 use super::capture_resilience::capture_start_policy::{plan_initial_active, InitialActive};
 use super::capture_resilience::StartOrigin;
 use super::composition::CompositionSelection;
@@ -59,7 +59,6 @@ use super::network::{
 };
 use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
 use super::platform_plan::PlatformPlan;
-use super::preview_publish::attach_session_preview_publisher;
 use super::probe::NetworkCodecCell;
 use super::session::ResolvedEncode;
 use super::session_switch::failover_leg;
@@ -518,15 +517,50 @@ impl Engine {
             .or_else(|| params.input_id.clone())
     }
 
+    fn rebind_after_splice(
+        &self,
+        params: &StartParams,
+        build: &CaptureLegBuild<'_>,
+        cameras: &[cerastream_core::sources::DiscoveredDevice],
+        lost: &[(String, Option<String>)],
+        spliced: SplicedCapture,
+    ) -> (CaptureRebindCtx, StreamCameras) {
+        let degraded: Vec<_> = spliced
+            .causes
+            .iter()
+            .map(|entry| entry.device.clone())
+            .chain(lost.iter().map(|(id, _)| id.clone()))
+            .collect();
+        CaptureRebindCtx::for_start(
+            build.out_caps.to_owned(),
+            build.intent,
+            build.selected.map(str::to_string),
+            build.overrides.clone(),
+            build.plan,
+            build.video,
+            build.input_mode,
+            cameras,
+            lost,
+            self.on_air_request(params.input_id.as_deref()).as_deref(),
+            &degraded,
+            spliced,
+        )
+    }
+
     pub(super) fn build_transcode_session(
         &self,
         params: &StartParams,
-        resolved: ResolvedEncode,
+        mut resolved: ResolvedEncode,
         gop_probe: (&'static str, Option<u64>),
         transcode_reason: Option<&'static str>,
         composition_selection: Option<CompositionSelection>,
         origin: StartOrigin,
     ) -> Result<Session, EngineError> {
+        // Rank against both program axes, even when Start left one at its default.
+        if self.inner.lock().rebuild.program_output() {
+            resolved.requested.resolution = resolved.overrides.resolution;
+            resolved.requested.framerate = Some(resolved.output.framerate);
+        }
         let (gop_probe_outcome, gop_probe_ms) = gop_probe;
         let ResolvedEncode {
             profile,
@@ -549,11 +583,8 @@ impl Engine {
         let audio_delay_ms = Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref())));
 
         let mut tail = resolved.program_tail(params)?;
-        // Splice the on-demand preview tap ONLY when a preview server is bound
-        // (`run.rs` set the publisher). The tap is an H.264 downscale
-        // off the raw video feeding the program encoder — independent of the egress
-        // `video` codec (Gap 12). Splice can only fail without a program encoder,
-        // which the tail always has, so a failure is a real internal error.
+        // A bound preview server taps raw video before the program encoder,
+        // so its H.264 downscale is independent of the egress codec.
         let size = super::preview_encode::preview_size(params.picture_shape.map(|_| output.size));
         let (preview_publisher, preview_encode) = self.prepare_preview_tail(&mut tail, size)?;
         let bitrate_unit = encoder_bitrate_unit(base);
@@ -683,29 +714,11 @@ impl Engine {
                 if params.orientation_owner.is_some() && !self.inner.lock().rebuild.restoring {
                     check_selected_capture(selected, origin, &spliced.causes)?;
                 }
-                let mut degraded: Vec<String> = spliced
-                    .causes
-                    .iter()
-                    .map(|entry| entry.device.clone())
-                    .collect();
                 for (id, _) in &lost {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
-                    degraded.push(id.clone());
                 }
-                let (context, built) = CaptureRebindCtx::for_start(
-                    out_caps.clone(),
-                    intent,
-                    selected.map(str::to_string),
-                    requested.clone(),
-                    self.plan,
-                    video,
-                    input_mode,
-                    &cameras,
-                    &lost,
-                    self.on_air_request(params.input_id.as_deref()).as_deref(),
-                    &degraded,
-                    spliced,
-                );
+                let (context, built) =
+                    self.rebind_after_splice(params, &build, &cameras, &lost, spliced);
                 rebind = Some(context);
                 record = built;
             }
@@ -765,11 +778,8 @@ impl Engine {
             self.origin,
         )?;
 
-        // Recover the spliced preview leg (if the tee splice ran), pump its appsink
-        // onto the preview bus (and its sidecar MSE muxer, so an MSE-tier client is
-        // served fMP4 mid-stream too — not only while idle), and install it into
-        // the shared activation handle. It stays idle (encoder below PLAYING, zero
-        // cost) until a WS consumer connects — the server flips `LegControl` then.
+        // Connect the preview bus and MSE muxer. The leg stays idle until
+        // a WebSocket consumer activates it through LegControl.
         self.attach_built_preview(&pipeline, preview_publisher);
 
         let audio = self.attach_program_audio(&pipeline, &mux, params, &resolved, origin)?;
@@ -782,6 +792,7 @@ impl Engine {
             picture,
             failover_rate_policy: params.failover_rate_policy.unwrap_or_default(),
             automatic_failover: None,
+            passthrough_lost: false,
             allocation_router: self.route_allocations(&pipeline, &encoder, &out_caps, size)?,
             pipeline,
             program_sink: appsink,
@@ -836,6 +847,7 @@ impl Engine {
             encode_codec,
             picture_shape: params.picture_shape,
             encode_resolution,
+            canvas: output.size,
             encode_framerate,
             encode_decoder: None,
             spool,
@@ -854,23 +866,6 @@ impl Engine {
         };
         finish_standby_start(&mut session);
         Ok(session)
-    }
-
-    fn attach_built_preview(
-        &self,
-        pipeline: &gst::Pipeline,
-        publisher: Option<tokio::sync::broadcast::Sender<cerastream_core::preview::PreviewEvent>>,
-    ) {
-        if let Some(publisher) = publisher {
-            if let Some(mut leg) = PreviewLeg::from_pipeline(pipeline) {
-                let init = self.preview_leg.session_mse_init();
-                if let Err(error) = attach_session_preview_publisher(&mut leg, publisher, init)
-                    .and_then(|()| self.preview_leg.install(leg))
-                {
-                    cerastream_core::jlog!(Error, "session preview installation refused: {error}");
-                }
-            }
-        }
     }
 
     fn route_allocations(
@@ -921,7 +916,10 @@ impl Engine {
             backend,
             origin,
             bound: None,
-            safety: &super::audio::AudioSafety::default(),
+            safety: &super::audio::AudioSafety {
+                kept: Some(Arc::clone(&self.kept_capture)),
+                cancel: None,
+            },
         })
     }
 
@@ -970,9 +968,18 @@ impl Engine {
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str());
+                let defer = self.inner.lock().rebuild.device_free;
                 let (resolved, factory, initial) = if let Some(bound) = bound {
-                    let (resolved, factory, lost) = bound.source(backend, &device, origin)?;
+                    let (resolved, factory, lost) =
+                        bound.source(backend, &device, origin, defer)?;
                     (resolved, factory, InitialAudio::decided(lost))
+                } else if defer {
+                    let factory: Arc<AudioSourceFactory> = Arc::new(realize_audio_source);
+                    (
+                        ResolvedAudioDevice::new(backend, &device, &device),
+                        factory,
+                        InitialAudio::Lost,
+                    )
                 } else {
                     let selected = resolve_selected_audio(backend, &device, &self.device_registry);
                     let missing = selected.is_err()

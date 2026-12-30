@@ -262,11 +262,14 @@ pub(crate) fn attach_appsink(
                             ) {
                                 graph.state.lock().pictures.invalidate();
                             } else {
-                                graph.state.lock().pictures.group(map.as_slice());
+                                graph.state.lock().mux_group(map.as_slice());
                             }
                         }
                         produced.fetch_add(1, Ordering::Relaxed);
-                        ring.push(map.as_slice(), origin.elapsed().as_millis() as u64);
+                        let chunk = ring.push(map.as_slice(), origin.elapsed().as_millis() as u64);
+                        if let Some(graph) = &program {
+                            graph.queued(chunk, map.as_slice());
+                        }
                     } else if let Some(graph) = observer {
                         graph.state.lock().pictures.invalidate();
                     }

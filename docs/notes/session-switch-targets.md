@@ -73,6 +73,22 @@ from targets and admission, and the roster's source fields for a retimed backup;
 `("standby", Some("bt709"))` tuple because standby is a real, always-built leg.
 No board has run either.
 
+### Negotiated camera formats [PARTIAL, host tests only]
+
+Read the engine journal for `negotiated-format`. For example:
+
+```text
+negotiated-format graph=cerastreamprogram0 open=2 node=/dev/video7 codec=mjpeg size=1920x1080 rate=60000/1001
+```
+
+Match the node to the live camera roster, not a serial. Within one process,
+`graph` is the pipeline name and `open` identifies the attached source leg.
+A new attachment gets a new number. Both selected and spare cameras report
+fixed source caps before decoding and scaling, on negotiation or a format
+change. A cut or encoder-only edit need not produce another line. Missing
+or incomplete caps are not evidence of a mode. Negotiation alone does not
+prove a camera kept delivering pictures or a graph went on air.
+
 ## Discriminating synthetic caps
 
 The production session builder gives its two synthetic legs identical output

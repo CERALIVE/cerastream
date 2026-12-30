@@ -1149,8 +1149,8 @@ subscriber can tell an audio program switch (`media_class:"audio"`, emitted by
 
 ### 11. `change-config` — client → server (request/response)
 
-Change the live capture/encode configuration. Resolution, framerate, codec,
-pipeline profile and primary input device are baked into the graph at build time,
+Change the live capture/encode configuration. Framerate, codec, pipeline profile,
+primary input device and the size of the inputs are baked into the graph at build time,
 so changing any of them means REPLACING the session — this method makes that
 replacement recoverable instead of leaving a dead stream when the new settings
 turn out to be unrealizable on the actual hardware. **Additive**
@@ -1164,6 +1164,29 @@ absent ⇒ "keep the live value". An empty delta is rejected with
 worst possible outcome. `input_id` is part of the delta, so a **source change
 rides this transaction** rather than the live `switch-input` path (which switches
 a pad and cannot renegotiate caps).
+
+**Live program output.** Require `live-program-output` in the running engine's
+`get-capabilities.features` on this connection after `hello`. If the call is
+unsupported, the array is absent or the token is missing, keep the native
+mode checks. Neither a version nor a previous connection proves support.
+
+For a live camera transcode, send `resolution`, `framerate` or both without
+changing the pipeline, input or capture mode. An omitted axis keeps its live
+program value. The engine can scale or retime the same serving camera rather
+than switch cameras to match the output. The camera still opens in a mode it
+offers. Platform and pipeline limits and the normal Apply checks still apply.
+Refuse this nonnative output change during passthrough or without a live camera,
+including black standby. It adds no camera mode to idle selection or Start.
+
+**A resolution alone.** Send `resolution` without any other field to let the running
+encoder make the new size. The camera, the microphone and the connection then stay, and
+the picture does not stop for them. This needs a live camera transcode, an encoder that
+can change its size while it plays, and a size of the same shape no larger than the one
+the stream was built at. The engine decides; a client cannot see or ask for it. The
+phases and the bound are the same. `applied` means that the connection accepted a whole
+keyframe of the new size. `reverted` with `gate_timeout` can mean that the encoder is back
+at the old size without a rebuild. Any other change follows the full transaction below.
+[PARTIAL: host tests only. See [the conditions](../agents/picture.md).]
 
 A non-null composition-only delta on an already-composed session is the narrow live
 exception. Repeating `secondary_input_id` writes `layout` on the running
@@ -1239,7 +1262,10 @@ Black during a rebuild does not necessarily mean `no_camera`. If the
 selected input failed and another real input is still open, Apply and
 rollback wait for that input's advancing video and the same send check.
 Black alone cannot confirm that input. If no camera remains, a camera
-Apply can revert to the old settings on standby.
+Apply can revert to the old settings on standby. If the selected camera
+drops and the trial delivers standby, losing a warming spare does not
+end the program. The trial stays live but unconfirmed. Its actual output
+size can differ from the saved size.
 
 **Live but unconfirmed.** A viable replacement that misses confirmation stays
 on air. The reply, `config-change` event and keyed receipt agree on
@@ -1318,10 +1344,20 @@ block in its driver and ordinary camera replug is unchanged. Once an operator
 Stop is accepted for the stream, camera recovery on it starts no further native
 step (one already admitted finishes), and a camera lost from its graph, or a
 capture or compositor error on that graph's bus, is left to the stream's
-retirement and publishes no degrade. An operator Stop
-also closes new video-piece and microphone-retry admission even on a settled
-graph. A video piece
-already handed to the transport can finish all its native sends. A legacy
+retirement and publishes no degrade. An operator Stop closes normal media
+sends and microphone retries at acceptance. A piece already admitted can
+finish. On a settled live SRT or SRTLA stream without disk spooling, the
+sender may also finish the one video access unit whose transmission already
+started. This includes a successful offer in flight at acceptance. Only
+continuous video packets for that same unit may follow, even if the mux
+flushes them later. No new picture, audio, replay or reconnect is admitted.
+
+The sender checks one 100 ms window from operator acceptance before every
+continuation offer. Repeating Stop with any cause neither shortens nor
+extends that window, including during retirement. A full buffer, short write,
+link failure, uncertain boundary or quarantine ends the attempt. The last
+admitted SRT call can still spend its existing 250 ms send timeout. These
+limits do not change release deadlines or prove delivery. A legacy
 unscoped Stop keeps its existing drain behavior. If native release is still
 pending, it returns `cerastream.state.stop_retiring` with the held stream's
 `attempt_id`; successful Idle is not returned for an unconfirmed release.
@@ -1578,6 +1614,8 @@ export const configChangeEventSchema = z.object({
                                           // "stopped" a Stop that cut in, "internal_error"
                                           // a change whose own work unwound
 ```
+
+If the stream stays live, the engine publishes one full `status` with the current `active_encode` immediately after `applied` or `reverted` for ordinary subscribers.
 
 A level event carries `source`/`channels`/`rms_db`/`peak_db`/`floor_db` and omits
 `unavailable`; an `unavailable` event carries `unavailable: true` + `reason` and
@@ -2025,7 +2063,8 @@ and replies `{state, attempt_id, outcome}`:
 
 A repeated Stop for the same identity keeps the first recorded cause. An
 operator repeat after a client Stop still cuts in like an operator Stop: it
-closes session media admission and cuts into capture recovery. While its stream
+closes normal media admission and cuts into capture recovery. The same
+single-picture limit applies only while the graph is still settled. While its stream
 is still held a repeat can return its current outcome without repeating
 teardown, once it can match the owner.
 
@@ -2276,7 +2315,9 @@ does not guarantee an Idle snapshot.
 | `cerastream.state.attempt_capacity` | -32009 | No pending reservation slots are free |
 
 This is additive within `cerastream-ipc/1`. The original v1 method inventory
-and event topics stay unchanged. The proposed binding is `2026.11.3`.
+and event topics stay unchanged. The proposed binding for this revision was
+`2026.11.3`. Binding versions here record history, not the installed engine.
+CeraUI now owns the [private client](#cross-language-conformance-fixtures).
 
 ### 0.24.0 — capture selection clears
 
@@ -2643,7 +2684,7 @@ by hand. CI regenerates them with `cargo test -p cerastream-ipc` and runs
 `git diff --exit-code crates/cerastream-ipc/tests/fixtures/ipc/` to catch drift.
 
 CeraUI's `packages/cerastream/scripts/sync-fixtures.ts` copies the corpus from
-a pinned producer commit. `tests/ipc-conformance.test.ts` in that package checks
+a 40-character producer SHA on cerastream `main`. `tests/ipc-conformance.test.ts` in that package checks
 the Zod mirror against those bytes. Engine CI runs CeraUI's live client against
 the new server without requiring a consumer pin change for additive fields.
 

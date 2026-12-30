@@ -7,6 +7,8 @@
 mod audio_bridge;
 #[path = "common/child.rs"]
 mod child;
+#[path = "real_pipewire/discovery.rs"]
+mod discovery;
 #[path = "../src/engine/encode/elements.rs"]
 mod encode;
 #[path = "real_pipewire/graph.rs"]
@@ -47,6 +49,52 @@ fn pw_top_parses_sync_and_async_followers_in_the_final_snapshot() {
             expected
         );
     }
+}
+
+#[test]
+fn audio_discovery_survives_backend_changes_and_releases_on_shutdown() {
+    use cerastream_core::sources::{monitor::AudioDiscovery, DeviceRegistry, NullSink};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    session::run(
+        "audio_discovery_survives_backend_changes_and_releases_on_shutdown",
+        Fixture::Clock {
+            source_group: false,
+        },
+        |_| {
+            gst::init().unwrap();
+            let provider = gst::DeviceProviderFactory::by_name("pipewiredeviceprovider").unwrap();
+            assert!(!provider.is_started());
+            let discovery = AudioDiscovery::default();
+            let registry = Arc::new(Mutex::new(DeviceRegistry::new(Arc::new(NullSink))));
+            use AudioBackend::{Alsa, Pipewire};
+            for backend in [Pipewire, Alsa, Pipewire] {
+                DeviceRegistry::clear_shared_audio(&registry);
+                assert!(registry.lock().unwrap().list().is_empty());
+                let mut monitor = discovery.spawn(Arc::clone(&registry), backend).unwrap();
+                monitor
+                    .initialize_until(Instant::now() + session::BUDGET)
+                    .unwrap();
+                assert!(monitor.wait_initial_enumeration(session::BUDGET));
+                if backend == Pipewire {
+                    assert!(registry.lock().unwrap().list().iter().any(|device| {
+                        device
+                            .pipewire_node
+                            .as_ref()
+                            .and_then(|n| n.node_name.as_deref())
+                            == Some("cerastream-test-source")
+                    }));
+                }
+                monitor
+                    .stop_until(Instant::now() + session::BUDGET)
+                    .unwrap();
+                assert!(provider.is_started());
+            }
+            drop(discovery);
+            assert!(!provider.is_started());
+        },
+    );
 }
 
 #[test]

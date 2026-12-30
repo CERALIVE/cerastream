@@ -4,7 +4,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -91,10 +91,67 @@ impl MonitorConfig {
 /// Bound for the initial enumeration barrier.
 pub use initial_enumeration::INITIAL_ENUMERATION_BOUND;
 
-/// A running device monitor. Owns the worker thread; stops it on drop.
+type MonitorLoop<T> = fn(
+    &T,
+    &Mutex<DeviceRegistry>,
+    &dyn EventSink,
+    &MonitorConfig,
+    &AtomicBool,
+    &InitialEnumeration,
+);
+
+#[cfg(test)]
+mod lifecycle_tests;
+
+mod audio;
+pub use audio::AudioDiscovery;
+
+struct MonitorRequest {
+    config: MonitorConfig,
+    stop: Arc<AtomicBool>,
+    startup: mpsc::SyncSender<Result<(), String>>,
+    done: mpsc::Sender<()>,
+    registry: Arc<Mutex<DeviceRegistry>>,
+    initial: InitialEnumeration,
+}
+
+impl MonitorRequest {
+    fn run<T>(
+        self,
+        build: impl FnOnce(&MonitorConfig) -> Result<T, String>,
+        run: MonitorLoop<T>,
+        release: impl FnOnce(T),
+    ) {
+        match build(&self.config) {
+            Ok(monitor) => {
+                if self.startup.send(Ok(())).is_ok() && !self.stop.load(Ordering::Acquire) {
+                    let sink = lock_recover(&self.registry).sink_handle();
+                    run(
+                        &monitor,
+                        &self.registry,
+                        sink.as_ref(),
+                        &self.config,
+                        &self.stop,
+                        &self.initial,
+                    );
+                }
+                release(monitor);
+            }
+            Err(error) => {
+                let _ = self.startup.send(Err(error));
+            }
+        }
+        let _ = self.done.send(());
+    }
+}
+
+/// The worker owns the native monitor through final release.
 pub struct DeviceMonitor {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    // Preserve Sync for readers of the registry and enumeration latch. Only
+    // the exclusive owner takes the receipts; neither mutex waits on a peer.
+    startup: Option<Mutex<mpsc::Receiver<Result<(), String>>>>,
+    released: Option<Mutex<mpsc::Receiver<()>>>,
     registry: Arc<Mutex<DeviceRegistry>>,
     initial: InitialEnumeration,
 }
@@ -110,50 +167,91 @@ impl DeviceMonitor {
         registry: Arc<Mutex<DeviceRegistry>>,
         config: MonitorConfig,
     ) -> Result<Self, String> {
+        let deadline = Instant::now() + INITIAL_ENUMERATION_BOUND;
+        let mut monitor = Self::spawn(registry, config)?;
+        if let Err(error) = monitor.initialize_until(deadline) {
+            let _ = monitor.stop_until(deadline);
+            return Err(error);
+        }
+        Ok(monitor)
+    }
+
+    /// Start native initialization without authorizing registry writes yet.
+    ///
+    /// # Errors
+    /// Returns an error if the worker could not be spawned.
+    pub fn spawn(
+        registry: Arc<Mutex<DeviceRegistry>>,
+        config: MonitorConfig,
+    ) -> Result<Self, String> {
+        Self::spawn_with(registry, config, build_monitor, run_loop, |monitor| {
+            monitor.native.stop();
+        })
+    }
+
+    fn spawn_with<T: 'static>(
+        registry: Arc<Mutex<DeviceRegistry>>,
+        config: MonitorConfig,
+        build: impl FnOnce(&MonitorConfig) -> Result<T, String> + Send + 'static,
+        run: MonitorLoop<T>,
+        release: impl FnOnce(T) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (handle, request) = Self::request(registry, config);
+        thread::Builder::new()
+            .name("cerastream-devmon".to_string())
+            .spawn(move || request.run(build, run, release))
+            .map_err(|e| format!("spawn device-monitor thread: {e}"))?;
+        Ok(handle)
+    }
+
+    fn request(
+        registry: Arc<Mutex<DeviceRegistry>>,
+        config: MonitorConfig,
+    ) -> (Self, MonitorRequest) {
         let stop = Arc::new(AtomicBool::new(false));
-        let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        // Rendezvous: a worker arriving after timeout cannot enter run_loop.
+        let (init_tx, startup) = mpsc::sync_channel(0);
+        let (done, released) = mpsc::channel();
         let initial = InitialEnumeration::new();
 
-        let worker_reg = Arc::clone(&registry);
-        let worker_stop = Arc::clone(&stop);
-        let worker_initial = initial.clone();
-        let sink = lock_recover(&registry).sink_handle();
-        let handle = thread::Builder::new()
-            .name("cerastream-devmon".to_string())
-            .spawn(move || match build_monitor(&config) {
-                Ok(monitor) => {
-                    let _ = init_tx.send(Ok(()));
-                    run_loop(
-                        &monitor,
-                        &worker_reg,
-                        sink.as_ref(),
-                        &config,
-                        &worker_stop,
-                        &worker_initial,
-                    );
-                    worker_initial.raise();
-                    monitor.stop();
-                }
-                Err(e) => {
-                    worker_initial.raise();
-                    let _ = init_tx.send(Err(e));
-                }
-            })
-            .map_err(|e| format!("spawn device-monitor thread: {e}"))?;
+        let request = MonitorRequest {
+            config,
+            stop: Arc::clone(&stop),
+            startup: init_tx,
+            done,
+            registry: Arc::clone(&registry),
+            initial: initial.clone(),
+        };
+        let handle = Self {
+            stop,
+            startup: Some(Mutex::new(startup)),
+            released: Some(Mutex::new(released)),
+            registry,
+            initial,
+        };
+        (handle, request)
+    }
 
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                stop,
-                handle: Some(handle),
-                registry,
-                initial,
-            }),
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                Err(e)
-            }
-            Err(_) => Err("device-monitor thread exited before init".to_string()),
-        }
+    /// Authorize discovery once, within the caller's remaining launch budget.
+    ///
+    /// # Errors
+    /// Fails on timeout, worker failure or a repeated initialization attempt.
+    pub fn initialize_until(&mut self, deadline: Instant) -> Result<(), String> {
+        let startup = self
+            .startup
+            .take()
+            .ok_or("device-monitor startup consumed")?
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("device-monitor startup timed out")?;
+        startup
+            .recv_timeout(remaining)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => "device-monitor startup timed out",
+                mpsc::RecvTimeoutError::Disconnected => "device-monitor thread exited before init",
+            })?
     }
 
     /// Wait for the initial enumeration, bounded so boot cannot hang.
@@ -174,22 +272,42 @@ impl DeviceMonitor {
         &self.registry
     }
 
-    /// Signal the worker to stop and join it.
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+    /// Retain this handle on timeout and retry before admitting another worker.
+    ///
+    /// # Errors
+    /// Timeout leaves the receipt pending. Disconnection is not proof of release.
+    pub fn stop_until(&mut self, deadline: Instant) -> Result<(), mpsc::RecvTimeoutError> {
+        self.stop.store(true, Ordering::Release);
+        self.startup = None;
+        if let Some(released) = &mut self.released {
+            let released = released.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            released.recv_timeout(remaining)?;
+            self.released = None;
         }
+        Ok(())
+    }
+
+    /// Signal shutdown and give the native worker a bounded release window.
+    pub fn stop(&mut self) {
+        let _ = self.stop_until(Instant::now() + INITIAL_ENUMERATION_BOUND);
     }
 }
 
 impl Drop for DeviceMonitor {
     fn drop(&mut self) {
-        self.stop();
+        if !self.stop.load(Ordering::Acquire) {
+            self.stop();
+        }
     }
 }
 
-fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
+struct NativeMonitor {
+    native: gst::DeviceMonitor,
+    live: Option<audio::Snapshot>,
+}
+
+fn build_monitor(config: &MonitorConfig) -> Result<NativeMonitor, String> {
     gst::init().map_err(|e| format!("gst init: {e}"))?;
     let monitor = gst::DeviceMonitor::new();
     monitor.set_show_all_devices(true);
@@ -206,7 +324,10 @@ fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
     monitor
         .start()
         .map_err(|e| format!("device monitor start: {e}"))?;
-    Ok(monitor)
+    Ok(NativeMonitor {
+        native: monitor,
+        live: None,
+    })
 }
 
 /// Lock the registry, recovering the guard if the mutex was poisoned by a panic
@@ -236,23 +357,35 @@ pub(super) fn convert_guarded<T>(label: &str, convert: impl FnOnce() -> Option<T
 }
 
 fn run_loop(
-    monitor: &gst::DeviceMonitor,
+    monitor: &NativeMonitor,
     registry: &Mutex<DeviceRegistry>,
     sink: &dyn EventSink,
     config: &MonitorConfig,
     stop: &AtomicBool,
     initial: &InitialEnumeration,
 ) {
-    for device in monitor.devices() {
+    for device in monitor.native.devices() {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(discovered) =
             convert_guarded("to_discovered", || to_discovered(&device, config))
         {
-            lock_recover(registry).observe_added(discovered, Instant::now());
+            if let Some(live) = &monitor.live {
+                if !live.contains(&discovered) {
+                    continue;
+                }
+            }
+            let mut registry = lock_recover(registry);
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            registry.observe_added(discovered, Instant::now());
         }
     }
     let seed_settles_at = initial.seed_settles_at(lock_recover(registry).debounce());
 
-    let bus = monitor.bus();
+    let bus = monitor.native.bus();
     let timeout = gst::ClockTime::from_mseconds(config.poll_interval.as_millis() as u64);
     let mut alsa = AlsaHotplug::new();
 
@@ -263,7 +396,11 @@ fn run_loop(
                     if let Some(discovered) =
                         convert_guarded("to_discovered", || to_discovered(&m.device(), config))
                     {
-                        lock_recover(registry).observe_added(discovered, Instant::now());
+                        let mut registry = lock_recover(registry);
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        registry.observe_added(discovered, Instant::now());
                     }
                 }
                 gst::MessageView::DeviceRemoved(m) => {
@@ -271,6 +408,9 @@ fn run_loop(
                         convert_guarded("device_id", || removal_identity(&m.device(), config))
                     {
                         let mut registry = lock_recover(registry);
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         let id = device
                             .node_address
                             .as_deref()
@@ -284,9 +424,12 @@ fn run_loop(
                 _ => {}
             }
         }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let alsa_settled = alsa.poll(registry, config, Instant::now());
         let now = Instant::now();
-        publish_ready(registry, sink, config, now);
+        publish_ready(registry, sink, config, now, stop);
         if now >= seed_settles_at && alsa_settled {
             initial.raise();
         }
@@ -299,11 +442,17 @@ fn publish_ready(
     sink: &dyn EventSink,
     config: &MonitorConfig,
     now: Instant,
+    stop: &AtomicBool,
 ) {
-    let events = lock_recover(registry).flush_collect_matching(now, |kind| match kind {
+    let mut guard = lock_recover(registry);
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let events = guard.flush_collect_matching(now, |kind| match kind {
         DeviceKind::Video => config.video,
         DeviceKind::Audio => config.audio,
     });
+    drop(guard);
     for event in events {
         sink.emit(event);
     }
@@ -683,7 +832,13 @@ mod tests {
                             video: false,
                             ..MonitorConfig::default()
                         };
-                        publish_ready(&registry, sink.as_ref(), &config, now);
+                        publish_ready(
+                            &registry,
+                            sink.as_ref(),
+                            &config,
+                            now,
+                            &AtomicBool::new(false),
+                        );
                         let _ = step.send(Step::Returned);
                     }
                 })

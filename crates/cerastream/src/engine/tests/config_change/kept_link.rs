@@ -13,11 +13,22 @@ use gstreamer::prelude::*;
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::AtomicBool;
 
+#[path = "kept_link/continuity.rs"]
+mod continuity;
+#[path = "kept_link/outage.rs"]
+pub(in crate::engine) mod outage;
+#[path = "kept_link/timeline.rs"]
+mod timeline;
+
 const BOUND: Duration = Duration::from_secs(20);
 
+#[path = "kept_link/delivery.rs"]
+pub(in crate::engine) mod delivery;
 #[derive(Default)]
 struct Got {
     bytes: Vec<u8>,
+    arrivals: Option<Vec<(Instant, usize)>>,
+    events: Vec<Instant>,
     callers: Vec<&'static str>,
 }
 
@@ -50,7 +61,12 @@ impl Receiver {
                 .by_name("srt")
                 .unwrap()
                 .connect(event, false, move |_| {
-                    got.0.lock().callers.push(event);
+                    let time = Instant::now();
+                    {
+                        let mut log = got.0.lock();
+                        log.callers.push(event);
+                        log.events.push(time);
+                    }
                     got.1.notify_all();
                     None
                 });
@@ -64,7 +80,14 @@ impl Receiver {
                     .new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buffer = sample.buffer().unwrap().map_readable().unwrap();
-                        heard.0.lock().bytes.extend_from_slice(&buffer);
+                        {
+                            let mut got = heard.0.lock();
+                            got.bytes.extend_from_slice(&buffer);
+                            let end = got.bytes.len();
+                            if let Some(rows) = &mut got.arrivals {
+                                rows.push((Instant::now(), end));
+                            }
+                        }
                         heard.1.notify_all();
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -115,23 +138,31 @@ fn tap(engine: &Engine) -> Arc<Mutex<Vec<u8>>> {
         .unwrap()
         .program_sink
         .clone();
+    attach(&sink, usize::MAX).0
+}
+
+fn attach(sink: &gst::Element, limit: usize) -> (Arc<Mutex<Vec<u8>>>, gst::Pad, gst::PadProbeId) {
     let sent = Arc::<Mutex<Vec<u8>>>::default();
     let tapped = Arc::clone(&sent);
     let media = gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST;
     let pad = sink.static_pad("sink").unwrap();
-    pad.add_probe(media, move |_, info| {
-        let mut sent = tapped.lock();
-        let mut keep = |buffer: &gst::BufferRef| {
-            sent.extend_from_slice(&buffer.map_readable().unwrap());
-        };
-        match &info.data {
-            Some(gst::PadProbeData::Buffer(buffer)) => keep(buffer),
-            Some(gst::PadProbeData::BufferList(list)) => list.iter().for_each(keep),
-            _ => {}
-        }
-        gst::PadProbeReturn::Ok
-    });
-    sent
+    let probe = pad
+        .add_probe(media, move |_, info| {
+            let mut sent = tapped.lock();
+            let mut keep = |buffer: &gst::BufferRef| {
+                let bytes = buffer.map_readable().unwrap();
+                let keep = bytes.len().min(limit - sent.len());
+                sent.extend_from_slice(&bytes[..keep]);
+            };
+            match &info.data {
+                Some(gst::PadProbeData::Buffer(buffer)) => keep(buffer),
+                Some(gst::PadProbeData::BufferList(list)) => list.iter().for_each(keep),
+                _ => {}
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+    (sent, pad, probe)
 }
 
 fn position(bytes: &[u8], part: &[u8]) -> Option<usize> {
@@ -191,12 +222,17 @@ async fn a_size_change_keeps_the_connection_and_loses_nothing() {
 
 /// One session's own connection, writing what happens to it to a log all of them share.
 struct Wire {
+    refusal: i32,
     id: usize,
     up: AtomicBool,
+    /// The network below every connection. Without it no dial succeeds, and a connection that
+    /// is used is lost for good.
+    uplink: Arc<AtomicBool>,
+    lost: AtomicBool,
     log: Log,
 }
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(in crate::engine) type Log = Arc<Mutex<Vec<String>>>;
 
 impl Wire {
     fn note(&self, what: &str) {
@@ -206,15 +242,22 @@ impl Wire {
 
 impl Transport for Wire {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
-        self.up.store(true, Ordering::SeqCst);
         self.note("dial");
+        if !self.uplink.load(Ordering::SeqCst) {
+            return Err(TransportError::Connect(self.refusal));
+        }
+        self.lost.store(false, Ordering::SeqCst);
+        self.up.store(true, Ordering::SeqCst);
         Ok(())
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
-        Ok(payload.len())
+        self.stats().map(|_| payload.len())
     }
     fn stats(&self) -> Result<TransportStats, TransportError> {
-        if self.up.load(Ordering::SeqCst) {
+        if !self.uplink.load(Ordering::SeqCst) {
+            self.lost.store(true, Ordering::SeqCst);
+        }
+        if self.up.load(Ordering::SeqCst) && !self.lost.load(Ordering::SeqCst) {
             Ok(TransportStats::default())
         } else {
             Err(TransportError::NotConnected)
@@ -250,16 +293,38 @@ fn frozen() -> Graph {
 
 /// An engine that streams the first of `graphs` and builds the others in turn.
 async fn stream(graphs: Vec<Graph>) -> (Arc<Engine>, Log) {
+    let engine = Engine::new(Config::default(), HardwareKind::Generic);
+    stream_on(engine, Arc::new(AtomicBool::new(true)), graphs).await
+}
+
+/// The same over an uplink that the test can take away.
+async fn stream_on(
+    engine: Engine,
+    uplink: Arc<AtomicBool>,
+    graphs: Vec<Graph>,
+) -> (Arc<Engine>, Log) {
+    stream_rejecting(engine, uplink, graphs, -1).await
+}
+
+async fn stream_rejecting(
+    engine: Engine,
+    uplink: Arc<AtomicBool>,
+    graphs: Vec<Graph>,
+    refusal: i32,
+) -> (Arc<Engine>, Log) {
     gst::init().unwrap();
-    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let engine = Arc::new(engine);
     engine.set_change_deadlines(fast_deadlines());
     let log = Log::default();
     let (seen, built) = (Arc::clone(&log), AtomicUsize::new(0));
     engine.set_test_session_factory(Arc::new(move || {
         let id = built.fetch_add(1, Ordering::SeqCst);
         let wire = Arc::new(Wire {
+            refusal,
             id,
             up: AtomicBool::new(false),
+            uplink: Arc::clone(&uplink),
+            lost: AtomicBool::new(false),
             log: Arc::clone(&seen),
         });
         let produced = Arc::new(AtomicU64::new(GATE_MIN_FRAMES));
@@ -273,6 +338,40 @@ async fn stream(graphs: Vec<Graph>) -> (Arc<Engine>, Log) {
     engine.known_good_tick();
     assert_eq!(*log.lock(), ["dial 0"]);
     (engine, log)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resize_wakes_the_retiring_audio_worker_before_joining_it() {
+    let (engine, _) = stream(vec![plain(), plain()]).await;
+    let (ready, waiting) = std::sync::mpsc::channel();
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        assert!(session.audio_thread.is_none());
+        let stop = Arc::clone(&session.audio_stop);
+        session.audio_thread = Some(std::thread::spawn(move || {
+            // Make one idle poll longer than the fixture's teardown budget.
+            ready.send(()).unwrap();
+            assert!(!crate::engine::audio::audio_poll_due(
+                &stop,
+                Duration::from_secs(2)
+            ));
+        }));
+    }
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let change = engine.change_config(delta_720p()).await.unwrap();
+    assert_eq!(change.phase, ConfigChangePhase::Applied, "{change:?}");
+    engine.stop(None).await.unwrap();
+}
+
+#[test]
+fn audio_poll_ignores_a_wake_without_retirement() {
+    let stop = AtomicBool::new(false);
+    let interval = Duration::from_millis(20);
+    let start = Instant::now();
+    std::thread::current().unpark();
+    assert!(crate::engine::audio::audio_poll_due(&stop, interval));
+    assert!(start.elapsed() >= interval);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

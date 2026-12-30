@@ -133,7 +133,18 @@ async fn a_rejoin_that_leaves_for_a_pick_is_no_failed_one() {
         // Read now: the kernel reports opens that nobody read in between as one.
         let checked = frames.opens();
 
-        let reply = pick(&cameras, &picked).await.answered(rejoin).await;
+        // READY and PAUSED are intentional for the losing rejoin. Once it
+        // yields the slot, run the winning pick against a playing compositor.
+        let (claimed, activate) = cameras.hold("swap-prepare", false);
+        let change = pick(&cameras, &picked).await;
+        let play = async {
+            reached(claimed, "the pick acquired the input slot").await;
+            cameras.pipeline.set_state(gst::State::Null).unwrap();
+            let main = cameras.source_of(&cameras.primary.id);
+            play_live(&cameras, &main.static_pad("src").unwrap()).await;
+            activate.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(change.answered(rejoin), play);
         joined(tick);
         assert_picked(&cameras, &reply, &picked.id, &cameras.secondary.id, step);
         let opens = (checked, frames.opens());

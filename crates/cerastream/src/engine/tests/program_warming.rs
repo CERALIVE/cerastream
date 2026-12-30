@@ -1,6 +1,9 @@
 use super::*;
 use cerastream_ipc::messages::{ChangeConfigResult, ConfigChangePhase};
 
+#[path = "delivered_standby.rs"]
+mod delivered_standby;
+
 #[derive(Debug, PartialEq)]
 struct Air {
     active: String,

@@ -8,6 +8,12 @@ use parking_lot::Mutex;
 
 use super::encode::{link, make, property_error};
 
+// Explicit paths: the integration test includes this file from another directory.
+#[path = "alsa_drift/adapter.rs"]
+mod adapter;
+#[path = "alsa_drift/resampler.rs"]
+mod resampler;
+
 struct Drift {
     first_delivery: Option<(gst::ClockTime, gst::ClockTime)>,
     delivered: gst::ClockTime,
@@ -61,6 +67,13 @@ impl Drift {
     }
 }
 
+/// The element that follows the relabelled rate without resetting its filter.
+pub(super) fn compensator() -> Result<gst::Element, EngineError> {
+    adapter::register()
+        .map_err(|error| EngineError::Internal(format!("register ALSA compensation: {error}")))?;
+    make(adapter::FACTORY)
+}
+
 pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> {
     let bin = gst::Bin::new();
     let convert = make("audioconvert")?;
@@ -80,7 +93,7 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
             .build(),
     )
     .map_err(property_error)?;
-    let compensation = make("audioresample")?;
+    let compensation = compensator()?;
     let output_caps = make("capsfilter")?;
     output_caps
         .set_property_checked("caps", &caps)
@@ -102,12 +115,37 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
     link(&rate, &compensation)?;
     link(&compensation, &output_caps)?;
 
+    // Stock audioresample needs a time origin to drain, but compares later
+    // driver timestamps with sample count and mistakes clock drift for gaps.
+    let needs_origin = Mutex::new(true);
+    convert
+        .static_pad("src")
+        .ok_or_else(|| EngineError::Internal("ALSA converter has no src pad".into()))?
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                if let Some(buffer) = info.buffer_mut() {
+                    let buffer = buffer.make_mut();
+                    let first = std::mem::take(&mut *needs_origin.lock());
+                    let anchor = first || buffer.flags().contains(gst::BufferFlags::DISCONT);
+                    buffer.set_pts(anchor.then_some(gst::ClockTime::ZERO));
+                    buffer.set_dts(gst::ClockTime::NONE);
+                } else if info
+                    .event()
+                    .is_some_and(|event| event.type_() == gst::EventType::Segment)
+                {
+                    *needs_origin.lock() = true;
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+
     rate.static_pad("src")
         .ok_or_else(|| EngineError::Internal("ALSA rate adapter has no src pad".into()))?
         .add_probe(gst::PadProbeType::BUFFER, |_, info| {
             if let Some(buffer) = info.buffer_mut() {
                 // Capture-clock PTS is invalid after rate relabelling. The output
-                // owns time; retaining this PTS would trigger resampler flushes.
+                // owns time; the compensator needs only samples and the rate.
                 let buffer = buffer.make_mut();
                 buffer.set_pts(gst::ClockTime::NONE);
                 buffer.set_dts(gst::ClockTime::NONE);
@@ -160,8 +198,8 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
         state.1 += frames;
         buffer.set_offset_end(state.1);
         drop(state);
-        // Rate CAPS reset audioresample's timestamp origin. The program timeline
-        // instead follows every frame it actually delivered, including drains.
+        // The compensator sets no timestamps. The program timeline follows every
+        // frame it actually delivered, including the final drain.
         if let Some(adjustment) = adjustment {
             let wanted = (48000.0 * f64::from(adjustment)).round().to_value();
             let wanted = match wanted.transform::<i32>().and_then(|value| {
@@ -198,6 +236,27 @@ pub(super) fn source(source: gst::Element) -> Result<gst::Element, EngineError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rk3588_audit_accepts_the_alsa_drift_source() {
+        gst::init().expect("GStreamer init");
+        let pipeline = gst::Pipeline::new();
+        let audit = cerastream_core::graph::Rk3588PipelineAudit::install(&pipeline);
+        let drift = source(make("alsasrc").expect("ALSA source")).expect("drift bin");
+        pipeline.add(&drift).expect("attach program audio");
+        audit
+            .violation()
+            .expect("audio graph must pass the pixel audit");
+    }
+
+    #[test]
+    fn the_compensator_is_audited_by_its_own_factory() {
+        gst::init().expect("GStreamer init");
+        let compensation = compensator().expect("compensator");
+        let factory = compensation.factory().expect("registered factory");
+        assert_eq!(factory.name(), adapter::FACTORY);
+        cerastream_core::graph::audit_rk3588_factory(&factory.name()).expect("allowed factory");
+    }
 
     #[test]
     fn fixed_packet_delivery_offset_does_not_change_the_clock_rate() {

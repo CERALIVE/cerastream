@@ -1,4 +1,4 @@
-use super::super::recorded_camera::{record, Recording};
+use super::super::recorded_camera::{check_program, record, Recording};
 use super::*;
 use cerastream_ipc::messages::ConfigChangePhase;
 use serde_json::json;
@@ -54,7 +54,7 @@ pub(super) fn opens(id: &str) -> bool {
     !GONE.lock().iter().any(|own| own == id)
 }
 
-fn rate_of(id: &str) -> u32 {
+pub(super) fn rate_of(id: &str) -> u32 {
     let own = REAR_RATE.get().filter(|_| id == "rear");
     own.copied().unwrap_or(30)
 }
@@ -68,7 +68,16 @@ fn rates_of(id: &str) -> String {
     )
 }
 
+static PORTRAIT_RATES: OnceLock<[&str; 2]> = OnceLock::new();
+
 pub(super) fn native(id: &str) -> String {
+    if let Some(rates) = PORTRAIT_RATES.get().filter(|_| id == "front") {
+        return rates
+            .iter()
+            .map(|fps| format!("image/jpeg,width=1080,height=1920,framerate={fps}"))
+            .collect::<Vec<_>>()
+            .join(";");
+    }
     if matrix::FAIL_NEXT.lock().as_deref() == Some(id) {
         matrix::FAIL_NEXT.lock().take();
         return "image/jpeg,width=320,height=240,framerate=30/1".into();
@@ -240,6 +249,14 @@ async fn check_output(engine: &Engine, id: &str, size: (u32, u32), output: &str)
     assert_eq!((reported.width, reported.height, reported.framerate), mode);
 }
 
+async fn check_jpeg(engine: &Engine, id: &str, size: (u32, u32), output: &str, rate: i32) {
+    check_output(engine, id, size, output).await;
+    let (media, _, _, fps) = matrix::pad(engine, id).unwrap();
+    assert_eq!(media, "image/jpeg");
+    assert_eq!(fps, gst::Fraction::new(rate_of(id).try_into().unwrap(), 1));
+    check_program(engine, output, rate);
+}
+
 async fn switch(engine: &Engine, id: &str) {
     engine
         .switch_input(SwitchInputParams {
@@ -334,6 +351,214 @@ async fn orientation_strict_rejoin_keeps_serial_a_after_apply_on_b() {
     check(&engine, "front", (1920, 1080)).await;
     switch(&engine, "renumbered").await;
     check(&engine, "renumbered", (1080, 1920)).await;
+    engine.stop(None).await.unwrap();
+}
+
+async fn retime_portrait() {
+    const PORTRAIT: &[(u32, u32)] = &[(1080, 1920)];
+    OWN.set(PORTRAIT).unwrap();
+    record_sizes(if ODD.get().is_some() { &BOTH } else { PORTRAIT });
+    let fixture = Fixture::new();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    *engine.device_registry_guard() = registry_with(device("front", "serial-A", PORTRAIT));
+    let engine = Arc::new(engine);
+    launch(&engine, "portrait").await;
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 30).await;
+    apply(&engine, json!({"framerate":25})).await;
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 25).await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portrait_stays_at_30_when_only_landscape_offers_25() {
+    if isolated() {
+        ODD.set((1920, 1080, 25)).unwrap();
+        retime_portrait().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portrait_stays_at_30_when_no_mode_offers_25() {
+    if isolated() {
+        retime_portrait().await;
+    }
+}
+
+async fn retime_unshaped_portrait(resolution: Option<&str>) {
+    const PORTRAIT: &[(u32, u32)] = &[(1080, 1920)];
+    OWN.set(PORTRAIT).unwrap();
+    MODES
+        .set(vec![record(
+            "video/x-raw,format=I420,width=1080,height=1920,framerate=30/1 ! jpegenc",
+            1,
+        )])
+        .unwrap();
+    let fixture = Fixture::new();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    *engine.device_registry_guard() = registry_with(device("front", "serial-A", PORTRAIT));
+    let engine = Arc::new(engine);
+    launch_as(
+        &engine,
+        json!({
+            "pipeline":"v4l_mjpeg","source_orientation":"portrait",
+            "resolution":resolution,"picture_shape":null
+        }),
+    )
+    .await;
+    check_jpeg(&engine, "front", (1080, 1920), "1920x1080", 30).await;
+
+    let result = engine
+        .change_config(serde_json::from_value(json!({"framerate":25})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.phase, ConfigChangePhase::Applied, "{result:?}");
+    assert_eq!(result.locked_size, None);
+    check_jpeg(&engine, "front", (1080, 1920), "1920x1080", 25).await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portrait_retime_keeps_default_landscape_output_without_shape() {
+    if isolated() {
+        retime_unshaped_portrait(None).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portrait_retime_keeps_explicit_landscape_output_without_shape() {
+    if isolated() {
+        retime_unshaped_portrait(Some("1920x1080")).await;
+    }
+}
+
+async fn portrait_rate_offer(extra: &'static str, expected: i32) {
+    let rates = ["30/1", extra];
+    PORTRAIT_RATES.set(rates).unwrap();
+    let recordings = rates.map(|fps| {
+        record(
+            &format!("video/x-raw,format=I420,width=1080,height=1920,framerate={fps} ! jpegenc"),
+            1,
+        )
+    });
+    MODES.set(Vec::from(recordings)).unwrap();
+    let entries = rates.map(|fps| CapsEntry::new("image/jpeg").dims(1080, 1920).framerate(fps));
+    let front = device("front", "serial-A", &[]).with_caps_entries(Vec::from(entries));
+    let fixture = Fixture::new();
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    *engine.device_registry_guard() = registry_with(front);
+    let engine = Arc::new(engine);
+    launch(&engine, "portrait").await;
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 30).await;
+    apply(&engine, json!({"framerate":25})).await;
+    assert_eq!(
+        engine.inner.lock().session.as_ref().unwrap().active,
+        "front"
+    );
+    let fps = gst::Fraction::new(expected, 1);
+    assert_eq!(
+        matrix::pad(&engine, "front"),
+        Some(("image/jpeg".into(), 1080, 1920, fps))
+    );
+    check_program(&engine, "1080x1920", 25);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portrait_keeps_30_when_the_other_interval_exceeds_25() {
+    if isolated() {
+        portrait_rate_offer("10000000/399999", 30).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portrait_uses_native_25_when_offered() {
+    if isolated() {
+        portrait_rate_offer("25/1", 25).await;
+    }
+}
+
+fn check_returned_portrait(engine: &Engine) {
+    assert_eq!(
+        matrix::pad(engine, "front"),
+        Some(("image/jpeg".into(), 1080, 1920, gst::Fraction::new(30, 1)))
+    );
+    let inner = engine.inner.lock();
+    let pick = inner.cameras().pick().unwrap().camera().unwrap();
+    assert_eq!(pick.serial.as_deref(), Some("serial-A"));
+    assert!(inner.cameras().lost().is_empty());
+}
+
+async fn portrait_beside_rear(fixture: &Fixture) -> (Arc<Engine>, DiscoveredDevice) {
+    const PORTRAIT: &[(u32, u32)] = &[(1080, 1920)];
+    const HD: (u32, u32) = (1280, 720);
+    OWN.set(PORTRAIT).unwrap();
+    ODD.set((1920, 1080, 25)).unwrap();
+    REAR.set(HD).unwrap();
+    record_sizes(&[(1080, 1920), (1920, 1080), HD]);
+    let mut engine = fixture.routed_engine(AudioBackend::Alsa);
+    fixture.set_transport(&mut engine, Arc::new(StubTransport));
+    let front = device("front", "serial-A", PORTRAIT);
+    let rear = device("rear", "serial-B", &[HD]);
+    let both = vec![front.clone(), rear.clone()];
+    *engine.device_registry_guard() = registry_with_devices(both.clone());
+    let engine = Arc::new(engine);
+    launch_as(
+        &engine,
+        json!({"pipeline":"v4l_mjpeg","source_orientation":"portrait","failover_rate_policy":"retime"}),
+    )
+    .await;
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 30).await;
+    apply(&engine, json!({"framerate":25})).await;
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 25).await;
+    *engine.device_registry_guard() = registry_with(rear);
+    engine.capture_rebind_tick();
+    check_jpeg(&engine, "rear", HD, "1080x1920", 25).await;
+    assert!(matrix::pad(&engine, "front").is_none());
+
+    *engine.device_registry_guard() = registry_with_devices(both);
+    engine.settled_rebind_tick();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while matrix::pad(&engine, "front").is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("front must negotiate again beside rear");
+    check_returned_portrait(&engine);
+    check_jpeg(&engine, "rear", HD, "1080x1920", 25).await;
+    (engine, front)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retimed_portrait_waits_past_dwell_then_takes_over_on_rear_loss() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, front) = portrait_beside_rear(&fixture).await;
+    own_size::after_a_while(&engine);
+    check_jpeg(&engine, "rear", (1280, 720), "1080x1920", 25).await;
+    check_returned_portrait(&engine);
+    *engine.device_registry_guard() = registry_with(front);
+    engine.capture_rebind_tick();
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 25).await;
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_switch_selects_rejoined_portrait_while_rear_works() {
+    if !isolated() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (engine, _) = portrait_beside_rear(&fixture).await;
+    switch(&engine, "front").await;
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 25).await;
+    own_size::after_a_while(&engine);
+    check_jpeg(&engine, "front", (1080, 1920), "1080x1920", 25).await;
     engine.stop(None).await.unwrap();
 }
 

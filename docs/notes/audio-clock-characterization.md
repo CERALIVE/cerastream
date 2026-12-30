@@ -14,17 +14,25 @@ CERASTREAM_RUN_REAL_PIPEWIRE=required cargo test -p cerastream --test real_pipew
 Without the environment variable, daemon cases print `SKIP` and return before
 opening GStreamer or starting a process. In required mode, missing tools are a
 failure. Prerequisites are PipeWire, WirePlumber 0.5, `pw-dump`, `pw-top`,
-`pw-cli`, `inotifywait`, GNU `timeout`, and GStreamer's `pipewiresrc`, `appsink`,
+`pw-cli`, `pw-metadata`, `inotifywait`, GNU `timeout`, and GStreamer's `pipewiresrc`, `appsink`,
 `appsrc`, audio conversion and test-source plugins. The stock configuration
 files must exist under `/usr/share/pipewire` and `/usr/share/wireplumber`.
 
-Each case runs in a fresh child process so GStreamer's cached PipeWire connection
+Each daemon case runs in a fresh child process so GStreamer's cached PipeWire connection
 cannot cross cases. Its private temporary directory owns `PIPEWIRE_RUNTIME_DIR`,
 `XDG_RUNTIME_DIR`, configuration, state and cache. Stock configurations are copied
 there; a `pipewire.conf.d` fragment adds exactly one virtual capture source.
-WirePlumber runs its policy profile with hardware monitors and D-Bus disabled.
-Neither ALSA devices nor the user's running audio server are used. Inherited
-PipeWire configuration overrides are removed.
+The fixture removes inherited PipeWire configuration overrides and disables
+WirePlumber's hardware monitors and D-Bus. Capture uses virtual sources on
+the private PipeWire daemon, not a physical microphone or the user's server.
+Discovery can still enumerate host ALSA devices: GStreamer enables all audio
+source providers, and the ALSA backend reconciles cards against `/proc/asound`.
+
+The discovery cases also replace the daemon on the same private socket,
+check empty and unavailable providers, and unplug a second virtual source
+after changing the default. Where the host plugin leaves the device object
+unchanged, the fixture makes the target's `device_changed` substitution
+in the native provider list. Removal and reappearance use real nodes.
 
 The socket watcher subscribes before the daemon starts. `pw-dump -m` supplies
 node-appeared and running-state events; GStreamer state transitions and sample

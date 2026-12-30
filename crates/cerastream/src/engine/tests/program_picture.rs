@@ -9,7 +9,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[path = "program_map.rs"]
-mod first_map;
+pub(in crate::engine) mod first_map;
 #[path = "program_offscreen.rs"]
 mod offscreen;
 #[path = "program_outcomes.rs"]

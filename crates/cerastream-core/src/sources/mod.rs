@@ -27,6 +27,8 @@ pub mod naming;
 pub mod node_loss;
 pub mod physical_group;
 pub mod pw_identity;
+#[cfg(feature = "gst")]
+pub mod pw_registry;
 pub mod reconnect;
 pub mod registry;
 pub mod spec;

@@ -52,6 +52,15 @@ mod camera {
                 let id = id.as_deref().unwrap();
                 *self.native.lock() = Some(strict::native(id));
                 if let Some(marks) = strict::camera_pictures::of(id, modes) {
+                    if strict::camera_pictures::tagged() && strict::rate_of(id) == 60 {
+                        self.obj()
+                            .by_name("camera-clock")
+                            .unwrap()
+                            .set_property_from_str(
+                                "caps",
+                                "video/x-raw,format=I420,width=16,height=16,framerate=60/1",
+                            );
+                    }
                     super::super::recorded_camera::send(self.obj().upcast_ref(), marks);
                 }
             }
@@ -66,6 +75,9 @@ mod camera {
                     .as_ref()
                     .map_or(-1, AsRawFd::as_raw_fd)
                     .to_value();
+            }
+            if spec.name() == "device" && strict::camera_pictures::tagged() {
+                return self.device.lock().clone().to_value();
             }
             None::<String>.to_value()
         }
@@ -93,6 +105,7 @@ mod camera {
             let jpeg = if let Some(recordings) = recordings {
                 let jpeg = super::super::recorded_camera::replaying(recordings, false);
                 let tick = gst::ElementFactory::make("capsfilter")
+                    .name("camera-clock")
                     .property_from_str("caps", super::super::recorded_camera::TICK)
                     .build()
                     .unwrap();
@@ -238,12 +251,22 @@ pub(super) fn isolated() -> bool {
         .env(CHILD, "1")
         .output()
         .unwrap();
+    for line in String::from_utf8_lossy(&result.stdout).lines() {
+        if line.starts_with("Inset release to Applied:") || line.starts_with("Inset motion:") {
+            println!("{line}");
+        }
+    }
     assert!(
         result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
         "{}{}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+    for line in String::from_utf8_lossy(&result.stdout).lines() {
+        if line.starts_with("Camera sequences part ") {
+            println!("{line}");
+        }
+    }
     false
 }
 

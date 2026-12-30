@@ -1,8 +1,7 @@
 //! Opt-in program audio: one resilient source per input, one encoder per track.
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
@@ -487,7 +486,8 @@ impl Engine {
         // A failed or unproductive recovery leaves the input on today's path.
         let mut recovery_deadlines = BTreeMap::new();
         let mut recovered = BTreeSet::new();
-        if backend == AudioBackend::Pipewire && build.bound.is_none() {
+        let defer = self.inner.lock().rebuild.device_free;
+        if !defer && backend == AudioBackend::Pipewire && build.bound.is_none() {
             for input in audio.inputs.as_deref().unwrap_or_default() {
                 let key = capture_key(input);
                 let missing = key != "embedded"
@@ -530,6 +530,7 @@ impl Engine {
             factory,
             build.bound,
             build.safety.clone(),
+            defer,
         )?;
         Ok(SessionAudio {
             legacy: None,
@@ -549,7 +550,14 @@ pub(super) fn build_program_mix_with_factory(
     registry: &std::sync::Mutex<DeviceRegistry>,
     factory: Arc<AudioSourceFactory>,
 ) -> Result<ProgramAudioMix, EngineError> {
-    build_program_mix(build, registry, factory, None, AudioSafety::default())
+    build_program_mix(
+        build,
+        registry,
+        factory,
+        None,
+        AudioSafety::default(),
+        false,
+    )
 }
 
 fn build_program_mix(
@@ -558,6 +566,7 @@ fn build_program_mix(
     factory: Arc<AudioSourceFactory>,
     bound: Option<&Arc<BoundAudio>>,
     safety: AudioSafety,
+    defer: bool,
 ) -> Result<ProgramAudioMix, EngineError> {
     let inputs = build
         .audio
@@ -636,7 +645,11 @@ fn build_program_mix(
         input_ids.push(input.input_id.clone());
         let key = capture_key(input).to_string();
         if !graph.captures.contains_key(&key) {
-            let capture = open.capture(&key, graph.next_serial, registry, true)?;
+            let capture = if defer {
+                open.open(&key, graph.next_serial, registry, true, true)?
+            } else {
+                open.capture(&key, graph.next_serial, registry, true)?
+            };
             graph.next_serial += 1;
             graph.insert(key.clone(), capture);
         }
@@ -872,11 +885,7 @@ pub(super) fn mix_actuator_loop(
     let started = Instant::now();
     // Keyed by capture serial: a re-bind opens and releases captures while this runs.
     let mut actuators: BTreeMap<u64, AudioActuator> = BTreeMap::new();
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(std::time::Duration::from_millis(250));
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+    while super::audio::audio_poll_due(&stop, Duration::from_millis(250)) {
         let branches = mix.device_branches();
         actuators.retain(|serial, _| branches.iter().any(|(live, _)| live == serial));
         for (serial, branch) in &branches {

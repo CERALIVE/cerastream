@@ -14,6 +14,11 @@ use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 /// The microphone inside camera A, by the ID a saved setup names it with.
 const MIC: &str = "hw:CARD=CameraA";
 
+#[path = "unplug_after_delivery.rs"]
+mod after_delivery;
+#[path = "encoder_resize.rs"]
+mod encoder_resize;
+
 mod microphone {
     use super::*;
 
@@ -556,6 +561,7 @@ async fn rollback_losing_the_microphone_after_probe_keeps_the_same_stream() {
     let engine = stream_to(&fixture, None, track(), Some(&receiver)).await;
     let stream = engine.inner.lock().current_stream().unwrap();
     receiver.expect_program(&engine);
+    receiver.expect_tracks(&engine);
 
     // NewGraphConnecting: only A leaves discovery. Its microphone still probes.
     on_close(opened_ports().len() - 1, || {
@@ -580,6 +586,7 @@ async fn rollback_losing_the_microphone_after_probe_keeps_the_same_stream() {
         active_audio(&engine)
     );
     receiver.expect_program(&engine);
+    receiver.expect_tracks(&engine);
 
     plug_back_in(&engine);
     assert_eq!(active_input(&engine).as_deref(), Some(A));
@@ -598,8 +605,52 @@ async fn rollback_losing_the_microphone_after_probe_keeps_the_same_stream() {
         active_audio(&engine)
     );
     receiver.expect_program(&engine);
+    receiver.expect_tracks(&engine);
     engine.stop(None).await.unwrap();
     receiver.expect_closed();
+    receiver.check_timeline();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_rollback_standby_and_resume_keep_program_time() {
+    if !in_own_process(
+        module_path!(),
+        "passthrough_rollback_standby_and_resume_keep_program_time",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    let engine = stream_to(&fixture, Some("on"), track(), Some(&receiver)).await;
+    let passed = || {
+        engine
+            .inner
+            .lock()
+            .session
+            .as_ref()
+            .unwrap()
+            .active_encode()
+            .passthrough
+    };
+    assert_eq!(passed(), Some(true));
+    receiver.expect_tracks(&engine);
+    unplug_during_change(&engine, Unplugged::OldGraphClosed);
+    let result = resize(&engine).await;
+    stands_by_without_a(&engine, &result, "passthrough");
+    assert_eq!(passed(), Some(false));
+    receiver.expect_tracks(&engine);
+    plug_back_in(&engine);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    receiver.expect_tracks(&engine);
+    engine.passthrough_suspend_tick_at(
+        Instant::now() + Duration::from_millis(RESUME_STABLE_DWELL_MS),
+    );
+    super::change_presence::run_queued(&engine).await;
+    assert_eq!(passed(), Some(true));
+    receiver.expect_tracks(&engine);
+    engine.stop(None).await.unwrap();
+    receiver.expect_closed();
+    receiver.check_timeline();
 }
 
 /// The ROCK's Pocket 3, unplugged during a live size change: the change found no camera,

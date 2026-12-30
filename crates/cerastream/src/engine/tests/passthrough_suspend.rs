@@ -150,6 +150,26 @@ fn a_passthrough_source_loss_suspends_to_standby_transcode() {
 }
 
 #[test]
+fn a_refused_change_does_not_consume_passthrough_loss() {
+    let engine = engine_with(passthrough(), VideoPassthrough::On);
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
+    engine.inner.lock().change_in_flight = true;
+    assert!(router
+        .route(Some(named_source().upcast_ref()), "lost")
+        .is_none());
+    engine.passthrough_suspend_tick();
+    assert!(engine.inner.lock().intent.pending.is_none());
+    engine.inner.lock().change_in_flight = false;
+    engine.passthrough_suspend_tick();
+    let request = engine.inner.lock().intent.take_pending().unwrap();
+    assert_eq!(request.kind, TransitionKind::Suspend);
+    assert_eq!(request.projection.input_id.as_deref(), Some("camera:one"));
+    engine.inner.lock().session = Some(passthrough());
+    engine.passthrough_suspend_tick();
+    assert!(engine.inner.lock().intent.pending.is_none());
+}
+
+#[test]
 fn a_returned_stable_source_resumes_passthrough() {
     let now = Instant::now();
     let committed = now
@@ -174,6 +194,48 @@ fn a_returned_stable_source_resumes_passthrough() {
         request.projection,
         inner.intent.intended.clone().expect("intent")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_resume_cannot_spend_the_dwell_of_a_previous_open() {
+    let first = Instant::now();
+    let engine = engine_with(suspended(Some(first)), VideoPassthrough::On);
+    let graph = {
+        let mut inner = engine.inner.lock();
+        inner.intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::PassthroughSourceAbsent,
+            since_ms: 1,
+        });
+        inner.session.as_ref().unwrap().pipeline.clone()
+    };
+    engine.passthrough_suspend_tick_at(first + Duration::from_secs(3));
+    let second = first + Duration::from_secs(4);
+    {
+        let mut inner = engine.inner.lock();
+        assert_eq!(
+            inner.intent.pending.as_ref().unwrap().kind,
+            TransitionKind::Resume
+        );
+        inner
+            .session
+            .as_mut()
+            .unwrap()
+            .rebind
+            .as_mut()
+            .unwrap()
+            .committed_at
+            .insert("camera:one".into(), second);
+    }
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    super::internal_transition_tests::wait_for_recovery_job(&engine).await;
+    for ms in [2999, 3000] {
+        engine.passthrough_suspend_tick_at(second + Duration::from_millis(ms));
+        let inner = engine.inner.lock();
+        assert_eq!(inner.session.as_ref().unwrap().pipeline, graph);
+        assert_eq!(inner.intent.resume_attempts, 0);
+        assert_eq!(inner.intent.pending.is_some(), ms == 3000);
+    }
 }
 
 #[test]
@@ -347,6 +409,60 @@ fn suspended_capture_status_distinguishes_composition_and_passthrough() {
         assert_eq!(status.since_ms, 42);
         assert_eq!(status.resume_attempts, 2);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_passthrough_return_reopens_the_serving_camera() {
+    let engine = Arc::new(Engine::new(Config::default(), HardwareKind::Generic));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&builds);
+    engine.set_test_session_factory(Arc::new(move || {
+        let session = match observed.fetch_add(1, Ordering::SeqCst) {
+            0 => passthrough(),
+            2 => {
+                return Err(cerastream_ipc::error::EngineError::Internal(
+                    "resume failed".into(),
+                ))
+            }
+            _ => {
+                let mut cover = suspended(Some(Instant::now()));
+                cover.active = "backup".into();
+                cover
+            }
+        };
+        session.produced.store(2, Ordering::SeqCst);
+        session.picture.emit(2);
+        session.liveness.record(1);
+        session.liveness.record(2);
+        Ok(session)
+    }));
+    engine.start(params(VideoPassthrough::On)).await.unwrap();
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
+    assert!(router
+        .route(Some(named_source().upcast_ref()), "lost")
+        .is_none());
+    let handle = tokio::runtime::Handle::current();
+    assert!(engine.internal_transition_tick(&handle));
+    wait_for_build(&engine, &builds, 2).await;
+    engine.passthrough_suspend_tick_at(Instant::now() + Duration::from_secs(4));
+    assert!(engine.internal_transition_tick(&handle));
+    wait_for_build(&engine, &builds, 4).await;
+    {
+        let inner = engine.inner.lock();
+        assert_eq!(inner.session.as_ref().unwrap().active, "backup");
+        let running = inner.current_params.as_ref().unwrap();
+        assert_eq!(running.input_id.as_deref(), Some("camera:one"));
+        assert_eq!(running.video_passthrough, Some(VideoPassthrough::Off));
+        assert_eq!(
+            inner.intent.projection_kind(),
+            Some(TransitionKind::Suspend)
+        );
+        assert_eq!(
+            inner.intent.intended.as_ref().unwrap().input_id.as_deref(),
+            Some("camera:one")
+        );
+    }
+    engine.stop(None).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

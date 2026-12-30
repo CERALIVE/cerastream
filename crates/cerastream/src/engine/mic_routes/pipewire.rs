@@ -1,19 +1,16 @@
 //! The qualified Node, its parent Device and the daemon that owns both.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 
+use cerastream_core::sources::pw_registry;
+pub(super) use cerastream_core::sources::pw_registry::service_socket;
 use gst::prelude::*;
 use gstreamer as gst;
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde_json::Value;
 use tokio::time::Instant;
-
-const MAX_DUMP: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct DeviceReport {
@@ -35,26 +32,6 @@ pub(super) struct Route {
     pub(super) card: u32,
     pub(super) pcm: u32,
     pub(super) report: DeviceReport,
-}
-
-pub(super) fn service_socket() -> Option<PathBuf> {
-    let remote = std::env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".into());
-    let socket = if remote.starts_with('/') {
-        PathBuf::from(remote)
-    } else {
-        if remote
-            .bytes()
-            .any(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_')
-        {
-            return None;
-        }
-        ["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR", "USERPROFILE"]
-            .iter()
-            .find_map(std::env::var_os)
-            .map_or_else(|| PathBuf::from("/run/pipewire"), PathBuf::from)
-            .join(remote)
-    };
-    (socket.is_absolute() && socket.metadata().ok()?.file_type().is_socket()).then_some(socket)
 }
 
 pub(super) struct Registry {
@@ -118,7 +95,7 @@ impl Registry {
         #[cfg(test)]
         if root != Path::new("/") {
             let input = std::fs::File::open(root.join("pipewire.json")).ok()?;
-            let bytes = read_bounded(input)?;
+            let bytes = pw_registry::read_bounded(input)?;
             return Self::parse(&bytes).filter(|_| Instant::now() < deadline);
         }
         let _root = root;
@@ -133,25 +110,11 @@ impl Registry {
         if Path::new(&manager).exists() {
             return None;
         }
-        let mut child = Command::new("/usr/bin/timeout")
-            .args([
-                "-s",
-                "KILL",
-                &format!("{:.6}s", remaining.as_secs_f64()),
-                "/usr/bin/pw-dump",
-            ])
-            .env("PIPEWIRE_REMOTE", socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .ok()?;
-        let bytes = child.stdout.take().and_then(read_bounded);
-        let status = child.wait().ok()?;
-        if !status.success() || Instant::now() >= deadline {
+        let bytes = pw_registry::dump(socket, remaining)?;
+        if Instant::now() >= deadline {
             return None;
         }
-        Self::parse(&bytes?).filter(|_| Instant::now() < deadline)
+        Self::parse(&bytes).filter(|_| Instant::now() < deadline)
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
@@ -336,12 +299,6 @@ impl Route {
         // the observer reaching the registry before our READY update.
         observe().or_else(observe)
     }
-}
-
-fn read_bounded(input: impl Read) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    input.take(MAX_DUMP + 1).read_to_end(&mut bytes).ok()?;
-    (u64::try_from(bytes.len()).ok()? <= MAX_DUMP).then_some(bytes)
 }
 
 fn props(row: &Value) -> &Value {

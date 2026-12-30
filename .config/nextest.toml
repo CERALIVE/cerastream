@@ -22,6 +22,18 @@ retries = 0
 # serial-integration override widens it further for the heavy soaks.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Real-time marked JPEG sources and x264 must not compete with another
+# full-frame encode or decode in this shard. Never retry a lost picture.
+[[profile.default.overrides]]
+filter = 'test(backup_format::receiver::) | test(camera_sequences::receiver_layout::)'
+threads-required = "num-test-threads"
+retries = 0
+
+[[profile.default.overrides]]
+filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::)'
+threads-required = "num-test-threads"
+retries = 0
+
 # The engine-lifecycle integration tests each spin up a real `cerastream` binary
 # plus an `srt-live-transmit` receiver and assert on watchdog/liveness *timing*.
 # Real-host-audio tests also share exclusive ALSA PCMs: provider enumeration omits
@@ -122,6 +134,15 @@ test-group = "serial-integration"
 priority = 50
 retries = 0
 
+[[profile.ci.overrides]]
+filter = 'test(an_installed_inset_returns_after_loss_without_black) | test(previous_inset_lost_during_wait_leaves_main_on_air)'
+success-output = "final"
+
+[[profile.ci.overrides]]
+filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::)'
+threads-required = "num-test-threads"
+retries = 0
+
 # This one passes in CI without its device comparison and says so. nextest hides the
 # output of passing tests, so ask for it (docs/agents/build.md, "Missing test dependencies").
 [[profile.ci.overrides]]
@@ -130,6 +151,15 @@ success-output = "final"
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[[profile.ci.overrides]]
+filter = 'test(camera_sequences::) & test(keeps_the_stream_right)'
+success-output = "final"
+
+[[profile.ci.overrides]]
+filter = 'test(backup_format::receiver::) | test(camera_sequences::receiver_layout::)'
+threads-required = "num-test-threads"
+retries = 0
 
 [[profile.ci.overrides]]
 filter = 'binary_id(=cerastream::alsa_drift) & test(=four_hour_capture_stays_continuous_and_synchronized)'

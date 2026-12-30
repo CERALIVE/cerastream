@@ -32,6 +32,21 @@ use std::sync::Arc;
 use super::{mic_routes::BoundAudio, Inner};
 
 impl Inner {
+    pub(super) fn remember_trial(&mut self) {
+        self.intent.trial.clone_from(&self.current_params);
+        self.intent.unconfirmed = true;
+        self.intent.projection_diverged = true;
+    }
+
+    /// Loss follows the graph on air. A trial is never the base for an operator edit.
+    pub(super) fn recovery_params(&self) -> Option<&StartParams> {
+        if self.intent.unconfirmed {
+            self.intent.trial.as_ref().or(self.current_params.as_ref())
+        } else {
+            self.intent.intended.as_ref()
+        }
+    }
+
     /// A gated backup (or the black picture covering its restore) owns the
     /// current camera parameters and pixels. Intent still owns the return.
     pub(super) fn adapted_backup(&self) -> Option<&StartParams> {
@@ -75,8 +90,10 @@ impl Inner {
             // but builds a new capture record. Preserve any actual probe error.
             let inset = self
                 .intent
-                .intended
+                .trial
                 .as_ref()
+                .filter(|_| self.intent.unconfirmed)
+                .or(self.intent.intended.as_ref())
                 .filter(|_| self.intent.waiting_for_inset)
                 .and_then(|p| p.composition.as_ref())
                 .map(|layout| &layout.secondary_input_id)
@@ -91,14 +108,15 @@ impl Inner {
 
     fn settle_suspension(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
         let before = self.intent.suspension;
-        let intended = self.intent.intended.as_ref();
+        let intended = self.recovery_params();
         // A main-only graph still owes the layout even when the inset
         // has opened. Only a lost input belongs in the degraded list.
-        self.intent.waiting_for_inset = kind == Some(TransitionKind::Suspend)
+        let waiting = kind == Some(TransitionKind::Suspend)
             && intended.is_some_and(|params| self.serving_layout_main(params).is_some());
         let next = kind
-            .filter(|_| !self.intent.waiting_for_inset)
+            .filter(|_| !waiting)
             .and_then(|kind| suspension_after_success(kind, since_ms, intended));
+        self.intent.waiting_for_inset = waiting;
         // Black standby covers for whatever the stream stood in for.
         let harbor = |own: &Suspension| own.kind == TransitionKind::SafeHarbor;
         self.intent.suspension = next.map(|own| Suspension {
@@ -111,11 +129,20 @@ impl Inner {
 
     /// Accept the running graph and its camera places.
     pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
+        if matches!(kind, Some(TransitionKind::Resume | TransitionKind::Restore)) {
+            self.intent.resume_attempts = 0;
+        }
         self.settle_suspension(kind, since_ms);
-        let layout = self.intent.intended.as_ref().and_then(|own| {
-            let inset = &own.composition.as_ref()?.secondary_input_id;
-            Some([own.input_id.as_deref()?, inset])
-        });
+        let layout = self
+            .intent
+            .trial
+            .as_ref()
+            .filter(|_| self.intent.unconfirmed)
+            .or(self.intent.intended.as_ref())
+            .and_then(|own| {
+                let inset = &own.composition.as_ref()?.secondary_input_id;
+                Some([own.input_id.as_deref()?, inset])
+            });
         if let Some(session) = self.session.as_mut() {
             if let Some(picks) = layout {
                 session.cameras.set_picks(&picks);
@@ -138,9 +165,13 @@ impl Inner {
         field: LiveField,
         mut write: impl FnMut(&mut StartParams),
     ) {
-        for params in [&mut self.current_params, &mut self.intent.intended]
-            .into_iter()
-            .flatten()
+        for params in [
+            &mut self.current_params,
+            &mut self.intent.intended,
+            &mut self.intent.trial,
+        ]
+        .into_iter()
+        .flatten()
         {
             write(params);
         }
@@ -189,6 +220,7 @@ pub(crate) struct InternalRequest {
     pub(crate) projection: StartParams,
     pub(crate) generation: u64,
     backup_recovery: bool,
+    pub(super) trigger: Option<super::internal_transition::Trigger>,
     pub(super) restore_input_id: Option<String>,
 }
 
@@ -238,9 +270,7 @@ pub(crate) struct IntentState {
     /// The latest not-yet-executed internal-transition request. Latest-wins:
     /// [`Self::set_pending`] silently replaces whatever was queued.
     pub(crate) pending: Option<InternalRequest>,
-    /// How many internal resume attempts have run since the operator's last
-    /// `start`. Reset by every operator transaction; internal-transition callers
-    /// (todo 11+) own incrementing it.
+    /// Failed returns in this recovery episode.
     pub(crate) resume_attempts: u32,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
@@ -248,6 +278,8 @@ pub(crate) struct IntentState {
     pub(crate) projection_diverged: bool,
     /// The factual graph is a live trial, never an implicit base for another edit.
     pub(super) unconfirmed: bool,
+    /// The trial's full route survives a temporary single-camera projection.
+    pub(super) trial: Option<StartParams>,
 }
 
 impl IntentState {
@@ -263,7 +295,6 @@ impl IntentState {
         self.live_order = LiveOrder::default();
         self.bound_audio = None;
         self.clear_transaction();
-        self.resume_attempts = 0;
         self.projection_diverged = false;
         self.unconfirmed = false;
     }
@@ -273,14 +304,15 @@ impl IntentState {
     /// alone here — `stop` does not erase what the operator asked for, it just
     /// means nothing is running right now to deviate from it.
     pub(crate) fn clear_transaction(&mut self) {
+        self.trial = None;
+        self.resume_attempts = 0;
         self.pending = None;
         self.suspension = None;
         self.waiting_for_inset = false;
     }
 
-    /// Operator `switch-input` clears the transaction and rewrites `intended.input_id` to the new source, dropping any
-    /// composition — a manual source switch is a strictly simpler intent than
-    /// whatever composition the operator had configured.
+    /// Clear the old routing decision. After a switch within a waiting
+    /// pair, the caller restores the layout in its new order.
     pub(crate) fn on_switch_input(&mut self, input_id: &str) {
         self.camera_order = self.camera_order.wrapping_add(1);
         self.clear_transaction();
@@ -359,14 +391,15 @@ impl IntentState {
         kind: TransitionKind,
         projection: StartParams,
         generation: u64,
-    ) {
-        self.pending = Some(InternalRequest {
+    ) -> &mut InternalRequest {
+        self.pending.insert(InternalRequest {
             kind,
             projection,
             generation,
             backup_recovery: false,
+            trigger: None,
             restore_input_id: None,
-        });
+        })
     }
 
     /// Restore camera delivery from safe harbor, not an optional quality change.
@@ -376,6 +409,9 @@ impl IntentState {
             projection,
             generation,
             backup_recovery: true,
+            trigger: Some(super::internal_transition::Trigger::Harbor(
+                SuspensionKind::RateAdapted,
+            )),
             restore_input_id: None,
         });
     }
@@ -385,12 +421,14 @@ impl IntentState {
         projection: StartParams,
         generation: u64,
         input_id: String,
+        since: std::time::Instant,
     ) {
         self.pending = Some(InternalRequest {
             kind: TransitionKind::Restore,
             projection,
             generation,
             backup_recovery: false,
+            trigger: Some(super::internal_transition::Trigger::Return(since, None)),
             restore_input_id: Some(input_id),
         });
     }

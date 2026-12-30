@@ -39,7 +39,7 @@ async fn moving_the_inset_does_not_cancel_the_return() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_manual_switch_overrides_the_edited_layout_even_after_a_refusal() {
+async fn a_manual_switch_swaps_the_waiting_layout_even_after_a_refusal() {
     if !isolated() {
         return;
     }
@@ -51,10 +51,15 @@ async fn a_manual_switch_overrides_the_edited_layout_even_after_a_refusal() {
     let edit = json!({"composition":inset});
     assert_eq!(change(&engine, edit).await, ConfigChangePhase::Applied);
     switch(&engine, "rear").await;
-    let refused = change(&engine, json!({"resolution":"3840x2160"})).await;
+    let refused = change(&engine, json!({"input_mode":"uvc_h264"})).await;
     assert_eq!(refused, ConfigChangePhase::Reverted);
     assert_eq!(plugged_in_again(&engine, both).await, (1280, 720));
-    assert_eq!(asked_after_a_while(&engine), None);
+    assert_eq!(asked_after_a_while(&engine), Some(TransitionKind::Resume));
+    let pending = engine.inner.lock().intent.pending.clone().unwrap();
+    assert_eq!(pending.projection.input_id.as_deref(), Some("rear"));
+    let inset = pending.projection.composition.unwrap();
+    assert_eq!(inset.secondary_input_id, "front");
+    assert_eq!(inset.layout, CompositionLayout::PipBottomLeft);
     check_output(&engine, "rear", (1280, 720), "1280x720").await;
     engine.stop(None).await.unwrap();
 }
@@ -112,7 +117,7 @@ async fn the_latest_inset_returns_with_the_main_camera() {
         check_output(&engine, "rear", (1280, 720), "1280x720").await;
         assert_eq!(asked_after_a_while(&engine), None);
     }
-    let refused = change(&engine, json!({"resolution":"3840x2160"})).await;
+    let refused = change(&engine, json!({"input_mode":"uvc_h264"})).await;
     assert_eq!(refused, ConfigChangePhase::Reverted);
     check_output(&engine, "rear", (1280, 720), "1280x720").await;
     both[0].id = "front-2".into();

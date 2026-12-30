@@ -45,11 +45,58 @@ secondary id returns `"secondary-unavailable"`.
 session, a layout/alpha-only change writes `layout` on the running element and
 `alpha` on `sink_1`; it does not replace the pipeline. A changed secondary id runs
 through the existing capture-leg probe/realize/rebind path. The replacement
-gets Start's two-second picture budget outside the engine lock. An operator
-Stop interrupts the wait, not a native driver call. The probe still has to
-close before the replacement can open on the live graph. Automatic recovery
+gets Start's two-second probe budget outside the engine lock. The probe
+must close before the replacement opens on the live graph. Automatic recovery
 keeps its two 500 ms checks because the supervision loop handles returning
 cameras in sequence.
+
+**Replacing a live inset.** Open the new camera in the live graph beside the
+running layout, unlinked, with its first picture held at its own tail. Its
+format may pass, its pictures may not. Until that picture arrives nothing on
+air is touched: the old inset keeps moving, and a refusal only drops the new
+camera. The wait takes at most two seconds and ends at the first picture. It is
+not a deadline on native driver calls or teardown. A first picture that comes a
+little later, because closing a lost old camera held the wait, may still be
+accepted: the camera proved that it works, and the two seconds are our patience,
+not a promise.
+
+The wait ends with `reverted` when the new camera fails, disappears, sends a
+format the layout refuses or shows nothing in time, and at once when the main
+camera is lost, because its recovery waits for the change to end. Losing the old
+inset is an ordinary loss: the main carries on and the new camera can still take
+the place. The wait checks for a Stop after every 15 ms receive slice, not at a
+guaranteed interval. Another Apply is refused meanwhile. A refused camera is not selected when it is plugged in again.
+
+The wait looks for all three cameras itself, because the supervision tick stands
+still during a change and an unplugged camera may report nothing for seconds. A
+camera is gone when discovery no longer lists it and its USB port is empty or has
+another device. A libuvc open hides its own node, so there only the port tells.
+Only a positive finding counts: busy discovery, a failed read of the USB unit or a
+row that misses the model ID tells nothing. The check before a camera is opened stays strict:
+there, a unit that cannot be verified is refused.
+
+Then swap in one step. Unlink the old camera under `inner`, so its own loss
+either came first or leaves the pad alone. Link the new one, write the layout and
+install it. Release its pictures only after that. A refused link or write gives the
+old camera its pad back, and from then on its loss frees that pad again, also while
+the refused camera is still closing. A failed undo still needs the proven recovery
+path, never a false `reverted`.
+
+The first picture settles the choice. A camera lost after it, even before it was
+composed, counts as applied and then as an ordinary loss: the change stands and
+the camera is the return target. Viewers can miss that camera for the one or two
+pictures after the swap.
+
+Attribute an error by the open that raised it, not by its pad or ID. A camera can
+come back under the ID of the one it replaced. Every error of a camera in the
+running or restored layout counts. Ignore only a late one from the open that the
+last inset change closed. An error of any other open that is not on air is reported
+and takes no camera off.
+
+Until a launch has proved itself, a camera error ends that graph and a rollback
+hands over to the other camera. After that, an error of a layout's camera or
+compositor goes to camera recovery. It does not end the program or suppress the
+status after `applied` or `reverted`. Program EOS and other errors still do.
 
 An accepted live edit updates the whole layout in the pending Start or
 confirmed rollback settings. A later failed change restores that layout,
@@ -94,7 +141,7 @@ freeze, not covered by any in-graph fallback. If the primary has not rejoined
 within `COMPOSITION_SUSPEND_GRACE_MS` (2 s) the engine runs an internal
 transition to a secondary-only switching session (`capture.suspension.kind =
 composition_primary_absent`); a primary committed and stable for 3 s resumes
-the configured PiP, with three bounded resume attempts. The main camera
+the configured PiP, with a 30 s dwell after three failed returns. The main camera
 is the explicit `input_id` or the retained layout main for Auto.
 A genuine compositor-origin refusal takes the
 same down latch. **An earlier in-graph black floor design (todo 11a) that kept

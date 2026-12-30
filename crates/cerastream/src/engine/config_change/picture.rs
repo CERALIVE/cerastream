@@ -1,3 +1,4 @@
+//! Keep the on-air picture distinct from the camera the operator picked.
 //! Do not claim a change while waiting for video. A claim suppresses loss
 //! supervision and would prevent the outgoing SRT reader from recovering.
 use super::{
@@ -28,6 +29,37 @@ pub(super) fn check_video(inner: &Inner) -> Result<(), EngineError> {
         return Err(EngineError::SrtInputUnavailable);
     }
     Ok(())
+}
+
+impl Inner {
+    // A graph can start on a spare without an automatic pad switch. In that
+    // case there is no failover event to carry the pick through the next open.
+    pub(super) fn projects_cover(
+        &self,
+        route: Option<&recovery::Route>,
+        projection: &StartParams,
+    ) -> bool {
+        let rebuild = &self.rebuild;
+        route.is_some_and(|r| !r.unconfirmed && !r.is_recovering())
+            && projection.composition.is_none()
+            && projection.input_id == rebuild.on_air
+            && rebuild
+                .cameras
+                .pick()
+                .is_some_and(|pick| Some(pick.id()) != rebuild.on_air.as_deref())
+    }
+
+    pub(super) fn restore_cover_home(&mut self, route: &recovery::Route) {
+        // join_cameras kept the pick but the new graph starts with its
+        // serving camera as home. Restore the pick under its current name.
+        if !self.rebuild.stands_in || route.is_recovering() {
+            return;
+        }
+        if let Some(session) = &mut self.session {
+            let home = session.cameras.pick().map(|pick| pick.id().to_owned());
+            session.cameras.set_home(home.as_deref());
+        }
+    }
 }
 
 impl Picture {
@@ -121,22 +153,30 @@ impl Engine {
             let intent = capture::capture_intent_from_pipeline(&projection.pipeline)?;
             if intent != CaptureIntent::TestPattern && network_leg(intent).is_none() {
                 let cameras = self.build_cameras();
-                if let Some(session) = self
-                    .inner
-                    .lock()
-                    .session
-                    .as_ref()
-                    .filter(|_| !route.is_some_and(|r| r.unconfirmed))
-                {
-                    session.remember_running_cameras(projection);
-                }
-                orientation::apply_camera_delta(self.platform, projection, delta, &cameras)?;
+                let inherited = {
+                    let inner = self.inner.lock();
+                    if let Some(session) = inner
+                        .session
+                        .as_ref()
+                        .filter(|_| !route.is_some_and(|r| r.unconfirmed))
+                    {
+                        session.remember_running_cameras(projection);
+                    }
+                    inner.rebuild.program_default(projection)
+                };
+                orientation::apply_camera_delta(
+                    self.platform,
+                    projection,
+                    delta,
+                    &cameras,
+                    inherited,
+                )?;
                 let input = self.picture_input(projection, &cameras)?;
                 if let Some(device) = input.camera.as_ref() {
                     orientation::remember(projection, device, input.exact);
                 }
             } else {
-                orientation::apply_camera_delta(self.platform, projection, delta, &[])?;
+                orientation::apply_camera_delta(self.platform, projection, delta, &[], None)?;
             }
             if !route.is_some_and(|r| r.unconfirmed && r.is_recovering()) {
                 merged
@@ -195,7 +235,13 @@ impl Engine {
             }
             (picture, merged)
         };
-        capture::orientation::apply_camera_delta(self.platform, &mut params, delta, &cameras)?;
+        capture::orientation::apply_camera_delta(
+            self.platform,
+            &mut params,
+            delta,
+            &cameras,
+            None,
+        )?;
         self.lock_output(&mut params)?;
         let input = self.picture_input(&params, &cameras)?;
         let intent = capture::capture_intent_from_pipeline(&params.pipeline)?;

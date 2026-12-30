@@ -136,7 +136,7 @@ jobs:
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
             gstreamer1.0-pipewire gstreamer1.0-x \
-            gstreamer1.0-alsa srt-tools ffmpeg \
+            gstreamer1.0-alsa gstreamer1.0-libav srt-tools ffmpeg \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
       # udev gives a new camera node to root:video, mode 0660, and GStreamer drops a
@@ -420,6 +420,24 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 \
             qemu-aarch64-static target/aarch64-unknown-linux-gnu/release/cerastream --version
+
+      - name: Build and smoke-test a separate ROCK engine with WebRTC
+        run: |
+          mkdir "$RUNNER_TEMP/cerastream-arm64"
+          docker run --rm -v "$PWD":/src:ro -w /src \
+            -v "$RUNNER_TEMP/cerastream-arm64":/out \
+            cerastream-cross-aarch64 bash ci/cross/build-rock.sh
+          GIT_MASTER=1 git rev-parse --verify HEAD > "$RUNNER_TEMP/cerastream-arm64/COMMIT"
+          cd "$RUNNER_TEMP/cerastream-arm64"
+          sha256sum cerastream COMMIT FEATURES > SHA256SUMS
+
+      - name: Upload the smoke-tested ARM64 engine
+        uses: actions/upload-artifact@v7
+        with:
+          name: cerastream-arm64
+          path: ${{ runner.temp }}/cerastream-arm64/
+          retention-days: 3
+          if-no-files-found: error
 
   boot-parity-generic:
     name: Boot parity (generic profile — 6-check systemd gate)

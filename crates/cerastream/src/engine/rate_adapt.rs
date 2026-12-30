@@ -71,7 +71,10 @@ impl Engine {
 }
 
 fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> Option<Event> {
-    if inner.failover_rate_policy != FailoverRatePolicy::Adapt {
+    // Recovering the last output is not permission to change its rate.
+    let recovering = inner.rate_adapt_restore_pending
+        && inner.intent.projection_kind() == Some(TransitionKind::SafeHarbor);
+    if inner.failover_rate_policy != FailoverRatePolicy::Adapt && !recovering {
         inner.rate_adapt_dwell = None;
         return None;
     }
@@ -136,9 +139,12 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                         if primary.locked_size.is_some() {
                             primary.input_id = Some(id.clone());
                         }
-                        inner
-                            .intent
-                            .set_pending_rate_restore(primary, inner.counter, id.clone());
+                        inner.intent.set_pending_rate_restore(
+                            primary,
+                            inner.counter,
+                            id.clone(),
+                            *committed,
+                        );
                     }
                     None
                 }

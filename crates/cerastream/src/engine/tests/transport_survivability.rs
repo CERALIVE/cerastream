@@ -53,8 +53,14 @@ mod reconnect_deadline;
 #[path = "egress_doubt.rs"]
 mod egress_doubt;
 
+#[path = "mux_continuity.rs"]
+mod mux_continuity;
+
 #[path = "skip_to_live.rs"]
 mod skip_to_live;
+
+#[path = "spool_handover.rs"]
+mod spool_handover;
 
 #[path = "watchdog_reconnect.rs"]
 mod watchdog_reconnect;
@@ -341,6 +347,7 @@ impl Harness {
             latency_ms: 2_000,
             payload_size: PAYLOAD_FULL,
             ctx: EgressCtx {
+                trace: None,
                 inner: Arc::clone(&self.engine.inner),
                 bus: None,
                 origin: session.origin,

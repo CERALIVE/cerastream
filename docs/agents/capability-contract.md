@@ -2,6 +2,29 @@
 
 ## CAPABILITY CONTRACT [PARTIAL]
 
+### Live program output
+
+Check `get-capabilities.features` after `hello` on this connection for
+`live-program-output` (`LIVE_PROGRAM_OUTPUT_FEATURE`). Without it, keep
+native mode checks. The token describes [change-config](../adr/schema.md#11-change-config--client--server-requestresponse),
+not a device mode. Respect platform limits, pipeline overrides and Apply's
+[picture check](picture.md).
+
+On a live camera transcode, `resolution` and `framerate` set program
+output. Merge either with the other live value, not an idle preset.
+Keep the serving camera and its capture family, including after Switch.
+Choose a supported size and rate together from that family, then scale
+or retime as needed. Another camera offering the output pair is not a
+reason to switch. A new explicit pick wins. An unsupported capture
+format remains an error.
+
+Keep accepted output through rebuilds and rejoins of this stream only.
+Do not save a nonnative pair as an idle camera mode or replay it on a
+fresh Start, including after process restart. Never silently transcode
+to satisfy a passthrough edit or relax a pending passthrough return.
+
+### Other negotiated features
+
 **Verified microphone routes (schema 0.27.0).**
 `MIC_ROUTE_CHECK_FEATURE` (`mic-route-check`) gates `check-mic-routes` and
 `start-verified`. Require the token from the running engine on the same socket

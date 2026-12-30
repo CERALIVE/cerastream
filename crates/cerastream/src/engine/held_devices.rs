@@ -28,7 +28,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use cerastream_core::graph::{GraphSpec, Overrides};
+use cerastream_core::graph::GraphSpec;
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_core::sources::{
     attachment_stands, carry_mode_ladders, carry_physical_identity, same_physical_group,
@@ -47,14 +47,15 @@ use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
-use super::kept_link::KeptLink;
+use super::kept_link::{KeptLink, KnownUplink};
 use super::mic_routes::CameraKeys;
-use super::session::resolve_overrides;
+use super::small_backup::RunningGeometry;
 use super::stream_cameras::{Picks, Place, StreamCameras};
 use super::{Engine, Inner, Leg, Session};
 
 mod apart;
 mod closed;
+mod rebuild;
 mod twins;
 pub(super) use apart::{beside, keep_name};
 use apart::{name_apart, name_of};
@@ -156,13 +157,17 @@ pub(crate) fn held_for(
 /// flight only.
 #[derive(Default)]
 pub(super) struct Rebuild {
+    pub(super) trace: Option<super::launch_watch::diagnostics::Trace>,
+    /// Last projection of a live rollback. Keep routes but open no inputs.
+    pub(super) device_free: bool,
+    pub(super) prior_passthrough: bool,
+    pub(super) prior_size: Option<String>,
     /// Every graph the change tries starts with the same pre-change cameras.
     pub(super) cameras: StreamCameras,
     /// The camera that was on air then.
     pub(super) on_air: Option<String>,
-    /// What the stream ran with then. If it adapted to a backup, that is the mode of the backup and not what the
-    /// operator set.
-    pub(super) ran_with: Option<Overrides>,
+    /// Capture constraints and program geometry before either replacement attempt.
+    pub(super) ran_with: Option<RunningGeometry>,
     /// The graph being built stands in for the stream the operator asked for, whose pick stays.
     pub(super) stands_in: bool,
     /// It runs in the mode of the backup that the stream adapted to, not in the one that is set.
@@ -182,9 +187,10 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change asks for another resolution.
     pub(super) resized: bool,
-    /// The change asks for another frame rate than the operator had set. A stream that adapted to a backup can
-    /// run at yet another one.
-    pub(super) rerated: bool,
+    /// It asks for nothing else.
+    pub(super) size_only: bool,
+    /// Actual route before a live output edit, never inferred from saved policy.
+    pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
     pub(super) cover_format: Option<&'static str>,
     pub(super) previous_cover_format: Option<&'static str>,
@@ -204,43 +210,8 @@ pub(super) struct Rebuild {
     /// The stream's connection, between the graph that had it and the next one. `None` if
     /// every graph of this change connects anew.
     pub(super) link: Option<KeptLink>,
-}
-
-impl Rebuild {
-    pub(super) fn limit(&self, due: Instant) -> Instant {
-        self.rollback_until.map_or(due, |end| end.min(due))
-    }
-
-    /// The cameras that the change names, unless it is being undone.
-    pub(super) fn named(&self) -> &[String] {
-        if self.restoring {
-            return &[];
-        }
-        &self.picked
-    }
-
-    /// For the stream that takes the place of the one `inner` has.
-    pub(super) fn replacing(inner: &Inner) -> Self {
-        let Some(session) = &inner.session else {
-            return Self::default();
-        };
-        let mut cameras = session.cameras.clone();
-        cameras.restore_picked_name();
-        let mut held = session.held_devices();
-        held.extend(session.reopening_devices());
-        let running = inner.current_params.as_ref();
-        Self {
-            cameras,
-            on_air: Some(session.active.clone()),
-            previous_cover_format: inner.covering_format(),
-            passthrough_return: inner.passthrough_return(),
-            ran_with: running.and_then(|own| resolve_overrides(own).ok()),
-            held,
-            adapted: inner.adapted_backup().is_some(),
-            picked: inner.rebuild.picked.clone(),
-            ..Self::default()
-        }
-    }
+    /// Decides what a graph does without that connection.
+    pub(super) uplink: KnownUplink,
 }
 
 /// Which camera each ID of a stream means. An ID is the number the camera had first, and
@@ -408,7 +379,7 @@ impl Inner {
 
     /// The graph being built has one camera on air in place of another one, not of a layout.
     pub(super) fn stands_in_for_one_camera(&self) -> bool {
-        let intended = self.intent.intended.as_ref();
+        let intended = self.recovery_params();
         self.rebuild.stands_in && intended.is_none_or(|own| own.composition.is_none())
     }
 
@@ -429,7 +400,8 @@ impl Inner {
         // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
         let for_layout = waits && !self.stands_in_for_one_camera();
         let named = if for_layout { &[] } else { rebuild.named() };
-        session.mark_stand_in(self.resizing() || for_layout, rebuild.adapted, named);
+        session.cameras.program_output = rebuild.program_output();
+        session.mark_stand_in(for_layout, rebuild.adapted, named);
         if for_layout {
             session.ask_as_the_layout();
         } else if waits && self.suspended_pick().is_some() {
@@ -781,6 +753,9 @@ impl Engine {
     /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
     /// one again can tell whether it is still there.
     pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+        if self.inner.lock().rebuild.device_free {
+            return Vec::new();
+        }
         let present = self.build_cameras();
         let suspended = {
             let inner = self.inner.lock();
@@ -964,12 +939,15 @@ fn drop_renumbered(
 
 /// Whether `row`, which has `camera`'s number, is another camera: another model, or on
 /// another USB port. A row that names no port does not tell: its node was going away
-/// when discovery read it.
+/// when discovery read it. On the same port, one that names no model does not either.
 pub(super) fn another_camera(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     let port = row.physical_group_id.as_deref();
     let held = camera.physical_group_id.as_deref();
-    uvc_device_selector(row) != uvc_device_selector(camera)
-        || (port.is_some() && held.is_some() && !same_physical_group(port, held))
+    let (model, own) = (uvc_device_selector(row), uvc_device_selector(camera));
+    if port.is_none() || held.is_none() {
+        return model != own;
+    }
+    !same_physical_group(port, held) || model.zip(own).is_some_and(|(model, own)| model != own)
 }
 
 /// Whether another camera is listed under `camera`'s number.
@@ -1082,6 +1060,30 @@ mod tests {
 
         assert_eq!(merged.len(), 1, "still one row, not a duplicate");
         assert_eq!(merged[0].physical_group_id.as_deref(), Some("usb:5-1"));
+    }
+
+    /// A refresh can miss the IDs of the model. That alone does not make it another camera.
+    #[test]
+    fn only_a_known_other_model_or_port_is_another_camera() {
+        let unit = |product: Option<&str>, port: &str| {
+            let mut camera =
+                DiscoveredDevice::video("DJIPocket3", "/dev/video1").with_physical_group_id(port);
+            camera.platform_hints.vendor_id = Some("2ca3".into());
+            camera.platform_hints.product_id = product.map(Into::into);
+            camera
+        };
+        let own = unit(Some("0023"), "usb:5-1");
+        for (product, port, other) in [
+            (Some("0023"), "usb:5-1", false),
+            (None, "usb:5-1", false),
+            (Some("0080"), "usb:5-1", true),
+            (Some("0023"), "usb:5-2", true),
+            (None, "usb:5-2", true),
+        ] {
+            let row = unit(product, port);
+            assert_eq!(another_camera(&row, &own), other, "{product:?} {port}");
+            assert_eq!(another_camera(&own, &row), other, "{product:?} {port}");
+        }
     }
 
     #[test]

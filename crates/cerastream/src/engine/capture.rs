@@ -34,6 +34,7 @@ use super::stop_ledger::StopRecord;
 #[cfg(test)]
 #[path = "capture/tests/allocation_tests.rs"]
 mod allocation_tests;
+mod cadence;
 #[cfg(test)]
 #[path = "capture/tests/audit_tests.rs"]
 mod capture_source_audit_tests;
@@ -44,6 +45,7 @@ pub(crate) mod default_resolution;
 #[path = "capture/tests/guarded_close.rs"]
 mod guarded_close;
 pub(crate) mod hdmirx;
+mod negotiated;
 pub(crate) mod orientation;
 mod probe_caps;
 pub(crate) mod resolve;
@@ -288,7 +290,7 @@ impl CaptureLegTarget {
         }
     }
 
-    fn request_pad(&self, priority: usize) -> Result<gst::Pad, EngineError> {
+    pub(super) fn request_pad(&self, priority: usize) -> Result<gst::Pad, EngineError> {
         match self {
             Self::Switch(element) => {
                 let pad = element.request_pad_simple("sink_%u").ok_or_else(|| {
@@ -378,9 +380,12 @@ pub(super) struct PreparedCaptureLeg {
 
 pub(super) fn prepare_capture_leg(leg: &GraphSpec) -> Result<PreparedCaptureLeg, EngineError> {
     let mut elements: Vec<gst::Element> = Vec::with_capacity(leg.elements.len());
-    for spec in &leg.elements {
+    for (index, spec) in leg.elements.iter().enumerate() {
         let element = make_from_spec(spec)?;
         apply_properties(&element, spec).map_err(capture_property_error)?;
+        if spec.factory == "videorate" {
+            cadence::install(&element, leg, index)?;
+        }
         elements.push(element);
     }
     let mut links = Vec::with_capacity(leg.links.len());
@@ -407,7 +412,7 @@ impl PreparedCaptureLeg {
         target: &CaptureLegTarget,
         index: usize,
     ) -> Result<RealizedCaptureLeg, EngineError> {
-        self.attach_with(pipeline, |tail| {
+        let (elements, sink_pad) = self.attach_with(pipeline, |tail| {
             let sink = target.request_pad(index)?;
             if let Err(error) = tail.link(&sink) {
                 target.release_pad(&sink);
@@ -416,14 +421,15 @@ impl PreparedCaptureLeg {
                 )));
             }
             Ok(sink)
-        })
+        })?;
+        Ok(RealizedCaptureLeg { sink_pad, elements })
     }
 
-    pub(super) fn attach_with(
+    pub(super) fn attach_with<T>(
         self,
         pipeline: &gst::Pipeline,
-        link_tail: impl FnOnce(&gst::Pad) -> Result<gst::Pad, EngineError>,
-    ) -> Result<RealizedCaptureLeg, EngineError> {
+        link_tail: impl FnOnce(&gst::Pad) -> Result<T, EngineError>,
+    ) -> Result<(Vec<gst::Element>, T), EngineError> {
         let Self { elements, links } = self;
         let tail = elements
             .last()
@@ -444,7 +450,14 @@ impl PreparedCaptureLeg {
             link_tail(&tail_src)
         })();
         match attached {
-            Ok(sink_pad) => Ok(RealizedCaptureLeg { sink_pad, elements }),
+            Ok(linked) => {
+                if let Some(source) = elements.first() {
+                    negotiated::observe(pipeline, source, |line| {
+                        cerastream_core::jlog!(Info, "{line}");
+                    });
+                }
+                Ok((elements, linked))
+            }
             Err(error) => {
                 for element in &elements {
                     if element.parent().is_some() {
@@ -813,6 +826,19 @@ impl CaptureLegBuild<'_> {
         CaptureLegBuild { overrides, ..*self }
     }
 
+    /// For this open only, use the same tuple ranking as an inset. Keep the
+    /// selected family's pipeline and mode, and the original route for rejoin.
+    pub(in crate::engine) fn for_output(&self, device: &DiscoveredDevice, live: bool) -> Self {
+        if live && self.selected == Some(&device.id) && self.overrides.camera.is_none() {
+            Self {
+                selected: None,
+                ..*self
+            }
+        } else {
+            *self
+        }
+    }
+
     pub(crate) fn per_device(&self, device: &DiscoveredDevice) -> (Overrides, Option<SourceMode>) {
         let mut overrides = self.overrides.clone();
         if self
@@ -934,13 +960,24 @@ impl CaptureLegBuild<'_> {
         asked.is_some_and(|(media, size)| lacks_mode(device, media, size, rate, bars))
     }
 
-    /// The mode override that applies to `device`: the operator's pick when this
-    /// IS the selected device, else none.
+    /// A shared build scopes the format to the selected camera. A per-camera
+    /// build without a size pin can still have an explicit family.
     pub(crate) fn mode_for(&self, device: &DiscoveredDevice) -> Option<CaptureFamily> {
         match self.selected {
-            Some(id) if id == device.id => self.input_mode,
-            _ => None,
+            Some(id) if id != device.id => None,
+            Some(_) | None => self.input_mode,
         }
+    }
+
+    pub(in crate::engine) fn own_mode(
+        &self,
+        device: &DiscoveredDevice,
+        kind: &InputKind,
+    ) -> Option<orientation::ExactMode> {
+        let media = orientation::media(kind).filter(|_| self.selected != Some(&device.id));
+        media
+            .and_then(|m| best_own_mode(device, m, self.overrides, self.adds_bars()))
+            .or_else(|| source_mode::listed_mode(device, kind))
     }
 }
 
@@ -960,12 +997,7 @@ pub(crate) fn capture_leg_spec(
     } else {
         orientation::own_mode(build.plan.kind, device, &kind, build.overrides)
     };
-    // The camera the operator chose is asked for the session's mode, whether it has that or not.
-    let media = orientation::media(&kind).filter(|_| !chosen);
-    let own = || best_own_mode(device, media?, build.overrides, build.adds_bars());
-    let exact = exact
-        .or_else(own)
-        .or_else(|| source_mode::listed_mode(device, &kind));
+    let exact = exact.or_else(|| build.own_mode(device, &kind));
     if let Some(mut mode) = exact {
         // Translate only the request, never the mode retained for settings and recovery.
         if matches!(kind, InputKind::UvcH264 { .. } | InputKind::UvcH265 { .. }) {

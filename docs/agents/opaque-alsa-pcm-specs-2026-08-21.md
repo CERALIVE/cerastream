@@ -6,10 +6,13 @@
 and it stays the rollback hatch for a Bluetooth microphone: the whole `bluealsa:`
 route, its one-handle lease and its `audio-pcm-spec` gate are untouched and fully
 functional. On the PipeWire arm the same hardware is reached as an ordinary node
-instead (see "PIPEWIRE CAPTURE IS A CONFIGURATION" below), and the one-handle lease
+instead (see [PipeWire tokens](pipewire-capture-is-a-configuration-so-its-token-is-too-2026.md)), and the one-handle lease
 around an opaque PCM is retired — ADR-0010 §1.1 classifies it exclusivity-only. What
 carries over unchanged is the vocabulary rule: an explicitly named target that does
 not resolve fails typed and never substitutes another device.
+
+**Image boundary.** The BlueALSA example below describes older installations,
+not the shipped PipeWire/WirePlumber image. See [ADR-0010](../adr/ADR-0010-pipewire-capture.md).
 
 `sources::AlsaPcmSpec` is the shared seam for physical ALSA cards versus plugin-defined
 PCM addresses. `Card { device, card_id }` retains the existing stable-card identity
@@ -42,8 +45,7 @@ and no re-promote RPC.** Mid-stream loss recovery is entirely the audio actuator
 (device→silence at 1100 ms, rebuild on the 3 s cadence); CeraUI only *narrates* it to
 the operator. Keep it that way: teaching the engine what a MAC address means would
 duplicate a registry that already lives one layer up, and adding a re-promote call
-would give two components authority over one handle. See `CeraUI/AGENTS.md` →
-THE BT MICROPHONE IS A SOURCE, NOT A SPECIAL CASE for the device half.
+would give two components authority over one handle. See the [CeraUI microphone contract](https://github.com/CERALIVE/CeraUI/blob/main/docs/agents/the-bt-microphone-is-a-source-not-a-special-case.md#the-bt-microphone-is-a-source-not-a-special-case-exists) for the device half.
 
 Because the token is the whole contract, a consumer pinned to an older binding whose
 `ENGINE_FEATURES` constant predates `audio-pcm-spec` still works — the gate reads the

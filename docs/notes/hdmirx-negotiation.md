@@ -261,9 +261,9 @@ Do not promote these results to production-proven until that drill runs.
 
 ## Related
 
-- `AGENTS.md` "RK3588 CAPTURE NORMALIZATION REQUIRES THE ISLAND" — the
+- [RK3588 capture normalization](../agents/rk3588-capture-normalization-requires-the-island.md#rk3588-capture-normalization-requires-the-island-exists) — the
   implementation contract.
-- `AGENTS.md` "PREVIEW TEE vs. MPP ENCODER POOL" — a DIFFERENT RGA concern on the
+- [Preview tee versus MPP encoder pool](../agents/preview-tee-vs-mpp-encoder-pool-rk3588-librga-stride-pad-202.md#preview-tee-vs-mpp-encoder-pool-rk3588-librga-stride-pad-2026-07-27-exists) — a DIFFERENT RGA concern on the
   encoder side (it prevents the MPP encoder's fallback librga blit). Unchanged by this
   note and not to be conflated with capture-side converter selection.
 - [`hardware-validation.md`](hardware-validation.md) — the per-board validation matrix.

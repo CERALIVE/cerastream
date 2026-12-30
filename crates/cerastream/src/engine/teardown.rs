@@ -3,7 +3,9 @@
 //!
 //! # The stop tail
 //!
-//! The unwind additionally ends the stream ON AN ACCESS-UNIT BOUNDARY. Three
+//! The unwind aims to end the stream on an access-unit boundary while sends
+//! are allowed. Operator Stop gives only the started video unit a bounded
+//! chance to finish on a healthy link (egress/picture_tail.rs). Three
 //! stages of this path used to discard already-encoded bytes at whatever offset
 //! the teardown happened to land on, and a decoder reading the result reports the
 //! final access unit as damaged (`corrupt input packet` under `ffmpeg -xerror`;
@@ -104,16 +106,14 @@ pub(in crate::engine) static SINK_PROBE_HOLDS: parking_lot::Mutex<
     Vec<(gst::Element, super::runner::seams::Hold)>,
 > = parking_lot::Mutex::new(Vec::new());
 
-/// What one bounded drain achieved. Carried (rather than a bare `bool`) so the
-/// teardown log distinguishes "there was nothing to wait for" from "we gave up",
-/// which are the two readings an operator needs to tell apart.
+/// What one bounded drain achieved, for the teardown log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DrainOutcome {
     /// The condition was reached inside the deadline.
     Complete,
     /// The deadline expired with the condition unmet.
     TimedOut,
-    /// There was nothing to drain, for a stated reason.
+    /// Waiting was unnecessary or could make no progress, for a stated reason.
     Skipped(&'static str),
 }
 
@@ -333,7 +333,8 @@ fn end_program(
         return DrainOutcome::Skipped("program sink already at EOS");
     }
     let picture = pipeline
-        .by_name(VIDEO_SWITCH_NAME)
+        .by_name(super::encode::VIDEO_COMPOSITOR_NAME)
+        .or_else(|| pipeline.by_name(VIDEO_SWITCH_NAME))
         .and_then(|switch| switch.static_pad("src"));
     let ends: Vec<_> = picture
         .into_iter()
@@ -380,10 +381,14 @@ pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> 
     wait_until(
         deadline,
         || {
-            // Clearing the flag publishes both the link decision and any rewind.
             if handles.finished.load(Ordering::Acquire) {
-                Some(DrainOutcome::Complete)
+                Some(if handles.ring.stats().backlog_chunks == 0 {
+                    DrainOutcome::Complete
+                } else {
+                    DrainOutcome::Skipped("worker exited with backlog")
+                })
             } else if handles.reconnect_in_flight.load(Ordering::Acquire) {
+                // Clearing the flag publishes both the link decision and any rewind.
                 None
             } else if handles.terminal.load(Ordering::Acquire) {
                 Some(DrainOutcome::Skipped("reconnect window spent"))
@@ -413,11 +418,17 @@ pub(crate) fn drain_egress_ring(handles: &EgressHandles, deadline: Duration) -> 
 /// `stats()` means the socket is already gone — both are `Skipped`, never a spent
 /// deadline.
 pub(crate) fn drain_send_buffer(transport: &dyn Transport, deadline: Duration) -> DrainOutcome {
+    // An ACK can precede delivery to the listener by a full playout interval.
+    // Wait in parallel with the existing ACK drain, never beyond its ceiling.
+    let started = Instant::now();
+    let playout = transport.peer_playout_delay();
     wait_until(
         deadline,
         || match transport.stats() {
             Ok(stats) => match stats.send_buf_pkts {
-                Some(depth) => (depth <= 0).then_some(DrainOutcome::Complete),
+                Some(depth) => {
+                    (depth <= 0 && started.elapsed() >= playout).then_some(DrainOutcome::Complete)
+                }
                 None => Some(DrainOutcome::Skipped(
                     "transport reports no send-buffer depth",
                 )),
@@ -440,8 +451,7 @@ impl Session {
     /// the pipeline to NULL (which ends the appsink → transport sends), then close
     /// the transport, then stop the bus reader.
     ///
-    /// Each of the three discard points is preceded by its bounded drain, so the
-    /// stream ends on an access-unit boundary (see the module header).
+    /// Each discard point has a bounded drain, subject to send admission.
     ///
     /// `stream_ends` is false when a change goes on with the same stream: its viewers
     /// still get the pictures that wait in front of the switch. With `keep_link` the caller
@@ -508,8 +518,11 @@ impl Session {
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
         // very pads EOS has to travel, so the flush cannot come after them.
-        // Only an SRT input waits long enough in front of the switch to miss the budget.
-        let drain = if stream_ends && self.srt.is_some() {
+        // A retired layout may have lost an input that can no longer forward
+        // EOS. End the composed program, not each camera, before mux handoff.
+        let drain = if (stream_ends && self.srt.is_some())
+            || (!stream_ends && self.composition.is_some())
+        {
             drain_program_eos
         } else {
             drain_pipeline_eos
@@ -560,6 +573,7 @@ impl Session {
         }
         self.audio_stop.store(true, Ordering::Release);
         if let Some(h) = self.audio_thread.take() {
+            h.thread().unpark();
             released &= h.join().is_ok();
         }
         self.bitrate_stop.store(true, Ordering::Release);
@@ -608,6 +622,7 @@ impl Session {
         let ring_started = Instant::now();
         let ring = drain_egress_ring(&self.egress, Duration::from_millis(DRAIN_RING_MS));
         let ring_ms = ring_started.elapsed().as_millis();
+        self.trace_delivery("drain", ring.label());
         self.egress.stop.store(true, Ordering::Release);
         self.egress.ring.close();
         #[cfg(test)]

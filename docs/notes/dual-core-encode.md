@@ -591,8 +591,8 @@ boundary:
 - **No** kernel patch and no change to either `rk3588-*-patches` repo. Kernel-side
   dual-core qualification is owned elsewhere (the sibling `image-pipeline-quality`
   effort), not here.
-- **No** cerastream code change. This note ships with a cross-link in `AGENTS.md`; the
-  commit carrying it contains no source file.
+- The `auto_tile` investigation changed neither cerastream code nor the
+  GStreamer plugin. See the [dual-core verdict row](../agents/where-to-look.md#where-to-look).
 
 What this plan *does* deliver is the finding itself, so the question is never re-opened
 from zero:

@@ -101,6 +101,7 @@ struct Bus {
     ready: usize,
     /// Runs once, when the transport connects: legs built, not yet opened.
     on_connect: Option<Hook>,
+    fail_next_connect: bool,
     transport_stops: usize,
     first_payload: Option<tokio::sync::oneshot::Sender<usize>>,
     silence_next_decoder: bool,
@@ -851,6 +852,9 @@ struct Connecting;
 impl Transport for Connecting {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
         run_hook(|bus| bus.on_connect.take());
+        if std::mem::take(&mut BUS.lock().as_mut().unwrap().fail_next_connect) {
+            return Err(TransportError::Connect(-1));
+        }
         Ok(())
     }
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
@@ -2229,45 +2233,111 @@ async fn a_rejoin_after_re_enumeration_follows_discoverys_fresh_record() {
     assert_eq!(outcomes, expected);
 }
 
-/// An Apply the camera cannot take is rolled back to the stream it replaced, and the
-/// rollback opens A again: never the twin listed first after the rollback's probe.
+async fn camera_size(engine: &Engine, id: &str) -> (i32, i32) {
+    let pad = {
+        let inner = engine.inner.lock();
+        let legs = &inner.session.as_ref().unwrap().legs;
+        let leg = legs
+            .iter()
+            .find(|leg| leg.is_capture && leg.id == id)
+            .unwrap();
+        leg.elements[0].static_pad("src").unwrap()
+    };
+    // An unpinned Start can return before the camera has negotiated.
+    let caps = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(caps) = pad.current_caps() {
+                break caps;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the camera negotiated");
+    assert!(caps.is_fixed(), "{caps}");
+    let row = caps.structure(0).unwrap();
+    assert_eq!(row.name(), "video/x-h264");
+    assert_eq!(
+        row.get::<gst::Fraction>("framerate").unwrap(),
+        gst::Fraction::new(30, 1)
+    );
+    (row.get("width").unwrap(), row.get("height").unwrap())
+}
+
+/// Reject only the candidate dial, after its probe and before its live open.
+async fn change_on_a(
+    engine: &Engine,
+    apply: serde_json::Value,
+    phase: cerastream_ipc::messages::ConfigChangePhase,
+) {
+    use cerastream_ipc::messages::ConfigChangePhase::Reverted;
+
+    let stream = engine.inner.lock().current_stream().unwrap();
+    let before = {
+        let inner = engine.inner.lock();
+        inner.session.as_ref().unwrap().encode_resolution.clone()
+    };
+    let source = camera_size(engine, A).await;
+    if phase == Reverted {
+        let mut bus = BUS.lock();
+        let bus = bus.as_mut().unwrap();
+        bus.fail_next_connect = true;
+        bus.on_connect = Some(Box::new(|| {
+            assert_eq!(
+                opened_ports().iter().filter(|p| **p == Some("5-1")).count(),
+                3
+            );
+        }));
+    }
+    let result = engine
+        .change_config(serde_json::from_value(apply.clone()).unwrap())
+        .await
+        .expect("the Apply runs");
+    assert!(!BUS.lock().as_ref().unwrap().fail_next_connect);
+    assert_eq!(
+        (result.phase, result.state),
+        (phase, StreamState::Streaming),
+        "{apply}: {result:?}, selectors {:?}",
+        selectors()
+    );
+    assert_eq!(engine.inner.lock().current_stream(), Some(stream));
+    if phase == Reverted {
+        assert_eq!(camera_size(engine, A).await, source);
+        recorded_camera::check_program(engine, &before, 30);
+    } else if apply.get("resolution").is_some() {
+        assert_eq!(camera_size(engine, A).await, (1920, 1080));
+        recorded_camera::check_program(engine, "1280x720", 30);
+    }
+}
+
+/// Both the replacement and rollback must open A, not the first-listed twin
+/// that arrives between the final probe and activation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_rollback_reopens_the_probed_camera_when_its_twin_arrives() {
+    use cerastream_ipc::messages::ConfigChangePhase::{Applied, Reverted};
+
     if !in_own_process(
         module_path!(),
         "an_apply_rollback_reopens_the_probed_camera_when_its_twin_arrives",
     ) {
         return;
     }
-    let fixture = Fixture::new();
-    let a = bench(fixture.root());
-    let engine = engine_with(&fixture, vec![a]);
-    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
-    params.input_id = Some(A.into());
-    engine
-        .start(params.clone())
-        .await
-        .expect("the Start streams A");
-    engine.force_known_good(params);
-    // The Start's probe and leg, the Apply's probe, then the rollback's probe.
-    on_close(3, plug_twin_first);
-    let apply = serde_json::json!({"resolution": "1280x720"});
-    let result = engine
-        .change_config(serde_json::from_value(apply).unwrap())
-        .await
-        .expect("the Apply runs");
-    let live = active_input(&engine);
-    engine.stop(None).await.expect("the stream stops");
-    assert_eq!(
-        (result.phase, live, opened_ports()),
-        (
-            cerastream_ipc::messages::ConfigChangePhase::Reverted,
-            Some(A.to_string()),
-            vec![Some("5-1"); 5]
-        ),
-        "{result:?}, selectors {:?}",
-        selectors()
-    );
+    for (phase, probe, opens) in [(Reverted, 3, 5), (Applied, 2, 4)] {
+        let fixture = Fixture::new();
+        let engine = number_taken::streaming(&fixture, None, false).await;
+        on_close(probe, plug_twin_first);
+        let apply = serde_json::json!({"resolution": "1280x720"});
+        change_on_a(&engine, apply, phase).await;
+        assert_eq!(BUS.lock().as_ref().unwrap().units[0].port, "6-1");
+        assert_eq!(number_taken::on_air(&engine), (A.into(), "5-1".into()));
+        engine.stop(None).await.expect("the stream stops");
+        assert_eq!(
+            opened_ports(),
+            vec![Some("5-1"); opens],
+            "{phase:?}, selectors {:?}",
+            selectors()
+        );
+    }
 }
 
 /// An idle preview opens the camera its record names, or nothing: never another unit

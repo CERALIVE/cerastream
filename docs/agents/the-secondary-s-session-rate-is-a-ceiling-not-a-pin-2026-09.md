@@ -38,9 +38,10 @@ at each open. A camera with only larger or faster modes can use more
 capture bandwidth. This fallback has host tests only.
 
 This pure classifier has five verdicts: `Native`, `Retimed`, `Rescaled`,
-`RetimedRescaled`, and `Unusable`. Composition applies BOTH selected axes only
-to the secondary source; the primary and pinned compositor output stay at the
-session mode. A width-list caps structure (the BRIO's `{4096,3840}`) has no
+`RetimedRescaled`, and `Unusable`. In the original Start case only the
+secondary used both selected axes. With [live program output](capability-contract.md#live-program-output),
+the primary can also use its own capture mode. The compositor output stays
+pinned. A width-list caps structure (the BRIO's `{4096,3840}`) has no
 scalar width in `CapsEntry`, but retains its known height and frame-rate list;
 the classifier keeps the session geometry at that height and judges its rate
 device-wide. A genuinely 1080p-max ladder instead selects 1080p under a 2160p
@@ -68,6 +69,6 @@ zero errors. What it does NOT claim: no visual confirmation of the PiP inset was
 made, and nothing here generalizes past this camera — a secondary with a
 different ladder sits at a different threshold.
 
-The primary's caps and the pinned compositor output are untouched. Letting either
+That board check left the primary caps and compositor output fixed. Letting either
 float is the recorded VEPU580 hang; see "THE COMPOSITOR'S OUTPUT IS PINNED".
 

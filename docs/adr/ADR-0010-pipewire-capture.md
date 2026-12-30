@@ -373,17 +373,21 @@ pad-offset delay and black-standby contracts remain unchanged.
 The alternative ALSA program path keeps the system clock and opens `alsasrc` with
 `provide-clock=false` and `slave-method=none`. A source-owned adapter normalizes
 capture to F32LE/48 kHz/stereo and steers integer-Hz input-rate metadata through
-`capssetter` into `audioresample`. Its output stays at the fixed program format.
+`capssetter` into an in-process element, `cerastreamdriftresample`. That element
+owns one native GStreamer resampler, keeps its filter through rate changes and
+drains it at the end of the stream or before a discontinuity or new segment. Stock
+`audioresample` resets at every rate change and loses samples. Output stays at
+the fixed program format.
 The same adapter is rebuilt with the source; the existing switch, silence leg,
 open budget, meter ownership and recovery cadence remain in place.
 
 The slow controller compares actual delivered frame time with elapsed program
 clock time, filters packet jitter and bounds rate correction to 2000 ppm.
-Nominal capture PTS is invalid after relabelling and would otherwise make the
-resampler flush periodically. The adapter removes it internally and assigns
-continuous output PTS, duration and offsets from delivered PCM. Resampler drains
-also belong to that output timeline. This is not a new program clock or a
-production fallback to native skew slaving.
+Capture timestamps no longer match the new rate. The adapter clears PTS and
+DTS before the samples reach `cerastreamdriftresample`. Output PTS,
+duration and offsets follow delivered PCM, including the resampler tail. The
+filter always runs, so the leg reports 0.667 ms of latency. This is not a new
+program clock or a fallback to native skew slaving.
 
 The [decision and characterization](../notes/alsa-drift.md) distinguish host
 measurements from physical HDMI/USB capture, listening, transport, hotplug and
@@ -509,8 +513,7 @@ version argument does not even apply: trixie's 1.4.2 is current. There is also a
 concrete precedent for why the base userspace matters here at all: the release
 `.deb` moved into a `debian:${TARGET_SUITE}-slim` container specifically because
 building on the runner's Ubuntu produced an engine importing glibc symbols the
-board could not resolve (`AGENTS.md`, "THE RELEASE `.deb` IS BUILT IN THE TARGET
-SUITE").
+board could not resolve (see [target-suite packaging](../agents/the-release-deb-is-built-in-the-target-suite.md#the-release-deb-is-built-in-the-target-suite-exists)).
 
 ## Compatibility contract
 
@@ -621,7 +624,7 @@ The rule for this project:
 
 **This is an image-level packaging constraint, and the engine cannot enforce it.**
 The engine has, deliberately, no Bluetooth vocabulary at all: it receives an opaque
-PCM or node address and nothing more (`AGENTS.md`, "OPAQUE ALSA PCM SPECS"). Adding
+PCM or node address and nothing more ([opaque ALSA addresses](../agents/opaque-alsa-pcm-specs-2026-08-21.md#opaque-alsa-pcm-specs-2026-08-21-exists--alsa-arm-only)). Adding
 a BlueZ dependency to the engine to police this would duplicate a registry that
 already lives a layer up. `image-building-pipeline` enforces the package-set
 exclusivity and the shipped PipeWire image does not carry `bluealsad`.

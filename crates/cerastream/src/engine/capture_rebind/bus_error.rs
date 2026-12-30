@@ -43,7 +43,8 @@ use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
 };
-use crate::engine::{Inner, Session, SessionMode};
+use crate::engine::encode::VIDEO_COMPOSITOR_NAME;
+use crate::engine::{Inner, Leg, Session, SessionMode};
 
 /// Element-name prefix every capture-leg element carries so a bus `Error` can be
 /// attributed back to its leg. The leg id is embedded VERBATIM, which also makes
@@ -95,17 +96,27 @@ pub(crate) fn capture_leg_id_from_element_name(name: &str) -> Option<&str> {
 /// chain is walked upward until a name carrying the capture-leg convention is
 /// found. Independent of session state by design (see the module note).
 pub(crate) fn attribute_bus_error(src: Option<&gst::Object>) -> Option<String> {
+    attribute(src).0
+}
+
+/// [`attribute_bus_error`], and whether a running layout outlives the error: it names one of
+/// its cameras, or the compositor, which the router treats as a loss of the main one.
+pub(crate) fn attribute(src: Option<&gst::Object>) -> (Option<String>, bool) {
     let mut current = src.cloned();
     while let Some(object) = current {
         let name = object.name();
-        if let Some(id) = capture_leg_id_from_element_name(name.as_str())
-            .or_else(|| passthrough_input_from_element_name(name.as_str()))
-        {
-            return Some(id.to_string());
+        if let Some(id) = capture_leg_id_from_element_name(name.as_str()) {
+            return (Some(id.to_string()), true);
+        }
+        if let Some(id) = passthrough_input_from_element_name(name.as_str()) {
+            return (Some(id.to_string()), false);
+        }
+        if name == VIDEO_COMPOSITOR_NAME {
+            return (None, true);
         }
         current = object.parent();
     }
-    None
+    (None, false)
 }
 
 fn passthrough_input_from_element_name(name: &str) -> Option<&str> {
@@ -477,7 +488,7 @@ impl CaptureErrorRouter {
         if reconcile && !primary_first {
             events = drain(&mut guard, &mut edits);
         }
-        events.extend(Self::plan_error(&mut guard, reason, cause, &mut edits));
+        events.extend(Self::plan_error(&mut guard, src, reason, cause, &mut edits));
         if reconcile && primary_first {
             events.extend(drain(&mut guard, &mut edits));
         }
@@ -491,6 +502,7 @@ impl CaptureErrorRouter {
 
     fn plan_error(
         guard: &mut Inner,
+        src: Option<&gst::Object>,
         reason: &str,
         cause: Cause,
         edits: &mut CameraEdits,
@@ -504,12 +516,32 @@ impl CaptureErrorRouter {
         let Some(session) = guard.session.as_mut() else {
             return Some(raw_capture_error(reason));
         };
-        if leg.is_none() && (egress || session.egress.down.load(atomic::Ordering::Acquire)) {
+        // The compositor reports only faults of its own, also while the link is down.
+        let link_down = !composition && session.egress.down.load(atomic::Ordering::Acquire);
+        if leg.is_none() && (egress || link_down) {
             return Some(egress_transport_error(reason));
         }
         // A matched Stop leaves this graph's cameras to its retirement.
         if stopped && (leg.is_some() || composition) {
             return None;
+        }
+        // The change that opened this camera answers for it.
+        if let Some(layout) = session.composition.as_mut() {
+            let new = layout.incoming.as_mut();
+            if let Some(new) = new.filter(|new| new.opened.raised(src)) {
+                new.lost = true;
+                return None;
+            }
+            if layout.closed.raised(src) {
+                return None;
+            }
+            // An ID on air can also name an earlier open of that camera.
+            let mut legs = session.legs.iter();
+            let on_air = legs.find(|own| Some(&own.id) == leg.as_ref());
+            let other = |own: &Leg| !own.elements.iter().any(|e| names_element(src, e));
+            if session.picture.real() && on_air.is_some_and(other) {
+                return Some(raw_capture_error(reason));
+            }
         }
         let live = if session.mode == SessionMode::Passthrough {
             vec![session.active.clone()]
@@ -536,6 +568,7 @@ impl CaptureErrorRouter {
                 let Some(id) = leg else {
                     return Some(raw_capture_error(reason));
                 };
+                session.passthrough_lost = true;
                 if guard.intent.pending.is_some()
                     || guard.change_in_flight
                     || super::super::passthrough_suspend::request_passthrough_suspend(guard, &id)
@@ -608,7 +641,7 @@ fn names_egress_leg(src: Option<&gst::Object>) -> bool {
 /// Whether a bus message's `src` chain reaches `element` itself. Matched by
 /// object IDENTITY, not by name: the session owns the live compositor handle, so
 /// nothing else in the graph can impersonate it.
-fn names_element(src: Option<&gst::Object>, element: &gst::Element) -> bool {
+pub(in crate::engine) fn names_element(src: Option<&gst::Object>, element: &gst::Element) -> bool {
     let target: &gst::Object = element.upcast_ref();
     let mut current = src.cloned();
     while let Some(object) = current {

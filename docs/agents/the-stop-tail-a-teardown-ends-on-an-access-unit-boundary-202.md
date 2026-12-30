@@ -15,14 +15,34 @@ landed on, and each now has a BOUNDED drain in front of it
 |---|---|---|---|
 | 1 | `set_state(Null)` sent **no EOS**, so `mpegtsmux` never flushed its final packet | push EOS into the graph, wait for the program appsink to report EOS | `DRAIN_EOS_MS` = 600 |
 | 2 | `ring.close()` made the egress worker leave `next_unsent` at once, abandoning the queue | wait for the ring backlog to reach 0 | `DRAIN_RING_MS` = 150 |
-| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 | `DRAIN_SEND_BUFFER_MS` = 300 |
+| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 and allow negotiated receiver playout within the same budget | `DRAIN_SEND_BUFFER_MS` = 300 |
+
+A peer can acknowledge packets before its timestamp-based delivery queue
+releases them to the listener. Stage 3 allows the negotiated send-side
+playout delay and ACK drain concurrently. A longer holdback still hits the
+same 300 ms ceiling. Neither observation proves the last byte was read.
+
+When replacing a layout, end the picture at the compositor output and
+sound at the program outputs. A missing camera cannot be relied on to
+forward EOS. The same stage 1 timeout still applies.
 
 A live change that goes on with the same connection skips stage 3: nothing is closed, so
 nothing is discarded. See
 [the connection during a live change](../notes/session-retirement.md#the-connection-during-a-live-change).
 
-The requirement is a BOUNDARY, not byte-for-byte delivery: an AU-aligned
-truncation decodes clean. Seven things are worth knowing before touching any of it.
+The drains aim for an access-unit boundary while sends are allowed. A client
+Stop can drain the tail. An operator Stop closes normal admission immediately.
+An admitted piece may finish. On a settled, healthy SRT or SRTLA graph without
+a disk spool, `engine/egress/picture_tail.rs` may finish only the video unit
+already started on that socket [EXISTS, host tests only]. The local mux takes
+one access unit per video buffer. Follow its video PES start, PID and packet
+counters through the declared length or, for a zero length, up to but never
+including the next start. Filter out other tracks even within one group.
+Never count a marker, failed send or replay as a picture start.
+
+The 100 ms admission window runs from operator acceptance, not from EOS.
+No retry, new socket or new drain stage. An admitted call retains the 250 ms
+socket timeout. Quarantine revokes the exception. See the [IPC contract](../adr/schema.md).
 
 - **The configured tail waits share the teardown budget with the egress join.**
   `the_configured_tail_waits_and_egress_join_fit_the_teardown_budget` verifies
@@ -52,10 +72,9 @@ truncation decodes clean. Seven things are worth knowing before touching any of 
   **+107 ms** (H.265). The ceiling is ~2x the worst observed case — an earlier
   iteration shipped 250 ms and the profile retired it, because sizing this at the
   TYPICAL cost re-truncates exactly the configurations slowest to drain.
-- **The ring drain short-circuits when egress is already down or the reconnect
-  window is spent.** Nothing is leaving the socket in either state, so waiting
-  only spends the budget; this is what keeps a stop DURING AN OUTAGE exactly as
-  fast as it was before the drain existed.
+- **Worker exit ends the wait, not necessarily the backlog.** With a live
+  worker, wait for pending reconnect results even when the ring looks empty.
+  Otherwise a down link or spent reconnect window ends the wait immediately.
 - **Stop on an SRT input ends the program behind the input switches.** [EXISTS;
   host-verified, not yet run on a board] Both switches hold SRT pictures and sound for
   the input's latency, which is longer than the 600 ms ceiling, and a blocked idle
@@ -67,20 +86,27 @@ truncation decodes clean. Seven things are worth knowing before touching any of 
   it would tell the queues in front of it, and `queue` then drops a query without
   answering it. A decoder that asked would wait for good, and hold up its close and
   NULL. Events are therefore dropped like data: GStreamer sends a refused one again
-  ahead of the next buffer, before any buffer probe. Every other Stop, and every live
-  change, keeps the EOS at the sources. A change goes on with the same stream, so its
-  viewers still get the pictures that wait; on SRT its drain still runs to the ceiling.
+  ahead of the next buffer, before any buffer probe. A live layout replacement
+  also cuts at the program outputs, even for a healthy rate change. Waiting
+  upstream pictures and audio can be lost. Work already downstream still drains.
+  Other live changes keep EOS at the sources.
 - **Video and audio failures are alternatives of ONE defect.** The cut lands in
   whichever elementary stream owned the final partial packet, so a run shows
   either a video `corrupt input packet` or an AAC `Input buffer exhausted`, never
   reliably both — which is also why the defect reads as intermittent.
 
-Every teardown now logs one line, which is what makes this diagnosable in the
-field without a rebuild:
+Teardown logs one summary when it reaches the end of the drain stages.
+An early return, for example if native EOS work cannot start, skips this line:
 
 ```
 teardown: stop tail  eos=complete/165ms  ring=complete/0ms  sndbuf=complete/0ms
 ```
+
+`ring=worker exited with backlog` reports unsent chunks, not a Stop cause
+or a byte count. `ring=complete` means no unsent chunks remain in RAM.
+Sent chunks may still be retained for replay, and eviction, skipping to
+live or handing data to disk can also clear the backlog. Neither the ring
+nor the socket depth proves what a viewer saw or a recorder saved.
 
 **Board A/B (2026-09-19, Rock 5B+, kernel `7.2.0-ceralive-rk3588`, slot B).**
 Before (`origin/main` `c80e0cc`, same cross toolchain): **11 of 24** sessions

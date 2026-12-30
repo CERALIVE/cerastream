@@ -230,7 +230,7 @@ fn race_start_params() -> StartParams {
 }
 
 #[path = "attempt_start.rs"]
-mod attempt_start;
+pub(in crate::engine) mod attempt_start;
 
 #[path = "camera_identity.rs"]
 mod camera_identity;

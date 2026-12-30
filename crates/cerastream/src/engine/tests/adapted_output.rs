@@ -247,6 +247,38 @@ async fn automatic_source_apply_and_rollback_keep_backup_pixels() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_backup_reopen_keeps_camera_routes_on_standby() {
+    let fixture = Fixture::new();
+    let backup = Backup::start(&fixture, true, false).await;
+    backup.rejoin();
+    refuse_primary_build(&backup);
+    backup.run_restore().await;
+    let engine = &backup.engine;
+    engine.rate_adapt_tick_at(Instant::now());
+    refuse_build(&backup, "rear");
+    run_pending(engine).await;
+    backup.check("standby", "720x1280", 30);
+    *engine.device_registry_guard() = registry_with_devices(vec![backup.rear.clone()]);
+    engine.settled_rebind_tick();
+    backup.check("rear", "720x1280", 30);
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_adapt_build_failure_returns_to_the_working_output() {
+    let fixture = Fixture::new();
+    let backup = Backup::live(&fixture, true, false, true, Arc::new(StubTransport), device).await;
+    let since = backup.lose_front();
+    let engine = &backup.engine;
+    refuse_build(&backup, "rear");
+    engine.rate_adapt_tick_at(since + Duration::from_secs(5));
+    run_pending(engine).await;
+    assert_eq!(on_air(engine).unwrap().1, "1080x1920");
+    assert_eq!(engine.inner.lock().session.as_ref().unwrap().active, "rear");
+    engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_restore_keeps_backup_pixels_through_harbor() {
     let fixture = Fixture::new();
     let backup = Backup::start(&fixture, true, false).await;
@@ -345,12 +377,16 @@ async fn a_stream_goes_back_to_a_camera_with_a_range_of_rates() {
 }
 
 fn refuse_primary_build(backup: &Backup) {
+    refuse_build(backup, "front");
+}
+
+fn refuse_build(backup: &Backup, camera: &'static str) {
     let fail = AtomicBool::new(true);
     backup
         .engine
         .set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
-            if id == "front" && fail.swap(false, Ordering::SeqCst) {
-                return Err(EngineError::Internal("primary build refused".into()));
+            if id == camera && fail.swap(false, Ordering::SeqCst) {
+                return Err(EngineError::Internal(format!("{camera} build refused")));
             }
             playable(pipeline, switch, id, index)
         }));

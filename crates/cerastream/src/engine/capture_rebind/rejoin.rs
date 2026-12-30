@@ -198,6 +198,11 @@ impl Engine {
             discard_realized_leg(&job.pipeline, &job.target, leg, &self.kept_capture);
             return notices;
         }
+        let layout = inner
+            .intent
+            .intended
+            .as_ref()
+            .is_some_and(|params| params.composition.is_some());
         let Some(session) = inner.session.as_mut() else {
             return notices;
         };
@@ -216,6 +221,14 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
+                // opened clears the old mark. Check the new attachment against
+                // the retained program route, not the tuple used for this open.
+                if !layout
+                    && session.cameras.program_output
+                    && session.cameras.is_pick(&job.device.id)
+                {
+                    session.mark_stand_in(false, false, &[]);
+                }
                 self.follow_rejoined_camera(&mut inner, job);
                 drop(inner);
                 edits.run(
@@ -419,13 +432,14 @@ impl Engine {
     }
 }
 
-/// The settings that run, those the operator asked for, and those of a queued rebuild.
+/// Follow verified identity in live, accepted, recovery-only and queued settings.
 fn stored_settings(
     inner: &mut crate::engine::Inner,
 ) -> impl Iterator<Item = &mut cerastream_ipc::messages::StartParams> {
     [
         inner.current_params.as_mut(),
         inner.intent.intended.as_mut(),
+        inner.intent.trial.as_mut(),
         inner.intent.pending.as_mut().map(|r| &mut r.projection),
     ]
     .into_iter()
@@ -496,8 +510,7 @@ impl Session {
         rejoins
     }
 
-    /// The rejoin of `device` on `route_id`, which has the settings `build`. The operator's pick is asked
-    /// for exactly what is set.
+    /// Recompute capture from this attachment and the retained program settings.
     pub(super) fn rejoin_job(
         &self,
         route_id: &str,
@@ -527,9 +540,14 @@ impl Session {
             }
         };
         let own = build.leg_build();
-        let is_pick = own.selected == Some(route_id) || self.cameras.stands_in(route_id);
+        // A converted stand-in does not inherit the serving camera's preset.
+        let is_pick = own.selected == Some(route_id)
+            || (!self.cameras.program_output && self.cameras.stands_in(route_id));
         let selected = is_pick.then_some(device.id.as_str()).or(own.selected);
         let own = CaptureLegBuild { selected, ..own };
+        if self.cameras.program_output {
+            return Some(job(&own.for_output(device, true)));
+        }
         // It can lack what was set while it was away, or for the backup.
         let as_backup = CaptureLegBuild {
             selected: None,
@@ -645,7 +663,7 @@ pub(super) fn record_attached(
     session
         .capture_targets
         .insert(job.device.id.clone(), job.target.clone());
-    let stood_in = session.cameras.stands_in(&job.route_id);
+    let stood_in = !session.cameras.program_output && session.cameras.stands_in(&job.route_id);
     session.cameras.opened(&job.route_id, &job.device);
     if job.kept.is_some() {
         session.cameras.set_stands_in(&job.device.id);
@@ -662,8 +680,17 @@ pub(super) fn record_attached(
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
         } else {
-            // A renumbered inset keeps the stream ceilings, not its rejoin mode.
+            // Renumber the route, not the tuple projected for this particular open.
             let route = match job.target {
+                _ if session.cameras.program_output => {
+                    let mut route = ctx.snapshot_build(&job.route_id);
+                    if let Some(own) = &mut route {
+                        if own.leg_build().selected == Some(job.route_id.as_str()) {
+                            own.select(job.device.id.clone());
+                        }
+                    }
+                    route
+                }
                 CaptureLegTarget::Compositor {
                     pad_index: crate::engine::composition::SECONDARY_PAD_INDEX,
                     ..

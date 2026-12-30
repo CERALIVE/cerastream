@@ -2,6 +2,7 @@
 //! per launch kind.
 
 use super::*;
+use crate::engine::meter_bridge;
 use crate::engine::retirement::ReleaseAudio;
 
 impl Engine {
@@ -13,19 +14,25 @@ impl Engine {
         error: EngineError,
         cancelled: bool,
     ) -> EngineError {
-        if cancelled {
-            return error;
-        }
+        let original = error.rpc_code();
         let inner = self.inner.lock();
         let resuming = inner.capture_transition.is_some() && session.composition.is_some();
-        if !(inner.rebuild.restoring || resuming) {
-            return error;
-        }
+        let retry = inner.rebuild.restoring && !inner.rebuild.device_free;
         drop(inner);
-        session
-            .rollback_camera_error()
-            .or_else(|| blocking_launch_work(true, || session.moved_passthrough()))
-            .unwrap_or(error)
+        let mapped = if !cancelled && (retry || resuming) {
+            session
+                .rollback_camera_error()
+                .or_else(|| blocking_launch_work(true, || session.moved_passthrough()))
+                .unwrap_or(error)
+        } else {
+            error
+        };
+        if let Some(t) = &session.picture.graph.state.lock().trace {
+            let eligible =
+                retry && !cancelled && matches!(mapped, EngineError::CaptureUnavailable { .. });
+            cerastream_core::jlog!(Info, "launch.stage {t} stage=playback_error original={original:?} remapped={:?} capture_retry={eligible} cancelled={cancelled}", mapped.rpc_code());
+        }
+        mapped
     }
 
     /// A failed launch's graph goes to verified custody. Whether the identity
@@ -36,6 +43,9 @@ impl Engine {
     }
 
     fn retire_failed_start_locked(&self, inner: &mut Inner, session: Session, launch: Launch) {
+        if !launch.owns_identity() && inner.rebuild.link.is_some() {
+            session.egress.ring.discard_preroll();
+        }
         self.install_retirement(inner, session, release_audio(launch));
         self.end_failed_launch(inner, launch);
     }
@@ -87,15 +97,22 @@ impl Engine {
         }
         inner.assembling = None;
         inner.rebuild_cancel = None;
-        self.project(&mut inner, StreamState::Idle, Step::Path(launch.cut_in()));
         if !launch.owns_identity() {
             // Terminal retirement or the replacement launch owns handback.
+            self.project(&mut inner, StreamState::Idle, Step::Path(launch.cut_in()));
             return err;
         }
         drop(inner);
-        // Return the audio-meter sidecar to the device on every post-handoff
-        // failure (a no-op/fenced when the handoff never advanced past idle).
-        self.audio_meter_confirm_stream(false);
+        if !self.return_failed_meter(built.is_some()) {
+            // The slot owns the meter wait, preview and latest backend restore.
+            // Keep even an unwound graph in custody until its release is proved.
+            let mut inner = self.inner.lock();
+            if let Some(session) = built {
+                self.install_retirement(&mut inner, session, ReleaseAudio::RestoreBackend);
+            }
+            self.transfer_graphless(&mut inner);
+            return err;
+        }
         #[cfg(test)]
         self.runner.seams.failed_start_between();
         let mut inner = self.restore_until_stable("after failed start");
@@ -120,6 +137,26 @@ impl Engine {
             self.rearm_preview_after_reply();
         }
         err
+    }
+
+    /// Backend preparation may already have spent its whole budget waiting for
+    /// this mutex. Only a built graph gets a bounded synchronous handback.
+    fn return_failed_meter(&self, built: bool) -> bool {
+        #[cfg(test)]
+        meter_bridge::seam::entering(&self.audio_meter);
+        meter_bridge::off_worker(|| {
+            let meter = if built {
+                self.audio_meter
+                    .try_lock_for(cerastream_core::sources::INITIAL_ENUMERATION_BOUND)
+            } else {
+                self.audio_meter.try_lock()
+            };
+            let Some(mut meter) = meter else {
+                return false;
+            };
+            meter_bridge::confirmed(&mut meter, &self.bus, false);
+            true
+        })
     }
 
     /// Opening the preview's camera can take 1.5 s, and the refusal has a deadline.
