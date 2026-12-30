@@ -51,6 +51,23 @@ fn picture_clock(b: &[u8], p: &[u8], stamp: u64) -> u64 {
     pcr
 }
 
+fn check_table(
+    pid: u16,
+    p: &[u8],
+    at: usize,
+    anchor: usize,
+    start: &mut Option<usize>,
+    pending_table: bool,
+) {
+    if pid == 0 {
+        assert_eq!(p, PAT);
+        assert_eq!(*start.get_or_insert(at), anchor);
+    } else {
+        map(p);
+        assert!(pending_table || at == 0);
+    }
+}
+
 // Only a missing future witness can return None. Reject malformed bytes now;
 // never scan past a broken PES to find an easier keyframe or earlier end.
 pub(super) fn cut(raw: &[u8], floor: usize, fps: u64, size: &str, anchor: usize) -> Option<Cut> {
@@ -93,13 +110,7 @@ pub(super) fn cut(raw: &[u8], floor: usize, fps: u64, size: &str, anchor: usize)
         if pid != 65 {
             assert!(first && flags == 0);
             assert!(unit.is_empty() || unit.len() == length);
-            if pid == 0 {
-                assert_eq!(p, PAT);
-                assert_eq!(*start.get_or_insert(at), anchor);
-            } else {
-                map(p);
-                assert!(pending_table || at == 0);
-            }
+            check_table(pid, p, at, anchor, &mut start, pending_table);
             pending_table = pid == 0;
             continue;
         }

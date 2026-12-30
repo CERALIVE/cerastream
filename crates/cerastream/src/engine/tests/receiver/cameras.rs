@@ -97,6 +97,20 @@ fn check_history(
     }
 }
 
+fn request(at: usize, adapted: bool, dual: bool, port: u16) -> serde_json::Value {
+    let mut choice = json!({
+        "pipeline": if at == 1 { "usb_mjpeg" } else { "v4l_mjpeg" },
+        "failover_rate_policy": if adapted || at == 1 { "adapt" } else { "retime" },
+        "picture_shape": null,"audio":{"mode":"default","codec":"aac"},
+        "srt": {"host":"127.0.0.1","port":port,"latency_ms":200}
+    });
+    if dual {
+        choice["pipeline"] = json!("usb_mjpeg");
+        choice["input_mode"] = json!("mjpeg");
+    }
+    choice
+}
+
 async fn run(adapted: bool, at: usize, odd: bool) {
     if !isolated() {
         return;
@@ -109,16 +123,7 @@ async fn run(adapted: bool, at: usize, odd: bool) {
     let receiver = Receiver::measured();
     let engine = Arc::new(fixture.routed_engine(AudioBackend::Alsa));
     *engine.device_registry_guard() = registry_with_devices(vec![front.clone(), rear.clone()]);
-    let mut choice = json!({
-        "pipeline": if at == 1 { "usb_mjpeg" } else { "v4l_mjpeg" },
-        "failover_rate_policy": if adapted || at == 1 { "adapt" } else { "retime" },
-        "picture_shape": null,"audio":{"mode":"default","codec":"aac"},
-        "srt": {"host":"127.0.0.1","port":receiver.port,"latency_ms":200}
-    });
-    if dual {
-        choice["pipeline"] = json!("usb_mjpeg");
-        choice["input_mode"] = json!("mjpeg");
-    }
+    let choice = request(at, adapted, dual, receiver.port);
     camera_pictures::expect(vec![(1, Look::one(0))]);
     launch_as(&engine, choice).await;
     let stream = engine.inner.lock().current_stream().unwrap();
