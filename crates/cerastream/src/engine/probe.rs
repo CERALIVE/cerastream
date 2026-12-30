@@ -254,6 +254,21 @@ pub(super) fn observe_then_close<T: Send + 'static>(
     Ok((result, released))
 }
 
+/// The journal line of one try of a camera check: when its open returned, its first picture
+/// arrived and its close was confirmed, each counted from the start of that try.
+pub(super) fn log_check(
+    (camera, nth): super::capture::Try<'_>,
+    times: [Option<Duration>; 3],
+    result: &impl std::fmt::Debug,
+) {
+    let [open, picture, close] =
+        times.map(|at| at.map_or("none".into(), |at| at.as_millis().to_string()));
+    cerastream_core::jlog!(
+        Info,
+        "capture check camera={camera} try={nth} open_ms={open} picture_ms={picture} close_ms={close} result={result:?}"
+    );
+}
+
 /// Classify observed keyframe timestamps into a [`GopProbe`] (pure, so the cadence
 /// decision is unit-testable without a live pipeline). Needs ≥2 keyframes to
 /// measure an interval; the widest gap decides eligible (≤2 s) vs `gop-too-long`.

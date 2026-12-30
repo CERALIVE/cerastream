@@ -81,10 +81,11 @@ impl Engine {
         };
 
         let owner = resolved.capture_release();
-        // The primary is the camera a live size change puts on air.
-        let resizing = selection.primary.usb_attachment.is_some() && self.inner.lock().resizing();
-        let primary_probe = if resizing {
-            CaptureProbe::Resize(owner)
+        // The primary is the camera a live change of size or rate puts on air.
+        let editing =
+            selection.primary.usb_attachment.is_some() && self.inner.lock().editing_output();
+        let primary_probe = if editing {
+            CaptureProbe::OutputEdit(owner)
         } else {
             CaptureProbe::Start(owner)
         };

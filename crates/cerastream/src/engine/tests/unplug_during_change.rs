@@ -178,7 +178,7 @@ fn register_microphone() {
     .unwrap();
 }
 
-fn program_engine(
+pub(super) fn program_engine(
     fixture: &Fixture,
     params: &mut StartParams,
     receiver: Option<&Receiver>,

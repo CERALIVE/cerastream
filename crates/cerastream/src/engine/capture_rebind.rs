@@ -97,8 +97,8 @@ pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     PickedStart(Option<&'a CaptureRelease>),
-    /// The camera a live size change puts on air.
-    Resize(Option<&'a CaptureRelease>),
+    /// The camera a live change of size or rate puts on air.
+    OutputEdit(Option<&'a CaptureRelease>),
     /// A rejoin: every native step is admitted afresh on the job's graph, and none once a
     /// pick wants the slot.
     Rebind(&'a JobCustody, &'a InputSlot),
@@ -400,7 +400,9 @@ impl Engine {
         }
         let rejoin = match probe {
             CaptureProbe::Rebind(job, _) => Some(job),
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => None,
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::OutputEdit(_) => {
+                None
+            }
         };
         let prepare = rejoin
             .map(|job| job.next::<op::Prepare>("rejoin-prepare"))
@@ -429,7 +431,7 @@ impl Engine {
         let owner = match probe {
             CaptureProbe::Start(owner)
             | CaptureProbe::PickedStart(owner)
-            | CaptureProbe::Resize(owner) => owner,
+            | CaptureProbe::OutputEdit(owner) => owner,
             CaptureProbe::Rebind(..) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
@@ -450,7 +452,7 @@ impl Engine {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = match probe {
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => {
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::OutputEdit(_) => {
                 let cancelled = || {
                     let inner = self.inner.lock();
                     inner.operator_stop_matched()
@@ -469,11 +471,14 @@ impl Engine {
                     );
                     self.inner.lock().rebuild.limit(due)
                 };
-                let check = |deadline, give_up| {
-                    super::capture::probe_start_leg(&spec, owner, &cancelled, deadline, give_up)
+                let check = |nth, deadline, give_up| {
+                    let nth = (device.id.as_str(), nth);
+                    super::capture::probe_start_leg(
+                        &spec, owner, &cancelled, deadline, give_up, nth,
+                    )
                 };
                 let deadline = limit();
-                let first = check(deadline, None)?;
+                let first = check(1, deadline, None)?;
                 let timed_out = Instant::now() >= deadline;
                 // Reuse its exact route only after the first close was confirmed.
                 let again = match (probe, first) {
@@ -491,7 +496,7 @@ impl Engine {
                     }
                     // Now and then a USB camera opens and never sends a picture.
                     (
-                        CaptureProbe::Resize(_),
+                        CaptureProbe::OutputEdit(_),
                         LegReadiness::Unavailable(CaptureCause::NoSignal),
                     ) if timed_out => {
                         let give_up = self.stopped_or_unplugged(device);
@@ -503,7 +508,7 @@ impl Engine {
                     if let Some(cause) = refused()? {
                         return Ok(ProbedCaptureLeg::Unavailable(cause));
                     }
-                    let second = check(deadline, give_up)?;
+                    let second = check(2, deadline, give_up)?;
                     if cancelled() {
                         return Err(EngineError::StartCancelled);
                     }
@@ -585,12 +590,12 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
-        let (launching, resizing, program, cover) = {
+        let (launching, editing, program, cover) = {
             let inner = self.inner.lock();
             let cover = build.serving_cover(&inner.rebuild, devices);
             (
                 inner.launching(),
-                inner.resizing(),
+                inner.editing_output(),
                 inner.rebuild.program_output(),
                 cover,
             )
@@ -612,8 +617,8 @@ impl Engine {
                 CaptureProbe::Start(owner)
             } else if requested == id && launching {
                 CaptureProbe::PickedStart(owner)
-            } else if picked == id && resizing {
-                CaptureProbe::Resize(owner)
+            } else if picked == id && editing {
+                CaptureProbe::OutputEdit(owner)
             } else {
                 CaptureProbe::Start(owner)
             };

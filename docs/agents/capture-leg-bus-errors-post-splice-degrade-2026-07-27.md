@@ -102,8 +102,8 @@ Log the Start probe's
 GStreamer error and source before classification. Never infer the cause
 from the text or substitute another input for a failed pick.
 
-A live resolution change gives the libuvc camera it puts on air one more
-probe after `no_signal` (`CaptureProbe::Resize`), and after no other result.
+A live resolution or frame rate change gives the libuvc camera it puts on air one
+more probe after `no_signal` (`CaptureProbe::OutputEdit`), and after no other result.
 It needs a verified USB attachment and a first probe that used its whole
 window. The second has a new two-second window, capped by the same graph
 build deadline. Any recorded Stop, or the camera's USB unit leaving its
