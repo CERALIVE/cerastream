@@ -650,6 +650,7 @@ async fn stop_wins_over_a_size_still_on_its_way() {
     assert_eq!(program.graph(), before);
     let stream = program.engine.inner.lock().current_stream().unwrap().0;
     let engine = Arc::clone(&program.engine);
+    engine.clone().serving();
     let stop = tokio::spawn(async move {
         let params = StopParams {
             attempt_id: Some(stream),
@@ -669,7 +670,13 @@ async fn stop_wins_over_a_size_still_on_its_way() {
         }
     });
     ended.await.expect("Stop ends the stream");
-    stop.await.unwrap().unwrap();
+    let stopped = stop.await.unwrap().unwrap();
+    program.engine.close_runner().await;
+    assert_eq!(stopped.state, StreamState::Idle);
+    assert_eq!(
+        stopped.outcome,
+        Some(cerastream_ipc::messages::TargetedStopOutcome::Released)
+    );
     let reply = change.await.unwrap().unwrap();
     assert_eq!(reply.reason.as_deref(), Some("stopped"), "{reply:?}");
     program.receiver.expect_closed();
