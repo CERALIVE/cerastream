@@ -160,6 +160,20 @@ fn a_track_still_being_linked_leaves_the_sound_alone() {
 }
 
 #[test]
+fn a_split_clock_counts_only_once_the_connection_takes_the_last_byte() {
+    let mut history = Accepted::default();
+    let first = clock_packet(65, 100);
+    let next = clock_packet(65, 200);
+    history.record(&first, TS);
+    history.record(&next, 9);
+    assert_eq!(history.handover().clock, Some(100));
+    history.record(&next, 9);
+    history.record(&next[9..], 2);
+    history.record(&next[11..], TS - 11);
+    assert_eq!(history.handover().clock, Some(200));
+}
+
+#[test]
 fn a_kept_connection_goes_on_counting_and_its_clock_goes_on_ahead() {
     let end = FRAME * 100;
     let old = [&tables(7)[..], &[unit(65, 10, end), unit(66, 4, end)]].concat();

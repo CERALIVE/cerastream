@@ -23,7 +23,7 @@ pub(super) fn clock(packet: &[u8; TS]) -> Option<u64> {
 pub(super) struct Accepted {
     last: BTreeMap<u16, u8>,
     clock: Option<u64>,
-    partial: Option<(usize, u16, u8)>,
+    partial: Option<(usize, u16, u8, Option<u64>)>,
 }
 
 impl Accepted {
@@ -31,13 +31,14 @@ impl Accepted {
     // inside a packet, even on a byte that looks like another sync byte.
     pub(super) fn record(&mut self, remaining: &[u8], count: usize) {
         let suffix = remaining.len() % TS;
-        if let Some((needed, id, cc)) = self.partial.take() {
+        if let Some((needed, id, cc, stamp)) = self.partial.take() {
             if needed == suffix {
                 if count < needed {
-                    self.partial = Some((needed - count, id, cc));
+                    self.partial = Some((needed - count, id, cc, stamp));
                     return;
                 }
                 self.last.insert(id, cc);
+                self.clock = stamp.or(self.clock);
             }
         }
         let accepted = count.saturating_sub(suffix);
@@ -52,7 +53,7 @@ impl Accepted {
         if prefix != 0 {
             if let Some(packet) = packets.get(accepted / TS) {
                 if let Some(id) = pid(packet) {
-                    self.partial = Some((TS - prefix, id, packet[3] & 15));
+                    self.partial = Some((TS - prefix, id, packet[3] & 15, clock(packet)));
                 }
             }
         }
@@ -69,8 +70,7 @@ impl Accepted {
     }
 }
 
-// A complete first group may already contain both tables after early
-// audio can therefore precede both tables in the first aligned group.
+// A complete first group may already contain both tables after early audio.
 // Put the complete pair first when already available, without queuing
 // for a late clock or changing the relative order of any media.
 fn opening_tables(packets: &mut [[u8; TS]]) {
