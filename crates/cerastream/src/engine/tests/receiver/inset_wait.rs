@@ -165,6 +165,15 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         assert_eq!(stage.viewers_see().await.unwrap(), Some(pair));
         stage.is_undone(impossible()).await.unwrap();
     }
+    check_survivors(&mut stage, pair, case, motion).await;
+}
+
+async fn check_survivors(
+    stage: &mut Stage,
+    pair: Look,
+    case: During,
+    motion: Option<motion::Motion>,
+) {
     stage.list();
     let settled = stage.settle().await;
     if let Some(trace) = motion {
