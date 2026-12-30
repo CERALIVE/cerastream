@@ -32,6 +32,31 @@ fn capacity_eviction_does_not_report_an_age_based_skip() {
 }
 
 #[test]
+fn a_resize_receipt_cannot_join_keyframe_halves_across_sockets() {
+    let ring = CatchUpRing::new(2_000, 40 * PAYLOAD_FULL as u64);
+    let frame: Vec<_> = (0..31)
+        .map(|n| ring.push(&ts_chunk(n), u64::from(n)).unwrap())
+        .collect();
+    for &chunk in &frame[..25] {
+        ring.commit_sent(chunk);
+    }
+    assert_eq!(ring.took(frame[0], frame[30]), None);
+    // No additional IDR. Socket B only gets a suffix of this keyframe.
+    ring.rewind(10);
+    for &chunk in &frame[15..] {
+        ring.commit_sent(chunk);
+    }
+    assert_eq!(ring.took(frame[15], frame[30]), Some(true));
+    assert_eq!(ring.took(frame[0], frame[30]), Some(false));
+    // A complete replay is proof on one socket again.
+    ring.rewind(31);
+    for &chunk in &frame {
+        ring.commit_sent(chunk);
+    }
+    assert_eq!(ring.took(frame[0], frame[30]), Some(true));
+}
+
+#[test]
 fn chunks_count_as_taken_only_whole_and_together() {
     let ring = CatchUpRing::new(2_000, 3 * PAYLOAD_FULL as u64);
     let queue = |n: u8| {

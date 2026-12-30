@@ -222,6 +222,7 @@ async fn a_size_change_keeps_the_connection_and_loses_nothing() {
 
 /// One session's own connection, writing what happens to it to a log all of them share.
 struct Wire {
+    refusal: i32,
     id: usize,
     up: AtomicBool,
     /// The network below every connection. Without it no dial succeeds, and a connection that
@@ -243,7 +244,7 @@ impl Transport for Wire {
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
         self.note("dial");
         if !self.uplink.load(Ordering::SeqCst) {
-            return Err(TransportError::Connect(-1));
+            return Err(TransportError::Connect(self.refusal));
         }
         self.lost.store(false, Ordering::SeqCst);
         self.up.store(true, Ordering::SeqCst);
@@ -302,6 +303,15 @@ async fn stream_on(
     uplink: Arc<AtomicBool>,
     graphs: Vec<Graph>,
 ) -> (Arc<Engine>, Log) {
+    stream_rejecting(engine, uplink, graphs, -1).await
+}
+
+async fn stream_rejecting(
+    engine: Engine,
+    uplink: Arc<AtomicBool>,
+    graphs: Vec<Graph>,
+    refusal: i32,
+) -> (Arc<Engine>, Log) {
     gst::init().unwrap();
     let engine = Arc::new(engine);
     engine.set_change_deadlines(fast_deadlines());
@@ -310,6 +320,7 @@ async fn stream_on(
     engine.set_test_session_factory(Arc::new(move || {
         let id = built.fetch_add(1, Ordering::SeqCst);
         let wire = Arc::new(Wire {
+            refusal,
             id,
             up: AtomicBool::new(false),
             uplink: Arc::clone(&uplink),

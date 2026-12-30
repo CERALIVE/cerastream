@@ -1613,6 +1613,58 @@ async fn returns(mut stage: Stage) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_only_layout_follows_the_verified_main_under_its_new_number() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    {
+        let mut inner = stage.engine.inner.lock();
+        inner.remember_trial();
+        inner
+            .intent
+            .intended
+            .as_mut()
+            .unwrap()
+            .composition
+            .as_mut()
+            .unwrap()
+            .layout = serde_json::from_value(json!("pip-bottom-left")).unwrap();
+    }
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    stage.plug_in(MAIN, true);
+    assert!(matrix::pad(&stage.engine, "front-2").is_some());
+    {
+        let inner = stage.engine.inner.lock();
+        let live = inner.recovery_params().unwrap();
+        assert_eq!(live.input_id.as_deref(), Some("front-2"));
+        assert_eq!(
+            live.composition.as_ref().unwrap().secondary_input_id,
+            "rear"
+        );
+        let accepted = inner
+            .intent
+            .intended
+            .as_ref()
+            .unwrap()
+            .composition
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(accepted.layout).unwrap(),
+            json!("pip-bottom-left")
+        );
+        assert_eq!(
+            serde_json::to_value(live.composition.as_ref().unwrap().layout).unwrap(),
+            json!("pip-top-right")
+        );
+    }
+    returns(stage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_layout_is_on_air_again_after_a_change_without_its_main_camera() {
     if !isolated() {
         return;

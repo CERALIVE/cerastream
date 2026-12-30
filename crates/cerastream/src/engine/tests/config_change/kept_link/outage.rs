@@ -134,6 +134,48 @@ impl Streaming {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_permanent_worker_refusal_cannot_restart_on_replacement() {
+    let mut engine = Engine::new(Config::default(), HardwareKind::Generic);
+    engine.origin = Instant::now().checked_sub(CLOCK).unwrap();
+    let uplink = Arc::new(AtomicBool::new(true));
+    let (engine, log) = stream_rejecting(
+        engine,
+        uplink.clone(),
+        vec![plain(), unsent(), unsent()],
+        1401,
+    )
+    .await;
+    let own = Streaming {
+        engine,
+        uplink,
+        log,
+    };
+    own.uplink.store(false, Ordering::SeqCst);
+    own.produce();
+    own.until(|s| s.egress.terminal.load(Ordering::Acquire))
+        .await;
+    assert_eq!(*own.log.lock(), ["dial 0", "close 0", "dial 0"]);
+    assert_ne!(own.session(|s| s.reconnect.state()), ReconnectState::Failed);
+    // Even a reachable network cannot clear an authorization refusal.
+    own.uplink.store(true, Ordering::SeqCst);
+    let result = own.engine.change_config(delta_720p()).await.unwrap();
+    assert_eq!(result.state, StreamState::Streaming, "{result:?}");
+    let terminal = own.session(|s| s.egress.terminal.load(Ordering::Acquire));
+    let dials = own
+        .log
+        .lock()
+        .iter()
+        .filter(|e| e.starts_with("dial"))
+        .count();
+    own.engine.stop(None).await.unwrap();
+    assert!(
+        terminal,
+        "graph replacement cleared permanent refusal: {result:?}"
+    );
+    assert_eq!(dials, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_during_an_outage_goes_on_with_the_same_retries() {
     for (what, first, delta) in changes() {
         let graphs = vec![first, unsent(), unsent()];
@@ -244,6 +286,7 @@ async fn a_change_after_the_last_retry_dials_once() {
 fn the_gate_waives_sending_for_the_whole_outage() {
     gst::init().unwrap();
     let session = Session::fake(Arc::new(Wire {
+        refusal: -1,
         id: 0,
         up: AtomicBool::new(false),
         uplink: Arc::default(),

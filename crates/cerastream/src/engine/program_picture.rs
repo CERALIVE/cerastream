@@ -451,6 +451,51 @@ mod tests {
         }
     }
     #[test]
+    fn a_resize_needs_the_first_slice_of_the_keyframe_itself() {
+        let mut false_proofs = Vec::new();
+        for (kind, prefix, size, key, next) in [
+            (
+                0x1b,
+                &[0, 0, 1, 0x67][..],
+                &sps::MPP_720P[..],
+                &[0, 0, 1, 0x65][..],
+                &[0x41, 0x80][..],
+            ),
+            (
+                0x24,
+                &[0, 0, 1, 0x42][..],
+                &sps::X265_720P[..],
+                &[0x26, 1][..],
+                &[2, 1, 0x80][..],
+            ),
+        ] {
+            for bounded in [true, false] {
+                for tail in [
+                    &[][..],
+                    &[0x40][..],
+                    &[0x40, 0, 0, 1]
+                        .iter()
+                        .copied()
+                        .chain(next.iter().copied())
+                        .collect::<Vec<_>>()[..],
+                ] {
+                    let mut p = Pictures::of_size((65, kind), (1280, 720));
+                    let nals = [prefix, size, key, tail].concat();
+                    p.queued(Some(1), &unit(0, &nals, bounded));
+                    p.queued(Some(2), &unit(1, &[&[0, 0, 1][..], next].concat(), true));
+                    if p.found().is_some() {
+                        false_proofs.push((kind, bounded, tail.to_vec()));
+                    }
+                }
+            }
+        }
+        assert!(
+            false_proofs.is_empty(),
+            "false resize receipts: {false_proofs:?}"
+        );
+    }
+
+    #[test]
     fn a_new_size_counts_from_a_whole_keyframe_the_ring_kept() {
         let picture = |n, size: &[u8], slice: u8, bounded| {
             let nals = [&[0, 0, 1, 0x67][..], size, &[0, 0, 1, slice, 0x80]].concat();
