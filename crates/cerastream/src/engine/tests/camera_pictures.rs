@@ -448,6 +448,27 @@ glib::wrapper! {
     pub struct Watcher(ObjectSubclass<tracer::Watcher>) @extends gst::Tracer, gst::Object;
 }
 
+/// A dual-format camera keeps counting when a temporary graph takes H.264.
+pub(super) fn mark_avc(encoder: &gst::Element) {
+    encoder
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |pad, probe| {
+            let caps = pad.current_caps().unwrap();
+            let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
+            let n = SENT[0].fetch_add(1, Ordering::SeqCst);
+            let mut picture = draw_pair(&info, mark(0, n % COUNTS), Some(mark(0, n / COUNTS)));
+            let old = probe.buffer().unwrap();
+            let frame = picture.get_mut().unwrap();
+            frame.set_pts(old.pts());
+            frame.set_dts(old.dts());
+            frame.set_duration(old.duration());
+            *probe.buffer_mut().unwrap() = picture;
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+}
+
 // Each camera has one sequence across all opens. Exhaustion invalidates the run.
 pub(super) const LIMIT: usize = 768;
 pub(super) static TAGS: OnceLock<()> = OnceLock::new();

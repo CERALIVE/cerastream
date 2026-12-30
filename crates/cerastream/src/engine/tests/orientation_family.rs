@@ -64,7 +64,7 @@ mod uvc {
                 .unwrap();
             // Replay matches by dimensions alone. These two modes need distinct
             // H.264 timing at the same size, including during the GOP probe.
-            let (raw, encoder) = if LIVE_REAR.load(Ordering::SeqCst) {
+            let (raw, encoder) = if LIVE_REAR.load(Ordering::SeqCst) || camera_pictures::tagged() {
                 let encoder = gst::ElementFactory::make("x264enc")
                     .property_from_str("tune", "zerolatency")
                     .property_from_str("speed-preset", "ultrafast")
@@ -73,10 +73,15 @@ mod uvc {
                     .property("byte-stream", true)
                     .build()
                     .unwrap();
-                (
+                if camera_pictures::tagged() {
+                    camera_pictures::mark_avc(&encoder);
+                    ("video/x-raw,format=I420,width=1920,height=1080,pixel-aspect-ratio=1/1,framerate=30/1;video/x-raw,format=I420,width=1080,height=1920,pixel-aspect-ratio=1/1,framerate=30/1", encoder)
+                } else {
+                    (
                     "video/x-raw,format=I420,width=1280,height=720,pixel-aspect-ratio=1/1,framerate=(fraction){30/1,25/1}",
                     encoder,
                 )
+                }
             } else {
                 (TICK, replaying(AVC_MODES.get().unwrap().clone(), false))
             };
