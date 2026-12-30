@@ -10,7 +10,7 @@ use cerastream_transport::reconnect::{
 /// How far the engine clock is at the start of a test: past any backoff.
 const CLOCK: Duration = Duration::from_secs(60);
 /// Further than it gets in one, so a retry waiting from here on never comes due by itself.
-const LATER_MS: u64 = 3_600_000;
+pub(in crate::engine) const LATER_MS: u64 = 3_600_000;
 /// The retry that is waiting when the graph is replaced.
 const RETRY: i32 = 5;
 
@@ -26,7 +26,7 @@ fn after_failed_dials(dials: i32) -> ReconnectEpisode {
 }
 
 /// The same outage, with its next retry waiting from `now_ms` on.
-fn waiting(now_ms: u64) -> ReconnectEpisode {
+pub(in crate::engine) fn waiting(now_ms: u64) -> ReconnectEpisode {
     let mut episode = after_failed_dials(RETRY - 1);
     assert_eq!(episode.poll(now_ms), ReconnectStep::Wait);
     assert_eq!(episode.attempt_count(), RETRY);
@@ -57,10 +57,25 @@ fn changes() -> [(&'static str, Graph, ChangeConfigParams); 2] {
     [("size", plain(), delta_720p()), ("codec", h265(), codec)]
 }
 
-struct Streaming {
-    engine: Arc<Engine>,
-    uplink: Arc<AtomicBool>,
-    log: Log,
+pub(in crate::engine) struct Streaming {
+    pub(in crate::engine) engine: Arc<Engine>,
+    pub(in crate::engine) uplink: Arc<AtomicBool>,
+    pub(in crate::engine) log: Log,
+}
+
+/// One scripted wire for every graph of an engine that builds real ones.
+pub(in crate::engine) fn wire(engine: &mut Engine) -> (Arc<dyn Transport>, (Arc<AtomicBool>, Log)) {
+    engine.origin = Instant::now().checked_sub(CLOCK).unwrap();
+    let (uplink, log) = (Arc::new(AtomicBool::new(true)), Log::default());
+    let wire = Wire {
+        refusal: -1,
+        id: 0,
+        up: AtomicBool::new(false),
+        uplink: Arc::clone(&uplink),
+        lost: AtomicBool::new(false),
+        log: Arc::clone(&log),
+    };
+    (Arc::new(wire), (uplink, log))
 }
 
 impl Streaming {
@@ -75,18 +90,30 @@ impl Streaming {
         }
     }
 
-    /// The uplink goes, and the real egress worker finds out by sending.
     async fn cut_off(graphs: Vec<Graph>, episode: ReconnectEpisode) -> Self {
         let own = Self::over(Arc::new(AtomicBool::new(true)), graphs).await;
-        own.uplink.store(false, Ordering::SeqCst);
-        own.session(|session| session.reconnect = episode);
-        own.produce();
-        own.until(|session| session.egress.down.load(Ordering::SeqCst))
-            .await;
+        own.cut(episode).await;
         own
     }
 
-    fn session<T>(&self, look: impl FnOnce(&mut Session) -> T) -> T {
+    /// The uplink goes, and the real egress worker finds out by sending.
+    pub(in crate::engine) async fn cut(&self, episode: ReconnectEpisode) {
+        self.uplink.store(false, Ordering::SeqCst);
+        self.session(|session| session.reconnect = episode);
+        self.produce();
+        self.until(|session| session.egress.down.load(Ordering::SeqCst))
+            .await;
+    }
+
+    /// The uplink is back, and the waiting retry comes due.
+    pub(in crate::engine) async fn reconnect(&self) {
+        self.uplink.store(true, Ordering::SeqCst);
+        self.session(|session| session.reconnect = waiting(0));
+        self.until(|session| !session.egress.down.load(Ordering::SeqCst))
+            .await;
+    }
+
+    pub(in crate::engine) fn session<T>(&self, look: impl FnOnce(&mut Session) -> T) -> T {
         look(self.engine.inner.lock().session.as_mut().unwrap())
     }
 
@@ -106,7 +133,7 @@ impl Streaming {
     }
 
     /// On air without a connection, with the very retry that was waiting before.
-    fn expect_the_same_retry(&self, what: &str) {
+    pub(in crate::engine) fn expect_the_same_retry(&self, what: &str) {
         assert_eq!(self.engine.inner.lock().state, StreamState::Streaming);
         let (down, episode) = self.session(|session| {
             let down = session.egress.down.load(Ordering::SeqCst);
@@ -120,11 +147,8 @@ impl Streaming {
     }
 
     /// The uplink returns and that retry comes due: `wire` connects and carries the program.
-    async fn expect_return_on(&self, wire: usize) {
-        self.uplink.store(true, Ordering::SeqCst);
-        self.session(|session| session.reconnect = waiting(0));
-        self.until(|session| !session.egress.down.load(Ordering::SeqCst))
-            .await;
+    pub(in crate::engine) async fn expect_return_on(&self, wire: usize) {
+        self.reconnect().await;
         self.produce();
         self.until(|session| session.liveness.count() > 0).await;
         let dial = format!("dial {wire}");

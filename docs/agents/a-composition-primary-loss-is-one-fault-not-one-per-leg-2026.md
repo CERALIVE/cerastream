@@ -39,7 +39,9 @@ primary. A compositor-origin error is recognised by object IDENTITY against the
 session's own compositor handle (`names_element`), never by matching the message
 text — the element is `video_compositor`, not a `capleg:` element, so
 `attribute_bus_error` correctly returns `None` for it and an encoder or mux error
-in the same session still surfaces unchanged.
+in the same session still surfaces unchanged. While the uplink is down, an error
+that names neither a camera nor the compositor is put down to the lost connection.
+A compositor refusal is this fault then too.
 
 **The primary's rejoin also rebuilds the secondary, and that is not optional.**
 The secondary's aggregator pad is still latched at `NOT_NEGOTIATED` — only a

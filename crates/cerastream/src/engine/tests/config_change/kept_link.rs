@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 #[path = "kept_link/continuity.rs"]
 mod continuity;
 #[path = "kept_link/outage.rs"]
-mod outage;
+pub(in crate::engine) mod outage;
 #[path = "kept_link/timeline.rs"]
 mod timeline;
 
@@ -232,7 +232,7 @@ struct Wire {
     log: Log,
 }
 
-type Log = Arc<Mutex<Vec<String>>>;
+pub(in crate::engine) type Log = Arc<Mutex<Vec<String>>>;
 
 impl Wire {
     fn note(&self, what: &str) {

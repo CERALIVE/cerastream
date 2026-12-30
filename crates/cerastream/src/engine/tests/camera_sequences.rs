@@ -181,13 +181,26 @@ impl Stage {
         Self::routed(cameras, set, adapts, None).await
     }
     async fn routed(cameras: usize, set: Set, adapts: bool, port: Option<u16>) -> Self {
+        Self::prepared(cameras, set, adapts, port, |fixture, engine| {
+            if port.is_none() {
+                fixture.set_transport(engine, Arc::new(StubTransport));
+            }
+        })
+        .await
+    }
+
+    async fn prepared(
+        cameras: usize,
+        set: Set,
+        adapts: bool,
+        port: Option<u16>,
+        prepare: impl FnOnce(&Fixture, &mut Engine),
+    ) -> Self {
         GONE.lock().clear();
         AT_OPEN.lock().clear();
         let fixture = Fixture::new();
         let mut engine = fixture.routed_engine(AudioBackend::Alsa);
-        if port.is_none() {
-            fixture.set_transport(&mut engine, Arc::new(StubTransport));
-        }
+        prepare(&fixture, &mut engine);
         let engine = Arc::new(engine);
         let trial = ElementSpec::new("compositor");
         READY_TRIAL_SPEC

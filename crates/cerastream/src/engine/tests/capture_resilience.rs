@@ -2482,16 +2482,7 @@ fn composition_fault_and_source_change_share_a_dispatch_without_losing_recovery(
                 changed.into(),
                 Arc::new(SourceChanges::Mock(AtomicBool::new(true))),
             );
-            let mut start = capture_start_params();
-            start.input_id = Some("front".into());
-            start.composition = Some(CompositionConfig {
-                secondary_input_id: "rear".into(),
-                layout: CompositionLayout::PipTopRight,
-                alpha: None,
-                rect: None,
-            });
-            inner.intent.on_operator_start(start.clone());
-            inner.current_params = Some(start);
+            intend_layout(&mut inner);
         }
         let reasons = route_bus_error(&engine, &mut rx, &source, "select timeout");
         let (down, lost, cause) = {
@@ -2532,6 +2523,82 @@ fn composition_fault_and_source_change_share_a_dispatch_without_losing_recovery(
             );
         }
     }
+}
+
+/// The network and the compositor fail together. The refusal is still the one loss of the main
+/// camera, so its cascade does not blame the inset. What the transport reports keeps its name.
+#[test]
+fn a_compositor_refusal_during_an_outage_is_still_one_main_loss() {
+    gst::init().unwrap();
+    let (engine, _rx) = streaming_engine(vec![
+        DiscoveredDevice::video("front", "front"),
+        DiscoveredDevice::video("rear", "rear"),
+    ]);
+    let compositor = make_composition(&engine, "front", "rear");
+    let inset = leg_head_element(&engine, "rear");
+    let mux = gst::ElementFactory::make("identity")
+        .name("mux")
+        .build()
+        .unwrap();
+    {
+        let mut inner = engine.inner.lock();
+        intend_layout(&mut inner);
+        let session = inner.session.as_mut().unwrap();
+        session.egress.down.store(true, Ordering::SeqCst);
+    }
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
+    let told = |src: Option<&gst::Element>, message: &str| {
+        let events = router.route_events(src.map(|src| src.upcast_ref()), message);
+        let told = events.into_iter().map(|event| match event {
+            Event::Error { code, reason, .. } => (code, reason.unwrap()),
+            other => panic!("{other:?}"),
+        });
+        told.collect::<Vec<_>>()
+    };
+    let lost = || {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let down = session.composition.as_ref().unwrap().is_down();
+        (down, session.cameras.lost())
+    };
+    for src in [Some(&mux), None] {
+        let transport = (ProcessErrorCode::SrtConnectionLost, CASCADE.to_owned());
+        assert_eq!(told(src, CASCADE), [transport]);
+        assert_eq!(lost(), (false, Vec::new()));
+    }
+
+    let refusal = told(Some(&compositor), COMPOSITOR_REFUSAL);
+    assert_eq!(told(Some(&inset), CASCADE), []);
+    assert_eq!(lost(), (true, vec!["front".to_owned()]), "{refusal:?}");
+    assert!(
+        matches!(&refusal[..], [(code, why)]
+            if *code != ProcessErrorCode::SrtConnectionLost && why.contains("front")),
+        "{refusal:?}"
+    );
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        assert!(session.legs.iter().any(|leg| leg.id == "rear"));
+        let since = Instant::now().checked_sub(Duration::from_secs(3)).unwrap();
+        session.composition.as_mut().unwrap().mark_down_since(since);
+    }
+    engine.composition_suspend_tick();
+    assert!(engine.inner.lock().intent.pending.is_some());
+    teardown_live_session(&engine);
+}
+
+/// The operator's own settings name `front` with `rear` as its inset.
+fn intend_layout(inner: &mut super::Inner) {
+    let mut start = capture_start_params();
+    start.input_id = Some("front".into());
+    start.composition = Some(CompositionConfig {
+        secondary_input_id: "rear".into(),
+        layout: CompositionLayout::PipTopRight,
+        alpha: None,
+        rect: None,
+    });
+    inner.intent.on_operator_start(start.clone());
+    inner.current_params = Some(start);
 }
 
 /// SYMPTOM 1 (misattribution). The HDMI primary loses signal; the compositor

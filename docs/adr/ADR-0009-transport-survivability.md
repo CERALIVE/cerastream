@@ -1208,7 +1208,8 @@ egress-induced "Internal data stream error" is therefore surfaced to CeraUI as a
 
 **Fix design.** `CaptureErrorRouter::route` gains a classification step ahead of
 `raw_capture_error`: a bus error attributed to the egress leg (the program
-`appsink`, or an error raised while the session's egress is known-down) publishes
+`appsink`, or an error raised while the session's egress is known-down, except one
+of the layout's compositor, which is a loss of the main camera) publishes
 `ProcessErrorCode::SrtConnectionLost` with `ProcessErrorSource::Engine` instead.
 `SrtConnectionLost` is an **existing** variant (`cerastream-ipc/src/error.rs:141`) —
 no new code, no new field (§10). Errors that cannot be attributed to egress keep
