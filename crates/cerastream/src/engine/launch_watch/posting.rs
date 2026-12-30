@@ -135,7 +135,7 @@ mod imp {
                     }
                     let camera = bus_error::attribute_bus_error(msg.src());
                     let mut state = self.graph.state.lock();
-                    if !state.provisional && bus_error::layout_outlives(msg.src()) {
+                    if state.admitted && bus_error::layout_outlives(msg.src()) {
                         // Straight to the router. GstBin would post it again as the
                         // end of the program.
                         drop(state);

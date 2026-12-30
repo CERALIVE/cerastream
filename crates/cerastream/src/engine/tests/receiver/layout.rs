@@ -21,6 +21,58 @@ async fn losing_the_installed_inset_keeps_it_as_the_return_target() {
     replacement(true).await;
 }
 
+/// The undo opens the pair again, and its inset fails before that graph has proved itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inset_error_before_the_undo_is_proved_hands_over_to_the_main() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = Stage::start(2, true, false).await;
+    let engine = Arc::clone(&stage.engine);
+    let pair = Look {
+        main: Some(MAIN),
+        inset: Some(SECOND),
+    };
+    camera_pictures::arrives(pair).await.unwrap();
+    let (entered, launched) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *engine.program_delivery_barrier.lock() = Some((entered, held));
+    let owner = Arc::clone(&engine);
+    let change = tokio::spawn(async move {
+        let edit = serde_json::from_value(impossible()).unwrap();
+        owner.change_config(edit).await.unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), launched)
+        .await
+        .unwrap()
+        .unwrap();
+    let source = {
+        let inner = engine.inner.lock();
+        assert!(inner.rebuild.restoring, "the undo, not the refused change");
+        let session = inner.session.as_ref().unwrap();
+        let mut legs = session.legs.iter();
+        legs.find(|leg| leg.id == "rear").unwrap().elements[0].clone()
+    };
+    stage.pull(SECOND);
+    gst::element_error!(source, gst::ResourceError::Read, ("inset unplugged"));
+    resume.send(()).unwrap();
+    let reply = change.await.unwrap();
+    assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        assert!(session.composition.is_none(), "the main has a graph alone");
+        assert_eq!(session.active, "front");
+    }
+    stage.settle().await.unwrap();
+    assert_eq!(stage.viewers_see().await.unwrap(), Some(Look::one(MAIN)));
+    stage.plug_in(SECOND, false);
+    stage.settle().await.unwrap();
+    camera_pictures::arrives(pair).await.unwrap();
+    stage.stop().await.unwrap();
+}
+
 async fn replacement(installed: bool) {
     if !isolated() {
         return;

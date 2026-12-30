@@ -75,11 +75,15 @@ composed, counts as applied and then as an ordinary loss: the change stands and
 the camera is the return target. Viewers can miss that camera for the one or two
 pictures after the swap.
 
-Attribute an error by the camera that raised it, not by the pad it feeds. After
-launch, an error of a layout's camera or compositor goes to camera recovery. It
-does not end the program or suppress the status after `applied` or `reverted`.
-Ignore a late error from the camera an inset change closed last.
-Program EOS and other errors still do.
+Attribute an error by the open that raised it, not by its pad or ID. A camera can
+come back under the ID of the one it replaced. Every error of a camera in the
+running or restored layout counts. Ignore only a late one from the open that the
+last inset change closed.
+
+Until a launch has proved itself, a camera error ends that graph and a rollback
+hands over to the other camera. After that, an error of a layout's camera or
+compositor goes to camera recovery. It does not end the program or suppress the
+status after `applied` or `reverted`. Program EOS and other errors still do.
 
 An accepted live edit updates the whole layout in the pending Start or
 confirmed rollback settings. A later failed change restores that layout,

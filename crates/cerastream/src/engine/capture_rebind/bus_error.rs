@@ -487,7 +487,7 @@ impl CaptureErrorRouter {
         if reconcile && !primary_first {
             events = drain(&mut guard, &mut edits);
         }
-        events.extend(Self::plan_error(&mut guard, reason, cause, &mut edits));
+        events.extend(Self::plan_error(&mut guard, src, reason, cause, &mut edits));
         if reconcile && primary_first {
             events.extend(drain(&mut guard, &mut edits));
         }
@@ -501,6 +501,7 @@ impl CaptureErrorRouter {
 
     fn plan_error(
         guard: &mut Inner,
+        src: Option<&gst::Object>,
         reason: &str,
         cause: Cause,
         edits: &mut CameraEdits,
@@ -522,12 +523,13 @@ impl CaptureErrorRouter {
             return None;
         }
         // The change that opened this camera answers for it.
-        if let (Some(id), Some(layout)) = (&leg, session.composition.as_mut()) {
-            if let Some(new) = layout.incoming.as_mut().filter(|new| new.id == *id) {
+        if let Some(layout) = session.composition.as_mut() {
+            let new = layout.incoming.as_mut();
+            if let Some(new) = new.filter(|new| new.opened.raised(src)) {
                 new.lost = true;
                 return None;
             }
-            if layout.closed.as_ref() == Some(id) {
+            if layout.closed.raised(src) {
                 return None;
             }
         }
@@ -629,7 +631,7 @@ fn names_egress_leg(src: Option<&gst::Object>) -> bool {
 /// Whether a bus message's `src` chain reaches `element` itself. Matched by
 /// object IDENTITY, not by name: the session owns the live compositor handle, so
 /// nothing else in the graph can impersonate it.
-fn names_element(src: Option<&gst::Object>, element: &gst::Element) -> bool {
+pub(in crate::engine) fn names_element(src: Option<&gst::Object>, element: &gst::Element) -> bool {
     let target: &gst::Object = element.upcast_ref();
     let mut current = src.cloned();
     while let Some(object) = current {

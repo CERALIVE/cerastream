@@ -75,6 +75,75 @@ async fn the_new_camera_failing_after_the_swap_is_an_ordinary_loss() {
     during_swap(Fault::Third).await;
 }
 
+/// The new inset comes back under the ID of the camera it replaced. That ID now names a
+/// camera on air, whose errors count, and still the open that the change has closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inset_error_counts_under_the_replaced_cameras_id() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = Stage::start(2, true, false).await;
+    let engine = stage.engine.clone();
+    let pair = Look {
+        main: Some(MAIN),
+        inset: Some(SECOND),
+    };
+    camera_pictures::arrives(pair).await.unwrap();
+    let replaced = rear_source(&engine);
+    let mut rows = stage.rows();
+    rows.push(device("third", "serial-C", sizes(THIRD)));
+    *engine.device_registry_guard() = registry_with_devices(rows.clone());
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.composition.as_mut().unwrap().property_writes = Some(Arc::default());
+    }
+    let installed = Look {
+        inset: Some(THIRD),
+        ..pair
+    };
+    camera_pictures::expect(vec![(1, installed)]);
+    let edit = json!({"composition":{"layout":"pip-top-right","secondary_input_id":"third"}});
+    let edit = serde_json::from_value(edit).unwrap();
+    let applied = engine.change_config(edit).await.unwrap();
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    camera_pictures::arrives(installed).await.unwrap();
+
+    camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+    GONE.lock().extend(["rear".into(), "third".into()]);
+    rows.truncate(1);
+    *engine.device_registry_guard() = registry_with_devices(rows.clone());
+    engine.settled_rebind_tick();
+    camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+
+    // The simulated camera marks its pictures by its ID, so this one looks like the second.
+    GONE.lock().retain(|id| id != "rear");
+    rows.push(device("rear", "serial-C", sizes(THIRD)));
+    camera_pictures::expect(vec![(1, pair)]);
+    *engine.device_registry_guard() = registry_with_devices(rows);
+    stage.half_a_minute().await;
+    camera_pictures::arrives(pair).await.unwrap();
+    assert_ne!(rear_source(&engine), replaced);
+    raises_no_alarm(&engine, &replaced);
+    camera_pictures::arrives(pair).await.unwrap();
+
+    camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+    fail_rear(&engine).await;
+    camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+    {
+        let inner = engine.inner.lock();
+        assert!(inner.session.as_ref().unwrap().cameras.is_lost("rear"));
+    }
+    stage.stop().await.unwrap();
+}
+
+fn rear_source(engine: &Engine) -> gst::Element {
+    let inner = engine.inner.lock();
+    let mut legs = inner.session.as_ref().unwrap().legs.iter();
+    legs.find(|leg| leg.id == "rear").unwrap().elements[0].clone()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
     None,
@@ -141,11 +210,7 @@ async fn during_swap(fault: Fault) {
     };
     camera_pictures::arrives(pair).await.unwrap();
     let closes = rear_closes(&engine);
-    let rear = {
-        let inner = engine.inner.lock();
-        let mut legs = inner.session.as_ref().unwrap().legs.iter();
-        legs.find(|leg| leg.id == "rear").unwrap().elements[0].clone()
-    };
+    let rear = rear_source(&engine);
     let element = {
         let mut inner = engine.inner.lock();
         let layout = inner

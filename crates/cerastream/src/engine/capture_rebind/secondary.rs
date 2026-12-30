@@ -7,7 +7,7 @@ use crate::engine::capture::{
 use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::composition::{
     op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, CompositionSession,
-    Incoming, Restoration, SECONDARY_PAD_INDEX,
+    Incoming, Opened, Restoration, SECONDARY_PAD_INDEX,
 };
 use crate::engine::held_devices::{another_camera, attachment_moved};
 use crate::engine::{authority::CutIn, config_change::ChangeClaim, Inner};
@@ -169,7 +169,9 @@ impl PreparedSecondary {
             .steps()
             .open()
             .ok_or(EngineError::StartCancelled)?;
+        let old = session.legs.iter().find(|leg| leg.id == self.job.route_id);
         Ok(SecondarySwap {
+            replaces: old.map(|leg| Opened::of(&leg.elements)).unwrap_or_default(),
             prepared: self,
             admitted,
             main_down: session.composition.as_ref().and_then(|l| l.down_since()),
@@ -179,6 +181,7 @@ impl PreparedSecondary {
 
 pub(in crate::engine) struct SecondarySwap {
     prepared: PreparedSecondary,
+    replaces: Opened,
     admitted: crate::engine::audio_mix::Opening,
     main_down: Option<Instant>,
 }
@@ -220,6 +223,7 @@ impl SecondarySwap {
     pub(in crate::engine) fn start(self, engine: &Engine) -> Result<LiveSecondary, ChangeFailure> {
         let Self {
             prepared: PreparedSecondary { job, leg },
+            replaces,
             admitted,
             main_down,
         } = self;
@@ -232,7 +236,8 @@ impl SecondarySwap {
             leg.attach_with(&job.pipeline, |tail| Ok(HeldPush::first_picture(tail)))?;
         update_layout(engine, &job, |layout| {
             layout.incoming = Some(Incoming {
-                id: job.device.id.clone(),
+                opened: Opened::of(&elements),
+                replaces,
                 lost: false,
                 placed: false,
             });
@@ -417,8 +422,8 @@ impl LiveSecondary {
         // A Stop leaves the close to its teardown, which a held push would stall.
         drop(tail);
         update_layout(engine, &job, |layout| {
-            layout.incoming = None;
-            layout.closed = Some(job.device.id.clone());
+            let new = layout.incoming.take();
+            layout.closed = new.map(|new| new.opened).unwrap_or_default();
         });
     }
 }
@@ -464,11 +469,14 @@ impl StagedSecondary {
             elements,
         };
         record_attached(&mut notices, session, &job, leg, edits);
-        let new = session.composition.as_mut().and_then(|layout| {
-            layout.closed = Some(job.route_id.clone());
-            layout.incoming.take()
-        });
-        if new.is_some_and(|new| new.lost) {
+        let mut lost = false;
+        if let Some(layout) = session.composition.as_mut() {
+            if let Some(new) = layout.incoming.take() {
+                lost = new.lost;
+                layout.closed = new.replaces;
+            }
+        }
+        if lost {
             // It delivered a picture, so this is a loss like any other.
             tail.until_closed();
             session.plan_degrade(&job.device.id, edits);

@@ -57,6 +57,9 @@ pub(super) struct State {
     pub(super) readers: usize,
     pub(super) changed: BTreeMap<String, super::capture_rebind::source_change::Notice>,
     pub(super) provisional: bool,
+    /// The launch has proved itself. Until then a failed camera ends the graph, and a
+    /// rollback asks which one it was.
+    pub(super) admitted: bool,
     pub(super) selected: Option<Open>,
     pub(super) revision: u64,
     /// A layout's switching graph can change cover without another launch.
@@ -222,6 +225,7 @@ impl Picture {
             return false;
         }
         proof.provisional = false;
+        proof.admitted = true;
         true
     }
 
