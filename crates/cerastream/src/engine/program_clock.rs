@@ -190,16 +190,22 @@ impl Program {
         }
         let pts = list.get(0).and_then(|buffer| buffer.pts());
         let groups = self.open(&muxed, map);
-        Some(
-            groups
-                .chunks(GROUP)
-                .map(|group| {
-                    let mut buffer = gst::Buffer::from_slice(group.as_flattened().to_vec());
-                    buffer.make_mut().set_pts(pts);
-                    buffer
-                })
-                .collect(),
-        )
+        if groups == muxed {
+            return None;
+        }
+        // Use the mux's system allocator. Wrapping a Vec here registers a
+        // process-wide Rust allocator on the first stream and retains it.
+        groups
+            .chunks(GROUP)
+            .map(|group| {
+                let bytes = group.as_flattened();
+                let mut buffer = gst::Buffer::with_size(bytes.len()).ok()?;
+                let writable = buffer.get_mut()?;
+                writable.copy_from_slice(0, bytes).ok()?;
+                writable.set_pts(pts);
+                Some(buffer)
+            })
+            .collect()
     }
 }
 
