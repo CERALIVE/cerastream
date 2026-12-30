@@ -10,6 +10,7 @@ enum During {
     Stop,
     Main,
     Previous,
+    PreviousThenArrival,
     Hub,
     MainHub,
     Replacement,
@@ -32,6 +33,10 @@ async fn main_lost_during_inset_wait_recovers_on_previous_inset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn previous_inset_lost_during_wait_leaves_main_on_air() {
     while_waiting(During::Previous).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_can_still_install_after_the_previous_inset_disappears() {
+    while_waiting(During::PreviousThenArrival).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn losing_both_insets_on_one_hub_keeps_main() {
@@ -115,7 +120,13 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         stop_while_waiting(&engine, worker).await;
         return;
     }
-    if case == During::Return {
+    if case == During::PreviousThenArrival {
+        interrupt(During::Previous, &mut stage, &pad).await;
+        rows.retain(|row| row.id != "rear");
+        camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+        assert!(!worker.is_finished());
+    }
+    if matches!(case, During::Return | During::PreviousThenArrival) {
         let installed = Look {
             main: Some(MAIN),
             inset: Some(THIRD),
@@ -127,18 +138,7 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         println!("Inset release to Applied: {:?}", released.elapsed());
         assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
         pad.remove_probe(probe);
-        camera_pictures::arrives(installed).await.unwrap();
-        camera_pictures::expect(vec![(1, Look::one(MAIN))]);
-        GONE.lock().push("third".into());
-        stage.list();
-        engine.settled_rebind_tick();
-        camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
-        GONE.lock().retain(|id| id != "third");
-        camera_pictures::expect(vec![(1, installed)]);
-        *engine.device_registry_guard() = registry_with_devices(rows);
-        stage.half_a_minute().await;
-        camera_pictures::arrives(installed).await.unwrap();
-        stage.stop().await.unwrap();
+        after_install(&mut stage, installed, rows).await;
         return;
     }
     interrupt(case, &mut stage, &pad).await;
@@ -177,6 +177,27 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         _ => pair,
     };
     assert_eq!(stage.viewers_see().await.unwrap(), Some(expected));
+    if case == During::Previous {
+        stage.plug_in(SECOND, false);
+        stage.settle().await.unwrap();
+        camera_pictures::arrives(pair).await.unwrap();
+    }
+    stage.stop().await.unwrap();
+}
+
+async fn after_install(stage: &mut Stage, installed: Look, rows: Vec<DiscoveredDevice>) {
+    let engine = stage.engine.clone();
+    camera_pictures::arrives(installed).await.unwrap();
+    camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+    GONE.lock().push("third".into());
+    stage.list();
+    engine.settled_rebind_tick();
+    camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+    GONE.lock().retain(|id| id != "third");
+    camera_pictures::expect(vec![(1, installed)]);
+    *engine.device_registry_guard() = registry_with_devices(rows);
+    stage.half_a_minute().await;
+    camera_pictures::arrives(installed).await.unwrap();
     stage.stop().await.unwrap();
 }
 
@@ -212,7 +233,9 @@ async fn interrupt(case: During, stage: &mut Stage, pad: &gst::Pad) {
     let mut rows = stage.rows();
     rows.push(device("third", "serial-C", sizes(THIRD)));
     match case {
-        During::Stop | During::Return => unreachable!("handled by the caller"),
+        During::Stop | During::Return | During::PreviousThenArrival => {
+            unreachable!("handled by the caller")
+        }
         During::Timeout => {}
         During::PostedError => {
             let tail = pad.peer().unwrap().parent_element().unwrap();

@@ -69,6 +69,12 @@ also goes away, ordinary loss handling uses the survivor and waits for the
 missing camera. If neither remains, use standby. A failed undo still needs
 the proven recovery path, never a false `reverted`.
 
+If the parked inset disappears during the wait, expire its last picture
+on the shared pad. The main keeps moving while the replacement still has
+its original opportunity to qualify. On undo, retire the lost leg instead
+of relinking its queued pictures. The previous camera remains the return
+target and must open afresh.
+
 Another Apply cannot take the change claim during the wait. Stop can cut
 in before install. The wait checks the verdict at most 15 ms apart without
 holding the engine lock across a wait. A stopped edit cannot report Applied.

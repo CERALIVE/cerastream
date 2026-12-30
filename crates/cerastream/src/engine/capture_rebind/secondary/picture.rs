@@ -26,7 +26,32 @@ impl Selection {
     }
 }
 
+const REPEAT: &str = "max-last-buffer-repeat";
+
+// With unlimited repeat GstVideoAggregator forgets the sample's end time
+// on the first missed push. Keep that time while the prior leg is parked,
+// so a later discovery loss can expire the retained picture immediately.
+pub(super) struct Repeat(gst::Pad, u64);
+
+impl Repeat {
+    pub(super) fn park(pad: &gst::Pad) -> Option<Self> {
+        pad.find_property(REPEAT)?;
+        let previous = pad.property::<u64>(REPEAT);
+        if previous == u64::MAX {
+            pad.set_property(REPEAT, gst::ClockTime::MAX.nseconds());
+        }
+        Some(Self(pad.clone(), previous))
+    }
+}
+
+impl Drop for Repeat {
+    fn drop(&mut self) {
+        self.0.set_property(REPEAT, self.1);
+    }
+}
+
 pub(super) struct Picture {
+    repeat: Option<Repeat>,
     input: gst::Pad,
     input_probe: Option<gst::PadProbeId>,
     output: gst::Pad,
@@ -40,7 +65,7 @@ pub(super) struct Picture {
 }
 
 impl Picture {
-    pub(super) fn arm(sink: &gst::Pad) -> Option<Self> {
+    pub(super) fn arm(sink: &gst::Pad, repeat: Option<Repeat>) -> Option<Self> {
         let compositor = sink.parent_element()?.downcast::<Aggregator>().ok()?;
         let inset = sink.clone().downcast::<AggregatorPad>().ok()?;
         let input = sink.peer()?;
@@ -72,6 +97,7 @@ impl Picture {
         let emitted = compositor.emits_signals();
         compositor.set_emit_signals(true);
         Some(Self {
+            repeat,
             input,
             input_probe: Some(input_probe),
             output,
@@ -141,8 +167,28 @@ impl StagedSecondary {
         let until = Instant::now() + START_PROBE_TIMEOUT;
         picture.layout_written(visible);
         loop {
-            if !engine.inner.lock().stop_ledger.change.is_open(attempt) {
-                return Err("stopped".into());
+            let loss = {
+                let inner = engine.inner.lock();
+                if !inner.stop_ledger.change.is_open(attempt) {
+                    return Err("stopped".into());
+                }
+                self.reused
+                    && !self.previous_lost
+                    && inner.session.as_ref().is_some_and(|session| {
+                        session.pipeline == self.job.pipeline
+                            && session.session_id == self.job.session_id
+                            && crate::engine::rate_adapt::capture_loss_observed(
+                                engine,
+                                session,
+                                &self.job.route_id,
+                            )
+                    })
+            };
+            if loss {
+                self.previous_lost = true;
+                if let Some(repeat) = &picture.repeat {
+                    repeat.0.set_property(REPEAT, 0_u64);
+                }
             }
             if self.open.lost() {
                 return Err("inset camera failed before its first picture".into());

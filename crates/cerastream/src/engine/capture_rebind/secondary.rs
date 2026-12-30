@@ -208,6 +208,7 @@ pub(in crate::engine) struct StagedSecondary {
     old_stream: Option<HeldPush>,
     old_peer: Option<gstreamer::Pad>,
     reused: bool,
+    previous_lost: bool,
     open: Arc<InsetOpen>,
     picture: Option<picture::Picture>,
     needs_picture: bool,
@@ -240,6 +241,7 @@ impl SecondarySwap {
         // stream lock while it runs, so its next push is held at the pad
         // instead. A Stop may retire the session meanwhile, but the graph's
         // teardown waits for the graph permit.
+        let repeat = old_pad.as_ref().and_then(picture::Repeat::park);
         let old_stream = old_peer.as_ref().map(HeldPush::at);
         let mut relinked = Restoration::NeverChanged;
         let attached = if let Some(pad) = &old_pad {
@@ -267,7 +269,7 @@ impl SecondarySwap {
         // Unstarted graph fixtures have no streaming task. A real stream
         // always needs proof, even if it stops during activation.
         let needs_picture = real || job.pipeline.current_state() != gstreamer::State::Null;
-        let picture = picture::Picture::arm(&leg.sink_pad);
+        let picture = picture::Picture::arm(&leg.sink_pad, repeat);
         let staged = StagedSecondary {
             open,
             picture,
@@ -280,6 +282,7 @@ impl SecondarySwap {
             old_stream,
             old_peer,
             reused,
+            previous_lost: false,
         };
         if let Err(error) = staged.leg.elements.iter().rev().try_for_each(|element| {
             element
@@ -320,9 +323,27 @@ impl StagedSecondary {
         if !self.reused {
             self.job.target.release_pad(&self.leg.sink_pad);
         }
-        let restoration = relink(self.old_peer.as_ref(), &self.leg.sink_pad);
-        drop(self.old_stream);
         let mut edits = super::CameraEdits::default();
+        let restoration = if self.previous_lost {
+            // Restore the choice, not the departed open. A relink would release
+            // queued stale pictures before the next discovery tick removed it.
+            if let Some(held) = self.old_stream {
+                held.until_closed();
+            }
+            let mut inner = engine.inner.lock();
+            if let Some(session) = inner.session.as_mut().filter(|s| {
+                s.pipeline == self.job.pipeline
+                    && s.session_id == self.job.session_id
+                    && s.leg_pad(&self.job.route_id) == Some(&self.leg.sink_pad)
+            }) {
+                session.plan_degrade(&self.job.route_id, &mut edits);
+            }
+            Restoration::Restored
+        } else {
+            let restored = relink(self.old_peer.as_ref(), &self.leg.sink_pad);
+            drop(self.old_stream);
+            restored
+        };
         edits.discard(self.admitted, self.job.pipeline, self.leg.elements);
         edits.run(
             Some(&engine.kept_capture),
