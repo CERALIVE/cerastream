@@ -227,6 +227,8 @@ like every rollback, is never refused.
 A trial that starts without a camera where the old program showed one
 fails with `no_camera` and rolls back. If the last selected camera drops
 and the trial carries standby, keep that graph and its camera return path.
+When a verified camera returns under a different device number, the trial's
+main and inset follow their identities without promoting the trial to accepted settings.
 Report `picture_unconfirmed_live` without saving the trial size. The
 rollback itself can restore the previous settings on black.
 An unplugged USB camera takes its own microphone along:

@@ -90,8 +90,10 @@ impl Inner {
             // but builds a new capture record. Preserve any actual probe error.
             let inset = self
                 .intent
-                .intended
+                .trial
                 .as_ref()
+                .filter(|_| self.intent.unconfirmed)
+                .or(self.intent.intended.as_ref())
                 .filter(|_| self.intent.waiting_for_inset)
                 .and_then(|p| p.composition.as_ref())
                 .map(|layout| &layout.secondary_input_id)
