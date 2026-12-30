@@ -483,7 +483,7 @@ impl ReadyGate {
 
 impl Engine {
     /// The READY trial's platform and element: the compositor on this one, or a test's stand-in.
-    fn ready_trial(&self) -> (PlatformPlan, ElementSpec) {
+    pub(super) fn ready_trial(&self) -> (PlatformPlan, ElementSpec) {
         #[cfg(test)]
         {
             let key = std::ptr::from_ref(self) as usize;

@@ -28,7 +28,7 @@ impl super::Engine {
         if live_composition {
             if let Some(config) = projection.composition.as_ref() {
                 crate::engine::composition::validate_request_with(
-                    self.plan,
+                    self.ready_trial().0,
                     primary_input_id.as_deref(),
                     config,
                     &self.build_cameras(),
