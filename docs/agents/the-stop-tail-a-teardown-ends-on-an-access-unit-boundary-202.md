@@ -22,6 +22,10 @@ releases them to the listener. Stage 3 allows the negotiated send-side
 playout delay and ACK drain concurrently. A longer holdback still hits the
 same 300 ms ceiling. Neither observation proves the last byte was read.
 
+When replacing a layout, end the picture at the compositor output and
+sound at the program outputs. A missing camera cannot be relied on to
+forward EOS. The same stage 1 timeout still applies.
+
 A live change that goes on with the same connection skips stage 3: nothing is closed, so
 nothing is discarded. See
 [the connection during a live change](../notes/session-retirement.md#the-connection-during-a-live-change).

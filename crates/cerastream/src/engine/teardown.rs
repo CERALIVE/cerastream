@@ -333,7 +333,8 @@ fn end_program(
         return DrainOutcome::Skipped("program sink already at EOS");
     }
     let picture = pipeline
-        .by_name(VIDEO_SWITCH_NAME)
+        .by_name(super::encode::VIDEO_COMPOSITOR_NAME)
+        .or_else(|| pipeline.by_name(VIDEO_SWITCH_NAME))
         .and_then(|switch| switch.static_pad("src"));
     let ends: Vec<_> = picture
         .into_iter()
@@ -517,8 +518,11 @@ impl Session {
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
         // very pads EOS has to travel, so the flush cannot come after them.
-        // Only an SRT input waits long enough in front of the switch to miss the budget.
-        let drain = if stream_ends && self.srt.is_some() {
+        // A retired layout may have lost an input that can no longer forward
+        // EOS. End the composed program, not each camera, before mux handoff.
+        let drain = if (stream_ends && self.srt.is_some())
+            || (!stream_ends && self.composition.is_some())
+        {
             drain_program_eos
         } else {
             drain_pipeline_eos
