@@ -45,8 +45,8 @@ pub(crate) mod default_resolution;
 #[path = "capture/tests/guarded_close.rs"]
 mod guarded_close;
 pub(crate) mod hdmirx;
-pub(crate) mod orientation;
 mod negotiated;
+pub(crate) mod orientation;
 mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
