@@ -1,4 +1,6 @@
 use super::*;
+#[path = "inset_order.rs"]
+mod order;
 
 #[derive(Clone, Copy, PartialEq)]
 enum During {
@@ -58,13 +60,17 @@ async fn while_waiting(case: During) {
         return;
     }
     set_up(HD, 30);
-    let mut stage = Stage::start(2, true, false).await;
+    let stage = Stage::start(2, true, false).await;
     let engine = Arc::clone(&stage.engine);
     let pair = Look {
         main: Some(MAIN),
         inset: Some(SECOND),
     };
     camera_pictures::arrives(pair).await.unwrap();
+    finish_wait(stage, engine, pair, case).await;
+}
+
+async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: During) {
     let previous = engine.known_good_confirmed().unwrap().composition;
     let pad = {
         let mut inner = engine.inner.lock();
