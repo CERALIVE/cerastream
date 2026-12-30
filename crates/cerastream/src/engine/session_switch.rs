@@ -266,19 +266,17 @@ impl super::Inner {
         if self.intent.route_reserved {
             return Err(EngineError::AlreadyStreaming);
         }
-        // Resolve Auto before pick_live replaces the old camera places. A third
-        // camera or a test picture still leaves the layout.
+        // Resolve Auto before pick_live replaces the old camera places.
         let layout = self.intent.intended.as_ref().and_then(|base| {
             if !self.covering_layout() {
                 return None;
             }
             let mut layout = base.composition.clone()?;
-            let main = self.layout_main(base)?;
-            if params.input_id == layout.secondary_input_id {
-                main.clone_into(&mut layout.secondary_input_id);
-            } else if params.input_id != main {
+            if params.input_id != layout.secondary_input_id {
                 return None;
             }
+            self.layout_main(base)?
+                .clone_into(&mut layout.secondary_input_id);
             Some(layout)
         });
         let session = self.session.as_mut().ok_or(EngineError::NotStreaming)?;
