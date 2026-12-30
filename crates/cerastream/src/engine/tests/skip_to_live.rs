@@ -57,6 +57,18 @@ fn a_resize_receipt_cannot_join_keyframe_halves_across_sockets() {
 }
 
 #[test]
+fn an_evicted_partial_write_cannot_become_a_whole_picture() {
+    let ring = CatchUpRing::new(2000, 3 * PAYLOAD_FULL as u64);
+    let first = ring.push(&ts_chunk(1), 0).unwrap();
+    ring.commit_prefix(first, 188);
+    ring.commit_sent(first);
+    let last = ring.push(&ts_chunk(2), 3000).unwrap();
+    ring.commit_sent(last);
+    assert_eq!(ring.took(first, last), Some(false));
+    assert_eq!(ring.took(last, last), Some(true));
+}
+
+#[test]
 fn chunks_count_as_taken_only_whole_and_together() {
     let ring = CatchUpRing::new(2_000, 3 * PAYLOAD_FULL as u64);
     let queue = |n: u8| {
@@ -68,8 +80,15 @@ fn chunks_count_as_taken_only_whole_and_together() {
     assert_eq!(ring.took(first, last), None);
     ring.commit_sent(last);
     assert_eq!(ring.took(first, last), Some(true));
-    // A new connection gets the last one again.
+    // A replacement taking only the suffix cannot certify the whole picture.
     ring.rewind(1);
+    assert_eq!(ring.took(first, last), Some(false));
+    assert_eq!(ring.took(last, last), None);
+    ring.commit_sent(last);
+    assert_eq!(ring.took(first, last), Some(false));
+    assert_eq!(ring.took(last, last), Some(true));
+    ring.rewind(2);
+    ring.commit_sent(first);
     assert_eq!(ring.took(first, last), None);
     ring.commit_sent(last);
     assert_eq!(ring.took(first, last), Some(true));
@@ -89,6 +108,8 @@ fn chunks_count_as_taken_only_whole_and_together() {
         ring.commit_sent(chunk);
     }
     assert_eq!(ring.took(newest[0], newest[2]), Some(true));
+    ring.rewind(0);
+    assert_eq!(ring.took(newest[0], newest[2]), Some(false));
     ring.close();
     assert_eq!(ring.push(&ts_chunk(9), 9), None);
 }

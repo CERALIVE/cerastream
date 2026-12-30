@@ -165,14 +165,17 @@ impl Cut {
         let Some((first, last)) = self.graph.followed() else {
             return false;
         };
-        if !sends(session) {
-            return undo;
-        }
+        let online = sends(session);
         let took = session.egress.ring.took(first, last);
         if took == Some(false) {
             self.graph.follow(self.size);
+            return false;
         }
-        took == Some(true)
+        if online {
+            took == Some(true)
+        } else {
+            undo
+        }
     }
 
     /// True if no picture reached the encoder, which then keeps its old size.

@@ -521,6 +521,40 @@ mod tests {
         assert_eq!(p.found(), Some((9, 11)));
     }
     #[test]
+    fn a_held_size_needs_a_new_keyframe_after_a_short_replay() {
+        let graph = Watch::default();
+        graph.state.lock().pictures = Pictures::new(65, false);
+        let size = (1280, 720);
+        graph.follow(size);
+        let ring = crate::engine::catchup::CatchUpRing::new(2000, 8192);
+        let queue = |ts: [u8; TS]| {
+            let seq = ring.push(&ts, 0).unwrap();
+            graph.queued(Some(seq), &ts);
+            seq
+        };
+        let key = [&[0, 0, 1, 0x67][..], &sps::MPP_720P, &[0, 0, 1, 0x65, 0x80]].concat();
+        let first = queue(unit(0, &key, false));
+        let middle = queue(packet(1, false, &[1, 2]));
+        let delta = [0, 0, 1, 0x41, 0x80];
+        let last = queue(unit(2, &delta, true));
+        assert_eq!(graph.followed(), Some((first, last)));
+        ring.commit_sent(first);
+        ring.commit_sent(middle);
+        assert_eq!(ring.took(first, last), None);
+        ring.rewind(1);
+        ring.commit_sent(middle);
+        ring.commit_sent(last);
+        assert_eq!(ring.took(first, last), Some(false));
+        graph.follow(size);
+        ring.commit_sent(queue(unit(3, &delta, true)));
+        assert_eq!(graph.followed(), None);
+        let fresh = queue(unit(4, &key, true));
+        ring.commit_sent(fresh);
+        assert_eq!(graph.followed(), Some((fresh, fresh)));
+        assert_eq!(ring.took(fresh, fresh), Some(true));
+    }
+
+    #[test]
     fn a_new_h265_size_counts_too() {
         let mut p = Pictures::of_size((65, 0x24), (1280, 720));
         let nals = [&[0, 0, 1, 0x42][..], &sps::X265_720P, &[0x26, 1, 0x80]].concat();

@@ -110,6 +110,9 @@ struct RingInner {
     /// Sequence of the first chunk NOT yet successfully sent. `head_seq <=
     /// sent_seq <= next_seq` is the ring's whole invariant.
     sent_seq: u64,
+    /// First record offered to this socket. Unlike the discard floor, this can
+    /// move backwards when another replacement replays a longer prefix.
+    socket_start: u64,
     /// The lowest sequence a rewind may return to. It rises past anything this
     /// ring did NOT hand to the socket itself — chunks the disk spool absorbed, or
     /// a backlog skip-to-live abandoned. Replaying those would duplicate content
@@ -164,6 +167,10 @@ impl RingInner {
             self.dropped_unsent += 1;
             self.discontinuity_pending = true;
         }
+        // Eviction must not erase evidence of a cut in an already sent record.
+        if chunk.gap_before {
+            self.resume_floor_seq = self.resume_floor_seq.max(self.head_seq);
+        }
         self.recycle(chunk.bytes);
         true
     }
@@ -210,6 +217,7 @@ impl CatchUpRing {
                 head_seq: 0,
                 next_seq: 0,
                 sent_seq: 0,
+                socket_start: 0,
                 resume_floor_seq: 0,
                 tail_gap: false,
                 discontinuity_pending: false,
@@ -331,11 +339,11 @@ impl CatchUpRing {
 
     /// Whether the transport accepted every chunk from `first` to `last`, whole and
     /// in one piece. `None` while some of them still wait, `false` once that cannot
-    /// happen any more: one was dropped, cut short or handed to the disk spool.
+    /// happen on this socket: missing prefix, discard, partial write or spool.
     pub(crate) fn took(&self, first: u64, last: u64) -> Option<bool> {
         let inner = self.inner.lock();
         let cut = |chunk: &Retained| chunk.gap_before && (first..=last).contains(&chunk.seq);
-        if first < inner.resume_floor_seq || inner.chunks.iter().any(cut) {
+        if first < inner.socket_start.max(inner.resume_floor_seq) || inner.chunks.iter().any(cut) {
             return Some(false);
         }
         (inner.sent_seq > last).then_some(true)
@@ -422,6 +430,7 @@ impl CatchUpRing {
             .saturating_sub(chunks as u64)
             .max(inner.head_seq)
             .max(inner.resume_floor_seq);
+        inner.socket_start = target;
         if target < inner.sent_seq {
             inner.sent_seq = target;
             inner.discontinuity_pending = true;

@@ -189,6 +189,10 @@ On ordinary Stop, a peer with 200 ms of playout delay gets that time even if it
 acknowledges immediately. Playout and acknowledgments share the same 300 ms
 ceiling. Closing can still discard unplayed data.
 
+A size change needs the whole keyframe on one connection. A short replay
+cannot join the old socket's prefix to the new socket's suffix. The gate
+then waits for another keyframe. The same receipt check applies on undo.
+
 ### An outage during a live change
 
 [EXISTS, host only] A change cannot alter the destination, so a failed dial does not prove
