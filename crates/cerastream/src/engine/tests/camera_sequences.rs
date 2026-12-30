@@ -2286,6 +2286,79 @@ async fn missing_inset() -> Stage {
     stage
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_resume_keeps_the_main_when_the_inset_drops_again() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    // Uninterrupted return, lost at dispatch, and reopened before dispatch.
+    for (lost, reopened) in [(false, false), (true, false), (true, true)] {
+        let mut stage = missing_inset().await;
+        let engine = Arc::clone(&stage.engine);
+        let graph = || {
+            let inner = engine.inner.lock();
+            (
+                inner.counter,
+                inner.session.as_ref().unwrap().pipeline.clone(),
+            )
+        };
+        let original = graph();
+        let start = Instant::now() + stage.ahead + Duration::from_secs(5);
+        rebind_at(&stage, start);
+        stage.plug_in(SECOND, false);
+        front_picture(&stage, SECOND, false).await;
+        {
+            let mut inner = engine.inner.lock();
+            composition_suspend_tick_at(&mut inner, start + Duration::from_secs(3));
+            assert_eq!(
+                inner.intent.pending.as_ref().unwrap().kind,
+                TransitionKind::Resume
+            );
+            assert_eq!(inner.intent.resume_attempts, 0);
+        }
+        if lost {
+            stage.unplug(SECOND);
+            assert!(engine
+                .inner
+                .lock()
+                .session
+                .as_ref()
+                .unwrap()
+                .cameras
+                .is_lost("rear"));
+            rebind_at(&stage, start + Duration::from_secs(4));
+            if reopened {
+                stage.plug_in(SECOND, false);
+            }
+        }
+        run_pending(&engine).await;
+        stage.rests().await;
+        if lost {
+            assert_eq!(
+                graph(),
+                original,
+                "stale Resume retired the working main; reopened={reopened}"
+            );
+            {
+                let inner = engine.inner.lock();
+                assert!(inner.intent.pending.is_none());
+                assert_eq!(inner.intent.resume_attempts, 0);
+            }
+            front_picture(&stage, SECOND, false).await;
+            if !reopened {
+                stage.plug_in(SECOND, false);
+            }
+            // The fresh open must wait 2999 ms and qualify at 3000, not 30 seconds.
+            front_layout_returns(&stage, SECOND).await;
+        } else {
+            front_picture(&stage, SECOND, true).await;
+        }
+        assert_ne!(graph(), original);
+        stage.stop().await.unwrap();
+    }
+}
+
 async fn new_main(inset: usize, already_back: bool) {
     let mut stage = missing_inset().await;
     let stream = stage.engine.inner.lock().current_stream().unwrap();
