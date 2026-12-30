@@ -2,13 +2,13 @@
 use super::*;
 
 #[derive(Default)]
-struct Times {
-    video: Vec<u64>,
-    audio: Vec<u64>,
-    pcr: Vec<u64>,
+pub(super) struct Times {
+    pub(super) video: Vec<u64>,
+    pub(super) audio: Vec<u64>,
+    pub(super) pcr: Vec<u64>,
 }
 
-fn times(bytes: &[u8]) -> Times {
+pub(super) fn times(bytes: &[u8]) -> Times {
     let mut t = Times::default();
     let mut last = std::collections::BTreeMap::new();
     assert!(bytes.len().is_multiple_of(188));
@@ -31,6 +31,8 @@ fn times(bytes: &[u8]) -> Times {
                 assert_eq!(p[5] & 128, 0, "unexpected discontinuity");
                 if p[5] & 16 != 0 {
                     assert!(p[4] >= 7);
+                    // A receiver can take another clock track for another program.
+                    assert_eq!(pid, 65, "clock carrier");
                     let base = (u64::from(u32::from_be_bytes(p[6..10].try_into().unwrap())) << 1)
                         | u64::from(p[10] >> 7);
                     let ext = u16::from_be_bytes([p[10] & 1, p[11]]);
@@ -64,6 +66,13 @@ impl Receiver {
             let t = times(&got.bytes[from..]);
             t.video.len() >= 8 && t.audio.len() >= 8 && t.pcr.len() >= 2
         }));
+    }
+
+    /// The longest step between two pictures, in ticks of the 90 kHz clock.
+    pub(in crate::engine) fn longest_picture(&self) -> u64 {
+        let video = times(&self.got.0.lock().bytes).video;
+        let steps = video.windows(2).map(|pair| pair[1] - pair[0]);
+        steps.max().expect("two pictures")
     }
 
     pub(in crate::engine) fn check_timeline(&self) {

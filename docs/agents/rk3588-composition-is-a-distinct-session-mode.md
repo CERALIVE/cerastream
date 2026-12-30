@@ -94,7 +94,7 @@ freeze, not covered by any in-graph fallback. If the primary has not rejoined
 within `COMPOSITION_SUSPEND_GRACE_MS` (2 s) the engine runs an internal
 transition to a secondary-only switching session (`capture.suspension.kind =
 composition_primary_absent`); a primary committed and stable for 3 s resumes
-the configured PiP, with three bounded resume attempts. The main camera
+the configured PiP, with a 30 s dwell after three failed returns. The main camera
 is the explicit `input_id` or the retained layout main for Auto.
 A genuine compositor-origin refusal takes the
 same down latch. **An earlier in-graph black floor design (todo 11a) that kept

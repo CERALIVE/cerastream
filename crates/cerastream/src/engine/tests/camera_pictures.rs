@@ -27,7 +27,16 @@ const BRIGHT: u8 = 200;
 /// Darker than anything a camera sends.
 const BLACK: u8 = 45;
 /// The box of a layout. GStreamer's own compositor knows no presets, and would draw one camera over the other.
-const INSET: [(&str, i32); 4] = [("xpos", 640), ("ypos", 0), ("width", 160), ("height", 90)];
+fn inset_box() -> [(&'static str, i32); 4] {
+    // Before the inset draws, its background must be outside the main mark.
+    let x = if WIDE.load(Ordering::SeqCst) {
+        960
+    } else {
+        640
+    };
+    [("xpos", x), ("ypos", 0), ("width", 160), ("height", 90)]
+}
+static WIDE: AtomicBool = AtomicBool::new(false);
 /// A picture repeats when a slower camera is on air, but never that often while its camera sends new ones.
 const REPEATS: usize = 10;
 
@@ -39,7 +48,7 @@ static WATCH: parking_lot::Mutex<Watch> = parking_lot::Mutex::new(Watch::new());
 static NEWS: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// What viewers see: the camera that fills the picture, and the one in the box. Without both it is black.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Look {
     pub(super) main: Option<usize>,
     pub(super) inset: Option<usize>,
@@ -263,6 +272,10 @@ const fn mark(at: usize, count: usize) -> usize {
 }
 
 fn drawn(info: &gst_video::VideoInfo, mark: usize) -> gst::Buffer {
+    draw_pair(info, mark, None)
+}
+
+fn draw_pair(info: &gst_video::VideoInfo, mark: usize, high: Option<usize>) -> gst::Buffer {
     let mut buffer = gst::Buffer::with_size(info.size()).unwrap();
     let (width, height) = (info.width() as usize, info.height() as usize);
     let mut frame =
@@ -276,6 +289,12 @@ fn drawn(info: &gst_video::VideoInfo, mark: usize) -> gst::Buffer {
         for (column, dots) in line.chunks_mut(block).take(COLUMNS).enumerate() {
             let bit = mark >> (y * ROWS / height * COLUMNS + column) & 1;
             dots.fill(if bit == 1 { BRIGHT } else { DARK });
+        }
+        if let Some(high) = high {
+            for (column, dots) in line[width / 2..width].chunks_mut(block).enumerate() {
+                let bit = high >> (y * ROWS / height * COLUMNS + column) & 1;
+                dots.fill(if bit == 1 { BRIGHT } else { DARK });
+            }
         }
     }
     for plane in [1, 2] {
@@ -360,7 +379,9 @@ fn goes_out(pad: &gst::Pad, buffer: &gst::BufferRef, boxed: &AtomicBool) -> Opti
     let closes = inset
         .as_ref()
         .is_some_and(|pad| pad.pad_flags().contains(gst::PadFlags::EOS));
-    let inset = inset.map(|pad| read(&frame, INSET.map(|(name, _)| pad.property::<i32>(name))));
+    // Sample the fixture's fixed box, not four live properties of a pad
+    // that may still have the compositor's -1 size while it is attaching.
+    let inset = inset.map(|_| read(&frame, inset_box().map(|(_, value)| value)));
     let inset = inset.filter(|own| !matches!(own, Mark::Plain));
     let is_drawn = inset.is_some() || !is_layout;
     let was_drawn = boxed.fetch_or(is_drawn, Ordering::SeqCst);
@@ -423,7 +444,7 @@ mod tracer {
 
         fn element_add_pad(&self, _: u64, element: &gst::Element, pad: &gst::Pad) {
             if element.type_().name() == "GstCompositor" && pad.name() == "sink_1" {
-                for (name, value) in INSET {
+                for (name, value) in inset_box() {
                     pad.set_property(name, value);
                 }
                 pad.set_property("zorder", 1_u32);
@@ -436,8 +457,88 @@ glib::wrapper! {
     pub struct Watcher(ObjectSubclass<tracer::Watcher>) @extends gst::Tracer, gst::Object;
 }
 
+/// A dual-format camera keeps counting when a temporary graph takes H.264.
+pub(super) fn mark_avc(encoder: &gst::Element) {
+    encoder
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |pad, probe| {
+            let caps = pad.current_caps().unwrap();
+            let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
+            let n = SENT[0].fetch_add(1, Ordering::SeqCst);
+            let mut picture = draw_pair(&info, mark(0, n % COUNTS), Some(mark(0, n / COUNTS)));
+            let old = probe.buffer().unwrap();
+            let frame = picture.get_mut().unwrap();
+            frame.set_pts(old.pts());
+            frame.set_dts(old.dts());
+            frame.set_duration(old.duration());
+            *probe.buffer_mut().unwrap() = picture;
+            gst::PadProbeReturn::Ok
+        })
+        .unwrap();
+}
+
+// Each camera has one sequence across all opens. Exhaustion invalidates the run.
+pub(super) const LIMIT: usize = 768;
+pub(super) static TAGS: OnceLock<()> = OnceLock::new();
+
+pub(in crate::engine::tests) fn tagged() -> bool {
+    TAGS.get().is_some()
+}
+
+pub(super) fn regions(caps: &gst::CapsRef, buffer: &gst::BufferRef) -> (Look, [Option<usize>; 2]) {
+    let info = gst_video::VideoInfo::from_caps(caps).unwrap();
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).unwrap();
+    assert_eq!((info.width(), info.height()), (1280, 720));
+    let region = |rect, inset| match read(&frame, rect) {
+        Mark::Camera(id, n) => (Some(id), Some(n)),
+        Mark::Black => (None, None),
+        Mark::Plain if inset => (None, None),
+        _ => panic!("unreadable region {rect:?}"),
+    };
+    let (main, a) = region([0, 0, 1280, 720], false);
+    let (inset, b) = region(inset_box().map(|(_, v)| v), true);
+    (Look { main, inset }, [a, b])
+}
+
+pub(super) fn sent(at: usize) -> usize {
+    SENT[at].load(Ordering::SeqCst)
+}
+
+// Check the actual compressed bytes on this open's source pad. A concurrent
+// open advancing SENT can make this inconclusive, never substitute its tag.
+pub(super) fn jpeg(at: usize, buffer: &gst::BufferRef) -> Option<usize> {
+    let n = sent(at).checked_sub(1)?;
+    let drawn = DRAWN.lock();
+    let (_, _, pictures) = drawn.iter().find(|(camera, _, _)| *camera == at)?;
+    let expected = pictures.get(n)?.map_readable().ok()?;
+    let actual = buffer.map_readable().ok()?;
+    (expected[..] == actual[..]).then_some(n)
+}
+
+pub(super) fn picture(caps: &gst::CapsRef, buffer: &gst::BufferRef) -> Option<(usize, usize)> {
+    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
+    let (w, h) = (
+        i32::try_from(info.width()).ok()?,
+        i32::try_from(info.height()).ok()?,
+    );
+    let Mark::Camera(a, lo) = read(&frame, [0, 0, w, h]) else {
+        return None;
+    };
+    let Mark::Camera(b, hi) = read(&frame, [w / 2, 0, w, h]) else {
+        return None;
+    };
+    let n = hi * COUNTS + lo;
+    (a == b && a < 2 && n < LIMIT).then_some((a, n))
+}
+
 /// The simulated `cameras` draw their number and their count from now on, each in the sizes it has.
 pub(super) fn watch(cameras: &[(usize, (u32, u32))]) {
+    WIDE.store(
+        cameras.iter().any(|(_, (w, _))| *w == 1920),
+        Ordering::SeqCst,
+    );
     std::thread::scope(|scope| {
         for &(at, size) in cameras {
             scope.spawn(move || {
@@ -446,8 +547,20 @@ pub(super) fn watch(cameras: &[(usize, (u32, u32))]) {
                 let info = info.fps(gst::Fraction::new(30, 1)).build().unwrap();
                 let mut encoder = gstreamer_check::Harness::new("jpegenc");
                 encoder.set_src_caps(info.to_caps().unwrap());
-                let encoded = |count| encoder.push_and_pull(drawn(&info, mark(at, count)));
-                let pictures = (0..COUNTS).map(encoded).collect::<Result<_, _>>();
+                let encoded = |count| {
+                    let frame = if tagged() {
+                        draw_pair(
+                            &info,
+                            mark(at, count % COUNTS),
+                            Some(mark(at, count / COUNTS)),
+                        )
+                    } else {
+                        drawn(&info, mark(at, count))
+                    };
+                    encoder.push_and_pull(frame)
+                };
+                let end = if tagged() { LIMIT } else { COUNTS };
+                let pictures = (0..end).map(encoded).collect::<Result<_, _>>();
                 DRAWN.lock().push((at, size, pictures.unwrap()));
             });
         }
@@ -459,7 +572,11 @@ pub(super) fn watch(cameras: &[(usize, (u32, u32))]) {
 /// The same modes with the pictures of the camera `id`, if this process watches them.
 pub(in crate::engine::tests) fn of(id: &str, recordings: &[Recording]) -> Option<Marks> {
     let drawn = DRAWN.lock();
-    let at = NAMES.iter().position(|name| id.starts_with(name))?;
+    let at = if tagged() {
+        NAMES.iter().position(|name| id == *name)?
+    } else {
+        NAMES.iter().position(|name| id.starts_with(name))?
+    };
     let length = |caps: &gst::Caps, name| caps.structure(0)?.get::<i32>(name).ok();
     let own = |(caps, units): &Recording| {
         let mut drawn = drawn.iter();

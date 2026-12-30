@@ -432,13 +432,14 @@ impl Engine {
     }
 }
 
-/// The settings that run, those the operator asked for, and those of a queued rebuild.
+/// Follow verified identity in live, accepted, recovery-only and queued settings.
 fn stored_settings(
     inner: &mut crate::engine::Inner,
 ) -> impl Iterator<Item = &mut cerastream_ipc::messages::StartParams> {
     [
         inner.current_params.as_mut(),
         inner.intent.intended.as_mut(),
+        inner.intent.trial.as_mut(),
         inner.intent.pending.as_mut().map(|r| &mut r.projection),
     ]
     .into_iter()

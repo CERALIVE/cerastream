@@ -139,6 +139,7 @@ mod platform_plan_tests;
 mod play_state;
 mod preview_encode;
 mod probe;
+mod program_clock;
 mod program_map;
 mod program_picture;
 mod rate_adapt;
@@ -385,6 +386,8 @@ pub(crate) struct Session {
     capture_suspension: Option<cerastream_ipc::events::CaptureSuspension>,
     failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy,
     automatic_failover: Option<rate_adapt::AutomaticFailover>,
+    // Bus loss belongs to this open, never to a replacement with the same ID.
+    passthrough_lost: bool,
     bitrate_unit: BitrateUnit,
     /// The encoder's real GObject bitrate property name, resolved from the HAL
     /// at build time so every bitrate write targets the property the element
@@ -467,6 +470,8 @@ pub(crate) struct Session {
     /// Realized resolution as wire `"WxH"` pixels (the [`leg_output_caps`] value,
     /// default `640x480` when unset) — `active_encode.resolution`.
     encode_resolution: String,
+    /// The size every input is built for. The encoder can go below it live.
+    canvas: (u32, u32),
     picture_shape: Option<cerastream_ipc::messages::PictureShape>,
     /// Realized framerate in fps (the leg caps, default `30.0`) —
     /// `active_encode.framerate`.
@@ -558,6 +563,7 @@ impl Session {
             capture_suspension: None,
             failover_rate_policy: cerastream_ipc::events::FailoverRatePolicy::Retime,
             automatic_failover: None,
+            passthrough_lost: false,
             encoder: Some(encoder),
             bitrate_unit: BitrateUnit::KilobitsPerSecond,
             // `identity` stands in for the encoder, and it has no `bitrate`: naming
@@ -600,6 +606,7 @@ impl Session {
             encode_codec: "h264".to_string(),
             picture_shape: None,
             encode_resolution: "640x480".to_string(),
+            canvas: (640, 480),
             encode_framerate: 30.0,
             encode_decoder: None,
             spool: None,

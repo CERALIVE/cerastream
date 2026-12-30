@@ -4,6 +4,33 @@ Supply a DNS hostname, IPv4 address or IPv6 address. The RIST transport
 adds brackets around IPv6 if needed. Supply the port separately. SRT
 continues to use its own address resolver.
 
+## Program clock
+
+[EXISTS, host only] The program clock (PCR) is on the picture's track from
+the first packet of every graph, for H.264 and H.265, encoded or passed
+through, with any sound. A receiver can take another clock track for
+another program, so it never moves.
+
+The stock mux gives the clock to the first track whose caps it knows. It
+writes no tables or clock until that track has data. Sound is often ready
+first. `engine/program_clock.rs` therefore does two things:
+
+- Right before the graph plays, it stores the picture's codec on the mux
+  pad. The graph has already fixed that codec and the pad accepts no other.
+  The mux then takes the picture's track for its clock. The picture's own
+  caps replace the stored ones.
+- Until the first picture, it writes PAT, PMT and a clock without payload
+  before early sound, at the mux's own intervals. The clock comes from the
+  timestamp the mux gave that sound. Sound is neither held back nor changed.
+  Null packets fill the group to seven.
+
+The first picture can be older than the sound already sent. Its clock would
+step back, so the engine clears that one field until the mux's clock is
+ahead. On a retained connection the last accepted clock sets the same limit.
+The mux's next tables go on counting from the ones the engine wrote.
+With sound moved earlier by its offset, the clock can step forward by about
+that offset at the first picture.
+
 ## Retained connection
 
 [EXISTS, host only] A live change can replace the MPEG-TS mux while the
@@ -16,11 +43,8 @@ A fresh connection does not inherit this history.
 offset on its first packet from the new mux. Payload advances by one,
 wrapping from 15 to 0. Adaptation-only packets hold the previous value.
 New PIDs and null packets keep their counters. Only the low four counter
-bits change in each packet, before the program tap and RAM ring. If the
-first group already contains a PAT and PMT behind early audio, the pair
-goes first without waiting for another group. Media order stays intact.
-Retries and disk replay
-use the adjusted bytes directly.
+bits change in each packet, before the program tap and RAM ring. Media
+order stays intact. Retries and disk replay use the adjusted bytes directly.
 
 `engine/mux_timeline.rs` keeps the first playing base on the shared clock.
 Each replacement adds the elapsed base difference to audio and video TIME
@@ -30,8 +54,8 @@ Each mapped segment also restores the original base time on the mux alone.
 Otherwise a missing track makes its next wake wait for the age of the
 stream a second time. A manual microphone switch selects its intended
 pad again after the PAUSED reset, before any source can start.
-Source timing, audio delay and preview stay local. Nothing fills a capture
-gap or guarantees regular PCR spacing. A new Start or incompatible graph
+Source timing, audio delay and preview stay local. After the first picture,
+nothing fills a capture gap or guarantees regular PCR spacing. A new Start or incompatible graph
 gets a fresh epoch. Reconnecting a running graph replays its original bytes;
 it does not restart that graph's clock.
 

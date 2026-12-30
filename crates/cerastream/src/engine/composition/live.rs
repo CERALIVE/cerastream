@@ -70,7 +70,12 @@ impl Engine {
         composition: CompositionConfig,
     ) -> ChangeConfigResult {
         self.admit_unclaimed(attempt_id, CutIn::Layout);
-        let result = self.live_change(attempt_id, merged, intended, composition, None);
+        let result = self
+            .live_change(attempt_id, merged, intended, composition, None)
+            .unwrap_or_else(|reason| {
+                let terminal = self.end_unrestored(attempt_id, &reason);
+                self.finish_change(&mut self.inner.lock(), attempt_id, terminal)
+            });
         self.inner.lock().stop_ledger.change.release(attempt_id);
         result
     }
@@ -84,18 +89,18 @@ impl Engine {
         intended: StartParams,
         composition: CompositionConfig,
         owner: Option<LiveOwner<'_, '_>>,
-    ) -> ChangeConfigResult {
+    ) -> Result<ChangeConfigResult, String> {
         let secondary = composition.secondary_input_id.clone();
         let terminal =
             match self.apply_live_composition(attempt_id, composition, merged, intended, owner) {
-                Ok(terminal) => terminal,
+                Ok(terminal) => Ok(terminal),
                 Err(failure) => self.settle_failure(attempt_id, failure),
             };
         let mut inner = self.inner.lock();
         if let Some(session) = inner.session.as_mut() {
             session.opening_over(&secondary, Opener::Swap);
         }
-        self.finish_change(&mut inner, attempt_id, terminal)
+        terminal.map(|terminal| self.finish_change(&mut inner, attempt_id, terminal))
     }
 
     /// The final verdict of a live change, or the failure and what it left on

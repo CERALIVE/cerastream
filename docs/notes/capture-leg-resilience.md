@@ -191,9 +191,9 @@ on its first open after a replug. With a verified attachment, Start checks
 that camera once more after a confirmed close, using only the time left
 in the same two-second probe window. Busy, moved and silent cameras do not
 get this retry. Neither do Auto, backup probes or live rebuilds.
-A live size change has a retry of its own (`CaptureProbe::Resize`): a USB camera
-now and then opens and never sends a picture, and the next open works. When the
-camera the change puts on air stayed silent for its whole two-second window, the
+A live size change that the [running encoder](../agents/picture.md) cannot make has a
+retry of its own (`CaptureProbe::Resize`): a USB camera now and then opens and never
+sends a picture, and the next open works. When the camera the change puts on air stayed silent for its whole two-second window, the
 change opens it once more, for up to two more seconds, before it rolls back. The
 main camera of a picture-in-picture layout gets it too. Any Stop, or the camera
 leaving its USB port, ends that wait at once. No other refusal gets it, nor do
@@ -227,6 +227,8 @@ like every rollback, is never refused.
 A trial that starts without a camera where the old program showed one
 fails with `no_camera` and rolls back. If the last selected camera drops
 and the trial carries standby, keep that graph and its camera return path.
+When a verified camera returns under a different device number, the trial's
+main and inset follow their identities without promoting the trial to accepted settings.
 Report `picture_unconfirmed_live` without saving the trial size. The
 rollback itself can restore the previous settings on black.
 An unplugged USB camera takes its own microphone along:
@@ -1324,7 +1326,9 @@ camera returns first, `StreamCameras::opened` follows it instead.
 A third camera covers until either eligible layout camera has been
 stable for three seconds. A main camera that reopened only at a backup
 size does not block the inset. Neither return replaces a working layout
-member with another single shot. A manual switch cancels that return.
+member with another single shot. Switch to the inset makes it main and keeps the
+previous main as the returning inset, just like Apply. Reaffirming the
+current main, picking a third camera or a test picture cancels the return.
 While a switching graph covers the pair, keep the selector stamps and
 program picture count active. After each cut, supervision or Apply checks
 the new selection against its own cut before saving the single shot.
@@ -1348,12 +1352,12 @@ retained layout place. Only the resume request needs its current device ID.
 The operator's automatic setting remains null. Resume waits for the main
 camera and any rejoined inset to be stable for 3000 ms each. If the inset
 fails during that launch, a front-only picture does not prove the layout.
-After retirement the same second attempt normally reserved for black runs
-a switching graph with the main camera instead. It keeps the layout in
-intent and can prove only the camera on air. Other resume failures take
-the safe harbor and are
-followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
-published and the session stays suspended on the secondary.
+After retirement, try the surviving camera on its own. If that fails, use
+only the remaining fallback time for black with both camera routes retained.
+Count a failed return once whether the main or inset survives, including a
+fallback to standby. After three failures, name the on-air source in one
+notice and wait for 30 stable seconds
+before trying again. A successful return resets the count.
 Losing only the SECONDARY still degrades it alone and now
 reports `degraded`, not `normal` (a matrix finding).
 
@@ -1660,10 +1664,8 @@ Keep Output no longer cancels that rebuild. If it succeeds, the lower mode can
 still take effect. The reload does not discard a queued restore or safe-harbor
 transition, or the one-shot backup recovery already queued after a failed
 restore. A Restore that fails after teardown admission still follows the
-existing fallback. If Keep Output takes effect before the backup recovery is
-queued and Restore fails into camera-free safe harbor, the stream can remain
-on black standby until the operator switches back to Adapt or stops and
-starts the stream.
+existing fallback. Keep Output permits recovery of the last working backup
+at its existing rate even if the policy changed before recovery was queued.
 `change-config` merges onto intent and stores the policy only after an applied
 transaction. Composition reports the stored policy and never adapts: its fixed
 pair has no ranked backup pool.
@@ -1701,9 +1703,9 @@ during that window), then streams the second camera full-frame. The main
 source reclaims PiP after it is back and stable. A same-codec
 passthrough session that loses its camera switches to a black transcode session
 and returns to passthrough once the same camera has been stable for three
-seconds. Both are bounded (three attempts, then the fallback stays with a single
-notice), both leave your saved configuration untouched, and neither is reported
-as a config change. A backup camera that cannot match the session's resolution
+seconds. Passthrough stops after three failed returns. A layout instead
+waits for 30 stable seconds. Neither changes saved settings or reports a
+config change. A backup camera that cannot match the session's resolution
 or frame rate now opens at the best mode it really has and is retimed into the
 stream, and status tells you so (`active_source`, `retime`). If you would rather
 the stream follow the backup's real mode, set `failover_rate_policy: "adapt"`;

@@ -88,7 +88,7 @@ impl Gateway {
     fn publishing_media(media: Media) -> Self {
         gst::init().unwrap();
         // The same software decoder here and in CI.
-        for factory in ["nvh264dec", "vulkanh264dec", "vah264dec"] {
+        for factory in ["nvh264dec", "vulkanh264dec", "vah264dec", "avdec_h264"] {
             if let Some(factory) = gst::ElementFactory::find(factory) {
                 factory.set_rank(gst::Rank::NONE);
             }
@@ -1164,10 +1164,27 @@ async fn sound_nobody_can_decode_never_takes_the_picture() {
         return;
     }
     let gateway = Gateway::publishing();
-    let decoder = gst::ElementFactory::find("opusdec").unwrap();
-    decoder.set_rank(gst::Rank::NONE);
+    // The generic input autoplugs a decoder. With libav installed, disabling
+    // opusdec alone can leave a second working decoder in this child process.
+    let opus = gst::Caps::builder("audio/x-opus").build();
+    let decoders = || {
+        gst::ElementFactory::factories_with_type(
+            gst::ElementFactoryType::DECODER,
+            gst::Rank::MARGINAL,
+        )
+        .into_iter()
+        .filter(|factory| factory.can_sink_any_caps(&opus))
+        .collect::<Vec<_>>()
+    };
+    let available = decoders();
+    assert!(available.iter().any(|factory| factory.name() == "opusdec"));
+    for factory in available {
+        factory.set_rank(gst::Rank::NONE);
+    }
+    assert!(decoders().is_empty());
     let program = Program::start(&gateway).await;
     program.wait_for_sound(Sound::Silence, "the sound cannot be decoded");
+    program.hears_only(Sound::Silence, "no Opus decoder is available");
     let unit = program.unit();
     // Longer than a loss takes, counted in the frames that would be missing.
     for _ in 0..90 {

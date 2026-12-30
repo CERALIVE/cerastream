@@ -607,6 +607,116 @@ async fn a_rollback_without_its_composition_primary_streams_the_secondary() {
     assert_eq!(intended.composition, composed.composition);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_failed_inset_launches_back_off_on_the_surviving_main() {
+    let mut pair = params();
+    pair.input_id = Some("primary".into());
+    pair.composition = Some(
+        serde_json::from_value(serde_json::json!({
+            "secondary_input_id":"secondary", "layout":"pip-top-right"
+        }))
+        .unwrap(),
+    );
+    let (engine, _, mut rx) = streaming_with(vec![Plan::healthy()], pair.clone()).await;
+    let builds = AtomicUsize::new(0);
+    let healthy = healthy_session_factory();
+    engine.set_test_session_factory(Arc::new(move || {
+        if builds.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            Err(composition_capture_unavailable(
+                "secondary",
+                CaptureCause::SourceChanged,
+            ))
+        } else {
+            let mut survivor = healthy()?;
+            survivor.active = "primary".into();
+            Ok(survivor)
+        }
+    }));
+    let mut counts = Vec::new();
+    for _ in 0..3 {
+        request(&engine, TransitionKind::Resume, pair.clone());
+        assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+        wait_for_recovery_job(&engine).await;
+        let inner = engine.inner.lock();
+        assert_eq!(inner.state, StreamState::Streaming);
+        assert_eq!(
+            inner.current_params.as_ref().unwrap().input_id.as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
+            inner.intent.projection_kind(),
+            Some(TransitionKind::Suspend)
+        );
+        counts.push(inner.intent.resume_attempts);
+    }
+    let notices: Vec<_> = events(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Error {
+                reason: Some(reason),
+                ..
+            } if reason.starts_with("composition resume failed") => Some(reason),
+            _ => None,
+        })
+        .collect();
+    engine.stop(None).await.unwrap();
+    assert_eq!(counts, [1, 2, 3]);
+    assert_eq!(
+        notices,
+        ["composition resume failed; streaming the main camera"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_layout_return_uses_the_survivor_then_standby_if_it_also_fails() {
+    for lost in ["primary", "secondary"] {
+        let mut pair = params();
+        pair.input_id = Some("primary".into());
+        pair.composition = Some(
+            serde_json::from_value(serde_json::json!({
+                "secondary_input_id":"secondary", "layout":"pip-top-right"
+            }))
+            .unwrap(),
+        );
+        let (engine, _, _) = streaming_with(vec![Plan::healthy()], pair.clone()).await;
+        let builds = AtomicUsize::new(0);
+        let healthy = healthy_session_factory();
+        engine.set_test_session_factory(Arc::new(move || {
+            match builds.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(composition_capture_unavailable(
+                    lost,
+                    CaptureCause::SourceChanged,
+                )),
+                1 if lost == "secondary" => Err(EngineError::Internal("main also failed".into())),
+                _ => healthy(),
+            }
+        }));
+        request(&engine, TransitionKind::Resume, pair.clone());
+        assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+        wait_for_recovery_job(&engine).await;
+        {
+            let inner = engine.inner.lock();
+            assert_eq!(inner.state, StreamState::Streaming);
+            assert_eq!(inner.intent.intended.as_ref(), Some(&pair));
+            let running = inner.current_params.as_ref().unwrap();
+            assert!(running.composition.is_none());
+            assert_eq!(
+                running.input_id.as_deref(),
+                Some(if lost == "primary" {
+                    "secondary"
+                } else {
+                    "primary"
+                })
+            );
+            assert_eq!(
+                inner.intent.projection_kind(),
+                Some(TransitionKind::Suspend)
+            );
+        }
+        engine.stop(None).await.unwrap();
+    }
+}
+
 /// Safe harbor runs the test pattern, which has no default size of its own: a
 /// camera stream that encoded its source default must keep that size on black
 /// standby rather than drop to the test pattern's 640x480.

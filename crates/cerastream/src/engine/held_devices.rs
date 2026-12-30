@@ -47,7 +47,7 @@ use super::capture_resilience::StartOrigin;
 use super::composition::composition_capture_unavailable;
 use super::devices::{capture_video_devices, map_devices_except};
 use super::intent::Suspension;
-use super::kept_link::KeptLink;
+use super::kept_link::{KeptLink, KnownUplink};
 use super::mic_routes::CameraKeys;
 use super::small_backup::RunningGeometry;
 use super::stream_cameras::{Picks, Place, StreamCameras};
@@ -187,6 +187,8 @@ pub(super) struct Rebuild {
     pub(super) followed: Option<String>,
     /// The change asks for another resolution.
     pub(super) resized: bool,
+    /// It asks for nothing else.
+    pub(super) size_only: bool,
     /// Actual route before a live output edit, never inferred from saved policy.
     pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
@@ -208,6 +210,8 @@ pub(super) struct Rebuild {
     /// The stream's connection, between the graph that had it and the next one. `None` if
     /// every graph of this change connects anew.
     pub(super) link: Option<KeptLink>,
+    /// Decides what a graph does without that connection.
+    pub(super) uplink: KnownUplink,
 }
 
 /// Which camera each ID of a stream means. An ID is the number the camera had first, and
@@ -375,7 +379,7 @@ impl Inner {
 
     /// The graph being built has one camera on air in place of another one, not of a layout.
     pub(super) fn stands_in_for_one_camera(&self) -> bool {
-        let intended = self.intent.intended.as_ref();
+        let intended = self.recovery_params();
         self.rebuild.stands_in && intended.is_none_or(|own| own.composition.is_none())
     }
 

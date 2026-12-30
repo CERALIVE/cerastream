@@ -1,8 +1,7 @@
 //! What a failed live composition change left on the graph, and the one place
 //! that turns it into the change's verdict. Only a graph never changed, or one
 //! whose every touched link and property was proven put back, reads `reverted`
-//! and keeps streaming; anything else ends the stream, unless a Stop's verdict
-//! already owns the end.
+//! in place. A damaged graph must be retired before any proven replacement.
 use std::panic::AssertUnwindSafe;
 
 use cerastream_ipc::error::EngineError;
@@ -41,7 +40,7 @@ pub(in crate::engine) struct ChangeFailure {
 impl ChangeFailure {
     /// `reverted`, decided in the caller's `inner` hold, for a graph never
     /// changed or proven restored (a verdict already final, a Stop's, stands);
-    /// otherwise the failure itself, whose stream must end.
+    /// otherwise the failure itself, whose graph cannot stay on air.
     pub(in crate::engine) fn revert(
         self,
         inner: &mut Inner,
@@ -65,7 +64,7 @@ impl ChangeFailure {
         }
     }
 
-    /// Why the stream ends: the reason the graph was not put back.
+    /// Why the graph was not put back.
     fn end_reason(self) -> String {
         match self.restoration {
             Restoration::NotRestored(why) => why,
@@ -104,15 +103,13 @@ pub(in crate::engine) fn write_back(
 }
 
 impl Engine {
-    /// The verdict of a failed live change, decided outside any `inner` hold of
-    /// the caller: [`ChangeFailure::revert`] in a hold of its own, else the
-    /// stream ends.
+    /// Leave an unsuccessful undo undecided for the lifecycle owner.
     pub(in crate::engine) fn settle_failure(
         &self,
         attempt: &str,
         failure: ChangeFailure,
-    ) -> Terminal {
+    ) -> Result<Terminal, String> {
         let reverted = failure.revert(&mut self.inner.lock(), attempt);
-        reverted.unwrap_or_else(|failure| self.end_unrestored(attempt, &failure.end_reason()))
+        reverted.map_err(ChangeFailure::end_reason)
     }
 }

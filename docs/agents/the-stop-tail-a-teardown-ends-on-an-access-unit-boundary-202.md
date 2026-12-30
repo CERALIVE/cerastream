@@ -15,7 +15,16 @@ landed on, and each now has a BOUNDED drain in front of it
 |---|---|---|---|
 | 1 | `set_state(Null)` sent **no EOS**, so `mpegtsmux` never flushed its final packet | push EOS into the graph, wait for the program appsink to report EOS | `DRAIN_EOS_MS` = 600 |
 | 2 | `ring.close()` made the egress worker leave `next_unsent` at once, abandoning the queue | wait for the ring backlog to reach 0 | `DRAIN_RING_MS` = 150 |
-| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 | `DRAIN_SEND_BUFFER_MS` = 300 |
+| 3 | `transport.stop()` closed the socket under libsrt's LIVE-mode `SRTO_LINGER = {0,0}` | poll `SRTO_SNDDATA` to 0 and allow negotiated receiver playout within the same budget | `DRAIN_SEND_BUFFER_MS` = 300 |
+
+A peer can acknowledge packets before its timestamp-based delivery queue
+releases them to the listener. Stage 3 allows the negotiated send-side
+playout delay and ACK drain concurrently. A longer holdback still hits the
+same 300 ms ceiling. Neither observation proves the last byte was read.
+
+When replacing a layout, end the picture at the compositor output and
+sound at the program outputs. A missing camera cannot be relied on to
+forward EOS. The same stage 1 timeout still applies.
 
 A live change that goes on with the same connection skips stage 3: nothing is closed, so
 nothing is discarded. See
@@ -77,9 +86,10 @@ socket timeout. Quarantine revokes the exception. See the [IPC contract](../adr/
   it would tell the queues in front of it, and `queue` then drops a query without
   answering it. A decoder that asked would wait for good, and hold up its close and
   NULL. Events are therefore dropped like data: GStreamer sends a refused one again
-  ahead of the next buffer, before any buffer probe. Every other Stop, and every live
-  change, keeps the EOS at the sources. A change goes on with the same stream, so its
-  viewers still get the pictures that wait; on SRT its drain still runs to the ceiling.
+  ahead of the next buffer, before any buffer probe. A live layout replacement
+  also cuts at the program outputs, even for a healthy rate change. Waiting
+  upstream pictures and audio can be lost. Work already downstream still drains.
+  Other live changes keep EOS at the sources.
 - **Video and audio failures are alternatives of ONE defect.** The cut lands in
   whichever elementary stream owned the final partial packet, so a run shows
   either a video `corrupt input packet` or an AAC `Input buffer exhausted`, never

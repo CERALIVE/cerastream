@@ -516,6 +516,21 @@ impl Transport for SrtTransport {
         handle.send(payload)
     }
 
+    fn peer_playout_delay(&self) -> Duration {
+        let handle = self.state.read().clone();
+        match handle.as_deref() {
+            Some(SrtHandle::Live { socket, .. }) => {
+                // SAFETY: the owned handle keeps this socket open across the read.
+                let perf = unsafe { srt::bstats(*socket) };
+                perf.ok()
+                    .and_then(|p| u64::try_from(p.msSndTsbPdDelay).ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or_default()
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
     fn stats(&self) -> Result<TransportStats, TransportError> {
         // Same discipline as send: keep an owning clone alive across the bstats /
         // snd_data FFI, so a concurrent stop()/start() cannot close the socket

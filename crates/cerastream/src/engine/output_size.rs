@@ -28,7 +28,7 @@ pub(crate) fn pixels(value: &str) -> Option<Size> {
     .then_some(size)
 }
 
-fn wire((w, h): Size) -> String {
+pub(super) fn wire((w, h): Size) -> String {
     format!("{w}x{h}")
 }
 
@@ -88,6 +88,12 @@ pub(super) fn fit_inside((w, h): Size, feed: Size) -> Size {
     } else {
         (long, short)
     }
+}
+
+/// Whether a picture made for `canvas` fills `size` when it is only scaled down.
+pub(super) fn shrinks_to(canvas: Size, size: Size) -> bool {
+    let ((w, h), (x, y)) = (landscape(size), landscape(canvas));
+    w <= x && h <= y && fit_inside((w, h), canvas) == size
 }
 
 fn compute(shape: PictureShape, (w, h): Size, feed: Option<Size>) -> Result<Size, EngineError> {

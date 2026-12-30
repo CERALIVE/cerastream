@@ -26,6 +26,26 @@ fn picture_shape_locked_output_is_not_the_camera_mode() {
 }
 
 #[test]
+fn a_picture_shrinks_only_into_a_size_of_its_own_shape() {
+    let (wide, tall) = ((1920, 1080), (1080, 1920));
+    for (canvas, size, fills) in [
+        (wide, wide, true),
+        (wide, (1280, 720), true),
+        (wide, (852, 480), true),
+        (tall, (720, 1280), true),
+        (wide, (720, 1280), false),
+        (wide, (640, 480), false),
+        ((1280, 720), wide, false),
+    ] {
+        assert_eq!(
+            crate::engine::output_size::shrinks_to(canvas, size),
+            fills,
+            "{canvas:?} to {size:?}"
+        );
+    }
+}
+
+#[test]
 fn picture_shape_rejects_unknown_or_inconsistent_requests() {
     let mut wire = serde_json::to_value(race_start_params()).unwrap();
     wire["picture_shape"] = json!("diagonal");

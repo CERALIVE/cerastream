@@ -127,13 +127,47 @@ fn change_result(attempt: &str, terminal: Terminal, inner: &Inner) -> ChangeConf
 }
 
 impl Engine {
+    /// The caller holds lifecycle custody again after a failed inset undo.
+    pub(super) async fn recover_layout(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+        generation: u64,
+        target: Option<crate::engine::change_policy::KnownGoodTarget>,
+        deadlines: ChangeDeadlines,
+    ) -> ChangeConfigResult {
+        if let Some(stopped) = self.change_stopped(attempt_id) {
+            return stopped;
+        }
+        let safe = {
+            let inner = self.inner.lock();
+            inner.counter == generation && !inner.quarantined() && !inner.intent.unconfirmed
+        };
+        if safe && target.is_some() {
+            return self
+                .rollback(
+                    attempt_id,
+                    reason,
+                    deadlines,
+                    Rollback {
+                        target,
+                        primary: None,
+                    },
+                    None,
+                )
+                .await;
+        }
+        let terminal = self.end_unrestored(attempt_id, reason);
+        self.finish_change(&mut self.inner.lock(), attempt_id, terminal)
+    }
+
     pub(super) fn keep_original(
         &self,
         inner: &mut Inner,
         attempt: &str,
         route: Option<&super::recovery::Route>,
+        reason: &str,
     ) -> ChangeConfigResult {
-        let reason = crate::engine::change_policy::REASON_NO_CAMERA;
         if inner.intent.unconfirmed {
             return self.unconfirmed_live(inner, attempt, route, reason);
         }
@@ -170,8 +204,12 @@ impl Engine {
         );
         if result != Terminal::stopped() {
             self.known_good.lock().forget_candidate();
-            inner.intent.unconfirmed = true;
-            inner.intent.projection_diverged = true;
+            // Keeping the original graph must not replace its full layout with
+            // a temporary stand-in. Only a new graph owns a new trial.
+            if cause != crate::engine::change_policy::REASON_NO_CAMERA || !inner.intent.unconfirmed
+            {
+                inner.remember_trial();
+            }
             if let Some(route) = route {
                 route.settle(inner, None);
             }

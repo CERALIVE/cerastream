@@ -32,7 +32,7 @@ Require fresh proof per cut. Either eligible member beats a spare after dwell.
 Main alone never proves both. Separate proof from intent. Stop and black
 prove nothing. Check formats on air even after layout removal, not on idle spares.
 Prove passthrough; time each USB attachment. Auto tracks place. Picking the
-inset while suspended swaps roles; Switch cancels return. Keep a lost inset
+inset while suspended swaps roles on Apply or Switch. Keep a lost inset
 rejoinable on Apply. Report it degraded, not main absent.
 Persist applied live controls for Apply, rollback and recovery, never
 echoed requests or standby clamps.

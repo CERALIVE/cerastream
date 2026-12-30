@@ -28,6 +28,9 @@ use serde_json::Value;
 
 /// The sequences each test runs.
 const SEQUENCES: u64 = 2;
+
+#[path = "receiver/layout.rs"]
+mod receiver_layout;
 /// What happens in one sequence, before every camera is back.
 const STEPS: usize = 24;
 /// The tests that run sequences. Each has numbers of its own.
@@ -169,11 +172,16 @@ impl Stage {
     }
 
     async fn start_with(cameras: usize, set: Set, adapts: bool) -> Self {
+        Self::routed(cameras, set, adapts, None).await
+    }
+    async fn routed(cameras: usize, set: Set, adapts: bool, port: Option<u16>) -> Self {
         GONE.lock().clear();
         AT_OPEN.lock().clear();
         let fixture = Fixture::new();
         let mut engine = fixture.routed_engine(AudioBackend::Alsa);
-        fixture.set_transport(&mut engine, Arc::new(StubTransport));
+        if port.is_none() {
+            fixture.set_transport(&mut engine, Arc::new(StubTransport));
+        }
         let engine = Arc::new(engine);
         let trial = ElementSpec::new("compositor");
         READY_TRIAL_SPEC
@@ -199,17 +207,24 @@ impl Stage {
             _fixture: fixture,
         };
         stage.list();
-        stage.launch().await;
+        stage.launch_to(port).await;
         stage
     }
 
     async fn launch(&mut self) {
+        self.launch_to(None).await;
+    }
+    async fn launch_to(&mut self, port: Option<u16>) {
         let mut choice = json!({
             "pipeline": self.set.encoder,
             "input_id": self.cameras[self.set.chosen].id,
             "framerate": self.set.rate,
             "failover_rate_policy": if self.adapts { "adapt" } else { "retime" },
         });
+        if let Some(port) = port {
+            choice["srt"] = json!({"host":"127.0.0.1","port":port,"latency_ms":200});
+            choice["audio"] = json!({"mode":"default","codec":"aac"});
+        }
         if self.set.layout {
             choice["composition"] = layout()["composition"].clone();
         }
@@ -1595,6 +1610,58 @@ async fn returns(mut stage: Stage) {
     stage.settle().await.unwrap();
     assert_eq!(stage.engine.inner.lock().current_stream(), Some(stream));
     stage.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_only_layout_follows_the_verified_main_under_its_new_number() {
+    if !isolated() {
+        return;
+    }
+    set_up(HD, 30);
+    let mut stage = layout_beside(2).await;
+    {
+        let mut inner = stage.engine.inner.lock();
+        inner.remember_trial();
+        inner
+            .intent
+            .intended
+            .as_mut()
+            .unwrap()
+            .composition
+            .as_mut()
+            .unwrap()
+            .layout = serde_json::from_value(json!("pip-bottom-left")).unwrap();
+    }
+    stage.unplug(MAIN);
+    stage.settle().await.unwrap();
+    stage.plug_in(MAIN, true);
+    assert!(matrix::pad(&stage.engine, "front-2").is_some());
+    {
+        let inner = stage.engine.inner.lock();
+        let live = inner.recovery_params().unwrap();
+        assert_eq!(live.input_id.as_deref(), Some("front-2"));
+        assert_eq!(
+            live.composition.as_ref().unwrap().secondary_input_id,
+            "rear"
+        );
+        let accepted = inner
+            .intent
+            .intended
+            .as_ref()
+            .unwrap()
+            .composition
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(accepted.layout).unwrap(),
+            json!("pip-bottom-left")
+        );
+        assert_eq!(
+            serde_json::to_value(live.composition.as_ref().unwrap().layout).unwrap(),
+            json!("pip-top-right")
+        );
+    }
+    returns(stage).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

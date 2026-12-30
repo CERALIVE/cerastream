@@ -309,6 +309,12 @@ pub trait Transport: Send + Sync {
     /// transport-blind. Returns bytes accepted.
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError>;
 
+    /// Negotiated receiver holdback after an accepted packet, if known.
+    /// Used only to drain a stream at Stop, never to delay reconnects.
+    fn peer_playout_delay(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     /// Snapshot congestion signals for the controller. Cheap + non-blocking.
     /// Called every 20 ms; `Err` means "skip this tick".
     fn stats(&self) -> Result<TransportStats, TransportError>;

@@ -118,15 +118,135 @@ fn pid(bytes: &[u8]) -> u16 {
     u16::from_be_bytes([bytes[0], bytes[1]]) & 0x1fff
 }
 
-fn first_tables(bytes: &[u8], audio: u16, opus: bool) {
-    let section = |packet: &[u8]| {
-        let start = if packet[3] & 32 != 0 {
-            5 + usize::from(packet[4])
-        } else {
-            4
-        };
-        start + 1 + usize::from(packet[start])
+fn section(packet: &[u8]) -> usize {
+    let start = if packet[3] & 32 != 0 {
+        5 + usize::from(packet[4])
+    } else {
+        4
     };
+    start + 1 + usize::from(packet[start])
+}
+
+/// Read the program as a receiver does, from its first packet. Its clock is on the picture's
+/// track in every map and in every packet that carries one. It runs before any sound and
+/// never steps back.
+fn clock_fault(bytes: &[u8]) -> Option<String> {
+    let mut mapped = false;
+    let mut last = None;
+    for (at, packet) in bytes.as_chunks::<188>().0.iter().enumerate() {
+        let id = pid(&packet[1..]);
+        if id == 32 {
+            let carrier = pid(&packet[section(packet) + 8..]);
+            if carrier != 65 {
+                return Some(format!("map at {at} names PID {carrier} as the clock"));
+            }
+            mapped = true;
+        }
+        if packet[3] & 32 != 0 && packet[4] >= 7 && packet[5] & 16 != 0 {
+            let mut stamp = [0; 8];
+            stamp[2..].copy_from_slice(&packet[6..12]);
+            let stamp = u64::from_be_bytes(stamp);
+            let clock = (stamp >> 15) * 300 + (stamp & 511);
+            if id != 65 || !mapped {
+                return Some(format!("clock at {at} on PID {id}, mapped={mapped}"));
+            }
+            if let Some(old) = last.replace(clock).filter(|old| clock <= *old) {
+                return Some(format!("clock at {at} went from {old} to {clock}"));
+            }
+        }
+        if (66..70).contains(&id) && last.is_none() {
+            return Some(format!("sound at {at} before the clock"));
+        }
+    }
+    last.is_none().then(|| "no clock".into())
+}
+
+/// The check above has to see a clock that is late, on another track, or behind.
+#[test]
+fn a_displaced_clock_is_a_fault() {
+    let packet = |id: u8, clock: Option<u64>| {
+        let mut ts = [0xff; 188];
+        ts[..4].copy_from_slice(&[0x47, 0, id, 0x10]);
+        if let Some(clock) = clock {
+            ts[3..6].copy_from_slice(&[0x20, 183, 0x10]);
+            ts[6..12].copy_from_slice(&((clock << 15) | 0x7e00).to_be_bytes()[2..]);
+        }
+        ts
+    };
+    let map = |carrier: u8| {
+        let mut ts = packet(32, None);
+        ts[4..14].copy_from_slice(&[0, 2, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0xe0]);
+        ts[14] = carrier;
+        ts
+    };
+    let (sound, video) = (packet(66, None), |clock| packet(65, Some(clock)));
+    let fault = |packets: &[[u8; 188]]| clock_fault(packets.as_flattened());
+    assert_eq!(fault(&[map(65), video(9), sound, sound, video(10)]), None);
+    for wrong in [
+        // The same packets, with only the clock one or two sounds later.
+        [map(65), sound, video(9), sound, video(10)],
+        [map(65), sound, sound, video(9), video(10)],
+        [map(66), video(9), sound, sound, video(10)],
+        [map(65), video(9), sound, sound, video(9)],
+        [map(65), video(9), sound, sound, video(8)],
+        [map(65), video(9), sound, sound, packet(66, Some(10))],
+        [video(9), map(65), sound, sound, video(10)],
+    ] {
+        assert!(fault(&wrong).is_some());
+    }
+}
+
+/// Whether `output` is `input`, a packet from the mux, as it may go out. A map can be
+/// completed in its stuffing. A table after an added one gets the next counter. A clock that
+/// would step back can be left out.
+fn passed(input: &[u8; 188], output: &[u8; 188], renumbered: bool) -> bool {
+    let id = pid(&input[1..]);
+    let mut same = *input;
+    if renumbered && matches!(id, 0 | 32) {
+        same[3] = (input[3] & 0xf0) | (output[3] & 15);
+    }
+    if id == 65 && input[3] & 32 != 0 && input[4] >= 7 && input[5] & 16 != 0 && output[5] & 16 == 0
+    {
+        same[5] &= !16;
+        same[6..12].fill(0xff);
+    }
+    if same == *output {
+        return true;
+    }
+    let header = |packet: &[u8; 188]| 6 + usize::from(packet[4]);
+    id == 32
+        && same[..4] == output[..4]
+        && header(input) > header(output)
+        && input[header(input) + 3..header(input) + 12]
+            == output[header(output) + 3..header(output) + 12]
+}
+
+/// Everything the mux wrote goes out once and in order. Count what the engine put between it:
+/// tables, a clock without a picture, or filler. No track's counter shows a loss.
+fn added(native: &[u8], bytes: &[u8]) -> usize {
+    let mut muxed = native.as_chunks::<188>().0.iter().peekable();
+    let mut counters = std::collections::BTreeMap::new();
+    let mut added = 0;
+    for output in bytes.as_chunks::<188>().0 {
+        let id = pid(&output[1..]);
+        let (payload, counter) = ((output[3] >> 4) & 1, output[3] & 15);
+        if let Some(old) = counters.insert(id, counter).filter(|_| id != 0x1fff) {
+            assert_eq!(counter, (old + payload) & 15, "PID {id}");
+        }
+        if muxed
+            .next_if(|input| passed(input, output, added > 0))
+            .is_some()
+        {
+            continue;
+        }
+        let clock = id == 65 && output[3] & 0x30 == 0x20 && output[4..6] == [183, 16];
+        assert!(clock || matches!(id, 0 | 32 | 0x1fff), "lost or changed");
+        added += 1;
+    }
+    added
+}
+
+fn first_tables(bytes: &[u8], audio: u16, opus: bool) {
     let (packets, tail) = bytes.as_chunks::<188>();
     assert!(tail.is_empty());
     let pat = packets.iter().find(|p| pid(&p[1..]) == 0).unwrap();
@@ -154,7 +274,7 @@ fn first_tables(bytes: &[u8], audio: u16, opus: bool) {
         assert_eq!(residue, 0, "PMT CRC");
         tracks.sort_unstable_by_key(|t| t.1);
         assert_eq!(tracks, expected, "first PMT");
-        assert!(expected.iter().any(|t| t.1 == pid(&pmt[8..])));
+        assert_eq!(pid(&pmt[8..]), 65, "clock carrier");
         if opus {
             assert!(pmt[..end]
                 .windows(10)
@@ -193,23 +313,27 @@ async fn opening(order: Opening) {
     engine.stop(None).await.unwrap();
     let bytes = film.bytes.lock();
     let native = film.native.lock();
-    assert!(native.len() >= bytes.len());
-    for (input, output) in native
-        .as_chunks::<188>()
-        .0
-        .iter()
-        .zip(bytes.as_chunks::<188>().0)
-    {
-        if input != output {
-            assert_eq!(pid(&input[1..]), 32);
-            assert_eq!(&input[..4], &output[..4]);
-            let header = |packet: &[u8]| 6 + usize::from(packet[4]);
-            assert!(header(input) > header(output));
-            assert_eq!(
-                &input[header(input) + 3..header(input) + 12],
-                &output[header(output) + 3..header(output) + 12]
-            );
+    assert_eq!(clock_fault(&bytes), None);
+    let added = added(&native, &bytes);
+    match order {
+        Opening::LateVideo => {
+            assert!(added > 0);
+            // Sixteen sounds reached the mux before the first raw picture was let through.
+            // At most four can still wait there when that picture arrives.
+            let packets = bytes.as_chunks::<188>().0;
+            let picture = packets
+                .iter()
+                .position(|p| pid(&p[1..]) == 65 && p[3] & 16 != 0)
+                .unwrap();
+            let early = packets[..picture]
+                .iter()
+                .filter(|p| pid(&p[1..]) == 66 && p[1] & 64 != 0)
+                .count();
+            assert!(early >= 12, "only {early} sounds before the picture");
         }
+        // Its two seconds only delay the sound. Nothing holds it back for the picture.
+        Opening::DelayedClock => {}
+        _ => assert_eq!(added, 0),
     }
     first_tables(
         &bytes,
@@ -373,4 +497,8 @@ async fn both_tracks_stay_mapped_on_black_reconnect_and_camera_return() {
     let back = film.bytes.lock().len();
     next_tables(&record, &film, back).await;
     engine.stop(None).await.unwrap();
+}
+
+pub(in crate::engine) fn received_aac(bytes: &[u8]) {
+    first_tables(bytes, 1, false);
 }

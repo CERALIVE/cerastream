@@ -43,10 +43,9 @@
 //! - **gate failure → safe harbor**: the projection failed (build, connect,
 //!   the PLAYING wait, or the outcome gate). The failed candidate is retired
 //!   FIRST (a committed-but-ungated session still holds a live pipeline), then
-//!   ONE attempt with the main camera if the returning layout lost its inset,
-//!   otherwise [`super::intent::standby_only_projection`] — a transcode
-//!   session with no capture leg and the standby leg forced active, the same
-//!   encode/transport params as `intended`.
+//!   prefer the surviving layout member or the pre-adaptation output. A failed
+//!   camera fallback can use its remaining budget for a device-free selector.
+//!   A test-pattern harbor needs a separate recovery tick.
 //! - **cancelled**: an operator `stop` set the cancellation flag before the
 //!   NEXT phase boundary. Anything already committed is retired through the
 //!   NORMAL retained-retirement path (`Engine::retire_session` +
@@ -264,6 +263,11 @@ async fn attempt_and_gate(
             if let Some(inset) = missing {
                 return Err(super::composition::secondary_unavailable(inset));
             }
+            if inner.rebuild.device_free {
+                if let Some(session) = inner.session.as_mut() {
+                    engine.spawn_audio(session);
+                }
+            }
             settle(inner, outcome);
             Ok(())
         })
@@ -284,7 +288,8 @@ async fn attempt_and_gate(
 /// other transaction's teardown goes through. A clean exit returns the deadline
 /// so a terminal restore spends only the remaining teardown time.
 async fn retire_and_wait(engine: &Engine, deadlines: ChangeDeadlines) -> Option<Instant> {
-    let deadline = Instant::now() + deadlines.teardown();
+    let due = std::time::Instant::now() + deadlines.teardown();
+    let deadline = engine.inner.lock().rebuild.limit(due).into();
     engine.known_good.lock().forget_candidate();
     engine.retire_session();
     engine
@@ -355,7 +360,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     }
     engine.see_now();
     // A stop() may have won the lifecycle race while we waited for it.
-    let on_air = {
+    let (on_air, passthrough_cover) = {
         let mut inner = engine.inner.lock();
         if inner.state != StreamState::Streaming
             || inner.counter != request.generation
@@ -382,8 +387,20 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         let mut rebuild = super::held_devices::Rebuild::replacing(&inner);
         rebuild.picked.clear();
         let suspends = request.kind == TransitionKind::Suspend;
-        let intended = inner.intent.intended.as_ref();
+        let intended = inner.recovery_params();
         let layout = intended.is_some_and(|own| own.composition.is_some());
+        let passthrough_cover = inner
+            .current_params
+            .as_ref()
+            .filter(|_| {
+                request.kind == TransitionKind::Resume
+                    && !layout
+                    && session.active != super::STANDBY_LEG_ID
+                    // The returning camera cannot cover its own loss.
+                    && !session.cameras.is_pick(&session.active)
+                    && session.rebind.is_some()
+            })
+            .cloned();
         rebuild.stands_in = suspends || request.kind == TransitionKind::Adapt;
         rebuild.adapted = request.kind == TransitionKind::Adapt;
         rebuild.suspends_passthrough = suspends && !layout;
@@ -403,10 +420,11 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         inner.intent.route_reserved = true;
         inner.rebuild_cameras = held;
         inner.rebuild = rebuild;
-        inner
+        let on_air = inner
             .adapted_backup()
             .filter(|p| p.locked_size.is_some())
-            .cloned()
+            .cloned();
+        (on_air, passthrough_cover)
     };
     let deadlines = *engine.change_deadlines.lock();
     let since_ms = engine.now_ms();
@@ -436,11 +454,12 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
+    let adapting = request.is_quality_adaptation();
     let mut projection = request.projection;
     let require_passthrough = {
         // Lifecycle still owns the same stream; retirement closed live graph writes.
         let inner = engine.inner.lock();
-        inner.intent.intended.as_ref().is_some_and(|intended| {
+        inner.recovery_params().is_some_and(|intended| {
             copy_live_controls(intended, &mut projection);
             projection.audio.clone_from(&intended.audio);
             request.kind == TransitionKind::Resume
@@ -451,6 +470,8 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     };
     // A different playable camera can satisfy the ordinary frame gate. It
     // cannot prove a return to the primary at the original output size.
+    let backup_retry =
+        (request.kind == TransitionKind::Adapt && !adapting).then(|| projection.clone());
     let primary = attempt_and_gate(
         &engine,
         projection,
@@ -520,7 +541,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         return;
     }
 
-    let intended = engine.inner.lock().intent.intended.clone();
+    let intended = engine.inner.lock().recovery_params().cloned();
     let Some(intended) = intended else {
         finish_terminal(&engine, Some(teardown_end)).await;
         engine.publish(internal_transition_failed_error(
@@ -534,8 +555,30 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     } else {
         None
     };
-    let (fallback, harbor_params) = if let Some(main) = survivor {
-        (TransitionKind::Suspend, main)
+    let (fallback, harbor_params) = if let Some(camera) = survivor {
+        let mut inner = engine.inner.lock();
+        if camera.input_id.as_deref() != inner.layout_main(&intended) {
+            inner.rebuild.layout_primary = inner.layout_main(&intended).map(str::to_owned);
+        }
+        (TransitionKind::Suspend, camera)
+    } else if let Some(mut cover) = passthrough_cover {
+        copy_live_controls(&intended, &mut cover);
+        cover.audio.clone_from(&intended.audio);
+        cover.video_passthrough = Some(cerastream_ipc::messages::VideoPassthrough::Off);
+        let mut inner = engine.inner.lock();
+        inner.rebuild.suspends_passthrough = true;
+        inner.rebuild.passthrough_return = None;
+        inner.intent.resume_attempts = inner.intent.resume_attempts.saturating_add(1);
+        (TransitionKind::Suspend, cover)
+    } else if let Some(backup) = backup_retry {
+        // The backup failed too. Keep its output and rejoin routes, not a test pattern.
+        engine.inner.lock().rebuild.device_free = true;
+        (TransitionKind::Adapt, backup)
+    } else if adapting {
+        let mut original = intended;
+        original.video_passthrough = Some(cerastream_ipc::messages::VideoPassthrough::Off);
+        engine.inner.lock().rebuild.adapted = false;
+        (TransitionKind::Restore, original)
     } else {
         let source_default = match engine.source_default_resolution(&intended) {
             Ok(source_default) => source_default,
@@ -569,61 +612,93 @@ async fn run_fallback(
     deadlines: ChangeDeadlines,
     since_ms: u64,
 ) {
-    engine.inner.lock().rebuild.stands_in = true;
-    let result = attempt_and_gate(
-        engine,
-        fallback_params,
-        deadlines,
-        false,
-        |inner, outcome| {
-            inner.settle_claimed();
-            if outcome == Outcome::Live {
-                inner.intent.projection_diverged = true;
+    {
+        let mut inner = engine.inner.lock();
+        inner.rebuild.stands_in = true;
+        inner.rebuild.rollback_until = Some(
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(deadlines.start_bound_ms()),
+        );
+    }
+    loop {
+        let mut notice = None;
+        let result = attempt_and_gate(
+            engine,
+            fallback_params.clone(),
+            deadlines,
+            false,
+            |inner, outcome| {
+                inner.settle_claimed();
+                inner.settle_deviation(Some(fallback), since_ms);
+                // Count once, after either survivor or its device-free retry settles.
+                // Safe harbor is counted on the next composition tick instead.
+                if fallback == TransitionKind::Suspend && !inner.rebuild.suspends_passthrough {
+                    notice = inner.note_layout_failure();
+                }
+                if outcome == Outcome::Live {
+                    inner.intent.projection_diverged = true;
+                    inner.report_suspension();
+                    return;
+                }
+                if fallback == TransitionKind::Suspend {
+                    engine.propose_camera_recovery(inner);
+                }
                 inner.report_suspension();
-                return;
-            }
-            inner.settle_deviation(Some(fallback), since_ms);
-            if fallback == TransitionKind::Suspend {
-                engine.propose_camera_recovery(inner);
-            }
-            inner.report_suspension();
-            inner.intent.projection_diverged = inner
-                .current_params
-                .as_ref()
-                .zip(inner.intent.intended.as_ref())
-                .is_some_and(|(running, intended)| running != intended);
-        },
-    )
-    .await;
-    if handover(engine) {
-        return;
-    }
-    if cancel.load(Ordering::SeqCst) {
-        let teardown_end = retire_and_wait(engine, deadlines).await;
-        finish_terminal(engine, teardown_end).await;
-        return;
-    }
-    if result.is_ok() {
-        if fallback == TransitionKind::Suspend {
-            engine.confirm_live_candidate();
+                inner.intent.projection_diverged = inner
+                    .current_params
+                    .as_ref()
+                    .zip(inner.intent.intended.as_ref())
+                    .is_some_and(|(running, intended)| running != intended);
+            },
+        )
+        .await;
+        if handover(engine) {
+            return;
         }
-        return;
-    }
+        if cancel.load(Ordering::SeqCst) {
+            let teardown_end = retire_and_wait(engine, deadlines).await;
+            finish_terminal(engine, teardown_end).await;
+            return;
+        }
+        if result.is_ok() {
+            if let Some(notice) = notice {
+                engine.publish(notice);
+            }
+            if fallback == TransitionKind::Suspend {
+                engine.confirm_live_candidate();
+            }
+            return;
+        }
 
-    // The safe harbor also failed its gate. Retire it (a no-op if it never
-    // committed) and settle Idle with the typed notice.
-    let torn_down = retire_and_wait(engine, deadlines).await;
-    if handover(engine) {
+        let torn_down = retire_and_wait(engine, deadlines).await;
+        if handover(engine) {
+            return;
+        }
+        if torn_down.is_some() && fallback != TransitionKind::SafeHarbor {
+            let mut inner = engine.inner.lock();
+            if !cancel.load(Ordering::SeqCst)
+                && !inner.quarantined()
+                && !inner.rebuild.device_free
+                && inner
+                    .rebuild
+                    .rollback_until
+                    .is_some_and(|end| std::time::Instant::now() < end)
+                && engine.kept_capture.can_open()
+            {
+                inner.rebuild.device_free = true;
+                continue;
+            }
+        }
+        finish_terminal(engine, torn_down).await;
+        engine.publish(internal_transition_failed_error(if torn_down.is_none() {
+            "teardown_timeout"
+        } else if fallback == TransitionKind::Suspend {
+            "layout stand-in failed to establish"
+        } else {
+            "standby safe harbor failed to establish"
+        }));
         return;
     }
-    finish_terminal(engine, torn_down).await;
-    engine.publish(internal_transition_failed_error(if torn_down.is_none() {
-        "teardown_timeout"
-    } else if fallback == TransitionKind::Suspend {
-        "layout stand-in failed to establish"
-    } else {
-        "standby safe harbor failed to establish"
-    }));
 }
 
 fn handover(engine: &Engine) -> bool {

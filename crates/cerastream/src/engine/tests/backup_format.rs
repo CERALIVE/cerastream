@@ -89,6 +89,10 @@ async fn queue_adaptation(
     choice["picture_shape"] = json!(null);
     launch_as(engine, choice).await;
     check_output(engine, "front", FULL, "1920x1080").await;
+    lose_front(engine, rear).await;
+}
+
+async fn lose_front(engine: &Arc<Engine>, rear: DiscoveredDevice) {
     let held = {
         let inner = engine.inner.lock();
         let legs = &inner.session.as_ref().unwrap().legs;
@@ -225,6 +229,9 @@ async fn a_rate_only_the_other_camera_has_is_applied_after_switch_to_the_backup(
         }
     }
 }
+
+#[path = "receiver/cameras.rs"]
+mod receiver;
 
 fn front_alone_offers_25(fixture: &Fixture) -> (Arc<Engine>, DiscoveredDevice, DiscoveredDevice) {
     OWN.set(&[FULL]).unwrap();

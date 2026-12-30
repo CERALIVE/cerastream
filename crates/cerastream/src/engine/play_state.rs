@@ -156,6 +156,7 @@ pub(super) fn request(
             selection.apply()?;
             check()?;
         }
+        super::program_clock::declare(pipeline)?;
         // Cameras open on the way to PAUSED. When one fails with PLAYING still pending,
         // GStreamer resumes that attempt on a thread of its own, which opens the others
         // once more than the replay below needs.

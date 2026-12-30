@@ -32,7 +32,7 @@ mod previous_stream_queue;
 #[path = "previous_stream_recovery.rs"]
 mod previous_stream_recovery;
 #[path = "program_picture.rs"]
-mod program_picture;
+pub(in crate::engine) mod program_picture;
 #[path = "status_snapshot.rs"]
 mod status_snapshot;
 #[path = "stop_reconnect.rs"]

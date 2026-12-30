@@ -170,7 +170,10 @@ The next graph goes on with it, also when a refused change is rolled back.
 | Another size, rate, layout or camera, or camera recovery | Stays open. |
 | Another address, port, stream ID, latency, protocol or video codec | Closes first. Then the new graph connects. |
 | To or from an RTMP or SRT input | Closes too: such an input brings its own sound, so the sound in the stream changes. |
-| Already down when the graph retires | The new graph connects. |
+| Lost, with reconnect retries left | None. The new graph runs without one, and its egress worker goes on with the same retries. |
+| Permanently refused by the receiver during reconnect | The replacement stays disconnected and terminal. Neither Apply nor automatic recovery can restart retries. |
+| Lost, with no transient retries left | The new graph dials once. If that fails, the reconnect stays spent and the watchdog restarts the engine. |
+| Closed or lost between two graphs | The new graph dials. If the uplink fails that dial, the retries begin. |
 | Stop during the change, or a change that ends the stream | Closes in the slot that proves the release, before Stop answers. |
 
 The change in flight owns the open connection while no graph has it. If nothing takes it
@@ -182,8 +185,31 @@ rate. A passthrough graph cannot, so the transport sends without a limit until l
 measured the camera. Otherwise a camera that returns after the black picture queued up for
 over a second.
 
-An ordinary Stop is unchanged. It still closes at once, and the receiver still drops what it
-has not played.
+On ordinary Stop, a peer with 200 ms of playout delay gets that time even if it
+acknowledges immediately. Playout and acknowledgments share the same 300 ms
+ceiling. Closing can still discard unplayed data.
+
+A size change needs a matching sequence header and the first slice of the
+keyframe itself, not a bare AVC or HEVC header or a later non-key slice.
+It needs the whole keyframe on one connection. A short replay
+cannot join the old socket's prefix to the new socket's suffix. The gate
+then waits for another keyframe. The same receipt check applies on undo.
+
+### An outage during a live change
+
+[EXISTS, host only] A change cannot alter the destination, so a failed dial does not prove
+its settings wrong. Before, each new graph got one dial of 3 s, or 6 s for SRTLA. In an
+outage that failed for the change, then for its undo or the black picture, and the stream
+ended. Left alone, the same stream retries 10 times over about 181 s.
+
+Now the retiring graph also hands over its reconnect (`KnownUplink`): the attempts used and
+when the next one is due. A change neither shortens that window nor starts it again. The
+outcome gate waives sending for as long as egress is down, so the picture alone decides.
+
+Three failed dials still count as failures: that of a fresh Start, one that the receiver
+refuses for good, and one after a connection that broke before egress noticed.
+
+Media that a disk spool still holds for the old graph does not pass to the new one.
 
 ## Retiring during reconnect
 
