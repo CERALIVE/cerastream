@@ -939,12 +939,15 @@ fn drop_renumbered(
 
 /// Whether `row`, which has `camera`'s number, is another camera: another model, or on
 /// another USB port. A row that names no port does not tell: its node was going away
-/// when discovery read it.
+/// when discovery read it. On the same port, one that names no model does not either.
 pub(super) fn another_camera(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
     let port = row.physical_group_id.as_deref();
     let held = camera.physical_group_id.as_deref();
-    uvc_device_selector(row) != uvc_device_selector(camera)
-        || (port.is_some() && held.is_some() && !same_physical_group(port, held))
+    let (model, own) = (uvc_device_selector(row), uvc_device_selector(camera));
+    if port.is_none() || held.is_none() {
+        return model != own;
+    }
+    !same_physical_group(port, held) || model.zip(own).is_some_and(|(model, own)| model != own)
 }
 
 /// Whether another camera is listed under `camera`'s number.
@@ -1057,6 +1060,30 @@ mod tests {
 
         assert_eq!(merged.len(), 1, "still one row, not a duplicate");
         assert_eq!(merged[0].physical_group_id.as_deref(), Some("usb:5-1"));
+    }
+
+    /// A refresh can miss the IDs of the model. That alone does not make it another camera.
+    #[test]
+    fn only_a_known_other_model_or_port_is_another_camera() {
+        let unit = |product: Option<&str>, port: &str| {
+            let mut camera =
+                DiscoveredDevice::video("DJIPocket3", "/dev/video1").with_physical_group_id(port);
+            camera.platform_hints.vendor_id = Some("2ca3".into());
+            camera.platform_hints.product_id = product.map(Into::into);
+            camera
+        };
+        let own = unit(Some("0023"), "usb:5-1");
+        for (product, port, other) in [
+            (Some("0023"), "usb:5-1", false),
+            (None, "usb:5-1", false),
+            (Some("0080"), "usb:5-1", true),
+            (Some("0023"), "usb:5-2", true),
+            (None, "usb:5-2", true),
+        ] {
+            let row = unit(product, port);
+            assert_eq!(another_camera(&row, &own), other, "{product:?} {port}");
+            assert_eq!(another_camera(&own, &row), other, "{product:?} {port}");
+        }
     }
 
     #[test]

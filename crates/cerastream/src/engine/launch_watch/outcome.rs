@@ -251,6 +251,7 @@ impl Engine {
                 };
                 if let Some(outcome) = outcome {
                     state.provisional = false;
+                    state.admitted = true;
                     state.settling = state.settling && (state.crossing.is_none() || warming);
                     let need_route = attempt.is_none()
                         && session.camera_switch()

@@ -1,19 +1,24 @@
 use cerastream_ipc::error::CaptureCause;
 use gstreamer::prelude::*;
 
+use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture::{
     prepare_capture_leg, probe_secondary_leg, CaptureLegSpecError, PreparedCaptureLeg,
 };
+use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::composition::{
-    op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, Restoration,
-    SECONDARY_PAD_INDEX,
+    op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, CompositionSession,
+    Incoming, Opened, Restoration, SECONDARY_PAD_INDEX,
 };
-use crate::engine::{authority::CutIn, config_change::ChangeClaim};
-use std::sync::Arc;
+use crate::engine::held_devices::{another_camera, held_for};
+use crate::engine::{authority::CutIn, config_change::ChangeClaim, Inner};
+use cerastream_core::sources::DiscoveredDevice;
+use cerastream_core::switching::SwitchEngine;
+use std::sync::{mpsc, Arc};
 
 use super::rejoin::{prepare_switch, record_attached};
 use super::{
-    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, LegReadiness, Opener,
+    bus_error, CaptureLegTarget, Engine, EngineError, Event, Instant, Leg, LegReadiness, Opener,
     RebindJob, Session, START_PROBE_TIMEOUT,
 };
 
@@ -158,7 +163,7 @@ impl Engine {
 
 impl PreparedSecondary {
     pub(in crate::engine) fn plan(self, session: &Session) -> Result<SecondarySwap, ChangeFailure> {
-        if session.session_id != self.job.session_id || session.pipeline != self.job.pipeline {
+        if !runs(&self.job, session) {
             return Err(EngineError::NotStreaming.into());
         }
         let admitted = session
@@ -166,154 +171,407 @@ impl PreparedSecondary {
             .steps()
             .open()
             .ok_or(EngineError::StartCancelled)?;
-        let switch = prepare_switch(session, &self.job)
-            .map_err(|e| EngineError::Internal(format!("composition secondary refused: {e}")))?;
-        let old_pad = session
-            .legs
-            .iter()
-            .find(|leg| leg.id == self.job.route_id)
-            .map(|leg| leg.sink_pad.clone());
+        let on_air = |id: &str| session.legs.iter().find(|leg| leg.id == id);
+        let old = on_air(&self.job.route_id);
+        let layout = session.composition.as_ref();
+        let main = layout.and_then(|layout| on_air(&layout.primary_input_id));
+        let plugged = |leg: &Leg| match leg.held_device.as_deref() {
+            Some(held) => Some(Plugged(held.clone(), true)),
+            None => Some(Plugged(
+                session.cameras.place(&leg.id)?.camera()?.clone(),
+                false,
+            )),
+        };
         Ok(SecondarySwap {
+            replaces: old.map(|leg| Opened::of(&leg.elements)).unwrap_or_default(),
             prepared: self,
             admitted,
-            switch,
-            old_pad,
+            running: Running {
+                main_down: layout.and_then(|layout| layout.down_since()),
+                main: main.and_then(plugged),
+                old: old.and_then(plugged),
+            },
         })
     }
 }
 
 pub(in crate::engine) struct SecondarySwap {
     prepared: PreparedSecondary,
+    replaces: Opened,
     admitted: crate::engine::audio_mix::Opening,
-    switch: cerastream_core::switching::SwitchEngine,
-    old_pad: Option<gstreamer::Pad>,
+    running: Running,
 }
 
-pub(in crate::engine) struct StagedSecondary {
+/// The layout on air as the change found it.
+struct Running {
+    main_down: Option<Instant>,
+    main: Option<Plugged>,
+    old: Option<Plugged>,
+}
+
+/// The record of an open camera, and whether that is a libuvc open. One hides its own node,
+/// so only its USB port tells whether the camera is there.
+struct Plugged(DiscoveredDevice, bool);
+
+impl Plugged {
+    /// Only what is proven counts: discovery that is busy and a failed read tell nothing.
+    fn gone(&self, engine: &Engine) -> bool {
+        let Self(camera, hidden) = self;
+        if !hidden {
+            let Ok(devices) = engine.device_registry.try_lock() else {
+                return false;
+            };
+            let row = devices.get(&camera.id);
+            if row.is_some_and(|row| !another_camera(row, camera)) {
+                return false;
+            }
+        }
+        let unit = camera.usb_attachment.as_ref();
+        unit.map_or(!hidden, |unit| unit.gone(&sysfs_root()))
+    }
+}
+
+/// The new camera, open in the live graph beside the running layout. Its first picture
+/// waits at its unlinked tail, so nothing on air knows of it yet.
+pub(in crate::engine) struct LiveSecondary {
     job: RebindJob,
     admitted: crate::engine::audio_mix::Opening,
-    switch: cerastream_core::switching::SwitchEngine,
-    leg: super::RealizedCaptureLeg,
-    old_stream: Option<HeldPush>,
-    old_peer: Option<gstreamer::Pad>,
+    running: Running,
+    camera: Plugged,
+    elements: Vec<gstreamer::Element>,
+    tail: HeldPush,
+    picture: mpsc::Receiver<()>,
+}
+
+/// The old camera's pad and its held push, or neither once that camera is gone.
+type Freed = (Option<gstreamer::Pad>, Option<HeldPush>);
+
+/// The compositor pad the new camera feeds, and the camera that had it.
+struct Place {
+    sink: gstreamer::Pad,
+    old: Option<HeldPush>,
     reused: bool,
 }
 
-impl SecondarySwap {
-    pub(in crate::engine) fn stage(
-        self,
-        engine: &Engine,
-    ) -> Result<StagedSecondary, ChangeFailure> {
-        let Self {
-            prepared: PreparedSecondary { job, leg },
-            admitted,
-            switch,
-            old_pad,
-        } = self;
-        // The probe's checks ran before this leg was built: a camera that has left
-        // its verified attachment since is refused before anything is relinked.
-        if let Some(cause) = super::moved_leg(&leg.elements, &job.device) {
-            return Err(secondary_capture_unavailable(&job.device.id, cause).into());
-        }
-        let old_peer = old_pad.as_ref().and_then(gstreamer::Pad::peer);
-        let reused = old_pad.is_some();
-        // An unlinked push would stop the old camera's streaming task before
-        // rollback had a chance to restore the peer. That task owns its pad's
-        // stream lock while it runs, so its next push is held at the pad
-        // instead. A Stop may retire the session meanwhile, but the graph's
-        // teardown waits for the graph permit.
-        let old_stream = old_peer.as_ref().map(HeldPush::at);
-        let mut relinked = Restoration::NeverChanged;
-        let attached = if let Some(pad) = &old_pad {
-            leg.attach_with(&job.pipeline, |tail| {
-                if let Some(old) = &old_peer {
-                    old.unlink(pad)
-                        .map_err(|e| EngineError::Internal(format!("unlink old secondary: {e}")))?;
-                }
-                if let Err(error) = tail.link(pad) {
-                    relinked = relink(old_peer.as_ref(), pad);
-                    return Err(EngineError::Internal(format!(
-                        "link replacement secondary: {error}"
-                    )));
-                }
-                Ok(pad.clone())
-            })
-        } else {
-            leg.attach(&job.pipeline, &job.target, job.index)
-        };
-        let leg = attached.map_err(|error| ChangeFailure {
-            reason: error.to_string(),
-            restoration: relinked,
-        })?;
-        let staged = StagedSecondary {
-            job,
-            admitted,
-            switch,
-            leg,
-            old_stream,
-            old_peer,
-            reused,
-        };
-        if let Err(error) = staged.leg.elements.iter().rev().try_for_each(|element| {
-            element
-                .sync_state_with_parent()
-                .map_err(|e| EngineError::Internal(format!("start composition secondary: {e}")))
-        }) {
-            return Err(ChangeFailure {
-                reason: error.to_string(),
-                restoration: staged.rollback(engine),
-            });
-        }
-        Ok(staged)
+pub(in crate::engine) struct StagedSecondary {
+    new: LiveSecondary,
+    place: Place,
+}
+
+fn refused(why: &str) -> ChangeFailure {
+    ChangeFailure {
+        reason: format!("inset camera {why}"),
+        restoration: Restoration::NeverChanged,
     }
 }
 
-impl StagedSecondary {
-    pub(in crate::engine) fn matches(&self, session: &Session) -> bool {
-        session.session_id == self.job.session_id
-            && session.pipeline == self.job.pipeline
-            && session.composition.is_some()
-            && session
-                .legs
-                .iter()
-                .find(|leg| leg.id == self.job.route_id)
-                .map(|leg| &leg.sink_pad)
-                == self.reused.then_some(&self.leg.sink_pad)
+impl SecondarySwap {
+    pub(in crate::engine) fn start(self, engine: &Engine) -> Result<LiveSecondary, ChangeFailure> {
+        let Self {
+            prepared: PreparedSecondary { job, leg },
+            replaces,
+            admitted,
+            running,
+        } = self;
+        // The probe's checks ran before this leg was built: a camera that has left
+        // its verified attachment since is refused before it opens.
+        if let Some(cause) = super::moved_leg(&leg.elements, &job.device) {
+            return Err(secondary_capture_unavailable(&job.device.id, cause).into());
+        }
+        let (elements, (tail, picture)) =
+            leg.attach_with(&job.pipeline, |tail| Ok(HeldPush::first_picture(tail)))?;
+        update_layout(engine, &job, |layout| {
+            layout.incoming = Some(Incoming {
+                opened: Opened::of(&elements),
+                replaces,
+                lost: false,
+                placed: false,
+            });
+        });
+        let hidden = held_for(&job.build.leg_build(), &job.device).is_some();
+        let new = LiveSecondary {
+            camera: Plugged(job.device.clone(), hidden),
+            job,
+            admitted,
+            running,
+            elements,
+            tail,
+            picture,
+        };
+        let mut elements = new.elements.iter().rev();
+        if let Err(error) = elements.try_for_each(gstreamer::Element::sync_state_with_parent) {
+            new.discard(engine);
+            return Err(
+                EngineError::Internal(format!("start composition secondary: {error}")).into(),
+            );
+        }
+        Ok(new)
+    }
+}
+
+fn main_lost() -> ChangeFailure {
+    refused("not needed: the main camera was lost")
+}
+
+/// Not after a Stop.
+fn still_open(inner: &Inner, attempt: &str) -> Result<(), ChangeFailure> {
+    if !inner.stop_ledger.change.is_open(attempt) || inner.quarantined() {
+        return Err(EngineError::StartCancelled.into());
+    }
+    Ok(())
+}
+
+fn runs(job: &RebindJob, session: &Session) -> bool {
+    session.session_id == job.session_id && session.pipeline == job.pipeline
+}
+
+fn update_layout(engine: &Engine, job: &RebindJob, write: impl FnOnce(&mut CompositionSession)) {
+    let mut inner = engine.inner.lock();
+    let session = inner.session.as_mut().filter(|s| runs(job, s));
+    if let Some(layout) = session.and_then(|s| s.composition.as_mut()) {
+        write(layout);
+    }
+}
+
+impl LiveSecondary {
+    /// Wait for its first picture, then give it the old camera's place in one step. A
+    /// refusal before that step has nothing to undo: only this camera is dropped.
+    pub(in crate::engine) fn swap(
+        self,
+        engine: &Engine,
+        attempt: &str,
+    ) -> Result<StagedSecondary, ChangeFailure> {
+        let placed = self.wait_for_place(engine, attempt).and_then(|place| {
+            let mut failure = refused("sends a format the layout refuses");
+            if place.reused || self.fits(&place.sink) {
+                match self.tail.0.link(&place.sink) {
+                    Ok(_) => return Ok(place),
+                    Err(error) => failure.reason = format!("link replacement secondary: {error}"),
+                }
+            }
+            failure.restoration = self.give_back(engine, &place);
+            Err(failure)
+        });
+        match placed {
+            Ok(place) => Ok(StagedSecondary { new: self, place }),
+            Err(failure) => {
+                self.discard(engine);
+                Err(failure)
+            }
+        }
     }
 
-    pub(in crate::engine) fn rollback(self, engine: &Engine) -> Restoration {
-        if let Some(peer) = self.leg.sink_pad.peer() {
-            let _ = peer.unlink(&self.leg.sink_pad);
+    fn wait_for_place(&self, engine: &Engine, attempt: &str) -> Result<Place, ChangeFailure> {
+        let until = Instant::now() + START_PROBE_TIMEOUT;
+        // A graph still assembled in NULL has no running sources.
+        let mut shown = self.job.pipeline.current_state() == gstreamer::State::Null;
+        loop {
+            still_open(&engine.inner.lock(), attempt)?;
+            let gone = |camera: &Option<Plugged>| camera.as_ref().is_some_and(|c| c.gone(engine));
+            if self.camera.gone(engine) {
+                return Err(refused("disappeared before install"));
+            }
+            if gone(&self.running.main) {
+                return Err(main_lost());
+            }
+            if gone(&self.running.old) {
+                self.lose_old(engine);
+            }
+            let freed = self.take_place(&mut engine.inner.lock(), attempt, shown)?;
+            if let Some((sink, old)) = freed {
+                let reused = sink.is_some();
+                let request = || self.job.target.request_pad(self.job.index);
+                let sink = sink.map_or_else(request, Ok)?;
+                return Ok(Place { sink, old, reused });
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            match self.picture.recv_timeout(left.min(super::SLICE)) {
+                Ok(()) => shown = true,
+                Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                Err(_) => return Err(refused("did not deliver a picture in time")),
+            }
         }
-        if !self.reused {
-            self.job.target.release_pad(&self.leg.sink_pad);
+    }
+
+    /// Under `inner`: the old camera's own loss either came first, and its removal frees the
+    /// pad, or finds the pad taken and leaves it alone.
+    fn take_place(
+        &self,
+        inner: &mut Inner,
+        attempt: &str,
+        shown: bool,
+    ) -> Result<Option<Freed>, ChangeFailure> {
+        still_open(inner, attempt)?;
+        let session = inner.session.as_mut().filter(|s| runs(&self.job, s));
+        let session = session.ok_or(EngineError::NotStreaming)?;
+        let sink = session.leg_pad(&self.job.route_id).cloned();
+        let layout = session.composition.as_mut();
+        let layout = layout.ok_or(EngineError::NotStreaming)?;
+        // Its recovery waits for this change to end, and can have a working inset to use.
+        if layout.down_since() != self.running.main_down {
+            return Err(main_lost());
         }
-        let restoration = relink(self.old_peer.as_ref(), &self.leg.sink_pad);
-        drop(self.old_stream);
+        let new = layout.incoming.as_mut();
+        let new = new.ok_or(EngineError::NotStreaming)?;
+        if new.lost {
+            return Err(refused("failed before its first picture"));
+        }
+        if !shown {
+            return Ok(None);
+        }
+        let Some(sink) = sink else {
+            let removed = self.job.target.element().static_pad("sink_1").is_none();
+            return Ok(removed.then_some((None, None)));
+        };
+        if !self.fits(&sink) {
+            return Err(refused("sends a format the layout refuses"));
+        }
+        // An unlinked push would stop the old camera's streaming task before a refused
+        // write could restore the peer. That task owns its pad's stream lock while it
+        // runs, so its next push is held at the pad instead.
+        let peer = sink.peer();
+        let old = peer.as_ref().map(HeldPush::at);
+        if let Some(peer) = &peer {
+            peer.unlink(&sink)
+                .map_err(|e| EngineError::Internal(format!("unlink old secondary: {e}")))?;
+        }
+        new.placed = true;
+        Ok(Some((Some(sink), old)))
+    }
+
+    fn fits(&self, sink: &gstreamer::Pad) -> bool {
+        let caps = self.tail.0.current_caps();
+        caps.is_none_or(|caps| sink.query_accept_caps(&caps))
+    }
+
+    /// The supervision tick, which finds an unplugged camera, stands still during a change.
+    fn lose_old(&self, engine: &Engine) {
+        let id = &self.job.route_id;
         let mut edits = super::CameraEdits::default();
-        edits.discard(self.admitted, self.job.pipeline, self.leg.elements);
+        {
+            let mut inner = engine.inner.lock();
+            let stopped = inner.operator_stop_matched();
+            let session = inner.session.as_mut().filter(|s| runs(&self.job, s));
+            let Some(session) = session.filter(|s| !stopped && s.leg_pad(id).is_some()) else {
+                return;
+            };
+            session.plan_degrade(id, &mut edits);
+        }
+        edits.run(
+            Some(&engine.kept_capture),
+            Some((&engine.inner, CutIn::Camera)),
+        );
+        engine.publish(capture_degraded_notice(
+            id,
+            "device vanished mid-stream",
+            None,
+        ));
+    }
+
+    /// The old camera gets its pad back, unless it was lost meanwhile.
+    fn give_back(&self, engine: &Engine, place: &Place) -> Restoration {
+        let _ = self.tail.0.unlink(&place.sink);
+        if place.reused {
+            let mut inner = engine.inner.lock();
+            let live = inner.session.as_mut().filter(|s| runs(&self.job, s));
+            if live
+                .as_ref()
+                .is_none_or(|s| s.leg_pad(&self.job.route_id).is_some())
+            {
+                // From here on its loss frees the pad again.
+                let layout = live.and_then(|s| s.composition.as_mut());
+                if let Some(new) = layout.and_then(|layout| layout.incoming.as_mut()) {
+                    new.placed = false;
+                }
+                return relink(place.old.as_ref().map(|old| &old.0), &place.sink);
+            }
+        }
+        self.job.target.release_pad(&place.sink);
+        Restoration::Restored
+    }
+
+    fn discard(self, engine: &Engine) {
+        let Self {
+            job,
+            admitted,
+            elements,
+            tail,
+            ..
+        } = self;
+        let mut edits = super::CameraEdits::default();
+        edits.discard(admitted, job.pipeline.clone(), elements);
         edits.run(
             Some(&engine.kept_capture),
             Some((&engine.inner, CutIn::Layout)),
         );
+        // A Stop leaves the close to its teardown, which a held push would stall.
+        drop(tail);
+        update_layout(engine, &job, |layout| {
+            let new = layout.incoming.take();
+            layout.closed = new.map(|new| new.opened).unwrap_or_default();
+        });
+    }
+}
+
+impl StagedSecondary {
+    /// The switch engine with the new camera in it, if its session is still live.
+    pub(in crate::engine) fn admit(&self, session: &Session) -> Option<SwitchEngine> {
+        let live = runs(&self.new.job, session) && session.composition.is_some();
+        live.then(|| prepare_switch(session, &self.new.job).ok())
+            .flatten()
+    }
+
+    pub(in crate::engine) fn rollback(self, engine: &Engine) -> Restoration {
+        let restoration = self.new.give_back(engine, &self.place);
+        drop(self.place);
+        self.new.discard(engine);
         restoration
     }
 
     pub(in crate::engine) fn install(
-        mut self,
+        self,
+        mut switch: SwitchEngine,
         session: &mut Session,
         edits: &mut super::CameraEdits,
     ) -> Vec<Event> {
-        let old = session.legs.iter().find(|leg| leg.id == self.job.route_id);
+        let Self { new, place } = self;
+        let LiveSecondary {
+            job,
+            elements,
+            tail,
+            ..
+        } = new;
+        let old = session.legs.iter().find(|leg| leg.id == job.route_id);
         let closed = old.and_then(|leg| leg.held_device.clone());
-        edits.remove(session, &self.job.route_id, !self.reused);
-        if let Some(held) = self.old_stream.take() {
+        edits.remove(session, &job.route_id, false);
+        if let Some(held) = place.old {
             held.until_closed();
         }
-        let _ = self.switch.source_lost(&self.job.route_id);
-        session.switch_engine = self.switch;
+        let _ = switch.source_lost(&job.route_id);
+        session.switch_engine = switch;
         let mut notices = Vec::new();
-        record_attached(&mut notices, session, &self.job, self.leg, edits);
+        let leg = super::RealizedCaptureLeg {
+            sink_pad: place.sink,
+            elements,
+        };
+        record_attached(&mut notices, session, &job, leg, edits);
+        let mut lost = false;
+        if let Some(layout) = session.composition.as_mut() {
+            if let Some(new) = layout.incoming.take() {
+                lost = new.lost;
+                layout.closed = new.replaces;
+            }
+        }
+        if lost {
+            // It delivered a picture, so this is a loss like any other.
+            tail.until_closed();
+            session.plan_degrade(&job.device.id, edits);
+            notices.push(capture_degraded_notice(
+                &job.device.id,
+                "capture error mid-stream",
+                None,
+            ));
+        }
         if let (Some(camera), Some(ctx)) = (closed, session.rebind.as_mut()) {
             let now = ctx.now();
             ctx.keep_listed(camera, Opener::Swap, Some(now));
@@ -322,7 +580,7 @@ impl StagedSecondary {
     }
 }
 
-/// The old camera's next push, held at its pad until this is dropped.
+/// A camera's next push, held at its pad until this is dropped.
 struct HeldPush(gstreamer::Pad, Option<gstreamer::PadProbeId>);
 
 impl HeldPush {
@@ -337,7 +595,18 @@ impl HeldPush {
         Self(pad.clone(), probe)
     }
 
-    /// Never let it into the unlinked pad: the old camera's close flushes it.
+    /// The first picture of a camera, and word of it. Its format goes ahead of it.
+    fn first_picture(pad: &gstreamer::Pad) -> (Self, mpsc::Receiver<()>) {
+        let (sent, picture) = mpsc::sync_channel(1);
+        let mask = gstreamer::PadProbeType::BLOCK | gstreamer::PadProbeType::BUFFER;
+        let probe = pad.add_probe(mask, move |_, _| {
+            let _ = sent.try_send(());
+            gstreamer::PadProbeReturn::Ok
+        });
+        (Self(pad.clone(), probe), picture)
+    }
+
+    /// Never let it into the unlinked pad: the camera's close flushes it.
     fn until_closed(mut self) {
         self.1 = None;
     }

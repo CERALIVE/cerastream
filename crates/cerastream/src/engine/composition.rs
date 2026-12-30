@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
+use gst::{glib, prelude::*};
 use gstreamer as gst;
-use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
 use cerastream_core::graph::properties::preflight_element;
@@ -22,7 +22,7 @@ use cerastream_ipc::messages::CompositionConfig;
 #[cfg(test)]
 use super::capture::source_mode::resolve_source_mode;
 use super::capture::CaptureLegTarget;
-use super::capture_rebind::CaptureRebindCtx;
+use super::capture_rebind::{bus_error::names_element, CaptureRebindCtx};
 use super::platform_plan::PlatformPlan;
 use super::{Engine, Leg, SwitchMetrics};
 use cerastream_core::switching::SwitchEngine;
@@ -81,9 +81,37 @@ pub(super) struct CompositionSession {
     /// rejoined within `COMPOSITION_SUSPEND_GRACE_MS` triggers an internal
     /// transition to a secondary-only stream (see `engine/composition_suspend.rs`).
     down_since: Option<Instant>,
+    pub(super) incoming: Option<Incoming>,
+    /// What the last inset change closed. Its late errors concern nothing on air.
+    pub(super) closed: Opened,
     config: CompositionConfig,
     #[cfg(test)]
     pub(in crate::engine) property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
+}
+
+/// One open of a camera, by its elements: an ID can pass to another camera.
+#[derive(Default)]
+pub(super) struct Opened(Vec<glib::WeakRef<gst::Element>>);
+
+impl Opened {
+    pub(super) fn of(elements: &[gst::Element]) -> Self {
+        Self(elements.iter().map(ObjectExt::downgrade).collect())
+    }
+
+    pub(super) fn raised(&self, src: Option<&gst::Object>) -> bool {
+        let mut elements = self.0.iter().filter_map(glib::WeakRef::upgrade);
+        elements.any(|element| names_element(src, &element))
+    }
+}
+
+/// The new camera of an inset change: open in the graph, but not one of its legs yet.
+pub(super) struct Incoming {
+    pub(super) opened: Opened,
+    /// The old camera, whose own loss can come before the swap.
+    pub(super) replaces: Opened,
+    pub(super) lost: bool,
+    /// It has the old camera's pad, which that one's own loss must leave alone.
+    pub(super) placed: bool,
 }
 
 pub(super) struct CompositionInputs {
@@ -109,6 +137,8 @@ impl CompositionSession {
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
+            incoming: None,
+            closed: Opened::default(),
             config,
             #[cfg(test)]
             property_writes: None,
@@ -152,6 +182,8 @@ impl CompositionSession {
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
+            incoming: None,
+            closed: Opened::default(),
             config,
             property_writes: Some(property_writes),
         }

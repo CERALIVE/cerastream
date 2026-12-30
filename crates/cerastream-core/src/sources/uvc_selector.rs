@@ -689,6 +689,12 @@ mod tests {
         );
         fs::write(device.join("devnum"), "4\n").unwrap();
         assert!(attachment.stands(&tree.root), "the same unit again");
+        assert!(!attachment.gone(&tree.root), "still there");
+
+        fs::remove_file(device.join("devnum")).unwrap();
+        fs::create_dir(device.join("devnum")).unwrap();
+        assert!(!attachment.stands(&tree.root), "cannot be verified");
+        assert!(!attachment.gone(&tree.root), "a failed read is no unplug");
 
         // Kept on disk under another name, so the new object cannot reuse its inode.
         fs::rename(&device, device.with_file_name("9-1.replaced")).unwrap();
@@ -697,9 +703,11 @@ mod tests {
             !attachment.stands(&tree.root),
             "a new unit at the recycled address"
         );
+        assert!(attachment.gone(&tree.root), "another unit is there");
 
         fs::remove_dir_all(&device).unwrap();
         assert!(!attachment.stands(&tree.root), "unplugged");
+        assert!(attachment.gone(&tree.root), "nothing is there");
     }
 
     /// A camera that re-enumerates is still plugged in. An unplugged one is not, nor one

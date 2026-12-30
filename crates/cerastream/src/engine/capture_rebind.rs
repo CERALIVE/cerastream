@@ -253,7 +253,12 @@ impl Session {
     /// refusals are recorded by the build and [`Self::refuse_moved_cameras`], in one
     /// order; live losses keep the order they happen in.
     pub(in crate::engine) fn plan_degrade(&mut self, id: &str, edits: &mut CameraEdits) {
-        edits.remove(self, id, true);
+        let layout = self.composition.as_ref();
+        let replaced = layout.is_some_and(|layout| {
+            layout.secondary_input_id == id
+                && layout.incoming.as_ref().is_some_and(|new| new.placed)
+        });
+        edits.remove(self, id, !replaced);
         self.cameras.lose(id);
     }
 

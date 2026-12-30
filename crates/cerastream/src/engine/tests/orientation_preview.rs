@@ -251,6 +251,11 @@ pub(super) fn isolated() -> bool {
         .env(CHILD, "1")
         .output()
         .unwrap();
+    for line in String::from_utf8_lossy(&result.stdout).lines() {
+        if line.starts_with("Inset release to Applied:") || line.starts_with("Inset motion:") {
+            println!("{line}");
+        }
+    }
     assert!(
         result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
         "{}{}",

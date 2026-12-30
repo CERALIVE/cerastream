@@ -75,6 +75,7 @@ impl Watch {
 
 mod imp {
     use super::*;
+    use crate::engine::capture_rebind::bus_error;
     #[derive(Default)]
     pub struct Program {
         pub(super) graph: Arc<Watch>,
@@ -132,9 +133,15 @@ mod imp {
                         }
                         return;
                     }
-                    let camera =
-                        crate::engine::capture_rebind::bus_error::attribute_bus_error(msg.src());
+                    let (camera, outlived) = bus_error::attribute(msg.src());
                     let mut state = self.graph.state.lock();
+                    if state.admitted && outlived {
+                        // Straight to the router. GstBin would post it again as the
+                        // end of the program.
+                        drop(state);
+                        self.parent_post_message(msg);
+                        return;
+                    }
                     if !state.ended {
                         state.failed_camera = camera;
                     }

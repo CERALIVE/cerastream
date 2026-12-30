@@ -38,7 +38,7 @@ fn inset_box() -> [(&'static str, i32); 4] {
 }
 static WIDE: AtomicBool = AtomicBool::new(false);
 /// A picture repeats when a slower camera is on air, but never that often while its camera sends new ones.
-const REPEATS: usize = 10;
+pub(super) const REPEATS: usize = 10;
 
 /// The pictures that each camera has sent, over all the times it was opened.
 static SENT: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
