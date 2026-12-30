@@ -45,32 +45,11 @@ secondary id returns `"secondary-unavailable"`.
 session, a layout/alpha-only change writes `layout` on the running element and
 `alpha` on `sink_1`; it does not replace the pipeline. A changed secondary id runs
 through the existing capture-leg probe/realize/rebind path. The replacement
-gets Start's two-second probe budget outside the engine lock. The probe
-must close before the replacement opens on the live graph. Automatic recovery
+gets Start's two-second picture budget outside the engine lock. An operator
+Stop interrupts the wait, not a native driver call. The probe still has to
+close before the replacement can open on the live graph. Automatic recovery
 keeps its two 500 ms checks because the supervision loop handles returning
 cameras in sequence.
-
-**Replacing a live inset.** The probe does not prove the picture. Keep the
-previous leg available for undo until the compositor selects a buffer from
-the new open and emits the corresponding output frame. This adds at most
-two seconds of picture waiting after the property writes, not a fixed delay.
-On a healthy change the wait ends on the first such frame. This is not a
-deadline on native driver calls, teardown or delivery to a viewer.
-
-If the new camera disappears, fails or never supplies that picture, put the
-previous link and geometry back. Report `reverted` with the cause after a
-successful undo. Keep the previous pair in intent and rollback settings;
-plugging the refused camera in again does not select it. A loss after install
-keeps the new choice and the normal automatic return. If an original camera
-also goes away, ordinary loss handling uses the survivor and waits for the
-missing camera. If neither remains, use standby. A failed undo still needs
-the proven recovery path, never a false `reverted`.
-
-Another Apply cannot take the change claim during the wait. Stop can cut
-in before install. The wait checks the verdict at most 15 ms apart without
-holding the engine lock across a wait. A stopped edit cannot report Applied.
-For a live undo, the next full status after `reverted` reports the running
-main and live inputs, not the abandoned replacement.
 
 An accepted live edit updates the whole layout in the pending Start or
 confirmed rollback settings. A later failed change restores that layout,

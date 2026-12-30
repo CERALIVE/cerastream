@@ -16,60 +16,7 @@ pub(in crate::engine) fn watch(pipeline: &gst::Pipeline) -> Option<Arc<Watch>> {
     Some(Arc::clone(&pipeline.downcast_ref::<Program>()?.imp().graph))
 }
 
-// A staged inset does not own the shared sink pad yet. Attribute errors to
-// its actual elements until the install decision, not to the outgoing leg.
-pub(in crate::engine) struct InsetOpen {
-    elements: Vec<gst::Element>,
-    state: Mutex<InsetState>,
-}
-
-enum InsetState {
-    Waiting,
-    Lost,
-    Installed,
-}
-
-impl InsetOpen {
-    fn intercept(&self, src: &gst::Object) -> bool {
-        if !self
-            .elements
-            .iter()
-            .any(|e| src == e.upcast_ref::<gst::Object>() || src.has_as_ancestor(e))
-        {
-            return false;
-        }
-        // capture_eos converts a live EOS to this same error path.
-        let mut state = self.state.lock();
-        if matches!(*state, InsetState::Installed) {
-            return false;
-        }
-        *state = InsetState::Lost;
-        true
-    }
-
-    pub(in crate::engine) fn lost(&self) -> bool {
-        matches!(*self.state.lock(), InsetState::Lost)
-    }
-
-    pub(in crate::engine) fn accept(&self) -> bool {
-        let mut state = self.state.lock();
-        if !matches!(*state, InsetState::Waiting) {
-            return false;
-        }
-        *state = InsetState::Installed;
-        true
-    }
-}
-
 impl Watch {
-    pub(in crate::engine) fn stage_inset(&self, elements: &[gst::Element]) -> Arc<InsetOpen> {
-        let open = Arc::new(InsetOpen {
-            elements: elements.to_vec(),
-            state: Mutex::new(InsetState::Waiting),
-        });
-        *self.inset.lock() = Arc::downgrade(&open);
-        open
-    }
     pub(in crate::engine) fn failure(&self, open: Open) -> String {
         self.state
             .lock()
@@ -169,14 +116,6 @@ mod imp {
                             .filter_map(std::sync::Weak::upgrade)
                             .any(|p| p.contains(src) && p.intercept_error())
                     }) {
-                        return;
-                    }
-                    let inset = self.graph.inset.lock().upgrade();
-                    if msg
-                        .src()
-                        .zip(inset)
-                        .is_some_and(|(src, open)| open.intercept(src))
-                    {
                         return;
                     }
                     if let Some(open) = self.graph.source(msg.src()) {
