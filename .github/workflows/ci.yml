@@ -421,6 +421,22 @@ jobs:
           docker run --rm -v "$PWD":/src -w /src cerastream-cross-aarch64 \
             qemu-aarch64-static target/aarch64-unknown-linux-gnu/release/cerastream --version
 
+      - name: Record the smoke-tested binary and checkout
+        run: |
+          mkdir "$RUNNER_TEMP/cerastream-arm64"
+          cp target/aarch64-unknown-linux-gnu/release/cerastream "$RUNNER_TEMP/cerastream-arm64/"
+          GIT_MASTER=1 git rev-parse --verify HEAD > "$RUNNER_TEMP/cerastream-arm64/COMMIT"
+          cd "$RUNNER_TEMP/cerastream-arm64"
+          sha256sum cerastream COMMIT > SHA256SUMS
+
+      - name: Upload the smoke-tested ARM64 engine
+        uses: actions/upload-artifact@v7
+        with:
+          name: cerastream-arm64
+          path: ${{ runner.temp }}/cerastream-arm64/
+          retention-days: 3
+          if-no-files-found: error
+
   boot-parity-generic:
     name: Boot parity (generic profile — 6-check systemd gate)
     runs-on: ubuntu-latest
