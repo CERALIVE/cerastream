@@ -135,7 +135,7 @@ priority = 50
 retries = 0
 
 [[profile.ci.overrides]]
-filter = 'test(an_installed_inset_returns_after_loss_without_black)'
+filter = 'test(an_installed_inset_returns_after_loss_without_black) | test(previous_inset_lost_during_wait_leaves_main_on_air)'
 success-output = "final"
 
 [[profile.ci.overrides]]

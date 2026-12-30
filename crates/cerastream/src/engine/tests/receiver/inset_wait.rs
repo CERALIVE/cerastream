@@ -1,4 +1,6 @@
 use super::*;
+#[path = "inset_motion.rs"]
+mod motion;
 #[path = "inset_order.rs"]
 mod order;
 
@@ -87,6 +89,11 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
     let mut rows = stage.rows();
     rows.push(device("third", "serial-C", sizes(THIRD)));
     *engine.device_registry_guard() = registry_with_devices(rows.clone());
+    let motion = if case == During::Previous {
+        Some(motion::Motion::watch(&engine, &pad).await)
+    } else {
+        None
+    };
     let (probe, blocked, allow) = withhold(&pad);
     engine.set_bus(cerastream_ipc::EventBus::new());
     let mut events = engine.bus.get().unwrap().subscribe();
@@ -135,6 +142,9 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         return;
     }
     interrupt(case, &mut stage, &pad).await;
+    if let Some(trace) = &motion {
+        trace.withdrawn();
+    }
     let reply = tokio::time::timeout(Duration::from_secs(4), worker)
         .await
         .unwrap()
@@ -156,7 +166,11 @@ async fn finish_wait(mut stage: Stage, engine: Arc<Engine>, pair: Look, case: Du
         stage.is_undone(impossible()).await.unwrap();
     }
     stage.list();
-    stage.settle().await.unwrap();
+    let settled = stage.settle().await;
+    if let Some(trace) = motion {
+        trace.check();
+    }
+    settled.unwrap();
     let expected = match case {
         During::Main | During::MainHub => Look::one(SECOND),
         During::Previous | During::Hub => Look::one(MAIN),
