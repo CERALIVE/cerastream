@@ -46,6 +46,7 @@ pub(crate) mod default_resolution;
 mod guarded_close;
 pub(crate) mod hdmirx;
 pub(crate) mod orientation;
+mod negotiated;
 mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
@@ -448,7 +449,14 @@ impl PreparedCaptureLeg {
             link_tail(&tail_src)
         })();
         match attached {
-            Ok(sink_pad) => Ok(RealizedCaptureLeg { sink_pad, elements }),
+            Ok(sink_pad) => {
+                if let Some(source) = elements.first() {
+                    negotiated::observe(pipeline, source, |line| {
+                        cerastream_core::jlog!(Info, "{line}");
+                    });
+                }
+                Ok(RealizedCaptureLeg { sink_pad, elements })
+            }
             Err(error) => {
                 for element in &elements {
                     if element.parent().is_some() {
