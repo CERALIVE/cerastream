@@ -1,6 +1,5 @@
-//! The publication order: frames are numbered and sent here, lifecycle and
-//! must-deliver ones under the lifecycle lock, and a socket joins its ring and
-//! marks a lag under that same lock.
+//! The publication order: all frames are numbered and sent here under
+//! the lifecycle lock. A socket joins its ring and marks a lag under the same lock.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -43,11 +42,6 @@ pub(crate) struct Joined {
     /// Every must-deliver frame numbered below this was sent before the join;
     /// every later one reaches `receiver`.
     pub(crate) numbering: Numbering,
-}
-
-/// A topic whose frames a client must not silently lose (r17 D6).
-pub(crate) fn must_deliver(topic: EventTopic) -> bool {
-    MUST_DELIVER.contains(&topic)
 }
 
 /// The must-deliver topics among `topics`, once each.
@@ -403,6 +397,29 @@ mod tests {
             "a socket resubscribe must not drop a counted frame published as it joins: \
              the server closes the connection instead"
         );
+    }
+
+    // Telemetry runs outside the engine lock. It must respect the publication
+    // order too, or it can split a config-change result from its program status.
+    #[test]
+    fn independent_telemetry_uses_the_publication_order() {
+        let bus = EventBus::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let record = Rc::clone(&seen);
+        hook(move |point, bus| {
+            if point == Point::NumberedNotSent {
+                record
+                    .borrow_mut()
+                    .push(bus.inner.lifecycle.try_lock().is_err());
+            }
+        });
+        bus.publish(Event::Bitrate {
+            seq: 0,
+            current_bitrate: 4000,
+            max_bitrate: 6000,
+        });
+        unhook();
+        assert_eq!(*seen.borrow(), [true]);
     }
 
     /// Architecture guard, not a delivery proof: a must-deliver frame is numbered and

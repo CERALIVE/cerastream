@@ -1230,20 +1230,38 @@ async fn retirement_eos(method: &str, params: Value) {
         assert_eq!(reply["result"]["phase"], "applied", "{reply}");
         vec![
             (StreamState::Starting, Some(attempt.clone())),
+            (StreamState::Streaming, Some(attempt.clone())),
             (StreamState::Streaming, Some(attempt)),
         ]
     };
     let mut all = status.clone();
-    all.extend(std::iter::from_fn(|| events.try_recv().ok()).filter_map(
-        |frame| match &frame.params {
-            Event::Status {
-                state, attempt_id, ..
-            } => Some((*state, attempt_id.clone())),
-            _ => None,
-        },
-    ));
+    let mut tail = Vec::new();
+    while !events.is_empty() {
+        let frame = events.try_recv().unwrap();
+        if let Event::Status {
+            state, attempt_id, ..
+        } = &frame.params
+        {
+            all.push((*state, attempt_id.clone()));
+        }
+        if matches!(
+            frame.params,
+            Event::Status { .. } | Event::ConfigChange { .. }
+        ) {
+            tail.push(json!(frame.params));
+        }
+    }
     if method != "stop" {
         engine.stop(None).await.unwrap();
+        let [.., provisional, applied, refresh] = tail.as_slice() else {
+            panic!("{tail:?}")
+        };
+        assert_eq!(provisional["state"], "streaming");
+        assert_eq!(provisional["stream_id"], provisional["attempt_id"]);
+        assert_eq!(applied["phase"], "applied");
+        assert_eq!(applied["attempt_id"], reply["result"]["attempt_id"]);
+        assert!(refresh.get("stream_id").is_none());
+        assert!(refresh["active_encode"].is_object());
     }
     assert!(
         !status.iter().any(|(state, _)| *state == StreamState::Idle),
@@ -1905,7 +1923,7 @@ async fn committed_owner_survives_a_config_rebuild_while_cancel_is_waiting() {
         session.liveness.record(2);
         Ok(session)
     }));
-    b.call("subscribe-events", json!({"topics":["status"]}))
+    b.call("subscribe-events", json!({"topics":["status", "error"]}))
         .await;
     a.send("change-config", json!({"resolution": "1280x720"}))
         .await;
@@ -1930,21 +1948,19 @@ async fn committed_owner_survives_a_config_rebuild_while_cancel_is_waiting() {
         matches!(cancelled, cerastream_ipc::Dispatch::Reply(value) if value["attempt_id"] == id)
     );
 
-    let events = [
-        b.next().await,
-        b.next().await,
-        b.next().await,
-        b.next().await,
-    ];
-    for (event, expected) in events
-        .iter()
-        .zip(["starting", "streaming", "stopping", "idle"])
-    {
-        assert_eq!(event["params"]["state"], expected);
-        if expected != "idle" {
-            assert_eq!(event["params"]["attempt_id"], id);
+    // Drain through a FIFO marker so even a second terminal Idle fails the test.
+    let events = status_snapshot::statuses(&engine, &mut b).await;
+    let expected = ["starting", "streaming", "streaming", "stopping", "idle"];
+    assert_eq!(events.len(), expected.len(), "{events:?}");
+    for (event, state) in events.iter().zip(expected) {
+        assert_eq!(event["state"], state, "{events:?}");
+        if state != "idle" {
+            assert_eq!(event["attempt_id"], id);
         }
     }
+    assert_eq!(events[1]["stream_id"], id);
+    assert!(events[2].get("stream_id").is_none());
+    assert!(events[2]["active_encode"].is_object());
     assert_eq!(engine.inner.lock().counter, 2);
     assert_eq!(probe.stopped.load(Ordering::SeqCst), 2);
 }

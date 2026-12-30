@@ -458,6 +458,61 @@ impl Program {
     }
 }
 
+// No heartbeat runs in this fixture. Inspect only events queued by the time Apply replies.
+fn assert_change_events(
+    mut events: tokio::sync::broadcast::Receiver<Arc<cerastream_ipc::EventEnvelope>>,
+    reply: &ChangeConfigResult,
+    expected: Option<(&str, &str)>,
+) {
+    let mut terminal = false;
+    while !events.is_empty() {
+        let event = events.try_recv().unwrap();
+        match &event.params {
+            Event::ConfigChange {
+                attempt_id,
+                phase,
+                reason,
+                ..
+            } if *phase != ConfigChangePhase::Applying => {
+                assert!(!terminal, "duplicate terminal");
+                assert_eq!(attempt_id, &reply.attempt_id);
+                assert_eq!(*phase, reply.phase);
+                assert_eq!(reason, &reply.reason);
+                terminal = true;
+                if let Some((size, input)) = expected {
+                    let next = events
+                        .try_recv()
+                        .expect("missing status immediately after verdict");
+                    let Event::Status {
+                        state: StreamState::Streaming,
+                        streaming: true,
+                        attempt_id: None,
+                        active_encode: Some(encode),
+                        ..
+                    } = &next.params
+                    else {
+                        panic!("expected full legacy program status, got {:?}", next.params);
+                    };
+                    assert_eq!(encode.resolution, size);
+                    assert_eq!(encode.pipeline_playing, Some(true));
+                    assert_eq!(encode.active_input.as_deref(), Some(input));
+                }
+            }
+            Event::Status {
+                state: StreamState::Streaming,
+                ..
+            } if terminal => {
+                panic!(
+                    "unexpected streaming status after verdict: {:?}",
+                    event.params
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(terminal, "missing terminal for {reply:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_size_change_opens_nothing_and_keeps_the_graph() {
     let name = "a_size_change_opens_nothing_and_keeps_the_graph";
@@ -469,7 +524,9 @@ async fn a_size_change_opens_nothing_and_keeps_the_graph() {
     let before = program.graph();
     let mut sent = vec![dims(FULL)];
     for size in [SMALL, FULL].repeat(5) {
+        let events = program.bus.subscribe();
         let reply = program.resize(size).await;
+        assert_change_events(events, &reply, Some((size, A)));
         sent.push(dims(size));
         assert_eq!(reply.phase, ConfigChangePhase::Applied, "{reply:?}");
         assert_eq!(program.link.sizes(), sent, "applied, but not yet sent");
@@ -519,10 +576,12 @@ async fn an_unplug_during_the_change_is_an_ordinary_camera_loss() {
     let fixture = Fixture::new();
     let program = program(&fixture, FULL).await;
     let before = program.graph();
+    let events = program.bus.subscribe();
     let change = program.held_at(SMALL).await;
     program.unplug().await;
     program.link.hold(false);
     let reply = change.await.unwrap().unwrap();
+    assert_change_events(events, &reply, Some((SMALL, STANDBY_LEG_ID)));
     assert_eq!(
         (reply.phase, reply.state),
         (ConfigChangePhase::Applied, StreamState::Streaming),
@@ -554,6 +613,7 @@ async fn a_camera_lost_before_the_change_keeps_the_old_size() {
     let (entered, applying) = oneshot::channel();
     let (resume, held) = oneshot::channel();
     *program.engine.applying_barrier.lock() = Some((entered, held));
+    let events = program.bus.subscribe();
     let change = program.change(serde_json::json!({ "resolution": SMALL }));
     tokio::time::timeout(BOUND, applying)
         .await
@@ -562,6 +622,7 @@ async fn a_camera_lost_before_the_change_keeps_the_old_size() {
     program.unplug().await;
     resume.send(()).unwrap();
     let reply = change.await.unwrap().unwrap();
+    assert_change_events(events, &reply, Some((FULL, STANDBY_LEG_ID)));
     assert_eq!(reply.phase, ConfigChangePhase::Reverted, "{reply:?}");
     assert_eq!(reply.reason.as_deref(), Some(REASON_NO_CAMERA));
     assert_eq!(program.graph().pipeline, before.pipeline);
@@ -590,7 +651,9 @@ async fn a_size_without_its_keyframe_is_undone_in_the_same_graph() {
             gst::PadProbeReturn::Ok
         }
     });
+    let events = program.bus.subscribe();
     let reply = program.resize(SMALL).await;
+    assert_change_events(events, &reply, Some((FULL, A)));
     assert_eq!(
         (reply.phase, reply.state),
         (ConfigChangePhase::Reverted, StreamState::Streaming),
@@ -616,6 +679,7 @@ async fn an_encoder_that_fails_on_the_new_size_is_replaced() {
     let fixture = Fixture::new();
     let program = program(&fixture, FULL).await;
     let before = program.graph();
+    let events = program.bus.subscribe();
     let change = program.held_at(SMALL).await;
     assert_eq!(program.graph(), before);
     gst::element_error!(
@@ -625,6 +689,7 @@ async fn an_encoder_that_fails_on_the_new_size_is_replaced() {
     );
     program.link.hold(false);
     let reply = change.await.unwrap().unwrap();
+    assert_change_events(events, &reply, Some((FULL, A)));
     assert_eq!(
         (reply.phase, reply.state),
         (ConfigChangePhase::Reverted, StreamState::Streaming),
@@ -646,6 +711,7 @@ async fn stop_wins_over_a_size_still_on_its_way() {
     let fixture = Fixture::new();
     let program = program(&fixture, FULL).await;
     let before = program.graph();
+    let events = program.bus.subscribe();
     let change = program.held_at(SMALL).await;
     assert_eq!(program.graph(), before);
     let stream = program.engine.inner.lock().current_stream().unwrap().0;
@@ -678,6 +744,7 @@ async fn stop_wins_over_a_size_still_on_its_way() {
         Some(cerastream_ipc::messages::TargetedStopOutcome::Released)
     );
     let reply = change.await.unwrap().unwrap();
+    assert_change_events(events, &reply, None);
     assert_eq!(reply.reason.as_deref(), Some("stopped"), "{reply:?}");
     program.receiver.expect_closed();
 }
@@ -717,7 +784,9 @@ async fn every_other_change_still_replaces_the_graph() {
         let program = program(&fixture, start).await;
         let before = program.graph();
         let size = delta["resolution"].as_str().unwrap().to_owned();
+        let events = program.bus.subscribe();
         let reply = program.change(delta).await.unwrap().unwrap();
+        assert_change_events(events, &reply, Some((&size, A)));
         assert_eq!(reply.phase, ConfigChangePhase::Applied, "{what}: {reply:?}");
         let after = program.graph();
         assert_ne!(after.pipeline, before.pipeline, "{what}");
