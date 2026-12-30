@@ -32,7 +32,7 @@ impl Engine {
                 .ok_or(EngineError::NotStreaming)?;
             (secondary.plan(session)?, composition.writer())
         };
-        let staged = swap.stage(self)?;
+        let mut staged = swap.stage(self)?;
         // The staged graph's native registration now holds it for teardown.
         // Let the Stop runner take lifecycle without waiting for the old pad.
         drop(owner.and_then(|(_, lifecycle)| lifecycle.take()));
@@ -48,14 +48,21 @@ impl Engine {
         }));
         #[cfg(test)]
         super::layout_only::reach_layout_barrier(&writer, &super::layout_only::SWAP_WRITTEN_HELD);
-        let failure = match write {
-            Ok(Ok(())) => {
+        let written = match write {
+            Ok(Ok(())) => staged.wait_for_picture(self, attempt),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(REASON_INTERNAL_ERROR.into()),
+        };
+        let failure = match written {
+            Ok(()) => {
                 let mut inner = self.inner.lock();
-                let live = inner
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| staged.matches(session));
-                if live && !inner.quarantined() {
+                let live = !inner.quarantined()
+                    && inner.stop_ledger.change.is_open(attempt)
+                    && inner
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| staged.accept(session));
+                if live {
                     match inner
                         .stop_ledger
                         .change
@@ -87,10 +94,9 @@ impl Engine {
                         }
                     }
                 }
-                EngineError::StartCancelled.to_string()
+                "inset camera or layout lost before install".to_owned()
             }
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => REASON_INTERNAL_ERROR.into(),
+            Err(reason) => reason,
         };
         let settled = self.inner.lock().stop_ledger.change.settled(attempt);
         if let Some(terminal) = settled {
