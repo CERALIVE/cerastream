@@ -360,7 +360,9 @@ fn goes_out(pad: &gst::Pad, buffer: &gst::BufferRef, boxed: &AtomicBool) -> Opti
     let closes = inset
         .as_ref()
         .is_some_and(|pad| pad.pad_flags().contains(gst::PadFlags::EOS));
-    let inset = inset.map(|pad| read(&frame, INSET.map(|(name, _)| pad.property::<i32>(name))));
+    // Sample the fixture's fixed box, not four live properties of a pad
+    // that may still have the compositor's -1 size while it is attaching.
+    let inset = inset.map(|_| read(&frame, INSET.map(|(_, value)| value)));
     let inset = inset.filter(|own| !matches!(own, Mark::Plain));
     let is_drawn = inset.is_some() || !is_layout;
     let was_drawn = boxed.fetch_or(is_drawn, Ordering::SeqCst);
