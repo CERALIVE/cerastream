@@ -393,17 +393,42 @@ impl Program {
             gate_ms: 15_000,
             ..ChangeDeadlines::PRODUCTION
         });
-        let encoded = self.encoded(size);
+        let original = self.graph().pipeline;
+        let mut encoded = self.encoded(size);
         self.link.hold(true);
-        let change = self.change(serde_json::json!({ "resolution": size }));
-        let result = tokio::time::timeout(BOUND, encoded).await;
-        if !matches!(result, Ok(Ok(()))) {
-            // A replacement drops the old mux probe. Release any blocked sender
-            // before reporting the missed in-place cut, even on timeout.
-            self.link.hold(false);
-            panic!("the original mux did not encode {size}: {result:?}");
+        let mut change = self.change(serde_json::json!({ "resolution": size }));
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let deadline = tokio::time::sleep(BOUND);
+        tokio::pin!(deadline);
+        // Holding the original pipeline also keeps its pad probe alive after
+        // retirement. Detect replacement directly instead of waiting for EOF.
+        loop {
+            tokio::select! {
+                seen = &mut encoded => {
+                    if seen.is_ok() {
+                        return change;
+                    }
+                    self.link.hold(false);
+                    panic!("lost the original mux before three pictures at {size}");
+                }
+                reply = &mut change => {
+                    self.link.hold(false);
+                    panic!("Apply ended before three held pictures at {size}: {reply:?}");
+                }
+                _ = tick.tick() => {
+                    let same = self.engine.inner.lock().session.as_ref()
+                        .is_some_and(|s| s.pipeline == original);
+                    if !same {
+                        self.link.hold(false);
+                        panic!("Apply retired the original graph instead of resizing it to {size}");
+                    }
+                }
+                _ = &mut deadline => {
+                    self.link.hold(false);
+                    panic!("the original graph stayed live without three pictures at {size}");
+                }
+            }
         }
-        change
     }
 
     /// A's cable comes out, and black takes its place.
