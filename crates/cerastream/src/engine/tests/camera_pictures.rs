@@ -443,12 +443,23 @@ mod tracer {
         }
 
         fn element_add_pad(&self, _: u64, element: &gst::Element, pad: &gst::Pad) {
-            if element.type_().name() == "GstCompositor" && pad.name() == "sink_1" {
-                for (name, value) in inset_box() {
-                    pad.set_property(name, value);
-                }
-                pad.set_property("zorder", 1_u32);
+            if element.type_().name() != "GstCompositor"
+                || pad.direction() != gst::PadDirection::Sink
+            {
+                return;
             }
+            // GstVideoAggregator overwrites zorder after adding the pad.
+            // Match rgacompositor's role order after the request finishes,
+            // including when sink_0 returns while the old sink_1 still exists.
+            pad.connect_linked(|pad, _| {
+                let inset = pad.name() == "sink_1";
+                pad.set_property("zorder", u32::from(inset));
+                if inset {
+                    for (name, value) in inset_box() {
+                        pad.set_property(name, value);
+                    }
+                }
+            });
         }
     }
 }

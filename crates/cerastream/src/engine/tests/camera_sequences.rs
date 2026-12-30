@@ -2581,6 +2581,19 @@ async fn delayed_suspend_keeps_both_reopened_pictures_on_the_same_graph() {
     assert_eq!(stage.viewers_see().await.unwrap(), Some(Look::one(MAIN)));
     camera_pictures::expect(vec![(1, pair)]);
     engine.settled_rebind_tick();
+    assert_eq!(stage.look().unwrap(), Some(pair), "both inputs reopened");
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        for leg in &session.legs {
+            assert_eq!(
+                leg.sink_pad.property::<u32>("zorder"),
+                u32::from(leg.id == "rear"),
+                "{}",
+                leg.id
+            );
+        }
+    }
     camera_pictures::arrives(pair).await.unwrap();
     run_pending(&engine).await;
     assert_eq!(pipeline(), original);
