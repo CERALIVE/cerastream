@@ -88,7 +88,7 @@ impl Gateway {
     fn publishing_media(media: Media) -> Self {
         gst::init().unwrap();
         // The same software decoder here and in CI.
-        for factory in ["nvh264dec", "vulkanh264dec", "vah264dec"] {
+        for factory in ["nvh264dec", "vulkanh264dec", "vah264dec", "avdec_h264"] {
             if let Some(factory) = gst::ElementFactory::find(factory) {
                 factory.set_rank(gst::Rank::NONE);
             }
