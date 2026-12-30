@@ -55,20 +55,25 @@ running layout, unlinked, with its first picture held at its own tail. Its
 format may pass, its pictures may not. Until that picture arrives nothing on
 air is touched: the old inset keeps moving, and a refusal only drops the new
 camera. The wait takes at most two seconds and ends at the first picture. It is
-not a deadline on native driver calls or teardown.
+not a deadline on native driver calls or teardown. A first picture that comes a
+little later, because closing a lost old camera held the wait, may still be
+accepted: the camera proved that it works, and the two seconds are our patience,
+not a promise.
 
 The wait ends with `reverted` when the new camera fails, disappears, sends a
 format the layout refuses or shows nothing in time, and at once when the main
 camera is lost, because its recovery waits for the change to end. Losing the old
 inset is an ordinary loss: the main carries on and the new camera can still take
-the place. The wait checks for a Stop every 15 ms. Another Apply is refused
-meanwhile. A refused camera is not selected when it is plugged in again.
+the place. The wait checks for a Stop after every 15 ms receive slice, not at a
+guaranteed interval. Another Apply is refused meanwhile. A refused camera is not selected when it is plugged in again.
 
 The wait looks for all three cameras itself, because the supervision tick stands
 still during a change and an unplugged camera may report nothing for seconds. A
-camera is gone when discovery no longer lists it and it does not stand at its USB
-port either. A libuvc open hides its own node, so there only the port tells. Busy
-discovery tells nothing.
+camera is gone when discovery no longer lists it and its USB port is empty or has
+another device. A libuvc open hides its own node, so there only the port tells.
+Only a positive finding counts: busy discovery, a failed read of the USB unit or a
+row that misses the model ID tells nothing. The check before a camera is opened stays strict:
+there, a unit that cannot be verified is refused.
 
 Then swap in one step. Unlink the old camera under `inner`, so its own loss
 either came first or leaves the pad alone. Link the new one, write the layout and

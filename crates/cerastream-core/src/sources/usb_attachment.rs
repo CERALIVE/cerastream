@@ -62,6 +62,17 @@ impl UsbAttachment {
     pub fn stands(&self, root: &Path) -> bool {
         Self::at_port(root, &self.port).as_ref() == Some(self)
     }
+
+    /// Whether its port is proven empty or has another device object. A failed read proves
+    /// neither, and then [`Self::stands`] is false too.
+    #[must_use]
+    pub fn gone(&self, root: &Path) -> bool {
+        let port = self.port.trim_start_matches("usb:");
+        match root.join("sys/bus/usb/devices").join(port).metadata() {
+            Ok(unit) => unit.ino() != self.inode,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
 }
 
 fn number(dir: &Path, key: &str) -> Option<u8> {

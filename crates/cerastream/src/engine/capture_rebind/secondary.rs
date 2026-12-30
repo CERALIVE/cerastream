@@ -1,6 +1,7 @@
 use cerastream_ipc::error::CaptureCause;
 use gstreamer::prelude::*;
 
+use crate::engine::capture::resolve::sysfs_root;
 use crate::engine::capture::{
     prepare_capture_leg, probe_secondary_leg, CaptureLegSpecError, PreparedCaptureLeg,
 };
@@ -9,7 +10,7 @@ use crate::engine::composition::{
     op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, CompositionSession,
     Incoming, Opened, Restoration, SECONDARY_PAD_INDEX,
 };
-use crate::engine::held_devices::{another_camera, attachment_moved, held_for};
+use crate::engine::held_devices::{another_camera, held_for};
 use crate::engine::{authority::CutIn, config_change::ChangeClaim, Inner};
 use cerastream_core::sources::DiscoveredDevice;
 use cerastream_core::switching::SwitchEngine;
@@ -213,17 +214,20 @@ struct Running {
 struct Plugged(DiscoveredDevice, bool);
 
 impl Plugged {
-    /// Discovery that is busy tells nothing.
+    /// Only what is proven counts: discovery that is busy and a failed read tell nothing.
     fn gone(&self, engine: &Engine) -> bool {
         let Self(camera, hidden) = self;
-        if *hidden {
-            return attachment_moved(camera);
+        if !hidden {
+            let Ok(devices) = engine.device_registry.try_lock() else {
+                return false;
+            };
+            let row = devices.get(&camera.id);
+            if row.is_some_and(|row| !another_camera(row, camera)) {
+                return false;
+            }
         }
-        let devices = engine.device_registry.try_lock();
-        devices.is_ok_and(|devices| match devices.get(&camera.id) {
-            Some(row) => another_camera(row, camera),
-            None => camera.usb_attachment.is_none() || attachment_moved(camera),
-        })
+        let unit = camera.usb_attachment.as_ref();
+        unit.map_or(!hidden, |unit| unit.gone(&sysfs_root()))
     }
 }
 
@@ -309,6 +313,14 @@ fn main_lost() -> ChangeFailure {
     refused("not needed: the main camera was lost")
 }
 
+/// Not after a Stop.
+fn still_open(inner: &Inner, attempt: &str) -> Result<(), ChangeFailure> {
+    if !inner.stop_ledger.change.is_open(attempt) || inner.quarantined() {
+        return Err(EngineError::StartCancelled.into());
+    }
+    Ok(())
+}
+
 fn runs(job: &RebindJob, session: &Session) -> bool {
     session.session_id == job.session_id && session.pipeline == job.pipeline
 }
@@ -354,6 +366,7 @@ impl LiveSecondary {
         // A graph still assembled in NULL has no running sources.
         let mut shown = self.job.pipeline.current_state() == gstreamer::State::Null;
         loop {
+            still_open(&engine.inner.lock(), attempt)?;
             let gone = |camera: &Option<Plugged>| camera.as_ref().is_some_and(|c| c.gone(engine));
             if self.camera.gone(engine) {
                 return Err(refused("disappeared before install"));
@@ -388,9 +401,7 @@ impl LiveSecondary {
         attempt: &str,
         shown: bool,
     ) -> Result<Option<Freed>, ChangeFailure> {
-        if !inner.stop_ledger.change.is_open(attempt) || inner.quarantined() {
-            return Err(EngineError::StartCancelled.into());
-        }
+        still_open(inner, attempt)?;
         let session = inner.session.as_mut().filter(|s| runs(&self.job, s));
         let session = session.ok_or(EngineError::NotStreaming)?;
         let sink = session.leg_pad(&self.job.route_id).cloned();
