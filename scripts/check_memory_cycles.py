@@ -81,7 +81,12 @@ def run_probe(out: Path, policy: str, cycles: int, retained: bool = False) -> tu
     with out.open("x") as log:
         result = subprocess.run(COMMAND, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=600, check=False)
     out.with_suffix(".exit").write_text(f"{result.returncode}\n")
-    return validate(out.read_text(), result.returncode, cycles, retained)
+    text = out.read_text()
+    try:
+        return validate(text, result.returncode, cycles, retained)
+    except InvalidReceipt:
+        print(f"{out.name} (exit {result.returncode}):\n{text}", file=sys.stderr)
+        raise
 
 
 def main() -> int:
@@ -100,6 +105,7 @@ def main() -> int:
             with (out / "allocator-control.log").open("x") as log:
                 result = subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False)
             if result.returncode != 0 or "ALLOCATOR-CONTROL retained=1,2,3 created=3 freed=3" not in (out / "allocator-control.log").read_text():
+                print((out / "allocator-control.log").read_text(), file=sys.stderr)
                 raise InvalidReceipt("native allocator retention control failed")
             print("PASS: 20-cycle ownership; planted retention rejected at 1/2/3; product stop trim exercised")
         case "measure":
