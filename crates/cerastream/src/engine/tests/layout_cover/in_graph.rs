@@ -44,6 +44,25 @@ impl Pair {
         assert_eq!(self.tells(), (name.clone(), true, vec![name]));
     }
 
+    /// The compositor fails, and the layout knows it.
+    async fn has_a_compositor_error(&self) {
+        let compositor = self.graph().by_name(VIDEO_COMPOSITOR_NAME).unwrap();
+        gst::element_error!(compositor, gst::StreamError::Failed, ("refused"));
+        let faults = async {
+            let down = || {
+                let inner = self.engine.inner.lock();
+                let layout = inner.session.as_ref().unwrap().composition.as_ref();
+                layout.is_some_and(|own| own.is_down())
+            };
+            while !down() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), faults)
+            .await
+            .expect("the layout notices the fault");
+    }
+
     /// The HDMI receiver of that camera reports a new signal.
     fn has_a_new_signal(&self, at: usize) {
         let changed = Arc::new(SourceChanges::Mock(AtomicBool::new(true)));
@@ -486,26 +505,26 @@ async fn a_compositor_error_under_the_cover_takes_one_new_graph() {
     }
     let mut pair = Pair::start(MAIN).await;
     pair.is_covered().await;
-    let compositor = pair.graph().by_name(VIDEO_COMPOSITOR_NAME).unwrap();
-    gst::element_error!(compositor, gst::StreamError::Failed, ("refused"));
-    let faults = async {
-        let down = || {
-            let inner = pair.engine.inner.lock();
-            let layout = inner.session.as_ref().unwrap().composition.as_ref();
-            layout.is_some_and(|own| own.is_down())
-        };
-        while !down() {
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), faults)
-        .await
-        .expect("the layout notices the fault");
+    pair.has_a_compositor_error().await;
     assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
     camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
     pair.is_complete_again(SECOND, 1).await;
     pair.is_covered().await;
     pair.ends().await;
+}
+
+/// The new graph after such an error gets no picture either, though the inset has just passed its check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_graph_after_a_compositor_error_that_gets_no_picture_still_waits_for_the_pair() {
+    if !draws_alone() {
+        return;
+    }
+    let mut pair = Pair::start(MAIN).await;
+    pair.is_covered().await;
+    camera_pictures::expect(vec![(1, Look::BLACK)]);
+    falls_silent_at(2);
+    pair.has_a_compositor_error().await;
+    is_black_until_the_inset_sends(pair, 2).await;
 }
 
 /// A setting is changed while the inset fills the picture. That takes a new graph, and if it is refused the

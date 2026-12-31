@@ -305,7 +305,8 @@ impl Pair {
             self.engine.settled_rebind_tick();
             // A camera that is back shows that it sends before viewers see it.
             for at in [MAIN, SECOND] {
-                if self.in_graph && self.has(at) {
+                let silent = SILENT.lock().iter().any(|id| *id == CAMERAS[at].0);
+                if self.in_graph && self.has(at) && !silent {
                     self.plays(at).await;
                 }
             }
@@ -502,38 +503,60 @@ async fn a_cover_that_cannot_open_leaves_one_black_graph_that_both_cameras_can_j
     pair.engine.stop(None).await.unwrap();
 }
 
-/// The inset opens once more when the main camera drops, but sends nothing. The stream is black, and stays on
-/// that one graph until the inset sends pictures again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cover_that_sends_nothing_leaves_one_black_graph_that_both_cameras_can_join() {
-    if !isolated() {
-        return;
-    }
-    let mut pair = Pair::start(MAIN).await;
-    let stream = pair.stream();
+/// The inset sends nothing from that open on, counted from now. A cover opens it to check it, and then in
+/// its graph.
+fn falls_silent_at(open: usize) {
     let rear = || CAMERAS[SECOND].0.to_owned();
-    camera_pictures::expect(vec![(1, Look::BLACK)]);
     let silent = Box::new(move || SILENT.lock().push(rear()));
-    AT_OPEN.lock().push((rear(), 1, silent));
-    pair.plays(SECOND).await;
-    pair.unplug_the_main_camera(row(SECOND));
-    pair.is_down().await;
+    AT_OPEN.lock().push((rear(), open, silent));
+}
+
+/// The cover sends nothing. The stream is black, and stays on that one graph until the inset sends pictures
+/// again. Then the pair comes back with each camera in its place.
+async fn is_black_until_the_inset_sends(mut pair: Pair, open: usize) {
+    let (stream, set) = (pair.stream(), pair.settings());
     assert_eq!(pair.goes_on().await, 1, "one black graph");
     camera_pictures::arrives(Look::BLACK).await.unwrap();
     let black = pair.graph();
     assert_eq!(pair.goes_on().await, 0, "it stays");
     // The cover, and then at most one try of the camera each time the engine looks after it.
-    assert!((2..=1 + 2 * ROUNDS).contains(&opened(SECOND)));
+    assert!((2..=open + 2 * ROUNDS).contains(&opened(SECOND)));
 
     camera_pictures::expect(vec![(1, Look::BLACK), (2, Look::one(SECOND))]);
     SILENT.lock().clear();
     assert_eq!(pair.goes_on().await, 0, "the inset joins the black graph");
     assert_eq!(pair.graph(), black);
     camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
-    pair.comes_back(SECOND).await;
-    assert_eq!(pair.stream(), stream);
+    pair.is_complete_again(SECOND, 1).await;
+    assert_eq!((pair.stream(), pair.settings()), (stream, set));
     pair.receiver.expect_program(&pair.engine);
     pair.engine.stop(None).await.unwrap();
+}
+
+async fn has_a_silent_cover(open: usize) {
+    let pair = Pair::start(MAIN).await;
+    camera_pictures::expect(vec![(1, Look::BLACK)]);
+    falls_silent_at(open);
+    pair.plays(SECOND).await;
+    pair.unplug_the_main_camera(row(SECOND));
+    pair.is_down().await;
+    is_black_until_the_inset_sends(pair, open).await;
+}
+
+/// The check of the cover sees no picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cover_that_sends_nothing_leaves_one_black_graph_that_both_cameras_can_join() {
+    if isolated() {
+        has_a_silent_cover(1).await;
+    }
+}
+
+/// The check sees pictures, and then the graph of the cover gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cover_that_falls_silent_after_its_check_still_waits_for_the_pair() {
+    if isolated() {
+        has_a_silent_cover(2).await;
+    }
 }
 
 /// A hub takes both cameras away at once. The stream is black on one graph, and both come back.
