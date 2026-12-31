@@ -5,6 +5,7 @@ use crate::engine::audio_mix::Opening;
 use crate::engine::composition::admit_edit_step;
 use crate::engine::Inner;
 use cerastream_core::graph::properties::CheckedPropertyExt;
+use std::sync::Arc;
 
 type Gate<'a> = (&'a parking_lot::Mutex<Inner>, CutIn);
 
@@ -17,7 +18,7 @@ fn admit_step(
 }
 
 #[derive(Default)]
-pub(in crate::engine) struct CameraEdits(Vec<Edit>);
+pub(in crate::engine) struct CameraEdits(Vec<Edit>, Option<Arc<CaptureRelease>>);
 
 enum Edit {
     Release {
@@ -51,6 +52,12 @@ enum Edit {
 }
 
 impl CameraEdits {
+    /// A camera that these edits take out counts as held by `kept` before the engine's lock is released. So
+    /// nothing opens it again before its close has even started.
+    pub(in crate::engine) fn held_by(kept: Option<&Arc<CaptureRelease>>) -> Self {
+        Self(Vec::new(), kept.cloned())
+    }
+
     pub(in crate::engine) fn run(self, kept: Option<&CaptureRelease>, gate: Option<Gate<'_>>) {
         let mut edits = self.0;
         edits.sort_by_key(|edit| !matches!(edit, Edit::Select { .. } | Edit::Show { .. }));
@@ -121,6 +128,10 @@ impl CameraEdits {
                         if state == gst::State::Null || kept.is_some() {
                             let _ = pipeline.remove(element);
                         }
+                    }
+                    // A camera that a Stop kept here is closed with its graph.
+                    if let Some(kept) = kept.filter(|_| admitted < leg.elements.len()) {
+                        kept.forget(&leg.elements[..1]);
                     }
                 }
                 Edit::Show {
@@ -213,11 +224,16 @@ impl CameraEdits {
             }
             return true;
         }
+        let (leg, identity) = (session.legs.remove(pos), session.cameras.identity(id));
+        if let Some((kept, camera)) = self.1.as_ref().zip(leg.elements.first()) {
+            kept.retain(camera);
+            kept.identify(camera, &identity);
+        }
         self.0.push(Edit::Remove {
             _admitted: admitted,
             pipeline: session.pipeline.clone(),
-            identity: session.cameras.identity(id),
-            leg: session.legs.remove(pos),
+            identity,
+            leg,
             unlink,
             target: session.capture_targets.get(id).cloned(),
         });

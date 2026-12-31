@@ -738,7 +738,7 @@ impl Engine {
         if let Some(read) = read {
             read.poll();
         }
-        let mut edits = CameraEdits::default();
+        let mut edits = CameraEdits::held_by(Some(&self.kept_capture));
         let (mut notices, work) = self.plan_rebind_tick(registry, returns, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         for job in work {

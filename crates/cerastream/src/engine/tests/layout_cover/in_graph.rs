@@ -794,6 +794,36 @@ async fn stop_ends_the_cover_while_the_main_camera_is_opened() {
     }
 }
 
+/// The main camera fails, but it is still plugged in and listed. Its driver does not close it. The engine looks
+/// for lost cameras on another thread meanwhile, and does not open this one a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_main_camera_is_not_opened_again_while_it_is_being_closed() {
+    if !draws_alone() {
+        return;
+    }
+    let mut pair = Pair::start(MAIN).await;
+    pair.plays(SECOND).await;
+    let (closes, closing) = std::sync::mpsc::channel();
+    let (let_go, hangs) = std::sync::mpsc::channel::<()>();
+    let hang = Box::new(move || {
+        closes.send(()).unwrap();
+        let _ = hangs.recv();
+    });
+    AT_CLOSE.lock().push((CAMERAS[MAIN].0.into(), hang));
+    camera_pictures::expect(vec![(1, Look::one(SECOND))]);
+    OPENED.lock().clear();
+    let source = pair.source(CAMERAS[MAIN].0);
+    gst::element_error!(source, gst::ResourceError::Read, ("the camera failed"));
+    closing.recv_timeout(Duration::from_secs(5)).unwrap();
+    pair.engine.capture_rebind_tick();
+    assert_eq!(opened(MAIN), 0, "opened while it is being closed");
+    assert!(pair.engine.camera_held(&row(MAIN)));
+
+    let_go.send(()).unwrap();
+    pair.is_complete_again(SECOND, 0).await;
+    pair.ends().await;
+}
+
 /// The driver of the lost main camera does not let go of it, however long the inset covers and though the
 /// camera is plugged in again. That keeps only this camera from the next stream, and neither Stop nor Start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -164,7 +164,7 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.rebind.as_ref())
             .map_or_else(Instant::now, |ctx| ctx.now());
-        let mut edits = CameraEdits::default();
+        let mut edits = CameraEdits::held_by(Some(&self.kept_capture));
         let notice = composition_suspend_tick_locked(&mut inner, now, &mut edits);
         drop(inner);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));

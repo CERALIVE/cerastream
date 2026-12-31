@@ -218,7 +218,7 @@ impl Engine {
             }
             return notices;
         };
-        let mut edits = CameraEdits::default();
+        let mut edits = CameraEdits::held_by(Some(&self.kept_capture));
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
                 // opened clears the old mark. Check the new attachment against
