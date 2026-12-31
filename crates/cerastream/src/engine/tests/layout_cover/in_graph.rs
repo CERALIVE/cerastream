@@ -701,6 +701,9 @@ async fn a_switched_pair_starts_in_its_new_order() {
     saved["pipeline"] = json!("usb_mjpeg");
     saved["input_mode"] = json!("mjpeg");
     saved["framerate"] = json!(60);
+    // A receiver takes one stream.
+    pair.receiver = Receiver::listen();
+    saved["srt"]["port"] = json!(pair.receiver.port);
     camera_pictures::expect_anew(vec![(1, pair.both())]);
     let saved = serde_json::from_value(saved).unwrap();
     pair.engine.start(saved).await.unwrap();
