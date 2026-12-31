@@ -768,7 +768,9 @@ async fn overdue_camera_only_withholds_while_idle_and_recovers_on_release() {
     reached(entered).await;
     assert!(engine.watchdog_healthy());
     let overdue = engine.now_ms() + 15_001;
-    assert!(!engine.watchdog_healthy_at(overdue));
+    assert!(engine.watchdog_healthy_at(overdue));
+    assert!(engine.watchdog_healthy_at(overdue + 59_999));
+    assert!(!engine.watchdog_healthy_at(overdue + 60_000));
     let mut operator = Peer::connect(&server).await;
     let refused = operator
         .call("start", serde_json::to_value(race_start_params()).unwrap())
@@ -783,7 +785,7 @@ async fn overdue_camera_only_withholds_while_idle_and_recovers_on_release() {
     release.send(()).unwrap();
     engine.kept_capture.workers_finished();
     engine.capture_rebind_tick();
-    assert!(engine.watchdog_healthy_at(overdue));
+    assert!(engine.watchdog_healthy_at(overdue + 60_001));
     engine.watchdog_sent();
     assert_next_stream(&engine, &server, &mut operator).await;
 }
@@ -813,11 +815,12 @@ async fn a_start_already_accepted_keeps_pinging_despite_an_overdue_camera() {
         .call("stop", json!({"attempt_id":id,"cause":"operator"}))
         .await;
     assert_eq!(reply["result"]["outcome"], "released", "{reply}");
-    assert!(!engine.watchdog_healthy_at(overdue));
+    assert!(engine.watchdog_healthy_at(overdue));
+    assert!(!engine.watchdog_healthy_at(overdue + 60_000));
     release.send(()).unwrap();
     engine.kept_capture.workers_finished();
     engine.capture_rebind_tick();
-    assert!(engine.watchdog_healthy_at(overdue));
+    assert!(engine.watchdog_healthy_at(overdue + 60_001));
 }
 
 #[tokio::test]
@@ -836,11 +839,48 @@ async fn advancing_stream_pings_when_a_dropped_device_is_overdue() {
     install_stream(&engine, Some(session));
     assert!(engine.watchdog_healthy_at(now));
     engine.stop(None).await.unwrap();
-    assert!(!engine.watchdog_healthy_at(now));
+    assert!(engine.watchdog_healthy_at(now));
+    assert!(!engine.watchdog_healthy_at(now + 60_000));
     release.send(()).unwrap();
     engine.kept_capture.workers_finished();
     engine.capture_rebind_tick();
+    assert!(engine.watchdog_healthy_at(now + 60_001));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_restart_after_an_old_close_gets_a_fresh_idle_minute() {
+    let (engine, _, server) = setup();
+    let mut operator = Peer::connect(&server).await;
+    let first = start_legacy(&server, &mut operator).await;
+    let camera = closing_camera();
+    let (closing, (entered, release)) = seam();
+    *camera.imp().closing.lock() = Some(closing);
+    camera.set_state(gst::State::Ready).unwrap();
+    assert!(!engine.kept_capture.close(&camera));
+    reached(entered).await;
+    let now = engine.now_ms() + 26_000;
+    let stop = operator
+        .call("stop", json!({"attempt_id":first,"cause":"operator"}))
+        .await;
+    assert_eq!(stop["result"]["outcome"], "released", "{stop}");
     assert!(engine.watchdog_healthy_at(now));
+    let transports = counted(&engine);
+    let next = start_legacy(&server, &mut operator).await;
+    let transport = Arc::clone(&transports.lock()[0]);
+    sends_through(&engine, &transport).await;
+    assert!(engine.camera_held(&lost_camera()));
+    let stop = operator
+        .call("stop", json!({"attempt_id":next,"cause":"operator"}))
+        .await;
+    assert_eq!(stop["result"]["outcome"], "released", "{stop}");
+    // No tick during the short stream: admission itself must reset the timer.
+    assert!(engine.watchdog_healthy_at(now + 60_000));
+    assert!(engine.watchdog_healthy_at(now + 119_999));
+    assert!(!engine.watchdog_healthy_at(now + 120_000));
+    release.send(()).unwrap();
+    engine.kept_capture.workers_finished();
+    engine.capture_rebind_tick();
+    assert!(engine.watchdog_healthy_at(now + 120_001));
 }
 
 /// The overdue work reported a failed release: the fence never lifts.

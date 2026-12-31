@@ -255,6 +255,58 @@ fn a_held_microphone_only_refuses_its_own_endpoint() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_microphone_still_closing_does_not_pin_the_audio_thread_at_stop() {
+    use crate::engine::audio_mix_tests::harness::NullTransport;
+    use crate::engine::start_attempt::LegacyStream;
+    use crate::engine::{Config, Engine, HardwareKind, Session, StreamState};
+    use cerastream_ipc::engine::EngineControl;
+
+    gst::init().unwrap();
+    for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let safety = super::super::AudioSafety {
+            kept: Some(engine.kept_capture.clone()),
+            cancel: None,
+        };
+        let device = super::super::ResolvedAudioDevice::new(backend, "hw:CARD=A", "A")
+            .with_safety(safety.clone());
+        let source: Source = glib::Object::new();
+        source.set_state(gst::State::Ready).unwrap();
+        let (entered, parked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *source.imp().alsa_gate.lock() = Some(TransitionGate {
+            step: gst::StateChange::ReadyToNull,
+            entered,
+            resume,
+        });
+        let mut session = Session::fake(Arc::new(NullTransport));
+        let dropped = source.clone();
+        session.audio_thread = Some(std::thread::spawn(move || {
+            assert!(super::super::close_capture(&dropped, &device).is_err());
+        }));
+        {
+            let mut inner = engine.inner.lock();
+            let mut legacy = LegacyStream::new().unwrap();
+            legacy.mark_committed();
+            inner.legacy_stream = Some(legacy);
+            inner.state = StreamState::Streaming;
+            inner.session = Some(session);
+        }
+        parked.recv_timeout(LIMIT).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(2), engine.stop(None)).await;
+        let held = !safety.available(backend, "hw:CARD=A", "A");
+        let peer = safety.available(backend, "hw:CARD=B", "B");
+        release.send(()).unwrap();
+        answer.expect("the native close held Stop").unwrap();
+        assert!(held && peer);
+        engine.kept_capture.workers_finished();
+        engine.capture_rebind_tick();
+        assert_eq!(source.current_state(), gst::State::Null);
+        assert!(safety.available(backend, "hw:CARD=A", "A"));
+    }
+}
+
 #[test]
 fn blocked_alsa_playing_refuses_reopen_until_null() {
     blocked_alsa_probe(gst::StateChange::PausedToPlaying, false);
