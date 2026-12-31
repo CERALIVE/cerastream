@@ -974,7 +974,7 @@ impl Engine {
                 let defer = self.inner.lock().rebuild.device_free;
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
-                        bound.source(backend, &device, origin, defer)?;
+                        bound.source(backend, &device, origin, defer, safety)?;
                     (resolved, factory, InitialAudio::decided(lost))
                 } else if defer {
                     let factory: Arc<AudioSourceFactory> = Arc::new(realize_audio_source);

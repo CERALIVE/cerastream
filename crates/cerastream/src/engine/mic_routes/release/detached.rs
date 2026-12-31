@@ -64,6 +64,27 @@ impl CaptureRelease {
                     .all(|job| job.element.as_ref().is_some_and(|e| self.is_device(e))))
     }
 
+    /// Move only the removed reader's outstanding close. Its root owns the
+    /// retained READY leaf, and NULL verification checks the entire subtree.
+    pub(in crate::engine) fn detach_mic(
+        &self,
+        root: &gst::Element,
+        device: &crate::engine::audio::ResolvedAudioDevice,
+    ) {
+        let Some(kept) = &device.safety.kept else {
+            return;
+        };
+        let mut pending = self.pending.lock();
+        if let Some(index) = pending
+            .iter()
+            .position(|job| job.element.as_ref() == Some(root))
+        {
+            kept.remember_mic(root, device.backend(), device.selection(), device.target());
+            self.forget_closed(root);
+            kept.pending.lock().push(pending.swap_remove(index));
+        }
+    }
+
     pub(in crate::engine) fn remember_mic(
         &self,
         element: &gst::Element,

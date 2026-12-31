@@ -341,10 +341,23 @@ impl ProgramAudioBranch {
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
         // A dropped reader must not remain a child that program NULL will
         // close a second time while its driver is still returning.
-        let closed = close_capture(&self.source, &self.device);
-        let _ = self.container.remove(&self.source);
-        closed?;
-        self.device.safety.admit()?;
+        if self.source.parent().is_some() {
+            let closed = close_capture(&self.source, &self.device);
+            self.container
+                .remove(&self.source)
+                .map_err(|e| EngineError::Internal(format!("remove audio source: {e}")))?;
+            if let Err(error) = closed {
+                if let Some(graph) = self.device.release() {
+                    graph.detach_mic(&self.source, &self.device);
+                }
+                return Err(error);
+            }
+        }
+        self.device.safety.admit_device(
+            self.device.backend(),
+            self.device.selection(),
+            self.device.target(),
+        )?;
         let raw = (self.source_factory)(&self.source_spec)?;
         let held = self.device.release().map(|release| release.guard(&raw));
         let src = super::alsa_drift::source(raw)?;
@@ -379,9 +392,13 @@ impl ProgramAudioBranch {
         if self.capture_bridge.is_some() && !self.availability.rebuild_required {
             return Ok(());
         }
-        if let Some(bridge) = self.capture_bridge.as_ref() {
-            close_capture(bridge, &self.device)?;
-            self.capture_bridge = None;
+        if let Some(bridge) = self.capture_bridge.take() {
+            if let Err(error) = close_capture(&bridge, &self.device) {
+                if let Some(graph) = self.device.release() {
+                    graph.detach_mic(bridge.upcast_ref(), &self.device);
+                }
+                return Err(error);
+            }
         }
         self.capture_end.take();
         let bridge = build_pipewire_capture_bridge(
@@ -511,7 +528,9 @@ fn build_pipewire_capture_bridge<'a>(
     input: &gst::Element,
     end: &Arc<CaptureEnd>,
 ) -> Result<OpenBridge<'a>, EngineError> {
-    device.safety.admit()?;
+    device
+        .safety
+        .admit_device(device.backend(), device.selection(), device.target())?;
     let pipeline = gst::Pipeline::new();
     end.watch(&pipeline);
     let source = source_factory(source_spec)?;

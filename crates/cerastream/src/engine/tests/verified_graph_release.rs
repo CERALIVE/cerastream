@@ -110,6 +110,13 @@ async fn pending_mic_close_after_verified_removal_only_fences_that_reader() {
         "invalid params: audio-device-unavailable: ALSA capture device 'hw:CARD=Mic4' is busy or unavailable",
         "{refused}"
     );
+    let alias = json!({"device":"plughw:4,0","codec":"opus"});
+    let refused = launch(&mut peer, alias, FIRST).await;
+    assert_eq!(
+        refused["error"]["message"],
+        "invalid params: audio-device-unavailable: ALSA capture device 'plughw:4,0' is busy or unavailable",
+        "{refused}"
+    );
     assert_eq!(opens.load(Ordering::Relaxed), 2);
     let other = json!({"device":"hw:CARD=Mic5","codec":"opus"});
     started(&launch(&mut peer, other, SECOND).await);
@@ -185,6 +192,8 @@ fn pending_mic_close_after_quiet_pipewire_replacement_blocks_live_retry() {
     assert!(branch.rebuild().is_err());
     entered.try_recv().unwrap();
     assert!(safety.available(backend, "other", "peer"));
+    assert!(!safety.available(backend, "mic", "renumbered"));
+    assert!(!safety.available(backend, "alias", "node"));
     let retry = branch.rebuild();
     assert_eq!(opens.load(Ordering::Relaxed), 2, "reopened while closing");
     assert!(retry.is_err());

@@ -101,7 +101,16 @@ in the launch binding, and rollback carries the binding from the same
 known-good record as the configuration. Quiet and embedded audio require
 no local proof. The graph owner retains every guarded READY transition;
 an unfinished release fences retry and meter reacquisition, including
-when graph assembly fails before there is a session. An internal transition
+when graph assembly fails before there is a session.
+
+During live recovery, once the branch removes an old ALSA reader or takes
+its PipeWire bridge out of use, the engine keeps any outstanding close
+for that microphone. Stop can finish while it closes. A retry checks both
+the selection and the resolved target before opening, including after a
+failed replacement. Verified probes, attached readers and the program
+graph still require confirmed release. These cases were simulated on a host.
+
+An internal transition
 or terminal `change-config` can report Idle before retirement acknowledges
 NULL; only a release acknowledgment permits restoring the latest saved
 backend, including changes accepted while native teardown was pending.

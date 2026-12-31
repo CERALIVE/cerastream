@@ -17,7 +17,7 @@ pub(crate) struct ResolvedAudioDevice {
     backend: AudioBackend,
     selection: String,
     target: AudioTarget,
-    pub(super) safety: AudioSafety,
+    pub(in crate::engine) safety: AudioSafety,
 }
 
 /// Shared by probes, capture branches and live mixer rebinds of a graph.
@@ -129,7 +129,7 @@ impl ResolvedAudioDevice {
         self
     }
 
-    pub(super) fn backend(&self) -> AudioBackend {
+    pub(in crate::engine) fn backend(&self) -> AudioBackend {
         self.backend
     }
 
