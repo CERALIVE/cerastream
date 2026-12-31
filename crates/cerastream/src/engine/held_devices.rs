@@ -401,8 +401,10 @@ impl Inner {
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
         let rebuild = &self.rebuild;
         let waits = rebuild.stands_in && !rebuild.adapted;
-        // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
+        // A layout opens the camera that the settings are for in exactly them, whatever the operator
+        // switched to or named, and any other one in a mode of its own.
         let for_layout = waits && !self.stands_in_for_one_camera();
+        session.cameras.for_layout = for_layout || params.composition.is_some();
         let named = if for_layout { &[] } else { rebuild.named() };
         session.cameras.program_output = rebuild.program_output();
         session.mark_stand_in(for_layout, rebuild.adapted, named);

@@ -117,6 +117,50 @@ async fn a_camera_stays_listed_through_failing_rejoins() {
     engine.stop(None).await.expect("the stream stops");
 }
 
+/// A refused every try, so the next one is far away. If it is plugged in again meanwhile, it does not wait
+/// for that, also if nothing saw it gone. Only right after a try it can be the engine's own doing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_that_is_plugged_in_again_does_not_wait_out_a_long_pause() {
+    if !in_own_process(
+        module_path!(),
+        "a_camera_that_is_plugged_in_again_does_not_wait_out_a_long_pause",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = Arc::new(standing_by(&fixture).await);
+    let clock = rebind_clock(&engine);
+    let interface = root().join("sys/devices/usb5/5-1/5-1:1.0");
+    discovery_lists(&engine, vec![discovered(A, "5-1", &interface)]);
+    let now = *clock.lock();
+    {
+        let mut inner = engine.inner.lock();
+        let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+        let own =
+            cerastream_core::sources::stable_identity(&discovered(A, "5-1", &interface)).unwrap();
+        ctx.last_self_release.insert(own, now);
+        let lane = ctx.lanes.entry(A.into()).or_default();
+        (0..9).for_each(|_| lane.on_failed_probe(now));
+    }
+    let tried = opened_ports().len();
+    // The kernel driver lets go of the node for a try, and takes it back.
+    for listed in [vec![], vec![discovered(A, "5-1", &interface)]] {
+        discovery_lists(&engine, listed);
+        recovery_pass(&engine);
+    }
+    assert_eq!(opened_ports().len(), tried, "the pause goes on");
+
+    unplug_a();
+    let interface = plug("5-1", "5", "7", SERIAL, false);
+    discovery_lists(&engine, vec![discovered(A, "5-1", &interface)]);
+    recovery_pass(&engine);
+    assert_eq!(opened_ports().len(), tried, "a failed try can do that too");
+    *clock.lock() += Duration::from_millis(SELF_CAUSED_ADD_WINDOW_MS);
+    recovery_pass(&engine);
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    engine.stop(None).await.expect("the stream stops");
+}
+
 /// A comes back under another number, stops sending while plugged in, and is tried again
 /// under its old number, all before the first rejoin is forgotten. It is one camera.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

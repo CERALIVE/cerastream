@@ -88,7 +88,12 @@ and repeat at 30 s. Nothing is abandoned for the session any more.
 
 Three rules keep the slow lane from becoming a livelock, and each is a test:
 
-- **Only a genuine ABSENT→PRESENT registry edge resets a lane.** The diff runs
+- **Only a genuine plug-in resets a lane.** That is an ABSENT→PRESENT registry
+  edge, or another USB device number at the camera's port (`CaptureRebindCtx.attached`),
+  which also shows a replug that was too short to be seen. Our own closes do not change
+  that number, but a camera that fails our try can come back with a new one, so within
+  the window below it waits until that is over. A twin's new number is not this
+  camera's. The edge's diff runs
   against the RAW committed registry (`previous_present`, seeded from the start
   routes), deliberately NOT the libuvc held-device union; otherwise the first
   normal tick reads as a hotplug and refills an exhausted lane.
@@ -212,7 +217,11 @@ the corresponding suspension, not a new quality cut.
   main place for Auto. A program resize keeps the ordered pair. Picking the
   inset as main during the wait swaps roles. After `switch-input` the new main
   opens like an inset, in its own best mode, because what is set was chosen for
-  the other camera. A pick by `change-config` asks it for exactly what is set.
+  the other camera. So does any other camera that `format_owner` does not name, as a
+  new one on the lost primary's number. For its return that open counts in full
+  (`Session::leads_as_it_is`), so the layout resumes with it each time. The owner is
+  asked for exactly what is set, and only stands in if it cannot send that. A pick by
+  `change-config` asks for exactly what is set too.
   Losing only the secondary degrades it alone and reports `degraded` (a matrix finding; it reported `normal`).
 - **Passthrough** (`passthrough_suspend.rs`). Source elements carry
   `passthrough:<input_id>:<n>` names (mux and appsink do not), so a failure is

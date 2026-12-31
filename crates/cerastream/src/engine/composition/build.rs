@@ -49,7 +49,7 @@ impl Engine {
             video: resolved.video,
             input_mode,
         };
-        // One that the operator switched to has no mode chosen for it, so it opens like an inset.
+        // One that the settings were not chosen for opens like an inset ([`Session::leads_as_it_is`]).
         let own_mode = self.inner.lock().rebuild.program_output()
             || is_for_another(&resolved.requested, &selection.primary);
         let source = primary_route.for_output(&selection.primary, own_mode);

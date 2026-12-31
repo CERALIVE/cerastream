@@ -1,6 +1,6 @@
 //! A layout loses its main camera, and the format of that camera is set. The other one covers for it in
 //! a format of its own, as it did in the box. The cameras of `camera_sequences.rs` all send MJPEG, so there
-//! the format of one always suits the other. These two have none in common.
+//! the format of one always suits the other. These two have none in common, or differ in their rate.
 
 use super::*;
 use crate::engine::config_change_tests::kept_link::Receiver;
@@ -11,6 +11,8 @@ use cerastream_ipc::messages::StartParams;
 
 const FULL: (u32, u32) = (1920, 1080);
 const FORMATS: [&str; 2] = ["video/x-h264", "image/jpeg"];
+/// `front` offers MJPEG too, as a Pocket 3 does.
+static DUAL: OnceLock<()> = OnceLock::new();
 /// How often the engine looks after it, each time long after the last.
 const ROUNDS: usize = 8;
 
@@ -30,10 +32,12 @@ fn row(at: usize) -> DiscoveredDevice {
     if at == SECOND {
         return device("rear", "serial-B", &[FULL]);
     }
-    let full = CapsEntry::new(FORMATS[MAIN])
-        .dims(FULL.0, FULL.1)
-        .framerate("30/1");
-    family::dual_format(BOTH).with_caps_entries(vec![full])
+    let formats = &FORMATS[..1 + usize::from(DUAL.get().is_some())];
+    let modes = formats.iter().map(|format| {
+        let full = CapsEntry::new(format).dims(FULL.0, FULL.1);
+        full.framerate("30/1")
+    });
+    family::dual_format(BOTH).with_caps_entries(modes.collect())
 }
 
 /// The camera as it is while its driver offers no format that the engine can open.
@@ -53,12 +57,14 @@ impl Pair {
         OWN.set(&[FULL]).unwrap();
         REAR.set(FULL).unwrap();
         // A main camera has to send the rate that is set. An inset has its own.
-        REAR_RATE.set([60, 30][main]).unwrap();
+        let fast = main == MAIN || more.get("framerate").is_some();
+        REAR_RATE.set(if fast { 60 } else { 30 }).unwrap();
         drop(family::rig(&Fixture::new(), BOTH));
         camera_pictures::TAGS.set(()).unwrap();
         let alone = more.get("composition").is_some();
         let drawn = [(SECOND, FULL), (MAIN, FULL)];
-        camera_pictures::watch(&drawn[..1 + usize::from(alone)]);
+        let both = alone || DUAL.get().is_some();
+        camera_pictures::watch(&drawn[..1 + usize::from(both)]);
         SOFTWARE_COMPOSITOR.store(true, Ordering::SeqCst);
         register_microphone();
         let fixture = Fixture::new();
@@ -125,13 +131,18 @@ impl Pair {
         self.engine.inner.lock().intent.intended.clone().unwrap()
     }
 
-    /// The main camera is unplugged with its microphone. Its source reports that twice, as the plugin and
-    /// its base class do.
+    /// The main camera is unplugged with its microphone.
     fn unplug_the_main_camera(&self, left: DiscoveredDevice) {
-        let id = CAMERAS[self.main].0;
+        self.unplug(self.main, vec![left]);
+    }
+
+    /// A camera is unplugged, and discovery lists what is `left`. Its source reports that twice, as the
+    /// plugin and its base class do.
+    fn unplug(&self, at: usize, left: Vec<DiscoveredDevice>) {
+        let id = CAMERAS[at].0;
         let source = self.source(id);
         GONE.lock().push(id.into());
-        self.lists(vec![left]);
+        self.lists(left);
         gst::element_error!(
             source,
             gst::ResourceError::Read,
@@ -205,16 +216,77 @@ impl Pair {
         matrix::pad(&self.engine, CAMERAS[at].0).expect("the camera is open")
     }
 
-    /// The unplugged camera is back while the one `on_air` covers for it.
+    /// The unplugged main camera is back while the one `on_air` covers for it.
     async fn comes_back(&mut self, on_air: usize) {
+        self.is_complete_again(on_air, 1).await;
+    }
+
+    async fn is_complete_again(&mut self, on_air: usize, graphs: usize) {
         GONE.lock().clear();
         camera_pictures::expect(vec![(1, Look::one(on_air)), (2, self.both())]);
         self.lists(vec![row(MAIN), row(SECOND), microphone()]);
-        assert_eq!(self.goes_on().await, 1, "one graph for the returned layout");
+        assert_eq!(self.goes_on().await, graphs, "graphs for the return");
         camera_pictures::arrives(self.both()).await.unwrap();
         for (at, format) in FORMATS.iter().enumerate() {
             assert_eq!(self.sends(at).0, *format);
         }
+    }
+
+    /// The main camera is away for a moment, and back before the other one covers for it. A layout sends
+    /// nothing without it, and opens its inset anew too, so for a moment there is no box.
+    async fn blinks(&mut self) {
+        camera_pictures::none_was_wrong().unwrap();
+        self.unplug(self.main, vec![row(1 - self.main), microphone()]);
+        self.is_down().await;
+        GONE.lock().clear();
+        self.lists(vec![row(MAIN), row(SECOND), microphone()]);
+        assert_eq!(self.goes_on().await, 0, "the same graph goes on");
+        camera_pictures::forget();
+        camera_pictures::expect(vec![(1, Look::one(self.main)), (2, self.both())]);
+        camera_pictures::arrives(self.both()).await.unwrap();
+    }
+
+    /// What the engine keeps once both cameras are back, apart from times.
+    fn remembers(&self) -> String {
+        let inner = self.engine.inner.lock();
+        let (intent, rebuild) = (&inner.intent, &inner.rebuild);
+        let session = inner.session.as_ref().unwrap();
+        let ctx = session.rebind.as_ref().unwrap();
+        let cameras = format!("{:?}", session.cameras);
+        let cameras: Vec<_> = cameras
+            .split(", ")
+            .filter(|own| !own.starts_with("next_key"))
+            .collect();
+        let opened: Vec<_> = ctx.committed_at.keys().collect();
+        format!(
+            "{cameras:?} {opened:?} {:?} {:?} {:?} {} {:?} {} {} {:?} {:?}",
+            ctx.lanes,
+            ctx.capture_causes,
+            intent.suspension,
+            intent.resume_attempts,
+            intent.refusal,
+            intent.waiting_for_inset,
+            intent.projection_diverged,
+            rebuild.layout_primary,
+            rebuild.mode_owner,
+        )
+    }
+
+    /// One camera is unplugged for a while, and nobody presses anything. The other one is on air alone, and
+    /// then both are back in their places. Only a lost main camera takes new graphs, one for each way.
+    async fn drops_out(&mut self, at: usize) {
+        let other = 1 - at;
+        let graphs = usize::from(at == self.main);
+        camera_pictures::expect(vec![(1, Look::one(other))]);
+        let mut left = vec![row(other)];
+        left.extend((at == SECOND).then(microphone));
+        self.unplug(at, left);
+        if at == self.main {
+            self.is_down().await;
+        }
+        assert_eq!(self.goes_on().await, graphs, "graphs for the loss");
+        camera_pictures::arrives(Look::one(other)).await.unwrap();
+        self.is_complete_again(other, graphs).await;
     }
 }
 
@@ -277,6 +349,8 @@ async fn a_cover_that_cannot_open_leaves_one_black_graph_that_both_cameras_can_j
     assert_eq!(pair.goes_on().await, 1, "one black graph");
     camera_pictures::arrives(Look::BLACK).await.unwrap();
     let black = pair.graph();
+    let refusal = |pair: &Pair| pair.engine.inner.lock().intent.refusal.clone();
+    assert!(refusal(&pair).is_some_and(|why| why.contains("rear")));
 
     camera_pictures::expect(vec![(1, Look::BLACK), (2, Look::one(SECOND))]);
     pair.lists(vec![row(SECOND)]);
@@ -284,6 +358,7 @@ async fn a_cover_that_cannot_open_leaves_one_black_graph_that_both_cameras_can_j
     assert_eq!(pair.graph(), black);
     camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
     pair.comes_back(SECOND).await;
+    assert_eq!(refusal(&pair), None, "the next one is logged again");
     assert_eq!(pair.stream(), stream);
     pair.receiver.expect_program(&pair.engine);
     pair.engine.stop(None).await.unwrap();
@@ -343,6 +418,134 @@ async fn a_pair_returns_after_a_switch_to_its_h264_inset_and_back() {
     if isolated() {
         swaps(SECOND).await;
     }
+}
+
+/// A Pocket 3 and an FX30, which sends only 60 fps, drop out in turn, again and again. The one that leads is
+/// `main`, or the other one if the operator `switches` to it at the first loss. That is the only thing he does.
+async fn drop_out_in_turn(main: usize, switches: bool, fps: i32) {
+    DUAL.set(()).unwrap();
+    let mut rate = json!({});
+    if fps == 60 {
+        rate = json!({"framerate": 60});
+    }
+    let mut pair = Pair::start_with(main, rate).await;
+    let stream = pair.stream();
+    if switches {
+        let cover = 1 - main;
+        camera_pictures::expect(vec![(1, Look::one(cover))]);
+        pair.unplug_the_main_camera(row(cover));
+        pair.is_down().await;
+        assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+        camera_pictures::arrives(Look::one(cover)).await.unwrap();
+        switch(&pair.engine, CAMERAS[cover].0).await;
+        pair.main = cover;
+        pair.comes_back(cover).await;
+    }
+    let set = pair.settings();
+    let mut known = None;
+    for round in 0..3 {
+        println!("round {round}: {} blinks", CAMERAS[pair.main].0);
+        pair.blinks().await;
+        for at in [pair.main, 1 - pair.main] {
+            println!("round {round}: {} drops out", CAMERAS[at].0);
+            pair.drops_out(at).await;
+            assert_eq!(pair.sends(MAIN).3, gst::Fraction::new(30, 1));
+            assert_eq!(pair.sends(SECOND).3, gst::Fraction::new(60, 1));
+            check_program(&pair.engine, "1920x1080", fps);
+            assert_eq!(pair.settings(), set);
+        }
+        let now = pair.remembers();
+        assert_eq!(known.get_or_insert(now.clone()), &now, "round {round}");
+    }
+    assert_eq!(pair.stream(), stream);
+    pair.receiver.expect_program(&pair.engine);
+    pair.engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_returns_every_time_after_one_switch_to_a_60_fps_camera() {
+    if isolated() {
+        drop_out_in_turn(MAIN, true, 30).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_returns_every_time_with_a_60_fps_inset() {
+    if isolated() {
+        drop_out_in_turn(MAIN, false, 30).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_returns_every_time_with_a_60_fps_main_camera() {
+    if isolated() {
+        drop_out_in_turn(SECOND, false, 60).await;
+    }
+}
+
+/// The camera that leads since a Switch is away, and a setting is changed meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_does_not_cancel_the_return_of_a_camera_that_leads_by_switch() {
+    if !isolated() {
+        return;
+    }
+    DUAL.set(()).unwrap();
+    let mut pair = Pair::start_with(MAIN, json!({"audio": {"mode": "none"}})).await;
+    for edit in [None, Some(json!({"codec": "h264"}))] {
+        let cover = 1 - pair.main;
+        camera_pictures::expect(vec![(1, Look::one(cover))]);
+        pair.unplug_the_main_camera(row(cover));
+        pair.is_down().await;
+        assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+        camera_pictures::arrives(Look::one(cover)).await.unwrap();
+        if let Some(edit) = edit {
+            assert_eq!(change(&pair.engine, edit).await, ConfigChangePhase::Applied);
+            camera_pictures::arrives(Look::one(cover)).await.unwrap();
+            assert_eq!(pair.goes_on().await, 0, "the change is the cover");
+        } else {
+            switch(&pair.engine, CAMERAS[cover].0).await;
+            pair.main = cover;
+        }
+        pair.comes_back(cover).await;
+        check_program(&pair.engine, "1920x1080", 30);
+    }
+    pair.engine.stop(None).await.unwrap();
+}
+
+/// A camera that sends only 60 fps gets the number of the lost main camera, which sent the 30 that are set.
+/// It leads the pair in its place, now and after it dropped out itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_60_fps_camera_on_the_number_of_the_lost_main_one_leads_the_pair() {
+    if !isolated() {
+        return;
+    }
+    DUAL.set(()).unwrap();
+    NEXT_REAR_RATE.set(60).unwrap();
+    let mut pair = Pair::start(SECOND).await;
+    camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+    pair.unplug_the_main_camera(row(MAIN));
+    pair.is_down().await;
+    assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+    camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+    REPLACED.store(true, Ordering::SeqCst);
+    for returns in [false, true] {
+        if returns {
+            camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+            pair.unplug_the_main_camera(row(MAIN));
+            pair.is_down().await;
+            assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+            camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+        }
+        GONE.lock().clear();
+        camera_pictures::expect(vec![(1, Look::one(MAIN)), (2, pair.both())]);
+        let new = device("rear", "serial-N", &[FULL]);
+        pair.lists(vec![row(MAIN), new, microphone()]);
+        assert_eq!(pair.goes_on().await, 1, "one graph for the pair");
+        camera_pictures::arrives(pair.both()).await.unwrap();
+        assert_eq!(pair.sends(SECOND).3, gst::Fraction::new(60, 1));
+        check_program(&pair.engine, "1920x1080", 30);
+    }
+    pair.engine.stop(None).await.unwrap();
 }
 
 /// The settings change in the two seconds before the cover starts, and again while it is on air.

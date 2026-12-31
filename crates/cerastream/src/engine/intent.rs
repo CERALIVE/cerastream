@@ -131,6 +131,7 @@ impl Inner {
     pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
         if matches!(kind, Some(TransitionKind::Resume | TransitionKind::Restore)) {
             self.intent.resume_attempts = 0;
+            self.intent.refusal = None;
         }
         self.settle_suspension(kind, since_ms);
         let layout = self
