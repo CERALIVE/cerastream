@@ -245,9 +245,14 @@ impl Engine {
     /// that is gone is not waited for, so its loss stays one pass.
     #[cfg(test)]
     pub(in crate::engine) fn settled_rebind_tick(&self) {
+        self.settle_rebind_with(|| self.capture_rebind_tick());
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn settle_rebind_with(&self, mut pass: impl FnMut()) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.capture_rebind_tick();
+            pass();
             let present = capture_video_devices(&self.device_registry_guard());
             let (present, _) = self.returning_cameras(present);
             let returning = |r: &Arc<Removal>| {
