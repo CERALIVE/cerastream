@@ -234,10 +234,8 @@ impl Pair {
         let phase = change(&self.engine, edit()).await;
         assert_eq!(phase, ConfigChangePhase::Reverted);
         camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
-        println!(
-            "black pictures: {}",
-            BRIEF - camera_pictures::allow_black(0)
-        );
+        let black = BRIEF - camera_pictures::allow_black(0);
+        println!("Black pictures: {black}, {BRIEF} at most");
         assert_eq!(self.settings(), set);
     }
 

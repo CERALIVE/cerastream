@@ -259,7 +259,12 @@ pub(super) fn isolated() -> bool {
         .output()
         .unwrap();
     for line in String::from_utf8_lossy(&result.stdout).lines() {
-        if line.starts_with("Inset release to Applied:") || line.starts_with("Inset motion:") {
+        let shown = [
+            "Inset release to Applied:",
+            "Inset motion:",
+            "Black pictures:",
+        ];
+        if shown.iter().any(|own| line.starts_with(own)) {
             println!("{line}");
         }
     }
