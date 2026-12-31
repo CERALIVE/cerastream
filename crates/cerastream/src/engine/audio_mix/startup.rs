@@ -5,6 +5,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use gst::ClockTime as Time;
+use gstreamer_base::{prelude::AggregatorExtManual, Aggregator};
+
+// A delayed leg can reach a live mixer before its undelayed neighbour.
+// Seed the track position before the offset and the independent queues.
+// FIRST can still pick an earlier stamp, but not a future one.
+pub(super) fn anchor(
+    delay: &gst::Element,
+    mixer: &gst::Element,
+    origin: Arc<std::sync::Once>,
+) -> Result<(), EngineError> {
+    let mixer = mixer
+        .downcast_ref::<Aggregator>()
+        .ok_or_else(|| EngineError::Internal("audio mixer is not an aggregator".into()))?
+        .downgrade();
+    graph::sink_pad(delay)?
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some((start, _)) = info.buffer().and_then(|b| graph::running_span(pad, b)) {
+                origin.call_once(|| {
+                    if let Some(mixer) = mixer.upgrade() {
+                        mixer.set_position(Time::from_nseconds(start));
+                    }
+                });
+            }
+            gst::PadProbeReturn::Remove
+        })
+        .ok_or_else(|| EngineError::Internal("cannot anchor mix startup".into()))?;
+    Ok(())
+}
 
 pub(super) fn install(output: &gst::Pad) -> Result<(), EngineError> {
     // At most the capture bridge's 100 ms queue, in 48 kHz stereo frames.

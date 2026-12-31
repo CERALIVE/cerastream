@@ -148,6 +148,8 @@ simulations do not qualify physical inputs.
 `audiomixer` at zero lets it send silence for that elapsed time before the
 first input arrives. A late first buffer can then reset the output timestamp
 without resetting the mixer's frame count. Start at the first input instead.
+Set each track's initial position before the per-input delays and queues.
+Otherwise a delayed leg arriving first can skip the undelayed leg's sound.
 Do not move the program clock or reset the track on a rebind.
 
 A device can also supply empty packets while it starts. For a PipeWire AAC

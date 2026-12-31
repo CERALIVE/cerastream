@@ -2,6 +2,36 @@ use super::*;
 use gst::ClockTime as Time;
 
 #[test]
+fn delayed_pad_arriving_first_cannot_skip_the_undelayed_track() {
+    let _backend = OnPipeWire::new();
+    let h = Harness::new(serde_json::json!({"inputs":[
+        {"input_id":"hw:CARD=A","tracks":[1],"delay_ms":1500},
+        {"input_id":"hw:CARD=B","tracks":[1]}
+    ]}));
+    // Make the delayed pad win the race. Withhold only the first 100 ms
+    // of the other input, well before the measurement window.
+    h.pipeline
+        .by_name("a_in_queue_1_1")
+        .unwrap()
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if info.buffer().unwrap().pts().unwrap() < Time::from_mseconds(100) {
+                gst::PadProbeReturn::Drop
+            } else {
+                gst::PadProbeReturn::Remove
+            }
+        });
+    h.play();
+    let early = h.window(1, 200, 1200);
+    assert!(goertzel(&early, 1000.0) > -30.0, "undelayed input missing");
+    absent(&early, 400.0, "delayed input started early");
+    let later = h.window(1, 1700, 2400);
+    assert!(goertzel(&later, 400.0) > -30.0);
+    assert!(goertzel(&later, 1000.0) > -30.0);
+}
+
+#[test]
 fn pipewire_mix_starts_with_capture_not_elapsed_setup_time() {
     let _backend = OnPipeWire::new();
     let h = Harness::new(serde_json::json!({"codec":"aac","inputs":[

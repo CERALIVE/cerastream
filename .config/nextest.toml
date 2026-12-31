@@ -28,6 +28,7 @@ filter = '''
     test(late_microphone_latency_reaches_a_running_mix)
   | test(pipewire_rebind_redistributes_preconfigured_latency_on_swap_and_restore)
   | test(pipewire_mix_starts_with_capture_not_elapsed_setup_time)
+  | test(delayed_pad_arriving_first_cannot_skip_the_undelayed_track)
 '''
 threads-required = "num-test-threads"
 retries = 0
@@ -120,6 +121,7 @@ filter = '''
     test(late_microphone_latency_reaches_a_running_mix)
   | test(pipewire_rebind_redistributes_preconfigured_latency_on_swap_and_restore)
   | test(pipewire_mix_starts_with_capture_not_elapsed_setup_time)
+  | test(delayed_pad_arriving_first_cannot_skip_the_undelayed_track)
 '''
 threads-required = "num-test-threads"
 retries = 0

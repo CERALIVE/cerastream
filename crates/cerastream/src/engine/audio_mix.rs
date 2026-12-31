@@ -650,6 +650,10 @@ fn build_program_mix(
         mixers.push(mixer);
     }
     let mut graph = MixGraph::default();
+    let origins: Vec<_> = mixers
+        .iter()
+        .map(|_| Arc::new(std::sync::Once::new()))
+        .collect();
     let mut input_ids = Vec::with_capacity(inputs.len());
     let open = CaptureOpen {
         pipeline: build.pipeline,
@@ -721,7 +725,11 @@ fn build_program_mix(
                 .add(&queue)
                 .map_err(|e| EngineError::Internal(e.to_string()))?;
             link(&tee, &queue)?;
-            link(&queue, &mixers[usize::from(track - 1)])?;
+            let slot = usize::from(track - 1);
+            link(&queue, &mixers[slot])?;
+            if build.backend == AudioBackend::Pipewire {
+                startup::anchor(&delay, &mixers[slot], Arc::clone(&origins[slot]))?;
+            }
         }
         graph.legs.push(Leg::new(
             &input.input_id,
