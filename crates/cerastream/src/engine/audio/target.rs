@@ -28,6 +28,19 @@ pub(in crate::engine) struct AudioSafety {
 }
 
 impl AudioSafety {
+    pub(in crate::engine) fn admit_device(
+        &self,
+        backend: AudioBackend,
+        selection: &str,
+        target: &str,
+    ) -> Result<(), EngineError> {
+        self.admit()?;
+        if !self.available(backend, selection, target) {
+            return Err(audio_device_unavailable(backend, selection));
+        }
+        Ok(())
+    }
+
     pub(in crate::engine) fn admit(&self) -> Result<(), EngineError> {
         if self
             .cancel

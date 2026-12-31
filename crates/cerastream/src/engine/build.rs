@@ -965,16 +965,13 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                safety.admit()?;
+                safety.admit_device(backend, &device, &device)?;
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str());
                 let defer = self.inner.lock().rebuild.device_free;
-                if !safety.available(backend, &device, &device) {
-                    return Err(audio_device_unavailable(backend, &device));
-                }
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
                         bound.source(backend, &device, origin, defer)?;

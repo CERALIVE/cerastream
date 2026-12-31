@@ -849,6 +849,12 @@ async fn advancing_stream_pings_when_a_dropped_device_is_overdue() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immediate_restart_after_an_old_close_gets_a_fresh_idle_minute() {
+    for scoped in [false, true] {
+        restart_with_an_old_close(scoped).await;
+    }
+}
+
+async fn restart_with_an_old_close(scoped: bool) {
     let (engine, _, server) = setup();
     let mut operator = Peer::connect(&server).await;
     let first = start_legacy(&server, &mut operator).await;
@@ -865,7 +871,11 @@ async fn immediate_restart_after_an_old_close_gets_a_fresh_idle_minute() {
     assert_eq!(stop["result"]["outcome"], "released", "{stop}");
     assert!(engine.watchdog_healthy_at(now));
     let transports = counted(&engine);
-    let next = start_legacy(&server, &mut operator).await;
+    let next = if scoped {
+        start_scoped(&mut operator).await
+    } else {
+        start_legacy(&server, &mut operator).await
+    };
     let transport = Arc::clone(&transports.lock()[0]);
     sends_through(&engine, &transport).await;
     assert!(engine.camera_held(&lost_camera()));

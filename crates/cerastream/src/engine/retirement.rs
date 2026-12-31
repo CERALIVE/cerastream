@@ -971,13 +971,10 @@ impl Engine {
         if since.is_some_and(|since| now.saturating_sub(since) > STUCK_HOLD_MS) {
             return false;
         }
-        if self
-            .kept_capture
-            .overdue(self.origin + Duration::from_millis(now))
-            && inner.vacant()
-            && since.is_none()
-        {
-            self.kept_capture.set_recovery(true);
+        if self.kept_capture.withhold(
+            self.origin + Duration::from_millis(now),
+            inner.vacant() && since.is_none(),
+        ) {
             return false;
         }
         match &inner.session {
@@ -987,7 +984,11 @@ impl Engine {
     }
 
     pub(crate) fn watchdog_sent(&self) {
-        self.kept_capture.set_recovery(false);
+        self.kept_capture.ping_sent();
+    }
+
+    pub(crate) fn waiting_for_device_release(&self) -> bool {
+        self.kept_capture.recovering()
     }
 
     #[cfg(test)]

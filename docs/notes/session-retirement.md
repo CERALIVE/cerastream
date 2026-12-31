@@ -70,9 +70,9 @@ further camera opens until one closes. Preview checks the same holds.
 A late close never rearms preview or changes the meter. Unidentified
 work and a graph that fails to reach NULL still fence the stream.
 
-After 15 seconds a pending device release is logged. Only while idle,
-with no Start or change running, the engine withholds its watchdog ping.
-A Start already in progress keeps the usual health checks. Once a ping
+After 15 seconds a pending device release is logged. Only after a full
+minute idle with an overdue close does the engine withhold its watchdog
+ping. Each accepted Start resets the minute. Once a ping
 has been withheld for the close, the engine refuses Start until a
 healthy ping succeeds or systemd restarts the service. Shutdown with an
 outstanding close uses the existing hard exit.

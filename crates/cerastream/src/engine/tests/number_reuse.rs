@@ -565,3 +565,52 @@ async fn a_close_that_hangs_keeps_out_its_own_camera_only() {
     assert_eq!(on_air(&engine).1, "5-1", "A is back, as the pick");
     engine.stop(None).await.expect("the stream stops");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_discarded_rejoin_keeps_its_identity_across_stop_and_start() {
+    if !in_own_process(
+        module_path!(),
+        "a_discarded_rejoin_keeps_its_identity_across_stop_and_start",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let engine = standing_by(&fixture).await;
+    let _clock = rebind_clock(&engine);
+    let probe = opened_ports().len();
+    let (end, hangs) = std::sync::mpsc::channel::<()>();
+    on_close(probe, move || {
+        BUS.lock().as_mut().unwrap().silence_next_decoder = true;
+        on_close(probe + 1, move || {
+            let _ = hangs.recv();
+        });
+    });
+    recovery_pass(&engine);
+    assert_eq!(opened_ports()[probe..], [Some("5-1"); 2]);
+    assert_eq!(waiting(&engine).1, [Some(CaptureCause::NoSignal)]);
+    engine.stop(None).await.expect("Stop leaves A closing");
+    assert!(engine.watchdog_healthy_at(engine.now_ms() + 26_000));
+
+    // A takes C's number; the other camera now has A's old number.
+    plugged_in(&engine, [Some((Some(C), "5-1")), Some((Some(A), "7-1"))]);
+    let back = engine.device_registry_guard().get(C).unwrap().clone();
+    let other = engine.device_registry_guard().get(A).unwrap().clone();
+    assert!(engine.camera_held(&back));
+    assert!(!engine.camera_held(&other));
+    discovery_lists(&engine, vec![other]);
+    let opens = opened_ports().len();
+    let mut params = uvc_start(&dual_codec_device(), "fixed", None);
+    params.input_id = Some(A.into());
+    engine
+        .start(params)
+        .await
+        .expect("Start streams C immediately");
+    assert_eq!(on_air(&engine).1, "7-1");
+    assert!(!opened_ports()[opens..].contains(&Some("5-1")));
+    assert!(engine.camera_held(&back));
+    end.send(()).unwrap();
+    engine.kept_capture.workers_finished();
+    engine.capture_rebind_tick();
+    assert!(!engine.camera_held(&back));
+    engine.stop(None).await.unwrap();
+}

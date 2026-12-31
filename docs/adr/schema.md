@@ -283,8 +283,9 @@ capture-element narrowing that would open it. Each recovery pass asks for that
 close again, so a camera whose close lands later rejoins without a Stop.
 `released` ends the stream, not the hold on an already removed camera or
 microphone. Another device can start while the old one closes. Three held
-cameras prevent further camera opens. A release overdue by 15 seconds
-can trigger watchdog recovery while idle. Start is refused during that
+cameras prevent further camera opens. A close becomes overdue after 15
+seconds. A full minute idle with an overdue close triggers watchdog
+recovery. Each accepted Start resets the minute. Start is refused during that
 recovery until the next healthy ping or service restart. A stuck program
 graph still prevents release. Three reads are not fenced yet and
 can each read the device node once: a `device` hotplug event for such a camera,

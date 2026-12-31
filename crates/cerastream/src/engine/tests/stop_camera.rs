@@ -2084,6 +2084,8 @@ async fn idle_preview_and_edid_refuse_a_receiver_until_its_close_lands() {
     let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
     discover(&engine, &[&receiver]);
     engine.set_preview_publisher(tokio::sync::broadcast::channel(4).0);
+    let usb = hold_camera(&engine, "/dev/video73");
+    assert!(!engine.capture_active(), "the USB hold is not the receiver");
     let held = hold_camera(&engine, &receiver.id);
     let preview = engine.preview_leg_control();
     assert!(matches!(
@@ -2093,6 +2095,7 @@ async fn idle_preview_and_edid_refuse_a_receiver_until_its_close_lands() {
     assert_eq!(frames.opens(), 0);
     assert!(engine.capture_active(), "EDID would write during close");
     settle(&held);
+    settle(&usb);
     engine.capture_rebind_tick();
     assert!(!engine.capture_active());
 }

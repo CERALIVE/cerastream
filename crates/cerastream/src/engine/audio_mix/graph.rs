@@ -361,13 +361,7 @@ impl CaptureOpen<'_> {
         registry: &std::sync::Mutex<DeviceRegistry>,
         lost: bool,
     ) -> Result<ProgramAudioBranch, EngineError> {
-        self.safety.admit()?;
-        if !self.safety.available(self.backend, device, device) {
-            return Err(super::super::audio::audio_device_unavailable(
-                self.backend,
-                device,
-            ));
-        }
+        self.safety.admit_device(self.backend, device, device)?;
         if let Some(bound) = self.bound {
             let (resolved, source, initially_lost) =
                 bound.source(self.backend, device, self.origin, lost)?;

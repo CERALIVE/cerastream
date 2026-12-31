@@ -379,6 +379,8 @@ pub(crate) fn pet_watchdog(
             if notifier.notify(State::Watchdog).is_ok() {
                 engine.watchdog_sent();
             }
+        } else if engine.waiting_for_device_release() {
+            cerastream_core::jlog!(Info, "WATCHDOG withheld: idle with overdue device release");
         } else {
             cerastream_core::jlog!(
                 Info,

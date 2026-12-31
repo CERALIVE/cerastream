@@ -51,10 +51,12 @@ impl CaptureRelease {
         })
     }
 
-    /// A graph-wide failure cannot be attributed to any one device.
+    /// A verified build owns all its probes. Only the shared owner can
+    /// outlive the stream that detached a device.
     pub(in crate::engine) fn unrelated_free(&self) -> bool {
         self.can_open()
-            || (!self.quarantined.load(Ordering::Acquire)
+            || (self.build_deadline().is_none()
+                && !self.quarantined.load(Ordering::Acquire)
                 && self
                     .pending
                     .lock()
@@ -134,7 +136,7 @@ impl CaptureRelease {
                     cerastream_core::jlog!(
                         Warning,
                         "device release overdue: {id} at NULL ({})",
-                        held.element.name()
+                        held.name
                     );
                 }
             }
@@ -146,7 +148,26 @@ impl CaptureRelease {
         self.recovering.load(Ordering::Acquire)
     }
 
-    pub(in crate::engine) fn set_recovery(&self, recovering: bool) {
-        self.recovering.store(recovering, Ordering::Release);
+    pub(in crate::engine) fn reset_idle(&self) {
+        *self.overdue_idle.lock() = None;
+    }
+
+    /// The grace starts at idle, even if the close has been stuck for hours.
+    /// Both this decision and Start admission are made under Inner.
+    pub(in crate::engine) fn withhold(&self, now: Instant, idle: bool) -> bool {
+        if !self.overdue(now) || !idle {
+            self.reset_idle();
+            return false;
+        }
+        let since = *self.overdue_idle.lock().get_or_insert(now);
+        if now.saturating_duration_since(since) < Duration::from_secs(60) {
+            return false;
+        }
+        self.recovering.store(true, Ordering::Release);
+        true
+    }
+
+    pub(in crate::engine) fn ping_sent(&self) {
+        self.recovering.store(false, Ordering::Release);
     }
 }

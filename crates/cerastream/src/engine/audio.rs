@@ -41,6 +41,7 @@ use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
+use lend::close_capture;
 use loss::{join_legs, CaptureEnd};
 pub(super) use preflight::probe_program_audio;
 pub(super) use preflight::probe_verified_audio;
@@ -338,8 +339,11 @@ impl ProgramAudioBranch {
             .static_pad("sink")
             .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
-        close_capture(&self.source, &self.device)?;
+        // A dropped reader must not remain a child that program NULL will
+        // close a second time while its driver is still returning.
+        let closed = close_capture(&self.source, &self.device);
         let _ = self.container.remove(&self.source);
+        closed?;
         self.device.safety.admit()?;
         let raw = (self.source_factory)(&self.source_spec)?;
         let held = self.device.release().map(|release| release.guard(&raw));
@@ -566,34 +570,6 @@ impl Drop for OpenBridge<'_> {
             let _ = close_capture(&bridge, device);
         }
     }
-}
-
-fn close_capture(
-    element: &impl IsA<gst::Element>,
-    device: &ResolvedAudioDevice,
-) -> Result<(), EngineError> {
-    if let Some(release) = device.release() {
-        if !release.close(element) {
-            return Err(EngineError::Internal(
-                "verified microphone release unconfirmed".into(),
-            ));
-        }
-    } else {
-        if !device.safety.close(element.upcast_ref()) {
-            if let Some(kept) = &device.safety.kept {
-                kept.remember_mic(
-                    element.upcast_ref(),
-                    device.backend(),
-                    device.selection(),
-                    device.target(),
-                );
-            }
-            return Err(EngineError::Internal(
-                "microphone release unconfirmed".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Build the shared audio tail `queue → level → a_delay(identity) → encoder →
@@ -851,15 +827,9 @@ pub(super) fn build_device_audio_source(
     initial: InitialAudio,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
-    if !device
+    device
         .safety
-        .available(device.backend(), device.selection(), device.target())
-    {
-        return Err(audio_device_unavailable(
-            device.backend(),
-            device.selection(),
-        ));
-    }
+        .admit_device(device.backend(), device.selection(), device.target())?;
     let container = container.upcast_ref::<gst::Bin>();
     let switch = make("fallbackswitch")?;
     switch

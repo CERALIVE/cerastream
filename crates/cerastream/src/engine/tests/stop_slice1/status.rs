@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quiet_shutdown_requires_a_detached_camera_close_receipt() {
+async fn quiet_shutdown_requires_an_unnamed_close_receipt() {
     for refuses_close in [true, false] {
         let (engine, _, server) = setup();
         let mut peer = Peer::connect(&server).await;

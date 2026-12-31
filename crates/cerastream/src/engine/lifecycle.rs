@@ -318,6 +318,7 @@ impl Engine {
             inner.reservations.check(&id, connection)?;
             inner.reservations.consume(&id);
             self.admit_locked(&mut inner)?;
+            self.kept_capture.reset_idle();
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
             *self.known_good.lock() = Default::default();
@@ -402,6 +403,7 @@ impl Engine {
             }
         }
         self.validate_start_encoder(params)?;
+        self.kept_capture.reset_idle();
         if launch.owns_identity() {
             inner.legacy_stream = Some(super::start_attempt::LegacyStream::new()?);
             *self.known_good.lock() = Default::default();

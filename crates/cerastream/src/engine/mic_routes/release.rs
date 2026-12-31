@@ -27,6 +27,7 @@ pub(in crate::engine) struct CaptureRelease {
     inventory: Arc<InventoryReads>,
     quarantined: AtomicBool,
     recovering: AtomicBool,
+    overdue_idle: Mutex<Option<Instant>>,
     /// One closer at a time: a recovery pass or a handback's `release_all`.
     closing: Mutex<()>,
     build_until: Mutex<Option<Instant>>,
@@ -52,6 +53,7 @@ impl Drop for CaptureJob {
 /// capture-leg names say it opened, read once when it was retained.
 #[derive(Debug)]
 struct Retained {
+    name: gst::glib::GString,
     element: gst::Element,
     microphone: Option<detached::Microphone>,
     since: Instant,
@@ -242,9 +244,11 @@ impl CaptureRelease {
         }
         // Read before locking: the camera keys are never held across a native call.
         let cameras = opened_on(element);
+        let name = element.name();
         let mut elements = self.elements.lock();
         if !elements.iter().any(|held| &held.element == element) {
             elements.push(Retained {
+                name,
                 element: element.clone(),
                 microphone: None,
                 since: Instant::now(),
@@ -573,7 +577,11 @@ impl CaptureRelease {
         until: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        self.settle_with(Some(probe.upcast_ref()), |done| {
+        let only = self
+            .build_deadline()
+            .is_none()
+            .then_some(probe.upcast_ref());
+        self.settle_with(only, |done| {
             while Instant::now() < until && self.admit().is_ok() && !cancelled() {
                 if done.wait_until(until.min(Instant::now() + Duration::from_millis(20))) {
                     return true;
@@ -914,5 +922,7 @@ mod tests {
         assert!(owner.holds(&camera("/dev/video1")));
         assert!(!owner.holds(&camera("/dev/video2")));
         assert!(owner.device_pending());
+        *owner.build_until.lock() = Some(Instant::now() + RELEASE_WAIT);
+        assert!(!owner.unrelated_free(), "a verified build owns all probes");
     }
 }
