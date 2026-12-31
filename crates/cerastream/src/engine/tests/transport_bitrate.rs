@@ -80,6 +80,61 @@ fn resolved_encoder_bitrate_property_writes_the_real_encoder() {
 }
 
 #[test]
+fn bitrate_uses_the_session_latency_and_media_bytes_per_packet() {
+    use crate::engine::{Engine, Session};
+
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), cerastream_hal::HardwareKind::Generic);
+    let first_target = |cfg, rtt_ms, queued| {
+        let (pacing, paused) = std::sync::mpsc::sync_channel(0);
+        let mut transport = SimulatedTransport::new(TransportStats {
+            rtt_ms,
+            send_buf_pkts: Some(queued),
+            send_rate_mbps: 4.0,
+            ..TransportStats::default()
+        });
+        transport.pacing = Some(pacing);
+        let transport = Arc::new(transport);
+        let mut session = Session::fake(transport.clone());
+        session.transport_cfg = cfg;
+        engine.spawn_threads(&mut session, BalancerAlgorithm::Adaptive);
+
+        let resume = paused.recv_timeout(Duration::from_secs(3)).unwrap();
+        session.bitrate_stop.store(true, Ordering::Release);
+        transport.stats.lock().send_buf_pkts = Some(0);
+        resume.send(()).unwrap();
+        session.teardown();
+        let target = transport.floors.lock()[0];
+        target
+    };
+
+    let full = TransportConfig::loopback(9_000);
+    let long = full.clone().with_latency_ms(4_000);
+    let capped = long.clone().with_latency_max_ms(300);
+    let fec = full
+        .clone()
+        .with_fec("fec,cols:10,rows:5")
+        .with_receiver_supports_fec(true);
+    // RTT crosses a third of the capped latency only. At the default latency
+    // 20 queued packets exceed the first buffer limit only with full packets.
+    assert!(first_target(full.clone(), 20.0, 20) < 6_000);
+    assert_eq!(
+        [
+            first_target(long, 700.0, 0),
+            first_target(capped, 150.0, 0),
+            first_target(full.reduced_packet_size(), 20.0, 20),
+            first_target(fec, 20.0, 20),
+        ],
+        [6_000, 500, 6_000, 6_000]
+    );
+
+    // RIST has no SRT latency and reports zero RTT.
+    engine.cfg.lock().srt.relay_protocol = cerastream_core::config::RelayProtocol::Rist;
+    let rist = TransportConfig::loopback(9_000).with_latency_ms(0);
+    assert_eq!(first_target(rist, 0.0, 0), 6_000);
+}
+
+#[test]
 fn encoder_bitrate_falls_when_transport_pressure_is_sustained() {
     // Given: the real adaptive runner and encoder, with a congested local socket.
     let transport = Arc::new(SimulatedTransport::new(pressure()));
