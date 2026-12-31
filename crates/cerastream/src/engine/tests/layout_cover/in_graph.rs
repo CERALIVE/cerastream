@@ -376,7 +376,8 @@ async fn a_main_camera_with_a_new_signal_is_covered_in_the_graph() {
     pair.plays(SECOND).await;
     camera_pictures::expect(vec![(1, Look::one(SECOND))]);
     pair.has_a_new_signal(MAIN);
-    pair.engine.settled_rebind_tick();
+    pair.engine.capture_rebind_tick();
+    assert!(pair.has(MAIN), "same-tick rejoin after the signal change");
     let name = CAMERAS[SECOND].0.to_owned();
     assert_eq!(pair.tells(), (name.clone(), true, vec![name]));
     camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
@@ -819,7 +820,6 @@ async fn a_lost_main_camera_is_not_opened_again_while_it_is_being_closed() {
     let mut passes = 0;
     engine.settle_rebind_with(|| {
         passes += 1;
-        engine.capture_rebind_tick();
         if let Some(edits) = closing.take() {
             assert_eq!(opened(MAIN), 0, "opened before its close");
             assert!(!engine.camera_held(&row(MAIN)));

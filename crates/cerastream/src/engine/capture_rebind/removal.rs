@@ -105,8 +105,13 @@ impl Removals {
         }));
     }
 
+    /// A retired switch pad may need another pass before it can detach.
+    pub(super) fn queued(&self, id: &str) -> bool {
+        self.0.lock().iter().any(|r| r.leg.id == id)
+    }
+
     pub(in crate::engine) fn holds(&self, id: &str) -> bool {
-        self.0.lock().iter().any(|r| r.leg.id == id) || self.1.lock().iter().any(|own| own == id)
+        self.queued(id) || self.1.lock().iter().any(|own| own == id)
     }
 
     pub(super) fn service<T>(
@@ -264,30 +269,29 @@ impl Engine {
     /// that is gone is not waited for, so its loss stays one pass.
     #[cfg(test)]
     pub(in crate::engine) fn settled_rebind_tick(&self) {
-        self.settle_rebind_with(|| self.capture_rebind_tick());
+        self.settle_rebind_with(|| {});
     }
 
     #[cfg(test)]
-    pub(in crate::engine) fn settle_rebind_with(&self, mut pass: impl FnMut()) {
+    pub(in crate::engine) fn settle_rebind_with(&self, mut after_pass: impl FnMut()) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let closing = || {
+        loop {
+            // A concurrent edit can finish after the skip but before the next observation.
+            let deferred = self.rebind_pass();
+            after_pass();
             let present = capture_video_devices(&self.device_registry_guard());
             let (present, _) = self.returning_cameras(present);
-            let inner = self.inner.lock();
-            inner.session.as_ref().is_some_and(|s| {
-                s.cameras.lost_cameras().iter().any(|(id, identity)| {
-                    s.picture.removals.holds(id)
-                        && present.iter().any(|d| {
-                            d.id == *id || identity.is_some() && stable_identity(d) == *identity
-                        })
+            let returning = |r: &Arc<Removal>| {
+                present.iter().any(|d| {
+                    d.id == r.leg.id || r.identity.is_some() && stable_identity(d) == r.identity
                 })
-            })
-        };
-        loop {
-            // A close can finish after the planner skipped its camera but before we look again.
-            let was_closing = closing();
-            pass();
-            if !was_closing && !closing() {
+            };
+            let closing = {
+                let inner = self.inner.lock();
+                let session = inner.session.as_ref();
+                session.is_some_and(|s| s.picture.removals.0.lock().iter().any(returning))
+            };
+            if !deferred && !closing {
                 return;
             }
             assert!(Instant::now() < deadline, "an old connection never closed");
