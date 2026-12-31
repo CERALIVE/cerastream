@@ -218,11 +218,15 @@ pub(super) fn program_source(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
     fn pipewire_capture_accounts_for_the_async_cycle_once() {
+        for_each_capture(|_, _, _| {});
+    }
+
+    pub(crate) fn for_each_capture(mut observe: impl FnMut(&str, bool, Time)) {
         let quantum = Time::from_nseconds(21_333_333);
         let device = Time::from_nseconds(26_666_666);
         let full = Time::from_nseconds(47_999_999);
@@ -238,12 +242,10 @@ mod tests {
             let timing = CaptureTiming::new(version, grouped);
             let delay = timing.delay(reported, quantum);
             assert_eq!(delay, latency, "{version}, grouped={grouped}");
-            assert_eq!(
-                capture_pts(pts, now, quantum, delay),
-                expected,
-                "{version}, grouped={grouped}"
-            );
+            let corrected = capture_pts(pts, now, quantum, delay);
+            assert_eq!(corrected, expected, "{version}, grouped={grouped}");
             assert_eq!(capture_pts(correct, now, quantum, delay), correct);
+            observe(version, grouped, corrected);
         }
     }
 }

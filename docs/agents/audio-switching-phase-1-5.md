@@ -165,6 +165,13 @@ hand-over [EXISTS; host virtual source and synthetic PCM only]. Capture streams,
 including the meter, join `pipewire.dummy`; physical drift qualification remains
 separate.
 
+**PipeWire device and silence [EXISTS; host tests only].**
+`engine/audio/splice.rs` keeps one timestamp sequence after each device's
+switch, before the single program encoder or the mix tee. Trim overlapping
+PCM by whole stereo frames. Preserve real gaps and the next capture stamp.
+Do not restart the encoder's segment on every selection. See the
+[switch check](../notes/audio-clock-characterization.md#switching-between-a-pipewire-device-and-silence-exists-host-only).
+
 **Synthetic live-mix fixture admission [EXISTS].**
 The engine unit-test fixture admits one test thread's live mix graphs at a time
 within a libtest process. Independent synthetic graphs otherwise compete for

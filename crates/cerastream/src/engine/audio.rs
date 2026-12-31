@@ -33,6 +33,9 @@ mod drift_tests;
 mod lend;
 mod loss;
 mod preflight;
+mod splice;
+#[cfg(test)]
+mod switch_tests;
 mod target;
 
 use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
@@ -934,6 +937,9 @@ pub(super) fn build_device_audio_source(
     let (silence_head, silence_pad) = build_audio_leg_chain(container, &switch, 1)?;
     link(&silence, &silence_head)?;
 
+    if device.backend() == AudioBackend::Pipewire {
+        splice::install(&switch)?;
+    }
     switch
         .set_property_checked(
             "active-pad",
