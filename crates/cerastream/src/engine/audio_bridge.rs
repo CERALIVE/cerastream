@@ -50,9 +50,9 @@ impl CaptureTiming {
     }
 
     fn capture_pts(&mut self, pts: Time, now: Time, quantum: Time, delay: Time) -> Option<Time> {
-        // Before 718675fc4ed1 a sample count was subtracted as nanoseconds.
-        // A late callback can hide that error, not fix it. Remember the
-        // first impossible stamp for this capture open only.
+        // GstBaseSrc can shift even a correct PipeWire stamp to delivery
+        // time at startup. A late callback can hide that shift. Remember
+        // the first impossible stamp for this capture open only.
         self.correct_stamps |= now.saturating_sub(pts) < quantum / 2;
         if self.correct_stamps {
             // Clamping would overlap and trim the next real packet.
@@ -105,6 +105,11 @@ pub(super) fn attach_capture(
         .clone()
         .dynamic_cast::<gst_app::AppSrc>()
         .map_err(|_| EngineError::Internal("audio bridge input is not appsrc".into()))?;
+    #[cfg(test)]
+    if let Some(delay) = tests::NEXT_CAPTURE_DELAY.take() {
+        assert!(input.parent().is_none() && input.bus().is_none());
+        input.set_latency(delay, Time::NONE);
+    }
     pipeline.use_clock(Some(&gst::SystemClock::obtain()));
     // A synthetic source can bring the same private clock as its program.
     #[cfg(test)]
@@ -236,6 +241,11 @@ pub(super) fn program_source(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    thread_local! {
+        // A tone used in place of pipewiresrc has no native latency report.
+        pub(crate) static NEXT_CAPTURE_DELAY: std::cell::Cell<Option<Time>> = const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn pipewire_capture_accounts_for_the_async_cycle_once() {

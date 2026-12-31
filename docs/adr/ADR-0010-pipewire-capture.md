@@ -358,10 +358,12 @@ alternative therefore uses appsink/appsrc, with no additional dependency.
 Capture and program use the same system monotonic clock and base time. Forwarded
 buffers keep plausible capture PTS. The bridge [corrects impossibly new stamps](../notes/audio-clock-characterization.md)
 and reports capture latency through the live, time-format appsrc. Opening waits
-for the first successful push, after latency is set. The program bus redistributes
-latency changes so a microphone joining a running mix gets the same wait.
-The non-blocking
-100 ms downstream-leaky queue discards samples more than 20 ms beyond capture
+for the first successful push, after latency is set. A new input has no program
+bus yet, so its first latency message cannot reach the mixer. A live PipeWire
+rebind recalculates program latency after linking the new capture and again
+if it restores the previous one. The program bus handles later latency changes
+from connected inputs. The non-blocking 100 ms downstream-leaky queue
+discards samples more than 20 ms beyond capture
 latency, including pre-roll and backpressure backlog. The capture sink retains
 at most two buffers. A stopped program returns Flushing without stopping capture.
 Callbacks hold weak receiver references, so teardown cannot retain the program.

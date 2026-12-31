@@ -118,10 +118,16 @@ and signed pad-offset delay are unchanged.
 
 ## PipeWire program timestamps [EXISTS, host only]
 
-Before PipeWire fix `718675fc4ed1`, a sample count subtracted from nanoseconds
-could date the start of a whole packet almost at delivery. A native PipeWire
-packet less than half a packet old identifies this error for that capture
-open. From then on, subtract the delay from the original timestamps even if
+PipeWire fix `718675fc4ed1` converts delay to nanoseconds when `pipewiresrc`
+has no buffer header. That alone does not guarantee capture timestamps.
+For live buffers `gst_pipewire_src_get_times` supplies PTS as the sync time.
+`gst_base_src_do_sync` shifts the first stamp to the current running time
+and applies that offset to later stamps. This can cancel a constant capture
+delay even when the plugin subtracted it correctly.
+
+Check the timestamps that reach the bridge. A native PipeWire packet less
+than half a packet old triggers correction for that capture open. From
+then on, subtract the delay from the original timestamps even if
 a callback runs late. Check again on reopen. Drop packets that would start
 before zero. Clamping them to zero cuts into the next packet.
 Read packet length from normalized PCM and delay from the live latency query.
