@@ -418,6 +418,7 @@ jobs:
             --maintainer "CERALIVE <contact@ceralive.com>" \
             --url "https://github.com/CERALIVE/cerastream" \
             --license "GPL-3.0-or-later" \
+            --deb-field "Breaks: ceralive-device (<< 2027.1.0)" \
             --depends "libc6 (>= ${GLIBC_FLOOR})" \
             --depends "gstreamer1.0-libuvcsrc (>> 2026.9.0)" \
             --depends "libsrt1.5-ceralive" \
@@ -462,6 +463,14 @@ jobs:
             "dist/cerastream_${VERSION}_${ARCH}.tar.gz" "${VERSION}" "${MULTIARCH_TRIPLE}"
           dpkg-deb -I "${deb}"
           depends="$(dpkg-deb -f "${deb}" Depends)"
+          breaks="$(dpkg-deb -f "${deb}" Breaks)"
+          if [ "${breaks}" != "ceralive-device (<< 2027.1.0)" ]; then
+            echo "::error::${deb} has unexpected CeraUI Breaks: ${breaks}"
+            exit 1
+          fi
+          case "${depends}" in
+            *ceralive-device*) echo "::error::${deb} must install without CeraUI"; exit 1 ;;
+          esac
           case "${depends}" in
             *"libc6 (>= ${GLIBC_FLOOR})"*) ;;
             *) echo "::error::${deb} does not declare libc6 (>= ${GLIBC_FLOOR})"; exit 1 ;;
@@ -643,9 +652,11 @@ jobs:
           | AMD64 | `cerastream_{version}_amd64.deb` |
 
           ### Installation
+          On devices with CeraUI, wait for `ceralive-device` 2027.1.0 or newer
+          and upgrade both packages together. Older versions can report a live
+          stream as stopped. Replace `<arch>` with your architecture.
           ```bash
-          sudo dpkg -i cerastream_{version}_<arch>.deb
-          sudo apt-get install -f
+          sudo apt install --no-remove ./cerastream_{version}_<arch>.deb ceralive-device
           ```
           """
           # Read the event file so even large multibyte inputs stay out of process env and shell source.

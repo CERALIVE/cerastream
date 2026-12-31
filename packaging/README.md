@@ -74,6 +74,17 @@ the build if the plugin tag's minor and `GST_RUNTIME_MINOR` disagree, or if any
 workflow re-spells the pin as a literal. The runners stay `ubuntu-latest` /
 `ubuntu-24.04-arm` — only the userland moves, never the architecture.
 
+## Upgrading with CeraUI
+
+Older CeraUI versions can report a live stream as stopped. The engine declares
+`Breaks: ceralive-device (<< 2027.1.0)` so APT cannot keep an older CeraUI
+configured alongside it. CeraUI already depends on the engine. Using `Breaks`
+instead of a reverse dependency lets a fresh image install the engine first.
+
+On devices with CeraUI, wait for both packages to reach APT and run
+`apt install --no-remove cerastream ceralive-device`. Roll back both together.
+The release smoke test reads `Breaks` and `Depends` from each built `.deb`.
+
 ## `Depends`
 
 `libc6 (>= <GLIBC_FLOOR>)` — the glibc floor of the suite the `.deb` was built in,
