@@ -20,6 +20,7 @@ fn admit_step(
 pub(in crate::engine) struct CameraEdits(Vec<Edit>);
 
 enum Edit {
+    Report(gst::Pipeline),
     Release {
         _admitted: Opening,
         pipeline: gst::Pipeline,
@@ -52,11 +53,28 @@ enum Edit {
 }
 
 impl CameraEdits {
+    /// One report for the whole decision, including any automatic switch.
+    pub(super) fn report(&mut self, session: &Session) {
+        if !self.0.iter().any(|edit| matches!(edit, Edit::Report(_))) {
+            self.0.push(Edit::Report(session.pipeline.clone()));
+        }
+    }
+
     pub(in crate::engine) fn run(self, kept: Option<&CaptureRelease>, gate: Option<Gate<'_>>) {
         let mut edits = self.0;
-        edits.sort_by_key(|edit| !matches!(edit, Edit::Select { .. } | Edit::Show { .. }));
+        // Report after selection, but never wait on a failed camera's close.
+        edits.sort_by_key(|edit| match edit {
+            Edit::Select { .. } | Edit::Show { .. } => 0,
+            Edit::Report(_) => 1,
+            Edit::Release { .. } | Edit::Remove { .. } | Edit::Discard { .. } => 2,
+        });
         for edit in edits {
             match edit {
+                Edit::Report(pipeline) => {
+                    if let Some((inner, CutIn::Camera)) = gate {
+                        inner.lock().report_camera_change(&pipeline);
+                    }
+                }
                 Edit::Release {
                     _admitted,
                     pipeline,
@@ -232,6 +250,7 @@ impl CameraEdits {
         let Some(admitted) = session.native.steps().open() else {
             return false;
         };
+        self.report(session);
         self.0.push(Edit::Show {
             _admitted: admitted,
             pipeline: session.pipeline.clone(),
@@ -258,5 +277,27 @@ impl CameraEdits {
             selection,
         });
         true
+    }
+}
+
+impl Inner {
+    fn report_camera_change(&self, pipeline: &gst::Pipeline) {
+        if self.state != cerastream_ipc::messages::StreamState::Streaming
+            || self.operator_stop_matched()
+        {
+            return;
+        }
+        let Some(session) = self.session.as_ref().filter(|s| s.pipeline == *pipeline) else {
+            return;
+        };
+        let Some(bus) = self.bus.get() else { return };
+        let Some(status) = self.program_status() else {
+            return;
+        };
+        // As for an Apply verdict, sample before locking the graph against EOS.
+        let state = session.picture.graph.state.lock();
+        if !state.provisional && !state.ended && !state.retired {
+            bus.publish(status);
+        }
     }
 }
