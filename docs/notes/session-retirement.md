@@ -64,9 +64,7 @@ the engine depends on what happened to the native work:
 
 The handback waits for jobs that can still touch the graph or register a
 close. Once removed, a named camera or microphone stays with the engine
-until its own close succeeds. While a running stream still closes a lost
-camera (`capture_rebind/removal.rs`), every rejoin pass skips it. That is no
-failed try, and nobody waits for it. A refusal or panic keeps that device busy,
+until its own close succeeds. A refusal or panic keeps that device busy,
 not every other camera and microphone. Three distinct held cameras bar
 further camera opens until one closes. Preview checks the same holds.
 A late close never rearms preview or changes the meter. Unidentified

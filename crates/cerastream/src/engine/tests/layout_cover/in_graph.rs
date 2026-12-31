@@ -794,43 +794,6 @@ async fn stop_ends_the_cover_while_the_main_camera_is_opened() {
     }
 }
 
-/// The main camera fails, but it is still plugged in and listed. The engine looks for lost cameras on another
-/// thread while this one is still being closed. It does not open it a second time, and that is no failed try.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_main_camera_is_not_opened_again_while_it_is_being_closed() {
-    if !draws_alone() {
-        return;
-    }
-    CLOSE_WAIT.set(Duration::from_secs(60)).unwrap();
-    let mut pair = Pair::start(MAIN).await;
-    pair.plays(SECOND).await;
-    let (closes, closing) = std::sync::mpsc::channel();
-    let (let_go, hangs) = std::sync::mpsc::channel::<()>();
-    let hang = Box::new(move || {
-        closes.send(()).unwrap();
-        let _ = hangs.recv();
-    });
-    AT_CLOSE.lock().push((CAMERAS[MAIN].0.into(), hang));
-    camera_pictures::expect(vec![(1, Look::one(SECOND))]);
-    OPENED.lock().clear();
-    let source = pair.source(CAMERAS[MAIN].0);
-    gst::element_error!(source, gst::ResourceError::Read, ("the camera failed"));
-    closing.recv_timeout(Duration::from_secs(5)).unwrap();
-    pair.engine.capture_rebind_tick();
-    assert_eq!(opened(MAIN), 0, "opened while it is being closed");
-    {
-        let inner = pair.engine.inner.lock();
-        let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
-        let failed = ctx.lanes.values().any(|lane| lane.fast_attempts > 0);
-        assert!(!failed, "it counts as a failed try");
-        assert_eq!(ctx.capture_causes.get(CAMERAS[MAIN].0), None);
-    }
-
-    let_go.send(()).unwrap();
-    pair.is_complete_again(SECOND, 0).await;
-    pair.ends().await;
-}
-
 /// The driver of the lost main camera does not let go of it, however long the inset covers and though the
 /// camera is plugged in again. That keeps only this camera from the next stream, and neither Stop nor Start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -845,6 +808,14 @@ async fn a_long_cover_over_a_camera_that_never_closed_holds_neither_stop_nor_sta
     });
     AT_CLOSE.lock().push((CAMERAS[MAIN].0.into(), hang));
     pair.is_covered().await;
+    let is_held = async {
+        while !pair.engine.camera_held(&row(MAIN)) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), is_held)
+        .await
+        .expect("the engine knows that it is not closed");
     plug_in_all();
     pair.lists(vec![row(MAIN), row(SECOND), microphone()]);
     assert_eq!(pair.goes_on().await, 0, "the inset stays on air");

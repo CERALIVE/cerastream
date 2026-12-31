@@ -37,7 +37,6 @@ enum Edit {
         leg: Leg,
         unlink: bool,
         target: Option<CaptureLegTarget>,
-        _closing: removal::ClosingCamera,
     },
     Select {
         _admitted: Opening,
@@ -89,7 +88,6 @@ impl CameraEdits {
                     leg,
                     unlink,
                     target,
-                    _closing,
                 } => {
                     if unlink {
                         if let Some(peer) = leg.sink_pad.peer() {
@@ -215,12 +213,10 @@ impl CameraEdits {
             }
             return true;
         }
-        let identity = session.cameras.identity(id);
         self.0.push(Edit::Remove {
-            _closing: session.picture.removals.closing(id, &identity),
             _admitted: admitted,
             pipeline: session.pipeline.clone(),
-            identity,
+            identity: session.cameras.identity(id),
             leg: session.legs.remove(pos),
             unlink,
             target: session.capture_targets.get(id).cloned(),
