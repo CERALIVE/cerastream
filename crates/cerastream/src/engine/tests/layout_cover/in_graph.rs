@@ -376,7 +376,8 @@ async fn a_main_camera_with_a_new_signal_is_covered_in_the_graph() {
     pair.plays(SECOND).await;
     camera_pictures::expect(vec![(1, Look::one(SECOND))]);
     pair.has_a_new_signal(MAIN);
-    pair.engine.settled_rebind_tick();
+    pair.engine.capture_rebind_tick();
+    assert!(pair.has(MAIN), "same-tick rejoin after the signal change");
     let name = CAMERAS[SECOND].0.to_owned();
     assert_eq!(pair.tells(), (name.clone(), true, vec![name]));
     camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
@@ -792,6 +793,52 @@ async fn stop_ends_the_cover_while_the_main_camera_is_opened() {
     if draws_alone() {
         stops(true).await;
     }
+}
+
+/// Stop the bus worker between recording a loss and running its close. The camera is still listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_main_camera_is_not_opened_again_while_it_is_being_closed() {
+    use crate::engine::capture_rebind::CameraEdits;
+    use crate::engine::composition::Cover;
+
+    if !draws_alone() {
+        return;
+    }
+    let mut pair = Pair::start(MAIN).await;
+    pair.plays(SECOND).await;
+    let engine = &pair.engine;
+    let mut edits = CameraEdits::default();
+    {
+        let mut inner = engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.set_cover(Cover::On);
+        session.plan_degrade(CAMERAS[MAIN].0, &mut edits);
+        inner.settle_cover();
+    }
+    OPENED.lock().clear();
+    let mut closing = Some(edits);
+    let mut passes = 0;
+    engine.settle_rebind_with(|| {
+        passes += 1;
+        if let Some(edits) = closing.take() {
+            assert_eq!(opened(MAIN), 0, "opened before its close");
+            assert!(!engine.camera_held(&row(MAIN)));
+            {
+                let inner = engine.inner.lock();
+                let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+                assert!(ctx.lanes.values().all(|lane| lane.fast_attempts == 0));
+                assert_eq!(ctx.capture_causes.get(CAMERAS[MAIN].0), None);
+            }
+            // Finish after the pass skipped this camera, before the helper looks again.
+            camera_pictures::expect(vec![(1, Look::one(SECOND))]);
+            edits.run(Some(&engine.kept_capture), None);
+        }
+    });
+    assert_eq!(passes, 2);
+    assert!(pair.has(MAIN), "first pass after the close must rejoin");
+    assert_eq!([opened(MAIN), opened(SECOND)], [2, 0]);
+    pair.is_complete_again(SECOND, 0).await;
+    pair.ends().await;
 }
 
 /// The driver of the lost main camera does not let go of it, however long the inset covers and though the

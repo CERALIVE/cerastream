@@ -147,6 +147,11 @@ retries EOS or races an admitted native operation with NULL.
 
 Camera loss records the change and admits edits against the original graph
 under the engine lock; the pad, close, and remove work runs outside it.
+Recovery skips a lost layout camera from the moment it leaves the session
+until the removal edit finishes. A normal close costs no retry and does not
+report the camera busy. If the close exceeds 250 ms, the release owner
+keeps the camera busy until it confirms the close.
+
 Live secondary-camera preparation admits spec resolution (including HDMI
 timings) and the PLAYING probe separately on that graph. A matched operator
 Stop refuses the next step; a step already admitted can finish.
@@ -363,8 +368,6 @@ released or that the camera is ready.
 
 Automatic camera edits now run outside the engine lock. Source reporting can
 lead or disagree with a selector change that stalls, is refused, or is overtaken.
-A rejoin can race the earlier edit before its close is tracked. Those are live
-camera operation limits; a source notice is not a capture-close receipt or
-program vacancy.
+A source notice is not a capture-close receipt or program vacancy.
 
 The host tests do not qualify installed packages or physical recovery.

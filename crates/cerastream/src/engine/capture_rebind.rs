@@ -724,6 +724,11 @@ impl Engine {
     /// probe and realize now run OUTSIDE it against a snapshot, and the result is
     /// committed only if the session that asked is still the live one.
     pub fn capture_rebind_tick(&self) {
+        self.rebind_pass();
+    }
+
+    /// Whether a rejoin had to leave a direct removal to another worker.
+    fn rebind_pass(&self) -> bool {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
@@ -734,7 +739,7 @@ impl Engine {
         let read = {
             let inner = self.inner.lock();
             if inner.change_in_flight || inner.operator_stop_matched() {
-                return;
+                return false;
             }
             inner.session.as_ref().and_then(Session::reserve_sources)
         };
@@ -744,6 +749,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         let (mut notices, work) = self.plan_rebind_tick(registry, returns, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
+        let mut deferred = false;
         for job in work {
             // Before the check that the stream still wants the job: a pick that comes after
             // that check finds the slot taken and waits.
@@ -757,6 +763,13 @@ impl Engine {
                 let Some(session) = inner.session.as_ref().filter(|_| job.wanted(&inner)) else {
                     continue;
                 };
+                // This tick has already closed its own losses, including a changed HDMI signal.
+                // A bus worker may still be closing the old route or its new device number.
+                let removals = &session.picture.removals;
+                if removals.holds(&job.route_id) || removals.holds(&job.device.id) {
+                    deferred = true;
+                    continue;
+                }
                 let Ok(custody) =
                     self.admit_native(&inner, &job.pipeline, &session.native, CutIn::Camera, None)
                 else {
@@ -769,6 +782,7 @@ impl Engine {
         for notice in notices {
             self.publish(notice);
         }
+        deferred
     }
 
     /// The locked half of the tick: teardowns, the rejoin plan, and a SNAPSHOT of
@@ -898,8 +912,8 @@ impl Engine {
                     .cleared_degraded_id
                     .as_deref()
                     .unwrap_or(rj.present_id.as_str());
-                if session.picture.removals.holds(route_id)
-                    || session.picture.removals.holds(&device.id)
+                if session.picture.removals.queued(route_id)
+                    || session.picture.removals.queued(&device.id)
                 {
                     continue;
                 }

@@ -33,6 +33,7 @@ enum Edit {
     },
     Remove {
         _admitted: Opening,
+        _closing: removal::ClosingCamera,
         pipeline: gst::Pipeline,
         identity: Option<String>,
         leg: Leg,
@@ -101,6 +102,7 @@ impl CameraEdits {
                 }
                 Edit::Remove {
                     _admitted,
+                    _closing,
                     pipeline,
                     identity,
                     leg,
@@ -233,6 +235,7 @@ impl CameraEdits {
         }
         self.0.push(Edit::Remove {
             _admitted: admitted,
+            _closing: session.picture.removals.closing(id),
             pipeline: session.pipeline.clone(),
             identity: session.cameras.identity(id),
             leg: session.legs.remove(pos),
