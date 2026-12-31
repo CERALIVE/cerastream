@@ -3,6 +3,7 @@
 use super::super::super::recorded_camera::{replaying, TICK};
 use super::matrix::pad;
 use super::*;
+use crate::engine::capture_rebind::bus_error::capture_leg_id_from_element_name;
 use cerastream_core::sources::{DELIVERABLE_FILTER_SIGNAL, UVC_SOURCE_FACTORY};
 
 const JPEG: &str = "image/jpeg";
@@ -124,6 +125,18 @@ mod uvc {
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if step == gst::StateChange::NullToReady {
                 measured::observe(self.obj().upcast_ref());
+                let name = self.obj().name();
+                if let Some(id) = capture_leg_id_from_element_name(&name) {
+                    if !opens(id) {
+                        gst::element_imp_error!(
+                            self,
+                            gst::ResourceError::NotFound,
+                            ["{id} is gone"]
+                        );
+                        return Err(gst::StateChangeError);
+                    }
+                    can_fall_silent(self.obj().upcast_ref(), id);
+                }
             }
             if step == gst::StateChange::ReadyToPaused
                 && (REFUSE.swap(false, Ordering::SeqCst) || self.lacks_the_size())

@@ -518,6 +518,9 @@ impl Engine {
                     .map(|job| job.next::<op::Attach>("rejoin-attach"))
                     .transpose()?;
                 let leg = realize_capture_leg_into(pipeline, target, &spec, index)?;
+                if let Some(graph) = super::launch_watch::watch(pipeline) {
+                    graph.opened(&device.id, &leg.elements);
+                }
                 if let Some(graph) =
                     super::launch_watch::watch(pipeline).filter(|_| rejoin.is_none())
                 {

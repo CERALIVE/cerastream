@@ -17,6 +17,19 @@ impl Default for Progress {
 }
 
 impl Progress {
+    /// Note the pictures that pass `pad` from now on.
+    pub(in crate::engine) fn follow(pad: &gst::Pad) -> (Arc<Mutex<Self>>, Option<gst::PadProbeId>) {
+        let pictures = Arc::new(Mutex::new(Self::default()));
+        let seen = Arc::clone(&pictures);
+        let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some((time, window)) = info.buffer().and_then(|b| timing(pad, b)) {
+                seen.lock().note(time, Instant::now(), window);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        (pictures, probe)
+    }
+
     pub(in crate::engine) fn note(&mut self, time: gst::ClockTime, now: Instant, window: Duration) {
         self.pair = self.last.is_some_and(|(previous, at)| {
             time > previous
@@ -62,6 +75,21 @@ pub(in crate::engine) fn timing(
 }
 
 impl Watch {
+    /// The graph has opened the camera `id`, and gets its pictures from the end of `leg`.
+    pub(in crate::engine) fn opened(&self, id: &str, leg: &[gst::Element]) {
+        if let Some(pad) = leg.last().and_then(|tail| tail.static_pad("sink")) {
+            let pictures = Progress::follow(&pad).0;
+            self.cameras.lock().insert(id.to_owned(), pictures);
+        }
+    }
+
+    /// Whether the camera `id` sends pictures now.
+    pub(in crate::engine) fn plays(&self, id: &str) -> bool {
+        let cameras = self.cameras.lock();
+        let pictures = cameras.get(id);
+        pictures.is_some_and(|own| own.lock().fresh(Instant::now()))
+    }
+
     pub(super) fn observe_input(
         self: &Arc<Self>,
         open: Open,

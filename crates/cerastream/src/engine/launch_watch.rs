@@ -143,6 +143,7 @@ pub(super) struct Watch {
     pub(super) nodes: Mutex<Vec<super::play_state::NodeCamera>>,
     pub(super) state: Mutex<State>,
     bindings: Mutex<Vec<Binding>>,
+    cameras: Mutex<BTreeMap<String, Arc<Mutex<Progress>>>>,
     actuator: Mutex<()>,
     tagging: AtomicBool,
     pub(super) observing: AtomicBool,

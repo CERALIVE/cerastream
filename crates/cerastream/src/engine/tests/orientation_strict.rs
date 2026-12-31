@@ -40,9 +40,28 @@ static GONE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new(
 /// What happens as a camera is opened for the given time from now on.
 type AtOpen = (String, usize, Box<dyn FnOnce() + Send>);
 static AT_OPEN: parking_lot::Mutex<Vec<AtOpen>> = parking_lot::Mutex::new(Vec::new());
+/// Every open of a camera, for a check or for the program.
+static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// The cameras that send nothing, also the one that is open.
+static SILENT: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// The camera `id` sends no pictures while it is one of the [`SILENT`] ones.
+pub(super) fn can_fall_silent(source: &gst::Element, id: &str) {
+    let id = id.to_owned();
+    let pad = source.static_pad("src").unwrap();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if SILENT.lock().contains(&id) {
+            gst::PadProbeReturn::Drop
+        } else {
+            gst::PadProbeReturn::Ok
+        }
+    })
+    .unwrap();
+}
 
 /// The engine opens the camera `id`: first to check it, then for the program. Whether it is there.
 pub(super) fn opens(id: &str) -> bool {
+    OPENED.lock().push(id.into());
     let due = {
         let mut waiting = AT_OPEN.lock();
         let own = waiting.iter().position(|(own, ..)| own == id);

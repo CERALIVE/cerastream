@@ -148,6 +148,9 @@ impl Engine {
                 return Err(secondary_capture_unavailable(&job.device.id, cause));
             }
         };
+        if let Some(graph) = crate::engine::launch_watch::watch(&job.pipeline) {
+            graph.opened(&job.device.id, &leg.elements);
+        }
         Ok(Some(PreparedSecondary { job, leg }))
     }
 

@@ -157,9 +157,16 @@ mod camera {
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if step == gst::StateChange::NullToReady && strict::MODES.get().is_some() {
                 let id = self.device.lock().clone();
-                if let Some(id) = id.filter(|id| !strict::opens(id)) {
-                    gst::element_imp_error!(self, gst::ResourceError::NotFound, ["{id} is gone"]);
-                    return Err(gst::StateChangeError);
+                if let Some(id) = id {
+                    if !strict::opens(&id) {
+                        gst::element_imp_error!(
+                            self,
+                            gst::ResourceError::NotFound,
+                            ["{id} is gone"]
+                        );
+                        return Err(gst::StateChangeError);
+                    }
+                    strict::can_fall_silent(self.obj().upcast_ref(), &id);
                 }
             }
             if step == gst::StateChange::NullToReady && OPENS.load(Ordering::SeqCst) == 1 {
