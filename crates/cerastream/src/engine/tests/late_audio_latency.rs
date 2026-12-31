@@ -2,6 +2,46 @@ use super::*;
 use crate::engine::audio_bridge;
 use gst::ClockTime as Time;
 
+#[tokio::test]
+async fn video_latency_does_not_redistribute_the_program_clock() {
+    gst::init().unwrap();
+    let program = gst::Pipeline::new();
+    let video = gst_app::AppSrc::builder()
+        .is_live(true)
+        .caps(&gst::Caps::builder("video/x-raw").build())
+        .build();
+    program.add(&video).unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = calls.clone();
+    program.connect_do_latency(move |_| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+    let bus = program.bus().unwrap();
+    bus.post(gst::message::Latency::builder().src(&video).build())
+        .unwrap();
+    // EOS fences the preceding message without a sleep.
+    bus.post(gst::message::Eos::new()).unwrap();
+    let events = EventBus::new();
+    let mut received = events.subscribe();
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let worker = thread::spawn(move || {
+        bus_loop(
+            bus,
+            Some(events),
+            StreamingLevelTap::default(),
+            CaptureErrorRouter::default(),
+            done,
+        );
+    });
+    let eos = tokio::time::timeout(Duration::from_secs(2), received.recv()).await;
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+    eos.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn late_microphone_latency_reaches_a_running_mix() {
     gst::init().unwrap();

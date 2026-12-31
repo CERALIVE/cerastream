@@ -534,8 +534,19 @@ pub(crate) fn bus_loop(
         match msg.view() {
             gst::MessageView::Latency(_) => {
                 // A microphone can start reporting its delay after PLAYING.
-                // Redistribute on the bus thread, never on the capture thread.
-                let parents = std::iter::successors(msg.src().cloned(), |obj| obj.parent());
+                // Other messages include video legs in the middle of removal.
+                let Some(input) = msg.src().and_then(|s| s.downcast_ref::<gst_app::AppSrc>())
+                else {
+                    continue;
+                };
+                if !input.is_live()
+                    || !input.caps().is_some_and(|caps| {
+                        caps.structure(0).is_some_and(|s| s.name() == "audio/x-raw")
+                    })
+                {
+                    continue;
+                }
+                let parents = std::iter::successors(input.parent(), |obj| obj.parent());
                 if let Some(program) = parents
                     .filter_map(|obj| obj.downcast::<gst::Pipeline>().ok())
                     .find(|pipeline| pipeline.bus().as_ref() == Some(&gst_bus))
