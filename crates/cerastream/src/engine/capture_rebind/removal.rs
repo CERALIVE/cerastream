@@ -72,10 +72,29 @@ struct Removal {
     flushing: std::sync::Once,
 }
 
+type Closing = Arc<Mutex<Vec<String>>>;
+
 #[derive(Clone, Default)]
-pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>);
+pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>, Closing);
+
+/// A direct removal edit owns its camera until close succeeds or the release owner takes over.
+pub(super) struct ClosingCamera(Closing, String);
+
+impl Drop for ClosingCamera {
+    fn drop(&mut self) {
+        let mut closing = self.0.lock();
+        if let Some(at) = closing.iter().position(|id| *id == self.1) {
+            closing.swap_remove(at);
+        }
+    }
+}
 
 impl Removals {
+    pub(super) fn closing(&self, id: &str) -> ClosingCamera {
+        self.1.lock().push(id.to_owned());
+        ClosingCamera(self.1.clone(), id.to_owned())
+    }
+
     pub(super) fn keep(&self, leg: Leg, identity: Option<String>) {
         self.0.lock().push(Arc::new(Removal {
             leg,
@@ -87,7 +106,7 @@ impl Removals {
     }
 
     pub(in crate::engine) fn holds(&self, id: &str) -> bool {
-        self.0.lock().iter().any(|r| r.leg.id == id)
+        self.0.lock().iter().any(|r| r.leg.id == id) || self.1.lock().iter().any(|own| own == id)
     }
 
     pub(super) fn service<T>(
@@ -251,21 +270,24 @@ impl Engine {
     #[cfg(test)]
     pub(in crate::engine) fn settle_rebind_with(&self, mut pass: impl FnMut()) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            pass();
+        let closing = || {
             let present = capture_video_devices(&self.device_registry_guard());
             let (present, _) = self.returning_cameras(present);
-            let returning = |r: &Arc<Removal>| {
-                present.iter().any(|d| {
-                    d.id == r.leg.id || r.identity.is_some() && stable_identity(d) == r.identity
+            let inner = self.inner.lock();
+            inner.session.as_ref().is_some_and(|s| {
+                s.cameras.lost_cameras().iter().any(|(id, identity)| {
+                    s.picture.removals.holds(id)
+                        && present.iter().any(|d| {
+                            d.id == *id || identity.is_some() && stable_identity(d) == *identity
+                        })
                 })
-            };
-            let closing = {
-                let inner = self.inner.lock();
-                let session = inner.session.as_ref();
-                session.is_some_and(|s| s.picture.removals.0.lock().iter().any(returning))
-            };
-            if !closing {
+            })
+        };
+        loop {
+            // A close can finish after the planner skipped its camera but before we look again.
+            let was_closing = closing();
+            pass();
+            if !was_closing && !closing() {
                 return;
             }
             assert!(Instant::now() < deadline, "an old connection never closed");
