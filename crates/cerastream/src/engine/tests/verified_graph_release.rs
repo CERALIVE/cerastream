@@ -162,6 +162,7 @@ fn pending_mic_close_after_quiet_pipewire_replacement_blocks_live_retry() {
     let opens = Arc::new(AtomicUsize::new(0));
     let count = opens.clone();
     let pipeline = gst::Pipeline::new();
+    crate::engine::audio::fix_program_clock(&pipeline, backend);
     let mut branch = build_device_audio_source(
         &pipeline,
         "mic",
