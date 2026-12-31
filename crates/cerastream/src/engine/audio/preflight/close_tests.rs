@@ -207,6 +207,55 @@ fn blocked_alsa_probe(step: gst::StateChange, stop: bool) {
 }
 
 #[test]
+fn a_held_microphone_only_refuses_its_own_endpoint() {
+    gst::init().unwrap();
+    for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+        let owner = Arc::new(CaptureRelease::default());
+        let safety = super::super::AudioSafety {
+            kept: Some(owner.clone()),
+            cancel: None,
+        };
+        let source: Source = glib::Object::new();
+        source.set_live(true);
+        source.imp().state.lock().rescue = true;
+        let (entered, parked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *source.imp().alsa_gate.lock() = Some(TransitionGate {
+            step: gst::StateChange::ReadyToNull,
+            entered,
+            resume,
+        });
+        let held = source.clone();
+        let probe = |target, factory| {
+            probe_with_safety(
+                backend,
+                target,
+                Duration::from_millis(500),
+                factory,
+                &safety,
+            )
+        };
+        let open: Arc<AudioSourceFactory> = Arc::new(move |_| Ok(held.clone().upcast()));
+        assert!(probe("A", open).is_err());
+        parked.recv_timeout(LIMIT).unwrap();
+        assert!(probe("A", Arc::new(|_| panic!("reopened a held microphone"))).is_err());
+        let working: Arc<AudioSourceFactory> = Arc::new(|_| {
+            Ok(gst::ElementFactory::make("audiotestsrc")
+                .property("is-live", true)
+                .build()
+                .unwrap())
+        });
+        let other = probe("B", working.clone());
+        release.send(()).unwrap();
+        owner.workers_finished();
+        owner.retry_unconfirmed();
+        other.expect("the other microphone must open before A closes");
+        assert_eq!(source.current_state(), gst::State::Null);
+        probe("A", working).expect("the closed microphone is usable again");
+    }
+}
+
+#[test]
 fn blocked_alsa_playing_refuses_reopen_until_null() {
     blocked_alsa_probe(gst::StateChange::PausedToPlaying, false);
 }

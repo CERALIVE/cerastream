@@ -1818,10 +1818,10 @@ glib::wrapper! {
 /// Todo 53, the Stop clause: the old secondary's first child's close is held
 /// inside the live swap when an operator Stop arrives. The swap closes the
 /// later child and installs before the Stop matches; once it matches, no
-/// child closes under the Apply, and the held child's close, finished by the
-/// release owner, decides the Stop: never `released` while it is in flight.
+/// child closes under the Apply. Stop releases the program before the
+/// detached child, which remains busy until its own close finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_child_close_keeps_the_matched_stop_from_reading_released() {
+async fn a_held_child_close_releases_the_stream_but_not_the_old_inset() {
     let frames = Frames::new("swap-held-child");
     let cameras = Cameras::new(false, source());
     cameras.engine.set_change_deadlines(ChangeDeadlines {
@@ -1907,11 +1907,16 @@ async fn a_held_child_close_keeps_the_matched_stop_from_reading_released() {
     .expect("the operator Stop was never accepted");
     let reply = stop.next_with_timeout(BOUND).await;
     let at_reply = closes.lock().clone();
-    release.send(()).unwrap();
     let ended = until_reaping(&cameras.engine, &mut observer, |frame| {
         frame["last_end"]["stream_id"] == cameras.stream
     })
     .await;
+    assert_view(&ended, "idle", None, true);
+    assert!(cameras.engine.camera_held(&cameras.secondary));
+    assert!(!cameras.engine.camera_held(&cameras.primary));
+    release.send(()).unwrap();
+    cameras.engine.kept_capture.workers_finished();
+    assert!(!cameras.engine.camera_held(&cameras.secondary));
     let closed = closes.lock().clone();
     let (held, later) = (
         capture_leg_element_name(&cameras.secondary.id, 0),
@@ -1923,8 +1928,8 @@ async fn a_held_child_close_keeps_the_matched_stop_from_reading_released() {
         "a child closed after the Stop matched, or the held one closed early"
     );
     assert_eq!(
-        reply["result"]["outcome"], "retiring",
-        "the Stop reported an end while a held camera's close was in flight: {reply}"
+        reply["result"]["outcome"], "released",
+        "the removed inset held the Stop: {reply}"
     );
     assert_eq!(
         (closed, &ended["last_end"]["outcome"]),
@@ -1951,12 +1956,10 @@ async fn a_camera_whose_refused_close_passes_rejoins_without_a_stop() {
     assert_eq!(held.current_state(), gst::State::Null);
 }
 
-/// H1, a refusal that persists: a close that outlives its wait and is then
-/// refused stays with the release owner, so an argumentless Stop ends the
-/// stream quarantined, never `released`. Confirmed late, the same close lets
-/// it end `released`.
+/// An argumentless Stop releases the stream in either case. Only a verified
+/// close frees the device, even when the driver answers after Stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_close_never_confirmed_keeps_an_argumentless_stop_from_reading_released() {
+async fn a_close_never_confirmed_keeps_only_its_camera_after_argumentless_stop() {
     for refused in [true, false] {
         let cameras = Cameras::new(false, source());
         let camera = camera_stand_in(&cameras.secondary.id, if refused { usize::MAX } else { 0 });
@@ -1968,7 +1971,6 @@ async fn a_close_never_confirmed_keeps_an_argumentless_stop_from_reading_release
         reached(closing, "the camera's close").await;
         let confirmed = tokio::task::block_in_place(|| close.join()).unwrap();
         assert!(!confirmed, "a held close was confirmed within its wait");
-        release.send(()).unwrap();
         let (mut observer, _) = observe(&cameras.server).await;
         let mut stop = Peer::connect(&cameras.server).await;
         stop.send("stop", Value::Null).await;
@@ -1976,13 +1978,106 @@ async fn a_close_never_confirmed_keeps_an_argumentless_stop_from_reading_release
             frame["last_end"]["stream_id"] == cameras.stream
         })
         .await;
-        let outcome = if refused { "quarantined" } else { "released" };
-        assert_eq!(
-            ended["last_end"]["outcome"], outcome,
-            "a Stop read released while its camera's close was never confirmed: {ended}"
+        assert_end(&ended, &cameras.stream, "released", "client");
+        assert_view(&ended, "idle", None, true);
+        assert!(cameras.engine.camera_held(&cameras.secondary));
+        assert!(
+            cameras.engine.retirement_failed(),
+            "shutdown would run native destructors"
         );
-        settle(&camera);
+        release.send(()).unwrap();
+        cameras.engine.kept_capture.workers_finished();
+        cameras.engine.capture_rebind_tick();
+        assert_eq!(cameras.engine.camera_held(&cameras.secondary), refused);
+        camera.imp().refusals.store(0, Ordering::Release);
+        cameras.engine.capture_rebind_tick();
+        assert_eq!(camera.current_state(), gst::State::Null);
+        assert!(!cameras.engine.retirement_failed());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_layout_camera_stays_busy_under_its_new_number_after_stop() {
+    for main in [true, false] {
+        let cameras = Cameras::new(true, source());
+        let engine = &cameras.engine;
+        let lost = if main {
+            &cameras.primary
+        } else {
+            &cameras.secondary
+        };
+        let mut back = DiscoveredDevice::video("returned", "/dev/video42");
+        back.serial = Some("camera-A".into());
+        back.platform_hints.vendor_id = Some("2ca3".into());
+        back.platform_hints.product_id = Some("0023".into());
+        let mut other = back.clone();
+        other.id.clone_from(&lost.id);
+        other.serial = Some("camera-B".into());
+        let source = cameras.source_of(&lost.id);
+        let child: HeldNull = glib::Object::builder()
+            .property("name", capture_leg_element_name(&lost.id, 1))
+            .build();
+        cameras.pipeline.add(&child).unwrap();
+        child.set_state(gst::State::Ready).unwrap();
+        let (entered, release) = hold_close(&child);
+        {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            session
+                .cameras
+                .set_identity(&lost.id, stable_identity(&back));
+            session
+                .legs
+                .iter_mut()
+                .find(|l| l.id == lost.id)
+                .unwrap()
+                .elements
+                .push(child.clone().upcast());
+        }
+        let router = CaptureErrorRouter::live(Arc::clone(&engine.inner))
+            .with_kept(Arc::clone(&engine.kept_capture));
+        let loss = std::thread::spawn(move || router.route(Some(source.upcast_ref()), "gone"));
+        reached(entered, "lost layout camera close").await;
+        assert!(loss.join().unwrap().is_some());
+        assert!(child.parent().is_none());
+        assert!(
+            !engine.camera_held(&other),
+            "a different camera took the old number"
+        );
+        let (mut observer, _) = observe(&cameras.server).await;
+        let mut stop = cameras.matched_stop(&mut observer).await;
+        assert_eq!(stop.next().await["result"]["outcome"], "released");
+        assert_eq!(
+            engine.refuse_open(&back, false).unwrap(),
+            Some(CaptureCause::DeviceBusy)
+        );
+        assert_eq!(engine.refuse_open(&other, false).unwrap(), None);
+        release.send(()).unwrap();
+        engine.kept_capture.workers_finished();
+        engine.capture_rebind_tick();
+        assert_eq!(engine.refuse_open(&back, false).unwrap(), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_preview_and_edid_refuse_a_receiver_until_its_close_lands() {
+    gst::init().unwrap();
+    let frames = Frames::new("held-preview");
+    let receiver = hdmi_receiver("/dev/video72", &frames);
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    discover(&engine, &[&receiver]);
+    engine.set_preview_publisher(tokio::sync::broadcast::channel(4).0);
+    let held = hold_camera(&engine, &receiver.id);
+    let preview = engine.preview_leg_control();
+    assert!(matches!(
+        preview.activate(Some(&receiver.id)),
+        crate::engine::PreviewActivation::Failed(crate::engine::PreviewSourceFailure::DeviceBusy)
+    ));
+    assert_eq!(frames.opens(), 0);
+    assert!(engine.capture_active(), "EDID would write during close");
+    settle(&held);
+    engine.capture_rebind_tick();
+    assert!(!engine.capture_active());
 }
 
 /// Finding 4: while the release owner closes what it holds at a Stop's
