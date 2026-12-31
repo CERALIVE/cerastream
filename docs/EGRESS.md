@@ -27,6 +27,8 @@ first. `engine/program_clock.rs` therefore does two things:
 The first picture can be older than the sound already sent. Its clock would
 step back, so the engine clears that one field until the mux's clock is
 ahead. On a retained connection the last accepted clock sets the same limit.
+The new graph sends its tables and first advancing clock before early sound,
+even one tick after that limit. The 40 ms interval applies only to repeats.
 The mux's next tables go on counting from the ones the engine wrote.
 With sound moved earlier by its offset, the clock can step forward by about
 that offset at the first picture.
