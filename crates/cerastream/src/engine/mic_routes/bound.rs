@@ -117,6 +117,7 @@ impl BoundAudio {
         key: &str,
         origin: StartOrigin,
         defer: bool,
+        safety: &super::super::audio::AudioSafety,
     ) -> Result<(ResolvedAudioDevice, Arc<AudioSourceFactory>, bool), EngineError> {
         let local = self.local.as_ref().ok_or_else(unavailable)?;
         let (route, proof) = local
@@ -131,6 +132,8 @@ impl BoundAudio {
         let state = Arc::clone(&local.state);
         let release = Arc::clone(&self.release);
         let target = target_for(&route);
+        // A different selection can resolve to the same held PCM or node.
+        safety.admit_device(backend, key, &target)?;
         let resolved = ResolvedAudioDevice::verified(
             backend,
             key,
