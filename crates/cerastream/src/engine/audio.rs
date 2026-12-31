@@ -33,6 +33,9 @@ mod drift_tests;
 mod lend;
 mod loss;
 mod preflight;
+mod priming;
+#[cfg(test)]
+mod priming_tests;
 mod splice;
 #[cfg(test)]
 mod switch_tests;
@@ -678,7 +681,11 @@ pub(super) fn make_program_level() -> Result<gst::Element, EngineError> {
 pub(crate) fn make_audio_encode_pair(
     branch: &NetworkAudioBranch,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
-    Ok((make(branch.encoder)?, make(branch.parser)?))
+    let pair = (make(branch.encoder)?, make(branch.parser)?);
+    if branch.encoder == "voaacenc" {
+        priming::install(&pair.0, &pair.1)?;
+    }
+    Ok(pair)
 }
 
 /// Attach a single silent-audio leg (`audiotestsrc wave=silence`) into the program

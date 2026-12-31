@@ -153,6 +153,25 @@ through two round trips. On hardware, measure the PCM **at the encoder
 input**, not just at the capture source. With 48 kHz AAC, each 1,024-frame
 packet should advance by 1,920 ticks on the 90 kHz transport clock.
 
+## AAC priming [EXISTS, host only]
+
+At 48 kHz, decoded `voaacenc` output put a PCM impulse 1,600 samples
+(33.33 ms) after its input time. This is separate from capture latency.
+For each program track, advance the parser's running time at the mux by
+that amount unless the encoder reports lookahead or marks leading padding
+on the first packet. This does not change the input meter, user delay,
+video clock or Opus. Switching inputs does not apply the correction again.
+
+The mux omits packets starting before running time zero rather than giving
+several packets the same timestamp. When PCM starts at zero the first two
+AAC packets fall before zero. The first remaining packet starts about
+9.33 ms into the program. This can cut the first 448 input samples.
+
+The host tests inject stereo impulses before and after a switch to silence
+and back, through the ALSA and PipeWire program branches. They check decoded
+times in a transport stream recording and require the loopback SRT listener
+to receive identical bytes. These are not physical capture measurements.
+
 ## Summary from the former README
 
 The opt-in [real PipeWire audio characterization](audio-clock-characterization.md)

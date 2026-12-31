@@ -172,6 +172,11 @@ PCM by whole stereo frames. Preserve real gaps and the next capture stamp.
 Do not restart the encoder's segment on every selection. See the
 [switch check](../notes/audio-clock-characterization.md#switching-between-a-pipewire-device-and-silence-exists-host-only).
 
+**Program AAC timing [EXISTS; host tests only].**
+Use `make_audio_encode_pair` for every encoded program track, including
+late embedded audio. Keep [AAC priming](../notes/audio-clock-characterization.md#aac-priming-exists-host-only)
+at the parser output, separate from capture and operator delay.
+
 **Synthetic live-mix fixture admission [EXISTS].**
 The engine unit-test fixture admits one test thread's live mix graphs at a time
 within a libtest process. Independent synthetic graphs otherwise compete for
