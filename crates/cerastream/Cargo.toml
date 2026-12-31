@@ -27,10 +27,10 @@ webrtc = ["cerastream-core/webrtc"]
 
 [dependencies]
 cerastream-core.workspace = true
-cerastream-hal = { path = "../cerastream-hal", version = "2026.8.0" }
-cerastream-transport = { path = "../cerastream-transport", version = "2026.8.0" }
-cerastream-bitrate = { path = "../cerastream-bitrate", version = "2026.8.0" }
-cerastream-ipc = { path = "../cerastream-ipc", version = "2026.8.0" }
+cerastream-hal = { path = "../cerastream-hal", version = "2027.1.0" }
+cerastream-transport = { path = "../cerastream-transport", version = "2027.1.0" }
+cerastream-bitrate = { path = "../cerastream-bitrate", version = "2027.1.0" }
+cerastream-ipc = { path = "../cerastream-ipc", version = "2027.1.0" }
 clap = { version = "4", features = ["derive"] }
 # sd_notify over $NOTIFY_SOCKET: pure-Rust (libc-only, no libsystemd C linkage) so
 # it cross-compiles to the aarch64 Jetson image. Chosen over `libsystemd` — we need
