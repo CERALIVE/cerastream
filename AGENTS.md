@@ -21,6 +21,7 @@ For crate ownership, use the [code map](README.md#code-and-control).
 ## ROLE
 Typed capture graphs, encode, bonded egress, IPC, preview and audio meter.
 Hardware evidence is tuple-specific.
+Keep removed-device holds separate from [session retirement](docs/notes/session-retirement.md).
 Any accepted targeted Stop interrupts Start, Apply and layout writes. Only an
 operator Stop interrupts camera work, including secondary preparation. A
 quarantined outcome blocks all paths. See [IPC limits](docs/adr/schema.md).

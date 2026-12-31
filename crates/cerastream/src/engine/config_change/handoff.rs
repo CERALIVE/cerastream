@@ -69,7 +69,7 @@ impl Engine {
             .map_err(|_| REASON_TEARDOWN_TIMEOUT.to_owned())?;
         {
             let mut inner = self.inner.lock();
-            if !eligible(&inner) || !self.kept_capture.can_open() {
+            if !eligible(&inner) || !self.kept_capture.unrelated_free() {
                 return Err(failure);
             }
             let rebuild = &mut inner.rebuild;

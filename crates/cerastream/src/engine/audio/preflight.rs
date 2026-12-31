@@ -123,7 +123,7 @@ fn probe_with_safety(
     let owner = safety
         .kept
         .as_deref()
-        .filter(|owner| owner.can_open())
+        .filter(|_| safety.available(backend, device, device))
         .ok_or_else(unavailable)?;
     let deadline = owner.deadline(timeout);
     match backend {
@@ -133,12 +133,13 @@ fn probe_with_safety(
             let mut confirmed = false;
             let attempt = || {
                 safety.admit()?;
-                if !owner.can_open() || Instant::now() >= deadline {
+                if !safety.available(backend, device, device) || Instant::now() >= deadline {
                     return Ok(());
                 }
                 let built = build_audio_probe_pipeline(backend, device, source_factory.as_ref());
                 safety.admit()?;
                 let pipeline = built?;
+                owner.remember_mic(pipeline.upcast_ref(), backend, device, device);
                 let playing = probe_playing(&pipeline, deadline, deadline, owner, safety);
                 let cutoff = deadline.min(owner.deadline(RELEASE_WAIT));
                 let closed = owner.close_until(&pipeline, cutoff);
@@ -160,6 +161,7 @@ fn probe_with_safety(
         }
         AudioBackend::Pipewire => {
             let pipeline = build_audio_probe_pipeline(backend, device, source_factory.as_ref())?;
+            owner.remember_mic(pipeline.upcast_ref(), backend, device, device);
             probe_pipewire(&pipeline, deadline, owner, safety)?
                 .then_some(())
                 .ok_or_else(unavailable)

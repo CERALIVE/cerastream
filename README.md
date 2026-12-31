@@ -85,6 +85,10 @@ To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 
 ### Starting and cancelling safely
 
+Stop can finish while a camera or microphone removed earlier is still
+closing. You can start with another device. The old device becomes
+available when it closes. See [release and idle recovery](docs/notes/session-retirement.md).
+
 Check the running engine's [capabilities](docs/agents/capability-contract.md).
 [Scoped Start and Cancel](docs/adr/schema.md#0250--attempt-scoped-start-and-cancel)
 require `attempt-scoped-start`. Check, prepare and Start on one socket. Never

@@ -280,10 +280,14 @@ rejoin are refused before their capture spec is built, which on RK3588 already
 reads an HDMI receiver. A capture rejoin does not open it and reads `device_busy`, and `list-devices`
 reports its row with the caps it enumerated, without the live-signal and
 capture-element narrowing that would open it. Each recovery pass asks for that
-close again, so a camera whose close lands later rejoins without a Stop. A Stop
-never reads `released` while such a close is unconfirmed: a close that returns
-without reaching NULL ends the stream `quarantined`, and one that never returns
-leaves the Stop answering `cerastream.state.stop_retiring`. Three reads are not fenced yet and
+close again, so a camera whose close lands later rejoins without a Stop.
+`released` ends the stream, not the hold on an already removed camera or
+microphone. Another device can start while the old one closes. Three held
+cameras prevent further camera opens. A close becomes overdue after 15
+seconds. A full minute idle with an overdue close triggers watchdog
+recovery. Each accepted Start resets the minute. Start is refused during that
+recovery until the next healthy ping or service restart. A stuck program
+graph still prevents release. Three reads are not fenced yet and
 can each read the device node once: a `device` hotplug event for such a camera,
 `list-devices` while a failed Start's own probe close is still pending, and on
 RK3588 the HDMI receiver's current timings, read once when a rejoin or a Start
@@ -2056,7 +2060,7 @@ and replies `{state, attempt_id, outcome}`:
 | `outcome` | Meaning |
 | --- | --- |
 | `not_started` | A prepared ID that never started; its reservation is removed. |
-| `released` | The identity ended and its resources were released. |
+| `released` | The identity ended and the program graph was released. A camera or microphone removed earlier can still be busy. |
 | `retiring` | Its retained release is outstanding, or a Stop for it is already in progress. |
 | `quarantined` | Release failed or could not be verified in time. The current engine admits no Start until it publishes `vacant: true`, or until the streaming service restarts. |
 | `not_target` | Nothing matches; nothing changed. |

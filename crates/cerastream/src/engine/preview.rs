@@ -92,6 +92,7 @@ impl Engine {
         let geometry = self.preview_leg.capture_geometry();
         let plan = self.plan;
         self.preview_leg.set_planner(IdlePlanner {
+            kept: Arc::clone(&self.kept_capture),
             registry,
             platform: plan,
             publisher: publisher.clone(),

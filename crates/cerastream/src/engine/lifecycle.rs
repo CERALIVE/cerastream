@@ -318,6 +318,7 @@ impl Engine {
             inner.reservations.check(&id, connection)?;
             inner.reservations.consume(&id);
             self.admit_locked(&mut inner)?;
+            self.kept_capture.reset_idle();
             let owner = AttemptOwner::new(id, connection);
             inner.attempt_owner = Some(Arc::clone(&owner));
             *self.known_good.lock() = Default::default();
@@ -402,6 +403,7 @@ impl Engine {
             }
         }
         self.validate_start_encoder(params)?;
+        self.kept_capture.reset_idle();
         if launch.owns_identity() {
             inner.legacy_stream = Some(super::start_attempt::LegacyStream::new()?);
             *self.known_good.lock() = Default::default();
@@ -524,7 +526,7 @@ impl Engine {
             Ok(s) => s,
             Err(error) => {
                 if let Some(release) = release.or_else(|| {
-                    (!self.kept_capture.can_open()).then(|| Arc::clone(&self.kept_capture))
+                    (!self.kept_capture.unrelated_free()).then(|| Arc::clone(&self.kept_capture))
                 }) {
                     self.retire_failed_capture(release, launch);
                     return Err(error);

@@ -9,11 +9,10 @@ use tokio::sync::oneshot;
 
 use super::{CaptureRelease, Instant, RetirementFailure, TaskResult, Unreleased};
 
-/// Close every camera the graph had already let go. Only the closes decide:
-/// lateness is the slot's to report, and never undoes a verified release.
+/// Finish unassigned work before preview takes over. Named devices stay
+/// with the engine until their own closes finish.
 pub(super) fn release_detached_capture(kept: Arc<CaptureRelease>) -> Result<(), RetirementFailure> {
-    kept.wait_jobs();
-    if !kept.release_all() {
+    if !kept.hand_back() {
         return Err(RetirementFailure::Native {
             _held: Unreleased::Capture { _capture: kept },
         });

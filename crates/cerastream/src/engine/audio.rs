@@ -38,10 +38,10 @@ mod target;
 use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
 use super::capture_resilience::StartOrigin;
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
-use super::mic_routes::CaptureRelease;
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
+use lend::close_capture;
 use loss::{join_legs, CaptureEnd};
 pub(super) use preflight::probe_program_audio;
 pub(super) use preflight::probe_verified_audio;
@@ -339,8 +339,11 @@ impl ProgramAudioBranch {
             .static_pad("sink")
             .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
-        close_capture(&self.source, self.device.release(), &self.device.safety)?;
+        // A dropped reader must not remain a child that program NULL will
+        // close a second time while its driver is still returning.
+        let closed = close_capture(&self.source, &self.device);
         let _ = self.container.remove(&self.source);
+        closed?;
         self.device.safety.admit()?;
         let raw = (self.source_factory)(&self.source_spec)?;
         let held = self.device.release().map(|release| release.guard(&raw));
@@ -359,7 +362,7 @@ impl ProgramAudioBranch {
             safety.admit().is_ok() && src.sync_state_with_parent().is_ok()
         };
         if !synced {
-            let _ = close_capture(&src, self.device.release(), &self.device.safety);
+            let _ = close_capture(&src, &self.device);
             let _ = self.container.remove(&src);
             return Err(EngineError::Internal("sync rebuilt audio source".into()));
         }
@@ -377,7 +380,7 @@ impl ProgramAudioBranch {
             return Ok(());
         }
         if let Some(bridge) = self.capture_bridge.as_ref() {
-            close_capture(bridge, self.device.release(), &self.device.safety)?;
+            close_capture(bridge, &self.device)?;
             self.capture_bridge = None;
         }
         self.capture_end.take();
@@ -513,11 +516,7 @@ fn build_pipewire_capture_bridge<'a>(
     end.watch(&pipeline);
     let source = source_factory(source_spec)?;
     let leaf = device.release().map(|release| release.guard(&source));
-    let bridge = OpenBridge(
-        Some(pipeline.clone()),
-        device.release(),
-        device.safety.clone(),
-    );
+    let bridge = OpenBridge(Some(pipeline.clone()), Some(device));
     let sink = attach_capture(&pipeline, &source, input)?;
     if let Some(release) = device.release() {
         release.retain(&pipeline);
@@ -557,11 +556,7 @@ fn build_pipewire_capture_bridge<'a>(
 
 /// A capture bridge until a branch owns it: an open that fails later stops it.
 #[derive(Default)]
-struct OpenBridge<'a>(
-    Option<gst::Pipeline>,
-    Option<&'a CaptureRelease>,
-    AudioSafety,
-);
+struct OpenBridge<'a>(Option<gst::Pipeline>, Option<&'a ResolvedAudioDevice>);
 
 impl OpenBridge<'_> {
     fn into_owned(mut self) -> Option<gst::Pipeline> {
@@ -571,31 +566,10 @@ impl OpenBridge<'_> {
 
 impl Drop for OpenBridge<'_> {
     fn drop(&mut self) {
-        if let Some(bridge) = self.0.take() {
-            let _ = close_capture(&bridge, self.1, &self.2);
+        if let (Some(bridge), Some(device)) = (self.0.take(), self.1) {
+            let _ = close_capture(&bridge, device);
         }
     }
-}
-
-fn close_capture(
-    element: &impl IsA<gst::Element>,
-    release: Option<&CaptureRelease>,
-    safety: &AudioSafety,
-) -> Result<(), EngineError> {
-    if let Some(release) = release {
-        if !release.close(element) {
-            return Err(EngineError::Internal(
-                "verified microphone release unconfirmed".into(),
-            ));
-        }
-    } else {
-        if !safety.close(element.upcast_ref()) {
-            return Err(EngineError::Internal(
-                "microphone release unconfirmed".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Build the shared audio tail `queue → level → a_delay(identity) → encoder →
@@ -853,6 +827,9 @@ pub(super) fn build_device_audio_source(
     initial: InitialAudio,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
+    device
+        .safety
+        .admit_device(device.backend(), device.selection(), device.target())?;
     let container = container.upcast_ref::<gst::Bin>();
     let switch = make("fallbackswitch")?;
     switch
@@ -908,10 +885,11 @@ pub(super) fn build_device_audio_source(
                             && reason.starts_with("audio-device-unavailable:") =>
                     {
                         device.safety.admit()?;
-                        if !device
-                            .safety
-                            .allows_silence(StartOrigin::Internal, device.backend())
-                        {
+                        if !device.safety.allows_silence(
+                            StartOrigin::Internal,
+                            device.backend(),
+                            device.target(),
+                        ) {
                             return Err(EngineError::ParamsInvalid(reason));
                         }
                         initially_lost = true;

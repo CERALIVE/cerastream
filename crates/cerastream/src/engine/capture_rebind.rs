@@ -618,7 +618,7 @@ impl Engine {
                 {
                     return Err(super::change_policy::build_timeout());
                 }
-                if !owner.can_open() {
+                if !owner.unrelated_free() {
                     return Err(EngineError::Internal(
                         "guarded video probe release unconfirmed".into(),
                     ));

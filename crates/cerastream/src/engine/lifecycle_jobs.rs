@@ -116,5 +116,6 @@ impl Engine {
             .retiring
             .as_ref()
             .is_some_and(|slot| slot.failed())
+            || self.kept_capture.device_pending()
     }
 }
