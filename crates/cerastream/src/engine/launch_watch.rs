@@ -65,8 +65,11 @@ pub(super) struct State {
     /// A layout's switching graph can change cover without another launch.
     pub(super) layout_revision: Option<u64>,
     pending: bool,
+    /// The pictures that passed the switch, and how many of them before the last cut.
     raw: u64,
     cut: u64,
+    /// Those since that cut that the camera itself sent. A repeat for a faster output is not one.
+    own: u64,
     pub(super) pictures: Pictures,
     pub(super) crossing: Option<Instant>,
     pub(super) switched_at: Option<Instant>,
@@ -120,8 +123,7 @@ impl State {
         self.clear()
             && !self.missed
             && self.pictures.advanced(self.cut)
-            && (self.selected.is_none()
-                || (self.raw.saturating_sub(self.cut) >= 2 && self.pictures.count() <= self.raw))
+            && (self.selected.is_none() || (self.own >= 2 && self.pictures.count() <= self.raw))
     }
 
     pub(super) fn failed(&self, open: Open) -> bool {
@@ -427,6 +429,7 @@ impl Selection {
             }
             state.selected = Some(open);
             state.cut = state.raw;
+            state.own = 0;
             state.crossing = None;
             state.switched_at = Some(Instant::now());
             state.pending = true;

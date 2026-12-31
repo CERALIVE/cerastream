@@ -121,14 +121,10 @@ impl Picture {
             if !valid || s.selected != open || open.is_none_or(|o| s.failed(o)) || s.retired {
                 return gst::PadProbeReturn::Drop;
             }
-            if repeats {
-                // The rate converter fills the steps between two pictures of a slower camera. They go out
-                // with it, but only its own pictures prove that it sends.
-                if s.crossing.is_none() {
-                    return gst::PadProbeReturn::Drop;
-                }
-                *previous = position.or(*previous);
-                return gst::PadProbeReturn::Ok;
+            // The rate converter fills the steps between two pictures of a slower camera. They go out
+            // behind the first of its own, which alone prove that it sends.
+            if repeats && s.crossing.is_none() {
+                return gst::PadProbeReturn::Drop;
             }
             let Some(next) = s.raw.checked_add(count) else {
                 s.ended = true;
@@ -136,6 +132,10 @@ impl Picture {
             };
             *previous = position.or(*previous);
             s.raw = next;
+            if repeats {
+                return gst::PadProbeReturn::Ok;
+            }
+            s.own += count;
             if s.crossing.is_none() {
                 s.log_picture("selector_crossing");
             }
