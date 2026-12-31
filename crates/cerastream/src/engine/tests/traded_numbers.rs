@@ -51,13 +51,21 @@ fn ids<const N: usize>(rows: [[&str; 2]; N]) -> Vec<[String; 2]> {
 
 /// Recovery passes over `rows` until exactly `open` are open. An old leg can take more than
 /// one pass to let go.
-fn open_until(matrix: &Matrix, rows: &[DiscoveredDevice], open: &[&str]) {
+pub(super) fn open_until<'a>(
+    matrix: &Matrix,
+    rows: &[DiscoveredDevice],
+    open: &[&'a str],
+) -> Pictures<'a> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while legs(matrix) != open {
+    *matrix.engine.device_registry.lock().unwrap() = registry(rows.to_vec());
+    let mut pictures = Pictures::default();
+    // A replacement can keep the old ID. Process the new list even when
+    // the set of IDs already matches.
+    while !pictures.pass(matrix, rows, open) || legs(matrix) != open {
         let now = legs(matrix);
         assert!(Instant::now() < deadline, "{now:?} open, not {open:?}");
-        matrix.registry(rows.to_vec());
     }
+    pictures
 }
 
 /// Both cameras are live, and the second one, `b-cam`, has the first one's number.
@@ -82,6 +90,19 @@ fn traded(layout: bool, seen_gone: bool) -> Matrix {
 }
 
 const OWN: [[&str; 2]; 2] = [["a-cam", "FIRST"], ["b-cam", "SECOND"]];
+
+#[test]
+fn silent_first_return_on_a_traded_number() {
+    let mut matrix = traded(true, true);
+    unplug_first(&mut matrix);
+    let nodes = [second("a-cam"), held("b-cam")];
+    let silent = silence_first_open(&matrix, "a-cam");
+    let pictures = open_until(&matrix, &nodes, &["a-cam", "b-cam"]);
+    assert!(silent.load(Ordering::Relaxed));
+    assert!(pictures.misses.contains_key("a-cam"));
+    assert_eq!(behind(&matrix, &nodes), ids(OWN));
+    both_named(&matrix, "a-cam");
+}
 
 fn both_named(matrix: &Matrix, first: &str) {
     let named = named(matrix);
@@ -131,7 +152,6 @@ fn a_first_camera_back_on_the_second_ones_old_number_is_opened_as_itself() {
         let own = ids([["a-cam", "b-cam"], ["b-cam", "a-cam"]]);
         assert_eq!(listed(&matrix), own, "layout: {layout}");
         // The layout rebuilds its second camera too, once the first one is back.
-        matrix.registry(nodes.to_vec());
         open_until(&matrix, &nodes, &["a-cam", "b-cam"]);
         for _ in 0..3 {
             matrix.registry(vec![second("a-cam")]);
@@ -277,7 +297,6 @@ fn a_third_camera_takes_the_second_ones_place_only_once_that_is_unplugged() {
             assert!(rows.contains(&row.map(String::from)), "{rows:?}");
         }
         let alone = [third.clone()];
-        matrix.registry(alone.to_vec());
         open_until(&matrix, &alone, &["a-cam", "b-cam"]);
         assert_eq!(
             behind(&matrix, &alone),
