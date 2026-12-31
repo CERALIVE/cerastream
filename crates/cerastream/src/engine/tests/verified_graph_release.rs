@@ -60,6 +60,81 @@ mod imp {
     }
 }
 
+#[test]
+fn pending_mic_close_after_quiet_pipewire_replacement_blocks_live_retry() {
+    use crate::engine::audio::{
+        build_device_audio_source, AudioSafety, InitialAudio, ResolvedAudioDevice,
+    };
+    use cerastream_core::sources::{
+        DeviceRegistry, DiscoveredDevice, NullSink, PipeWireNodeIdentity,
+    };
+
+    gst::init().unwrap();
+    let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = std::time::Instant::now();
+    registry.observe_added(
+        DiscoveredDevice::audio("mic", "mic").with_pipewire_node(PipeWireNodeIdentity {
+            node_name: Some("node".into()),
+            alsa_card_id: Some("mic".into()),
+            ..Default::default()
+        }),
+        now,
+    );
+    registry.flush(now);
+    let kept = Arc::new(crate::engine::mic_routes::CaptureRelease::default());
+    let safety = AudioSafety {
+        kept: Some(kept.clone()),
+        cancel: None,
+    };
+    let backend = AudioBackend::Pipewire;
+    let device = ResolvedAudioDevice::new(backend, "mic", "node").with_safety(safety.clone());
+    let (closing, mut entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    let quiet = gated_tone(CloseGate {
+        entered: closing,
+        resume: blocked,
+    });
+    quiet
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let pipeline = gst::Pipeline::new();
+    crate::engine::audio::fix_program_clock(&pipeline, backend);
+    let mut branch = build_device_audio_source(
+        &pipeline,
+        "mic",
+        &device,
+        Arc::new(move |_| {
+            Ok(if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                quiet.clone()
+            } else {
+                tone()
+            })
+        }),
+        InitialAudio::Required,
+        "quiet-retry",
+    )
+    .unwrap();
+    branch.end_capture_bridge();
+    assert!(!branch.observed_healthy(&registry));
+    assert!(branch.device_present(&registry));
+    branch.select(crate::audio::AudioLeg::Silence).unwrap();
+    assert!(branch.rebuild().is_err());
+    entered.try_recv().unwrap();
+    assert!(safety.available(backend, "other", "peer"));
+    assert!(!safety.available(backend, "mic", "renumbered"));
+    assert!(!safety.available(backend, "alias", "node"));
+    let retry = branch.rebuild();
+    assert_eq!(opens.load(Ordering::Relaxed), 2, "reopened while closing");
+    assert!(retry.is_err());
+    resume.send(()).unwrap();
+    kept.workers_finished();
+    branch.rebuild().unwrap();
+    assert_eq!(opens.load(Ordering::Relaxed), 3);
+}
+
 /// G11: a real native release failure (the verified capture refuses NULL, so
 /// its release reports `Unreleased`) is recorded as a quarantined end, and the
 /// slot stays fenced.

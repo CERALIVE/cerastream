@@ -1,5 +1,190 @@
 use super::*;
 
+fn hold_microphone() -> std::sync::mpsc::Sender<()> {
+    let (resume, held) = std::sync::mpsc::channel();
+    *microphone::ON_CLOSE.lock() = Some(Box::new(move || {
+        let _ = held.recv_timeout(Duration::from_secs(30));
+    }));
+    resume
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_does_not_end_passthrough_on_return() {
+    let name = "held_microphone_does_not_end_passthrough_on_return";
+    if !in_own_process(module_path!(), name) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    let mut audio = track();
+    audio["codec"] = serde_json::json!("opus");
+    let engine = stream_to(&fixture, Some("on"), audio, Some(&receiver)).await;
+    let stream = engine.inner.lock().current_stream().unwrap();
+    receiver.expect_tracks(&engine);
+    unplug_a();
+    super::super::lost_together::passthrough_fails(&engine).await;
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    assert_eq!(active_audio(&engine), MIC);
+    plug_back_in(&engine);
+    receiver.expect_tracks(&engine);
+    let opens = microphone::STATE.lock().1;
+    let resume = hold_microphone();
+    engine.passthrough_suspend_tick_at(
+        Instant::now() + Duration::from_millis(RESUME_STABLE_DWELL_MS),
+    );
+    super::super::change_presence::run_queued(&engine).await;
+    assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+    assert!(engine
+        .inner
+        .lock()
+        .session
+        .as_ref()
+        .unwrap()
+        .is_passthrough());
+    assert_eq!(active_audio(&engine), "silence");
+    receiver.expect_tracks(&engine);
+    assert_eq!(microphone::STATE.lock().1, opens);
+    heard_again(&engine, || resume.send(()).unwrap()).await;
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    receiver.expect_tracks(&engine);
+    engine.stop(None).await.unwrap();
+    receiver.expect_closed();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_keeps_camera_on_single_rollback() {
+    if in_own_process(
+        module_path!(),
+        "held_microphone_keeps_camera_on_single_rollback",
+    ) {
+        rollback_while_closing(track()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_keeps_camera_on_mix_rollback() {
+    if in_own_process(
+        module_path!(),
+        "held_microphone_keeps_camera_on_mix_rollback",
+    ) {
+        rollback_while_closing(mix()).await;
+    }
+}
+
+async fn rollback_while_closing(mut audio: serde_json::Value) {
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    audio["codec"] = serde_json::json!("opus");
+    let (engine, _) = start_program(&fixture, &receiver, audio).await;
+    receiver.expect_tracks(&engine);
+    engine.known_good_tick();
+    let stream = engine.inner.lock().current_stream().unwrap();
+    let opens = microphone::STATE.lock().1;
+    let resume = hold_microphone();
+    let result = resize(&engine).await;
+    assert_eq!(result.phase, ConfigChangePhase::Reverted, "{result:?}");
+    assert_eq!(active_input(&engine).as_deref(), Some(A));
+    assert_ne!(peak_luma(&engine), 16);
+    assert_eq!(active_audio(&engine), "silence");
+    receiver.expect_tracks(&engine);
+    assert_eq!(microphone::STATE.lock().1, opens);
+    heard_again(&engine, || resume.send(()).unwrap()).await;
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    receiver.expect_tracks(&engine);
+    engine.stop(None).await.unwrap();
+    receiver.expect_closed();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_still_refuses_operator_start() {
+    if !in_own_process(
+        module_path!(),
+        "held_microphone_still_refuses_operator_start",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    let mut audio = track();
+    audio["codec"] = serde_json::json!("opus");
+    let (engine, camera) = start_program(&fixture, &receiver, audio).await;
+    receiver.expect_tracks(&engine);
+    let params = engine.inner.lock().current_params.clone().unwrap();
+    let opens = microphone::STATE.lock().1;
+    let resume = hold_microphone();
+    engine.stop(None).await.unwrap();
+    discovery_lists(&engine, vec![camera, microphone()]);
+    let error = engine.start(params).await.unwrap_err();
+    assert!(matches!(error, EngineError::ParamsInvalid(reason)
+        if reason.starts_with("audio-device-unavailable:")));
+    assert_eq!(microphone::STATE.lock().1, opens);
+    resume.send(()).unwrap();
+    engine.kept_capture.workers_finished();
+    receiver.expect_closed();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_keeps_single_input_standby_on_air() {
+    if in_own_process(
+        module_path!(),
+        "held_microphone_keeps_single_input_standby_on_air",
+    ) {
+        lose_camera_with_closing_mic(track()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_keeps_mixed_input_standby_on_air() {
+    if in_own_process(
+        module_path!(),
+        "held_microphone_keeps_mixed_input_standby_on_air",
+    ) {
+        lose_camera_with_closing_mic(mix()).await;
+    }
+}
+
+async fn lose_camera_with_closing_mic(mut audio: serde_json::Value) {
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    audio["codec"] = serde_json::json!("opus");
+    let engine = stream_to(&fixture, Some("on"), audio, Some(&receiver)).await;
+    receiver.expect_tracks(&engine);
+    let stream = engine.inner.lock().current_stream().unwrap();
+    let opens = microphone::STATE.lock().1;
+    let resume = hold_microphone();
+    unplug_a();
+    discovery_lists(&engine, vec![]);
+    super::super::lost_together::passthrough_fails(&engine).await;
+    assert!(engine
+        .kept_capture
+        .mic_busy(AudioBackend::Pipewire, MIC, "alsa_input.camera-a"));
+    assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    assert_eq!(peak_luma(&engine), 16);
+    assert_eq!(sound(&engine).lock().actual_pad(), "silence");
+    receiver.expect_tracks(&engine);
+
+    discovery_lists(&engine, vec![microphone()]);
+    {
+        let branch = sound(&engine);
+        let registry = engine.device_registry_guard();
+        let mut branch = branch.lock();
+        assert!(branch.device_present(&registry));
+        assert!(!branch.observed_healthy(&registry));
+        drop(registry);
+        assert!(branch.rebuild().is_err());
+    }
+    assert_eq!(microphone::STATE.lock().1, opens);
+    resume.send(()).unwrap();
+    engine.kept_capture.workers_finished();
+    heard_again(&engine, || {}).await;
+    receiver.expect_tracks(&engine);
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    engine.stop(None).await.unwrap();
+    receiver.expect_closed();
+}
+
 fn peak_luma(engine: &Engine) -> u8 {
     let switch = {
         let inner = engine.inner.lock();

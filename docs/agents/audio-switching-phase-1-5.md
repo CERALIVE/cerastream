@@ -17,11 +17,19 @@ open budget expires without a buffer, the check still closes. Even with
 no wait time left, a source that reaches PLAYING immediately can pass.
 Only the program bridge requires delivery, on its own three-second clock.
 The engine waits at most 250 ms for close and retains unfinished native
-work until NULL. A pending close refuses Start, including an internal
-restart that could otherwise substitute silence for a missing device.
+work until NULL. An operator Start cannot open a microphone that is
+still closing.
 ALSA checks PLAYING without requiring a buffer. A busy retry requires a
 confirmed return to NULL within the probe deadline. Until native release
-is confirmed, do not reopen the device or replace it with silence.
+is confirmed, do not reopen the device.
+
+**Live recovery [EXISTS; simulated camera and microphone].**
+When the engine rebuilds a live stream or rolls back a settings change,
+a microphone still closing starts on silence. A working camera keeps
+its picture. With no camera, black video and silence keep the SRT
+connection alive. Single and mixed inputs check the microphone before
+each retry and wait for fresh audio before bringing sound back.
+A proposed settings change can still be refused and rolled back.
 
 The RK3588 graph audit admits the ALSA clock correction bin, its `capssetter`,
 which relabels the audio rate, and the in-process `cerastreamdriftresample`
@@ -46,7 +54,7 @@ even after failed initialization. This is not live daemon failover.
 The program opens the microphone again after the check. For a single
 unbound PipeWire microphone, only rollback of a live settings change can
 use silence if that second open fails because the device is unavailable.
-The failed capture must close and Stop must not have cancelled the launch.
+The failed capture stays busy until it closes. Stop still cancels the launch.
 The switch waits for fresh audio from the selected microphone. The camera
 can come back independently.
 

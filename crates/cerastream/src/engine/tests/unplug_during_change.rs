@@ -29,6 +29,7 @@ mod microphone {
     pub static PROBE: parking_lot::Mutex<Option<gst::Pipeline>> = parking_lot::Mutex::new(None);
     pub static REFUSED: AtomicUsize = AtomicUsize::new(0);
     pub static ON_REFUSAL: parking_lot::Mutex<Option<Hook>> = parking_lot::Mutex::new(None);
+    pub static ON_CLOSE: parking_lot::Mutex<Option<Hook>> = parking_lot::Mutex::new(None);
 
     /// Takes the place of `pipewiresrc`. Discovery decides whether the microphone is there,
     /// as for a kernel-backed PipeWire node, and [`STATE`] whether it opens.
@@ -92,6 +93,12 @@ mod microphone {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::ReadyToNull {
+                let hook = ON_CLOSE.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             if step == gst::StateChange::ReadyToPaused {
                 let mut state = STATE.lock();
                 state.1 += 1;

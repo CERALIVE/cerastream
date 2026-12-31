@@ -344,7 +344,11 @@ impl ProgramAudioBranch {
         let closed = close_capture(&self.source, &self.device);
         let _ = self.container.remove(&self.source);
         closed?;
-        self.device.safety.admit()?;
+        self.device.safety.admit_device(
+            self.device.backend(),
+            self.device.selection(),
+            self.device.target(),
+        )?;
         let raw = (self.source_factory)(&self.source_spec)?;
         let held = self.device.release().map(|release| release.guard(&raw));
         let src = super::alsa_drift::source(raw)?;
@@ -511,7 +515,9 @@ fn build_pipewire_capture_bridge<'a>(
     input: &gst::Element,
     end: &Arc<CaptureEnd>,
 ) -> Result<OpenBridge<'a>, EngineError> {
-    device.safety.admit()?;
+    device
+        .safety
+        .admit_device(device.backend(), device.selection(), device.target())?;
     let pipeline = gst::Pipeline::new();
     end.watch(&pipeline);
     let source = source_factory(source_spec)?;
@@ -827,9 +833,20 @@ pub(super) fn build_device_audio_source(
     initial: InitialAudio,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
-    device
-        .safety
-        .admit_device(device.backend(), device.selection(), device.target())?;
+    if matches!(initial, InitialAudio::Lost) {
+        // No probe or reader here. The actuator checks the endpoint before rejoining.
+        device.safety.admit()?;
+        if !device.safety.allows_silence(StartOrigin::Internal) {
+            return Err(audio_device_unavailable(
+                device.backend(),
+                device.selection(),
+            ));
+        }
+    } else {
+        device
+            .safety
+            .admit_device(device.backend(), device.selection(), device.target())?;
+    }
     let container = container.upcast_ref::<gst::Bin>();
     let switch = make("fallbackswitch")?;
     switch
@@ -877,19 +894,14 @@ pub(super) fn build_device_audio_source(
                     &source,
                     &capture_end,
                 );
-                // The failed bridge has dropped. Never cover a pending close
-                // or cancellation with silence, or attach a second switch.
+                // The failed bridge has dropped. Keep its endpoint busy until NULL.
                 let bridge = match opened {
                     Err(EngineError::ParamsInvalid(reason))
                         if matches!(initial, InitialAudio::Rollback)
                             && reason.starts_with("audio-device-unavailable:") =>
                     {
                         device.safety.admit()?;
-                        if !device.safety.allows_silence(
-                            StartOrigin::Internal,
-                            device.backend(),
-                            device.target(),
-                        ) {
+                        if !device.safety.allows_silence(StartOrigin::Internal) {
                             return Err(EngineError::ParamsInvalid(reason));
                         }
                         initially_lost = true;

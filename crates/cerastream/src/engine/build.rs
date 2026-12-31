@@ -965,13 +965,19 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                safety.admit_device(backend, &device, &device)?;
+                let device_free = self.inner.lock().rebuild.device_free;
+                let defer = device_free
+                    || (bound.is_none()
+                        && safety.allows_silence(origin)
+                        && !safety.available(backend, &device, &device));
+                if !defer {
+                    safety.admit_device(backend, &device, &device)?;
+                }
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str());
-                let defer = self.inner.lock().rebuild.device_free;
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
                         bound.source(backend, &device, origin, defer)?;
@@ -992,11 +998,7 @@ impl Engine {
                         });
                     safety.admit()?;
                     let initial = if missing {
-                        if !safety.allows_silence(
-                            origin,
-                            backend,
-                            selected.as_ref().map_or(&device, |(d, _)| d.target()),
-                        ) {
+                        if !safety.allows_silence(origin) {
                             return Err(audio_device_unavailable(backend, &device));
                         }
                         InitialAudio::Lost
