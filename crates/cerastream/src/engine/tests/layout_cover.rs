@@ -4,12 +4,16 @@
 
 use super::*;
 use crate::engine::capture::resolve::{sysfs_root, SYSFS_ROOT};
+use crate::engine::composition::DRAWS_ALONE;
 use crate::engine::config_change_tests::kept_link::Receiver;
 use crate::engine::tests::camera_identity::unplug_during_change::{
     microphone, register_microphone, MIC,
 };
 use cerastream_core::sources::usb_attachment::UsbAttachment;
 use cerastream_ipc::messages::StartParams;
+
+#[path = "layout_cover/in_graph.rs"]
+mod in_graph;
 
 const FULL: (u32, u32) = (1920, 1080);
 const FORMATS: [&str; 2] = ["video/x-h264", "image/jpeg"];
@@ -19,6 +23,9 @@ static DUAL: OnceLock<()> = OnceLock::new();
 const ROUNDS: usize = 8;
 /// The USB port of each camera.
 const PORTS: [&str; 3] = ["5-1", "6-1", "7-1"];
+
+/// A third camera like `rear` is there too.
+static SPARE: OnceLock<()> = OnceLock::new();
 
 fn port(at: usize) -> std::path::PathBuf {
     sysfs_root().join("sys/bus/usb/devices").join(PORTS[at])
@@ -57,6 +64,15 @@ fn opened(at: usize) -> usize {
     opened.iter().filter(|id| *id == CAMERAS[at].0).count()
 }
 
+/// The most black pictures that a refused change sends, one second of them. It sent 4 on this path of the
+/// engine when that was measured. A slow computer needs longer to close the graph that failed.
+const BRIEF: usize = 30;
+
+/// A change that takes a new graph.
+fn edit() -> Value {
+    json!({"codec": "h264", "bitrate": {"min_bitrate": 600, "max_bitrate": 6000}})
+}
+
 /// A layout of `front`, which sends only H.264 at 30 fps through the UVC plugin, and `rear`, which
 /// sends only MJPEG, at 60 as the inset. Either one is the main camera, with its format set and with
 /// the microphone of the stream.
@@ -64,6 +80,8 @@ struct Pair {
     engine: Arc<Engine>,
     receiver: Receiver,
     main: usize,
+    /// Its compositor draws the inset alone, so the inset covers in the graph that is on air.
+    in_graph: bool,
     /// How far the engine's clock is ahead.
     ahead: Duration,
     _fixture: Fixture,
@@ -110,6 +128,7 @@ impl Pair {
         let alone = more.get("composition").is_some();
         let mut drawn = vec![(SECOND, FULL)];
         drawn.extend((alone || DUAL.get().is_some()).then_some((MAIN, FULL)));
+        drawn.extend(SPARE.get().map(|()| (THIRD, FULL)));
         camera_pictures::watch(&drawn);
         SOFTWARE_COMPOSITOR.store(true, Ordering::SeqCst);
         register_microphone();
@@ -125,6 +144,7 @@ impl Pair {
             engine,
             receiver: Receiver::listen(),
             main,
+            in_graph: DRAWS_ALONE.load(Ordering::SeqCst),
             ahead: Duration::ZERO,
             _fixture: fixture,
         };
@@ -205,12 +225,28 @@ impl Pair {
         );
     }
 
+    /// A change is refused while `rear` covers, and that camera is on air again. The graph that failed has no
+    /// camera, so it sends black for a moment.
+    async fn refuses_a_change(&self) {
+        let set = self.settings();
+        camera_pictures::allow_black(BRIEF);
+        *matrix::FAIL_NEXT.lock() = Some(CAMERAS[SECOND].0.into());
+        let phase = change(&self.engine, edit()).await;
+        assert_eq!(phase, ConfigChangePhase::Reverted);
+        camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
+        println!(
+            "black pictures: {}",
+            BRIEF - camera_pictures::allow_black(0)
+        );
+        assert_eq!(self.settings(), set);
+    }
+
     /// The camera sends pictures now. On a slow computer that can take a moment.
     async fn plays(&self, at: usize) {
         let plays = || {
             let inner = self.engine.inner.lock();
             let session = inner.session.as_ref().unwrap();
-            session.picture.graph.plays(CAMERAS[at].0)
+            session.sends_since(CAMERAS[at].0).is_some()
         };
         let playing = async {
             while !plays() {
@@ -222,23 +258,28 @@ impl Pair {
             .expect("the camera sends pictures");
     }
 
+    /// The new graphs that a lost main camera takes, and the same again for its return.
+    fn graphs(&self) -> usize {
+        usize::from(!self.in_graph)
+    }
+
+    /// The layout has noticed that its main camera is gone.
     async fn is_down(&self) {
-        let down = || {
-            let inner = self.engine.inner.lock();
-            let session = inner.session.as_ref().unwrap();
-            session
-                .composition
-                .as_ref()
-                .is_some_and(|own| own.is_down())
-        };
         let lost = async {
-            while !down() {
+            while self.has(self.main) {
                 tokio::task::yield_now().await;
             }
         };
         tokio::time::timeout(Duration::from_secs(5), lost)
             .await
             .expect("the layout notices the loss");
+    }
+
+    /// The camera is open in the graph that is on air.
+    fn has(&self, at: usize) -> bool {
+        let inner = self.engine.inner.lock();
+        let mut legs = inner.session.as_ref().unwrap().legs.iter();
+        legs.any(|leg| leg.id == CAMERAS[at].0)
     }
 
     /// The engine looks after the stream [`ROUNDS`] times, as its supervision loop does. How many new
@@ -256,6 +297,12 @@ impl Pair {
                 }
             }
             self.engine.settled_rebind_tick();
+            // A camera that is back shows that it sends before viewers see it.
+            for at in [MAIN, SECOND] {
+                if self.in_graph && self.has(at) {
+                    self.plays(at).await;
+                }
+            }
             let later = now + Duration::from_secs(35);
             composition_suspend_tick_at(&mut self.engine.inner.lock(), later);
             let before = self.graph();
@@ -285,7 +332,7 @@ impl Pair {
 
     /// The unplugged main camera is back while the one `on_air` covers for it.
     async fn comes_back(&mut self, on_air: usize) {
-        self.is_complete_again(on_air, 1).await;
+        self.is_complete_again(on_air, self.graphs()).await;
     }
 
     async fn is_complete_again(&mut self, on_air: usize, graphs: usize) {
@@ -305,13 +352,22 @@ impl Pair {
     /// nothing without it, and opens its inset anew too, so for a moment there is no box.
     async fn blinks(&mut self) {
         camera_pictures::none_was_wrong().unwrap();
+        let cover = Look::one(1 - self.main);
+        if self.in_graph {
+            camera_pictures::expect(vec![(1, cover)]);
+        }
         self.unplug(self.main, vec![row(1 - self.main), microphone()]);
         self.is_down().await;
+        if self.in_graph {
+            camera_pictures::arrives(cover).await.unwrap();
+            camera_pictures::expect(vec![(1, cover), (2, self.both())]);
+        }
         plug_in_all();
         self.lists(vec![row(MAIN), row(SECOND), microphone()]);
         assert_eq!(self.goes_on().await, 0, "the same graph goes on");
-        camera_pictures::forget();
-        camera_pictures::expect(vec![(1, Look::one(self.main)), (2, self.both())]);
+        if !self.in_graph {
+            camera_pictures::expect_anew(vec![(1, Look::one(self.main)), (2, self.both())]);
+        }
         camera_pictures::arrives(self.both()).await.unwrap();
     }
 
@@ -350,7 +406,7 @@ impl Pair {
     /// then both are back in their places. Only a lost main camera takes new graphs, one for each way.
     async fn drops_out(&mut self, at: usize) {
         let other = 1 - at;
-        let graphs = usize::from(at == self.main);
+        let graphs = usize::from(at == self.main) * self.graphs();
         camera_pictures::expect(vec![(1, Look::one(other))]);
         let mut left = vec![row(other)];
         left.extend((at == SECOND).then(microphone));
@@ -516,12 +572,13 @@ async fn swaps(main: usize) {
         camera_pictures::expect(vec![(1, Look::one(cover))]);
         pair.unplug_the_main_camera(row(cover));
         pair.is_down().await;
-        assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+        assert_eq!(pair.goes_on().await, pair.graphs(), "for the cover");
         camera_pictures::arrives(Look::one(cover)).await.unwrap();
         switch(&pair.engine, CAMERAS[cover].0).await;
         pair.main = cover;
 
-        pair.comes_back(cover).await;
+        // Each camera has another place now.
+        pair.is_complete_again(cover, 1).await;
         let rate = i32::try_from(rate_of("rear")).unwrap();
         assert_eq!(pair.sends(SECOND).3, gst::Fraction::new(rate, 1));
         check_program(&pair.engine, "1920x1080", 30);
@@ -576,11 +633,11 @@ async fn drop_out_in_turn(main: usize, switches: bool, fps: i32) {
         camera_pictures::expect(vec![(1, Look::one(cover))]);
         pair.unplug_the_main_camera(row(cover));
         pair.is_down().await;
-        assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+        assert_eq!(pair.goes_on().await, pair.graphs(), "for the cover");
         camera_pictures::arrives(Look::one(cover)).await.unwrap();
         switch(&pair.engine, CAMERAS[cover].0).await;
         pair.main = cover;
-        pair.comes_back(cover).await;
+        pair.is_complete_again(cover, 1).await;
     }
     let set = pair.settings();
     let mut known = None;
@@ -655,18 +712,14 @@ async fn a_change_does_not_cancel_the_return_of_a_camera_that_leads_by_switch() 
 
 /// A camera that sends only 60 fps gets the number of the lost main camera, which sent the 30 that are set.
 /// It leads the pair in its place, now and after it dropped out itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_60_fps_camera_on_the_number_of_the_lost_main_one_leads_the_pair() {
-    if !isolated() {
-        return;
-    }
+async fn is_led_by_a_60_fps_newcomer() {
     DUAL.set(()).unwrap();
     NEXT_REAR_RATE.set(60).unwrap();
     let mut pair = Pair::start(SECOND).await;
     camera_pictures::expect(vec![(1, Look::one(MAIN))]);
     pair.unplug_the_main_camera(row(MAIN));
     pair.is_down().await;
-    assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+    assert_eq!(pair.goes_on().await, pair.graphs(), "for the cover");
     camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
     REPLACED.store(true, Ordering::SeqCst);
     for returns in [false, true] {
@@ -674,18 +727,43 @@ async fn a_60_fps_camera_on_the_number_of_the_lost_main_one_leads_the_pair() {
             camera_pictures::expect(vec![(1, Look::one(MAIN))]);
             pair.unplug_the_main_camera(row(MAIN));
             pair.is_down().await;
-            assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+            assert_eq!(pair.goes_on().await, pair.graphs(), "for the cover");
             camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
         }
         plug_in_all();
         camera_pictures::expect(vec![(1, Look::one(MAIN)), (2, pair.both())]);
         let new = device("rear", "serial-N", &[FULL]);
         pair.lists(vec![row(MAIN), new, microphone()]);
-        assert_eq!(pair.goes_on().await, 1, "one graph for the pair");
+        assert_eq!(pair.goes_on().await, pair.graphs(), "for the pair");
         camera_pictures::arrives(pair.both()).await.unwrap();
         assert_eq!(pair.sends(SECOND).3, gst::Fraction::new(60, 1));
         check_program(&pair.engine, "1920x1080", 30);
     }
+    pair.engine.stop(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_60_fps_camera_on_the_number_of_the_lost_main_one_leads_the_pair() {
+    if isolated() {
+        is_led_by_a_60_fps_newcomer().await;
+    }
+}
+
+/// A change is refused while the inset covers in a graph of its own. The black is as brief as in
+/// [`in_graph`], where the same limit holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_change_under_the_cover_is_black_only_for_a_moment() {
+    if !isolated() {
+        return;
+    }
+    let mut pair = Pair::start(MAIN).await;
+    camera_pictures::expect(vec![(1, Look::one(SECOND))]);
+    pair.unplug_the_main_camera(row(SECOND));
+    pair.is_down().await;
+    assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+    camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
+    pair.refuses_a_change().await;
+    pair.comes_back(SECOND).await;
     pair.engine.stop(None).await.unwrap();
 }
 

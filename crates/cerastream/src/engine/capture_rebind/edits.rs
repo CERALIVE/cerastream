@@ -4,6 +4,7 @@ use super::*;
 use crate::engine::audio_mix::Opening;
 use crate::engine::composition::admit_edit_step;
 use crate::engine::Inner;
+use cerastream_core::graph::properties::CheckedPropertyExt;
 
 type Gate<'a> = (&'a parking_lot::Mutex<Inner>, CutIn);
 
@@ -41,12 +42,17 @@ enum Edit {
         pipeline: gst::Pipeline,
         selection: crate::engine::launch_watch::Selection,
     },
+    Show {
+        _admitted: Opening,
+        pipeline: gst::Pipeline,
+        pad: gst::Pad,
+    },
 }
 
 impl CameraEdits {
     pub(in crate::engine) fn run(self, kept: Option<&CaptureRelease>, gate: Option<Gate<'_>>) {
         let mut edits = self.0;
-        edits.sort_by_key(|edit| !matches!(edit, Edit::Select { .. }));
+        edits.sort_by_key(|edit| !matches!(edit, Edit::Select { .. } | Edit::Show { .. }));
         for edit in edits {
             match edit {
                 Edit::Release {
@@ -111,6 +117,18 @@ impl CameraEdits {
                         if state == gst::State::Null || kept.is_some() {
                             let _ = pipeline.remove(element);
                         }
+                    }
+                }
+                Edit::Show {
+                    _admitted,
+                    pipeline,
+                    pad,
+                } => {
+                    let Ok(_show) = admit_step(gate, &pipeline) else {
+                        continue;
+                    };
+                    if let Err(error) = pad.set_property_checked("alpha", 1.0) {
+                        cerastream_core::jlog!(Error, "layout: main camera stays hidden: {error}");
                     }
                 }
                 Edit::Select {
@@ -197,6 +215,19 @@ impl CameraEdits {
             leg: session.legs.remove(pos),
             unlink,
             target: session.capture_targets.get(id).cloned(),
+        });
+        true
+    }
+
+    /// Draw the hidden main camera of a layout, whose place in the compositor is `pad`.
+    pub(super) fn show(&mut self, session: &Session, pad: gst::Pad) -> bool {
+        let Some(admitted) = session.native.steps().open() else {
+            return false;
+        };
+        self.0.push(Edit::Show {
+            _admitted: admitted,
+            pipeline: session.pipeline.clone(),
+            pad,
         });
         true
     }

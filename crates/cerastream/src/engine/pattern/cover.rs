@@ -29,7 +29,14 @@ pub(in crate::engine) struct Covered {
 
 impl Covered {
     fn watch(id: &str, pad: &gst::Pad) -> Self {
-        let (pictures, probe) = launch_watch::Progress::follow(pad);
+        let pictures = Arc::new(Mutex::new(launch_watch::Progress::default()));
+        let seen = Arc::clone(&pictures);
+        let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some((time, window)) = info.buffer().and_then(|b| launch_watch::timing(pad, b)) {
+                seen.lock().note(time, Instant::now(), window);
+            }
+            gst::PadProbeReturn::Ok
+        });
         Self {
             id: id.to_owned(),
             pad: pad.clone(),

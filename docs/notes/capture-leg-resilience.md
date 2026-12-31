@@ -1262,6 +1262,12 @@ its black leg, `capture_rebind.rs::fault_composition_floor`, and the a21ec5d
 active-pad-selection fix that followed it are all removed. The paragraphs below
 describe the current, post-revert mechanism.
 
+Since 2026-12-30 a compositor with `inset-alone` covers a lost primary in the running
+graph (`capture_rebind/cover.rs`,
+[rules](../agents/rk3588-composition-is-a-distinct-session-mode.md)). What follows is the
+way for an older compositor, for an error of the compositor itself, and for an inset that
+cannot cover.
+
 Composition has no standby leg. A vanish, an attributed primary-leg bus error,
 and a genuine compositor-origin refusal ALL take the SAME handler,
 `capture_rebind.rs::fault_composition`, and latch `CompositionSession::mark_down`

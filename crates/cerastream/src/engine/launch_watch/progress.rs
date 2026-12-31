@@ -2,7 +2,8 @@ use super::*;
 
 pub(in crate::engine) struct Progress {
     last: Option<(gst::ClockTime, Instant)>,
-    pair: bool,
+    /// When the second picture came of those that have followed each other without a pause.
+    since: Option<Instant>,
     window: Duration,
 }
 
@@ -10,39 +11,27 @@ impl Default for Progress {
     fn default() -> Self {
         Self {
             last: None,
-            pair: false,
+            since: None,
             window: Duration::from_millis(200),
         }
     }
 }
 
 impl Progress {
-    /// Note the pictures that pass `pad` from now on.
-    pub(in crate::engine) fn follow(pad: &gst::Pad) -> (Arc<Mutex<Self>>, Option<gst::PadProbeId>) {
-        let pictures = Arc::new(Mutex::new(Self::default()));
-        let seen = Arc::clone(&pictures);
-        let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some((time, window)) = info.buffer().and_then(|b| timing(pad, b)) {
-                seen.lock().note(time, Instant::now(), window);
-            }
-            gst::PadProbeReturn::Ok
-        });
-        (pictures, probe)
-    }
-
     pub(in crate::engine) fn note(&mut self, time: gst::ClockTime, now: Instant, window: Duration) {
-        self.pair = self.last.is_some_and(|(previous, at)| {
+        let goes_on = self.last.is_some_and(|(previous, at)| {
             time > previous
                 && now
                     .checked_duration_since(at)
                     .is_some_and(|gap| gap <= window)
         });
+        self.since = goes_on.then(|| self.since.unwrap_or(now));
         self.last = Some((time, now));
         self.window = window;
     }
 
     pub(in crate::engine) fn fresh(&self, now: Instant) -> bool {
-        self.pair
+        self.since.is_some()
             && self
                 .last
                 .is_some_and(|(_, at)| now.saturating_duration_since(at) <= self.window)
@@ -75,19 +64,35 @@ pub(in crate::engine) fn timing(
 }
 
 impl Watch {
-    /// The graph has opened the camera `id`, and gets its pictures from the end of `leg`.
+    /// The graph has opened the camera `id`, and gets its pictures from the end of `leg`. Only what it sends
+    /// then counts: no repeats, and nothing that waited somewhere for more than a second.
     pub(in crate::engine) fn opened(&self, id: &str, leg: &[gst::Element]) {
-        if let Some(pad) = leg.last().and_then(|tail| tail.static_pad("sink")) {
-            let pictures = Progress::follow(&pad).0;
-            self.cameras.lock().insert(id.to_owned(), pictures);
-        }
+        let Some(pad) = leg.last().and_then(|tail| tail.static_pad("sink")) else {
+            return;
+        };
+        let pictures = Arc::<Mutex<Progress>>::default();
+        self.cameras
+            .lock()
+            .insert(id.to_owned(), Arc::clone(&pictures));
+        let on_time = |pad: &gst::Pad, time: gst::ClockTime| {
+            let now = pad.parent_element()?.current_running_time()?;
+            Some(now.nseconds().abs_diff(time.nseconds()) <= gst::ClockTime::SECOND.nseconds())
+        };
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let own = info.buffer().and_then(|b| timing(pad, b));
+            if let Some((time, window)) = own.filter(|(time, _)| on_time(pad, *time) == Some(true))
+            {
+                pictures.lock().note(time, Instant::now(), window);
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
 
-    /// Whether the camera `id` sends pictures now.
-    pub(in crate::engine) fn plays(&self, id: &str) -> bool {
+    /// Since when the camera `id` has sent pictures without a pause, if it does now.
+    pub(in crate::engine) fn plays_since(&self, id: &str) -> Option<Instant> {
         let cameras = self.cameras.lock();
-        let pictures = cameras.get(id);
-        pictures.is_some_and(|own| own.lock().fresh(Instant::now()))
+        let own = cameras.get(id)?.lock();
+        own.since.filter(|_| own.fresh(Instant::now()))
     }
 
     pub(super) fn observe_input(

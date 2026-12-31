@@ -12,6 +12,8 @@ use crate::engine::capture_resilience::loss_policy::{
 use crate::engine::capture_resilience::{capture_degraded_notice, OwnedCaptureLegBuild};
 use crate::engine::launch_watch::{Open, Watch};
 
+const CHANGED: &str = "HDMI source changed; renegotiating capture";
+
 impl CaptureRebindCtx {
     pub(crate) fn watch_sources<'a>(
         routes: impl Iterator<Item = (&'a DiscoveredDevice, &'a OwnedCaptureLegBuild)>,
@@ -239,21 +241,21 @@ impl Session {
                         ctx.capture_causes
                             .insert(id.clone(), CaptureCause::SourceChanged);
                     }
-                    if let Some(event) =
-                        self.fault_composition("HDMI source changed; renegotiating capture", edits)
-                    {
-                        notices.push(event);
-                    }
+                    notices.extend(self.lose_main(CHANGED, edits));
                 }
                 _ => {
-                    self.plan_degrade(id, edits);
                     if let Some(ctx) = self.rebind.as_mut() {
                         ctx.capture_causes
                             .insert(id.clone(), CaptureCause::SourceChanged);
                     }
+                    if let Some(event) = self.lose_cover(id, CHANGED, edits) {
+                        notices.push(event);
+                        continue;
+                    }
+                    self.plan_degrade(id, edits);
                     notices.push(capture_degraded_notice(
                         id,
-                        "HDMI source changed; renegotiating capture",
+                        CHANGED,
                         Some(CaptureCause::SourceChanged),
                     ));
                 }

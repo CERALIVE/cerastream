@@ -326,9 +326,11 @@ impl Engine {
         };
         if let Some(session) = inner.session.as_mut() {
             if let Some(live) = session.composition.as_mut() {
+                if session.active == from {
+                    to.clone_into(&mut session.active);
+                }
                 if live.primary_input_id == from {
                     to.clone_into(&mut live.primary_input_id);
-                    to.clone_into(&mut session.active);
                 }
                 if live.secondary_input_id == from {
                     let mut layout = live.config().clone();

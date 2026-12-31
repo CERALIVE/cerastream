@@ -130,14 +130,25 @@ the change is in flight or has given the place to another camera.
 
 Releasing `sink_1` on
 secondary loss leaves the compositor on its primary-only passthrough behavior, and
-the same bounded rejoin loop restores that exact leg. `sink_1` is an overlay, never
-a substitute program source, so a primary loss is never covered by the secondary
-INSIDE the composition graph — as of 2026-09-19 it is no longer FATAL ("A
-COMPOSITION PRIMARY LOSS IS ONE FAULT" below). **Suspend continuity (2026-09-23,
-host-verified):** a primary loss latches `CompositionSession::mark_down`
-(unchanged since before todo 11) and the compositor genuinely stops
-aggregating for the length of that latch — this is a real, visible output
-freeze, not covered by any in-graph fallback. If the primary has not rejoined
+the same bounded rejoin loop restores that exact leg.
+
+**A lost primary is covered in the same graph (2026-12-30, host tests only).** With
+`inset-alone`, `rgacompositor` fills the picture with `sink_1` while `sink_0` has no
+picture, or opacity 0. The engine looks for that property by name when it builds the
+layout, never by version. On a loss it releases `sink_0` and closes the camera
+(`capture_rebind/cover.rs`). Nothing else changes: the inset is not opened again, and
+sound, encoder and connection go on. This needs an inset that sends pictures right
+then and is not transparent. The primary comes back behind the inset, with opacity 0
+set before it is linked. It is shown after 3 s of its own pictures without a pause.
+Repeats do not count, nor does anything more than a second old. If the inset is lost
+too, a primary that sends behind it takes over at once. Otherwise the black graph
+below follows without the 2 s. A loss that only discovery tells of comes up to
+200 ms later, and later still while another camera is being opened.
+
+**Suspend continuity (2026-09-23, host-verified)** is the way for everything else: an
+older compositor, a compositor error, an inset that had stopped or is transparent.
+That latches `CompositionSession::mark_down`, and no picture goes out for the length of
+that latch. If the primary has not rejoined
 within `COMPOSITION_SUSPEND_GRACE_MS` (2 s) the engine runs an internal
 transition to a secondary-only switching session (`capture.suspension.kind =
 composition_primary_absent`); a primary committed and stable for 3 s resumes

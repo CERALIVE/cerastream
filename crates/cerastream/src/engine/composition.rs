@@ -51,6 +51,7 @@ pub(super) use readiness::probe as readiness;
 pub(crate) use readiness::CompositionReadiness;
 
 pub(super) const COMPOSITOR_FACTORY: &str = "rgacompositor";
+const INSET_ALONE: &str = "inset-alone";
 pub(super) const PRIMARY_PAD_INDEX: u32 = 0;
 pub(super) const SECONDARY_PAD_INDEX: u32 = 1;
 
@@ -81,12 +82,41 @@ pub(super) struct CompositionSession {
     /// rejoined within `COMPOSITION_SUSPEND_GRACE_MS` triggers an internal
     /// transition to a secondary-only stream (see `engine/composition_suspend.rs`).
     down_since: Option<Instant>,
+    /// The compositor fills the picture with the inset while there is no main camera to draw.
+    pub(super) draws_alone: bool,
+    pub(super) cover: Cover,
     pub(super) incoming: Option<Incoming>,
-    /// What the last inset change closed. Its late errors concern nothing on air.
+    /// Cameras that are closed: a lost main one and what the last inset change replaced. Their late
+    /// errors concern nothing on air.
     pub(super) closed: Opened,
     config: CompositionConfig,
     #[cfg(test)]
     pub(in crate::engine) property_writes: Option<Arc<Mutex<Vec<CompositionProperty>>>>,
+}
+
+/// The inset in place of a lost main camera, in the graph that is on air.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Cover {
+    Unused,
+    /// It fills the picture.
+    On,
+    /// It did, and the pair or the main camera is back.
+    Over,
+}
+
+/// Let `compositor` draw the inset alone while it has no main camera to draw, if it is new enough. An older
+/// one sends no picture then, and the layout gets a new graph after two seconds.
+fn draws_inset_alone(compositor: &gst::Element) -> bool {
+    #[cfg(test)]
+    if SOFTWARE_COMPOSITOR.load(std::sync::atomic::Ordering::SeqCst) {
+        return DRAWS_ALONE.load(std::sync::atomic::Ordering::SeqCst);
+    }
+    let able = compositor.find_property(INSET_ALONE).is_some()
+        && compositor.set_property_checked(INSET_ALONE, true).is_ok();
+    if !able {
+        cerastream_core::jlog!(Info, "layout: this compositor cannot draw the inset alone");
+    }
+    able
 }
 
 /// One open of a camera, by its elements: an ID can pass to another camera.
@@ -96,6 +126,11 @@ pub(super) struct Opened(Vec<glib::WeakRef<gst::Element>>);
 impl Opened {
     pub(super) fn of(elements: &[gst::Element]) -> Self {
         Self(elements.iter().map(ObjectExt::downgrade).collect())
+    }
+
+    pub(super) fn also(&mut self, other: Self) {
+        self.0.retain(|own| own.upgrade().is_some());
+        self.0.extend(other.0);
     }
 
     pub(super) fn raised(&self, src: Option<&gst::Object>) -> bool {
@@ -133,6 +168,8 @@ impl CompositionSession {
         config: CompositionConfig,
     ) -> Self {
         Self {
+            draws_alone: draws_inset_alone(&element),
+            cover: Cover::Unused,
             element,
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
@@ -182,6 +219,8 @@ impl CompositionSession {
             primary_input_id,
             secondary_input_id: config.secondary_input_id.clone(),
             down_since: None,
+            draws_alone: false,
+            cover: Cover::Unused,
             incoming: None,
             closed: Opened::default(),
             config,
@@ -389,6 +428,12 @@ pub(in crate::engine) fn relink_refused(sink: &gst::Pad) -> bool {
 /// `rgacompositor`. That one has the same pads, but no presets and no DMABuf.
 #[cfg(test)]
 pub(crate) static SOFTWARE_COMPOSITOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam: that `compositor` fills the picture with the inset like an `rgacompositor` with `inset-alone`.
+/// `camera_pictures.rs` does it.
+#[cfg(test)]
+pub(crate) static DRAWS_ALONE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Test seam: this engine's READY trials use `spec` instead of the compositor, as on a platform

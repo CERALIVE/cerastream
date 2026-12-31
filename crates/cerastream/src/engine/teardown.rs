@@ -520,7 +520,8 @@ impl Session {
         // very pads EOS has to travel, so the flush cannot come after them.
         // A retired layout may have lost an input that can no longer forward
         // EOS. End the composed program, not each camera, before mux handoff.
-        let drain = if (stream_ends && self.srt.is_some())
+        // Nor can a main camera that is just being opened behind the inset.
+        let drain = if (stream_ends && (self.srt.is_some() || self.covering()))
             || (!stream_ends && self.composition.is_some())
         {
             drain_program_eos

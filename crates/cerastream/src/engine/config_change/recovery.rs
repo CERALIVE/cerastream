@@ -1,6 +1,7 @@
 //! Choose from the cameras actually delivering the program, before retiring
 //! the graph. Both attempts use that same view, even after a failed candidate.
 use super::{merge_delta, ChangeConfigParams, EngineError, Inner, StartParams};
+use crate::engine::composition_suspend::suspend_to_secondary_projection;
 use crate::engine::{
     capture, capture_resilience::ActiveIntent, rate_adapt, small_backup::OutputEdit, SessionMode,
     STANDBY_LEG_ID,
@@ -341,7 +342,17 @@ impl super::Engine {
             // Without a camera route, this is the last chance to prove Start
             // before teardown discards its candidate. The tick may not have run.
             self.confirm_live_candidate();
-            return self.known_good.lock().confirmed_target();
+            let mut good = self.known_good.lock().confirmed_target()?;
+            // The inset fills the picture in the layout's own graph. A refused change goes back to that,
+            // not to a pair whose main camera is gone.
+            let inner = self.inner.lock();
+            let covers = inner.session.as_ref().is_some_and(super::Session::covering);
+            if let Some(cover) = suspend_to_secondary_projection(&good.params).filter(|_| covers) {
+                good.mode_owner = good.params.input_id;
+                good.input_identity = None;
+                good.params = cover;
+            }
+            return Some(good);
         };
         // A camera can prove itself after the promotion check in require_camera_rollback.
         // In that case there is no saved target to reuse. Keep the live route for this Apply.

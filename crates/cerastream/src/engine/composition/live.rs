@@ -6,6 +6,7 @@ use cerastream_ipc::messages::{
 };
 
 use super::compensation::ChangeFailure;
+use super::Cover;
 #[cfg(test)]
 use crate::engine::authority::CutIn;
 use crate::engine::capture::CaptureLegTarget;
@@ -213,6 +214,7 @@ impl Install {
         } = self;
         let alpha = next.alpha;
         if let Some(session) = inner.session.as_mut() {
+            let covering = session.covering();
             if let Some(composition) = session.composition.as_mut() {
                 composition.commit(next);
                 let element = composition.element.clone();
@@ -250,6 +252,10 @@ impl Install {
                     );
                 }
             }
+            if covering {
+                // The main camera was lost meanwhile. The new inset fills the picture for it.
+                session.set_cover(Cover::On);
+            }
         }
         // A layout-only delta cannot supersede controls written since its snapshot.
         if inner.intent.unconfirmed {
@@ -274,5 +280,6 @@ impl Install {
         inner.current_params = Some(params.clone());
         inner.failover_rate_policy = intended.failover_rate_policy.unwrap_or_default();
         inner.intent.set_intended(intended, &params);
+        inner.settle_cover();
     }
 }

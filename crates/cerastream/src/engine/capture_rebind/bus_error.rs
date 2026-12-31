@@ -287,11 +287,10 @@ impl CaptureErrorRouter {
             if !live(&guard) {
                 return Vec::new();
             }
-            guard
-                .session
-                .as_mut()
-                .map(|s| s.consume_losses(&mut edits))
-                .unwrap_or_default()
+            let session = guard.session.as_mut();
+            let events = session.map(|s| s.consume_losses(&mut edits));
+            guard.settle_cover();
+            events.unwrap_or_default()
         };
         edits.run(
             self.kept.as_deref(),
@@ -492,6 +491,7 @@ impl CaptureErrorRouter {
         if reconcile && primary_first {
             events.extend(drain(&mut guard, &mut edits));
         }
+        guard.settle_cover();
         drop(guard);
         edits.run(
             self.kept.as_deref(),
@@ -543,6 +543,10 @@ impl CaptureErrorRouter {
                 return Some(raw_capture_error(reason));
             }
         }
+        let id = leg.as_deref();
+        if let Some(event) = id.and_then(|id| session.lose_cover(id, reason, edits)) {
+            return Some(event);
+        }
         let live = if session.mode == SessionMode::Passthrough {
             vec![session.active.clone()]
         } else {
@@ -578,9 +582,14 @@ impl CaptureErrorRouter {
                     Some(raw_capture_error(reason))
                 }
             }
-            BusErrorDisposition::CompositionFault => session
-                .fault_composition(reason, edits)
-                .or_else(|| Some(raw_capture_error(reason))),
+            BusErrorDisposition::CompositionFault => {
+                let event = if composition {
+                    session.fault_composition(reason, edits)
+                } else {
+                    session.lose_main(reason, edits)
+                };
+                event.or_else(|| Some(raw_capture_error(reason)))
+            }
             BusErrorDisposition::Surface => Some(raw_capture_error(reason)),
             BusErrorDisposition::AlreadyDegraded => None,
             BusErrorDisposition::EnterStandby => {
