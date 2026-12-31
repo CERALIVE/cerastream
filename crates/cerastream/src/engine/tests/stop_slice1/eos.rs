@@ -784,6 +784,7 @@ async fn overdue_camera_only_withholds_while_idle_and_recovers_on_release() {
     engine.kept_capture.workers_finished();
     engine.capture_rebind_tick();
     assert!(engine.watchdog_healthy_at(overdue));
+    engine.watchdog_sent();
     assert_next_stream(&engine, &server, &mut operator).await;
 }
 

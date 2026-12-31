@@ -189,7 +189,7 @@ fn blocked_alsa_probe(step: gst::StateChange, stop: bool) {
             cancel: None,
         };
         assert!(!owner.can_open());
-        assert!(!next.allows_silence(StartOrigin::Internal, AudioBackend::Alsa));
+        assert!(!next.allows_silence(StartOrigin::Internal, AudioBackend::Alsa, "held"));
         assert!(matches!(probe(&next), Err(EngineError::ParamsInvalid(_))));
         release.send(()).unwrap();
         result

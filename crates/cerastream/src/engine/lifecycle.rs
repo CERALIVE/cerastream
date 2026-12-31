@@ -524,7 +524,7 @@ impl Engine {
             Ok(s) => s,
             Err(error) => {
                 if let Some(release) = release.or_else(|| {
-                    (!self.kept_capture.can_open()).then(|| Arc::clone(&self.kept_capture))
+                    (!self.kept_capture.unrelated_free()).then(|| Arc::clone(&self.kept_capture))
                 }) {
                     self.retire_failed_capture(release, launch);
                     return Err(error);

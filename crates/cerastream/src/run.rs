@@ -376,7 +376,9 @@ pub(crate) fn pet_watchdog(
                 "WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)"
             );
         } else if ping_eligible {
-            let _ = notifier.notify(State::Watchdog);
+            if notifier.notify(State::Watchdog).is_ok() {
+                engine.watchdog_sent();
+            }
         } else {
             cerastream_core::jlog!(
                 Info,

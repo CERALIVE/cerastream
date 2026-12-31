@@ -972,6 +972,9 @@ impl Engine {
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str());
                 let defer = self.inner.lock().rebuild.device_free;
+                if !safety.available(backend, &device, &device) {
+                    return Err(audio_device_unavailable(backend, &device));
+                }
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
                         bound.source(backend, &device, origin, defer)?;
@@ -992,7 +995,11 @@ impl Engine {
                         });
                     safety.admit()?;
                     let initial = if missing {
-                        if !safety.allows_silence(origin, backend) {
+                        if !safety.allows_silence(
+                            origin,
+                            backend,
+                            selected.as_ref().map_or(&device, |(d, _)| d.target()),
+                        ) {
                             return Err(audio_device_unavailable(backend, &device));
                         }
                         InitialAudio::Lost

@@ -796,7 +796,7 @@ async fn run_fallback(
                     .rebuild
                     .rollback_until
                     .is_some_and(|end| std::time::Instant::now() < end)
-                && engine.kept_capture.can_open()
+                && engine.kept_capture.unrelated_free()
             {
                 inner.rebuild.device_free = true;
                 continue;

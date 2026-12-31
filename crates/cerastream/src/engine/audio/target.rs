@@ -39,14 +39,26 @@ impl AudioSafety {
         Ok(())
     }
 
+    pub(in crate::engine) fn available(
+        &self,
+        backend: AudioBackend,
+        selection: &str,
+        target: &str,
+    ) -> bool {
+        self.kept
+            .as_ref()
+            .is_none_or(|kept| kept.unrelated_free() && !kept.mic_busy(backend, selection, target))
+    }
+
     /// Whether silence may stand in for a microphone that does not open: never on an
     /// operator's launch, nor while a failed open has yet to close.
     pub(in crate::engine) fn allows_silence(
         &self,
         origin: StartOrigin,
-        _backend: AudioBackend,
+        backend: AudioBackend,
+        device: &str,
     ) -> bool {
-        origin == StartOrigin::Internal && self.kept.as_ref().is_none_or(|kept| kept.can_open())
+        origin == StartOrigin::Internal && self.available(backend, device, device)
     }
 
     pub(in crate::engine) fn close(&self, element: &gstreamer::Element) -> bool {

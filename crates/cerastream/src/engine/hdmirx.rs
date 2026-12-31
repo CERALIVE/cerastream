@@ -208,7 +208,7 @@ impl Engine {
                 return true;
             }
         }
-        self.preview_leg.held_device().is_some()
+        self.preview_leg.held_device().is_some() || self.kept_capture.camera_pending()
     }
 
     fn hdmirx_node(&self) -> Option<String> {

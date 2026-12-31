@@ -2060,6 +2060,23 @@ async fn a_dropped_layout_camera_stays_busy_under_its_new_number_after_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_distinct_unreleased_cameras_bound_new_opens_until_one_closes() {
+    gst::init().unwrap();
+    let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+    let other = DiscoveredDevice::video("fourth", "/dev/video43");
+    let first = hold_camera(&engine, "/dev/video40");
+    let second = hold_camera(&engine, "/dev/video41");
+    assert!(!engine.camera_held(&other));
+    let third = hold_camera(&engine, "/dev/video42");
+    assert!(engine.camera_held(&other));
+    settle(&second);
+    engine.capture_rebind_tick();
+    assert!(!engine.camera_held(&other));
+    settle(&first);
+    settle(&third);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_preview_and_edid_refuse_a_receiver_until_its_close_lands() {
     gst::init().unwrap();
     let frames = Frames::new("held-preview");

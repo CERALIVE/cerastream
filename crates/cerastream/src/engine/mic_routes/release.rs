@@ -9,6 +9,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use parking_lot::{Condvar, Mutex};
 
+mod detached;
 mod inventory;
 use self::inventory::InventoryReads;
 
@@ -25,6 +26,7 @@ pub(in crate::engine) struct CaptureRelease {
     pending: Mutex<Vec<Pending>>,
     inventory: Arc<InventoryReads>,
     quarantined: AtomicBool,
+    recovering: AtomicBool,
     /// One closer at a time: a recovery pass or a handback's `release_all`.
     closing: Mutex<()>,
     build_until: Mutex<Option<Instant>>,
@@ -51,6 +53,10 @@ impl Drop for CaptureJob {
 #[derive(Debug)]
 struct Retained {
     element: gst::Element,
+    microphone: Option<detached::Microphone>,
+    since: Instant,
+    panicked: bool,
+    logged: bool,
     cameras: Vec<String>,
     /// What its camera reports, if it is known. Another camera can get the ID meanwhile.
     identity: Option<String>,
@@ -240,6 +246,10 @@ impl CaptureRelease {
         if !elements.iter().any(|held| &held.element == element) {
             elements.push(Retained {
                 element: element.clone(),
+                microphone: None,
+                since: Instant::now(),
+                panicked: false,
+                logged: false,
                 cameras,
                 identity: None,
                 last_closed: None,
@@ -483,14 +493,16 @@ impl CaptureRelease {
     /// Whether an element this owner has not confirmed closed was opened on
     /// `camera`. Every unconfirmed close stays retained until it reaches NULL.
     pub(in crate::engine) fn holds(&self, camera: &CameraKeys) -> bool {
-        let opened: Vec<gst::Element> = self
+        let opened: Vec<_> = self
             .elements
             .lock()
             .iter()
             .filter(|held| held.opened(camera))
-            .map(|held| held.element.clone())
+            .map(|held| (held.element.clone(), held.panicked))
             .collect();
-        opened.iter().any(|element| !at_null(element))
+        opened
+            .iter()
+            .any(|(element, panic)| *panic || self.running(element) || !at_null(element))
     }
 
     /// Whether an element opened on `camera` is not verified at NULL. The
@@ -506,6 +518,9 @@ impl CaptureRelease {
             .iter_mut()
             .filter(|held| held.opened(camera))
         {
+            if held.panicked {
+                return true;
+            }
             if let Some(check) = &held.check {
                 let verdict = *check.0.lock();
                 if let Some(closed) = verdict {
@@ -547,18 +562,18 @@ impl CaptureRelease {
         })
     }
 
-    /// Wait until `until` at most for the closes this owner still runs, then
-    /// whether a camera may be opened again.
+    #[cfg(test)]
     pub(in crate::engine) fn settle(&self, until: Instant) -> bool {
-        self.settle_with(|done| done.wait_until(until))
+        self.settle_with(None, |done| done.wait_until(until))
     }
 
     pub(in crate::engine) fn settle_probe(
         &self,
+        probe: &gst::Pipeline,
         until: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        self.settle_with(|done| {
+        self.settle_with(Some(probe.upcast_ref()), |done| {
             while Instant::now() < until && self.admit().is_ok() && !cancelled() {
                 if done.wait_until(until.min(Instant::now() + Duration::from_millis(20))) {
                     return true;
@@ -568,7 +583,7 @@ impl CaptureRelease {
         })
     }
 
-    fn settle_with(&self, wait: impl Fn(&Exited) -> bool) -> bool {
+    fn settle_with(&self, probe: Option<&gst::Element>, wait: impl Fn(&Exited) -> bool) -> bool {
         #[cfg(test)]
         {
             let settling = self.settling.lock().take();
@@ -580,9 +595,20 @@ impl CaptureRelease {
             .pending
             .lock()
             .iter()
+            .filter(|job| probe.is_none() || job.element.as_ref() == probe)
             .filter_map(|job| job.worker.as_ref().map(|worker| Arc::clone(&worker.done)))
             .collect();
-        running.iter().all(|done| wait(done)) && self.can_open()
+        if !running.iter().all(|done| wait(done)) {
+            return false;
+        }
+        self.can_open()
+            || (probe.is_some()
+                && self.unrelated_free()
+                && !self
+                    .pending
+                    .lock()
+                    .iter()
+                    .any(|job| job.element.as_ref() == probe))
     }
 
     /// Test seam: signalled when [`Self::settle`] starts waiting.
@@ -593,21 +619,18 @@ impl CaptureRelease {
 
     pub(in crate::engine) fn can_open(&self) -> bool {
         let mut jobs = self.pending.lock();
-        if jobs.iter().any(|job| {
-            job.worker
-                .as_ref()
-                .is_some_and(|worker| !worker.done.is_set())
-        }) {
-            return false;
-        }
         let mut index = 0;
         while let Some(job) = jobs.get_mut(index) {
-            if job
-                .worker
-                .take()
-                .is_some_and(|worker| worker.done.panicked.load(Ordering::Acquire))
-            {
-                self.quarantined.store(true, Ordering::Release);
+            if let Some(worker) = &job.worker {
+                if !worker.done.is_set() {
+                    index += 1;
+                    continue;
+                }
+                if worker.done.panicked.load(Ordering::Acquire) {
+                    self.record_panic(job);
+                    index += 1;
+                    continue;
+                }
             }
             if job.element.as_ref().is_none_or(at_null) {
                 let job = jobs.swap_remove(index);
@@ -629,13 +652,13 @@ impl CaptureRelease {
         let Some(_pass) = self.closing.try_lock() else {
             return;
         };
+        self.can_open();
         let until = self.deadline(RELEASE_WAIT);
         let mut stuck = Vec::new();
         self.pending.lock().retain_mut(|job| {
-            let idle = job
-                .worker
-                .as_ref()
-                .is_none_or(|worker| worker.done.is_set());
+            let idle = job.worker.as_ref().is_none_or(|worker| {
+                worker.done.is_set() && !worker.done.panicked.load(Ordering::Acquire)
+            });
             match &job.element {
                 Some(element) if idle && !at_null(element) => {
                     stuck.push((element.clone(), job.worker.take()));
@@ -705,15 +728,20 @@ impl CaptureRelease {
     }
 
     pub(in crate::engine) fn release_all(&self) -> bool {
+        self.release_except(false)
+    }
+
+    fn release_except(&self, keep_devices: bool) -> bool {
         // A recovery pass in flight finishes first, and none starts meanwhile.
         let _closing = self.closing.lock();
-        let workers_released = self.join_native();
+        let skip = |element: &gst::Element| keep_devices && self.is_device(element);
+        let workers_released = self.join_except(skip);
         // Closed in place, so `holds` sees each until it is confirmed NULL.
         let elements = self.retained_elements();
         // Parents were retained after their leaves; close from the outside in.
         let read_deadline = InventoryReads::deadline();
         for element in elements.iter().rev() {
-            if !at_null(element) {
+            if !skip(element) && !at_null(element) {
                 self.inventory.closing(element, read_deadline, request_null);
             }
         }
@@ -721,15 +749,28 @@ impl CaptureRelease {
         let released: Vec<gst::Element> = self
             .retained_elements()
             .into_iter()
+            .filter(|element| !skip(element))
             .filter(at_null)
             .collect();
         self.forget(&released);
-        self.elements.lock().is_empty() && workers_released
+        self.elements
+            .lock()
+            .iter()
+            .all(|held| keep_devices && held.device())
+            && workers_released
     }
 
     pub(in crate::engine) fn join_native(&self) -> bool {
+        self.join_except(|_| false)
+    }
+
+    fn join_except(&self, skip: impl Fn(&gst::Element) -> bool) -> bool {
         let mut released = true;
-        let pending = std::mem::take(&mut *self.pending.lock());
+        let pending: Vec<_> = self
+            .pending
+            .lock()
+            .extract_if(.., |job| !job.element.as_ref().is_some_and(&skip))
+            .collect();
         for job in pending {
             released &= job.worker.is_none_or(|worker| worker.join.join().is_ok());
         }
@@ -846,5 +887,32 @@ mod tests {
             "a panicked close is not confirmed"
         );
         assert!(!owner.can_open(), "the camera stays quarantined");
+    }
+
+    #[test]
+    fn a_named_panicked_worker_never_releases_its_camera_or_blocks_a_peer() {
+        gst::init().unwrap();
+        let owner = CaptureRelease::default();
+        let source = gst::ElementFactory::make("fakesrc")
+            .name("capleg:/dev/video1:0")
+            .build()
+            .unwrap();
+        owner.retain(&source);
+        let worker = NativeWorker::spawn(|| panic!("injected named close failure"));
+        worker.done.wait();
+        owner.pending.lock().push(Pending {
+            element: Some(source),
+            worker: Some(worker),
+        });
+        owner.retry_unconfirmed();
+        assert!(owner.hand_back());
+        assert!(owner.unrelated_free());
+        let camera = |id: &str| CameraKeys {
+            ids: vec![id.into()],
+            identity: None,
+        };
+        assert!(owner.holds(&camera("/dev/video1")));
+        assert!(!owner.holds(&camera("/dev/video2")));
+        assert!(owner.device_pending());
     }
 }

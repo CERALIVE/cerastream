@@ -100,9 +100,8 @@ pub(super) struct SessionRetirement {
     legacy: Option<LegacyStream>,
     stop_pending: bool,
     restore_audio: bool,
-    /// The meter, camera and preview handback was asked for and has not run. Only
-    /// the handback's own result clears it: a recorded graph release proves
-    /// nothing about a camera the graph had already let go.
+    /// Only the handback's own result clears it: graph release does not
+    /// restore the meter or rearm preview.
     handback_owed: bool,
     pub(super) quiet_shutdown: bool,
     deadline: Instant,
@@ -800,7 +799,14 @@ impl Engine {
         capture: Arc<CaptureRelease>,
         audio: ReleaseAudio,
     ) {
+        let shared = Arc::ptr_eq(&capture, &self.kept_capture);
         self.install_release(inner, audio, move |_overdue| {
+            if shared {
+                return capture
+                    .hand_back()
+                    .then_some(())
+                    .ok_or(Unreleased::Capture { _capture: capture });
+            }
             capture.wait_jobs();
             if capture.release_all() {
                 Ok(())
@@ -965,10 +971,23 @@ impl Engine {
         if since.is_some_and(|since| now.saturating_sub(since) > STUCK_HOLD_MS) {
             return false;
         }
+        if self
+            .kept_capture
+            .overdue(self.origin + Duration::from_millis(now))
+            && inner.vacant()
+            && since.is_none()
+        {
+            self.kept_capture.set_recovery(true);
+            return false;
+        }
         match &inner.session {
             None => true,
             Some(s) => s.watchdog_healthy_at(now),
         }
+    }
+
+    pub(crate) fn watchdog_sent(&self) {
+        self.kept_capture.set_recovery(false);
     }
 
     #[cfg(test)]
