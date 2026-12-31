@@ -44,13 +44,6 @@ impl Pair {
         assert_eq!(self.tells(), (name.clone(), true, vec![name]));
     }
 
-    /// Only discovery tells that the camera is gone, and what is `left`.
-    fn leaves_the_list(&self, at: usize, left: Vec<DiscoveredDevice>) {
-        GONE.lock().push(CAMERAS[at].0.into());
-        std::fs::remove_dir_all(port(at)).unwrap();
-        self.lists(left);
-    }
-
     /// The HDMI receiver of that camera reports a new signal.
     fn has_a_new_signal(&self, at: usize) {
         let changed = Arc::new(SourceChanges::Mock(AtomicBool::new(true)));
@@ -299,9 +292,7 @@ async fn every_error_of_one_unplugged_camera_is_one_loss() {
     }
     let mut pair = Pair::start(MAIN).await;
     let old = pair.source(CAMERAS[MAIN].0);
-    let bus = cerastream_ipc::EventBus::new();
-    let mut events = bus.subscribe();
-    pair.engine.set_bus(bus);
+    let mut events = pair.engine.bus.get().unwrap().subscribe();
     pair.is_covered().await;
     pair.comes_back(SECOND).await;
     let late = || {
@@ -682,8 +673,18 @@ async fn a_switched_pair_starts_in_its_new_order() {
     pair.main = SECOND;
     plug_in_all();
     pair.lists(vec![row(MAIN), row(SECOND), microphone()]);
+    // The format that was set is for the other camera. With it a Start is refused, and says so.
+    let refused = pair.engine.start(set.clone()).await.unwrap_err();
+    let reason = refused.to_string();
+    assert!(reason.contains("input-format-unsupported"), "{reason}");
+    // CeraUI saves a mode of the camera that leads now when the operator switches to it.
+    let mut saved = serde_json::to_value(&set).unwrap();
+    saved["pipeline"] = json!("usb_mjpeg");
+    saved["input_mode"] = json!("mjpeg");
+    saved["framerate"] = json!(60);
     camera_pictures::expect_anew(vec![(1, pair.both())]);
-    pair.engine.start(set).await.unwrap();
+    let saved = serde_json::from_value(saved).unwrap();
+    pair.engine.start(saved).await.unwrap();
     camera_pictures::arrives(pair.both()).await.unwrap();
     pair.engine.stop(None).await.unwrap();
 }

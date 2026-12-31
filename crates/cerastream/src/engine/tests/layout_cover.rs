@@ -136,6 +136,7 @@ impl Pair {
         *SYSFS_ROOT.lock() = Some(fixture.root().to_path_buf());
         plug_in_all();
         let engine = Arc::new(fixture.routed_engine(AudioBackend::Pipewire));
+        engine.set_bus(cerastream_ipc::EventBus::new());
         READY_TRIAL_SPEC.lock().push((
             Arc::as_ptr(&engine) as usize,
             ElementSpec::new("compositor"),
@@ -237,6 +238,13 @@ impl Pair {
         let black = BRIEF - camera_pictures::allow_black(0);
         println!("Black pictures: {black}, {BRIEF} at most");
         assert_eq!(self.settings(), set);
+    }
+
+    /// The camera is unplugged. Only discovery tells that, with what is `left`.
+    fn leaves_the_list(&self, at: usize, left: Vec<DiscoveredDevice>) {
+        GONE.lock().push(CAMERAS[at].0.into());
+        std::fs::remove_dir_all(port(at)).unwrap();
+        self.lists(left);
     }
 
     /// The camera sends pictures now. On a slow computer that can take a moment.
@@ -820,8 +828,7 @@ async fn is_followed_by_a_new_camera(main: usize) {
     let id = CAMERAS[main].0;
     camera_pictures::expect(vec![(1, Look::BLACK)]);
     let source = pair.source(id);
-    GONE.lock().push(id.into());
-    pair.lists(vec![]);
+    pair.leaves_the_list(main, vec![]);
     gst::element_error!(
         source,
         gst::ResourceError::Read,
