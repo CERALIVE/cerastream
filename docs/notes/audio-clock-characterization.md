@@ -119,9 +119,11 @@ and signed pad-offset delay are unchanged.
 ## PipeWire program timestamps [EXISTS, host only]
 
 Before PipeWire fix `718675fc4ed1`, a sample count subtracted from nanoseconds
-could date the start of a whole packet almost at delivery. Only for native
-PipeWire audio less than half a packet old, subtract the capture delay from
-the original timestamp. Never use callback time as the replacement timestamp.
+could date the start of a whole packet almost at delivery. A native PipeWire
+packet less than half a packet old identifies this error for that capture
+open. From then on, subtract the delay from the original timestamps even if
+a callback runs late. Check again on reopen. Drop packets that would start
+before zero. Clamping them to zero cuts into the next packet.
 Read packet length from normalized PCM and delay from the live latency query.
 Allow at least one packet. The program appsrc reports the delay so the switch
 schedules both pads on the same timeline and the mixer can wait for capture.
@@ -170,6 +172,12 @@ The mux omits packets starting before running time zero rather than giving
 several packets the same timestamp. When PCM starts at zero the first two
 AAC packets fall before zero. The first remaining packet starts about
 9.33 ms into the program. This can cut the first 448 input samples.
+
+For the continuous-noise switch check, count leading quiet separately.
+Allow up to 1,600 quiet frames at 48 kHz only if the span starts at sample
+zero. Check both the encoder input and decoded recording. Require the two
+commanded mutes and no other quiet spans of 1 ms or longer. This allowance
+does not excuse missing samples, overlapping buffers or a timestamp gap.
 
 The host tests inject stereo impulses before and after a switch to silence
 and back, through the ALSA and PipeWire program branches. They check decoded

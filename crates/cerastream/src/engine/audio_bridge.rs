@@ -12,9 +12,9 @@ use gstreamer_app as gst_app;
 
 use super::encode::{link, make, property_error};
 
-enum CaptureTiming {
-    MissingCycle,
-    Reported,
+struct CaptureTiming {
+    missing_cycle: bool,
+    correct_stamps: bool,
 }
 
 impl CaptureTiming {
@@ -22,10 +22,9 @@ impl CaptureTiming {
         // The latency query doesn't identify async links or itemize the
         // cycle. Only assume the omission on the image's grouped 1.4.2
         // stack. Since 4dccddd56439 the report already includes it.
-        if grouped && version == "1.4.2" {
-            Self::MissingCycle
-        } else {
-            Self::Reported
+        Self {
+            missing_cycle: grouped && version == "1.4.2",
+            correct_stamps: false,
         }
     }
 
@@ -41,17 +40,31 @@ impl CaptureTiming {
     }
 
     fn delay(&self, reported: Time, quantum: Time) -> Time {
-        match self {
-            Self::MissingCycle => reported.saturating_add(quantum),
-            Self::Reported => reported.max(quantum),
+        if self.missing_cycle {
+            reported.saturating_add(quantum)
+        } else {
+            reported.max(quantum)
+        }
+    }
+
+    fn capture_pts(&mut self, pts: Time, now: Time, quantum: Time, delay: Time) -> Option<Time> {
+        // Before 718675fc4ed1 a sample count was subtracted as nanoseconds.
+        // A late callback can hide that error, not fix it. Remember the
+        // first impossible stamp for this capture open only.
+        self.correct_stamps |= now.saturating_sub(pts) < quantum / 2;
+        if self.correct_stamps {
+            // Clamping would overlap and trim the next real packet.
+            pts.checked_sub(delay)
+        } else {
+            Some(pts)
         }
     }
 
     fn apply(
-        &self,
+        &mut self,
         source: &gst::Element,
         buffer: &mut gst::Buffer,
-    ) -> Result<Time, gst::FlowError> {
+    ) -> Result<Option<Time>, gst::FlowError> {
         // pipewiresrc can omit duration. Normalized S16LE stereo carries
         // four bytes per frame at 48 kHz.
         let frames = u64::try_from(buffer.size() / 4).map_err(|_| gst::FlowError::Error)?;
@@ -66,7 +79,9 @@ impl CaptureTiming {
         };
         let delay = self.delay(reported, quantum);
         if let (Some(pts), Some(now)) = (buffer.pts(), source.current_running_time()) {
-            let corrected = capture_pts(pts, now, quantum, delay);
+            let Some(corrected) = self.capture_pts(pts, now, quantum, delay) else {
+                return Ok(None);
+            };
             if corrected != pts {
                 let buffer = buffer.make_mut();
                 buffer.set_pts(corrected);
@@ -75,18 +90,7 @@ impl CaptureTiming {
                 }
             }
         }
-        Ok(delay)
-    }
-}
-
-fn capture_pts(pts: Time, now: Time, quantum: Time, delay: Time) -> Time {
-    // Before 718675fc4ed1 a sample count was subtracted as nanoseconds.
-    // Require less than half a packet's age, leaving ample rounding margin.
-    // Subtract from the graph stamp, not delivery time (scheduler jitter).
-    if now.saturating_sub(pts) < quantum / 2 {
-        pts.saturating_sub(delay)
-    } else {
-        pts
+        Ok(Some(delay))
     }
 }
 
@@ -126,7 +130,7 @@ pub(super) fn attach_capture(
         .drop(true)
         .build();
     let weak_input = input.downgrade();
-    let timing = CaptureTiming::for_source(source);
+    let mut timing = CaptureTiming::for_source(source);
     let weak_source = source.downgrade();
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -136,8 +140,10 @@ pub(super) fn attach_capture(
                     return Ok(gst::FlowSuccess::Ok);
                 };
                 let mut buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
-                if let (Some(timing), Some(source)) = (&timing, weak_source.upgrade()) {
-                    let delay = timing.apply(&source, &mut buffer)?;
+                if let (Some(timing), Some(source)) = (&mut timing, weak_source.upgrade()) {
+                    let Some(delay) = timing.apply(&source, &mut buffer)? else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
                     // Both switch pads run against the larger upstream latency.
                     if input.latency().0 != Some(delay) {
                         input.set_latency(delay, Time::NONE);
@@ -226,6 +232,43 @@ pub(super) mod tests {
         for_each_capture(|_, _, _| {});
     }
 
+    #[test]
+    fn pre_zero_capture_cannot_consume_the_next_packet() {
+        let mut timing = CaptureTiming::new("1.4.2", true);
+        let quantum = Time::from_nseconds(21_333_333);
+        let delay = Time::from_mseconds(48);
+        let mut stamp =
+            |pts| timing.capture_pts(pts, pts + Time::from_useconds(100), quantum, delay);
+        assert_eq!(stamp(Time::from_nseconds(36_901_236)), None);
+        assert_eq!(
+            stamp(Time::from_nseconds(58_234_569)),
+            Some(Time::from_nseconds(10_234_569))
+        );
+        assert_eq!(stamp(delay), Some(Time::ZERO));
+    }
+
+    #[test]
+    fn late_callback_does_not_change_the_capture_clock_until_reopen() {
+        let quantum = Time::from_nseconds(21_333_333);
+        let delay = Time::from_mseconds(48);
+        let first = Time::SECOND;
+        for (version, grouped) in [("1.4.2", true), ("1.6.12", true), ("1.4.2", false)] {
+            let mut timing = CaptureTiming::new(version, grouped);
+            for (i, age) in [100, 15_000, 100].into_iter().enumerate() {
+                let pts = first + quantum * i as u64;
+                assert_eq!(
+                    timing.capture_pts(pts, pts + Time::from_useconds(age), quantum, delay),
+                    Some(pts - delay)
+                );
+            }
+            let mut reopened = CaptureTiming::new(version, grouped);
+            assert_eq!(
+                reopened.capture_pts(first, first + delay, quantum, delay),
+                Some(first)
+            );
+        }
+    }
+
     pub(crate) fn for_each_capture(mut observe: impl FnMut(&str, bool, Time)) {
         let quantum = Time::from_nseconds(21_333_333);
         let device = Time::from_nseconds(26_666_666);
@@ -239,12 +282,16 @@ pub(super) mod tests {
             ("fixed", true, full, correct, correct, full),
             ("1.4.2", false, device, fresh, fresh - device, device),
         ] {
-            let timing = CaptureTiming::new(version, grouped);
+            let mut timing = CaptureTiming::new(version, grouped);
             let delay = timing.delay(reported, quantum);
             assert_eq!(delay, latency, "{version}, grouped={grouped}");
-            let corrected = capture_pts(pts, now, quantum, delay);
+            let corrected = timing.capture_pts(pts, now, quantum, delay).unwrap();
             assert_eq!(corrected, expected, "{version}, grouped={grouped}");
-            assert_eq!(capture_pts(correct, now, quantum, delay), correct);
+            let mut plausible = CaptureTiming::new(version, grouped);
+            assert_eq!(
+                plausible.capture_pts(correct, now, quantum, delay),
+                Some(correct)
+            );
             observe(version, grouped, corrected);
         }
     }
