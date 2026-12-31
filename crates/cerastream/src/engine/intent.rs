@@ -131,6 +131,7 @@ impl Inner {
     pub(super) fn settle_deviation(&mut self, kind: Option<TransitionKind>, since_ms: u64) {
         if matches!(kind, Some(TransitionKind::Resume | TransitionKind::Restore)) {
             self.intent.resume_attempts = 0;
+            self.intent.refusal = None;
         }
         self.settle_suspension(kind, since_ms);
         let layout = self
@@ -272,6 +273,8 @@ pub(crate) struct IntentState {
     pub(crate) pending: Option<InternalRequest>,
     /// Failed returns in this recovery episode.
     pub(crate) resume_attempts: u32,
+    /// Why the last automatic change was refused.
+    pub(super) refusal: Option<String>,
     /// The operator cleared the suspension with a new command, but its
     /// accepted running projection still differs from `intended`. Keep future
     /// deltas based on intent until a build actually restores that projection.
@@ -306,6 +309,7 @@ impl IntentState {
     pub(crate) fn clear_transaction(&mut self) {
         self.trial = None;
         self.resume_attempts = 0;
+        self.refusal = None;
         self.pending = None;
         self.suspension = None;
         self.waiting_for_inset = false;

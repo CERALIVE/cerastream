@@ -576,8 +576,14 @@ async fn run_internal_transition(engine: Arc<Engine>) {
     };
     // A different playable camera can satisfy the ordinary frame gate. It
     // cannot prove a return to the primary at the original output size.
-    let backup_retry =
-        (request.kind == TransitionKind::Adapt && !adapting).then(|| projection.clone());
+    // Nor can a stand-in that was refused once open a moment later. The same settings then wait on
+    // one black graph, and each camera's own rejoin tries it again, with growing pauses.
+    let waits = match request.kind {
+        TransitionKind::Adapt => !adapting,
+        kind => kind == TransitionKind::Suspend && request.trigger.is_some(),
+    };
+    let device_free = waits.then(|| projection.clone());
+    let target = projection.input_id.clone();
     let primary = attempt_and_gate(
         &engine,
         projection,
@@ -627,6 +633,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         engine.confirm_live_candidate();
         return;
     };
+    note_refusal(&engine, request.kind, target.as_deref(), &failure);
 
     // The primary attempt failed (build/connect/play or the outcome gate).
     // Retire whatever it may have committed FIRST — a committed session that
@@ -676,10 +683,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         inner.rebuild.passthrough_return = None;
         inner.intent.resume_attempts = inner.intent.resume_attempts.saturating_add(1);
         (TransitionKind::Suspend, cover)
-    } else if let Some(backup) = backup_retry {
+    } else if let Some(stand_in) = device_free {
         // The backup failed too. Keep its output and rejoin routes, not a test pattern.
         engine.inner.lock().rebuild.device_free = true;
-        (TransitionKind::Adapt, backup)
+        (request.kind, stand_in)
     } else if adapting {
         let mut original = intended;
         original.video_passthrough = Some(cerastream_ipc::messages::VideoPassthrough::Off);
@@ -804,6 +811,21 @@ async fn run_fallback(
             "standby safe harbor failed to establish"
         }));
         return;
+    }
+}
+
+/// Say why an automatic change came to nothing, once while the reason stays the same.
+fn note_refusal(
+    engine: &Engine,
+    kind: TransitionKind,
+    target: Option<&str>,
+    failure: &EngineError,
+) {
+    let mut inner = engine.inner.lock();
+    let reason = format!("{kind:?} to {}: {failure}", target.unwrap_or("auto"));
+    if inner.intent.refusal.as_ref() != Some(&reason) {
+        cerastream_core::jlog!(Warning, "automatic change refused: {reason}");
+        inner.intent.refusal = Some(reason);
     }
 }
 

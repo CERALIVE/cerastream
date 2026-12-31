@@ -122,6 +122,8 @@ pub(super) enum Picks {
 pub(super) struct StreamCameras {
     /// This stream has accepted output axes independent of its camera presets.
     pub(super) program_output: bool,
+    /// The graph is a layout, or stands in for one.
+    pub(super) for_layout: bool,
     /// The place whose saved family a temporary graph replaced with Auto.
     adapted_from: Option<u32>,
     /// The lost ones are in the order they were lost.

@@ -23,6 +23,9 @@ pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only frame rate of the camera `rear`, instead of the 30 of every other one.
 static REAR_RATE: OnceLock<u32> = OnceLock::new();
+/// The same for the next camera that has its number, once it `REPLACED` this one.
+static NEXT_REAR_RATE: OnceLock<u32> = OnceLock::new();
+static REPLACED: AtomicBool = AtomicBool::new(false);
 /// The lowest and the highest rate of that camera, if its driver gives a range. It can send every one between.
 static REAR_RANGE: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
@@ -55,7 +58,9 @@ pub(super) fn opens(id: &str) -> bool {
 }
 
 pub(super) fn rate_of(id: &str) -> u32 {
-    let own = REAR_RATE.get().filter(|_| id == "rear");
+    let next = NEXT_REAR_RATE.get();
+    let next = next.filter(|_| REPLACED.load(Ordering::SeqCst));
+    let own = next.or(REAR_RATE.get()).filter(|_| id == "rear");
     own.copied().unwrap_or(30)
 }
 
@@ -159,7 +164,8 @@ fn recordings() {
 
 fn record_sizes(sizes: &[(u32, u32)]) {
     // A rate that the camera lacks links as well. It refuses once it is opened.
-    let rates = std::collections::BTreeSet::from([25, 30, rate_of("rear")]);
+    let mut rates = std::collections::BTreeSet::from([25, 30, rate_of("rear")]);
+    rates.extend(NEXT_REAR_RATE.get());
     let modes = rates.iter().flat_map(|rate| {
         sizes.iter().map(move |(w, h)| {
             record(

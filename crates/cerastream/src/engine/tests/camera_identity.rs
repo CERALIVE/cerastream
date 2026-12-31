@@ -53,7 +53,7 @@ mod rollback_loss;
 #[path = "silent_resize.rs"]
 mod silent_resize;
 #[path = "unplug_during_change.rs"]
-mod unplug_during_change;
+pub(super) mod unplug_during_change;
 
 /// The serial both units report: plausible, and unique until the twin arrives.
 pub(super) const SERIAL: &str = "A1B2C3D4E5";

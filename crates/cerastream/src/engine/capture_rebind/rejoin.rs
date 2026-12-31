@@ -545,7 +545,7 @@ impl Session {
             || (!self.cameras.program_output && self.cameras.stands_in(route_id));
         let selected = is_pick.then_some(device.id.as_str()).or(own.selected);
         let own = CaptureLegBuild { selected, ..own };
-        if self.cameras.program_output {
+        if self.cameras.program_output || self.leads_as_it_is(route_id, device) {
             return Some(job(&own.for_output(device, true)));
         }
         // It can lack what was set while it was away, or for the backup.
@@ -664,6 +664,7 @@ pub(super) fn record_attached(
         .capture_targets
         .insert(job.device.id.clone(), job.target.clone());
     let stood_in = !session.cameras.program_output && session.cameras.stands_in(&job.route_id);
+    let as_it_is = session.leads_as_it_is(&job.route_id, &job.device);
     session.cameras.opened(&job.route_id, &job.device);
     if job.kept.is_some() {
         session.cameras.set_stands_in(&job.device.id);
@@ -682,7 +683,7 @@ pub(super) fn record_attached(
         } else {
             // Renumber the route, not the tuple projected for this particular open.
             let route = match job.target {
-                _ if session.cameras.program_output => {
+                _ if session.cameras.program_output || as_it_is => {
                     let mut route = ctx.snapshot_build(&job.route_id);
                     if let Some(own) = &mut route {
                         if own.leg_build().selected == Some(job.route_id.as_str()) {

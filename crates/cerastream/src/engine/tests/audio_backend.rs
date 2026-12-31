@@ -106,6 +106,7 @@ fn start_params(backend: Option<AudioBackendWire>) -> StartParams {
     StartParams {
         source_orientation: None,
         orientation_owner: None,
+        format_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "test".to_string(),

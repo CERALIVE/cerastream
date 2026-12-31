@@ -246,6 +246,8 @@ pub struct CameraPreference {
 pub struct Overrides {
     pub camera: Option<CameraPreference>,
     pub running_cameras: Vec<CameraPreference>,
+    /// The identity of the camera that the capture format is chosen for. `None` if it is not known.
+    pub format_owner: Option<String>,
     pub resolution: Option<Resolution>,
     pub framerate: Option<Framerate>,
     pub audio_device: Option<String>,

@@ -26,9 +26,7 @@ use super::capture::{
 use super::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
 };
-use super::capture_resilience::recovery_lanes::{
-    dedupe_rejoins, repromote_due, should_reset_on_added, RecoveryLane,
-};
+use super::capture_resilience::recovery_lanes::{dedupe_rejoins, repromote_due, RecoveryLane};
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice,
     plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, CaptureLegOutcome,
@@ -160,6 +158,8 @@ pub(crate) struct CaptureRebindCtx {
     pub codecs: BTreeMap<String, String>,
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
+    /// The unit last listed at each USB port.
+    pub attached: BTreeMap<String, UsbAttachment>,
     pub last_self_release: BTreeMap<String, Instant>,
     /// The last time a rejoin or a live swap opened each USB unit, or a swap closed it. Not
     /// by route: twins report one serial, so one route can try both, and a renumbered camera
@@ -196,29 +196,6 @@ impl CaptureRebindCtx {
         self.last_self_release.insert(key, self.now());
     }
 
-    fn observe_present(
-        &mut self,
-        registry: &[DiscoveredDevice],
-        cameras: &StreamCameras,
-        now: Instant,
-    ) {
-        let present: BTreeSet<String> = registry
-            .iter()
-            .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
-            .collect();
-        for added in present.difference(&self.previous_present) {
-            if should_reset_on_added(now, self.last_self_release.get(added).copied()) {
-                for place in cameras.places() {
-                    let id = place.id();
-                    if place.identity().map_or(id, String::as_str) == added {
-                        self.lanes.entry(id.to_owned()).or_default().reset();
-                    }
-                }
-            }
-        }
-        self.previous_present = present;
-    }
-
     #[cfg(test)]
     /// A minimal context carrying only the start-policy record, for tests that
     /// drive the start notices on a fake session.
@@ -231,6 +208,7 @@ impl CaptureRebindCtx {
             codecs: BTreeMap::new(),
             lanes: BTreeMap::new(),
             previous_present: BTreeSet::new(),
+            attached: BTreeMap::new(),
             last_self_release: BTreeMap::new(),
             reopening: BTreeMap::new(),
             committed_at: BTreeMap::new(),

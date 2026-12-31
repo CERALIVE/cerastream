@@ -275,9 +275,9 @@ impl super::Inner {
             if params.input_id != layout.secondary_input_id {
                 return None;
             }
-            self.layout_main(base)?
-                .clone_into(&mut layout.secondary_input_id);
-            Some(layout)
+            let main = self.layout_main(base)?;
+            main.clone_into(&mut layout.secondary_input_id);
+            Some((layout, self.cameras().identity(main)))
         });
         let session = self.session.as_mut().ok_or(EngineError::NotStreaming)?;
         // Passthrough and composition deliberately have no program switch;
@@ -325,6 +325,10 @@ impl super::Inner {
         }
         session.switched(&params.input_id);
         session.note_operator_switch(&params.input_id);
+        if layout.is_some() {
+            // It is the main camera now, so its own time counts for the return too.
+            super::rate_adapt::count_as_back(session, &params.input_id);
+        }
         // Only a committed choice supersedes an unfinished layout cut.
         // Stop can clear the return request without choosing a picture.
         let graph = &session.picture.graph;
@@ -334,9 +338,10 @@ impl super::Inner {
         }
         let metrics = Arc::clone(&session.metrics);
         self.intent.on_switch_input(&params.input_id);
-        let waiting = layout.map(|layout| {
+        let waiting = layout.map(|(layout, left)| {
             if let Some(intended) = self.intent.intended.as_mut() {
                 intended.composition = Some(layout);
+                intended.format_owner = intended.format_owner.take().or(left);
             }
             cerastream_ipc::events::TransitionKind::Suspend
         });

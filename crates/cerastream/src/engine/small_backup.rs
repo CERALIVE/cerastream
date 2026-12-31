@@ -6,6 +6,7 @@ use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::events::{SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
+use super::capture::resolve::is_for_another;
 use super::capture::{
     capture_intent_from_pipeline, orientation, requested_capture_mode, CaptureIntent,
     CaptureLegBuild,
@@ -193,6 +194,12 @@ impl Session {
             return;
         };
         let id = pick.id().to_owned();
+        if pick
+            .camera()
+            .is_some_and(|own| self.leads_as_it_is(&id, own))
+        {
+            return;
+        }
         let build = self.rebind.as_ref().and_then(|ctx| ctx.builds.get(&id));
         let lacks = pick.camera().zip(build).is_some_and(|(camera, own)| {
             let own = own.leg_build();
@@ -225,9 +232,17 @@ impl Session {
         }
     }
 
-    /// The stream stands in for a layout, which opens its main camera in exactly what is set. So that one
-    /// is asked for the same once it is back. If it refuses it only stands in, and the layout is not
-    /// tried with it.
+    /// Whether a layout opens `camera` of the route `id` in a mode of its own, also as the main one,
+    /// because the settings were chosen for another one. Such an open is a full return.
+    pub(super) fn leads_as_it_is(&self, id: &str, camera: &DiscoveredDevice) -> bool {
+        let build = self.rebind.as_ref().and_then(|ctx| ctx.builds.get(id));
+        self.cameras.for_layout
+            && build.is_some_and(|own| is_for_another(own.leg_build().overrides, camera))
+    }
+
+    /// The stream stands in for a layout, which opens the camera that the settings are for in exactly them.
+    /// So that one is asked for the same once it is back. If it refuses it only stands in, and the layout
+    /// is not tried with it.
     pub(super) fn ask_as_the_layout(&mut self) {
         let Some(id) = self.cameras.pick().map(|own| own.id().to_owned()) else {
             return;

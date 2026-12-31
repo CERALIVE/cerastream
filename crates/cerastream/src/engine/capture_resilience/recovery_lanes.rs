@@ -1,8 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
+
+use cerastream_core::sources::{stable_identity, DiscoveredDevice};
 
 use super::{Rejoin, REBIND_ATTEMPT_BUDGET};
 use crate::engine::capture::source_mode::SourceModeClass;
+use crate::engine::capture_rebind::CaptureRebindCtx;
+use crate::engine::held_devices::at_port;
+use crate::engine::stream_cameras::StreamCameras;
 
 pub(crate) const SLOW_LANE_BACKOFF_MS: [u64; 5] = [2000, 4000, 8000, 16000, 30000];
 pub(crate) const SELF_CAUSED_ADD_WINDOW_MS: u64 = 3000;
@@ -39,6 +44,51 @@ pub(crate) fn should_reset_on_added(now: Instant, last_self_release: Option<Inst
         now.checked_duration_since(released)
             .is_some_and(|elapsed| elapsed >= Duration::from_millis(SELF_CAUSED_ADD_WINDOW_MS))
     })
+}
+
+impl CaptureRebindCtx {
+    /// A camera that was plugged in again starts with its quick tries.
+    pub(in crate::engine) fn observe_present(
+        &mut self,
+        registry: &[DiscoveredDevice],
+        cameras: &StreamCameras,
+        now: Instant,
+    ) {
+        let key = |device: &DiscoveredDevice| {
+            stable_identity(device).unwrap_or_else(|| device.id.clone())
+        };
+        let released = &self.last_self_release;
+        let is_genuine = |own: &String| should_reset_on_added(now, released.get(own).copied());
+        let present: BTreeSet<String> = registry.iter().map(key).collect();
+        let added = present.difference(&self.previous_present);
+        let added: BTreeSet<_> = added.filter(|own| is_genuine(own)).cloned().collect();
+        // Another number at a port is a new plug-in, however short the camera was away. One that failed
+        // our own try can get a new number by that, so right after a try the number has to wait.
+        let mut is_new = |device: &&DiscoveredDevice| {
+            let Some(unit) = &device.usb_attachment else {
+                return false;
+            };
+            let before = self.attached.get(&unit.port);
+            if before == Some(unit) || before.is_some() && !is_genuine(&key(device)) {
+                return false;
+            }
+            self.attached
+                .insert(unit.port.clone(), unit.clone())
+                .is_some()
+        };
+        let new: Vec<_> = registry.iter().filter(&mut is_new).collect();
+        for place in cameras.places() {
+            let own = place.identity().map_or(place.id(), String::as_str);
+            // A twin has the same identity, and a pause of its own.
+            let is_back = |device: &&DiscoveredDevice| {
+                key(device) == own && place.last_seen().is_some_and(|last| at_port(device, last))
+            };
+            if added.contains(own) || new.iter().any(is_back) {
+                self.lanes.entry(place.id().to_owned()).or_default().reset();
+            }
+        }
+        self.previous_present = present;
+    }
 }
 
 pub(crate) fn dedupe_rejoins(rejoins: Vec<Rejoin>) -> Vec<Rejoin> {

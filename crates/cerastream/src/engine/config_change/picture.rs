@@ -5,6 +5,7 @@ use super::{
     merge_delta, recovery, ChangeConfigParams, DeviceKind, DiscoveredDevice, Engine, EngineError,
     Inner, StartParams, StreamState,
 };
+use crate::engine::change_policy::chooses_format;
 use crate::engine::{capture, held_devices, output_size, session};
 use cerastream_ipc::messages::PictureShape;
 use std::time::Instant;
@@ -138,6 +139,21 @@ impl Engine {
             }
         }
         self.lock_output(merged)
+    }
+
+    /// A format that is chosen now is for the camera that this change opens in it.
+    pub(super) fn bind_format(
+        &self,
+        base: &StartParams,
+        delta: &ChangeConfigParams,
+        projection: &mut StartParams,
+        merged: &mut StartParams,
+    ) {
+        if chooses_format(base, delta, merged) {
+            projection.format_owner =
+                capture::resolve::format_owner(projection, &self.build_cameras());
+            merged.format_owner.clone_from(&projection.format_owner);
+        }
     }
 
     pub(super) fn apply_orientation(

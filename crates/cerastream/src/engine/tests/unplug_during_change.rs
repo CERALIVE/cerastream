@@ -12,7 +12,7 @@ use crate::engine::egress::EgressHandles;
 use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 
 /// The microphone inside camera A, by the ID a saved setup names it with.
-const MIC: &str = "hw:CARD=CameraA";
+pub(in crate::engine::tests) const MIC: &str = "hw:CARD=CameraA";
 
 #[path = "unplug_after_delivery.rs"]
 mod after_delivery;
@@ -132,7 +132,7 @@ glib::wrapper! {
         @extends gst::Bin, gst::Element, gst::Object;
 }
 
-fn microphone() -> DiscoveredDevice {
+pub(in crate::engine::tests) fn microphone() -> DiscoveredDevice {
     DiscoveredDevice::audio("Camera A microphone", MIC)
         .with_id(MIC)
         .with_alsa_card_id("CameraA")
@@ -168,7 +168,7 @@ async fn streaming(
     stream_to(fixture, passthrough, audio, None).await
 }
 
-fn register_microphone() {
+pub(in crate::engine::tests) fn register_microphone() {
     gst::Element::register(
         None,
         "pipewiresrc",

@@ -397,6 +397,7 @@ impl Engine {
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
         }
+        self.bind_format(&base, &delta, &mut projection, &mut merged);
         self.apply_orientation(&delta, route.as_ref(), &mut projection, &mut merged)?;
         self.validate_layout_change(&attempt_id, &projection, live_composition)?;
 

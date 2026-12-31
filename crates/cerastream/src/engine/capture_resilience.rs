@@ -380,6 +380,7 @@ impl CaptureRebindCtx {
                 .iter()
                 .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
                 .collect(),
+            attached: BTreeMap::new(),
             last_self_release: BTreeMap::new(),
             reopening: BTreeMap::new(),
             committed_at: BTreeMap::new(),
@@ -438,6 +439,7 @@ impl CaptureRebindCtx {
             source_changes,
             lanes: BTreeMap::new(),
             previous_present,
+            attached: BTreeMap::new(),
             last_self_release: BTreeMap::new(),
             reopening: BTreeMap::new(),
             committed_at: BTreeMap::new(),

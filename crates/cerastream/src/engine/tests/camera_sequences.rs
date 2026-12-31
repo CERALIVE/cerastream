@@ -29,6 +29,8 @@ use serde_json::Value;
 /// The sequences each test runs.
 const SEQUENCES: u64 = 2;
 
+#[path = "layout_cover.rs"]
+mod layout_cover;
 #[path = "receiver/live_tail.rs"]
 mod live_tail;
 #[path = "receiver/inset_wait.rs"]
