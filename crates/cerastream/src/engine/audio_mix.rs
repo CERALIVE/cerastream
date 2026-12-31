@@ -885,24 +885,25 @@ pub(super) fn mix_actuator_loop(
     let started = Instant::now();
     // Keyed by capture serial: a re-bind opens and releases captures while this runs.
     let mut actuators: BTreeMap<u64, AudioActuator> = BTreeMap::new();
+    // The mixers fill a lost input with silence themselves, so no capture hurries this.
     while super::audio::audio_poll_due(&stop, Duration::from_millis(250)) {
         let branches = mix.device_branches();
         actuators.retain(|serial, _| branches.iter().any(|(live, _)| live == serial));
         for (serial, branch) in &branches {
             let actuator = actuators.entry(*serial).or_default();
-            let (healthy, present) = {
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (action, present) = {
                 let registry = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut branch = branch.lock();
                 (
-                    branch.observed_healthy(&registry),
+                    branch.look(&registry, actuator, now_ms),
                     branch.device_present(&registry),
                 )
             };
             let mut branch = branch.lock();
-            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let result = match actuator.poll(healthy, now_ms) {
+            let result = match action {
                 AudioAction::None => Ok(()),
                 AudioAction::SelectSilence => branch.select(AudioLeg::Silence),
                 AudioAction::SelectDevice => branch.select(AudioLeg::Device),
