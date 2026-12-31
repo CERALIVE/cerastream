@@ -439,15 +439,7 @@ impl PreparedCaptureLeg {
             .static_pad("src")
             .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
         super::capture_eos::contain_camera(&tail_src);
-        if pipeline.current_state() != gst::State::Null {
-            // It joins a stream that runs already: never fill in the time before its first picture.
-            let is_rate =
-                |own: &&gst::Element| own.factory().is_some_and(|f| f.name() == "videorate");
-            if let Some(rate) = elements.iter().find(is_rate) {
-                rate.set_property_checked("skip-to-first", true)
-                    .map_err(capture_property_error)?;
-            }
-        }
+        cadence::join(pipeline, &elements)?;
         let attached = (|| {
             for element in &elements {
                 pipeline
