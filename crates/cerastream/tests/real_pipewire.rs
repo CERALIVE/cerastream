@@ -140,8 +140,7 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
                 .expect("the native PipeWire quantum must cross the real engine bridge");
             println!("C2 native capture delivered_age_ms={}", age.mseconds());
             assert!(age <= gst::ClockTime::from_mseconds(100));
-            // The first buffer can predate the program's base time. Check a
-            // running quantum after pw-top, not that clipped first timestamp.
+            // Also check a running quantum after pw-top, not only startup.
             let age = delivered_age.recv_timeout(Duration::from_secs(2)).unwrap();
             let input = program.0.by_name("program-capture").unwrap();
             let mut query = gst::query::Latency::new();

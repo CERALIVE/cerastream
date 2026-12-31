@@ -529,14 +529,13 @@ fn build_pipewire_capture_bridge<'a>(
     let source = source_factory(source_spec)?;
     let leaf = device.release().map(|release| release.guard(&source));
     let bridge = OpenBridge(Some(pipeline.clone()), Some(device));
-    let sink = attach_capture(&pipeline, &source, input)?;
+    let (_, ready) = attach_capture(&pipeline, &source, input)?;
     if let Some(release) = device.release() {
         release.retain(&pipeline);
     }
     if let Some(leaf) = leaf {
         leaf.transfer();
     }
-    let delivered_buffers = watch_audio_delivery(&sink)?;
     let safety = device.safety.clone();
     let playing = move |element: &gst::Element| {
         safety.admit().is_ok() && element.set_state(gst::State::Playing).is_ok()
@@ -555,7 +554,7 @@ fn build_pipewire_capture_bridge<'a>(
         || Instant::now() + PIPEWIRE_BRIDGE_OPEN_TIMEOUT,
         |release| release.deadline(PIPEWIRE_BRIDGE_OPEN_TIMEOUT),
     );
-    while delivered_buffers.load(Ordering::Relaxed) == 0 {
+    while !ready.load(Ordering::Acquire) {
         if Instant::now() >= deadline {
             return Err(audio_device_unavailable(AudioBackend::Pipewire, target));
         }

@@ -357,7 +357,10 @@ delivered a 1030 ms old first sample after five seconds of capture. The bounded
 alternative therefore uses appsink/appsrc, with no additional dependency.
 Capture and program use the same system monotonic clock and base time. Forwarded
 buffers keep plausible capture PTS. The bridge [corrects impossibly new stamps](../notes/audio-clock-characterization.md)
-and reports capture latency through the live, time-format appsrc. Its non-blocking
+and reports capture latency through the live, time-format appsrc. Opening waits
+for the first successful push, after latency is set. The program bus redistributes
+latency changes so a microphone joining a running mix gets the same wait.
+The non-blocking
 100 ms downstream-leaky queue discards samples more than 20 ms beyond capture
 latency, including pre-roll and backpressure backlog. The capture sink retains
 at most two buffers. A stopped program returns Flushing without stopping capture.

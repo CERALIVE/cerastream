@@ -1,6 +1,8 @@
 //! Timestamp-preserving audio hand-over. Opening and ownership stay in audio.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use cerastream_core::graph::properties::CheckedPropertyExt;
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
@@ -98,7 +100,7 @@ pub(super) fn attach_capture(
     pipeline: &gst::Pipeline,
     source: &gst::Element,
     input: &gst::Element,
-) -> Result<gst::Element, EngineError> {
+) -> Result<(gst::Element, Arc<AtomicBool>), EngineError> {
     let input = input
         .clone()
         .dynamic_cast::<gst_app::AppSrc>()
@@ -130,6 +132,8 @@ pub(super) fn attach_capture(
         .drop(true)
         .build();
     let weak_input = input.downgrade();
+    let ready = Arc::new(AtomicBool::new(false));
+    let delivered = Arc::clone(&ready);
     let mut timing = CaptureTiming::for_source(source);
     let weak_source = source.downgrade();
     sink.set_callbacks(
@@ -150,7 +154,13 @@ pub(super) fn attach_capture(
                     }
                 }
                 match input.push_buffer(buffer) {
-                    Ok(_) | Err(gst::FlowError::Flushing) => Ok(gst::FlowSuccess::Ok),
+                    Ok(success) => {
+                        // The first usable packet and its latency must both
+                        // be visible before the opener starts the program.
+                        delivered.store(true, Ordering::Release);
+                        Ok(success)
+                    }
+                    Err(gst::FlowError::Flushing) => Ok(gst::FlowSuccess::Ok),
                     Err(error) => Err(error),
                 }
             })
@@ -163,7 +173,7 @@ pub(super) fn attach_capture(
     link(&convert, &resample)?;
     link(&resample, &capsfilter)?;
     link(&capsfilter, sink.upcast_ref())?;
-    Ok(sink.upcast())
+    Ok((sink.upcast(), ready))
 }
 
 /// Fix a program's clock and base time, once, while it is built: every capture's samples
