@@ -281,7 +281,7 @@ impl CaptureErrorRouter {
         if let Some(read) = read {
             read.poll();
         }
-        let mut edits = CameraEdits::held_by(self.kept.as_ref());
+        let mut edits = CameraEdits::default();
         let events = {
             let mut guard = inner.lock();
             if !live(&guard) {
@@ -462,7 +462,7 @@ impl CaptureErrorRouter {
         else {
             return Vec::new();
         };
-        let mut edits = CameraEdits::held_by(self.kept.as_ref());
+        let mut edits = CameraEdits::default();
         let reconcile = (cause.leg.is_some() || composition) && !guard.operator_stop_matched();
         // Latch a primary fault before secondary fallout. A change on
         // the primary itself takes precedence over its driver error.

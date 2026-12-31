@@ -61,7 +61,7 @@ impl Engine {
                         .reserve_install(attempt, applied.clone())
                     {
                         Ok(()) => {
-                            let mut edits = CameraEdits::held_by(Some(&self.kept_capture));
+                            let mut edits = CameraEdits::default();
                             let notices = staged.install(
                                 switch,
                                 inner.session.as_mut().expect("validated graph"),

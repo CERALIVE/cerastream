@@ -450,7 +450,7 @@ impl LiveSecondary {
     /// The supervision tick, which finds an unplugged camera, stands still during a change.
     fn lose_old(&self, engine: &Engine) {
         let id = &self.job.route_id;
-        let mut edits = super::CameraEdits::held_by(Some(&engine.kept_capture));
+        let mut edits = super::CameraEdits::default();
         {
             let mut inner = engine.inner.lock();
             let stopped = inner.operator_stop_matched();

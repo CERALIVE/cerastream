@@ -175,7 +175,7 @@ impl Engine {
             if let Some(read) = poll {
                 read.poll();
             }
-            let mut edits = CameraEdits::held_by(Some(&self.kept_capture));
+            let mut edits = CameraEdits::default();
             let (notices, deadline) = {
                 let mut inner = self.inner.lock();
                 if !open(&inner) {

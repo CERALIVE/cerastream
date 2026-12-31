@@ -794,13 +794,14 @@ async fn stop_ends_the_cover_while_the_main_camera_is_opened() {
     }
 }
 
-/// The main camera fails, but it is still plugged in and listed. Its driver does not close it. The engine looks
-/// for lost cameras on another thread meanwhile, and does not open this one a second time.
+/// The main camera fails, but it is still plugged in and listed. The engine looks for lost cameras on another
+/// thread while this one is still being closed. It does not open it a second time, and that is no failed try.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_main_camera_is_not_opened_again_while_it_is_being_closed() {
     if !draws_alone() {
         return;
     }
+    CLOSE_WAIT.set(Duration::from_secs(60)).unwrap();
     let mut pair = Pair::start(MAIN).await;
     pair.plays(SECOND).await;
     let (closes, closing) = std::sync::mpsc::channel();
@@ -817,7 +818,13 @@ async fn a_lost_main_camera_is_not_opened_again_while_it_is_being_closed() {
     closing.recv_timeout(Duration::from_secs(5)).unwrap();
     pair.engine.capture_rebind_tick();
     assert_eq!(opened(MAIN), 0, "opened while it is being closed");
-    assert!(pair.engine.camera_held(&row(MAIN)));
+    {
+        let inner = pair.engine.inner.lock();
+        let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+        let failed = ctx.lanes.values().any(|lane| lane.fast_attempts > 0);
+        assert!(!failed, "it counts as a failed try");
+        assert_eq!(ctx.capture_causes.get(CAMERAS[MAIN].0), None);
+    }
 
     let_go.send(()).unwrap();
     pair.is_complete_again(SECOND, 0).await;

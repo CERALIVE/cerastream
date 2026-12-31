@@ -26,6 +26,8 @@ const PORTS: [&str; 3] = ["5-1", "6-1", "7-1"];
 
 /// A third camera like `rear` is there too.
 static SPARE: OnceLock<()> = OnceLock::new();
+/// How long the engine waits for a close, for a test that decides itself when the close ends.
+static CLOSE_WAIT: OnceLock<Duration> = OnceLock::new();
 
 fn port(at: usize) -> std::path::PathBuf {
     sysfs_root().join("sys/bus/usb/devices").join(PORTS[at])
@@ -135,7 +137,12 @@ impl Pair {
         let fixture = Fixture::new();
         *SYSFS_ROOT.lock() = Some(fixture.root().to_path_buf());
         plug_in_all();
-        let engine = Arc::new(fixture.routed_engine(AudioBackend::Pipewire));
+        let mut engine = fixture.routed_engine(AudioBackend::Pipewire);
+        if let Some(wait) = CLOSE_WAIT.get() {
+            let kept = Arc::get_mut(&mut engine.kept_capture);
+            kept.expect("nothing is open yet").close_wait = Some(*wait);
+        }
+        let engine = Arc::new(engine);
         engine.set_bus(cerastream_ipc::EventBus::new());
         READY_TRIAL_SPEC.lock().push((
             Arc::as_ptr(&engine) as usize,

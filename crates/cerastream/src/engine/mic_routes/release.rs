@@ -465,7 +465,7 @@ impl CaptureRelease {
     }
 
     /// `released` keeps the last references, so none is dropped under the lock.
-    pub(in crate::engine) fn forget(&self, released: &[gst::Element]) {
+    fn forget(&self, released: &[gst::Element]) {
         self.elements
             .lock()
             .retain(|held| !released.contains(&held.element));

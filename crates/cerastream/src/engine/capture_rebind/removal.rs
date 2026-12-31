@@ -72,10 +72,31 @@ struct Removal {
     flushing: std::sync::Once,
 }
 
+/// The ID and identity of each camera that an edit closes by itself, as one of a layout.
+type Closing = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 #[derive(Clone, Default)]
-pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>);
+pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>, Closing);
+
+/// One of them, until its edit is over. The release owner holds it from then on if it did not close.
+pub(super) struct ClosingCamera(Closing, (String, Option<String>));
+
+impl Drop for ClosingCamera {
+    fn drop(&mut self) {
+        let mut closing = self.0.lock();
+        if let Some(own) = closing.iter().position(|own| *own == self.1) {
+            closing.swap_remove(own);
+        }
+    }
+}
 
 impl Removals {
+    pub(super) fn closing(&self, id: &str, identity: &Option<String>) -> ClosingCamera {
+        let own = (id.to_owned(), identity.clone());
+        self.1.lock().push(own.clone());
+        ClosingCamera(self.1.clone(), own)
+    }
+
     pub(super) fn keep(&self, leg: Leg, identity: Option<String>) {
         self.0.lock().push(Arc::new(Removal {
             leg,
@@ -86,8 +107,9 @@ impl Removals {
         }));
     }
 
+    /// Whether `id` is being removed. No pass opens it until that is over, and that is no failed try.
     pub(in crate::engine) fn holds(&self, id: &str) -> bool {
-        self.0.lock().iter().any(|r| r.leg.id == id)
+        self.0.lock().iter().any(|r| r.leg.id == id) || self.1.lock().iter().any(|own| own.0 == id)
     }
 
     pub(super) fn service<T>(
@@ -250,15 +272,19 @@ impl Engine {
             self.capture_rebind_tick();
             let present = capture_video_devices(&self.device_registry_guard());
             let (present, _) = self.returning_cameras(present);
-            let returning = |r: &Arc<Removal>| {
-                present.iter().any(|d| {
-                    d.id == r.leg.id || r.identity.is_some() && stable_identity(d) == r.identity
-                })
+            let returning = |id: &str, identity: &Option<String>| {
+                let own =
+                    |d: &DiscoveredDevice| identity.is_some() && stable_identity(d) == *identity;
+                present.iter().any(|d| d.id == id || own(d))
             };
             let closing = {
                 let inner = self.inner.lock();
-                let session = inner.session.as_ref();
-                session.is_some_and(|s| s.picture.removals.0.lock().iter().any(returning))
+                let removals = inner.session.as_ref().map(|s| s.picture.removals.clone());
+                removals.is_some_and(|Removals(kept, closing)| {
+                    let mut kept = kept.lock().clone().into_iter();
+                    kept.any(|r| returning(&r.leg.id, &r.identity))
+                        || closing.lock().iter().any(|(id, own)| returning(id, own))
+                })
             };
             if !closing {
                 return;
