@@ -221,6 +221,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
+                edits.report(session);
                 // opened clears the old mark. Check the new attachment against
                 // the retained program route, not the tuple used for this open.
                 if !layout

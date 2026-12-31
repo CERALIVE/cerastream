@@ -688,6 +688,7 @@ type LegRealizer = dyn Fn(
     + Sync;
 
 pub(crate) struct Inner {
+    bus: Arc<OnceLock<EventBus>>,
     session: Option<Session>,
     reservations: start_attempt::Reservations,
     attempt_owner: Option<Arc<start_attempt::AttemptOwner>>,
@@ -913,6 +914,7 @@ impl Engine {
             platform,
             plan: PlatformPlan::new(platform),
             inner: Arc::new(Mutex::new(Inner {
+                bus: Arc::clone(&bus),
                 session: None,
                 reservations: start_attempt::Reservations::default(),
                 attempt_owner: None,
