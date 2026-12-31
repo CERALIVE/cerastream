@@ -214,7 +214,7 @@ impl Harness {
         gst::init().unwrap();
         let engine = super::engine_with(super::card);
         let mut audio: AudioConfig = serde_json::from_value(config).unwrap();
-        audio.codec = Some("opus".into());
+        audio.codec.get_or_insert_with(|| "opus".into());
         let pipeline = gst::Pipeline::new();
         let stop = PipelineStop(pipeline.clone());
         let mux = make("mpegtsmux");
@@ -618,6 +618,9 @@ fn add_video(pipeline: &gst::Pipeline, mux: &gst::Element) {
 }
 
 pub struct Capture(PathBuf);
+#[path = "startup.rs"]
+mod startup;
+
 impl Capture {
     pub fn assert_streams_and_av_origin(&self, count: usize) {
         let streams = self.probe("-show_streams");

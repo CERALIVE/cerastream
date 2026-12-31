@@ -41,6 +41,7 @@ mod graph;
 pub(super) mod levels;
 mod live;
 pub(super) mod rebind;
+mod startup;
 
 pub(super) use fence::{Fence, Opening};
 use graph::{CaptureOpen, Leg, MixGraph};
@@ -605,6 +606,23 @@ fn build_program_mix(
     let branch = resolve_network_audio_branch(Some(build.audio));
     for track in 1..=track_count {
         let mixer = named("audiomixer", &format!("a_mix_{track}"))?;
+        if build.backend == AudioBackend::Pipewire {
+            // The shared clock already ran during device open. Starting
+            // at zero can time out before the first pad supplies its PTS.
+            mixer
+                .set_property_from_str_checked("start-time-selection", "first")
+                .map_err(property_error)?;
+            if branch.encoder == "voaacenc"
+                && inputs.iter().any(|input| {
+                    input.tracks.contains(&track)
+                        && input.delay_ms.unwrap_or(0) == 0
+                        && !input.mute.unwrap_or(false)
+                        && !matches!(capture_key(input), AUDIO_SILENCE_INPUT_ID | "embedded")
+                })
+            {
+                startup::install(&source_pad(&mixer)?)?;
+            }
+        }
         // A live delay segment must not also release a hidden timestamp discontinuity.
         mixer
             .set_property_checked("discont-wait", 0u64)

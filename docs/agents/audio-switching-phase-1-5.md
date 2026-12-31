@@ -252,6 +252,10 @@ transaction (`engine/audio_mix/rebind.rs`):
 - **Clock.** The program's clock, and on PipeWire its start and base time, are fixed once
   when the mix is built, whatever its legs capture. An open on a running program reads
   them; a bridge on a program whose clock is not fixed is refused.
+- **Mix startup [EXISTS, host only].** PipeWire mixers start at the first input's
+  running time. Do not synthesize samples for time spent opening devices. See
+  [mix startup](../notes/audio-clock-characterization.md#pipewire-mix-startup)
+  for the bounded AAC startup rule. Never restart it on a live rebind.
 - **Swap.** The leg is relinked at an IDLE point of its old capture, never holding the
   graph lock across that wait. A joining capture is gated on its own tee pad until the
   overlapping mutes are armed, so no buffer reaches two feeds of one track and the

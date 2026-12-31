@@ -142,6 +142,21 @@ a mixed plugin and library, or a different link policy cannot be identified
 reliably this way. C2 checks native delivery and program latency. The four
 simulations do not qualify physical inputs.
 
+## PipeWire mix startup
+
+[EXISTS, host only] The program clock runs while devices open. Starting
+`audiomixer` at zero lets it send silence for that elapsed time before the
+first input arrives. A late first buffer can then reset the output timestamp
+without resetting the mixer's frame count. Start at the first input instead.
+Do not move the program clock or reset the track on a rebind.
+
+A device can also supply empty packets while it starts. For a PipeWire AAC
+track with an unmuted device at zero input delay, omit up to 100 ms of
+initial all-zero stereo frames before encoding. Keep the first nonzero
+frame in either channel at its original sample time. After that frame or
+the limit, pass all silence through. A silent track must never wait for
+sound indefinitely. The AAC encoder's own padding is separate.
+
 ## Switching between a device and silence [EXISTS, host only]
 
 The two legs share a clock but start their packets at different times.
