@@ -2,8 +2,6 @@
 
 use std::sync::OnceLock;
 
-use gstreamer_audio as gst_audio;
-
 use super::*;
 
 #[cfg(test)]
@@ -55,45 +53,4 @@ impl CaptureEnd {
         }
         false
     }
-}
-
-/// Joins the legs without a seam in the encoded track. They start their buffers at different
-/// moments, so the first ones after a switch reach back into what the other leg already sent:
-/// cut that off. The switch also repeats its segment then, and for each one an encoder pads the
-/// packet it is filling: a segment that the next element has goes no further.
-pub(super) fn join_legs(output: &gst::Pad) {
-    output.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |pad, info| {
-        let Some(gst::EventView::Segment(next)) = info.event().map(|event| event.view()) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let peer = pad.peer();
-        let known = peer.and_then(|peer| peer.sticky_event::<gst::event::Segment>(0));
-        if known.is_none_or(|known| known.segment() != next.segment()) {
-            return gst::PadProbeReturn::Ok;
-        }
-        // One that is only dropped counts as not received, and comes again before each buffer.
-        info.take_event();
-        gst::PadProbeReturn::Handled
-    });
-    let sent = Mutex::new((gst::FormattedSegment::<gst::ClockTime>::new(), false));
-    output.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        let Some(buffer) = info.buffer_mut() else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let (rest, joining) = &mut *sent.lock();
-        *joining |= buffer.flags().contains(gst::BufferFlags::DISCONT);
-        if *joining {
-            // Both legs are normalized to interleaved S16LE stereo at 48 kHz.
-            let cut = gst_audio::audio_buffer_clip(buffer.clone(), rest.upcast_ref(), 48_000, 4);
-            let Some(cut) = cut else {
-                return gst::PadProbeReturn::Drop;
-            };
-            *buffer = cut;
-            *joining = false;
-        }
-        if let Some(end) = buffer.pts().zip(buffer.duration()).map(|(pts, d)| pts + d) {
-            rest.set_start(end);
-        }
-        gst::PadProbeReturn::Ok
-    });
 }

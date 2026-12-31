@@ -48,7 +48,7 @@ use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
 use lend::close_capture;
-use loss::{join_legs, CaptureEnd};
+use loss::CaptureEnd;
 pub(super) use preflight::probe_program_audio;
 pub(super) use preflight::probe_verified_audio;
 pub(crate) use preflight::{audio_device_unavailable, can_reprobe, resolve_selected_audio};
@@ -867,9 +867,7 @@ pub(super) fn build_device_audio_source(
     container
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
-    if let Some(output) = switch.static_pad("src") {
-        join_legs(&output);
-    }
+    splice::install(&switch)?;
 
     let capture_end = Arc::<CaptureEnd>::default();
     let source_spec = program_audio_source_spec(device.backend(), device.target());
@@ -943,7 +941,6 @@ pub(super) fn build_device_audio_source(
     let (silence_head, silence_pad) = build_audio_leg_chain(container, &switch, 1)?;
     link(&silence, &silence_head)?;
 
-    splice::install(&switch)?;
     switch
         .set_property_checked(
             "active-pad",
