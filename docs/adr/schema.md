@@ -1481,6 +1481,10 @@ consumer can detect frame advancement across two consecutive reads (a flat count
 within the freshness window ⇒ the encode has stalled even while the process is
 alive).
 
+When a live camera drops out or rejoins, the engine sends the full `status`
+without waiting for the heartbeat. A failed retry is not another loss.
+Two reports close together can have the same `frames_emitted` value.
+
 ```ts
 export const activeEncodeSchema = z.object({
   picture_shape: z.enum(["widescreen", "vertical", "match-feed"]).optional(),

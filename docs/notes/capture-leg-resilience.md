@@ -968,6 +968,11 @@ status (`capture_state.rs`) reports `state: standby`, `standby_since_ms`,
 no `active_source` and the degraded roster. While an attached spare warms,
 neither Apply nor rollback can use black as proof of its video.
 
+The engine sends one full program status for the camera changes it handles
+together. It reports the new selection before closing the old camera and
+before probing for a replacement. A successful rejoin sends a fresh status.
+Repeated errors for the same lost camera leave the two-second heartbeat alone.
+
 ### Bitrate floor
 
 A black frame encodes to almost nothing, and a balancer that sees an empty send

@@ -953,6 +953,22 @@ async fn camera_loss_and_return_publish_full_status_without_a_heartbeat() {
     *engine.device_registry_guard() = registry(vec![last]);
     engine.capture_rebind_tick();
     expect_status(&mut rx, "last", CaptureState::Degraded).await;
+
+    // On a running graph the bus wakes the router for a specific camera open.
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let graph = &session.picture.graph;
+        for leg in &session.legs {
+            let open = graph.register(&leg.sink_pad, &leg.elements, false).unwrap();
+            if leg.id == "last" {
+                assert!(graph.loss(open, "disconnected".into()));
+            }
+        }
+    }
+    router.dispatch_losses();
+    router.dispatch_losses();
+    expect_status(&mut rx, "standby", CaptureState::Standby).await;
     teardown_live_session(&engine);
 }
 

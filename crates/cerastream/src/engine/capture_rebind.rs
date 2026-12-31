@@ -238,6 +238,9 @@ impl Session {
                 && layout.incoming.as_ref().is_some_and(|new| new.placed)
         });
         edits.remove(self, id, !replaced);
+        if !self.cameras.is_lost(id) {
+            edits.report(self);
+        }
         self.cameras.lose(id);
     }
 
@@ -957,6 +960,9 @@ impl Session {
         // The admitted camera cut, not the number of degraded inputs, owns
         // the clock and clamp. A refused rejoin leaves both intact.
         if self.rebind.is_some() {
+            if self.active != id {
+                edits.report(self);
+            }
             if id == STANDBY_LEG_ID {
                 self.record_standby();
             } else if self.active == STANDBY_LEG_ID {
