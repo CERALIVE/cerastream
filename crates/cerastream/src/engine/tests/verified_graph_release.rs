@@ -60,6 +60,139 @@ mod imp {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_mic_close_after_verified_removal_only_fences_that_reader() {
+    let fixture = Fixture::new();
+    let (engine, _) = test_engine(&fixture, AudioBackend::Alsa);
+    fixture.add_second_card(&engine);
+    let (closing, entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    let reader = gated_tone(CloseGate {
+        entered: closing,
+        resume: blocked,
+    });
+    let program = reader.clone();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    fixture.open_with(&engine, move |_| {
+        Ok(if count.fetch_add(1, Ordering::Relaxed) == 1 {
+            program.clone()
+        } else {
+            tone()
+        })
+    });
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    let audio = json!({"device":"hw:CARD=Mic4","codec":"opus"});
+    started(&launch(&mut peer, audio.clone(), FIRST).await);
+    let (branch, pipeline) = {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        (session.audio.clone().unwrap(), session.pipeline.clone())
+    };
+    assert!(reader.has_as_ancestor(&pipeline));
+    {
+        let mut branch = branch.lock();
+        branch.select(crate::audio::AudioLeg::Silence).unwrap();
+        assert!(branch.rebuild().is_err());
+    }
+    entered.await.unwrap();
+    assert!(!reader.has_as_ancestor(&pipeline));
+    drop(branch);
+    drop(pipeline);
+    timeout(Duration::from_secs(2), stop(&mut peer))
+        .await
+        .expect("Stop waited for a removed reader");
+    let refused = launch(&mut peer, audio.clone(), FIRST).await;
+    assert_eq!(
+        refused["error"]["message"],
+        "invalid params: audio-device-unavailable: ALSA capture device 'hw:CARD=Mic4' is busy or unavailable",
+        "{refused}"
+    );
+    assert_eq!(opens.load(Ordering::Relaxed), 2);
+    let other = json!({"device":"hw:CARD=Mic5","codec":"opus"});
+    started(&launch(&mut peer, other, SECOND).await);
+    resume.send(()).unwrap();
+    engine.kept_capture.workers_finished();
+    assert_eq!(reader.current_state(), gst::State::Null);
+    stop(&mut peer).await;
+    started(&launch(&mut peer, audio, FIRST).await);
+    stop(&mut peer).await;
+}
+
+#[test]
+fn pending_mic_close_after_quiet_pipewire_replacement_blocks_live_retry() {
+    use crate::engine::audio::{
+        build_device_audio_source, AudioSafety, InitialAudio, ResolvedAudioDevice,
+    };
+    use cerastream_core::sources::{
+        DeviceRegistry, DiscoveredDevice, NullSink, PipeWireNodeIdentity,
+    };
+
+    gst::init().unwrap();
+    let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
+    let now = std::time::Instant::now();
+    registry.observe_added(
+        DiscoveredDevice::audio("mic", "mic").with_pipewire_node(PipeWireNodeIdentity {
+            node_name: Some("node".into()),
+            alsa_card_id: Some("mic".into()),
+            ..Default::default()
+        }),
+        now,
+    );
+    registry.flush(now);
+    let kept = Arc::new(crate::engine::mic_routes::CaptureRelease::default());
+    let safety = AudioSafety {
+        kept: Some(kept.clone()),
+        cancel: None,
+    };
+    let backend = AudioBackend::Pipewire;
+    let device = ResolvedAudioDevice::new(backend, "mic", "node").with_safety(safety.clone());
+    let (closing, mut entered) = oneshot::channel();
+    let (resume, blocked) = mpsc::channel();
+    let quiet = gated_tone(CloseGate {
+        entered: closing,
+        resume: blocked,
+    });
+    quiet
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let pipeline = gst::Pipeline::new();
+    let mut branch = build_device_audio_source(
+        &pipeline,
+        "mic",
+        &device,
+        Arc::new(move |_| {
+            Ok(if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                quiet.clone()
+            } else {
+                tone()
+            })
+        }),
+        InitialAudio::Required,
+        "quiet-retry",
+    )
+    .unwrap();
+    branch.end_capture_bridge();
+    assert!(!branch.observed_healthy(&registry));
+    assert!(branch.device_present(&registry));
+    branch.select(crate::audio::AudioLeg::Silence).unwrap();
+    assert!(branch.rebuild().is_err());
+    entered.try_recv().unwrap();
+    assert!(safety.available(backend, "other", "peer"));
+    let retry = branch.rebuild();
+    assert_eq!(opens.load(Ordering::Relaxed), 2, "reopened while closing");
+    assert!(retry.is_err());
+    resume.send(()).unwrap();
+    kept.workers_finished();
+    branch.rebuild().unwrap();
+    assert_eq!(opens.load(Ordering::Relaxed), 3);
+}
+
 /// G11: a real native release failure (the verified capture refuses NULL, so
 /// its release reports `Unreleased`) is recorded as a quarantined end, and the
 /// slot stays fenced.
