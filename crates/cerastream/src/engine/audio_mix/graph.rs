@@ -263,7 +263,7 @@ impl CaptureOpen<'_> {
         let microphone = key != "embedded" && key != AUDIO_SILENCE_INPUT_ID;
         if !microphone
             || self.bound.is_some()
-            || !self.safety.allows_silence(self.origin, self.backend)
+            || !self.safety.allows_silence(self.origin, self.backend, key)
         {
             return opened;
         }
@@ -361,7 +361,7 @@ impl CaptureOpen<'_> {
         registry: &std::sync::Mutex<DeviceRegistry>,
         lost: bool,
     ) -> Result<ProgramAudioBranch, EngineError> {
-        self.safety.admit()?;
+        self.safety.admit_device(self.backend, device, device)?;
         if let Some(bound) = self.bound {
             let (resolved, source, initially_lost) =
                 bound.source(self.backend, device, self.origin, lost)?;

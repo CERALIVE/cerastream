@@ -684,7 +684,7 @@ fn run_capture_probe(
         return Err(release_unconfirmed(owner));
     };
     let until = end.map_or(probe_end, |end| end.min(probe_end));
-    let settled = owner.settle_probe(until, cancelled);
+    let settled = owner.settle_probe(&pipeline, until, cancelled);
     owner.admit()?;
     if cancelled() {
         return Err(EngineError::StartCancelled);

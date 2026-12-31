@@ -670,7 +670,7 @@ impl Engine {
     /// or on a row this session knows by its stable identity, is not confirmed
     /// closed. Every camera open asks this first.
     pub(super) fn camera_held(&self, device: &DiscoveredDevice) -> bool {
-        self.kept_capture.holds(&self.release_keys(device))
+        self.kept_capture.camera_limit() || self.kept_capture.holds(&self.release_keys(device))
     }
 
     /// For discovery admission and `list-devices`: the release owner still keeps
@@ -686,6 +686,7 @@ impl Engine {
 
     fn release_keys(&self, device: &DiscoveredDevice) -> CameraKeys {
         let mut ids = vec![device.id.clone()];
+        ids.extend(device.path.iter().cloned());
         let identity = stable_identity(device);
         if let Some(identity) = &identity {
             let inner = self.inner.lock();

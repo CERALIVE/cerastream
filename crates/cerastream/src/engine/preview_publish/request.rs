@@ -21,6 +21,7 @@ pub(crate) struct IdleKey {
 }
 
 pub(crate) struct IdlePlanner {
+    pub(in crate::engine) kept: Arc<crate::engine::mic_routes::CaptureRelease>,
     pub registry: Arc<std::sync::Mutex<DeviceRegistry>>,
     pub platform: PlatformPlan,
     pub publisher: broadcast::Sender<PreviewEvent>,
@@ -51,6 +52,16 @@ impl IdlePlanner {
         let mut cameras = beside_closed(cameras, &[], &closed, |_| false);
         keep_name(&mut cameras, id);
         let device = select_idle_device(&cameras, id)?;
+        if self.kept.camera_limit()
+            || self.kept.holds(&crate::engine::mic_routes::CameraKeys {
+                ids: std::iter::once(device.id.clone())
+                    .chain(device.path.clone())
+                    .collect(),
+                identity: cerastream_core::sources::stable_identity(device),
+            })
+        {
+            return Err(PreviewSourceFailure::DeviceBusy);
+        }
         if crate::engine::held_devices::attachment_moved(device) {
             return Err(SourceUnavailable);
         }

@@ -208,7 +208,20 @@ impl Engine {
                 return true;
             }
         }
-        self.preview_leg.held_device().is_some()
+        if self.preview_leg.held_device().is_some() {
+            return true;
+        }
+        if !self.kept_capture.camera_pending() {
+            return false;
+        }
+        // Without a receiver row the fallback alias can name a held node.
+        let receiver = self
+            .device_registry_guard()
+            .list()
+            .into_iter()
+            .find(|device| device_capture_kind(device) == CaptureDeviceKind::Hdmi)
+            .cloned();
+        receiver.is_none_or(|device| self.camera_held(&device))
     }
 
     fn hdmirx_node(&self) -> Option<String> {

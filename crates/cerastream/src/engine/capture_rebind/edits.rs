@@ -33,6 +33,7 @@ enum Edit {
     Remove {
         _admitted: Opening,
         pipeline: gst::Pipeline,
+        identity: Option<String>,
         leg: Leg,
         unlink: bool,
         target: Option<CaptureLegTarget>,
@@ -83,6 +84,7 @@ impl CameraEdits {
                 Edit::Remove {
                     _admitted,
                     pipeline,
+                    identity,
                     leg,
                     unlink,
                     target,
@@ -104,7 +106,9 @@ impl CameraEdits {
                         };
                         admitted += 1;
                         if let Some(kept) = kept {
-                            kept.close(element);
+                            if !kept.close(element) {
+                                kept.identify(element, &identity);
+                            }
                         } else if element.set_state(gst::State::Null).is_err() {
                             cerastream_core::jlog!(Error, "lost camera refused NULL: {}", leg.id);
                             break;
@@ -212,6 +216,7 @@ impl CameraEdits {
         self.0.push(Edit::Remove {
             _admitted: admitted,
             pipeline: session.pipeline.clone(),
+            identity: session.cameras.identity(id),
             leg: session.legs.remove(pos),
             unlink,
             target: session.capture_targets.get(id).cloned(),

@@ -182,7 +182,9 @@ fn observe_gop_for_output(
         // A slow close re-encodes, as a Start did before this probe, once the camera
         // is free for it; a camera still held after that is the Start's real failure.
         return match owner {
-            Some(owner) if owner.settle(owner.deadline(GOP_PROBE_MAX)) => {
+            Some(owner)
+                if owner.settle_probe(pipeline, owner.deadline(GOP_PROBE_MAX), &|| false) =>
+            {
                 Ok(GopProbe::ReleaseLate { duration_ms })
             }
             _ => Err(release_unconfirmed(owner)),

@@ -112,7 +112,7 @@ impl Engine {
             if let Some(graph) = &owner {
                 graph.forget(&leg.sink_pad);
             }
-            discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+            discard_realized_leg(job, Some(leg), &self.kept_capture);
         };
         if let Some(graph) = &owner {
             if let Err(error) = graph.register(&leg.sink_pad, &leg.elements, true) {
@@ -195,7 +195,7 @@ impl Engine {
                 graph.forget(&l.sink_pad);
             }
             drop(inner);
-            discard_realized_leg(&job.pipeline, &job.target, leg, &self.kept_capture);
+            discard_realized_leg(job, leg, &self.kept_capture);
             return notices;
         }
         let layout = inner
@@ -241,7 +241,7 @@ impl Engine {
                     graph.forget(&leg.sink_pad);
                 }
                 drop(inner);
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                discard_realized_leg(job, Some(leg), &self.kept_capture);
             }
         }
         notices
@@ -814,21 +814,19 @@ impl RebindJob {
 /// Undo a leg realized for a session that is no longer live: back to NULL, its
 /// switch pad released, out of the pipeline. Without this a stale probe would
 /// leave orphaned elements running inside a graph nobody is reading.
-fn discard_realized_leg(
-    pipeline: &gst::Pipeline,
-    target: &CaptureLegTarget,
-    leg: Option<RealizedCaptureLeg>,
-    kept: &CaptureRelease,
-) {
+fn discard_realized_leg(job: &RebindJob, leg: Option<RealizedCaptureLeg>, kept: &CaptureRelease) {
     let Some(leg) = leg else {
         return;
     };
     if let Some(peer) = leg.sink_pad.peer() {
         let _ = peer.unlink(&leg.sink_pad);
     }
-    target.release_pad(&leg.sink_pad);
+    job.target.release_pad(&leg.sink_pad);
+    let identity = cerastream_core::sources::stable_identity(&job.device);
     for element in &leg.elements {
-        kept.close(element);
-        let _ = pipeline.remove(element);
+        if !kept.close(element) {
+            kept.identify(element, &identity);
+        }
+        let _ = job.pipeline.remove(element);
     }
 }

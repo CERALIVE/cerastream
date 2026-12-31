@@ -965,7 +965,7 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                safety.admit()?;
+                safety.admit_device(backend, &device, &device)?;
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
@@ -992,7 +992,11 @@ impl Engine {
                         });
                     safety.admit()?;
                     let initial = if missing {
-                        if !safety.allows_silence(origin, backend) {
+                        if !safety.allows_silence(
+                            origin,
+                            backend,
+                            selected.as_ref().map_or(&device, |(d, _)| d.target()),
+                        ) {
                             return Err(audio_device_unavailable(backend, &device));
                         }
                         InitialAudio::Lost

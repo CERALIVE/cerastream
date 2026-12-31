@@ -116,6 +116,11 @@ impl Engine {
         attempt: Option<(&StartAttemptId, StartConnection)>,
     ) -> Result<(LifecycleGuard<'_>, Picks), EngineError> {
         let stops = self.inner.lock().untargeted_stops;
+        if self.kept_capture.recovering() {
+            return Err(EngineError::Internal(
+                "device release overdue; waiting for service recovery".into(),
+            ));
+        }
         // The wait can outlast the record of a camera that was closed just before.
         let (mut picks, before) = self.picks(params);
         let custody = if picks.iter().all(|pick| pick.listed) {
@@ -158,10 +163,15 @@ impl Engine {
             check()?;
             custody
         };
-        // Its checks and its preview handoff close cameras that no stream has yet.
         let closed = Closed::since(before, &self.present_devices());
         {
             let mut inner = self.inner.lock();
+            // Serialize with a watchdog sample that began just before custody.
+            if self.kept_capture.recovering() {
+                return Err(EngineError::Internal(
+                    "device release overdue; waiting for service recovery".into(),
+                ));
+            }
             inner.start_picks = picks;
             *inner.closed.lock() = closed.clone();
         }
