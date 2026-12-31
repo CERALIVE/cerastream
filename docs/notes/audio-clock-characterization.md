@@ -134,13 +134,16 @@ a mixed plugin and library, or a different link policy cannot be identified
 reliably this way. C2 checks native delivery and program latency. The four
 simulations do not qualify physical inputs.
 
-## Switching between a PipeWire device and silence [EXISTS, host only]
+## Switching between a device and silence [EXISTS, host only]
 
 The two legs share a clock but start their packets at different times.
 `fallbackswitch` compares packet starts. A packet can start after the last
-one started but before it ended. On the switch output, discard frames
-already covered by the previous leg and keep the rest at the original end
-time. Never move later packets to hide a gap.
+one started but before it ended. On both ALSA and PipeWire, discard frames
+already covered by the previous leg. A 1,024-frame silence packet can cover
+a whole 480-frame ALSA packet and part of the next one. In the other
+direction, the first silence packet can start late. At a switch only,
+prepend zero samples for a gap of at most 1,024 frames. Keep the original
+end time, later capture timestamps and longer gaps.
 
 These are two inputs to one program stream. Repeating the same time segment
 at a switch makes the AAC encoder drain a partial frame. Keep that segment
@@ -148,8 +151,9 @@ across selections and clear the discontinuity on a repaired join. A flush
 starts a new timeline.
 
 The switch regression runs the real selector and AAC encoder with simulated
-capture stamps. It checks PCM boundaries, frame counts and AAC timestamps
-through two round trips. On hardware, measure the PCM **at the encoder
+capture stamps, including a replay of the Orange Pi ALSA packet sizes and
+timing with drift correction. It checks PCM boundaries, frame counts and
+AAC timestamps through two round trips. On hardware, measure the PCM **at the encoder
 input**, not just at the capture source. With 48 kHz AAC, each 1,024-frame
 packet should advance by 1,920 ticks on the 90 kHz transport clock.
 

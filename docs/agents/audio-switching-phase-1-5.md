@@ -165,12 +165,13 @@ hand-over [EXISTS; host virtual source and synthetic PCM only]. Capture streams,
 including the meter, join `pipewire.dummy`; physical drift qualification remains
 separate.
 
-**PipeWire device and silence [EXISTS; host tests only].**
+**ALSA or PipeWire device and silence [EXISTS; host tests only].**
 `engine/audio/splice.rs` keeps one timestamp sequence after each device's
 switch, before the single program encoder or the mix tee. Trim overlapping
-PCM by whole stereo frames. Preserve real gaps and the next capture stamp.
+PCM by whole stereo frames. At a switch, fill at most one silence packet
+of uncovered time. Preserve longer gaps and the next capture stamp.
 Do not restart the encoder's segment on every selection. See the
-[switch check](../notes/audio-clock-characterization.md#switching-between-a-pipewire-device-and-silence-exists-host-only).
+[switch check](../notes/audio-clock-characterization.md#switching-between-a-device-and-silence-exists-host-only).
 
 **Program AAC timing [EXISTS; host tests only].**
 Use `make_audio_encode_pair` for every encoded program track, including

@@ -944,9 +944,7 @@ pub(super) fn build_device_audio_source(
     let (silence_head, silence_pad) = build_audio_leg_chain(container, &switch, 1)?;
     link(&silence, &silence_head)?;
 
-    if device.backend() == AudioBackend::Pipewire {
-        splice::install(&switch)?;
-    }
+    splice::install(&switch)?;
     switch
         .set_property_checked(
             "active-pad",
