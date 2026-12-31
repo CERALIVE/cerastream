@@ -4,6 +4,7 @@
 use super::*;
 use crate::engine::capture::hdmirx::node::SourceChanges;
 use crate::engine::encode::VIDEO_COMPOSITOR_NAME;
+use cerastream_ipc::error::{CaptureCause, EngineError};
 use cerastream_ipc::events::SuspensionKind;
 
 /// One picture at 30 fps and one packet of sound, in ticks of the 90 kHz clock.
@@ -527,6 +528,25 @@ async fn a_new_graph_after_a_compositor_error_that_gets_no_picture_still_waits_f
     is_black_until_the_inset_sends(pair, 2).await;
 }
 
+/// The same, but the compositor fails while both cameras are on air. So nothing waits for the pair yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compositor_error_before_any_cover_still_waits_for_the_pair() {
+    if !draws_alone() {
+        return;
+    }
+    let pair = Pair::start(MAIN).await;
+    pair.plays(SECOND).await;
+    // The compositor of this test still works after its error, and may show the inset until the new graph.
+    camera_pictures::expect(vec![(1, Look::one(SECOND)), (2, Look::BLACK)]);
+    OPENED.lock().clear();
+    falls_silent_at(2);
+    // The layout closes its main camera then, though that one is all right.
+    pair.has_a_compositor_error().await;
+    assert!(!pair.tells().1, "nothing waits yet");
+    pair.leaves_the_list(MAIN, vec![row(SECOND), microphone()]);
+    is_black_until_the_inset_sends(pair, 2).await;
+}
+
 /// A setting is changed while the inset fills the picture. That takes a new graph, and if it is refused the
 /// inset is on air again. The pair comes back in both cases.
 async fn is_changed(refused: bool) {
@@ -772,4 +792,66 @@ async fn stop_ends_the_cover_while_the_main_camera_is_opened() {
     if draws_alone() {
         stops(true).await;
     }
+}
+
+/// The driver of the lost main camera does not let go of it, however long the inset covers and though the
+/// camera is plugged in again. That keeps only this camera from the next stream, and neither Stop nor Start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_cover_over_a_camera_that_never_closed_holds_neither_stop_nor_start() {
+    if !draws_alone() {
+        return;
+    }
+    let mut pair = Pair::start(MAIN).await;
+    let (let_go, hangs) = std::sync::mpsc::channel::<()>();
+    let hang = Box::new(move || {
+        let _ = hangs.recv();
+    });
+    AT_CLOSE.lock().push((CAMERAS[MAIN].0.into(), hang));
+    pair.is_covered().await;
+    plug_in_all();
+    pair.lists(vec![row(MAIN), row(SECOND), microphone()]);
+    assert_eq!(pair.goes_on().await, 0, "the inset stays on air");
+    assert_eq!(pair.tells().0, CAMERAS[SECOND].0);
+    let mut saved = serde_json::to_value(pair.settings()).unwrap();
+
+    let ended = pair.engine.stop(None).await;
+    ended.expect("Stop ends without the lost camera");
+    assert!(pair.engine.camera_held(&row(MAIN)));
+    assert!(!pair.engine.camera_held(&row(SECOND)));
+    let long_after = pair.engine.now_ms() + 26_000;
+    assert!(pair.engine.watchdog_healthy_at(long_after));
+
+    pair.receiver = Receiver::listen();
+    saved["srt"]["port"] = json!(pair.receiver.port);
+    let start = |set: &Value| {
+        let set = serde_json::from_value(set.clone()).unwrap();
+        pair.engine.start(set)
+    };
+    let refused = start(&saved).await.unwrap_err();
+    let EngineError::CaptureUnavailable { capture_causes, .. } = &refused else {
+        panic!("{refused}");
+    };
+    let causes = capture_causes.iter().map(|own| (&*own.device, own.cause));
+    assert_eq!(
+        causes.collect::<Vec<_>>(),
+        [(CAMERAS[MAIN].0, CaptureCause::DeviceBusy)]
+    );
+
+    let alone = json!({
+        "pipeline": "usb_mjpeg", "input_mode": "mjpeg", "framerate": 60,
+        "input_id": CAMERAS[SECOND].0, "composition": null,
+    });
+    saved
+        .as_object_mut()
+        .unwrap()
+        .extend(alone.as_object().unwrap().clone());
+    camera_pictures::expect_anew(vec![(1, Look::one(SECOND))]);
+    start(&saved).await.unwrap();
+    camera_pictures::arrives(Look::one(SECOND)).await.unwrap();
+    assert_eq!(opened(MAIN), 0, "it was never opened twice");
+
+    let_go.send(()).unwrap();
+    pair.engine.kept_capture.workers_finished();
+    assert!(!pair.engine.camera_held(&row(MAIN)), "it is free again");
+    pair.engine.stop(None).await.unwrap();
 }

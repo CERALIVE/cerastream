@@ -40,6 +40,9 @@ static GONE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new(
 /// What happens as a camera is opened for the given time from now on.
 type AtOpen = (String, usize, Box<dyn FnOnce() + Send>);
 static AT_OPEN: parking_lot::Mutex<Vec<AtOpen>> = parking_lot::Mutex::new(Vec::new());
+/// What happens as a camera is closed the next time.
+type AtClose = (String, Box<dyn FnOnce() + Send>);
+static AT_CLOSE: parking_lot::Mutex<Vec<AtClose>> = parking_lot::Mutex::new(Vec::new());
 /// Every open of a camera, for a check or for the program.
 static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 /// The cameras that send nothing, also the one that is open.
@@ -74,6 +77,18 @@ pub(super) fn opens(id: &str) -> bool {
         happens();
     }
     !GONE.lock().iter().any(|own| own == id)
+}
+
+/// The engine closes the camera `id`.
+pub(super) fn closes(id: &str) {
+    let due = {
+        let mut waiting = AT_CLOSE.lock();
+        let own = waiting.iter().position(|(own, _)| own == id);
+        own.map(|at| waiting.remove(at).1)
+    };
+    if let Some(happens) = due {
+        happens();
+    }
 }
 
 pub(super) fn rate_of(id: &str) -> u32 {

@@ -143,6 +143,11 @@ mod uvc {
             {
                 return Err(gst::StateChangeError);
             }
+            if step == gst::StateChange::ReadyToNull {
+                if let Some(id) = capture_leg_id_from_element_name(&self.obj().name()) {
+                    closes(id);
+                }
+            }
             self.parent_change_state(step)
         }
     }

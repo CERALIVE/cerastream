@@ -132,7 +132,8 @@ Releasing `sink_1` on
 secondary loss leaves the compositor on its primary-only passthrough behavior, and
 the same bounded rejoin loop restores that exact leg.
 
-**A lost primary is covered in the same graph (2026-12-30, host tests only).** With
+**A lost primary is covered in the same graph (2026-12-30, host tests and two ROCK 5B+
+recordings of 2026-12-31: three losses and two returns, each on the next picture).** With
 `inset-alone`, `rgacompositor` fills the picture with `sink_1` while `sink_0` has no
 picture, or opacity 0. The engine looks for that property by name when it builds the
 layout, never by version. On a loss it releases `sink_0` and closes the camera
