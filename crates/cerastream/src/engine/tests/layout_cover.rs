@@ -749,6 +749,25 @@ async fn a_60_fps_camera_on_the_number_of_the_lost_main_one_leads_the_pair() {
     }
 }
 
+/// A 30 fps camera covers in a 60 fps stream. Each of its pictures is sent twice, and none is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slower_cover_sends_a_picture_at_every_step_of_the_stream() {
+    if !isolated() {
+        return;
+    }
+    let mut pair = Pair::start_with(SECOND, json!({"framerate": 60})).await;
+    camera_pictures::expect(vec![(1, Look::one(MAIN))]);
+    pair.unplug(SECOND, vec![row(MAIN), microphone()]);
+    pair.is_down().await;
+    assert_eq!(pair.goes_on().await, 1, "one graph for the cover");
+    camera_pictures::arrives(Look::one(MAIN)).await.unwrap();
+    pair.receiver.expect_program(&pair.engine);
+    let mark = pair.receiver.mark();
+    pair.receiver.expect_pictures(mark, 40);
+    pair.receiver.expect_even_steps(mark, [1500, 1800]);
+    pair.engine.stop(None).await.unwrap();
+}
+
 /// A change is refused while the inset covers in a graph of its own. The black is as brief as in
 /// [`in_graph`], where the same limit holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

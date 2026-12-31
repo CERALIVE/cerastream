@@ -10,6 +10,9 @@ buffer waiting inside the selector can prove the next choice. When a
 camera returns, a queued raw frame at or before the last admitted running
 time cannot replace black at that same instant. Wait for an advancing
 frame before counting it. Do not fill gaps or retime the other tracks.
+Repeats that the rate converter makes for a slower camera pass once a
+picture of that open has passed, so the output keeps its frame rate. They
+are never counted and prove nothing.
 
 **Cameras opened through a node [EXISTS, host tests only].** `/dev/videoN`
 names whichever camera has it at that moment. After the transport connects,

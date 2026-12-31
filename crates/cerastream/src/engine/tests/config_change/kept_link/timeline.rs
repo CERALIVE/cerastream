@@ -73,6 +73,11 @@ impl Receiver {
         self.got.0.lock().bytes.len()
     }
 
+    /// It gets that many pictures after `mark`.
+    pub(in crate::engine) fn expect_pictures(&self, mark: usize, count: usize) {
+        assert!(self.wait(|got| times(&got.bytes[mark..]).video.len() >= count));
+    }
+
     /// Since `mark` every picture and every sound packet came one step of that kind after the last, in
     /// ticks of the 90 kHz clock.
     pub(in crate::engine) fn expect_even_steps(&self, mark: usize, steps: [u64; 2]) {
