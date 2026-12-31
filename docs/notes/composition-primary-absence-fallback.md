@@ -1,5 +1,10 @@
 # Composition has no primary-absent operating mode [RESOLVED 2026-09-23 — host-verified, board row OWED (todo 17: no board access this execution)]
 
+**Superseded in part, 2026-12-30.** A compositor with `inset-alone` fills the picture
+with the inset in the running graph
+([rules](../agents/rk3588-composition-is-a-distinct-session-mode.md)). The suspend below
+stays for older compositors and for errors of the compositor itself.
+
 **Status:** RESOLVED by the capture-failover-resilience effort, 2026-09-23,
 with a dated supersession recorded the SAME day at todo 17. The gap this note
 recorded on 2026-09-19 is implemented as a timed suspend to secondary-only

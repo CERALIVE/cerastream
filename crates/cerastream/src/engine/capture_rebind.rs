@@ -32,7 +32,7 @@ use super::capture_resilience::{
     plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, CaptureLegOutcome,
     CaptureStartPlan, LegReadiness, OwnedCaptureLegBuild, StartOrigin,
 };
-use super::composition::{op, JobCustody};
+use super::composition::{op, Cover, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
     attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
@@ -109,6 +109,7 @@ pub(super) static REJOIN_SPEC: parking_lot::Mutex<
     Vec<(gst::Pipeline, cerastream_core::graph::GraphSpec)>,
 > = parking_lot::Mutex::new(Vec::new());
 
+pub(super) mod cover;
 mod edits;
 mod removal;
 pub(super) use removal::{close_off_air, idle, Removals};
@@ -304,29 +305,25 @@ impl Session {
     /// as torn down. Surfacing the error instead left it in exactly the untracked
     /// limbo this module exists to abolish.
     ///
-    /// This is the ONLY primary-loss handler: both a genuine compositor-origin
-    /// refusal and an attributed primary-leg bus error/vanish take this path
-    /// and latch [`CompositionSession::mark_down`], so [`Self::resume_composition`]
-    /// always rebuilds the flushed secondary pad on rejoin. Composition
-    /// primary-loss continuity beyond this raw latch (a black in-graph floor,
-    /// or an internal suspend to the secondary alone) is
-    /// `engine/composition_suspend.rs`'s job, keyed off `mark_down`'s
-    /// timestamp — see that module's doc comment.
+    /// A primary that is lost itself comes here only if the inset cannot cover for it in this graph
+    /// ([`Self::lose_main`]). A refusal of the compositor always does. It latches
+    /// [`CompositionSession::mark_down`], so [`Self::resume_composition`] rebuilds the flushed
+    /// secondary pad on rejoin. What follows is `engine/composition_suspend.rs`'s job, keyed off
+    /// `mark_down`'s timestamp.
     fn fault_composition(&mut self, reason: &str, edits: &mut CameraEdits) -> Option<Event> {
         let primary = self.composition.as_mut().map(|composition| {
             composition.mark_down();
             composition.primary_input_id.clone()
         })?;
+        if self.covering() {
+            self.set_cover(Cover::Over);
+        }
         self.plan_degrade(&primary, edits);
-        Some(capture_degraded_notice(
-            &primary,
-            &format!("composition primary lost: {reason}"),
-            None,
-        ))
+        Some(cover::main_lost_notice(&primary, reason))
     }
 
-    /// The composition primary, known as `route_id`, rejoined: clear the latch and queue the
-    /// secondary for rebuild.
+    /// The composition primary, known as `route_id`, rejoined after a fault: clear the latch and queue the
+    /// secondary for rebuild. Behind a cover there is no latch, and the secondary goes on.
     ///
     /// The secondary is rebuilt even though it never failed. Its aggregator pad is
     /// still latched at `NOT_NEGOTIATED` — only a freshly requested pad or a
@@ -518,6 +515,9 @@ impl Engine {
                     .map(|job| job.next::<op::Attach>("rejoin-attach"))
                     .transpose()?;
                 let leg = realize_capture_leg_into(pipeline, target, &spec, index)?;
+                if let Some(graph) = super::launch_watch::watch(pipeline) {
+                    graph.opened(&device.id, &leg.elements);
+                }
                 if let Some(graph) =
                     super::launch_watch::watch(pipeline).filter(|_| rejoin.is_none())
                 {
@@ -838,21 +838,16 @@ impl Engine {
                     &live,
                     &session.cameras.lost(),
                 );
+                let gone = "device vanished mid-stream";
                 if disposition == LossDisposition::EnterStandby {
                     notices.push(session.plan_standby(id, None, edits));
                 } else if disposition == LossDisposition::CompositionPrimaryLost {
-                    if let Some(event) =
-                        session.fault_composition("device vanished mid-stream", edits)
-                    {
-                        notices.push(event);
-                    }
+                    notices.extend(session.lose_main(gone, edits));
+                } else if let Some(event) = session.lose_cover(id, gone, edits) {
+                    notices.push(event);
                 } else {
                     session.plan_degrade(id, edits);
-                    notices.push(capture_degraded_notice(
-                        id,
-                        "device vanished mid-stream",
-                        None,
-                    ));
+                    notices.push(capture_degraded_notice(id, gone, None));
                 }
             }
             if session.mode != super::SessionMode::Composition
@@ -915,6 +910,7 @@ impl Engine {
                 let index = session.legs.len() + work.len();
                 work.extend(session.rejoin_job(route_id, device, &build, index));
             }
+            inner.settle_cover();
         }
         (notices, work)
     }

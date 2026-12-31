@@ -120,7 +120,7 @@ session-generation check, F6); the `test_clock` seam is
 
 ### 3. Internal transitions: the engine replaces its own session, under the operator's lock, on the operator's intent
 
-Three losses cannot be answered inside the running graph: a composition primary,
+Three losses cannot always be answered inside the running graph: a composition primary,
 a passthrough source, and (opt-in) a backup whose real mode is far below the
 session's. `engine/internal_transition.rs` is a second transaction type beside
 `change-config`, and the relationship between the two is the whole design:
@@ -177,11 +177,16 @@ The new open earns its own dwell. Recovery from safe harbor still requires
 the corresponding suspension, not a new quality cut.
 
 - **Composition** (`capture_rebind.rs::fault_composition` + `composition_suspend.rs`).
-  A vanish, an attributed primary-leg bus error, and a genuine compositor-origin
-  refusal ALL take the SAME handler and latch `CompositionSession::mark_down`
-  (unchanged since before todo 11), so `rgacompositor` genuinely stops
-  aggregating for the length of that latch — the aggregator cascade of the
-  previous section still runs, and the picture freezes. (An in-graph black
+  A primary that is lost itself is covered in its own graph if the compositor has
+  `inset-alone` and the inset sends pictures
+  ([rules](rk3588-composition-is-a-distinct-session-mode.md)). The state is the same
+  as below: `suspension.kind = composition_primary_absent`, the inset is active and
+  the one `switch-input` target. A Switch then swaps the roles, and the return takes
+  one new graph. Picking the same camera once more changes nothing: in this graph the
+  other one could not be picked, so the pair stays wanted. Any settings change takes one
+  new graph too, and a refused one goes back to the inset alone. Without that property, and for a compositor-origin
+  refusal, the loss latches `CompositionSession::mark_down`, and
+  the picture stands still for the length of that latch. (An in-graph black
   floor that kept `sink_0` fed and avoided this freeze was reverted at todo 17:
   its board-verification row, R-F, was OWED with no board access in this
   execution, and the plan's own floor decision rule requires removing an

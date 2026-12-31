@@ -68,6 +68,32 @@ impl Receiver {
         }));
     }
 
+    /// How much it has got by now.
+    pub(in crate::engine) fn mark(&self) -> usize {
+        self.got.0.lock().bytes.len()
+    }
+
+    /// It gets that many pictures after `mark`.
+    pub(in crate::engine) fn expect_pictures(&self, mark: usize, count: usize) {
+        assert!(self.wait(|got| times(&got.bytes[mark..]).video.len() >= count));
+    }
+
+    /// Since `mark` every picture and every sound packet came one step of that kind after the last, in
+    /// ticks of the 90 kHz clock.
+    pub(in crate::engine) fn expect_even_steps(&self, mark: usize, steps: [u64; 2]) {
+        assert!(self.wait(|got| {
+            let t = times(&got.bytes[mark..]);
+            t.video.len() > 20 && t.audio.len() > 20
+        }));
+        let t = times(&self.got.0.lock().bytes[mark..]);
+        for (values, step) in [t.video, t.audio].into_iter().zip(steps) {
+            for pair in values.windows(2) {
+                let took = pair[1] - pair[0];
+                assert!(took.abs_diff(step) <= 1, "{took} ticks, not {step}");
+            }
+        }
+    }
+
     /// The longest step between two pictures, in ticks of the 90 kHz clock.
     pub(in crate::engine) fn longest_picture(&self) -> u64 {
         let video = times(&self.got.0.lock().bytes).video;

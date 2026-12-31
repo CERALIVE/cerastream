@@ -67,6 +67,13 @@ driver unbind removes `/dev/video0` entirely, which is a device-vanish event and
 therefore a different condition. A real operator-performed unplug/replug on an
 HDMI+BRIO composition remains the acceptance step before this is closed.
 
+**Superseded in part, 2026-12-30.** A primary that is lost itself is no longer the same
+fault as a compositor refusal when the compositor has `inset-alone`: it is covered in the
+running graph ([rules](rk3588-composition-is-a-distinct-session-mode.md)). Since plugin
+#45 a missing primary picture is no error either. The compositor just sends nothing for
+that interval, and the healthy camera goes on. Its later errors are known by the elements
+of the closed camera (`CompositionSession::closed`), not by the latch.
+
 **Superseded in part, 2026-09-23.** The latch above is still exactly what EVERY
 primary-loss trigger takes — a genuine compositor-origin refusal, an attributed
 primary-leg vanish, and an attributed primary-leg bus error all latch down

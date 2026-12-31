@@ -597,6 +597,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
                     .as_ref()
                     .is_some_and(|id| inner.session.as_ref().is_none_or(|s| &s.active != id));
             if outcome == Outcome::Live || missed_primary {
+                // Black covers for the layout too: a cover that sends nothing still waits for the pair.
+                if request.kind == TransitionKind::Suspend {
+                    inner.settle_deviation(Some(TransitionKind::Suspend), since_ms);
+                }
                 inner.intent.projection_diverged = true;
                 inner.rate_adapt_restore_pending = false;
                 inner.report_suspension();

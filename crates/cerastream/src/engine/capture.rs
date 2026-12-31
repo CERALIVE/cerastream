@@ -314,8 +314,9 @@ impl CaptureLegTarget {
                 let pad = element.request_pad_simple(&name).ok_or_else(|| {
                     EngineError::Internal(format!("rgacompositor denied request pad {name}"))
                 })?;
-                if *pad_index == super::composition::SECONDARY_PAD_INDEX {
-                    if let Err(error) = pad.set_property_checked("alpha", alpha.unwrap_or(1.0)) {
+                let is_inset = *pad_index == super::composition::SECONDARY_PAD_INDEX;
+                if let Some(alpha) = alpha.or(is_inset.then_some(1.0)) {
+                    if let Err(error) = pad.set_property_checked("alpha", alpha) {
                         element.release_request_pad(&pad);
                         return Err(capture_property_error(error));
                     }
@@ -438,6 +439,7 @@ impl PreparedCaptureLeg {
             .static_pad("src")
             .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
         super::capture_eos::contain_camera(&tail_src);
+        cadence::join(pipeline, &elements)?;
         let attached = (|| {
             for element in &elements {
                 pipeline
