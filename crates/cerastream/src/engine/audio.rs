@@ -772,15 +772,12 @@ pub(crate) fn attach_device_audio(
 pub(super) enum InitialAudio {
     Required,
     Lost,
-    Standby,
     Rollback,
 }
 
 impl InitialAudio {
-    pub(super) fn decided(lost: bool, defer: bool) -> Self {
-        if defer {
-            Self::Standby
-        } else if lost {
+    pub(super) fn decided(lost: bool) -> Self {
+        if lost {
             Self::Lost
         } else {
             Self::Required
@@ -836,11 +833,10 @@ pub(super) fn build_device_audio_source(
     initial: InitialAudio,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
-    if matches!(initial, InitialAudio::Standby) {
+    if matches!(initial, InitialAudio::Lost) {
         // No probe or reader here. The actuator checks the endpoint before rejoining.
         device.safety.admit()?;
-        let kept = device.safety.kept.as_ref();
-        if kept.is_some_and(|owner| !owner.unrelated_free()) {
+        if !device.safety.allows_silence(StartOrigin::Internal) {
             return Err(audio_device_unavailable(
                 device.backend(),
                 device.selection(),
@@ -869,7 +865,7 @@ pub(super) fn build_device_audio_source(
     let capture_end = Arc::<CaptureEnd>::default();
     let source_spec = program_audio_source_spec(device.backend(), device.target());
     let mut leaf = None;
-    let mut initially_lost = matches!(initial, InitialAudio::Lost | InitialAudio::Standby);
+    let mut initially_lost = matches!(initial, InitialAudio::Lost);
     let (source, capture_bridge) = if initially_lost {
         let source = match device.backend() {
             AudioBackend::Alsa => make_silence_source(container)?,
@@ -898,19 +894,14 @@ pub(super) fn build_device_audio_source(
                     &source,
                     &capture_end,
                 );
-                // The failed bridge has dropped. Never cover a pending close
-                // or cancellation with silence, or attach a second switch.
+                // The failed bridge has dropped. Keep its endpoint busy until NULL.
                 let bridge = match opened {
                     Err(EngineError::ParamsInvalid(reason))
                         if matches!(initial, InitialAudio::Rollback)
                             && reason.starts_with("audio-device-unavailable:") =>
                     {
                         device.safety.admit()?;
-                        if !device.safety.allows_silence(
-                            StartOrigin::Internal,
-                            device.backend(),
-                            device.target(),
-                        ) {
+                        if !device.safety.allows_silence(StartOrigin::Internal) {
                             return Err(EngineError::ParamsInvalid(reason));
                         }
                         initially_lost = true;

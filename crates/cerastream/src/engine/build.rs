@@ -965,7 +965,11 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                let defer = self.inner.lock().rebuild.device_free;
+                let device_free = self.inner.lock().rebuild.device_free;
+                let defer = device_free
+                    || (bound.is_none()
+                        && safety.allows_silence(origin)
+                        && !safety.available(backend, &device, &device));
                 if !defer {
                     safety.admit_device(backend, &device, &device)?;
                 }
@@ -977,13 +981,13 @@ impl Engine {
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
                         bound.source(backend, &device, origin, defer)?;
-                    (resolved, factory, InitialAudio::decided(lost, defer))
+                    (resolved, factory, InitialAudio::decided(lost))
                 } else if defer {
                     let factory: Arc<AudioSourceFactory> = Arc::new(realize_audio_source);
                     (
                         ResolvedAudioDevice::new(backend, &device, &device),
                         factory,
-                        InitialAudio::Standby,
+                        InitialAudio::Lost,
                     )
                 } else {
                     let selected = resolve_selected_audio(backend, &device, &self.device_registry);
@@ -994,11 +998,7 @@ impl Engine {
                         });
                     safety.admit()?;
                     let initial = if missing {
-                        if !safety.allows_silence(
-                            origin,
-                            backend,
-                            selected.as_ref().map_or(&device, |(d, _)| d.target()),
-                        ) {
+                        if !safety.allows_silence(origin) {
                             return Err(audio_device_unavailable(backend, &device));
                         }
                         InitialAudio::Lost
