@@ -26,7 +26,7 @@ use super::audio::{
     build_audio_leg_chain, build_audio_leg_chain_named, build_program_audio_tail_named,
     can_reprobe, fix_program_clock, initial_audio_delay_ms, make_audio_encode_pair,
     make_silence_source, probe_program_audio, realize_audio_source, resolve_selected_audio,
-    AudioSafety, AudioSourceFactory, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
+    AudioSafety, AudioSourceFactory, InitialAudio, ProgramAudioBranch, AUDIO_SILENCE_LEG_ID,
 };
 use super::audio_meter::mode::MeterMode;
 use super::capture_resilience::StartOrigin;
@@ -646,7 +646,13 @@ fn build_program_mix(
         let key = capture_key(input).to_string();
         if !graph.captures.contains_key(&key) {
             let capture = if defer {
-                open.open(&key, graph.next_serial, registry, true, true)?
+                open.open(
+                    &key,
+                    graph.next_serial,
+                    registry,
+                    true,
+                    InitialAudio::Standby,
+                )?
             } else {
                 open.capture(&key, graph.next_serial, registry, true)?
             };

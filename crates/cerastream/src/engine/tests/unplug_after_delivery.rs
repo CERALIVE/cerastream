@@ -1,5 +1,70 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_keeps_single_input_standby_on_air() {
+    if in_own_process(
+        module_path!(),
+        "held_microphone_keeps_single_input_standby_on_air",
+    ) {
+        lose_camera_with_closing_mic(track()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_microphone_keeps_mixed_input_standby_on_air() {
+    if in_own_process(
+        module_path!(),
+        "held_microphone_keeps_mixed_input_standby_on_air",
+    ) {
+        lose_camera_with_closing_mic(mix()).await;
+    }
+}
+
+async fn lose_camera_with_closing_mic(mut audio: serde_json::Value) {
+    let fixture = Fixture::new();
+    let receiver = Receiver::listen();
+    audio["codec"] = serde_json::json!("opus");
+    let engine = stream_to(&fixture, Some("on"), audio, Some(&receiver)).await;
+    receiver.expect_tracks(&engine);
+    let stream = engine.inner.lock().current_stream().unwrap();
+    let opens = microphone::STATE.lock().1;
+    let (resume, held) = std::sync::mpsc::channel();
+    *microphone::ON_CLOSE.lock() = Some(Box::new(move || {
+        let _ = held.recv_timeout(Duration::from_secs(30));
+    }));
+    unplug_a();
+    discovery_lists(&engine, vec![]);
+    super::super::lost_together::passthrough_fails(&engine).await;
+    assert!(engine
+        .kept_capture
+        .mic_busy(AudioBackend::Pipewire, MIC, "alsa_input.camera-a"));
+    assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
+    assert_eq!(peak_luma(&engine), 16);
+    assert_eq!(sound(&engine).lock().actual_pad(), "silence");
+    receiver.expect_tracks(&engine);
+
+    discovery_lists(&engine, vec![microphone()]);
+    {
+        let branch = sound(&engine);
+        let registry = engine.device_registry_guard();
+        let mut branch = branch.lock();
+        assert!(branch.device_present(&registry));
+        assert!(!branch.observed_healthy(&registry));
+        drop(registry);
+        assert!(branch.rebuild().is_err());
+    }
+    assert_eq!(microphone::STATE.lock().1, opens);
+    resume.send(()).unwrap();
+    engine.kept_capture.workers_finished();
+    heard_again(&engine, || {}).await;
+    receiver.expect_tracks(&engine);
+    assert_eq!(engine.inner.lock().current_stream().unwrap(), stream);
+    engine.stop(None).await.unwrap();
+    receiver.expect_closed();
+}
+
 fn peak_luma(engine: &Engine) -> u8 {
     let switch = {
         let inner = engine.inner.lock();

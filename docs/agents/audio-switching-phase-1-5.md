@@ -17,11 +17,17 @@ open budget expires without a buffer, the check still closes. Even with
 no wait time left, a source that reaches PLAYING immediately can pass.
 Only the program bridge requires delivery, on its own three-second clock.
 The engine waits at most 250 ms for close and retains unfinished native
-work until NULL. A pending close refuses Start, including an internal
-restart that could otherwise substitute silence for a missing device.
+work until NULL. A pending close refuses Start and any rebuild that
+would open the same microphone.
 ALSA checks PLAYING without requiring a buffer. A busy retry requires a
 confirmed return to NULL within the probe deadline. Until native release
-is confirmed, do not reopen the device or replace it with silence.
+is confirmed, do not reopen the device.
+
+**Device-free standby [EXISTS; simulated camera and microphone].**
+When a live stream loses its camera and the microphone is still closing,
+the standby graph can send black video and silence over the same SRT
+connection. It neither probes nor opens the microphone. Single and mixed
+inputs check the device again before bringing sound back.
 
 The RK3588 graph audit admits the ALSA clock correction bin, its `capssetter`,
 which relabels the audio rate, and the in-process `cerastreamdriftresample`

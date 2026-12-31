@@ -965,23 +965,25 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                safety.admit_device(backend, &device, &device)?;
+                let defer = self.inner.lock().rebuild.device_free;
+                if !defer {
+                    safety.admit_device(backend, &device, &device)?;
+                }
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str());
-                let defer = self.inner.lock().rebuild.device_free;
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
                         bound.source(backend, &device, origin, defer)?;
-                    (resolved, factory, InitialAudio::decided(lost))
+                    (resolved, factory, InitialAudio::decided(lost, defer))
                 } else if defer {
                     let factory: Arc<AudioSourceFactory> = Arc::new(realize_audio_source);
                     (
                         ResolvedAudioDevice::new(backend, &device, &device),
                         factory,
-                        InitialAudio::Lost,
+                        InitialAudio::Standby,
                     )
                 } else {
                     let selected = resolve_selected_audio(backend, &device, &self.device_registry);
