@@ -544,25 +544,81 @@ fn rebuild_without_secondary(matrix: &Matrix, present: Vec<DiscoveredDevice>, ex
     }
 }
 
-fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
+// Discovery does not prove a picture. Supervision keeps checking the same
+// registry after a silent open. Only age the dwell once the new ID commits.
+fn assert_inset_returns(matrix: &Matrix) {
+    use crate::engine::capture_resilience::REBIND_ATTEMPT_BUDGET;
+    use cerastream_ipc::error::CaptureCause;
+
+    for attempt in 1..=REBIND_ATTEMPT_BUDGET {
+        {
+            let inner = matrix.engine.inner.lock();
+            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+            if ctx.committed_at.contains_key("b-renumbered") {
+                break;
+            }
+            assert_eq!(
+                ctx.capture_causes.get("b-cam"),
+                Some(&CaptureCause::NoSignal)
+            );
+            assert_eq!(ctx.lanes["b-cam"].fast_attempts, attempt);
+            assert!(
+                attempt < REBIND_ATTEMPT_BUDGET,
+                "inset never sent a picture"
+            );
+        }
+        matrix.assert_capture(CaptureState::Degraded, "a-cam", &["b-cam"]);
+        matrix.engine.composition_suspend_tick();
+        assert!(matrix.engine.inner.lock().intent.pending.is_none());
+        matrix.engine.capture_rebind_tick();
+    }
+    assert_resumes(matrix, "a-cam", "b-renumbered");
+}
+
+fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>, silent_first: bool) {
     let mut matrix = layout();
     present.push(first("a-cam"));
     rebuild_without_secondary(&matrix, present.clone(), "a-cam");
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
     assert!(settled(&matrix).is_none(), "the inset is still missing");
     present.push(second("b-renumbered"));
-    matrix.registry(present);
-    assert_resumes(&matrix, "a-cam", "b-renumbered");
+    if silent_first {
+        let realize = matrix.engine.test_leg_realizer.lock().clone().unwrap();
+        let playable = Arc::clone(&realize);
+        matrix
+            .engine
+            .set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+                let leg = realize(pipeline, switch, id, index)?.unwrap();
+                assert_eq!(id, "b-renumbered");
+                leg.sink_pad
+                    .peer()
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop)
+                    .unwrap();
+                Ok(Some(leg))
+            }));
+        matrix.registry(present);
+        matrix.engine.set_test_leg_realizer(playable);
+        matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    } else {
+        matrix.registry(present);
+    }
+    assert_inset_returns(&matrix);
 }
 
 #[test]
 fn rollback_without_secondary_keeps_the_primary_instead_of_black() {
-    rollback_without_secondary(vec![]);
+    rollback_without_secondary(vec![], false);
+}
+
+#[test]
+fn rollback_recovers_the_inset_after_a_silent_first_open_without_another_plug() {
+    rollback_without_secondary(vec![], true);
 }
 
 #[test]
 fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
-    rollback_without_secondary(vec![camera("0-third", "image/jpeg")]);
+    rollback_without_secondary(vec![camera("0-third", "image/jpeg")], false);
 }
 
 #[test]
@@ -825,7 +881,7 @@ async fn a_rolled_back_layout_returns_after_changes_on_the_main_camera_alone() {
         assert!(settled(&matrix).is_none(), "the inset is still missing");
     }
     matrix.registry(vec![first("a-cam"), second("b-renumbered")]);
-    assert_resumes(&matrix, "a-cam", "b-renumbered");
+    assert_inset_returns(&matrix);
 }
 
 #[path = "traded_numbers.rs"]
