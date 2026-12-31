@@ -264,7 +264,7 @@ async fn a_lost_microphone_still_closing_does_not_pin_the_audio_thread_at_stop()
 
     gst::init().unwrap();
     for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
-        let engine = Engine::new(Config::default(), HardwareKind::Rk3588);
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
         let safety = super::super::AudioSafety {
             kept: Some(engine.kept_capture.clone()),
             cancel: None,
