@@ -146,7 +146,7 @@ fn verify(backend: AudioBackend, start_ms: u64, signalled: bool) {
     sender
         .start(&TransportConfig::loopback(receiver.port).with_latency_ms(200))
         .unwrap();
-    for chunk in bytes.chunks_exact(1316) {
+    for chunk in bytes.as_chunks::<1316>().0 {
         assert_eq!(sender.send(chunk).unwrap(), chunk.len());
     }
     receiver.expect_bytes(&bytes);
