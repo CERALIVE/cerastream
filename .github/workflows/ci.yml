@@ -274,6 +274,100 @@ jobs:
           cargo nextest run -p cerastream-core --features webrtc --profile ci \
             -E 'binary(webrtc_live) | binary(webrtc_ws_lifecycle) | binary(webrtc_ws_apply) | binary(webrtc_ws_omitted_preview) | binary(webrtc_signaling) | binary(preview_ws) | test(preview::server::webrtc_tests)'
 
+  hosted-opt-ins:
+    name: Linux SRT timing and private PipeWire meter
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
+        with:
+          toolchain: stable
+          cache: false
+
+      - name: Restore cargo cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-rust-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install and verify transport and audio tools
+        id: tools
+        run: |
+          set -euo pipefail
+          bash ci/apt-install.sh \
+            libclang-dev libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libsrt-gnutls-dev libgnutls28-dev srt-tools ffmpeg \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-pipewire pipewire pipewire-bin wireplumber jq
+          for tool in ffmpeg ffprobe srt-live-transmit pipewire wireplumber pw-dump jq; do
+            command -v "$tool"
+          done
+          for element in pipewiresrc audioconvert audioresample level fakesink; do
+            gst-inspect-1.0 "$element" >/dev/null
+          done
+
+      - name: Measure 1500 live SRT ticks (p99 at most 25 ms)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cerastream-transport --lib -- \
+            --ignored --exact srt_transport::loopback_tests::cadence_p99_under_25ms \
+            --show-output 2>&1 | tee "$RUNNER_TEMP/cadence.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/cadence.log"
+          grep -Eq '^in-process 20ms stats loop: n=1499 .*p99=[0-9.]+ms ' "$RUNNER_TEMP/cadence.log"
+
+      - name: Transfer and decode 60 seconds over SRT (p99 at most 25 ms)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cerastream-transport --test loopback -- \
+            --ignored --exact srt_live_transmit_60s_ffprobe_clean_and_cadence \
+            --show-output 2>&1 | tee "$RUNNER_TEMP/loopback.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/loopback.log"
+          grep -Eq '^60s loopback stats loop: n=[1-9][0-9]* .*p99=[0-9.]+ms ' "$RUNNER_TEMP/loopback.log"
+
+      - name: Observe the meter on a private silent source
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          runtime=$(mktemp -d)
+          export PIPEWIRE_RUNTIME_DIR="$runtime" XDG_RUNTIME_DIR="$runtime"
+          export PIPEWIRE_REMOTE=sidecar-test XDG_STATE_HOME="$runtime/state"
+          pipewire -c "$PWD/tests/fixtures/pipewire-sidecar.conf" &
+          pw=$!
+          trap 'kill "$pw" ${wp:+"$wp"}' EXIT
+          for attempt in {1..50}; do
+            [[ -S "$runtime/sidecar-test" ]] && break
+            sleep 0.1
+          done
+          pw-dump | jq -e 'any(.[]; .info.props["node.name"] == "cs-silent")'
+          wireplumber -p policy &
+          wp=$!
+          policy_ready() {
+            pw-dump | jq -e --arg pid "$wp" 'any(.[]; (.info.props["application.process.id"] | tostring) == $pid)'
+          }
+          for attempt in {1..50}; do
+            policy_ready && break
+            sleep 0.1
+          done
+          policy_ready
+          cargo test --locked -p cerastream --bin cerastream -- \
+            --ignored --exact engine::audio_meter::tests::private_pipewire_meter_keeps_one_real_proxy_over_twenty_windows \
+            --show-output 2>&1 | tee "$RUNNER_TEMP/meter.log"
+          kill -0 "$pw" "$wp"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/meter.log"
+          grep -Fxq 'C5-real cycle=20 opens=2 retained=1' "$RUNNER_TEMP/meter.log"
+          test "$(grep -c '^C5-real clients=' "$RUNNER_TEMP/meter.log")" = 20
+
   loc-gate:
     name: Pure-LOC gate + debt register + counter fixtures
     runs-on: ubuntu-latest
@@ -588,6 +682,7 @@ jobs:
       - changes
       - contracts
       - rust
+      - hosted-opt-ins
       - loc-gate
       - ceraui-client-live
       - cross-aarch64

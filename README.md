@@ -182,7 +182,7 @@ See also the [architecture decisions](docs/adr/).
 | [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
 | [Transport recovery](docs/adr/ADR-0009-transport-survivability.md) | transport survivability: drop-through, RAM catch-up ring, one egress worker, and the measured recovery contract |
 | [Cloud OBS](docs/notes/cloud-obs-compat.md) | cloud-OBS ingest compatibility review |
-| [Network inputs](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, H.265 published over RTMP, black matching the last compatible SRT picture and the returning publisher's own color labels |
+| [Network inputs](docs/notes/rtmp-srt-pull.md) | RTMP and SRT ingest: redials, H.265 over RTMP, black matching the last compatible SRT picture even without a mono label, and the returning publisher's own color labels |
 | [Store and forward](docs/notes/store-and-forward.md) | Store-and-forward design: attach point, discontinuity handling, `/data` bounds, config flag, replay validation |
 
 ### Building and packaging

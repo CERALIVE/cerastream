@@ -283,8 +283,34 @@ struct SrtJob {
 fn compatible_black(black: &gst::Caps, picture: &gst::Caps) -> bool {
     use gstreamer_video::{VideoColorRange, VideoColorimetry};
 
+    // Only bridge omitted and explicit mono for an unambiguous single view.
+    // Already matching modes retain their existing flag handling.
+    const ZERO_FLAGS: &str =
+        "video/x-raw(ANY),multiview-flags=(GstVideoMultiviewFlagsSet)0:ffffffff";
+    let has_mode = |caps: &gst::Caps| {
+        caps.structure(0)
+            .is_some_and(|s| s.has_field("multiview-mode"))
+    };
+    let single_view = |caps: &gst::Caps| {
+        let Some(s) = caps.structure(0) else {
+            return false;
+        };
+        let mode = s.get_optional::<&str>("multiview-mode");
+        caps.is_fixed()
+            && matches!(mode, Ok(None | Some("mono")))
+            && matches!(s.get_optional::<i32>("views"), Ok(None | Some(1)))
+            && (!s.has_field("multiview-flags")
+                || ZERO_FLAGS
+                    .parse::<gst::Caps>()
+                    .is_ok_and(|zero| caps.is_subset(&zero)))
+    };
+    let bridge_mono =
+        has_mode(black) != has_mode(picture) && single_view(black) && single_view(picture);
     let layout = |mut caps: gst::Caps| {
         if let Some(s) = caps.make_mut().structure_mut(0) {
+            if bridge_mono {
+                s.remove_field("multiview-mode");
+            }
             s.remove_fields(["colorimetry", "chroma-site", "multiview-flags"]);
         }
         caps
@@ -620,6 +646,129 @@ fn link_output(unit: &SrtUnit, name: &str, sink: &gst::Pad) -> Result<(), Engine
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RAW: &str = "video/x-raw,format=I420,width=1280,height=720,framerate=30/1,pixel-aspect-ratio=1/1,interlace-mode=progressive";
+
+    fn mono_black() -> gst::Caps {
+        format!("{RAW},colorimetry=bt709,multiview-mode=mono")
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn standby_mono_keeps_only_the_current_publishers_exact_caps() {
+        use crate::engine::srt_ingest_standby_tests::params;
+        use cerastream_core::config::{AudioBackend, Config};
+        use cerastream_hal::HardwareKind;
+
+        gst::init().unwrap();
+        let engine = Engine::new(Config::default(), HardwareKind::Generic);
+        let mut request = params("srt");
+        request.resolution = Some("1280x720".into());
+        let session = engine
+            .build_session_with_audio_backend(&request, AudioBackend::Alsa)
+            .unwrap();
+        let id = session.srt.as_ref().unwrap().id();
+        let input = session.leg_pad(id).unwrap();
+        let output = session.switch.as_ref().unwrap().static_pad("src").unwrap();
+        let black = session.leg_pad(STANDBY_LEG_ID).unwrap();
+        // Supply the queue's original caps without starting its streaming task.
+        black.peer().unwrap().unlink(black).unwrap();
+        let source = gst::Pad::builder(gst::PadDirection::Src).build();
+        source.link(black).unwrap();
+        let default = mono_black();
+        let jpeg = format!("{RAW},colorimetry=bt601,chroma-site=jpeg");
+        let picture = jpeg.parse::<gst::Caps>().unwrap();
+        let explicit = format!("{jpeg},multiview-mode=mono")
+            .parse::<gst::Caps>()
+            .unwrap();
+        let publisher = gst::event::StreamStart::new(id);
+        let standby = gst::event::StreamStart::new(STANDBY_LEG_ID);
+        for (pad, start, caps) in [
+            (&source, &standby, &default),
+            (black, &standby, &default),
+            (input, &publisher, &explicit),
+            (&output, &publisher, &explicit),
+        ] {
+            pad.set_active(true).unwrap();
+            pad.store_sticky_event(start).unwrap();
+            pad.store_sticky_event(&gst::event::Caps::new(caps))
+                .unwrap();
+        }
+        session.match_srt_black(id);
+        assert_eq!(black.current_caps().unwrap(), explicit);
+
+        // Same leg name, different stream. Reset the prior match to synthetic black.
+        let next = gst::event::StreamStart::new(id);
+        input.store_sticky_event(&next).unwrap();
+        assert_ne!(next.seqnum(), publisher.seqnum());
+        assert_eq!(cut::stream(input), Some(next.seqnum()));
+        assert_eq!(cut::stream(&output), Some(publisher.seqnum()));
+        assert_eq!(output.current_caps().unwrap(), explicit);
+        session.match_srt_black(id);
+        assert_eq!(black.current_caps().unwrap(), default);
+
+        output.store_sticky_event(&next).unwrap();
+        for pad in [input, &output] {
+            pad.store_sticky_event(&gst::event::Caps::new(&picture))
+                .unwrap();
+            assert_eq!(cut::stream(pad), Some(next.seqnum()));
+            assert_eq!(pad.current_caps().unwrap(), picture);
+        }
+        session.match_srt_black(id);
+        let selected = black.current_caps().unwrap();
+        for pad in [input, &output, black, &source] {
+            pad.set_active(false).unwrap();
+        }
+        assert_eq!(selected, picture);
+    }
+
+    #[test]
+    fn standby_mono_rejects_other_views_range_memory_and_layout() {
+        gst::init().unwrap();
+        let black = mono_black();
+        let mono = format!("{RAW},colorimetry=bt601,multiview-mode=mono");
+        let stereo = mono.replace("=mono", "=side-by-side").parse().unwrap();
+        assert!(!compatible_black(&black, &stereo));
+        for other in [
+            format!("{mono},views=(int)2"),
+            mono.replace("bt601", "1:3:0:0"),
+            mono.replace("video/x-raw", "video/x-raw(memory:DMABuf)"),
+            mono.replace("I420", "NV12"),
+            mono.replace("1280", "640"),
+        ] {
+            for candidate in [other.clone(), other.replace(",multiview-mode=mono", "")] {
+                assert!(
+                    !compatible_black(&black, &candidate.parse().unwrap()),
+                    "{candidate}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standby_mono_checks_flags_only_when_equating_omitted_and_explicit_mode() {
+        gst::init().unwrap();
+        let black = mono_black();
+        let flags = |mode: &str, bits| {
+            format!("{RAW},colorimetry=bt601,chroma-site=jpeg{mode},multiview-flags=(GstVideoMultiviewFlagsSet){bits}:ffffffff")
+                .parse::<gst::Caps>()
+                .unwrap()
+        };
+        let mono = ",multiview-mode=mono";
+        // Already matching layouts keep the original flag handling.
+        assert!(compatible_black(&black, &flags(mono, 0)));
+        assert!(compatible_black(&black, &flags(mono, 1)));
+        assert!(compatible_black(&flags("", 0), &flags("", 1)));
+
+        // Only the new equivalence must rule out conflicting flags on either side.
+        assert!(!compatible_black(&black, &flags("", 1)));
+        assert!(!compatible_black(&flags(mono, 1), &flags("", 0)));
+        assert!(!compatible_black(&flags("", 1), &flags(mono, 0)));
+        assert!(!compatible_black(&flags("", 0), &flags(mono, 1)));
+        assert!(compatible_black(&black, &flags("", 0)));
+        assert!(compatible_black(&flags("", 0), &flags(mono, 0)));
+    }
 
     #[test]
     fn limited_black_accepts_partial_yuv_labels_but_not_full_range_or_other_layouts() {
