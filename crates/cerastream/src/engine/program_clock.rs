@@ -85,7 +85,13 @@ impl Opening {
             last.is_none_or(|last| past(now, last).is_some_and(|ticks| ticks >= every))
         };
         let mut packets = Vec::new();
-        if self.picture || !due(self.clock, CLOCK_EVERY) {
+        // The previous graph's clock sets a floor, not a repeat interval.
+        let interval = if self.tables.is_none() {
+            1
+        } else {
+            CLOCK_EVERY
+        };
+        if self.picture || !due(self.clock, interval) {
             return packets;
         }
         if due(self.tables, TABLES_EVERY) {

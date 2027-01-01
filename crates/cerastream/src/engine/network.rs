@@ -19,7 +19,7 @@ use cerastream_ipc::messages::AudioConfig;
 
 use crate::audio::{resolve_audio_plan, AudioPlan};
 
-use super::audio::{make_program_level, resolve_audio_codec};
+use super::audio::{make_audio_encode_pair, make_program_level, resolve_audio_codec};
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
@@ -345,8 +345,7 @@ fn attach_embedded_audio_with(
     a_delay
         .set_property_checked("name", AUDIO_DELAY_ELEMENT)
         .map_err(property_error)?;
-    let encoder = make(branch.encoder)?;
-    let parser = make(branch.parser)?;
+    let (encoder, parser) = make_audio_encode_pair(branch)?;
 
     for e in [
         &convert,

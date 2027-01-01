@@ -33,6 +33,12 @@ mod drift_tests;
 mod lend;
 mod loss;
 mod preflight;
+mod priming;
+#[cfg(test)]
+mod priming_tests;
+mod splice;
+#[cfg(test)]
+mod switch_tests;
 mod target;
 
 use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
@@ -42,7 +48,7 @@ use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
 use lend::close_capture;
-use loss::{join_legs, CaptureEnd};
+use loss::CaptureEnd;
 pub(super) use preflight::probe_program_audio;
 pub(super) use preflight::probe_verified_audio;
 pub(crate) use preflight::{audio_device_unavailable, can_reprobe, resolve_selected_audio};
@@ -523,14 +529,13 @@ fn build_pipewire_capture_bridge<'a>(
     let source = source_factory(source_spec)?;
     let leaf = device.release().map(|release| release.guard(&source));
     let bridge = OpenBridge(Some(pipeline.clone()), Some(device));
-    let sink = attach_capture(&pipeline, &source, input)?;
+    let (_, ready) = attach_capture(&pipeline, &source, input)?;
     if let Some(release) = device.release() {
         release.retain(&pipeline);
     }
     if let Some(leaf) = leaf {
         leaf.transfer();
     }
-    let delivered_buffers = watch_audio_delivery(&sink)?;
     let safety = device.safety.clone();
     let playing = move |element: &gst::Element| {
         safety.admit().is_ok() && element.set_state(gst::State::Playing).is_ok()
@@ -549,7 +554,7 @@ fn build_pipewire_capture_bridge<'a>(
         || Instant::now() + PIPEWIRE_BRIDGE_OPEN_TIMEOUT,
         |release| release.deadline(PIPEWIRE_BRIDGE_OPEN_TIMEOUT),
     );
-    while delivered_buffers.load(Ordering::Relaxed) == 0 {
+    while !ready.load(Ordering::Acquire) {
         if Instant::now() >= deadline {
             return Err(audio_device_unavailable(AudioBackend::Pipewire, target));
         }
@@ -675,7 +680,11 @@ pub(super) fn make_program_level() -> Result<gst::Element, EngineError> {
 pub(crate) fn make_audio_encode_pair(
     branch: &NetworkAudioBranch,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
-    Ok((make(branch.encoder)?, make(branch.parser)?))
+    let pair = (make(branch.encoder)?, make(branch.parser)?);
+    if branch.encoder == "voaacenc" {
+        priming::install(&pair.0, &pair.1)?;
+    }
+    Ok(pair)
 }
 
 /// Attach a single silent-audio leg (`audiotestsrc wave=silence`) into the program
@@ -858,9 +867,7 @@ pub(super) fn build_device_audio_source(
     container
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
-    if let Some(output) = switch.static_pad("src") {
-        join_legs(&output);
-    }
+    splice::install(&switch)?;
 
     let capture_end = Arc::<CaptureEnd>::default();
     let source_spec = program_audio_source_spec(device.backend(), device.target());

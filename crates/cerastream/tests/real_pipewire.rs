@@ -140,6 +140,21 @@ fn c2_stream_group_moves_both_nodes_to_dummy() {
                 .expect("the native PipeWire quantum must cross the real engine bridge");
             println!("C2 native capture delivered_age_ms={}", age.mseconds());
             assert!(age <= gst::ClockTime::from_mseconds(100));
+            // Also check a running quantum after pw-top, not only startup.
+            let age = delivered_age.recv_timeout(Duration::from_secs(2)).unwrap();
+            let input = program.0.by_name("program-capture").unwrap();
+            let mut query = gst::query::Latency::new();
+            let source = capture.0.by_name("native-source").unwrap();
+            assert!(source.query(&mut query));
+            let (_, reported, _) = query.result();
+            println!("C2 reported native latency={reported}");
+            assert!(input.query(&mut query));
+            let (live, minimum, _) = query.result();
+            println!("C2 running age={age}, program latency={minimum}");
+            assert!(live);
+            assert!(minimum >= reported);
+            assert!(minimum > gst::ClockTime::ZERO);
+            assert!(age >= minimum / 2);
             drop(program);
             drop(capture);
         },
@@ -293,6 +308,7 @@ fn engine_capture(target: &str) -> (Pipeline, Pipeline, mpsc::Receiver<gst::Cloc
     input.link(&sink).unwrap();
     let capture = Pipeline(gst::Pipeline::new());
     let source = gst::ElementFactory::make("pipewiresrc")
+        .name("native-source")
         .property("client-name", "cerastream-test-stream")
         .build()
         .unwrap();

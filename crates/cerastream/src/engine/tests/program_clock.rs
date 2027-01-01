@@ -174,6 +174,25 @@ fn a_split_clock_counts_only_once_the_connection_takes_the_last_byte() {
 }
 
 #[test]
+fn first_advancing_aac_opens_a_replacement_before_the_repeat_interval() {
+    for last in [324_500_044, WRAP - 400] {
+        let mut history = Accepted::default();
+        history.record(&clock_packet(65, last), TS);
+        let mut program = Program::new(65, history.handover());
+        // After AAC priming compensation the first clock in a retained
+        // inset recovery was only 858 ticks ahead of the previous graph.
+        let time = last + LEAD + 858;
+        let first = unit(66, 1, time);
+        let second = unit(66, 2, time + FRAME);
+        let clock = clock_packet(65, clock_at(time));
+        assert_packets(
+            &program.open(&[first, second], &map),
+            &[&tables(0), &[clock, first, second]],
+        );
+    }
+}
+
+#[test]
 fn a_kept_connection_goes_on_counting_and_its_clock_goes_on_ahead() {
     let end = FRAME * 100;
     let old = [&tables(7)[..], &[unit(65, 10, end), unit(66, 4, end)]].concat();

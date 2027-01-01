@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -22,12 +23,18 @@ pub fn characterize() {
     capture.0.use_clock(Some(&clock));
     capture.0.set_start_time(gst::ClockTime::NONE);
     capture.0.set_base_time(base);
-    let capture_sink = audio_bridge::attach_capture(&capture.0, &source, &input).unwrap();
+    let (capture_sink, ready) = audio_bridge::attach_capture(&capture.0, &source, &input).unwrap();
 
     // PCM markers witness sample age independently of any downstream PTS change.
     let source_pad = capture_sink.static_pad("sink").unwrap();
     let marker_clock = clock.clone();
     let (delayed, delay_reached) = mpsc::sync_channel(1);
+    let first = ready.clone();
+    let (seen, before_callback) = mpsc::channel();
+    source_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        seen.send(first.load(Ordering::Acquire)).unwrap();
+        gst::PadProbeReturn::Remove
+    });
     source_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let now = marker_clock.time();
         let marker = i16::try_from(now.saturating_sub(base).mseconds() % 30_000).unwrap();
@@ -51,9 +58,13 @@ pub fn characterize() {
         gst::PadProbeReturn::Ok
     });
     capture.play();
+    assert!(!before_callback
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap());
     delay_reached
         .recv_timeout(Duration::from_secs(8))
         .expect("five seconds of capture buffers");
+    assert!(ready.load(Ordering::Acquire));
 
     let sink = gstreamer_app::AppSink::builder()
         .sync(false)
@@ -167,7 +178,7 @@ pub fn reject_stale_preroll() {
         .format(gst::Format::Time)
         .caps(&caps)
         .build();
-    let sink = audio_bridge::attach_capture(&capture.0, source.upcast_ref(), &input).unwrap();
+    let (sink, _) = audio_bridge::attach_capture(&capture.0, source.upcast_ref(), &input).unwrap();
     let (send, receive) = mpsc::channel();
     sink.static_pad("sink")
         .unwrap()

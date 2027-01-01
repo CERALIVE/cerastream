@@ -127,6 +127,11 @@ impl Receiver {
     pub(in crate::engine) fn expect_closed(&self) {
         assert!(self.wait(|got| got.callers == ["caller-added", "caller-removed"]));
     }
+
+    pub(in crate::engine) fn expect_bytes(&self, recording: &[u8]) {
+        assert!(self.wait(|got| got.bytes.len() >= recording.len()));
+        assert_eq!(self.got.0.lock().bytes, recording);
+    }
 }
 
 fn tap(engine: &Engine) -> Arc<Mutex<Vec<u8>>> {
