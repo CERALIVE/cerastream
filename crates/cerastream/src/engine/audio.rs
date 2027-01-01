@@ -31,16 +31,24 @@ use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 #[path = "audio/drift_tests.rs"]
 mod drift_tests;
 mod lend;
+mod loss;
 mod preflight;
+mod priming;
+#[cfg(test)]
+mod priming_tests;
+mod splice;
+#[cfg(test)]
+mod switch_tests;
 mod target;
 
 use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
 use super::capture_resilience::StartOrigin;
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
-use super::mic_routes::CaptureRelease;
 use super::network::NetworkAudioBranch;
 use super::{AUDIO_DELAY_ELEMENT, PROGRAM_LEVEL_ELEMENT, PROGRAM_LEVEL_INTERVAL_NS};
 
+use lend::close_capture;
+use loss::CaptureEnd;
 pub(super) use preflight::probe_program_audio;
 pub(super) use preflight::probe_verified_audio;
 pub(crate) use preflight::{audio_device_unavailable, can_reprobe, resolve_selected_audio};
@@ -126,6 +134,7 @@ pub(crate) struct ProgramAudioBranch {
     source_spec: ElementSpec,
     source: gst::Element,
     capture_bridge: Option<gst::Pipeline>,
+    capture_end: Arc<CaptureEnd>,
     source_factory: Arc<AudioSourceFactory>,
     active: AudioLeg,
     rebuild_failure_log: Option<FailureLogLimiter>,
@@ -237,22 +246,28 @@ impl ProgramAudioBranch {
                 self.source_spec = program_audio_source_spec(AudioBackend::Pipewire, target);
                 self.availability.rebuild_required = true;
             }
-            if let Some(bus) = self.capture_bridge.as_ref().and_then(|bridge| bridge.bus()) {
-                while let Some(message) = bus.pop() {
-                    if matches!(
-                        message.view(),
-                        gst::MessageView::Error(_) | gst::MessageView::Eos(_)
-                    ) {
-                        self.availability.rebuild_required = true;
-                    }
-                }
-            }
+            self.availability.rebuild_required |= self.capture_end.take();
         }
         self.availability.health(
             present,
             self.device_healthy(),
             self.delivered_buffers.load(Ordering::Relaxed),
         )
+    }
+
+    /// One look at the device leg, and what `actuator` makes of it.
+    pub(super) fn look(
+        &mut self,
+        registry: &DeviceRegistry,
+        actuator: &mut AudioActuator,
+        now_ms: u64,
+    ) -> AudioAction {
+        let healthy = self.observed_healthy(registry);
+        if self.availability.rebuild_required {
+            actuator.lose(now_ms)
+        } else {
+            actuator.poll(healthy, now_ms)
+        }
     }
 
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
@@ -330,9 +345,16 @@ impl ProgramAudioBranch {
             .static_pad("sink")
             .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
         let _blocked_device_leg = BlockedPad::install(device_head_sink)?;
-        close_capture(&self.source, self.device.release(), &self.device.safety)?;
+        // A dropped reader must not remain a child that program NULL will
+        // close a second time while its driver is still returning.
+        let closed = close_capture(&self.source, &self.device);
         let _ = self.container.remove(&self.source);
-        self.device.safety.admit()?;
+        closed?;
+        self.device.safety.admit_device(
+            self.device.backend(),
+            self.device.selection(),
+            self.device.target(),
+        )?;
         let raw = (self.source_factory)(&self.source_spec)?;
         let held = self.device.release().map(|release| release.guard(&raw));
         let src = super::alsa_drift::source(raw)?;
@@ -350,7 +372,7 @@ impl ProgramAudioBranch {
             safety.admit().is_ok() && src.sync_state_with_parent().is_ok()
         };
         if !synced {
-            let _ = close_capture(&src, self.device.release(), &self.device.safety);
+            let _ = close_capture(&src, &self.device);
             let _ = self.container.remove(&src);
             return Err(EngineError::Internal("sync rebuilt audio source".into()));
         }
@@ -368,14 +390,16 @@ impl ProgramAudioBranch {
             return Ok(());
         }
         if let Some(bridge) = self.capture_bridge.as_ref() {
-            close_capture(bridge, self.device.release(), &self.device.safety)?;
+            close_capture(bridge, &self.device)?;
             self.capture_bridge = None;
         }
+        self.capture_end.take();
         let bridge = build_pipewire_capture_bridge(
             &self.device,
             &self.source_spec,
             Arc::clone(&self.source_factory),
             &self.source,
+            &self.capture_end,
         )?;
         self.capture_bridge = bridge.into_owned();
         self.availability
@@ -495,24 +519,23 @@ fn build_pipewire_capture_bridge<'a>(
     source_spec: &ElementSpec,
     source_factory: Arc<AudioSourceFactory>,
     input: &gst::Element,
+    end: &Arc<CaptureEnd>,
 ) -> Result<OpenBridge<'a>, EngineError> {
-    device.safety.admit()?;
+    device
+        .safety
+        .admit_device(device.backend(), device.selection(), device.target())?;
     let pipeline = gst::Pipeline::new();
+    end.watch(&pipeline);
     let source = source_factory(source_spec)?;
     let leaf = device.release().map(|release| release.guard(&source));
-    let bridge = OpenBridge(
-        Some(pipeline.clone()),
-        device.release(),
-        device.safety.clone(),
-    );
-    let sink = attach_capture(&pipeline, &source, input)?;
+    let bridge = OpenBridge(Some(pipeline.clone()), Some(device));
+    let (_, ready) = attach_capture(&pipeline, &source, input)?;
     if let Some(release) = device.release() {
         release.retain(&pipeline);
     }
     if let Some(leaf) = leaf {
         leaf.transfer();
     }
-    let delivered_buffers = watch_audio_delivery(&sink)?;
     let safety = device.safety.clone();
     let playing = move |element: &gst::Element| {
         safety.admit().is_ok() && element.set_state(gst::State::Playing).is_ok()
@@ -531,7 +554,7 @@ fn build_pipewire_capture_bridge<'a>(
         || Instant::now() + PIPEWIRE_BRIDGE_OPEN_TIMEOUT,
         |release| release.deadline(PIPEWIRE_BRIDGE_OPEN_TIMEOUT),
     );
-    while delivered_buffers.load(Ordering::Relaxed) == 0 {
+    while !ready.load(Ordering::Acquire) {
         if Instant::now() >= deadline {
             return Err(audio_device_unavailable(AudioBackend::Pipewire, target));
         }
@@ -544,11 +567,7 @@ fn build_pipewire_capture_bridge<'a>(
 
 /// A capture bridge until a branch owns it: an open that fails later stops it.
 #[derive(Default)]
-struct OpenBridge<'a>(
-    Option<gst::Pipeline>,
-    Option<&'a CaptureRelease>,
-    AudioSafety,
-);
+struct OpenBridge<'a>(Option<gst::Pipeline>, Option<&'a ResolvedAudioDevice>);
 
 impl OpenBridge<'_> {
     fn into_owned(mut self) -> Option<gst::Pipeline> {
@@ -558,31 +577,10 @@ impl OpenBridge<'_> {
 
 impl Drop for OpenBridge<'_> {
     fn drop(&mut self) {
-        if let Some(bridge) = self.0.take() {
-            let _ = close_capture(&bridge, self.1, &self.2);
+        if let (Some(bridge), Some(device)) = (self.0.take(), self.1) {
+            let _ = close_capture(&bridge, device);
         }
     }
-}
-
-fn close_capture(
-    element: &impl IsA<gst::Element>,
-    release: Option<&CaptureRelease>,
-    safety: &AudioSafety,
-) -> Result<(), EngineError> {
-    if let Some(release) = release {
-        if !release.close(element) {
-            return Err(EngineError::Internal(
-                "verified microphone release unconfirmed".into(),
-            ));
-        }
-    } else {
-        if !safety.close(element.upcast_ref()) {
-            return Err(EngineError::Internal(
-                "microphone release unconfirmed".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Build the shared audio tail `queue → level → a_delay(identity) → encoder →
@@ -682,7 +680,11 @@ pub(super) fn make_program_level() -> Result<gst::Element, EngineError> {
 pub(crate) fn make_audio_encode_pair(
     branch: &NetworkAudioBranch,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
-    Ok((make(branch.encoder)?, make(branch.parser)?))
+    let pair = (make(branch.encoder)?, make(branch.parser)?);
+    if branch.encoder == "voaacenc" {
+        priming::install(&pair.0, &pair.1)?;
+    }
+    Ok(pair)
 }
 
 /// Attach a single silent-audio leg (`audiotestsrc wave=silence`) into the program
@@ -840,6 +842,20 @@ pub(super) fn build_device_audio_source(
     initial: InitialAudio,
     channel: &str,
 ) -> Result<ProgramAudioBranch, EngineError> {
+    if matches!(initial, InitialAudio::Lost) {
+        // No probe or reader here. The actuator checks the endpoint before rejoining.
+        device.safety.admit()?;
+        if !device.safety.allows_silence(StartOrigin::Internal) {
+            return Err(audio_device_unavailable(
+                device.backend(),
+                device.selection(),
+            ));
+        }
+    } else {
+        device
+            .safety
+            .admit_device(device.backend(), device.selection(), device.target())?;
+    }
     let container = container.upcast_ref::<gst::Bin>();
     let switch = make("fallbackswitch")?;
     switch
@@ -851,7 +867,9 @@ pub(super) fn build_device_audio_source(
     container
         .add(&switch)
         .map_err(|e| EngineError::Internal(format!("add audio fallbackswitch: {e}")))?;
+    splice::install(&switch)?;
 
+    let capture_end = Arc::<CaptureEnd>::default();
     let source_spec = program_audio_source_spec(device.backend(), device.target());
     let mut leaf = None;
     let mut initially_lost = matches!(initial, InitialAudio::Lost);
@@ -881,19 +899,16 @@ pub(super) fn build_device_audio_source(
                     &source_spec,
                     Arc::clone(&source_factory),
                     &source,
+                    &capture_end,
                 );
-                // The failed bridge has dropped. Never cover a pending close
-                // or cancellation with silence, or attach a second switch.
+                // The failed bridge has dropped. Keep its endpoint busy until NULL.
                 let bridge = match opened {
                     Err(EngineError::ParamsInvalid(reason))
                         if matches!(initial, InitialAudio::Rollback)
                             && reason.starts_with("audio-device-unavailable:") =>
                     {
                         device.safety.admit()?;
-                        if !device
-                            .safety
-                            .allows_silence(StartOrigin::Internal, device.backend())
-                        {
+                        if !device.safety.allows_silence(StartOrigin::Internal) {
                             return Err(EngineError::ParamsInvalid(reason));
                         }
                         initially_lost = true;
@@ -951,6 +966,7 @@ pub(super) fn build_device_audio_source(
         source_spec,
         source,
         capture_bridge: capture_bridge.into_owned(),
+        capture_end,
         source_factory,
         active: if initially_lost {
             AudioLeg::Silence
@@ -972,24 +988,14 @@ pub(super) fn build_device_audio_source(
     })
 }
 
-/// Retirement wakes the worker before joining it. An unrelated wake must
-/// neither advance the next health check nor start another full interval.
 pub(super) fn audio_poll_due(stop: &AtomicBool, interval: Duration) -> bool {
-    let deadline = Instant::now() + interval;
-    while !stop.load(Ordering::Acquire) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return true;
-        }
-        thread::park_timeout(remaining);
-    }
-    false
+    CaptureEnd::default().poll_due(stop, interval)
 }
 
-/// The session-owned actuator loop: poll the device leg's health every 250 ms and
-/// drive the device⇄silence switch (failover to silence on starve, re-select the
-/// device on recovery, rebuild the selected backend source while failed). Torn down with the
-/// session via `stop`.
+/// The session-owned actuator loop: poll the device leg's health every 250 ms, or at once
+/// when its capture ended, and drive the device⇄silence switch (silence on a loss or a
+/// starve, the device on recovery, a rebuild of the selected backend source while failed).
+/// Torn down with the session via `stop`.
 pub(crate) fn audio_actuator_loop(
     branch: Arc<Mutex<ProgramAudioBranch>>,
     registry: Arc<std::sync::Mutex<DeviceRegistry>>,
@@ -997,15 +1003,16 @@ pub(crate) fn audio_actuator_loop(
 ) {
     let started = Instant::now();
     let mut actuator = AudioActuator::new();
-    while audio_poll_due(&stop, Duration::from_millis(250)) {
+    let capture_end = Arc::clone(&branch.lock().capture_end);
+    while capture_end.poll_due(&stop, Duration::from_millis(250)) {
         let now_ms = started.elapsed().as_millis() as u64;
-        let healthy = {
+        let action = {
             let registry = registry
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            branch.lock().observed_healthy(&registry)
+            branch.lock().look(&registry, &mut actuator, now_ms)
         };
-        let result = match actuator.poll(healthy, now_ms) {
+        let result = match action {
             AudioAction::None => Ok(()),
             AudioAction::SelectSilence => branch.lock().select(AudioLeg::Silence),
             AudioAction::SelectDevice => branch.lock().select(AudioLeg::Device),

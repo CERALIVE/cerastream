@@ -32,8 +32,8 @@ fails negotiation, Start can check the same verified attachment once more
 within the original two seconds. A slow close can use the remaining probe
 time, but Start must confirm the close before opening the camera again.
 
-If a USB camera sends no picture within two seconds of a live resolution
-change, the engine opens it once more, for up to two more seconds, before the
+If a USB camera sends no picture within two seconds of a live resolution or
+frame rate change, the engine opens it once more, for up to two more seconds, before the
 previous settings return. Stop, or unplugging the camera, ends that wait at once.
 
 ### Replace a camera or restore a layout

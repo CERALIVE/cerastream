@@ -9,9 +9,11 @@
 
 use super::super::super::recorded_camera::{Marks, Recording};
 use super::*;
+use crate::engine::composition::DRAWS_ALONE;
 use crate::engine::encode::VIDEO_COMPOSITOR_NAME;
 use crate::engine::hardware::VIDEO_SWITCH_NAME;
 use gstreamer::glib;
+use gstreamer_base::{self as gst_base, prelude::*};
 use gstreamer_video::{self as gst_video, prelude::*};
 use std::fmt;
 
@@ -93,6 +95,8 @@ struct Watch {
     reached: Option<u8>,
     last: [Option<Last>; 3],
     pictures: usize,
+    /// How many black pictures may still come between those of a camera.
+    black: usize,
     wrong: Option<String>,
 }
 
@@ -105,6 +109,7 @@ impl Watch {
             reached: None,
             last: [None; 3],
             pictures: 0,
+            black: 0,
             wrong: None,
         }
     }
@@ -146,6 +151,10 @@ impl Watch {
     }
 
     fn judge(&mut self, look: Look) -> Result<(), String> {
+        if look == Look::BLACK && self.black > 0 {
+            self.black -= 1;
+            return Ok(());
+        }
         let last = self.shown.replace(look);
         let Some(rank) = self.rank(Some(look)) else {
             if self.before == Some(look) {
@@ -214,6 +223,20 @@ pub(super) fn expect(now: Vec<(u8, Look)>) {
 pub(super) fn forget() {
     let mut watch = WATCH.lock();
     *watch = Watch::new();
+}
+
+/// As [`expect`], without what viewers have seen before.
+pub(super) fn expect_anew(now: Vec<(u8, Look)>) {
+    *WATCH.lock() = Watch {
+        now,
+        ..Watch::new()
+    };
+}
+
+/// Viewers may see that many black pictures from now on, besides what is expected. How many of those that
+/// were allowed before did not come.
+pub(super) fn allow_black(pictures: usize) -> usize {
+    std::mem::replace(&mut WATCH.lock().black, pictures)
 }
 
 pub(super) fn none_was_wrong() -> Result<(), String> {
@@ -295,6 +318,10 @@ fn draw_pair(info: &gst_video::VideoInfo, mark: usize, high: Option<usize>) -> g
                 let bit = high >> (y * ROWS / height * COLUMNS + column) & 1;
                 dots.fill(if bit == 1 { BRIGHT } else { DARK });
             }
+            // The box of a layout covers this corner. Until it has a picture it must look empty.
+            if y < 90 {
+                line[width / 2..][..160].fill(DARK.midpoint(BRIGHT));
+            }
         }
     }
     for plane in [1, 2] {
@@ -348,6 +375,35 @@ fn has_a_main_camera(pad: &gst::Pad, buffer: &gst::BufferRef) -> Option<bool> {
     Some(!matches!(read(&frame, whole), Mark::Background))
 }
 
+/// What `inset-alone` of the board's compositor does, decided anew for each picture: without a main camera to
+/// draw, the inset fills it. Not before the first picture of a main camera, and not once that one ends.
+/// The answer is whether this one is such a picture.
+fn draws_the_inset_alone(compositor: &gst::Element, had_a_main_camera: &AtomicBool) -> bool {
+    let has_one = |pad: &gst::Pad| {
+        let own = pad.downcast_ref::<gst_base::AggregatorPad>().unwrap();
+        let from = compositor.downcast_ref::<gst_base::Aggregator>().unwrap();
+        from.peek_next_sample(own).is_some() && own.property::<f64>("alpha") > 0.0
+    };
+    let [main, inset] = ["sink_0", "sink_1"].map(|name| compositor.static_pad(name));
+    let draws_main = main.as_ref().is_some_and(has_one);
+    let ends = main.is_some_and(|pad| pad.downcast::<gst_base::AggregatorPad>().unwrap().is_eos());
+    let had_one = had_a_main_camera.fetch_or(draws_main, Ordering::SeqCst);
+    let Some(inset) = inset else { return false };
+    let alone = had_one && !draws_main && !ends && has_one(&inset);
+    let caps = compositor
+        .static_pad("src")
+        .and_then(|pad| pad.current_caps());
+    let whole = caps.and_then(|caps| gst_video::VideoInfo::from_caps(&caps).ok());
+    let place = match whole.filter(|_| alone) {
+        Some(whole) => [0, 0, whole.width() as i32, whole.height() as i32],
+        None => inset_box().map(|(_, value)| value),
+    };
+    for ((name, _), value) in inset_box().into_iter().zip(place) {
+        inset.set_property(name, value);
+    }
+    alone
+}
+
 /// A picture goes into an encoder. Those that only try out an encoder have no compositor and no switch.
 /// `boxed` is whether this one has had a layout with its box.
 fn goes_out(pad: &gst::Pad, buffer: &gst::BufferRef, boxed: &AtomicBool) -> Option<()> {
@@ -360,6 +416,8 @@ fn goes_out(pad: &gst::Pad, buffer: &gst::BufferRef, boxed: &AtomicBool) -> Opti
     if compositor.is_none() && bin.by_name(VIDEO_SWITCH_NAME).is_none() {
         return None;
     }
+    // One camera fills it, as without a layout.
+    let compositor = compositor.filter(|_| !buffer.flags().contains(gst::BufferFlags::MARKER));
     let frame_info = || gst_video::VideoInfo::from_caps(pad.current_caps()?.as_ref()).ok();
     let info = frame_info();
     let frame = info
@@ -419,13 +477,26 @@ mod tracer {
                     let pad = element
                         .static_pad("src")
                         .expect("a compositor has a source");
-                    pad.add_probe(gst::PadProbeType::BUFFER, |pad, info| {
-                        let sends = info.buffer().and_then(|own| has_a_main_camera(pad, own));
-                        if sends == Some(false) {
-                            gst::PadProbeReturn::Drop
-                        } else {
-                            gst::PadProbeReturn::Ok
+                    let alone = std::sync::Arc::new(AtomicBool::new(false));
+                    if DRAWS_ALONE.load(Ordering::SeqCst) {
+                        let (alone, had_a_main_camera) = (alone.clone(), AtomicBool::new(false));
+                        element.set_property("emit-signals", true);
+                        element.connect("samples-selected", false, move |args| {
+                            let own = args[0].get::<gst::Element>().unwrap();
+                            let now = draws_the_inset_alone(&own, &had_a_main_camera);
+                            alone.store(now, Ordering::SeqCst);
+                            None
+                        });
+                    }
+                    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                        let buffer = info.buffer_mut().unwrap();
+                        if alone.load(Ordering::SeqCst) {
+                            let buffer = buffer.make_mut();
+                            buffer.set_flags(gst::BufferFlags::MARKER);
+                        } else if has_a_main_camera(pad, buffer) == Some(false) {
+                            return gst::PadProbeReturn::Drop;
                         }
+                        gst::PadProbeReturn::Ok
                     });
                 }
                 "GstX264Enc" => {

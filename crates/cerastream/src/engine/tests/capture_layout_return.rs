@@ -7,6 +7,116 @@ use crate::engine::held_devices::Rebuild;
 
 const IDS: [&str; 2] = ["a-cam", "a-renumbered"];
 
+fn silence_first_open(matrix: &Matrix, target: &'static str) -> Arc<AtomicBool> {
+    let realize = matrix.engine.test_leg_realizer.lock().clone().unwrap();
+    let silent = Arc::new(AtomicBool::new(false));
+    let used = Arc::clone(&silent);
+    matrix
+        .engine
+        .set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+            let leg = realize(pipeline, switch, id, index)?;
+            if id == target && !used.swap(true, Ordering::Relaxed) {
+                leg.as_ref()
+                    .unwrap()
+                    .sink_pad
+                    .peer()
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop)
+                    .unwrap();
+            }
+            Ok(leg)
+        }));
+    silent
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_first_return_of_the_renumbered_main() {
+    let matrix = layout();
+    matrix.registry(vec![second("b-cam")]);
+    matrix.suspend_to_second().await;
+    let silent = silence_first_open(&matrix, "a-renumbered");
+    let pictures = rejoin(
+        &matrix,
+        vec![first("a-renumbered"), second("b-cam")],
+        &["a-renumbered"],
+    );
+    assert!(silent.load(Ordering::Relaxed));
+    assert!(pictures.misses.contains_key("a-renumbered"));
+    assert_resumes(&matrix, "a-renumbered", "b-cam");
+}
+
+// A miss belongs to the old route, but only the new ID can prove the
+// picture. Count each camera independently, without advancing its clock.
+#[derive(Default)]
+struct Pictures<'a> {
+    misses: std::collections::BTreeMap<&'a str, u32>,
+}
+
+impl<'a> Pictures<'a> {
+    fn pass(&mut self, matrix: &Matrix, rows: &[DiscoveredDevice], ids: &[&'a str]) -> bool {
+        use crate::engine::capture_resilience::REBIND_ATTEMPT_BUDGET;
+        use cerastream_ipc::error::CaptureCause;
+
+        // A rebuild can already have opened a survivor. A returning main
+        // can also retire an old inset pad, leaving its open to the next pass.
+        let before: std::collections::BTreeMap<_, _> = {
+            let inner = matrix.engine.inner.lock();
+            let session = inner.session.as_ref().unwrap();
+            session
+                .legs
+                .iter()
+                .filter(|leg| leg.is_capture)
+                .map(|leg| (leg.id.clone(), leg.sink_pad.clone()))
+                .collect()
+        };
+        matrix.engine.settled_rebind_tick();
+        let (_, returns) = matrix.engine.returning_cameras(rows.to_vec());
+        let inner = matrix.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let ctx = session.rebind.as_ref().unwrap();
+        let mut ready = true;
+        for &id in ids {
+            if let Some(leg) = session
+                .legs
+                .iter()
+                .find(|leg| leg.is_capture && leg.id == id)
+            {
+                assert!(
+                    before.get(id) == Some(&leg.sink_pad) || ctx.committed_at.contains_key(id),
+                    "{id} reopened without a commit"
+                );
+                continue;
+            }
+            let route = returns.place_of(id).unwrap_or(id);
+            ready = false;
+            if before.contains_key(route) && !ctx.capture_causes.contains_key(route) {
+                assert!(
+                    session.cameras.is_lost(route),
+                    "old pad still active: {route}"
+                );
+                continue;
+            }
+            let count = self.misses.entry(id).or_default();
+            *count += 1;
+            assert_eq!(
+                ctx.capture_causes.get(route),
+                Some(&CaptureCause::NoSignal),
+                "{id} via {route}"
+            );
+            assert_eq!(ctx.lanes[route].fast_attempts, *count, "{id} via {route}");
+            assert!(*count < REBIND_ATTEMPT_BUDGET, "{id} never sent a picture");
+        }
+        ready
+    }
+}
+
+fn rejoin<'a>(matrix: &Matrix, rows: Vec<DiscoveredDevice>, ids: &[&'a str]) -> Pictures<'a> {
+    *matrix.engine.device_registry.lock().unwrap() = registry(rows.clone());
+    let mut pictures = Pictures::default();
+    while !pictures.pass(matrix, &rows, ids) {}
+    pictures
+}
+
 fn first(id: &str) -> DiscoveredDevice {
     DiscoveredDevice {
         serial: Some("FIRST".into()),
@@ -103,10 +213,10 @@ async fn delayed_loss(kind: TransitionKind) {
         matrix.internal_factory(Arc::clone(&builds));
         if recovered {
             let (start, clock) = matrix.clock();
-            matrix.registry(vec![a.clone(), b.clone()]);
+            rejoin(&matrix, vec![a.clone(), b.clone()], &["a-cam"]);
             if composed {
                 // The second pass replaces the inset's stale pad.
-                matrix.registry(vec![a, b.clone()]);
+                rejoin(&matrix, vec![a, b.clone()], &["b-cam"]);
                 // Matrix::composition pins a fallbackswitch to the primary
                 // pad. Unlike a compositor it cannot follow a new sink_0.
                 let inner = engine.inner.lock();
@@ -182,7 +292,7 @@ fn a_first_camera_back_within_the_grace_resumes_its_layout() {
     for id in IDS {
         let matrix = layout();
         matrix.registry(vec![second("b-cam")]);
-        matrix.registry(vec![first(id), second("b-cam")]);
+        rejoin(&matrix, vec![first(id), second("b-cam")], &[id]);
         {
             let inner = matrix.engine.inner.lock();
             let session = inner.session.as_ref().unwrap();
@@ -191,7 +301,7 @@ fn a_first_camera_back_within_the_grace_resumes_its_layout() {
             assert_eq!([&layout.primary_input_id, &session.active], [id, id]);
         }
         // The second camera's pad is stale after the fault: the next pass rebuilds it.
-        matrix.registry(vec![first(id), second("b-cam")]);
+        rejoin(&matrix, vec![first(id), second("b-cam")], &["b-cam"]);
         assert_eq!(legs(&matrix), [id, "b-cam"]);
         let proven = matrix.engine.known_good.lock().confirmed_target().unwrap();
         let inner = matrix.engine.inner.lock();
@@ -247,7 +357,7 @@ async fn a_first_camera_back_after_the_grace_resumes_its_layout() {
             }
             matrix.suspend_to_second().await;
             assert_eq!(legs(&matrix), ["b-cam"]);
-            matrix.registry(vec![first(id), second("b-cam")]);
+            rejoin(&matrix, vec![first(id), second("b-cam")], &[id]);
             assert_eq!(legs(&matrix), [id, "b-cam"], "{id}: not opened again");
             assert_resumes(&matrix, id, "b-cam");
         }
@@ -269,13 +379,13 @@ async fn both_lost(during: bool) {
             *matrix.engine.device_registry.lock().unwrap() = registry(vec![back.clone()]);
         }
         matrix.suspend_to_second().await;
-        matrix.registry(vec![back.clone()]);
+        rejoin(&matrix, vec![back.clone()], &[&back.id]);
         assert_eq!(legs(&matrix), [back.id.as_str()], "not opened again");
         let first_is_back = back.serial.as_deref() == Some("FIRST");
         let gone = if first_is_back { "b-cam" } else { "a-cam" };
         matrix.checkpoint(CaptureState::Degraded, &back.id, &[gone]);
         assert!(settled(&matrix).is_none(), "one camera is still away");
-        matrix.registry(vec![back.clone(), late.clone()]);
+        rejoin(&matrix, vec![back.clone(), late.clone()], &[&late.id]);
         let (first, second) = if first_is_back {
             (&back.id, &late.id)
         } else {
@@ -302,7 +412,7 @@ async fn a_first_camera_is_waited_for_after_a_failed_resume() {
     let matrix = layout();
     matrix.registry(vec![second("b-cam")]);
     matrix.suspend_to_second().await;
-    matrix.registry(vec![first("a-cam"), second("b-cam")]);
+    rejoin(&matrix, vec![first("a-cam"), second("b-cam")], &["a-cam"]);
     assert_resumes(&matrix, "a-cam", "b-cam");
     let harbor = standby_only_projection(&request("a-cam"), None);
     let refused = EngineError::Internal("refused".into());
@@ -317,7 +427,11 @@ async fn a_first_camera_is_waited_for_after_a_failed_resume() {
     matrix.registry(vec![second("b-cam")]);
     matrix.run_suspend().await;
     assert_eq!(legs(&matrix), ["b-cam"]);
-    matrix.registry(vec![first("a-renumbered"), second("b-cam")]);
+    rejoin(
+        &matrix,
+        vec![first("a-renumbered"), second("b-cam")],
+        &["a-renumbered"],
+    );
     assert_resumes(&matrix, "a-renumbered", "b-cam");
 }
 
@@ -335,7 +449,7 @@ async fn a_twin_of_the_lost_first_camera_stays_on_air() {
     matrix.registry(vec![twin.clone()]);
     matrix.suspend_to_second().await;
     matrix.checkpoint(CaptureState::Degraded, "b-cam", &["a-cam"]);
-    matrix.registry(vec![first("a-cam"), twin]);
+    rejoin(&matrix, vec![first("a-cam"), twin], &["a-cam"]);
     assert_resumes(&matrix, "a-cam", "b-cam");
 }
 
@@ -364,18 +478,14 @@ async fn a_second_camera_on_the_first_ones_number_stays_the_second() {
         matrix.registry(vec![second("b-cam")]);
         matrix.suspend_to_second().await;
         // Its old leg has to let go first, which can take more than one pass.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while legs(&matrix) != ["a-cam"] {
-            assert!(Instant::now() < deadline, "the second camera stays away");
-            matrix.registry(vec![second("a-cam")]);
-        }
+        traded_numbers::open_until(&matrix, &[second("a-cam")], &["a-cam"]);
         assert_eq!(
             named(&matrix),
             [["serial:FIRST".into(), "a-cam".to_string()]]
         );
         matrix.checkpoint(CaptureState::Degraded, "a-cam", &["serial:FIRST"]);
         assert!(settled(&matrix).is_none(), "the first camera is still away");
-        matrix.registry(vec![second("a-cam"), first(late)]);
+        rejoin(&matrix, vec![second("a-cam"), first(late)], &[late]);
         assert_resumes(&matrix, late, "a-cam");
     }
 }
@@ -398,8 +508,12 @@ async fn a_third_camera_on_the_first_ones_number_takes_its_place() {
                 *matrix.engine.device_registry.lock().unwrap() = registry(plugged.clone());
             }
             matrix.suspend_to_second().await;
-            matrix.registry(plugged);
-            matrix.registry(vec![third(), second("b-cam"), first("c-cam")]);
+            rejoin(&matrix, plugged, &["a-cam"]);
+            rejoin(
+                &matrix,
+                vec![third(), second("b-cam"), first("c-cam")],
+                &["b-cam"],
+            );
             assert_eq!(legs(&matrix), ["a-cam", "b-cam"], "{case}");
             let on_air = {
                 let inner = matrix.engine.inner.lock();
@@ -421,9 +535,11 @@ async fn cameras_that_trade_numbers_keep_their_places() {
         let back: Vec<_> = before.iter().map(|at| traded()[*at].clone()).collect();
         let live = layout();
         live.registry(vec![]);
-        live.registry(back.clone());
-        live.registry(traded().to_vec());
-        live.registry(traded().to_vec());
+        let ids: Vec<_> = back.iter().map(|row| row.id.as_str()).collect();
+        rejoin(&live, back.clone(), &ids);
+        let next = if before == [0] { "a-cam" } else { "b-cam" };
+        rejoin(&live, traded().to_vec(), &[next]);
+        rejoin(&live, traded().to_vec(), &["a-cam", "b-cam"]);
         let expected = ["b-cam".to_string(), "a-cam".to_string()];
         assert_eq!(named(&live), [expected.clone(), expected], "{before:?}");
         let up = |matrix: &Matrix| {
@@ -439,7 +555,7 @@ async fn cameras_that_trade_numbers_keep_their_places() {
         rebuilt.registry(vec![]);
         *rebuilt.engine.device_registry.lock().unwrap() = registry(back);
         rebuilt.suspend_to_second().await;
-        rebuilt.registry(traded().to_vec());
+        rejoin(&rebuilt, traded().to_vec(), &["a-cam", "b-cam"]);
         assert_eq!(legs(&rebuilt), ["a-cam", "b-cam"], "{before:?}");
         assert_resumes(&rebuilt, "b-cam", "a-cam");
     }
@@ -454,7 +570,11 @@ fn a_layout_of_other_cameras_is_left_alone() {
     other.composition.as_mut().unwrap().secondary_input_id = "d-cam".into();
     matrix.engine.force_known_good(other.clone());
     matrix.registry(vec![]);
-    matrix.registry(vec![first("a-renumbered"), second("b-renumbered")]);
+    rejoin(
+        &matrix,
+        vec![first("a-renumbered"), second("b-renumbered")],
+        &["a-renumbered", "b-renumbered"],
+    );
     let moved = ["a-renumbered".to_string(), "b-renumbered".to_string()];
     assert_eq!(named(&matrix), [moved.clone(), moved]);
     let kept = matrix.engine.known_good.lock().confirmed_target().unwrap();
@@ -504,7 +624,11 @@ async fn a_rollback_waits_for_the_first_camera_of_its_layout() {
         inner.change_in_flight = false;
     }
     assert_eq!(legs(&matrix), ["b-cam"]);
-    matrix.registry(vec![first("a-renumbered"), second("b-cam")]);
+    rejoin(
+        &matrix,
+        vec![first("a-renumbered"), second("b-cam")],
+        &["a-renumbered"],
+    );
     assert_eq!(legs(&matrix), ["a-renumbered", "b-cam"], "not opened again");
     let moved = ["a-renumbered".to_string(), "b-cam".to_string()];
     assert_eq!(named(&matrix), [moved]);
@@ -544,25 +668,81 @@ fn rebuild_without_secondary(matrix: &Matrix, present: Vec<DiscoveredDevice>, ex
     }
 }
 
-fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>) {
+// Discovery does not prove a picture. Supervision keeps checking the same
+// registry after a silent open. Only age the dwell once the new ID commits.
+fn assert_inset_returns(matrix: &Matrix) {
+    use crate::engine::capture_resilience::REBIND_ATTEMPT_BUDGET;
+    use cerastream_ipc::error::CaptureCause;
+
+    for attempt in 1..=REBIND_ATTEMPT_BUDGET {
+        {
+            let inner = matrix.engine.inner.lock();
+            let ctx = inner.session.as_ref().unwrap().rebind.as_ref().unwrap();
+            if ctx.committed_at.contains_key("b-renumbered") {
+                break;
+            }
+            assert_eq!(
+                ctx.capture_causes.get("b-cam"),
+                Some(&CaptureCause::NoSignal)
+            );
+            assert_eq!(ctx.lanes["b-cam"].fast_attempts, attempt);
+            assert!(
+                attempt < REBIND_ATTEMPT_BUDGET,
+                "inset never sent a picture"
+            );
+        }
+        matrix.assert_capture(CaptureState::Degraded, "a-cam", &["b-cam"]);
+        matrix.engine.composition_suspend_tick();
+        assert!(matrix.engine.inner.lock().intent.pending.is_none());
+        matrix.engine.capture_rebind_tick();
+    }
+    assert_resumes(matrix, "a-cam", "b-renumbered");
+}
+
+fn rollback_without_secondary(mut present: Vec<DiscoveredDevice>, silent_first: bool) {
     let mut matrix = layout();
     present.push(first("a-cam"));
     rebuild_without_secondary(&matrix, present.clone(), "a-cam");
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
     assert!(settled(&matrix).is_none(), "the inset is still missing");
     present.push(second("b-renumbered"));
-    matrix.registry(present);
-    assert_resumes(&matrix, "a-cam", "b-renumbered");
+    if silent_first {
+        let realize = matrix.engine.test_leg_realizer.lock().clone().unwrap();
+        let playable = Arc::clone(&realize);
+        matrix
+            .engine
+            .set_test_leg_realizer(Arc::new(move |pipeline, switch, id, index| {
+                let leg = realize(pipeline, switch, id, index)?.unwrap();
+                assert_eq!(id, "b-renumbered");
+                leg.sink_pad
+                    .peer()
+                    .unwrap()
+                    .add_probe(gst::PadProbeType::BUFFER, |_, _| gst::PadProbeReturn::Drop)
+                    .unwrap();
+                Ok(Some(leg))
+            }));
+        matrix.registry(present);
+        matrix.engine.set_test_leg_realizer(playable);
+        matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
+    } else {
+        matrix.registry(present);
+    }
+    assert_inset_returns(&matrix);
 }
 
 #[test]
 fn rollback_without_secondary_keeps_the_primary_instead_of_black() {
-    rollback_without_secondary(vec![]);
+    rollback_without_secondary(vec![], false);
+}
+
+#[test]
+fn rollback_recovers_the_inset_after_a_silent_first_open_without_another_plug() {
+    rollback_without_secondary(vec![], true);
 }
 
 #[test]
 fn rollback_without_secondary_keeps_the_primary_instead_of_a_third_camera() {
-    rollback_without_secondary(vec![camera("0-third", "image/jpeg")]);
+    rollback_without_secondary(vec![camera("0-third", "image/jpeg")], false);
 }
 
 #[test]
@@ -575,7 +755,11 @@ fn the_inset_returns_after_the_main_camera_drops_later_than_rollback() {
     matrix.registry(vec![third.clone()]);
     matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam", "b-cam"]);
     let (start, clock) = matrix.clock();
-    matrix.registry(vec![third, second("b-renumbered")]);
+    rejoin(
+        &matrix,
+        vec![third, second("b-renumbered")],
+        &["b-renumbered"],
+    );
     matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
     matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam"]);
     matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
@@ -592,13 +776,17 @@ fn the_main_camera_returns_before_the_inset_after_a_later_loss() {
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
     matrix.registry(vec![spare.clone()]);
     let (start, clock) = matrix.clock();
-    matrix.registry(vec![spare.clone(), first("a-cam")]);
+    rejoin(&matrix, vec![spare.clone(), first("a-cam")], &["a-cam"]);
     matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
     matrix.checkpoint(CaptureState::Degraded, "0-third", &["b-cam"]);
     matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
     matrix.checkpoint(CaptureState::Degraded, "a-cam", &["b-cam"]);
     assert!(settled(&matrix).is_none(), "the inset is still away");
-    matrix.registry(vec![spare, first("a-cam"), second("b-cam")]);
+    rejoin(
+        &matrix,
+        vec![spare, first("a-cam"), second("b-cam")],
+        &["b-cam"],
+    );
     assert_resumes(&matrix, "a-cam", "b-cam");
 }
 
@@ -761,7 +949,7 @@ fn rollback_without_either_layout_camera_returns_to_the_secondary() {
     matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam", "b-cam"]);
 
     let (start, clock) = matrix.clock();
-    matrix.registry(vec![third, second("b-cam")]);
+    rejoin(&matrix, vec![third, second("b-cam")], &["b-cam"]);
     matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS - 1);
     matrix.checkpoint(CaptureState::Degraded, "0-third", &["a-cam"]);
     matrix.tick_at(start, &clock, RESUME_STABLE_DWELL_MS);
@@ -825,7 +1013,7 @@ async fn a_rolled_back_layout_returns_after_changes_on_the_main_camera_alone() {
         assert!(settled(&matrix).is_none(), "the inset is still missing");
     }
     matrix.registry(vec![first("a-cam"), second("b-renumbered")]);
-    assert_resumes(&matrix, "a-cam", "b-renumbered");
+    assert_inset_returns(&matrix);
 }
 
 #[path = "traded_numbers.rs"]
@@ -873,7 +1061,8 @@ fn rollback_with_only(survivor: DiscoveredDevice, missing: DiscoveredDevice) {
     }
     matrix.checkpoint(CaptureState::Degraded, &survivor.id, &[&missing.id]);
     assert!(settled(&matrix).is_none());
-    matrix.registry(vec![survivor, missing]);
+    let id = missing.id.clone();
+    rejoin(&matrix, vec![survivor, missing], &[&id]);
     assert_resumes(&matrix, "a-cam", "b-cam");
 }
 
@@ -906,8 +1095,8 @@ async fn two_cameras_with_one_serial_keep_their_places_when_their_hub_moves() {
         matrix.registry(vec![]);
         matrix.suspend_to_second().await;
         let moved = order.map(|id| on(id, "6-1"));
-        matrix.registry(vec![moved[0].clone()]);
-        matrix.registry(moved.to_vec());
+        rejoin(&matrix, vec![moved[0].clone()], &[order[0]]);
+        rejoin(&matrix, moved.to_vec(), &[order[1]]);
         let (_, resumed) = settled(&matrix).expect("the layout resumes");
         let layout = resumed.composition.unwrap();
         let shown = [resumed.input_id.unwrap(), layout.secondary_input_id];

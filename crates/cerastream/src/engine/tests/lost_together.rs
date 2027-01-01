@@ -301,7 +301,7 @@ async fn passthrough_does_not_take_its_backup_for_the_lost_camera() {
         return;
     }
     // The backup is there at the Start, or is plugged in during the stream. The first stream that
-    // stands in can fail, and the next one is built from black.
+    // stands in can fail, and the backup joins the black one after it.
     for (unplugged, later, retried) in [
         (false, false, false),
         (true, false, false),
@@ -340,7 +340,8 @@ async fn passthrough_does_not_take_its_backup_for_the_lost_camera() {
         if retried {
             assert_eq!(active_input(&engine).as_deref(), Some(STANDBY_LEG_ID));
             engine.passthrough_suspend_tick_at(Instant::now());
-            run_queued(&engine).await;
+            assert!(engine.inner.lock().intent.pending.is_none());
+            settle(&engine);
         }
         let backup = (C.to_string(), "7-1".to_string());
         assert_eq!(on_air(&engine), backup, "unplugged: {unplugged}");

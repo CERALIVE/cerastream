@@ -182,7 +182,9 @@ fn observe_gop_for_output(
         // A slow close re-encodes, as a Start did before this probe, once the camera
         // is free for it; a camera still held after that is the Start's real failure.
         return match owner {
-            Some(owner) if owner.settle(owner.deadline(GOP_PROBE_MAX)) => {
+            Some(owner)
+                if owner.settle_probe(pipeline, owner.deadline(GOP_PROBE_MAX), &|| false) =>
+            {
                 Ok(GopProbe::ReleaseLate { duration_ms })
             }
             _ => Err(release_unconfirmed(owner)),
@@ -252,6 +254,21 @@ pub(super) fn observe_then_close<T: Send + 'static>(
         |owner| owner.close(pipeline),
     );
     Ok((result, released))
+}
+
+/// The journal line of one try of a camera check: when its open returned, its first picture
+/// arrived and its close was confirmed, each counted from the start of that try.
+pub(super) fn log_check(
+    (camera, nth): super::capture::Try<'_>,
+    times: [Option<Duration>; 3],
+    result: &impl std::fmt::Debug,
+) {
+    let [open, picture, close] =
+        times.map(|at| at.map_or("none".into(), |at| at.as_millis().to_string()));
+    cerastream_core::jlog!(
+        Info,
+        "capture check camera={camera} try={nth} open_ms={open} picture_ms={picture} close_ms={close} result={result:?}"
+    );
 }
 
 /// Classify observed keyframe timestamps into a [`GopProbe`] (pure, so the cadence

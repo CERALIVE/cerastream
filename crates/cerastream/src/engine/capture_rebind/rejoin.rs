@@ -112,7 +112,7 @@ impl Engine {
             if let Some(graph) = &owner {
                 graph.forget(&leg.sink_pad);
             }
-            discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+            discard_realized_leg(job, Some(leg), &self.kept_capture);
         };
         if let Some(graph) = &owner {
             if let Err(error) = graph.register(&leg.sink_pad, &leg.elements, true) {
@@ -195,7 +195,7 @@ impl Engine {
                 graph.forget(&l.sink_pad);
             }
             drop(inner);
-            discard_realized_leg(&job.pipeline, &job.target, leg, &self.kept_capture);
+            discard_realized_leg(job, leg, &self.kept_capture);
             return notices;
         }
         let layout = inner
@@ -221,6 +221,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         match commit_attached(&mut notices, session, job, leg, &mut edits) {
             Ok(()) => {
+                edits.report(session);
                 // opened clears the old mark. Check the new attachment against
                 // the retained program route, not the tuple used for this open.
                 if !layout
@@ -241,7 +242,7 @@ impl Engine {
                     graph.forget(&leg.sink_pad);
                 }
                 drop(inner);
-                discard_realized_leg(&job.pipeline, &job.target, Some(leg), &self.kept_capture);
+                discard_realized_leg(job, Some(leg), &self.kept_capture);
             }
         }
         notices
@@ -326,9 +327,11 @@ impl Engine {
         };
         if let Some(session) = inner.session.as_mut() {
             if let Some(live) = session.composition.as_mut() {
+                if session.active == from {
+                    to.clone_into(&mut session.active);
+                }
                 if live.primary_input_id == from {
                     to.clone_into(&mut live.primary_input_id);
-                    to.clone_into(&mut session.active);
                 }
                 if live.secondary_input_id == from {
                     let mut layout = live.config().clone();
@@ -545,7 +548,7 @@ impl Session {
             || (!self.cameras.program_output && self.cameras.stands_in(route_id));
         let selected = is_pick.then_some(device.id.as_str()).or(own.selected);
         let own = CaptureLegBuild { selected, ..own };
-        if self.cameras.program_output {
+        if self.cameras.program_output || self.leads_as_it_is(route_id, device) {
             return Some(job(&own.for_output(device, true)));
         }
         // It can lack what was set while it was away, or for the backup.
@@ -664,6 +667,7 @@ pub(super) fn record_attached(
         .capture_targets
         .insert(job.device.id.clone(), job.target.clone());
     let stood_in = !session.cameras.program_output && session.cameras.stands_in(&job.route_id);
+    let as_it_is = session.leads_as_it_is(&job.route_id, &job.device);
     session.cameras.opened(&job.route_id, &job.device);
     if job.kept.is_some() {
         session.cameras.set_stands_in(&job.device.id);
@@ -682,7 +686,7 @@ pub(super) fn record_attached(
         } else {
             // Renumber the route, not the tuple projected for this particular open.
             let route = match job.target {
-                _ if session.cameras.program_output => {
+                _ if session.cameras.program_output || as_it_is => {
                     let mut route = ctx.snapshot_build(&job.route_id);
                     if let Some(own) = &mut route {
                         if own.leg_build().selected == Some(job.route_id.as_str()) {
@@ -811,21 +815,19 @@ impl RebindJob {
 /// Undo a leg realized for a session that is no longer live: back to NULL, its
 /// switch pad released, out of the pipeline. Without this a stale probe would
 /// leave orphaned elements running inside a graph nobody is reading.
-fn discard_realized_leg(
-    pipeline: &gst::Pipeline,
-    target: &CaptureLegTarget,
-    leg: Option<RealizedCaptureLeg>,
-    kept: &CaptureRelease,
-) {
+fn discard_realized_leg(job: &RebindJob, leg: Option<RealizedCaptureLeg>, kept: &CaptureRelease) {
     let Some(leg) = leg else {
         return;
     };
     if let Some(peer) = leg.sink_pad.peer() {
         let _ = peer.unlink(&leg.sink_pad);
     }
-    target.release_pad(&leg.sink_pad);
+    job.target.release_pad(&leg.sink_pad);
+    let identity = cerastream_core::sources::stable_identity(&job.device);
     for element in &leg.elements {
-        kept.close(element);
-        let _ = pipeline.remove(element);
+        if !kept.close(element) {
+            kept.identify(element, &identity);
+        }
+        let _ = job.pipeline.remove(element);
     }
 }

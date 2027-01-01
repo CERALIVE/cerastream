@@ -191,16 +191,21 @@ on its first open after a replug. With a verified attachment, Start checks
 that camera once more after a confirmed close, using only the time left
 in the same two-second probe window. Busy, moved and silent cameras do not
 get this retry. Neither do Auto, backup probes or live rebuilds.
-A live size change that the [running encoder](../agents/picture.md) cannot make has a
-retry of its own (`CaptureProbe::Resize`): a USB camera now and then opens and never
+A live frame rate change, or a size change that the
+[running encoder](../agents/picture.md) cannot make, has a
+retry of its own (`CaptureProbe::OutputEdit`): a USB camera now and then opens and never
 sends a picture, and the next open works. When the camera the change puts on air stayed silent for its whole two-second window, the
 change opens it once more, for up to two more seconds, before it rolls back. The
 main camera of a picture-in-picture layout gets it too. Any Stop, or the camera
 leaving its USB port, ends that wait at once. No other refusal gets it, nor do
-backups, a layout's second camera, changes that keep the resolution, rollbacks,
+backups, a layout's second camera, changes that keep size and rate, rollbacks,
 automatic rebuilds or inputs without a verified USB attachment, HDMI included.
+Each check of a Start or a change logs `capture check camera=ID try=N open_ms=
+picture_ms= close_ms= result=`. The times count from the start of that check: the
+open returned, the first picture arrived, the close was confirmed. `none` means that
+it did not happen. A check whose graph ran out of its build time logs nothing.
 Passthrough has its own check of up to four seconds (`probe_gop`) and no retry.
-Only an eligible transcode path gets the resize retry. A failed probe
+Only an eligible transcode path gets this retry. A failed probe
 does not authorize converting live passthrough for a nonnative output edit.
 Auto can use another playable camera. If the operator named the refused camera,
 the last check before PLAYING fails a fresh Start with `capture-source-unavailable`
@@ -963,6 +968,11 @@ status (`capture_state.rs`) reports `state: standby`, `standby_since_ms`,
 no `active_source` and the degraded roster. While an attached spare warms,
 neither Apply nor rollback can use black as proof of its video.
 
+The engine sends one full program status for the camera changes it handles
+together. It reports the new selection before closing the old camera and
+before probing for a replacement. A successful rejoin sends a fresh status.
+Repeated errors for the same lost camera leave the two-second heartbeat alone.
+
 ### Bitrate floor
 
 A black frame encodes to almost nothing, and a balancer that sees an empty send
@@ -1256,6 +1266,12 @@ own FLOOR DECISION RULE requires reverting an OWED-or-failed floor. The floor,
 its black leg, `capture_rebind.rs::fault_composition_floor`, and the a21ec5d
 active-pad-selection fix that followed it are all removed. The paragraphs below
 describe the current, post-revert mechanism.
+
+Since 2026-12-30 a compositor with `inset-alone` covers a lost primary in the running
+graph (`capture_rebind/cover.rs`,
+[rules](../agents/rk3588-composition-is-a-distinct-session-mode.md)). What follows is the
+way for an older compositor, for an error of the compositor itself, and for an inset that
+cannot cover.
 
 Composition has no standby leg. A vanish, an attributed primary-leg bus error,
 and a genuine compositor-origin refusal ALL take the SAME handler,

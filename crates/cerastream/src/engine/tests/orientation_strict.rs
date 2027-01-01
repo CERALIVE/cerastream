@@ -23,6 +23,9 @@ pub(super) static MODES: OnceLock<Vec<Recording>> = OnceLock::new();
 static REAR: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only frame rate of the camera `rear`, instead of the 30 of every other one.
 static REAR_RATE: OnceLock<u32> = OnceLock::new();
+/// The same for the next camera that has its number, once it `REPLACED` this one.
+static NEXT_REAR_RATE: OnceLock<u32> = OnceLock::new();
+static REPLACED: AtomicBool = AtomicBool::new(false);
 /// The lowest and the highest rate of that camera, if its driver gives a range. It can send every one between.
 static REAR_RANGE: OnceLock<(u32, u32)> = OnceLock::new();
 /// The only sizes of the camera, instead of the usual ones.
@@ -37,9 +40,31 @@ static GONE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new(
 /// What happens as a camera is opened for the given time from now on.
 type AtOpen = (String, usize, Box<dyn FnOnce() + Send>);
 static AT_OPEN: parking_lot::Mutex<Vec<AtOpen>> = parking_lot::Mutex::new(Vec::new());
+/// What happens as a camera is closed the next time.
+type AtClose = (String, Box<dyn FnOnce() + Send>);
+static AT_CLOSE: parking_lot::Mutex<Vec<AtClose>> = parking_lot::Mutex::new(Vec::new());
+/// Every open of a camera, for a check or for the program.
+static OPENED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+/// The cameras that send nothing, also the one that is open.
+static SILENT: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// The camera `id` sends no pictures while it is one of the [`SILENT`] ones.
+pub(super) fn can_fall_silent(source: &gst::Element, id: &str) {
+    let id = id.to_owned();
+    let pad = source.static_pad("src").unwrap();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if SILENT.lock().contains(&id) {
+            gst::PadProbeReturn::Drop
+        } else {
+            gst::PadProbeReturn::Ok
+        }
+    })
+    .unwrap();
+}
 
 /// The engine opens the camera `id`: first to check it, then for the program. Whether it is there.
 pub(super) fn opens(id: &str) -> bool {
+    OPENED.lock().push(id.into());
     let due = {
         let mut waiting = AT_OPEN.lock();
         let own = waiting.iter().position(|(own, ..)| own == id);
@@ -54,8 +79,22 @@ pub(super) fn opens(id: &str) -> bool {
     !GONE.lock().iter().any(|own| own == id)
 }
 
+/// The engine closes the camera `id`.
+pub(super) fn closes(id: &str) {
+    let due = {
+        let mut waiting = AT_CLOSE.lock();
+        let own = waiting.iter().position(|(own, _)| own == id);
+        own.map(|at| waiting.remove(at).1)
+    };
+    if let Some(happens) = due {
+        happens();
+    }
+}
+
 pub(super) fn rate_of(id: &str) -> u32 {
-    let own = REAR_RATE.get().filter(|_| id == "rear");
+    let next = NEXT_REAR_RATE.get();
+    let next = next.filter(|_| REPLACED.load(Ordering::SeqCst));
+    let own = next.or(REAR_RATE.get()).filter(|_| id == "rear");
     own.copied().unwrap_or(30)
 }
 
@@ -159,7 +198,8 @@ fn recordings() {
 
 fn record_sizes(sizes: &[(u32, u32)]) {
     // A rate that the camera lacks links as well. It refuses once it is opened.
-    let rates = std::collections::BTreeSet::from([25, 30, rate_of("rear")]);
+    let mut rates = std::collections::BTreeSet::from([25, 30, rate_of("rear")]);
+    rates.extend(NEXT_REAR_RATE.get());
     let modes = rates.iter().flat_map(|rate| {
         sizes.iter().map(move |(w, h)| {
             record(

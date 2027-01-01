@@ -353,7 +353,27 @@ pub(crate) fn merge_delta(base: &StartParams, delta: &ChangeConfigParams) -> Sta
     if delta.failover_rate_policy.is_some() {
         merged.failover_rate_policy = delta.failover_rate_policy;
     }
+    if chooses_format(base, delta, &merged) {
+        merged.format_owner = None;
+    }
     merged
+}
+
+/// Whether `delta` chooses a capture format, or the camera for the one that is set. A change that repeats
+/// them leaves the format with the camera that has it, unless it names both.
+pub(super) fn chooses_format(
+    base: &StartParams,
+    delta: &ChangeConfigParams,
+    merged: &StartParams,
+) -> bool {
+    let names_both = matches!(
+        (&delta.input_id, delta.input_mode),
+        (Some(Some(_)), Some(Some(_)))
+    );
+    names_both
+        || base.input_id != merged.input_id
+        || base.input_mode != merged.input_mode
+        || base.pipeline != merged.pipeline
 }
 
 #[cfg(test)]

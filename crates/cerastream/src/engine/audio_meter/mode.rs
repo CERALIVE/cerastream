@@ -98,6 +98,7 @@ mod tests {
         StartParams {
             source_orientation: None,
             orientation_owner: None,
+            format_owner: None,
             locked_size: None,
             picture_shape: None,
             pipeline: pipeline.to_string(),

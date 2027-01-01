@@ -42,6 +42,10 @@ use super::SwitchMetrics;
 mod fallback_timing;
 
 #[cfg(test)]
+#[path = "tests/late_audio_latency.rs"]
+mod late_audio_latency;
+
+#[cfg(test)]
 #[path = "tests/transport_bitrate.rs"]
 mod transport_bitrate;
 
@@ -528,6 +532,30 @@ pub(crate) fn bus_loop(
             continue;
         };
         match msg.view() {
+            gst::MessageView::Latency(_) => {
+                // A microphone can start reporting its delay after PLAYING.
+                // Other messages include video legs in the middle of removal.
+                let Some(input) = msg.src().and_then(|s| s.downcast_ref::<gst_app::AppSrc>())
+                else {
+                    continue;
+                };
+                if !input.is_live()
+                    || !input.caps().is_some_and(|caps| {
+                        caps.structure(0).is_some_and(|s| s.name() == "audio/x-raw")
+                    })
+                {
+                    continue;
+                }
+                let parents = std::iter::successors(input.parent(), |obj| obj.parent());
+                if let Some(program) = parents
+                    .filter_map(|obj| obj.downcast::<gst::Pipeline>().ok())
+                    .find(|pipeline| pipeline.bus().as_ref() == Some(&gst_bus))
+                {
+                    if let Err(error) = program.recalculate_latency() {
+                        cerastream_core::jlog!(Error, "program latency: {error}");
+                    }
+                }
+            }
             gst::MessageView::Application(note)
                 if note
                     .structure()

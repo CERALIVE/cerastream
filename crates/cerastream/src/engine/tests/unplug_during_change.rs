@@ -12,7 +12,7 @@ use crate::engine::egress::EgressHandles;
 use crate::engine::passthrough_suspend::RESUME_STABLE_DWELL_MS;
 
 /// The microphone inside camera A, by the ID a saved setup names it with.
-const MIC: &str = "hw:CARD=CameraA";
+pub(in crate::engine::tests) const MIC: &str = "hw:CARD=CameraA";
 
 #[path = "unplug_after_delivery.rs"]
 mod after_delivery;
@@ -29,6 +29,7 @@ mod microphone {
     pub static PROBE: parking_lot::Mutex<Option<gst::Pipeline>> = parking_lot::Mutex::new(None);
     pub static REFUSED: AtomicUsize = AtomicUsize::new(0);
     pub static ON_REFUSAL: parking_lot::Mutex<Option<Hook>> = parking_lot::Mutex::new(None);
+    pub static ON_CLOSE: parking_lot::Mutex<Option<Hook>> = parking_lot::Mutex::new(None);
 
     /// Takes the place of `pipewiresrc`. Discovery decides whether the microphone is there,
     /// as for a kernel-backed PipeWire node, and [`STATE`] whether it opens.
@@ -92,6 +93,12 @@ mod microphone {
             &self,
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if step == gst::StateChange::ReadyToNull {
+                let hook = ON_CLOSE.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             if step == gst::StateChange::ReadyToPaused {
                 let mut state = STATE.lock();
                 state.1 += 1;
@@ -132,7 +139,7 @@ glib::wrapper! {
         @extends gst::Bin, gst::Element, gst::Object;
 }
 
-fn microphone() -> DiscoveredDevice {
+pub(in crate::engine::tests) fn microphone() -> DiscoveredDevice {
     DiscoveredDevice::audio("Camera A microphone", MIC)
         .with_id(MIC)
         .with_alsa_card_id("CameraA")
@@ -168,7 +175,7 @@ async fn streaming(
     stream_to(fixture, passthrough, audio, None).await
 }
 
-fn register_microphone() {
+pub(in crate::engine::tests) fn register_microphone() {
     gst::Element::register(
         None,
         "pipewiresrc",
@@ -178,7 +185,7 @@ fn register_microphone() {
     .unwrap();
 }
 
-fn program_engine(
+pub(super) fn program_engine(
     fixture: &Fixture,
     params: &mut StartParams,
     receiver: Option<&Receiver>,

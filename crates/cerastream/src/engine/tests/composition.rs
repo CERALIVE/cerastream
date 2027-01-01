@@ -58,6 +58,7 @@ fn start_params(composition: CompositionConfig) -> StartParams {
     StartParams {
         source_orientation: None,
         orientation_owner: None,
+        format_owner: None,
         locked_size: None,
         picture_shape: None,
         pipeline: "hdmi".to_string(),

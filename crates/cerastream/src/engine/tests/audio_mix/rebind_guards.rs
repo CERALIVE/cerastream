@@ -106,6 +106,67 @@ pub async fn reached(step: tokio::sync::oneshot::Receiver<()>) {
 }
 
 #[tokio::test]
+async fn pipewire_rebind_redistributes_preconfigured_latency_on_swap_and_restore() {
+    use crate::engine::audio_bridge::tests::NEXT_CAPTURE_DELAY;
+
+    let _backend = OnPipeWire::new();
+    let live = Live::new(source_and_mic("hw:CARD=A"));
+    assert!(goertzel(&live.h.window(1, 200, 500), 400.0) > -30.0);
+    let pipeline = &live.h.pipeline;
+    let leg = pipeline
+        .by_name("a_in_vol_0")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap();
+    let binding = || leg.peer().unwrap().parent_element().unwrap().name();
+    let original = binding();
+    let (tx, rx) = mpsc::channel();
+    let observed = leg.clone();
+    pipeline.connect_do_latency(move |_| {
+        if let Some(tee) = observed.peer().and_then(|pad| pad.parent_element()) {
+            let _ = tx.send(tee.name());
+        }
+        Ok(())
+    });
+    let delay = gst::ClockTime::from_mseconds(48);
+    live.h
+        .on_source_open("C", move || NEXT_CAPTURE_DELAY.set(Some(delay)));
+    live.rebind("source", "hw:CARD=C").await.unwrap();
+    let joined = binding();
+    assert_ne!(joined, original);
+    assert!(pipeline.iterate_recurse().into_iter().any(|element| {
+        element
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .is_ok_and(|input| input.latency().0 == Some(delay))
+    }));
+    let on_join = rx.try_iter().collect::<Vec<_>>();
+
+    // A failed drain must put the old latency back with the old capture.
+    let (encoder, stall) = stall_encoder(&live);
+    let outcome = live.rebind("source", "hw:CARD=A").await;
+    encoder.remove_probe(stall);
+    assert!(refused_with(
+        &outcome.unwrap_err(),
+        "audio-mix-drain-timeout"
+    ));
+    let restored = binding();
+    assert_eq!(restored, joined);
+    let on_refusal = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        on_join.contains(&joined),
+        "join: {on_join:?}, refused swap then restore: {on_refusal:?}"
+    );
+    assert!(
+        on_refusal
+            .windows(2)
+            .any(|pair| pair[0] != joined && pair[1] == joined),
+        "refused swap then restore: {on_refusal:?}"
+    );
+    live.same_pipeline();
+}
+
+#[tokio::test]
 async fn audio_mix_rebind_refuses_when_old_audio_cannot_leave_the_encoder_input() {
     let live = Live::new(source_and_mic("hw:CARD=A"));
     assert!(goertzel(&live.h.window(1, 200, 1200), 400.0) > -30.0);

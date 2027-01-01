@@ -51,11 +51,17 @@ pub fn version() -> String {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/calver.rs"]
+mod calver;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn version_reports_core() {
-        assert!(version().contains("core 2026."));
+        let release = env!("CARGO_PKG_VERSION");
+        assert!(calver::is_release_calver(release), "{release}");
+        assert_eq!(version(), format!("hal {release} (core {release})"));
     }
 }

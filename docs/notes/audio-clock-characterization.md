@@ -110,11 +110,102 @@ modules instead of copying their topology or exporting a test-only API.
 The 100/20/10 ms interaudio buffer/latency/period candidate still delivered a
 1030 ms old first sample in the same harness. Its source applies the smaller
 bound only at start, without clearing already retained pre-roll, and rewrites
-capture PTS. The selected appsink/appsrc alternative preserves capture PTS on a
+capture PTS. The selected appsink/appsrc alternative preserves plausible capture PTS on a
 shared system monotonic clock and base time, caps the program queue at 100 ms,
-and drops samples older than 20 ms at its output. Weak receiver references keep
+and drops samples over 20 ms beyond capture latency at its output. Weak receiver references keep
 capture teardown independent. The ALSA source, open budget, silence recovery
 and signed pad-offset delay are unchanged.
+
+## PipeWire program timestamps [EXISTS, host only]
+
+PipeWire fix `718675fc4ed1` converts delay to nanoseconds when `pipewiresrc`
+has no buffer header. That alone does not guarantee capture timestamps.
+For live buffers `gst_pipewire_src_get_times` supplies PTS as the sync time.
+`gst_base_src_do_sync` shifts the first stamp to the current running time
+and applies that offset to later stamps. This can cancel a constant capture
+delay even when the plugin subtracted it correctly.
+
+Check the timestamps that reach the bridge. A native PipeWire packet less
+than half a packet old triggers correction for that capture open. From
+then on, subtract the delay from the original timestamps even if
+a callback runs late. Check again on reopen. Drop packets that would start
+before zero. Clamping them to zero cuts into the next packet.
+Read packet length from normalized PCM and delay from the live latency query.
+Allow at least one packet. The program appsrc reports the delay so the switch
+schedules both pads on the same timeline and the mixer can wait for capture.
+
+The query does not say whether an asynchronous cycle is included. On the
+image's matched 1.4.2 stack only, assume `pipewire.dummy` means asynchronous
+and add one packet to the report. Ungrouped synchronous inputs and 1.6.x
+with `4dccddd56439` need no addition. A backport under the same version,
+a mixed plugin and library, or a different link policy cannot be identified
+reliably this way. C2 checks native delivery and program latency. The four
+simulations do not qualify physical inputs.
+
+## PipeWire mix startup
+
+[EXISTS, host only] The program clock runs while devices open. Starting
+`audiomixer` at zero lets it send silence for that elapsed time before the
+first input arrives. A late first buffer can then reset the output timestamp
+without resetting the mixer's frame count. Start at the first input instead.
+Set each track's initial position before the per-input delays and queues.
+Otherwise a delayed leg arriving first can skip the undelayed leg's sound.
+Do not move the program clock or reset the track on a rebind.
+
+A device can also supply empty packets while it starts. For a PipeWire AAC
+track with an unmuted device at zero input delay, omit up to 100 ms of
+initial all-zero stereo frames before encoding. Keep the first nonzero
+frame in either channel at its original sample time. After that frame or
+the limit, pass all silence through. A silent track must never wait for
+sound indefinitely. The AAC encoder's own padding is separate.
+
+## Switching between a device and silence [EXISTS, host only]
+
+The two legs share a clock but start their packets at different times.
+`fallbackswitch` compares packet starts. A packet can start after the last
+one started but before it ended. On both ALSA and PipeWire, discard frames
+already covered by the previous leg. A 1,024-frame silence packet can cover
+a whole 480-frame ALSA packet and part of the next one. In the other
+direction, the first silence packet can start late. At a switch only,
+prepend zero samples for a gap of at most 1,024 frames. Keep the original
+end time, later capture timestamps and longer gaps.
+
+These are two inputs to one program stream. Repeating the same time segment
+at a switch makes the AAC encoder drain a partial frame. Keep that segment
+across selections and clear the discontinuity on a repaired join. A flush
+starts a new timeline.
+
+The switch regression runs the real selector and AAC encoder with simulated
+capture stamps, including a replay of the Orange Pi ALSA packet sizes and
+timing with drift correction. It checks PCM boundaries, frame counts and
+AAC timestamps through two round trips. On hardware, measure the PCM **at the encoder
+input**, not just at the capture source. With 48 kHz AAC, each 1,024-frame
+packet should advance by 1,920 ticks on the 90 kHz transport clock.
+
+## AAC priming [EXISTS, host only]
+
+At 48 kHz, decoded `voaacenc` output put a PCM impulse 1,600 samples
+(33.33 ms) after its input time. This is separate from capture latency.
+For each program track, advance the parser's running time at the mux by
+that amount unless the encoder reports lookahead or marks leading padding
+on the first packet. This does not change the input meter, user delay,
+video clock or Opus. Switching inputs does not apply the correction again.
+
+The mux omits packets starting before running time zero rather than giving
+several packets the same timestamp. When PCM starts at zero the first two
+AAC packets fall before zero. The first remaining packet starts about
+9.33 ms into the program. This can cut the first 448 input samples.
+
+For the continuous-noise switch check, count leading quiet separately.
+Allow up to 1,600 quiet frames at 48 kHz only if the span starts at sample
+zero. Check both the encoder input and decoded recording. Require the two
+commanded mutes and no other quiet spans of 1 ms or longer. This allowance
+does not excuse missing samples, overlapping buffers or a timestamp gap.
+
+The host tests inject stereo impulses before and after a switch to silence
+and back, through the ALSA and PipeWire program branches. They check decoded
+times in a transport stream recording and require the loopback SRT listener
+to receive identical bytes. These are not physical capture measurements.
 
 ## Summary from the former README
 

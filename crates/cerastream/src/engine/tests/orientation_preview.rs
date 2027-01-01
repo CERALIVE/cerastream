@@ -157,9 +157,16 @@ mod camera {
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if step == gst::StateChange::NullToReady && strict::MODES.get().is_some() {
                 let id = self.device.lock().clone();
-                if let Some(id) = id.filter(|id| !strict::opens(id)) {
-                    gst::element_imp_error!(self, gst::ResourceError::NotFound, ["{id} is gone"]);
-                    return Err(gst::StateChangeError);
+                if let Some(id) = id {
+                    if !strict::opens(&id) {
+                        gst::element_imp_error!(
+                            self,
+                            gst::ResourceError::NotFound,
+                            ["{id} is gone"]
+                        );
+                        return Err(gst::StateChangeError);
+                    }
+                    strict::can_fall_silent(self.obj().upcast_ref(), &id);
                 }
             }
             if step == gst::StateChange::NullToReady && OPENS.load(Ordering::SeqCst) == 1 {
@@ -252,7 +259,12 @@ pub(super) fn isolated() -> bool {
         .output()
         .unwrap();
     for line in String::from_utf8_lossy(&result.stdout).lines() {
-        if line.starts_with("Inset release to Applied:") || line.starts_with("Inset motion:") {
+        let shown = [
+            "Inset release to Applied:",
+            "Inset motion:",
+            "Black pictures:",
+        ];
+        if shown.iter().any(|own| line.starts_with(own)) {
             println!("{line}");
         }
     }

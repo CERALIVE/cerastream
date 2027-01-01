@@ -1,6 +1,6 @@
 //! Keep small capture timestamp excursions from repeatedly crossing videorate's
 //! nearest-frame boundary. Never bridge a missing frame or discipline audio here.
-use cerastream_core::graph::GraphSpec;
+use cerastream_core::graph::{properties::CheckedPropertyExt, GraphSpec};
 use cerastream_ipc::error::EngineError;
 use gst::prelude::*;
 use gstreamer as gst;
@@ -82,6 +82,19 @@ impl Cadence {
             b.set_pts(adjusted);
         }
     }
+}
+
+/// A camera that joins a stream that runs already never fills in the time before its first picture.
+pub(super) fn join(pipeline: &gst::Pipeline, leg: &[gst::Element]) -> Result<(), EngineError> {
+    if pipeline.current_state() == gst::State::Null {
+        return Ok(());
+    }
+    let mut own = leg.iter();
+    let rate = own.find(|own| own.factory().is_some_and(|f| f.name() == "videorate"));
+    rate.map_or(Ok(()), |rate| {
+        rate.set_property_checked("skip-to-first", true)
+            .map_err(super::capture_property_error)
+    })
 }
 
 pub(super) fn install(

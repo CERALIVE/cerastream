@@ -23,13 +23,15 @@ pub fn version() -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/calver.rs"]
+mod calver;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn version_is_calver() {
-        // Placeholder: proves the crate compiles and links. Real graph-builder
-        // tests arrive with the engine implementation.
-        assert!(version().starts_with("2026."));
+        assert!(calver::is_release_calver(version()), "{}", version());
     }
 }

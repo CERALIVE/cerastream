@@ -189,6 +189,8 @@ pub(super) struct Rebuild {
     pub(super) resized: bool,
     /// It asks for nothing else.
     pub(super) size_only: bool,
+    /// The change asks for another frame rate.
+    pub(super) new_rate: bool,
     /// Actual route before a live output edit, never inferred from saved policy.
     pub(super) output_edit: Option<super::small_backup::OutputEdit>,
     /// Only this Apply's explicit format, never the absent camera's inherited preset.
@@ -356,9 +358,11 @@ impl CaptureRebindCtx {
 }
 
 impl Inner {
-    /// Whether the graph being built applies a live size change, not that change's rollback.
-    pub(super) fn resizing(&self) -> bool {
-        self.change_in_flight && self.rebuild.resized && !self.rebuild.restoring
+    /// Whether the graph being built applies a live change of size or rate, not that
+    /// change's rollback.
+    pub(super) fn editing_output(&self) -> bool {
+        let edited = self.rebuild.resized || self.rebuild.new_rate;
+        self.change_in_flight && edited && !self.rebuild.restoring
     }
 
     /// The stream's cameras: those of the graph that runs, or, between the two graphs of a change,
@@ -397,8 +401,10 @@ impl Inner {
         session.cameras = self.rebuild.cameras.with_graph(graph, &picks);
         let rebuild = &self.rebuild;
         let waits = rebuild.stands_in && !rebuild.adapted;
-        // A layout opens its main camera in exactly what is set, whatever the operator switched to or named.
+        // A layout opens the camera that the settings are for in exactly them, whatever the operator
+        // switched to or named, and any other one in a mode of its own.
         let for_layout = waits && !self.stands_in_for_one_camera();
+        session.cameras.for_layout = for_layout || params.composition.is_some();
         let named = if for_layout { &[] } else { rebuild.named() };
         session.cameras.program_output = rebuild.program_output();
         session.mark_stand_in(for_layout, rebuild.adapted, named);
@@ -664,7 +670,7 @@ impl Engine {
     /// or on a row this session knows by its stable identity, is not confirmed
     /// closed. Every camera open asks this first.
     pub(super) fn camera_held(&self, device: &DiscoveredDevice) -> bool {
-        self.kept_capture.holds(&self.release_keys(device))
+        self.kept_capture.camera_limit() || self.kept_capture.holds(&self.release_keys(device))
     }
 
     /// For discovery admission and `list-devices`: the release owner still keeps
@@ -680,6 +686,7 @@ impl Engine {
 
     fn release_keys(&self, device: &DiscoveredDevice) -> CameraKeys {
         let mut ids = vec![device.id.clone()];
+        ids.extend(device.path.iter().cloned());
         let identity = stable_identity(device);
         if let Some(identity) = &identity {
             let inner = self.inner.lock();

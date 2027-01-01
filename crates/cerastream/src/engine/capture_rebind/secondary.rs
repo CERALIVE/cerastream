@@ -8,7 +8,7 @@ use crate::engine::capture::{
 use crate::engine::capture_resilience::capture_degraded_notice;
 use crate::engine::composition::{
     op, secondary_capture_unavailable, secondary_unavailable, ChangeFailure, CompositionSession,
-    Incoming, Opened, Restoration, SECONDARY_PAD_INDEX,
+    Cover, Incoming, Opened, Restoration, SECONDARY_PAD_INDEX,
 };
 use crate::engine::held_devices::{another_camera, held_for};
 use crate::engine::{authority::CutIn, config_change::ChangeClaim, Inner};
@@ -148,6 +148,9 @@ impl Engine {
                 return Err(secondary_capture_unavailable(&job.device.id, cause));
             }
         };
+        if let Some(graph) = crate::engine::launch_watch::watch(&job.pipeline) {
+            graph.opened(&job.device.id, &leg.elements);
+        }
         Ok(Some(PreparedSecondary { job, leg }))
     }
 
@@ -187,7 +190,7 @@ impl PreparedSecondary {
             prepared: self,
             admitted,
             running: Running {
-                main_down: layout.and_then(|layout| layout.down_since()),
+                main_away: layout.map(|layout| (layout.down_since(), layout.cover)),
                 main: main.and_then(plugged),
                 old: old.and_then(plugged),
             },
@@ -204,7 +207,7 @@ pub(in crate::engine) struct SecondarySwap {
 
 /// The layout on air as the change found it.
 struct Running {
-    main_down: Option<Instant>,
+    main_away: Option<(Option<Instant>, Cover)>,
     main: Option<Plugged>,
     old: Option<Plugged>,
 }
@@ -408,7 +411,7 @@ impl LiveSecondary {
         let layout = session.composition.as_mut();
         let layout = layout.ok_or(EngineError::NotStreaming)?;
         // Its recovery waits for this change to end, and can have a working inset to use.
-        if layout.down_since() != self.running.main_down {
+        if Some((layout.down_since(), layout.cover)) != self.running.main_away {
             return Err(main_lost());
         }
         let new = layout.incoming.as_mut();

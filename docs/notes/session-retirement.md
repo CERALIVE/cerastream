@@ -62,9 +62,22 @@ the engine depends on what happened to the native work:
 | Refused NULL, panicked or never started | Stays closed until the service restarts. |
 | Audio backend restore returned an error, in time or late | Stays closed until the service restarts. An idle change that failed lifts if the saved backend is running again, and otherwise once a repeated change succeeds. |
 
-The handback includes the close of a camera the stream had already removed. Its
-close decides, not the clock: one that lands after the limit is a verified
-release like any other. The slot tracks the handback by its own result. A
+The handback waits for jobs that can still touch the graph or register a
+close. Once removed, a named camera or microphone stays with the engine
+until its own close succeeds. A refusal or panic keeps that device busy,
+not every other camera and microphone. Three distinct held cameras bar
+further camera opens until one closes. Preview checks the same holds.
+A late close never rearms preview or changes the meter. Unidentified
+work and a graph that fails to reach NULL still fence the stream.
+
+After 15 seconds a pending device release is logged. Only after a full
+minute idle with an overdue close does the engine withhold its watchdog
+ping. Each accepted Start resets the minute. Once a ping
+has been withheld for the close, the engine refuses Start until a
+healthy ping succeeds or systemd restarts the service. Shutdown with an
+outstanding close uses the existing hard exit.
+
+The slot tracks the handback by its own result. A
 recorded graph release never stands in for it, even if the limit passes between
 that record and the release result.
 
@@ -87,7 +100,7 @@ error; that is not proof of either outcome.
 
 Graceful SIGTERM handling can retire a legacy stream through the same slot
 even without a prior Stop. This quiet path must verify the program and any
-detached capture closes before publishing release. It does not rearm preview
+unassigned capture work before publishing release. It does not rearm preview
 or restore the meter for a process that is shutting down. Shutdown alone
 does not create Stop history.
 
@@ -134,6 +147,11 @@ retries EOS or races an admitted native operation with NULL.
 
 Camera loss records the change and admits edits against the original graph
 under the engine lock; the pad, close, and remove work runs outside it.
+Recovery skips a lost layout camera from the moment it leaves the session
+until the removal edit finishes. A normal close costs no retry and does not
+report the camera busy. If the close exceeds 250 ms, the release owner
+keeps the camera busy until it confirms the close.
+
 Live secondary-camera preparation admits spec resolution (including HDMI
 timings) and the PLAYING probe separately on that graph. A matched operator
 Stop refuses the next step; a step already admitted can finish.
@@ -281,8 +299,8 @@ that completion polling does not move native finalization onto supervision.
 encoder until the EOS cutoff passes. Start is refused until the graph reaches
 NULL, then the same engine streams again, after a Stop and after an Apply. A
 graph that refuses NULL after the encoder lets go stays fenced. The same file
-holds a removed camera's close past the release limit, with and without a graph
-to release, and checks that a late close that is refused stays fenced. It also
+holds a removed camera's close through the next Start, with and without a graph
+to release, and checks that a late refusal holds only its own device. It also
 passes the limit just after the graph's release is recorded, with the handback
 asked for afterwards.
 
@@ -350,8 +368,6 @@ released or that the camera is ready.
 
 Automatic camera edits now run outside the engine lock. Source reporting can
 lead or disagree with a selector change that stalls, is refused, or is overtaken.
-A rejoin can race the earlier edit before its close is tracked. Those are live
-camera operation limits; a source notice is not a capture-close receipt or
-program vacancy.
+A source notice is not a capture-close receipt or program vacancy.
 
 The host tests do not qualify installed packages or physical recovery.

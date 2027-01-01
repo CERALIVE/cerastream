@@ -17,11 +17,19 @@ open budget expires without a buffer, the check still closes. Even with
 no wait time left, a source that reaches PLAYING immediately can pass.
 Only the program bridge requires delivery, on its own three-second clock.
 The engine waits at most 250 ms for close and retains unfinished native
-work until NULL. A pending close refuses Start, including an internal
-restart that could otherwise substitute silence for a missing device.
+work until NULL. An operator Start cannot open a microphone that is
+still closing.
 ALSA checks PLAYING without requiring a buffer. A busy retry requires a
 confirmed return to NULL within the probe deadline. Until native release
-is confirmed, do not reopen the device or replace it with silence.
+is confirmed, do not reopen the device.
+
+**Live recovery [EXISTS; simulated camera and microphone].**
+When the engine rebuilds a live stream or rolls back a settings change,
+a microphone still closing starts on silence. A working camera keeps
+its picture. With no camera, black video and silence keep the SRT
+connection alive. Single and mixed inputs check the microphone before
+each retry and wait for fresh audio before bringing sound back.
+A proposed settings change can still be refused and rolled back.
 
 The RK3588 graph audit admits the ALSA clock correction bin, its `capssetter`,
 which relabels the audio rate, and the in-process `cerastreamdriftresample`
@@ -46,7 +54,7 @@ even after failed initialization. This is not live daemon failover.
 The program opens the microphone again after the check. For a single
 unbound PipeWire microphone, only rollback of a live settings change can
 use silence if that second open fails because the device is unavailable.
-The failed capture must close and Stop must not have cancelled the launch.
+The failed capture stays busy until it closes. Stop still cancels the launch.
 The switch waits for fresh audio from the selected microphone. The camera
 can come back independently.
 
@@ -157,6 +165,19 @@ hand-over [EXISTS; host virtual source and synthetic PCM only]. Capture streams,
 including the meter, join `pipewire.dummy`; physical drift qualification remains
 separate.
 
+**ALSA or PipeWire device and silence [EXISTS; host tests only].**
+`engine/audio/splice.rs` keeps one timestamp sequence after each device's
+switch, before the single program encoder or the mix tee. Trim overlapping
+PCM by whole stereo frames. At a switch, fill at most one silence packet
+of uncovered time. Preserve longer gaps and the next capture stamp.
+Do not restart the encoder's segment on every selection. See the
+[switch check](../notes/audio-clock-characterization.md#switching-between-a-device-and-silence-exists-host-only).
+
+**Program AAC timing [EXISTS; host tests only].**
+Use `make_audio_encode_pair` for every encoded program track, including
+late embedded audio. Keep [AAC priming](../notes/audio-clock-characterization.md#aac-priming-exists-host-only)
+at the parser output, separate from capture and operator delay.
+
 **Synthetic live-mix fixture admission [EXISTS].**
 The engine unit-test fixture admits one test thread's live mix graphs at a time
 within a libtest process. Independent synthetic graphs otherwise compete for
@@ -181,7 +202,7 @@ most 100 ms past the sound the delayed leg has taken. A busy host that keeps
 one of these threads waiting while the others run therefore cannot make
 generated packets stale. After one second without a packet, time runs on and
 the test fails. Sound the engine drops fails it too, because no clock brings it
-back. The production bridge still drops samples older than 20 ms, the switch
+back. The production bridge drops samples over 20 ms beyond capture latency, the switch
 still fails over after 200 ms, and test deadlines still use wall time.
 
 The companion bridge-reuse unit regression observes final teardown through a
@@ -231,6 +252,10 @@ transaction (`engine/audio_mix/rebind.rs`):
 - **Clock.** The program's clock, and on PipeWire its start and base time, are fixed once
   when the mix is built, whatever its legs capture. An open on a running program reads
   them; a bridge on a program whose clock is not fixed is refused.
+- **Mix startup [EXISTS, host only].** PipeWire mixers start at the first input's
+  running time. Do not synthesize samples for time spent opening devices. See
+  [mix startup](../notes/audio-clock-characterization.md#pipewire-mix-startup)
+  for the bounded AAC startup rule. Never restart it on a live rebind.
 - **Swap.** The leg is relinked at an IDLE point of its old capture, never holding the
   graph lock across that wait. A joining capture is gated on its own tee pad until the
   overlapping mutes are armed, so no buffer reaches two feeds of one track and the

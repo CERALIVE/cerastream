@@ -28,8 +28,9 @@ source constructor, including program inputs and the idle meter. Program streams
 `node.dont-fallback` and `node.dont-move`: a missing microphone ends the stream.\n\
 The runtime capture bridge is `pipewiresrc -> normalize -> appsink` feeding a stable\n\
 live, time-format `appsrc` in the program graph. Both pipelines share the system\n\
-monotonic clock and base time; capture PTS survives the hand-over. The program\n\
-queue is bounded to 100 ms and discards samples older than 20 ms before delivery.\n\
+monotonic clock and base time. The bridge corrects impossibly new PipeWire PTS\n\
+and reports capture latency. The 100 ms queue drops audio more than 20 ms late\n\
+relative to that latency.\n\
 The isolated host harness requires sample age <=100 ms after a five-second delayed\n\
 start and <=50 ms throughout sixty seconds of steady delivery. Physical-device\n\
 drift qualification remains separate. Signed pad-offset delay stays unchanged.\n\n\

@@ -72,10 +72,29 @@ struct Removal {
     flushing: std::sync::Once,
 }
 
+type Closing = Arc<Mutex<Vec<String>>>;
+
 #[derive(Clone, Default)]
-pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>);
+pub(in crate::engine) struct Removals(Arc<Mutex<Vec<Arc<Removal>>>>, Closing);
+
+/// A direct removal edit owns its camera until close succeeds or the release owner takes over.
+pub(super) struct ClosingCamera(Closing, String);
+
+impl Drop for ClosingCamera {
+    fn drop(&mut self) {
+        let mut closing = self.0.lock();
+        if let Some(at) = closing.iter().position(|id| *id == self.1) {
+            closing.swap_remove(at);
+        }
+    }
+}
 
 impl Removals {
+    pub(super) fn closing(&self, id: &str) -> ClosingCamera {
+        self.1.lock().push(id.to_owned());
+        ClosingCamera(self.1.clone(), id.to_owned())
+    }
+
     pub(super) fn keep(&self, leg: Leg, identity: Option<String>) {
         self.0.lock().push(Arc::new(Removal {
             leg,
@@ -86,8 +105,13 @@ impl Removals {
         }));
     }
 
-    pub(in crate::engine) fn holds(&self, id: &str) -> bool {
+    /// A retired switch pad may need another pass before it can detach.
+    pub(super) fn queued(&self, id: &str) -> bool {
         self.0.lock().iter().any(|r| r.leg.id == id)
+    }
+
+    pub(in crate::engine) fn holds(&self, id: &str) -> bool {
+        self.queued(id) || self.1.lock().iter().any(|own| own == id)
     }
 
     pub(super) fn service<T>(
@@ -245,9 +269,16 @@ impl Engine {
     /// that is gone is not waited for, so its loss stays one pass.
     #[cfg(test)]
     pub(in crate::engine) fn settled_rebind_tick(&self) {
+        self.settle_rebind_with(|| {});
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn settle_rebind_with(&self, mut after_pass: impl FnMut()) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            self.capture_rebind_tick();
+            // A concurrent edit can finish after the skip but before the next observation.
+            let deferred = self.rebind_pass();
+            after_pass();
             let present = capture_video_devices(&self.device_registry_guard());
             let (present, _) = self.returning_cameras(present);
             let returning = |r: &Arc<Removal>| {
@@ -260,7 +291,7 @@ impl Engine {
                 let session = inner.session.as_ref();
                 session.is_some_and(|s| s.picture.removals.0.lock().iter().any(returning))
             };
-            if !closing {
+            if !deferred && !closing {
                 return;
             }
             assert!(Instant::now() < deadline, "an old connection never closed");

@@ -558,6 +558,7 @@ impl ProgramAudioMix {
         // for it to release the routing handoff or classify the connected reader.
         drop(routing);
         release_branch(&current);
+        self.refresh_capture_latency(pipeline);
         unmute
     }
 
@@ -657,7 +658,19 @@ impl ProgramAudioMix {
         })
         .inspect_err(|_| release_branch(&new))?;
         release_branch(&old);
+        self.refresh_capture_latency(pipeline);
         Ok(swapped)
+    }
+
+    // A PipeWire bridge sets its latency before it has a bus. NO_RECONFIGURE
+    // leaves the old wait in place. Query the connected graph outside the
+    // idle probe and routing lock, including when a refused swap is undone.
+    fn refresh_capture_latency(&self, pipeline: &gst::Pipeline) {
+        if self.backend == cerastream_core::config::AudioBackend::Pipewire {
+            if let Err(error) = pipeline.recalculate_latency() {
+                cerastream_core::jlog!(Warning, "audio mix latency after re-bind: {error}");
+            }
+        }
     }
 }
 

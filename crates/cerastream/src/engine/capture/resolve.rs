@@ -20,9 +20,11 @@
 
 use cerastream_core::graph::{Overrides, SourceKind, VideoCodec};
 use cerastream_core::sources::resolve_uvc_selector;
-use cerastream_core::sources::{DiscoveredDevice, InputKind, SRT_INGEST_DEFAULT_PORT};
+use cerastream_core::sources::{
+    stable_identity, DiscoveredDevice, InputKind, SRT_INGEST_DEFAULT_PORT,
+};
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::CaptureDeviceKind;
+use cerastream_ipc::messages::{CaptureDeviceKind, StartParams};
 
 use super::super::devices::{capture_family_from_caps, CaptureFamily};
 use super::CaptureIntent;
@@ -88,6 +90,12 @@ pub(crate) fn resolve_input_kind_in_mode(
         "video/x-h265" => CaptureFamily::UvcH265,
         _ => CaptureFamily::Mjpeg,
     });
+    // The one place that every open, check and preview asks, so none can take another one's format.
+    let (intent, mode) = match intent {
+        _ if !is_for_another(overrides, device) => (intent, mode),
+        CaptureIntent::Explicit(_) => (CaptureIntent::Auto, None),
+        CaptureIntent::Auto | CaptureIntent::TestPattern => (intent, None),
+    };
     if let Some(family) = bound.or(mode) {
         if matches!(intent, CaptureIntent::TestPattern) {
             return Err(EngineError::ParamsInvalid(
@@ -103,6 +111,19 @@ pub(crate) fn resolve_input_kind_in_mode(
         CaptureIntent::Auto => auto_input_kind(device, overrides, video),
         CaptureIntent::Explicit(source) => explicit_input_kind(source, device, overrides, video),
     }
+}
+
+/// Whether the format that is set was chosen for another camera than `device`, which then opens in its
+/// own best one. A number does not tell: the next camera that is plugged in can get it.
+pub(crate) fn is_for_another(overrides: &Overrides, device: &DiscoveredDevice) -> bool {
+    let owner = overrides.format_owner.as_ref();
+    owner.is_some_and(|owner| stable_identity(device).as_ref() != Some(owner))
+}
+
+/// The camera that `params` choose their format for. `None` if they name none.
+pub(crate) fn format_owner(params: &StartParams, cameras: &[DiscoveredDevice]) -> Option<String> {
+    let named = params.input_id.as_ref()?;
+    stable_identity(cameras.iter().find(|camera| &camera.id == named)?)
 }
 
 /// Map the wire `start.input_mode` onto the capture family it selects.

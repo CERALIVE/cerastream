@@ -103,6 +103,7 @@ impl Picture {
             }
             let mut open = None;
             let mut count = 0u64;
+            let mut repeats = false;
             let valid = each(info, |b| {
                 let stamp = take_stamp(b);
                 if stamp.is_none() || (open.is_some() && open != stamp) {
@@ -110,15 +111,19 @@ impl Picture {
                 }
                 open = stamp;
                 count += 1;
+                repeats |= b.flags().contains(gst::BufferFlags::GAP);
                 b.size() != 0
-                    && !b.flags().intersects(
-                        gst::BufferFlags::GAP
-                            | gst::BufferFlags::CORRUPTED
-                            | gst::BufferFlags::DECODE_ONLY,
-                    )
+                    && !b
+                        .flags()
+                        .intersects(gst::BufferFlags::CORRUPTED | gst::BufferFlags::DECODE_ONLY)
             });
             let mut s = graph.state.lock();
             if !valid || s.selected != open || open.is_none_or(|o| s.failed(o)) || s.retired {
+                return gst::PadProbeReturn::Drop;
+            }
+            // The rate converter fills the steps between two pictures of a slower camera. They go out
+            // behind the first of its own, which alone prove that it sends.
+            if repeats && s.crossing.is_none() {
                 return gst::PadProbeReturn::Drop;
             }
             let Some(next) = s.raw.checked_add(count) else {
@@ -127,6 +132,10 @@ impl Picture {
             };
             *previous = position.or(*previous);
             s.raw = next;
+            if repeats {
+                return gst::PadProbeReturn::Ok;
+            }
+            s.own += count;
             if s.crossing.is_none() {
                 s.log_picture("selector_crossing");
             }

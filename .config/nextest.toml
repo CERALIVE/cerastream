@@ -22,6 +22,17 @@ retries = 0
 # serial-integration override widens it further for the heavy soaks.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Give live microphone timing checks the whole scheduler, without retries.
+[[profile.default.overrides]]
+filter = '''
+    test(late_microphone_latency_reaches_a_running_mix)
+  | test(pipewire_rebind_redistributes_preconfigured_latency_on_swap_and_restore)
+  | test(pipewire_mix_starts_with_capture_not_elapsed_setup_time)
+  | test(delayed_pad_arriving_first_cannot_skip_the_undelayed_track)
+'''
+threads-required = "num-test-threads"
+retries = 0
+
 # Real-time marked JPEG sources and x264 must not compete with another
 # full-frame encode or decode in this shard. Never retry a lost picture.
 [[profile.default.overrides]]
@@ -30,7 +41,7 @@ threads-required = "num-test-threads"
 retries = 0
 
 [[profile.default.overrides]]
-filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::)'
+filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::) | test(camera_sequences::layout_cover::)'
 threads-required = "num-test-threads"
 retries = 0
 
@@ -107,6 +118,16 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = '''
+    test(late_microphone_latency_reaches_a_running_mix)
+  | test(pipewire_rebind_redistributes_preconfigured_latency_on_swap_and_restore)
+  | test(pipewire_mix_starts_with_capture_not_elapsed_setup_time)
+  | test(delayed_pad_arriving_first_cannot_skip_the_undelayed_track)
+'''
+threads-required = "num-test-threads"
+retries = 0
+
+[[profile.ci.overrides]]
+filter = '''
     binary_id(=cerastream::e2e_stream)
   | binary_id(=cerastream::store_and_forward)
   | binary_id(=cerastream::crash_restart)
@@ -135,11 +156,15 @@ priority = 50
 retries = 0
 
 [[profile.ci.overrides]]
-filter = 'test(an_installed_inset_returns_after_loss_without_black) | test(previous_inset_lost_during_wait_leaves_main_on_air)'
+filter = '''
+    test(an_installed_inset_returns_after_loss_without_black)
+  | test(previous_inset_lost_during_wait_leaves_main_on_air)
+  | test(a_refused_change_under_the_cover)
+'''
 success-output = "final"
 
 [[profile.ci.overrides]]
-filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::)'
+filter = 'test(camera_sequences::receiver_inset::) | test(camera_sequences::live_tail::) | test(camera_sequences::layout_cover::)'
 threads-required = "num-test-threads"
 retries = 0
 

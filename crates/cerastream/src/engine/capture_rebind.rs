@@ -26,15 +26,13 @@ use super::capture::{
 use super::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
 };
-use super::capture_resilience::recovery_lanes::{
-    dedupe_rejoins, repromote_due, should_reset_on_added, RecoveryLane,
-};
+use super::capture_resilience::recovery_lanes::{dedupe_rejoins, repromote_due, RecoveryLane};
 use super::capture_resilience::{
     capture_degraded_notice, capture_promoted_notice, capture_rejoined_notice,
     plan_capture_start_with_origin, plan_rejoins, reconcile_capture_legs, CaptureLegOutcome,
     CaptureStartPlan, LegReadiness, OwnedCaptureLegBuild, StartOrigin,
 };
-use super::composition::{op, JobCustody};
+use super::composition::{op, Cover, JobCustody};
 use super::devices::capture_video_devices;
 use super::held_devices::{
     attachment_moved, held_for, leg_input_kind, merge_held, moved_leg, moved_route,
@@ -97,8 +95,8 @@ pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     PickedStart(Option<&'a CaptureRelease>),
-    /// The camera a live size change puts on air.
-    Resize(Option<&'a CaptureRelease>),
+    /// The camera a live change of size or rate puts on air.
+    OutputEdit(Option<&'a CaptureRelease>),
     /// A rejoin: every native step is admitted afresh on the job's graph, and none once a
     /// pick wants the slot.
     Rebind(&'a JobCustody, &'a InputSlot),
@@ -111,6 +109,7 @@ pub(super) static REJOIN_SPEC: parking_lot::Mutex<
     Vec<(gst::Pipeline, cerastream_core::graph::GraphSpec)>,
 > = parking_lot::Mutex::new(Vec::new());
 
+pub(super) mod cover;
 mod edits;
 mod removal;
 pub(super) use removal::{close_off_air, idle, Removals};
@@ -160,6 +159,8 @@ pub(crate) struct CaptureRebindCtx {
     pub codecs: BTreeMap<String, String>,
     pub lanes: BTreeMap<String, RecoveryLane>,
     pub previous_present: BTreeSet<String>,
+    /// The unit last listed at each USB port.
+    pub attached: BTreeMap<String, UsbAttachment>,
     pub last_self_release: BTreeMap<String, Instant>,
     /// The last time a rejoin or a live swap opened each USB unit, or a swap closed it. Not
     /// by route: twins report one serial, so one route can try both, and a renumbered camera
@@ -196,29 +197,6 @@ impl CaptureRebindCtx {
         self.last_self_release.insert(key, self.now());
     }
 
-    fn observe_present(
-        &mut self,
-        registry: &[DiscoveredDevice],
-        cameras: &StreamCameras,
-        now: Instant,
-    ) {
-        let present: BTreeSet<String> = registry
-            .iter()
-            .map(|device| stable_identity(device).unwrap_or_else(|| device.id.clone()))
-            .collect();
-        for added in present.difference(&self.previous_present) {
-            if should_reset_on_added(now, self.last_self_release.get(added).copied()) {
-                for place in cameras.places() {
-                    let id = place.id();
-                    if place.identity().map_or(id, String::as_str) == added {
-                        self.lanes.entry(id.to_owned()).or_default().reset();
-                    }
-                }
-            }
-        }
-        self.previous_present = present;
-    }
-
     #[cfg(test)]
     /// A minimal context carrying only the start-policy record, for tests that
     /// drive the start notices on a fake session.
@@ -231,6 +209,7 @@ impl CaptureRebindCtx {
             codecs: BTreeMap::new(),
             lanes: BTreeMap::new(),
             previous_present: BTreeSet::new(),
+            attached: BTreeMap::new(),
             last_self_release: BTreeMap::new(),
             reopening: BTreeMap::new(),
             committed_at: BTreeMap::new(),
@@ -259,6 +238,9 @@ impl Session {
                 && layout.incoming.as_ref().is_some_and(|new| new.placed)
         });
         edits.remove(self, id, !replaced);
+        if !self.cameras.is_lost(id) {
+            edits.report(self);
+        }
         self.cameras.lose(id);
     }
 
@@ -326,29 +308,25 @@ impl Session {
     /// as torn down. Surfacing the error instead left it in exactly the untracked
     /// limbo this module exists to abolish.
     ///
-    /// This is the ONLY primary-loss handler: both a genuine compositor-origin
-    /// refusal and an attributed primary-leg bus error/vanish take this path
-    /// and latch [`CompositionSession::mark_down`], so [`Self::resume_composition`]
-    /// always rebuilds the flushed secondary pad on rejoin. Composition
-    /// primary-loss continuity beyond this raw latch (a black in-graph floor,
-    /// or an internal suspend to the secondary alone) is
-    /// `engine/composition_suspend.rs`'s job, keyed off `mark_down`'s
-    /// timestamp — see that module's doc comment.
+    /// A primary that is lost itself comes here only if the inset cannot cover for it in this graph
+    /// ([`Self::lose_main`]). A refusal of the compositor always does. It latches
+    /// [`CompositionSession::mark_down`], so [`Self::resume_composition`] rebuilds the flushed
+    /// secondary pad on rejoin. What follows is `engine/composition_suspend.rs`'s job, keyed off
+    /// `mark_down`'s timestamp.
     fn fault_composition(&mut self, reason: &str, edits: &mut CameraEdits) -> Option<Event> {
         let primary = self.composition.as_mut().map(|composition| {
             composition.mark_down();
             composition.primary_input_id.clone()
         })?;
+        if self.covering() {
+            self.set_cover(Cover::Over);
+        }
         self.plan_degrade(&primary, edits);
-        Some(capture_degraded_notice(
-            &primary,
-            &format!("composition primary lost: {reason}"),
-            None,
-        ))
+        Some(cover::main_lost_notice(&primary, reason))
     }
 
-    /// The composition primary, known as `route_id`, rejoined: clear the latch and queue the
-    /// secondary for rebuild.
+    /// The composition primary, known as `route_id`, rejoined after a fault: clear the latch and queue the
+    /// secondary for rebuild. Behind a cover there is no latch, and the secondary goes on.
     ///
     /// The secondary is rebuilt even though it never failed. Its aggregator pad is
     /// still latched at `NOT_NEGOTIATED` — only a freshly requested pad or a
@@ -400,7 +378,9 @@ impl Engine {
         }
         let rejoin = match probe {
             CaptureProbe::Rebind(job, _) => Some(job),
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => None,
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::OutputEdit(_) => {
+                None
+            }
         };
         let prepare = rejoin
             .map(|job| job.next::<op::Prepare>("rejoin-prepare"))
@@ -429,7 +409,7 @@ impl Engine {
         let owner = match probe {
             CaptureProbe::Start(owner)
             | CaptureProbe::PickedStart(owner)
-            | CaptureProbe::Resize(owner) => owner,
+            | CaptureProbe::OutputEdit(owner) => owner,
             CaptureProbe::Rebind(..) => Some(self.kept_capture.as_ref()),
         };
         if let Some(owner) = owner {
@@ -450,7 +430,7 @@ impl Engine {
             return Ok(ProbedCaptureLeg::Unavailable(cause));
         }
         let readiness = match probe {
-            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::Resize(_) => {
+            CaptureProbe::Start(_) | CaptureProbe::PickedStart(_) | CaptureProbe::OutputEdit(_) => {
                 let cancelled = || {
                     let inner = self.inner.lock();
                     inner.operator_stop_matched()
@@ -469,11 +449,14 @@ impl Engine {
                     );
                     self.inner.lock().rebuild.limit(due)
                 };
-                let check = |deadline, give_up| {
-                    super::capture::probe_start_leg(&spec, owner, &cancelled, deadline, give_up)
+                let check = |nth, deadline, give_up| {
+                    let nth = (device.id.as_str(), nth);
+                    super::capture::probe_start_leg(
+                        &spec, owner, &cancelled, deadline, give_up, nth,
+                    )
                 };
                 let deadline = limit();
-                let first = check(deadline, None)?;
+                let first = check(1, deadline, None)?;
                 let timed_out = Instant::now() >= deadline;
                 // Reuse its exact route only after the first close was confirmed.
                 let again = match (probe, first) {
@@ -491,7 +474,7 @@ impl Engine {
                     }
                     // Now and then a USB camera opens and never sends a picture.
                     (
-                        CaptureProbe::Resize(_),
+                        CaptureProbe::OutputEdit(_),
                         LegReadiness::Unavailable(CaptureCause::NoSignal),
                     ) if timed_out => {
                         let give_up = self.stopped_or_unplugged(device);
@@ -503,7 +486,7 @@ impl Engine {
                     if let Some(cause) = refused()? {
                         return Ok(ProbedCaptureLeg::Unavailable(cause));
                     }
-                    let second = check(deadline, give_up)?;
+                    let second = check(2, deadline, give_up)?;
                     if cancelled() {
                         return Err(EngineError::StartCancelled);
                     }
@@ -535,6 +518,9 @@ impl Engine {
                     .map(|job| job.next::<op::Attach>("rejoin-attach"))
                     .transpose()?;
                 let leg = realize_capture_leg_into(pipeline, target, &spec, index)?;
+                if let Some(graph) = super::launch_watch::watch(pipeline) {
+                    graph.opened(&device.id, &leg.elements);
+                }
                 if let Some(graph) =
                     super::launch_watch::watch(pipeline).filter(|_| rejoin.is_none())
                 {
@@ -585,12 +571,12 @@ impl Engine {
         let mut codecs = BTreeMap::new();
         let mut outcomes: Vec<CaptureLegOutcome> = Vec::new();
         let target = CaptureLegTarget::Switch(switch.clone());
-        let (launching, resizing, program, cover) = {
+        let (launching, editing, program, cover) = {
             let inner = self.inner.lock();
             let cover = build.serving_cover(&inner.rebuild, devices);
             (
                 inner.launching(),
-                inner.resizing(),
+                inner.editing_output(),
                 inner.rebuild.program_output(),
                 cover,
             )
@@ -612,8 +598,8 @@ impl Engine {
                 CaptureProbe::Start(owner)
             } else if requested == id && launching {
                 CaptureProbe::PickedStart(owner)
-            } else if picked == id && resizing {
-                CaptureProbe::Resize(owner)
+            } else if picked == id && editing {
+                CaptureProbe::OutputEdit(owner)
             } else {
                 CaptureProbe::Start(owner)
             };
@@ -635,7 +621,7 @@ impl Engine {
                 {
                     return Err(super::change_policy::build_timeout());
                 }
-                if !owner.can_open() {
+                if !owner.unrelated_free() {
                     return Err(EngineError::Internal(
                         "guarded video probe release unconfirmed".into(),
                     ));
@@ -738,6 +724,11 @@ impl Engine {
     /// probe and realize now run OUTSIDE it against a snapshot, and the result is
     /// committed only if the session that asked is still the live one.
     pub fn capture_rebind_tick(&self) {
+        self.rebind_pass();
+    }
+
+    /// Whether a rejoin had to leave a direct removal to another worker.
+    fn rebind_pass(&self) -> bool {
         // A close a camera refused earlier is tried again before this pass plans.
         self.kept_capture.retry_unconfirmed();
         let registry: Vec<DiscoveredDevice> = capture_video_devices(&self.device_registry_guard());
@@ -748,7 +739,7 @@ impl Engine {
         let read = {
             let inner = self.inner.lock();
             if inner.change_in_flight || inner.operator_stop_matched() {
-                return;
+                return false;
             }
             inner.session.as_ref().and_then(Session::reserve_sources)
         };
@@ -758,6 +749,7 @@ impl Engine {
         let mut edits = CameraEdits::default();
         let (mut notices, work) = self.plan_rebind_tick(registry, returns, &mut edits);
         edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
+        let mut deferred = false;
         for job in work {
             // Before the check that the stream still wants the job: a pick that comes after
             // that check finds the slot taken and waits.
@@ -771,6 +763,13 @@ impl Engine {
                 let Some(session) = inner.session.as_ref().filter(|_| job.wanted(&inner)) else {
                     continue;
                 };
+                // This tick has already closed its own losses, including a changed HDMI signal.
+                // A bus worker may still be closing the old route or its new device number.
+                let removals = &session.picture.removals;
+                if removals.holds(&job.route_id) || removals.holds(&job.device.id) {
+                    deferred = true;
+                    continue;
+                }
                 let Ok(custody) =
                     self.admit_native(&inner, &job.pipeline, &session.native, CutIn::Camera, None)
                 else {
@@ -783,6 +782,7 @@ impl Engine {
         for notice in notices {
             self.publish(notice);
         }
+        deferred
     }
 
     /// The locked half of the tick: teardowns, the rejoin plan, and a SNAPSHOT of
@@ -855,21 +855,16 @@ impl Engine {
                     &live,
                     &session.cameras.lost(),
                 );
+                let gone = "device vanished mid-stream";
                 if disposition == LossDisposition::EnterStandby {
                     notices.push(session.plan_standby(id, None, edits));
                 } else if disposition == LossDisposition::CompositionPrimaryLost {
-                    if let Some(event) =
-                        session.fault_composition("device vanished mid-stream", edits)
-                    {
-                        notices.push(event);
-                    }
+                    notices.extend(session.lose_main(gone, edits));
+                } else if let Some(event) = session.lose_cover(id, gone, edits) {
+                    notices.push(event);
                 } else {
                     session.plan_degrade(id, edits);
-                    notices.push(capture_degraded_notice(
-                        id,
-                        "device vanished mid-stream",
-                        None,
-                    ));
+                    notices.push(capture_degraded_notice(id, gone, None));
                 }
             }
             if session.mode != super::SessionMode::Composition
@@ -917,8 +912,8 @@ impl Engine {
                     .cleared_degraded_id
                     .as_deref()
                     .unwrap_or(rj.present_id.as_str());
-                if session.picture.removals.holds(route_id)
-                    || session.picture.removals.holds(&device.id)
+                if session.picture.removals.queued(route_id)
+                    || session.picture.removals.queued(&device.id)
                 {
                     continue;
                 }
@@ -932,6 +927,7 @@ impl Engine {
                 let index = session.legs.len() + work.len();
                 work.extend(session.rejoin_job(route_id, device, &build, index));
             }
+            inner.settle_cover();
         }
         (notices, work)
     }
@@ -978,6 +974,9 @@ impl Session {
         // The admitted camera cut, not the number of degraded inputs, owns
         // the clock and clamp. A refused rejoin leaves both intact.
         if self.rebind.is_some() {
+            if self.active != id {
+                edits.report(self);
+            }
             if id == STANDBY_LEG_ID {
                 self.record_standby();
             } else if self.active == STANDBY_LEG_ID {

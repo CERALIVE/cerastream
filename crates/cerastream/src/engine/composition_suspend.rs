@@ -1,30 +1,16 @@
-//! Composition suspend/resume: when the composition primary has been down
-//! (`CompositionSession::mark_down`, latched by `capture_rebind.rs`'s
-//! `fault_composition` on a bus error or hotplug vanish) past a grace period,
-//! suspend the session to the secondary alone as an ordinary single-source
-//! stream; resume picture-in-picture once the primary has rejoined that
-//! suspended session and been stable. Rides the internal-transition primitive
-//! (`Engine::request_internal_transition`) end to end: evaluated every tick,
-//! entirely under one `inner` lock, NEVER acquiring `Engine.lifecycle` — the
-//! actual transaction executes later, on `internal_transition_tick`'s own
-//! spawned task.
+//! Composition suspend/resume. A main camera that is lost is covered in the graph that is on air if the
+//! compositor can draw the inset alone (`capture_rebind/cover.rs`). This module then only decides when it is
+//! back for good. Everything else that ends a layout latches `CompositionSession::mark_down`: an older
+//! compositor, an error of the compositor itself, an inset that does not send. No picture goes out for that
+//! long. After a grace period the session is suspended to the secondary alone, as an ordinary single-source
+//! stream, and picture-in-picture resumes once the primary has rejoined that session and been stable. With
+//! neither camera left there is no grace period.
 //!
-//! **Supersedes the in-graph black primary floor recorded for a board window
-//! in this branch's history.** An earlier design additionally spliced a
-//! `fallbackswitch` in front of the compositor's `sink_0` so the picture
-//! stayed black-with-overlay during the grace period instead of the
-//! compositor refusing frames outright. That floor's own board drill (row
-//! R-F) was OWED with no board access to run it, and the plan's own floor
-//! decision rule requires removing an OWED-or-failed floor rather than
-//! shipping it unverified — see this task's evidence and root `AGENTS.md`'s
-//! mid-stream capture-loss supersession note. What remains, and is what this
-//! module now relies on SOLELY, is the mechanism below: the compositor
-//! genuinely refuses frames and GstAggregator flushes every sink pad for the
-//! grace window (documented in `docs/agents/a-composition-primary-loss-is-one-fault-not-one-per-leg-2026.md` "A COMPOSITION PRIMARY LOSS IS ONE
-//! FAULT"), then this suspend/resume transaction rebuilds a clean
-//! secondary-only stream. The grace clock is `CompositionSession::down_since`
-//! — the primary-loss latch's own timestamp — rather than a floor-specific
-//! signal.
+//! That rides the internal-transition primitive (`Engine::request_internal_transition`) end to end: evaluated
+//! every tick, entirely under one `inner` lock, NEVER acquiring `Engine.lifecycle` — the actual transaction
+//! executes later, on `internal_transition_tick`'s own spawned task. The grace clock is
+//! `CompositionSession::down_since`. An earlier black floor in front of `sink_0` was never tested on a board and
+//! was removed (`docs/notes/capture-leg-resilience.md` §11).
 //!
 //! The composition primary is the named input or the first retained
 //! layout place for an automatic choice. Only the resume projection
@@ -42,6 +28,9 @@ use cerastream_ipc::error::{EngineError, ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
+use super::authority::CutIn;
+use super::capture_rebind::CameraEdits;
+use super::composition::Cover;
 use super::{Engine, Inner, SessionMode};
 
 /// The grace period a composition primary may sit down
@@ -77,7 +66,11 @@ struct SuspendSnapshot {
     /// composition-dropping change-config has run (todo 10's existing rule).
     composition_intended: bool,
     in_composition_mode: bool,
+    /// The layout goes on without its main camera in its own graph, or did.
+    covers: bool,
     down_since: Option<Instant>,
+    /// No camera is open any more, in a layout that would go on with one.
+    both_lost: bool,
     suspension_kind: Option<TransitionKind>,
     resume_attempts: u32,
     primary_committed_at: Option<Instant>,
@@ -97,11 +90,14 @@ fn plan_composition_suspend(snapshot: &SuspendSnapshot, now: Instant) -> Option<
     {
         return None;
     }
-    if snapshot.in_composition_mode {
-        let since = snapshot.down_since?;
+    if let Some(since) = snapshot.down_since {
         let elapsed = now.saturating_duration_since(since);
-        return (elapsed >= Duration::from_millis(COMPOSITION_SUSPEND_GRACE_MS))
-            .then_some(SuspendDecision::SuspendToSecondary);
+        return (snapshot.both_lost
+            || elapsed >= Duration::from_millis(COMPOSITION_SUSPEND_GRACE_MS))
+        .then_some(SuspendDecision::SuspendToSecondary);
+    }
+    if snapshot.in_composition_mode && !snapshot.covers {
+        return None;
     }
     if snapshot.suspension_kind != Some(TransitionKind::Suspend) {
         return None;
@@ -168,8 +164,10 @@ impl Engine {
             .as_ref()
             .and_then(|s| s.rebind.as_ref())
             .map_or_else(Instant::now, |ctx| ctx.now());
-        let notice = composition_suspend_tick_locked(&mut inner, now);
+        let mut edits = CameraEdits::default();
+        let notice = composition_suspend_tick_locked(&mut inner, now, &mut edits);
         drop(inner);
+        edits.run(Some(&self.kept_capture), Some((&self.inner, CutIn::Camera)));
         if let Some(notice) = notice {
             self.publish(notice);
         }
@@ -178,12 +176,20 @@ impl Engine {
 
 #[cfg(test)]
 pub(super) fn composition_suspend_tick_at(inner: &mut Inner, now: Instant) -> Option<Event> {
-    composition_suspend_tick_locked(inner, now)
+    let mut edits = CameraEdits::default();
+    let notice = composition_suspend_tick_locked(inner, now, &mut edits);
+    edits.run(None, None);
+    notice
 }
 
 /// The lock-held half of the tick, split out so the decision logic is
 /// reachable directly against a fake `Inner` in tests without a full `Engine`.
-fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Event> {
+fn composition_suspend_tick_locked(
+    inner: &mut Inner,
+    now: Instant,
+    edits: &mut CameraEdits,
+) -> Option<Event> {
+    inner.settle_cover();
     let snapshot = build_snapshot(inner);
 
     if failed_resume_recovery(&snapshot) {
@@ -195,6 +201,9 @@ fn composition_suspend_tick_locked(inner: &mut Inner, now: Instant) -> Option<Ev
     match plan_composition_suspend(&snapshot, now) {
         Some(SuspendDecision::SuspendToSecondary) => request_suspend_to_secondary(inner),
         Some(SuspendDecision::Resume) => {
+            if inner.uncover(edits) {
+                return None;
+            }
             if let Some(mut projection) = inner.recovery_params().cloned() {
                 projection.input_id = inner.layout_main(&projection).map(str::to_owned);
                 Engine::request_internal_transition(inner, TransitionKind::Resume, projection);
@@ -390,7 +399,9 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         return SuspendSnapshot {
             composition_intended,
             in_composition_mode: false,
+            covers: false,
             down_since: None,
+            both_lost: false,
             suspension_kind,
             resume_attempts,
             primary_committed_at: None,
@@ -400,17 +411,23 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         };
     };
     let in_composition_mode = session.mode == SessionMode::Composition;
-    let down_since = session
-        .composition
-        .as_ref()
-        .and_then(super::composition::CompositionSession::down_since);
+    let layout = session.composition.as_ref();
+    let down_since = layout.and_then(super::composition::CompositionSession::down_since);
     // An inset opened with the graph shares the main camera's clock.
-    let primary_committed_at =
+    let mut primary_committed_at =
         layout_opens(inner).map(|(main, inset)| inset.map_or(main, |at| main.max(at)));
+    if let Some(layout) = layout.filter(|_| session.covering()) {
+        // Nobody sees whether the camera behind the inset sends. So its pictures count, not its open.
+        let sends = session.sends_since(&layout.primary_input_id);
+        primary_committed_at = primary_committed_at.zip(sends).map(|(at, own)| at.max(own));
+    }
     SuspendSnapshot {
         composition_intended,
         in_composition_mode,
+        covers: layout.is_some_and(|own| own.cover != Cover::Unused),
         down_since,
+        both_lost: layout.is_some_and(|own| own.draws_alone)
+            && !session.legs.iter().any(|leg| leg.is_capture),
         suspension_kind,
         resume_attempts,
         primary_committed_at,

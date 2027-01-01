@@ -476,6 +476,9 @@ pub struct StartParams {
     pub source_orientation: Option<SourceOrientation>,
     #[serde(skip)]
     pub orientation_owner: Option<OrientationOwner>,
+    /// The identity of the camera that `input_mode` and `pipeline` are chosen for.
+    #[serde(skip)]
+    pub format_owner: Option<String>,
 }
 
 /// `start` result (`startResultSchema`).

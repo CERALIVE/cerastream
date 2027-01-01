@@ -346,6 +346,7 @@ impl Engine {
             let output_edit = inner.output_edit(&delta);
             let rebuild = &mut inner.rebuild;
             rebuild.resized = merged.resolution != base.resolution;
+            rebuild.new_rate = merged.framerate != base.framerate;
             rebuild.size_only = delta.is_resolution_only();
             rebuild.output_edit = output_edit;
             rebuild.cover_format = delta
@@ -396,6 +397,7 @@ impl Engine {
         if !super::output_size::needs_picture(&projection) {
             resolve_session_encode(self.platform, &projection)?;
         }
+        self.bind_format(&base, &delta, &mut projection, &mut merged);
         self.apply_orientation(&delta, route.as_ref(), &mut projection, &mut merged)?;
         self.validate_layout_change(&attempt_id, &projection, live_composition)?;
 

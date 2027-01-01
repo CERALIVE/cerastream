@@ -501,6 +501,14 @@ impl Engine {
 
     // A temporary on-air backup must not inherit the primary's capture preset.
     fn capture_mode_owner(&self, params: &StartParams) -> Option<String> {
+        let (main, owner) = {
+            let rebuild = &self.inner.lock().rebuild;
+            (rebuild.layout_primary.clone(), rebuild.mode_owner.clone())
+        };
+        // The inset covers for the lost main camera of a layout. What is set stays that one's.
+        if main.is_some() {
+            return main;
+        }
         // The original oriented camera already has its own bound preset.
         // A manual pick followed by Apply must resolve the actual on-air input.
         if params.orientation_owner.is_some() {
@@ -509,12 +517,7 @@ impl Engine {
                 .clone()
                 .or_else(|| self.selected_capture_device(params).map(|d| d.id));
         }
-        self.inner
-            .lock()
-            .rebuild
-            .mode_owner
-            .clone()
-            .or_else(|| params.input_id.clone())
+        owner.or_else(|| params.input_id.clone())
     }
 
     fn rebind_after_splice(
@@ -962,13 +965,19 @@ impl Engine {
                 }
             },
             AudioPlan::Device { device } => {
-                safety.admit()?;
+                let device_free = self.inner.lock().rebuild.device_free;
+                let defer = device_free
+                    || (bound.is_none()
+                        && safety.allows_silence(origin)
+                        && !safety.available(backend, &device, &device));
+                if !defer {
+                    safety.admit_device(backend, &device, &device)?;
+                }
                 let device_id = audio
                     .and_then(|a| a.device.as_deref())
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
                     .unwrap_or(device.as_str());
-                let defer = self.inner.lock().rebuild.device_free;
                 let (resolved, factory, initial) = if let Some(bound) = bound {
                     let (resolved, factory, lost) =
                         bound.source(backend, &device, origin, defer)?;
@@ -989,7 +998,7 @@ impl Engine {
                         });
                     safety.admit()?;
                     let initial = if missing {
-                        if !safety.allows_silence(origin, backend) {
+                        if !safety.allows_silence(origin) {
                             return Err(audio_device_unavailable(backend, &device));
                         }
                         InitialAudio::Lost

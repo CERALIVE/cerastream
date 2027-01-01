@@ -902,6 +902,76 @@ fn post_bus_error(
     reasons
 }
 
+#[tokio::test]
+async fn camera_loss_and_return_publish_full_status_without_a_heartbeat() {
+    use cerastream_ipc::events::CaptureState;
+
+    async fn expect_status(
+        rx: &mut tokio::sync::broadcast::Receiver<Arc<EventEnvelope>>,
+        input: &str,
+        state: CaptureState,
+    ) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let event = rx.recv().await.expect("camera event");
+                if let Event::Status {
+                    streaming: true,
+                    active_input,
+                    active_profile: Some(_),
+                    active_encode: Some(encode),
+                    ..
+                } = &event.params
+                {
+                    assert_eq!(active_input.as_deref(), Some(input));
+                    assert_eq!(encode.active_input.as_deref(), Some(input));
+                    assert_eq!(encode.capture.as_ref().unwrap().state, state);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("camera change must publish without waiting for the heartbeat");
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event.params, Event::Status { .. }), "duplicate");
+        }
+    }
+
+    let first = camera("first", "image/jpeg", Resolution::P2160, "60000/1001");
+    let last = camera("last", "image/jpeg", Resolution::P2160, "60000/1001");
+    let (engine, mut rx) = streaming(vec![first, last.clone()], "first");
+    let router = CaptureErrorRouter::live(Arc::clone(&engine.inner));
+    let source = leg_head_element(&engine, "first");
+    router.route(Some(source.upcast_ref()), "read failed");
+    router.route(Some(source.upcast_ref()), "same loss again");
+    expect_status(&mut rx, "last", CaptureState::Degraded).await;
+
+    *engine.device_registry_guard() = registry(vec![]);
+    engine.capture_rebind_tick();
+    engine.capture_rebind_tick();
+    expect_status(&mut rx, "standby", CaptureState::Standby).await;
+
+    *engine.device_registry_guard() = registry(vec![last]);
+    engine.capture_rebind_tick();
+    expect_status(&mut rx, "last", CaptureState::Degraded).await;
+
+    // On a running graph the bus wakes the router for a specific camera open.
+    {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let graph = &session.picture.graph;
+        for leg in &session.legs {
+            let open = graph.register(&leg.sink_pad, &leg.elements, false).unwrap();
+            if leg.id == "last" {
+                assert!(graph.loss(open, "disconnected".into()));
+            }
+        }
+    }
+    router.dispatch_losses();
+    router.dispatch_losses();
+    expect_status(&mut rx, "standby", CaptureState::Standby).await;
+    teardown_live_session(&engine);
+}
+
 /// The first camera's bus error degrades onto the second (still-live) camera;
 /// the second camera's own bus error is then the LAST real capture leg, so it
 /// enters standby instead of surfacing raw. Both cameras returning rejoins one

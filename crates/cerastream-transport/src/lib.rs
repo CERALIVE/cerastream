@@ -49,11 +49,15 @@ pub fn version() -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/calver.rs"]
+mod calver;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn version_is_calver() {
-        assert!(version().starts_with("2026."));
+        assert!(calver::is_release_calver(version()), "{}", version());
     }
 }

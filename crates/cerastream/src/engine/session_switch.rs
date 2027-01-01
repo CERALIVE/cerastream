@@ -3,6 +3,7 @@
 use cerastream_core::graph::config_mapping::framerate_to_wire;
 use cerastream_core::switching::SourceState;
 use cerastream_ipc::error::EngineError;
+use cerastream_ipc::messages::CompositionConfig;
 use cerastream_ipc::session_switch::{
     ListSwitchTargetsResult, SessionSwitchTarget, SessionSwitchTargetKind,
 };
@@ -104,7 +105,8 @@ impl Session {
             return false;
         }
         let Some(switch) = &self.switch else {
-            return false;
+            // The inset in place of the main camera can become that one.
+            return self.covering() && leg.id == self.active;
         };
         leg.sink_pad.parent_element().as_ref() == Some(switch)
             && leg.sink_pad.is_linked()
@@ -275,11 +277,19 @@ impl super::Inner {
             if params.input_id != layout.secondary_input_id {
                 return None;
             }
-            self.layout_main(base)?
-                .clone_into(&mut layout.secondary_input_id);
-            Some(layout)
+            let main = self.layout_main(base)?;
+            main.clone_into(&mut layout.secondary_input_id);
+            Some((layout, self.cameras().identity(main)))
         });
         let session = self.session.as_mut().ok_or(EngineError::NotStreaming)?;
+        if session.covering() && params.input_id == session.active {
+            // It is on air already. It takes the lead of the pair, and picking it once more changes nothing.
+            let metrics = Arc::clone(&session.metrics);
+            if layout.is_some() {
+                self.take_lead(&params.input_id, layout);
+            }
+            return Ok(metrics);
+        }
         // Passthrough and composition deliberately have no program switch;
         // each refuses this unrelated actuator with its own stable remedy.
         let Some(switch) = session.switch.clone() else {
@@ -324,7 +334,6 @@ impl super::Inner {
             session.leave_standby();
         }
         session.switched(&params.input_id);
-        session.note_operator_switch(&params.input_id);
         // Only a committed choice supersedes an unfinished layout cut.
         // Stop can clear the return request without choosing a picture.
         let graph = &session.picture.graph;
@@ -333,15 +342,29 @@ impl super::Inner {
             known_good.lock().forget_candidate();
         }
         let metrics = Arc::clone(&session.metrics);
-        self.intent.on_switch_input(&params.input_id);
-        let waiting = layout.map(|layout| {
+        self.take_lead(&params.input_id, layout);
+        Ok(metrics)
+    }
+
+    /// The operator put the camera `id` on air. In a `layout` that waits for its main camera it is that
+    /// one from now on.
+    fn take_lead(&mut self, id: &str, layout: Option<(CompositionConfig, Option<String>)>) {
+        if let Some(session) = self.session.as_mut() {
+            session.note_operator_switch(id);
+            if layout.is_some() {
+                // It is the main camera now, so its own time counts for the return too.
+                super::rate_adapt::count_as_back(session, id);
+            }
+        }
+        self.intent.on_switch_input(id);
+        let waiting = layout.map(|(layout, left)| {
             if let Some(intended) = self.intent.intended.as_mut() {
                 intended.composition = Some(layout);
+                intended.format_owner = intended.format_owner.take().or(left);
             }
             cerastream_ipc::events::TransitionKind::Suspend
         });
         self.settle_deviation(waiting, 0);
         self.report_suspension();
-        Ok(metrics)
     }
 }

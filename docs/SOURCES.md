@@ -174,14 +174,20 @@ Neither does one that is gone while the registry still lists it: the program's s
 missing instead of linking it to the default input. The leg then stays on silence and is
 rebuilt as described next.
 Device-to-silence failover, the three-second rebuild cadence, and sticky recovery
-behavior are shared across both backends. After a registry-confirmed removal, a rebuilt
+behavior are shared across both backends. A microphone that is only late keeps its
+place for one second. One that is gone is replaced by silence at once: a PipeWire
+capture reports its own end within milliseconds, and the switch still holds silence
+from the last 200 ms, so the sound's timestamps have no hole. An ALSA card reports
+nothing to this branch; its removal from the device list ends it at the next check.
+The first buffers after a switch are cut to start where the other leg ended. After a registry-confirmed removal, a rebuilt
 device leg must deliver a fresh buffer before it can be selected again; the switch pad's
 cached `is-healthy` bit alone cannot re-promote a returned-but-not-ready source and stall
 the shared mux. PipeWire capture runs in an isolated bridge
 (`pipewiresrc → normalize → appsink`); the program graph keeps one stable
 `appsrc` device leg for the session. Capture and program share the system monotonic
-clock and base time, retain capture timestamps, and discard queued audio older
-than 20 ms before forwarding it. The program queue is capped at 100 ms.
+clock and base time. The bridge [corrects impossibly new timestamps](notes/audio-clock-characterization.md)
+and reports capture latency to the program. The 100 ms queue drops audio
+more than 20 ms late relative to that latency.
 Every PipeWire capture stream, including the meter, joins `pipewire.dummy` through
 `stream-properties`; the system driver owns scheduling without device-name rules.
 Hotplug rebuilds only that independent bridge,

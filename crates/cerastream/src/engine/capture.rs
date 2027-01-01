@@ -314,8 +314,9 @@ impl CaptureLegTarget {
                 let pad = element.request_pad_simple(&name).ok_or_else(|| {
                     EngineError::Internal(format!("rgacompositor denied request pad {name}"))
                 })?;
-                if *pad_index == super::composition::SECONDARY_PAD_INDEX {
-                    if let Err(error) = pad.set_property_checked("alpha", alpha.unwrap_or(1.0)) {
+                let is_inset = *pad_index == super::composition::SECONDARY_PAD_INDEX;
+                if let Some(alpha) = alpha.or(is_inset.then_some(1.0)) {
+                    if let Err(error) = pad.set_property_checked("alpha", alpha) {
                         element.release_request_pad(&pad);
                         return Err(capture_property_error(error));
                     }
@@ -438,6 +439,7 @@ impl PreparedCaptureLeg {
             .static_pad("src")
             .ok_or_else(|| EngineError::Internal("capture leg tail has no src pad".to_string()))?;
         super::capture_eos::contain_camera(&tail_src);
+        cadence::join(pipeline, &elements)?;
         let attached = (|| {
             for element in &elements {
                 pipeline
@@ -492,11 +494,14 @@ pub(crate) fn probe_capture_leg_spec(
 /// Whether to give up waiting for a picture. Asked on the thread that waits.
 pub(super) type GiveUp = Box<dyn Fn() -> bool + Send>;
 
+/// The camera a check opens and which try it is, for the journal.
+pub(super) type Try<'a> = (&'a str, u8);
+
 enum ProbeWait<'a> {
     Rejoin(Option<GiveUp>),
-    Start(&'a dyn Fn() -> bool),
-    /// A Start's second try.
-    Again(&'a dyn Fn() -> bool, GiveUp),
+    Start(&'a dyn Fn() -> bool, Try<'a>),
+    /// A second try that a Stop or an unplug cuts short.
+    Again(&'a dyn Fn() -> bool, Try<'a>, GiveUp),
     Secondary(Option<GiveUp>),
 }
 
@@ -522,6 +527,7 @@ pub(super) fn probe_start_leg(
     cancelled: &dyn Fn() -> bool,
     deadline: Instant,
     give_up: Option<GiveUp>,
+    nth: Try<'_>,
 ) -> Result<LegReadiness, EngineError> {
     let probe = build_capture_probe(leg)?;
     if cancelled() {
@@ -531,8 +537,8 @@ pub(super) fn probe_start_leg(
         return Ok(LegReadiness::Unavailable(CaptureCause::NegotiationFailed));
     }
     let wait = match give_up {
-        Some(give_up) => ProbeWait::Again(cancelled, give_up),
-        None => ProbeWait::Start(cancelled),
+        Some(give_up) => ProbeWait::Again(cancelled, nth, give_up),
+        None => ProbeWait::Start(cancelled, nth),
     };
     run_capture_probe(probe, deadline, owner, wait)
 }
@@ -592,20 +598,24 @@ fn run_capture_probe(
     wait: ProbeWait<'_>,
 ) -> Result<LegReadiness, EngineError> {
     let rejoin = matches!(wait, ProbeWait::Rejoin(_));
-    let (start_cancelled, give_up) = match wait {
-        ProbeWait::Start(cancelled) => (Some(cancelled), None),
-        ProbeWait::Again(cancelled, give_up) => (Some(cancelled), Some(give_up)),
+    let (start, give_up) = match wait {
+        ProbeWait::Start(cancelled, nth) => (Some((cancelled, nth)), None),
+        ProbeWait::Again(cancelled, nth, give_up) => (Some((cancelled, nth)), Some(give_up)),
         ProbeWait::Rejoin(give_up) | ProbeWait::Secondary(give_up) => (None, give_up),
     };
+    let (start_cancelled, nth) = start.unzip();
     let timeout = probe_end.saturating_duration_since(Instant::now());
     let end = owner.and_then(CaptureRelease::build_deadline);
     let start = start_cancelled.is_some();
-    let (readiness, released) = observe_then_close(&pipeline, owner, move |pipeline| {
+    let began = Instant::now();
+    let (observed, released) = observe_then_close(&pipeline, owner, move |pipeline| {
         // A guarded worker can still have graph time after Start's probe expired.
         if (start || give_up.is_some()) && !rejoin && Instant::now() >= probe_end {
-            return LegReadiness::Unavailable(CaptureCause::NegotiationFailed);
+            let late = LegReadiness::Unavailable(CaptureCause::NegotiationFailed);
+            return (late, None, None);
         }
         let reached_playing = pipeline.set_state(gst::State::Playing).is_ok();
+        let opened = began.elapsed();
         let sample_received = if !reached_playing {
             false
         } else if let Some(give_up) = give_up {
@@ -631,6 +641,7 @@ fn run_capture_probe(
                 ))
                 .is_some()
         };
+        let pictured = sample_received.then(|| began.elapsed());
         let bus_error = pipeline.bus().and_then(|bus| {
             while let Some(message) = bus.pop() {
                 if matches!(message.view(), gst::MessageView::Error(_)) {
@@ -652,12 +663,18 @@ fn run_capture_probe(
                 error.debug()
             );
         }
-        classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
+        let readiness = classify_capture_probe_outcome(CaptureProbeOutcome::Pipeline {
             reached_playing,
             sample_received,
             error,
-        })
+        });
+        (readiness, Some(opened), pictured)
     })?;
+    let (readiness, opened, pictured) = observed;
+    if let Some(nth) = nth {
+        let closed = released.then(|| began.elapsed());
+        super::probe::log_check(nth, [opened, pictured, closed], &readiness);
+    }
     if released {
         return Ok(readiness);
     }
@@ -667,7 +684,7 @@ fn run_capture_probe(
         return Err(release_unconfirmed(owner));
     };
     let until = end.map_or(probe_end, |end| end.min(probe_end));
-    let settled = owner.settle_probe(until, cancelled);
+    let settled = owner.settle_probe(&pipeline, until, cancelled);
     owner.admit()?;
     if cancelled() {
         return Err(EngineError::StartCancelled);

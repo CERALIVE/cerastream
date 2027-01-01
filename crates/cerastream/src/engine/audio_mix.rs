@@ -41,6 +41,7 @@ mod graph;
 pub(super) mod levels;
 mod live;
 pub(super) mod rebind;
+mod startup;
 
 pub(super) use fence::{Fence, Opening};
 use graph::{CaptureOpen, Leg, MixGraph};
@@ -605,6 +606,23 @@ fn build_program_mix(
     let branch = resolve_network_audio_branch(Some(build.audio));
     for track in 1..=track_count {
         let mixer = named("audiomixer", &format!("a_mix_{track}"))?;
+        if build.backend == AudioBackend::Pipewire {
+            // The shared clock already ran during device open. Starting
+            // at zero can time out before the first pad supplies its PTS.
+            mixer
+                .set_property_from_str_checked("start-time-selection", "first")
+                .map_err(property_error)?;
+            if branch.encoder == "voaacenc"
+                && inputs.iter().any(|input| {
+                    input.tracks.contains(&track)
+                        && input.delay_ms.unwrap_or(0) == 0
+                        && !input.mute.unwrap_or(false)
+                        && !matches!(capture_key(input), AUDIO_SILENCE_INPUT_ID | "embedded")
+                })
+            {
+                startup::install(&source_pad(&mixer)?)?;
+            }
+        }
         // A live delay segment must not also release a hidden timestamp discontinuity.
         mixer
             .set_property_checked("discont-wait", 0u64)
@@ -632,6 +650,10 @@ fn build_program_mix(
         mixers.push(mixer);
     }
     let mut graph = MixGraph::default();
+    let origins: Vec<_> = mixers
+        .iter()
+        .map(|_| Arc::new(std::sync::Once::new()))
+        .collect();
     let mut input_ids = Vec::with_capacity(inputs.len());
     let open = CaptureOpen {
         pipeline: build.pipeline,
@@ -703,7 +725,11 @@ fn build_program_mix(
                 .add(&queue)
                 .map_err(|e| EngineError::Internal(e.to_string()))?;
             link(&tee, &queue)?;
-            link(&queue, &mixers[usize::from(track - 1)])?;
+            let slot = usize::from(track - 1);
+            link(&queue, &mixers[slot])?;
+            if build.backend == AudioBackend::Pipewire {
+                startup::anchor(&delay, &mixers[slot], Arc::clone(&origins[slot]))?;
+            }
         }
         graph.legs.push(Leg::new(
             &input.input_id,
@@ -885,24 +911,25 @@ pub(super) fn mix_actuator_loop(
     let started = Instant::now();
     // Keyed by capture serial: a re-bind opens and releases captures while this runs.
     let mut actuators: BTreeMap<u64, AudioActuator> = BTreeMap::new();
+    // The mixers fill a lost input with silence themselves, so no capture hurries this.
     while super::audio::audio_poll_due(&stop, Duration::from_millis(250)) {
         let branches = mix.device_branches();
         actuators.retain(|serial, _| branches.iter().any(|(live, _)| live == serial));
         for (serial, branch) in &branches {
             let actuator = actuators.entry(*serial).or_default();
-            let (healthy, present) = {
+            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (action, present) = {
                 let registry = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut branch = branch.lock();
                 (
-                    branch.observed_healthy(&registry),
+                    branch.look(&registry, actuator, now_ms),
                     branch.device_present(&registry),
                 )
             };
             let mut branch = branch.lock();
-            let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let result = match actuator.poll(healthy, now_ms) {
+            let result = match action {
                 AudioAction::None => Ok(()),
                 AudioAction::SelectSilence => branch.select(AudioLeg::Silence),
                 AudioAction::SelectDevice => branch.select(AudioLeg::Device),

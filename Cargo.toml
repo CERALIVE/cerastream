@@ -13,7 +13,7 @@ members = [
 # CalVer (YYYY.MINOR.PATCH) mirroring the CeraUI Debian package convention
 # (CeraUI/docs/APT_VERSION_CONTROL.md). Every workspace crate shares this version.
 [workspace.package]
-version = "2026.12.0"
+version = "2027.1.0"
 edition = "2021"
 # 1.92 is the floor required by the latest stable gstreamer-rs (0.25).
 rust-version = "1.92"
@@ -24,7 +24,7 @@ authors = ["CeraLive"]
 
 # Internal crate cross-references resolve through the workspace, never sibling paths.
 [workspace.dependencies]
-cerastream-core = { path = "crates/cerastream-core", version = "2026.8.0" }
+cerastream-core = { path = "crates/cerastream-core", version = "2027.1.0" }
 cerastream-testkit = { path = "crates/cerastream-testkit" }
 thiserror = "2"
 
